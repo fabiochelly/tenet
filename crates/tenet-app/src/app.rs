@@ -88,8 +88,8 @@ struct SearchTab {
     /// Remplacer dans le projet : le texte de remplacement, puis le compte rendu.
     replace: Option<String>,
     replaced: Option<String>,
-    /// Mot entier, casse respectée (usages, renommage), et titre à la place de la requête.
-    word: bool,
+    /// La recherche complète (options, filtre de fichiers), et un titre à la place du texte.
+    q: crate::search::Query,
     title: Option<String>,
     view: crate::searchview::View,
 }
@@ -1070,8 +1070,15 @@ impl App {
 
     /// Recherche dans le projet, dans un nouvel onglet de résultats.
     fn start_grep(&mut self, ctx: &egui::Context, q: String, replace: Option<String>, word: bool, scope: Option<PathBuf>, title: Option<String>) {
-        let job = search::grep(ctx, &self.root, &q, replace.is_some(), word, scope.as_deref(), &self.settings, &self.excluded);
-        self.tabs.push(Tab::Search(Box::new(SearchTab { query: q, job, selected: 0, replace, replaced: None, word, title, view: Default::default() })));
+        let case = replace.is_some() || word || q.chars().any(char::is_uppercase);
+        let query = crate::search::Query { text: q, case, word, ..Default::default() };
+        self.start_search(ctx, query, replace, scope, title);
+    }
+
+    /// Ouvre un onglet de résultats pour cette recherche (et ce remplacement).
+    fn start_search(&mut self, ctx: &egui::Context, q: crate::search::Query, replace: Option<String>, scope: Option<PathBuf>, title: Option<String>) {
+        let job = search::grep_query(ctx, &self.root, &q, replace.as_deref(), scope.as_deref(), &self.settings, &self.excluded);
+        self.tabs.push(Tab::Search(Box::new(SearchTab { query: q.text.clone(), job, selected: 0, replace, replaced: None, q, title, view: Default::default() })));
         self.active = self.tabs.len() - 1;
     }
 
@@ -2294,15 +2301,14 @@ impl App {
         let Some(with) = s.replace.clone() else {
             return;
         };
-        let query = s.query.clone();
-        let word = s.word;
+        let q = s.q.clone();
         let paths: Vec<PathBuf> = {
             let shared = s.job.shared.lock().unwrap();
             let mut v: Vec<PathBuf> = shared.items.iter().map(|h| self.root.join(&h.path)).collect();
             v.dedup();
             v
         };
-        let re = if word { word_regex(&query) } else { regex::Regex::new(&regex::escape(&query)).expect("motif échappé") };
+        let Ok(re) = q.build() else { return };
         let (mut files, mut count, mut errors) = (0, 0, Vec::new());
         let mut results: HashMap<PathBuf, bool> = HashMap::new();
         let mut texts: Vec<(PathBuf, String)> = Vec::new();
@@ -2318,8 +2324,19 @@ impl App {
                 if !found.is_empty() {
                     count += found.len();
                     files += 1;
+                    // Chaque occurrence avec son texte ($1… développés), sur le texte entier.
+                    let text = t.doc.rope.to_string();
+                    let edits: Vec<(Range<usize>, String)> = re
+                        .captures_iter(&text)
+                        .filter(|c| !c.get(0).expect("groupe 0").is_empty())
+                        .map(|c| {
+                            let m = c.get(0).expect("groupe 0");
+                            let a = t.doc.rope.byte_to_char(m.start());
+                            (a..a + m.as_str().chars().count(), q.expand(&c, &with))
+                        })
+                        .collect();
                     t.doc.seal_history();
-                    t.doc.apply(found.into_iter().map(|r| (r, with.clone())).collect(), Kind::Other);
+                    t.doc.apply(edits, Kind::Other);
                     t.doc.seal_history();
                     results.insert(rel(&path), true);
                     texts.push((rel(&path), t.doc.rope.to_string()));
@@ -2330,7 +2347,7 @@ impl App {
                 Ok(text) => {
                     let n = re.find_iter(&text).count();
                     if n > 0 {
-                        let new = re.replace_all(&text, regex::NoExpand(&with)).into_owned();
+                        let new = re.replace_all(&text, |c: &regex::Captures| q.expand(c, &with)).into_owned();
                         let tmp = path.with_extension("tenet-tmp");
                         let perms = std::fs::metadata(&path).map(|m| m.permissions()).ok();
                         let ok = std::fs::write(&tmp, new).is_ok() && perms.is_none_or(|p| std::fs::set_permissions(&tmp, p).is_ok()) && std::fs::rename(&tmp, &path).is_ok();
@@ -6812,9 +6829,9 @@ fn type_intentions(doc: &mut Document, d: &Diagnostic) -> Vec<tenet_core::intent
     let indent = |l: &str| l.chars().take_while(|c| *c == ' ' || *c == '\t').collect::<String>();
     let byte = |doc: &Document, l: usize| doc.rope.char_to_byte(doc.line_start(l));
     let (top, _) = doc.member_at(d.line).unwrap_or((0, d.line));
-    let assign = regex::Regex::new(&format!(r"^\s*{}\s*(=[^=>]|\?\?=)", regex::escape(&var))).expect("motif");
-    // 1. @var au-dessus de la dernière affectation (sinon de la ligne signalée).
-    let target = (top..=d.line).rev().find(|&l| assign.is_match(&doc.line_text(l))).unwrap_or(d.line);
+    // 1. @var juste au-dessus de la ligne signalée : la variable peut changer de type au fil
+    // de la fonction, la déclaration ne vaut qu'ici.
+    let target = d.line;
     let line_t = doc.line_text(target).into_owned();
     let ind = indent(&line_t);
     let at = byte(doc, target);
@@ -6893,7 +6910,7 @@ mod type_tests {
         assert_eq!(items.len(), 2);
         let mut a = Document::new(src, Language::Php);
         a.apply_intention(&items[0]);
-        assert!(a.rope.to_string().contains("        /** @var array $data */\n        $data = $x[$k] ?? false;"));
+        assert!(a.rope.to_string().contains("            /** @var array $data */\n            foreach ($data as $id)"), "{}", a.rope);
         let mut b = Document::new(src, Language::Php);
         b.apply_intention(&items[1]);
         assert!(b.rope.to_string().contains("    /** @psalm-assert-if-true list<int> $a */\n    private function is_array_of_int"));
@@ -6909,7 +6926,7 @@ mod type_tests {
         let items = type_intentions(&mut doc, &d);
         let mut a = Document::new(src, Language::Php);
         a.apply_intention(&items[0]);
-        assert!(a.rope.to_string().contains("    /** @var array{queries: array, ...} $data */\n    $data = $x;"), "{}", a.rope);
+        assert!(a.rope.to_string().contains("    /** @var array{queries: array, ...} $data */\n    foreach ($data['queries']"), "{}", a.rope);
     }
 }
 

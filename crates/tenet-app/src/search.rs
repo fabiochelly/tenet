@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
 use ignore::{WalkBuilder, WalkState};
@@ -213,6 +212,83 @@ pub struct Hit {
     pub text: String,
     /// Toutes les occurrences de la ligne, en colonnes (caractères).
     pub ranges: Vec<(usize, usize)>,
+    /// En mode remplacement : le texte qui remplacera chaque occurrence ($1… développés).
+    pub repl: Vec<String>,
+}
+
+/// Une recherche : texte, options (casse, mot entier, expression régulière) et filtre de
+/// fichiers (« *.php, !vendor/ »).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Query {
+    pub text: String,
+    pub case: bool,
+    pub word: bool,
+    pub regex: bool,
+    pub mask: String,
+}
+
+impl Query {
+    pub fn plain(text: &str) -> Self {
+        Self { text: text.to_string(), ..Default::default() }
+    }
+
+    /// Le motif du moteur `regex` (le même que celui du fichier courant).
+    pub fn pattern(&self) -> String {
+        let mut pat = if self.regex { self.text.clone() } else { regex::escape(&self.text) };
+        if self.word {
+            pat = format!(r"\b(?:{pat})\b");
+        }
+        pat
+    }
+
+    pub fn build(&self) -> Result<regex::Regex, String> {
+        regex::RegexBuilder::new(&self.pattern()).case_insensitive(!self.case).multi_line(true).build().map_err(|e| regex_error(&e))
+    }
+
+    /// Le texte qui remplace une occurrence : $1, ${nom}, $0 développés en mode regex.
+    pub fn expand(&self, caps: &regex::Captures, with: &str) -> String {
+        if self.regex {
+            let mut out = String::new();
+            caps.expand(&unescape(with), &mut out);
+            out
+        } else {
+            with.to_string()
+        }
+    }
+
+    /// Les motifs du filtre : « *.php », « !vendor/ », séparés par des virgules ou des espaces.
+    pub fn globs(&self) -> Vec<String> {
+        self.mask.split([',', ' ', ';']).map(str::trim).filter(|g| !g.is_empty()).map(str::to_string).collect()
+    }
+}
+
+/// Dans le texte de remplacement (mode regex) : \n, \t et \\ comme dans IntelliJ.
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Le message utile d'une erreur de motif : sa dernière ligne, sans le préfixe « error: ».
+pub fn regex_error(e: &regex::Error) -> String {
+    let s = e.to_string();
+    s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().trim_start_matches("error:").trim().to_string()
 }
 
 /// Recherche de texte dans le projet : chaîne exacte, casse « intelligente » (sensible dès
@@ -222,20 +298,49 @@ pub struct Hit {
 /// dossier du projet au lieu de tout le projet.
 /// `excluded` : dossiers exclus du projet (sauf celui où l'on cherche, ou qui le contient).
 pub fn grep(ctx: &egui::Context, root: &Path, query: &str, exact: bool, word: bool, scope: Option<&Path>, settings: &Settings, excluded: &[PathBuf]) -> Job<Hit> {
-    let insensitive = !exact && !word && !query.chars().any(char::is_uppercase);
-    let matcher = RegexMatcherBuilder::new().case_insensitive(insensitive).fixed_strings(true).word(word).build(query);
+    let case = exact || word || query.chars().any(char::is_uppercase);
+    grep_query(ctx, root, &Query { text: query.to_string(), case, word, ..Default::default() }, None, scope, settings, excluded)
+}
+
+/// La recherche complète : options, filtre de fichiers, et en mode remplacement le texte qui
+/// remplacera chaque occurrence.
+pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&str>, scope: Option<&Path>, settings: &Settings, excluded: &[PathBuf]) -> Job<Hit> {
+    let matcher = RegexMatcherBuilder::new().case_insensitive(!q.case).word(q.word).fixed_strings(!q.regex).build(&q.text).map_err(|e| e.to_string());
+    let re = q.build();
     let skip: Vec<PathBuf> = excluded.iter().filter(|d| !scope.is_some_and(|s| s.starts_with(d))).cloned().collect();
-    let (root, w) = (root.to_path_buf(), walker_without(scope.unwrap_or(root), settings, skip));
+    let base = scope.unwrap_or(root);
+    let mut w = walker_without(base, settings, skip);
+    let globs = q.globs();
+    let mut mask_error = None;
+    if !globs.is_empty() {
+        let mut ob = ignore::overrides::OverrideBuilder::new(base);
+        for g in &globs {
+            // « vendor/ » : un dossier ; un motif sans joker ni point : un dossier aussi.
+            let g = g.trim_end_matches('/');
+            if let Err(e) = ob.add(g) {
+                mask_error = Some(e.to_string());
+            }
+        }
+        match ob.build() {
+            Ok(o) => {
+                w.overrides(o);
+            }
+            Err(e) => mask_error = Some(e.to_string()),
+        }
+    }
+    let q = q.clone();
+    let replace = replace.map(str::to_string);
+    let root = root.to_path_buf();
     job(ctx, 20_000, move |out| {
-        let matcher = match matcher {
-            Ok(m) => m,
-            Err(e) => {
-                out.shared.lock().unwrap().error = Some(e.to_string());
+        let (matcher, re) = match (matcher, re, mask_error) {
+            (Ok(m), Ok(r), None) => (m, r),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Some(e)) => {
+                out.shared.lock().unwrap().error = Some(e);
                 return;
             }
         };
         w.build_parallel().run(|| {
-            let (out, root, matcher) = (out.clone(), root.clone(), matcher.clone());
+            let (out, root, matcher, re, q, replace) = (out.clone(), root.clone(), matcher.clone(), re.clone(), q.clone(), replace.clone());
             let mut searcher = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(0)).build();
             Box::new(move |entry| {
                 if out.stopped() {
@@ -255,14 +360,24 @@ pub fn grep(ctx: &egui::Context, root: &Path, query: &str, exact: bool, word: bo
                     UTF8(|lnum, line| {
                         let line = line.trim_end_matches(['\n', '\r']);
                         let mut ranges = Vec::new();
-                        let _ = matcher.find_iter(line.as_bytes(), |m| {
+                        let mut repl = Vec::new();
+                        for caps in re.captures_iter(line).take(64) {
+                            let m = caps.get(0).expect("groupe 0");
+                            if m.is_empty() {
+                                continue;
+                            }
                             let a = line[..m.start()].chars().count();
-                            ranges.push((a, a + line[m.start()..m.end()].chars().count()));
-                            ranges.len() < 64
-                        });
+                            ranges.push((a, a + m.as_str().chars().count()));
+                            if let Some(with) = &replace {
+                                repl.push(q.expand(&caps, with));
+                            }
+                        }
+                        if ranges.is_empty() {
+                            return Ok(true);
+                        }
                         let col = ranges.first().map_or(0, |r| r.0);
                         let text: String = line.chars().take(400).collect();
-                        hits.push(Hit { path: rel.clone(), line: lnum.saturating_sub(1) as usize, col, text, ranges });
+                        hits.push(Hit { path: rel.clone(), line: lnum.saturating_sub(1) as usize, col, text, ranges, repl });
                         Ok(hits.len() < 2000)
                     }),
                 );
