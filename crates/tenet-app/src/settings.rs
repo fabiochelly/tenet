@@ -51,6 +51,10 @@ pub struct Settings {
     /// Inspections désactivées partout, par code (« possibly-null-array-access »…). Pour un
     /// fichier, une fonction ou une ligne : un commentaire `@noinspection code` (Alt-Entrée).
     pub disabled_inspections: Vec<String>,
+    /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
+    pub usage_counts: bool,
+    /// Occurrences du nom sous le curseur : « fill », « frame », « underline », « halo », « brackets ».
+    pub usage_style: String,
     /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
     /// lignes au plus, pause de frappe avant la demande.
@@ -112,6 +116,8 @@ impl Default for Settings {
             sql_marker: true,
             inspections: true,
             disabled_inspections: Vec::new(),
+            usage_counts: true,
+            usage_style: "fill".into(),
             ai_completion: true,
             ai_server: String::new(),
             ai_model: String::new(),

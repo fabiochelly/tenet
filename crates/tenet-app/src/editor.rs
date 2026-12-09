@@ -84,6 +84,8 @@ pub struct ViewOptions<'a> {
     pub trackpad_inertia: bool,
     /// Pastilles sur les occurrences du nom sous le curseur (lecture / écriture).
     pub usages: bool,
+    /// Leur style : « fill » (pastilles), « frame », « underline », « halo », « brackets ».
+    pub usage_style: &'a str,
     /// Variables inutilisées et code mort atténués, variables réaffectées soulignées.
     pub semantic_marks: bool,
     /// Requêtes SQL sur plusieurs lignes : trait lumineux à gauche et étiquette.
@@ -100,6 +102,8 @@ pub struct ViewOptions<'a> {
     pub blame: Option<&'a [String]>,
     /// Noms des paramètres devant les valeurs littérales : l'application les trouve.
     pub param_names: Option<&'a dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>>,
+    /// Compteurs d'usages en fin de ligne des déclarations : références au nom dans le projet.
+    pub usage_count: Option<&'a dyn Fn(&str) -> u32>,
 }
 
 /// Une occurrence du nom sous le curseur, sur une ligne : colonnes, et si on y écrit.
@@ -251,6 +255,10 @@ pub struct EditorView {
     fold_marks: (u64, HashMap<usize, bool>),
     /// Lignes visibles où commence un `return` : (version, première, dernière ligne, lignes).
     return_marks: (u64, usize, usize, HashSet<usize>),
+    /// Déclarations (classes, fonctions, méthodes) : ligne → (nom, colonne du nom).
+    decls: (u64, HashMap<usize, (String, usize)>),
+    /// Clic sur un compteur d'usages : la position du nom, pour rechercher ses usages.
+    pub usages_click: Option<usize>,
     drag_anchor: Option<usize>,
     thumb_grab: Option<f32>,
     hthumb_grab: Option<f32>,
@@ -341,6 +349,8 @@ impl Default for EditorView {
             separators: (u64::MAX, HashSet::new()),
             fold_marks: (u64::MAX, HashMap::new()),
             return_marks: (u64::MAX, 0, 0, HashSet::new()),
+            decls: (u64::MAX, HashMap::new()),
+            usages_click: None,
             drag_anchor: None,
             thumb_grab: None,
             hthumb_grab: None,
@@ -1185,6 +1195,18 @@ impl EditorView {
         if self.fold_marks.0 != doc.version() {
             self.fold_marks = (doc.version(), HashMap::new());
         }
+        if opts.usage_count.is_some() && self.decls.0 != doc.version() {
+            let items: Vec<(usize, String)> = doc.outline().iter().map(|i| (i.line, i.name.clone())).collect();
+            let mut map = HashMap::new();
+            for (line, name) in items {
+                let text = doc.line_text(line);
+                let short = name.rsplit(['.', ':', '\\']).next().unwrap_or(&name).to_string();
+                if let Some(b) = find_word(&text, &short) {
+                    map.insert(line, (short, text[..b].chars().count()));
+                }
+            }
+            self.decls = (doc.version(), map);
+        }
         for &l in &lines {
             if !self.fold_marks.1.contains_key(&l) {
                 let foldable = doc.fold_range(l).is_some();
@@ -1290,6 +1312,7 @@ impl EditorView {
             _ => self.inlays = (u64::MAX, 0, 0, HashMap::new()),
         }
         let usages: HashMap<usize, Vec<Usage>> = if opts.usages { self.usages(doc, &lines) } else { HashMap::new() };
+        let caret = doc.line_col(doc.primary().head);
 
         let sql_blocks = if opts.sql_marker {
             let hl = &self.highlights.1;
@@ -1434,7 +1457,8 @@ impl EditorView {
             // Occurrences du nom sous le curseur : pastilles, ambrées là où on écrit.
             for &(a, b, write) in usages.get(&line).map_or(&[][..], |v| v.as_slice()) {
                 let r = Rect::from_min_max(pos2(x_of(a) - 1.0, y + 2.0), pos2(x_of(b) + 1.0, y + m.line_h - 2.0));
-                text_painter.rect_filled(r, CornerRadius::same(4), if write { theme::USAGE_WRITE } else { theme::USAGE_READ });
+                let origin = line == caret.0 && a <= caret.1 && caret.1 <= b;
+                usage_mark(&text_painter, opts.usage_style, r, write, origin);
             }
             // Indications : une pastille discrète sous chaque nom de paramètre.
             for &(a, b) in &laid.inlays {
@@ -1444,6 +1468,29 @@ impl EditorView {
                 text_painter.rect_filled(r, CornerRadius::same(4), theme::INLAY_BG);
             }
             text_painter.galley(origin, laid.galley.clone(), theme::CODE_TEXT);
+            // Compteur d'usages après une déclaration, comme les « code vision » d'IntelliJ.
+            if let (Some(count), Some((name, col))) = (opts.usage_count, self.decls.1.get(&line)) {
+                let n = count(name);
+                let label = match n {
+                    0 => crate::i18n::t("aucun usage").to_string(),
+                    1 => crate::i18n::t("1 usage").to_string(),
+                    n => crate::i18n::tr!("{} usages", n),
+                };
+                let font = FontId::proportional((m.font.size * 0.8).max(10.0));
+                let g = ui.fonts_mut(|f| f.layout_no_wrap(label, font, theme::INLAY_TEXT));
+                let x = origin.x + laid.galley.size().x + m.char_w * 2.0;
+                let r = Rect::from_min_size(pos2(x, y + (m.line_h - g.size().y) / 2.0), g.size());
+                let resp = ui.interact(r.expand(2.0), ui.scope_id().with(("usages", line)), if opts.blocked { Sense::hover() } else { Sense::click() });
+                let color = if resp.hovered() { theme::ACCENT_TEXT } else if n == 0 { theme::INLAY_TEXT.gamma_multiply(0.6) } else { theme::INLAY_TEXT };
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    text_painter.hline(r.x_range(), r.bottom(), Stroke::new(1.0, color.gamma_multiply(0.6)));
+                }
+                text_painter.galley_with_override_text_color(r.min, g, color);
+                if resp.clicked() {
+                    self.usages_click = Some(doc.line_start(line) + col);
+                }
+            }
             // Lignes suivantes de la proposition : insérées sous la ligne du curseur.
             if ghost.is_some_and(|g| g.0 == line) {
                 for (k, parts) in self.ghost_colors.1.iter().enumerate().skip(1) {
@@ -2255,4 +2302,72 @@ fn return_mark(painter: &egui::Painter, c: egui::Pos2, line_h: f32) {
     painter.line_segment([pos2(right, top), pos2(right, mid)], stroke);
     painter.line_segment([pos2(right, mid), pos2(left + 1.0, mid)], stroke);
     painter.add(Shape::convex_polygon(vec![pos2(left - 0.5, mid), pos2(left + s * 0.8, mid - s * 0.6), pos2(left + s * 0.8, mid + s * 0.6)], color, Stroke::NONE));
+}
+
+/// L'octet où commence `word` en mot entier dans `text`.
+fn find_word(text: &str, word: &str) -> Option<usize> {
+    if word.is_empty() {
+        return None;
+    }
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut from = 0;
+    while let Some(i) = text[from..].find(word) {
+        let a = from + i;
+        let b = a + word.len();
+        if !text[..a].chars().next_back().is_some_and(ident) && !text[b..].chars().next().is_some_and(ident) {
+            return Some(a);
+        }
+        from = b;
+    }
+    None
+}
+
+/// Une occurrence du nom sous le curseur ; `origin` : celle où est le curseur.
+fn usage_mark(p: &egui::Painter, style: &str, r: Rect, write: bool, origin: bool) {
+    let fill = if write { theme::USAGE_WRITE } else { theme::USAGE_READ };
+    let tone = if write { theme::WARNING } else { theme::rgb(0x7dcfff) };
+    match style {
+        // Cadre : l'origine dans un cadre net, couleur d'accent ; les autres en pastilles.
+        "frame" => {
+            p.rect_filled(r, CornerRadius::same(4), fill);
+            if origin {
+                p.rect_stroke(r.expand(1.0), CornerRadius::same(5), Stroke::new(1.5, theme::ACCENT_TEXT), StrokeKind::Outside);
+            }
+        }
+        // Soulignés : un trait de couleur sous chaque usage ; l'origine en pastille cerclée.
+        "underline" => {
+            if origin {
+                p.rect_filled(r, CornerRadius::same(4), theme::mix(theme::EDITOR_BG, tone, 0.22));
+                p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, tone.gamma_multiply(0.8)), StrokeKind::Inside);
+            } else {
+                p.line_segment([pos2(r.left() + 1.0, r.bottom() - 0.5), pos2(r.right() - 1.0, r.bottom() - 0.5)], Stroke::new(2.0, tone.gamma_multiply(0.75)));
+            }
+        }
+        // Halo : l'origine baignée d'une lueur douce ; les autres simplement cerclées.
+        "halo" => {
+            if origin {
+                for (k, a) in [(5.0, 0.05f32), (3.0, 0.09), (1.5, 0.16)] {
+                    p.rect_filled(r.expand(k), CornerRadius::same(6 + k as u8), crate::widgets::alpha(tone, a));
+                }
+                p.rect_filled(r, CornerRadius::same(4), crate::widgets::alpha(tone, 0.22));
+            } else {
+                p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, tone.gamma_multiply(0.55)), StrokeKind::Inside);
+            }
+        }
+        // Crochets : quatre coins lumineux autour de l'origine, pastilles pour les autres.
+        "brackets" => {
+            p.rect_filled(r, CornerRadius::same(4), fill);
+            if origin {
+                let r = r.expand(2.0);
+                let (l, s) = (5.0, Stroke::new(1.6, theme::rgb(0xe0af68)));
+                for (c, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+                    p.line_segment([c, pos2(c.x + dx * l, c.y)], s);
+                    p.line_segment([c, pos2(c.x, c.y + dy * l)], s);
+                }
+            }
+        }
+        _ => {
+            p.rect_filled(r, CornerRadius::same(4), fill);
+        }
+    }
 }

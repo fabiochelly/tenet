@@ -1917,9 +1917,16 @@ impl App {
             self.find_usages(ctx, pos);
             return;
         }
-        // Variable : sa première apparition dans le fichier ; déjà dessus, ses usages.
+        // Variable : sa première apparition dans la fonction (sinon le fichier) ; déjà dessus,
+        // ses usages.
         if word.starts_with('$') {
-            match t.doc.find(&word, 0, true) {
+            let (from, to) = match t.doc.member_at(here) {
+                Some((a, b)) if word != "$this" => (t.doc.line_start(a), t.doc.line_end(b)),
+                _ => (0, usize::MAX),
+            };
+            // En mot entier : `$dept` n'est pas `$depts`.
+            let first = t.doc.find_all(&word_regex(&word), usize::MAX).into_iter().find(|r| r.start >= from && r.end <= to);
+            match first {
                 Some(r) if r.start < w.start => {
                     t.doc.sels = vec![Selection::new(r.start, r.end)];
                     t.doc.primary = 0;
@@ -5724,6 +5731,7 @@ impl eframe::App for App {
         let diags = self.active_diagnostics();
         let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
         let mut git_popup = None;
+        let mut usages_wanted: Option<usize> = None;
         let mut git_pending = self.git_pending.take();
         egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: 5, ..Margin::ZERO })).show(ui, |ui| {
             if is_editor && self.find.open {
@@ -5740,6 +5748,9 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs(t), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
                 _ => None,
             };
+            let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
+            let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
+            let usage_of = |name: &str| usage_index.as_ref().map_or(0, |i| i.ref_count(name));
             let names_of = |call: &tenet_core::signature::CallArgs| -> Option<Vec<String>> {
                 let (sigs, lang, path, index) = names_ctx.as_ref()?;
                 let entries = crate::docpop::resolve(*lang, &call.name, &call.receiver, sigs, path, index.as_deref());
@@ -5811,12 +5822,14 @@ impl eframe::App for App {
                 trackpad_speed: self.settings.trackpad_speed.clamp(0.2, 10.0),
                 trackpad_inertia: self.settings.trackpad_inertia,
                 usages: self.settings.highlight_usages,
+                usage_style: &usage_style,
                 semantic_marks: self.settings.semantic_marks,
                 sql_marker: self.settings.sql_marker,
                 sql_db: self.sql_db.as_ref().map(|d| (d.database.as_str(), d.state())),
                 bookmarks: &bookmark_lines,
                 blame: blame_lines.as_deref().map(|v| v.as_slice()),
                 param_names: names_ctx.is_some().then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
+                usage_count: usage_index.is_some().then_some(&usage_of as &dyn Fn(&str) -> u32),
             };
             match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
@@ -5839,6 +5852,9 @@ impl eframe::App for App {
                     }
                     t.view.find_matches = matches.unwrap_or_default();
                     t.view.show(ui, &mut t.doc, &metrics, &opts);
+                    if let Some(pos) = t.view.usages_click.take() {
+                        usages_wanted = Some(pos);
+                    }
                     // Diagnostic : TENET_TEST_HUNK=n ouvre le bloc git n une fois.
                     if let Some(n) = std::env::var("TENET_TEST_HUNK").ok().and_then(|v| v.parse::<usize>().ok())
                         && !t.git_changes.1.is_empty()
@@ -5895,6 +5911,9 @@ impl eframe::App for App {
                 }
             }
         });
+        if let Some(pos) = usages_wanted {
+            self.find_usages(&ctx, pos);
+        }
         if let Some(o) = git_popup {
             self.overlay = o;
         }
