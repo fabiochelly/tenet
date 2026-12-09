@@ -816,8 +816,17 @@ impl EditorView {
         if skip(cl, cc) {
             return out;
         }
+        // Une variable PHP n'existe que dans sa fonction : les homonymes ailleurs sont d'autres
+        // variables.
+        let scope = (word[0] == '$' && word[..] != ['$', 't', 'h', 'i', 's'])
+            .then(|| doc.outline_cached())
+            .flatten()
+            .and_then(|items| items.iter().filter(|i| i.kind != tenet_core::outline::ItemKind::Class && i.top_line <= cl && cl <= i.end_line).max_by_key(|i| i.top_line).map(|i| (i.top_line, i.end_line)));
         let mut count = 0;
         for &line in lines {
+            if scope.is_some_and(|(a, b)| line < a || line > b) {
+                continue;
+            }
             let text: Vec<char> = doc.line_text(line).chars().collect();
             let mut found = Vec::new();
             let mut k = 0;
@@ -2373,21 +2382,29 @@ fn usage_mark(p: &egui::Painter, style: &str, r: Rect, write: bool, origin: bool
                 for (k, a) in [(5.0, 0.05f32), (3.0, 0.09), (1.5, 0.16)] {
                     p.rect_filled(r.expand(k), CornerRadius::same(6 + k as u8), crate::widgets::alpha(tone, a));
                 }
-                p.rect_filled(r, CornerRadius::same(4), crate::widgets::alpha(tone, 0.22));
             } else {
                 p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, tone.gamma_multiply(0.55)), StrokeKind::Inside);
             }
         }
         // Crochets : quatre coins lumineux autour de l'origine, pastilles pour les autres.
         "brackets" => {
-            p.rect_filled(r, CornerRadius::same(4), fill);
-            if origin {
-                let r = r.expand(2.0);
-                let (l, s) = (5.0, Stroke::new(1.6, theme::rgb(0xe0af68)));
+            if !origin {
+                p.rect_filled(r, CornerRadius::same(4), fill);
+            } else {
+                let r = r.expand(1.5);
+                let (l, s) = (5.0, Stroke::new(1.0, theme::rgb(0xe0af68)));
                 for (c, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
                     p.line_segment([c, pos2(c.x + dx * l, c.y)], s);
                     p.line_segment([c, pos2(c.x, c.y + dy * l)], s);
                 }
+            }
+        }
+        // Rose : l'origine soulignée d'un trait rose vif, les autres en pastilles.
+        "pink" => {
+            if origin {
+                p.line_segment([pos2(r.left() + 1.0, r.bottom() - 0.5), pos2(r.right() - 1.0, r.bottom() - 0.5)], Stroke::new(2.0, theme::rgb(0xdd2266)));
+            } else {
+                p.rect_filled(r, CornerRadius::same(4), fill);
             }
         }
         _ => {
