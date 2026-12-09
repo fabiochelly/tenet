@@ -2362,6 +2362,29 @@ fn find_word(text: &str, word: &str) -> Option<usize> {
 fn usage_mark(p: &egui::Painter, style: &str, r: Rect, write: bool, origin: bool) {
     let fill = if write { theme::USAGE_WRITE } else { theme::USAGE_READ };
     let tone = if write { theme::WARNING } else { theme::rgb(0x7dcfff) };
+    // Combinaisons « forme-couleur » : l'origine dans un cadre ou entre quatre crochets fins,
+    // les autres occurrences soulignées de la même couleur.
+    if let Some((shape, hue)) = style.split_once('-') {
+        let c = match hue {
+            "pink" => theme::rgb(0xdd2266),
+            "gold" => theme::rgb(0xe0af68),
+            _ => theme::rgb(0x7aa2f7),
+        };
+        let s = Stroke::new(1.0, c);
+        if !origin {
+            p.line_segment([pos2(r.left() + 1.0, r.bottom() - 0.5), pos2(r.right() - 1.0, r.bottom() - 0.5)], s);
+        } else if shape == "frame" {
+            p.rect_stroke(r.expand(1.0), CornerRadius::same(4), s, StrokeKind::Inside);
+        } else {
+            let r = r.expand(1.5);
+            let l = 5.0;
+            for (k, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+                p.line_segment([k, pos2(k.x + dx * l, k.y)], s);
+                p.line_segment([k, pos2(k.x, k.y + dy * l)], s);
+            }
+        }
+        return;
+    }
     match style {
         // Cadre : l'origine dans un cadre net, couleur d'accent ; les autres en pastilles.
         "frame" => {
