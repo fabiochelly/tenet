@@ -56,6 +56,9 @@ pub struct Settings {
     /// Occurrences du nom sous le curseur : « forme-couleur » (forme : brackets, frame ; couleur :
     /// white, pink, gold, blue), ou « fill », « underline », « halo ».
     pub usage_style: String,
+    /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
+    /// « cyan », « graphite ».
+    pub selection_style: String,
     /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
     /// lignes au plus, pause de frappe avant la demande.
@@ -119,6 +122,7 @@ impl Default for Settings {
             disabled_inspections: Vec::new(),
             usage_counts: true,
             usage_style: "brackets-white".into(),
+            selection_style: "classic".into(),
             ai_completion: true,
             ai_server: String::new(),
             ai_model: String::new(),
