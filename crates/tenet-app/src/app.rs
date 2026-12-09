@@ -1624,6 +1624,11 @@ impl App {
                     self.overlay = Overlay::Choose { title: t("Signets").to_string(), items, selected: 0 };
                 }
             }
+            Cmd::MarkdownPreview => {
+                if let Some(t) = self.editor() {
+                    crate::mdview::cycle(&mut t.view, &t.doc);
+                }
+            }
             Cmd::ToggleBlame => {
                 let root = self.root.clone();
                 if let Some(t) = self.editor() {
@@ -5903,7 +5908,7 @@ impl eframe::App for App {
                         }
                     }
                     t.view.find_matches = matches.unwrap_or_default();
-                    t.view.show(ui, &mut t.doc, &metrics, &opts);
+                    crate::mdview::show(ui, &mut t.view, &mut t.doc, &metrics, &opts);
                     if let Some(pos) = t.view.usages_click.take() {
                         usages_wanted = Some(pos);
                     }
@@ -6118,6 +6123,10 @@ impl eframe::App for App {
         };
         if let Some(pos) = goto {
             self.goto_declaration(&ctx, pos);
+        }
+        // Lien de l'aperçu Markdown vers un fichier du projet.
+        if let Some((path, line)) = crate::mdview::take_open_request(&ctx) {
+            self.open(&ctx, &path, line.map(|l| (l, 0)));
         }
         if zoom != 0 {
             self.zoom(&ctx, zoom as f32);

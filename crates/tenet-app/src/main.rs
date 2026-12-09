@@ -34,6 +34,7 @@ mod spreadsheet;
 mod phpmsg;
 mod inspect;
 mod magod;
+mod mdview;
 mod suppress;
 mod deploy;
 mod deployview;

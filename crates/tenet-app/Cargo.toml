@@ -26,7 +26,11 @@ grep-matcher = "0.1.10"
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
 ignore = "0.4.35"
+# Images de l'aperçu Markdown (PNG, JPEG), décodées dans un fil.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 memmap2 = "0.9"
+# Aperçu Markdown.
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"

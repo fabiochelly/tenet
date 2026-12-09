@@ -933,6 +933,18 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Requête envoyée", "Sent request", "Petición enviada"),
     ("Contenu binaire ({}), non affiché", "Binary content ({}), not shown", "Contenido binario ({}), no se muestra"),
     ("Corps vide", "Empty body", "Cuerpo vacío"),
+    // Aperçu Markdown
+    ("Aperçu Markdown", "Markdown Preview", "Vista previa de Markdown"),
+    ("Code seul", "Editor only", "Solo el código"),
+    ("Code et aperçu", "Editor and preview", "Código y vista previa"),
+    ("Aperçu seul", "Preview only", "Solo la vista previa"),
+    ("Copier le code", "Copy code", "Copiar el código"),
+    ("Copié", "Copied", "Copiado"),
+    ("Remarque", "Note", "Nota"),
+    ("Astuce", "Tip", "Consejo"),
+    ("Important", "Important", "Importante"),
+    ("Attention", "Warning", "Advertencia"),
+    ("Danger", "Caution", "Precaución"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -949,7 +961,7 @@ mod tests {
     fn every_text_is_translated() {
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         keys.extend(crate::commands::ENTRIES.iter().map(|e| e.fr.to_string()));
