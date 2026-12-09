@@ -568,6 +568,7 @@ pub struct App {
     nav_moving: bool,
     /// Signets du projet : (fichier, ligne, texte de la ligne).
     bookmarks: Vec<(PathBuf, usize, String)>,
+    numbered: Vec<(u8, PathBuf, usize, String)>,
     /// Dossiers exclus du projet (chemins absolus).
     excluded: Vec<PathBuf>,
     indexer: Indexer,
@@ -689,6 +690,7 @@ impl App {
             nav_last: None,
             nav_moving: false,
             bookmarks: Vec::new(),
+            numbered: Vec::new(),
             excluded: Vec::new(),
             sql_db: None,
             biodb: None,
@@ -1008,6 +1010,7 @@ impl App {
         self.save_session();
         self.recent_files.clear();
         self.bookmarks.clear();
+        self.numbered.clear();
         self.excluded.clear();
         self.sql_db = None;
         self.sql_checked.clear();
@@ -1180,23 +1183,51 @@ impl App {
 
     /// Lignes des signets du fichier de l'onglet ; ceux dont la ligne a changé sont recalés
     /// sur la ligne de même texte la plus proche.
-    fn bookmark_lines(bookmarks: &mut [(PathBuf, usize, String)], t: &mut EditorTab) -> Vec<usize> {
-        let Some(path) = t.doc.path.as_ref() else { return Vec::new() };
+    /// Lignes des signets du fichier (simples, puis numérotés avec leur chiffre), suivies quand
+    /// le texte bouge : une ligne déplacée est retrouvée par son contenu.
+    fn bookmark_lines(bookmarks: &mut [(PathBuf, usize, String)], numbered: &mut [(u8, PathBuf, usize, String)], t: &mut EditorTab) -> (Vec<usize>, Vec<(usize, u8)>) {
+        let Some(path) = t.doc.path.clone() else { return (Vec::new(), Vec::new()) };
         let v = t.doc.version();
         let n = t.doc.len_lines();
-        let mut out = Vec::new();
-        for b in bookmarks.iter_mut().filter(|b| &b.0 == path) {
-            if t.marks_version != v && !b.2.is_empty() && (b.1 >= n || t.doc.line_text(b.1).trim() != b.2) {
-                let found = (1..400).flat_map(|d| [b.1.checked_sub(d), Some(b.1 + d)]).flatten().find(|&l| l < n && t.doc.line_text(l).trim() == b.2);
+        let relocate = |line: &mut usize, text: &str| {
+            if t.marks_version != v && !text.is_empty() && (*line >= n || t.doc.line_text(*line).trim() != text) {
+                let found = (1..400).flat_map(|d| [line.checked_sub(d), Some(*line + d)]).flatten().find(|&l| l < n && t.doc.line_text(l).trim() == text);
                 if let Some(l) = found {
-                    b.1 = l;
+                    *line = l;
                 }
             }
-            b.1 = b.1.min(n.saturating_sub(1));
-            out.push(b.1);
-        }
+            *line = (*line).min(n.saturating_sub(1));
+            *line
+        };
+        let plain = bookmarks.iter_mut().filter(|b| b.0 == path).map(|b| relocate(&mut b.1, &b.2)).collect();
+        let digits = numbered.iter_mut().filter(|b| b.1 == path).map(|b| (relocate(&mut b.2, &b.3), b.0)).collect();
         t.marks_version = v;
-        out
+        (plain, digits)
+    }
+
+    /// Ctrl-Maj-chiffre : pose le signet numéroté sur la ligne (ou l'enlève s'il y est déjà).
+    fn toggle_numbered(&mut self, digit: u8) {
+        let Some(t) = self.editor() else { return };
+        let Some(path) = t.doc.path.clone() else { return };
+        let line = t.doc.line_of(t.doc.primary().head);
+        let text = t.doc.line_text(line).trim().to_string();
+        let here = self.numbered.iter().position(|b| b.0 == digit && b.1 == path && b.2 == line);
+        self.numbered.retain(|b| b.0 != digit && !(b.1 == path && b.2 == line));
+        if here.is_none() {
+            self.numbered.push((digit, path, line, text));
+            self.message = Some((tr!("Signet {} posé", digit), false));
+        } else {
+            self.message = Some((tr!("Signet {} retiré", digit), false));
+        }
+        self.save_session();
+    }
+
+    /// Ctrl-chiffre : va au signet numéroté.
+    fn goto_numbered(&mut self, ctx: &egui::Context, digit: u8) {
+        match self.numbered.iter().find(|b| b.0 == digit).cloned() {
+            Some((_, path, line, _)) => self.open(ctx, &path, Some((line, 0))),
+            None => self.message = Some((tr!("Aucun signet {} (Ctrl-Maj-{} pour le poser)", digit, digit), false)),
+        }
     }
 
     // ------------------------------------------------------------------ session
@@ -1233,6 +1264,7 @@ impl App {
             problems_height: self.problems_height,
             recent_files: self.recent_files.clone(),
             bookmarks: self.bookmarks.clone(),
+            numbered: self.numbered.clone(),
             excluded: self.excluded.clone(),
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
         }
@@ -1256,6 +1288,7 @@ impl App {
         self.problems_height = sess.problems_height.clamp(80.0, 600.0);
         self.recent_files = sess.recent_files.into_iter().filter(|p| p.is_file()).collect();
         self.bookmarks = sess.bookmarks.into_iter().filter(|b| b.0.is_file()).collect();
+        self.numbered = sess.numbered.into_iter().filter(|b| b.1.is_file()).collect();
         self.excluded = sess.excluded.into_iter().filter(|d| d.starts_with(&self.root) && d.is_dir()).collect();
         self.sql_db = sess.sql_db.map(|(c, d)| crate::sqlcheck::SqlDb::open(ctx, &c, &d));
         for d in sess.expanded {
@@ -1515,6 +1548,33 @@ impl App {
         if self.deploy_win.open || self.about.open {
             return;
         }
+        // Signets numérotés : Ctrl-Maj-chiffre pose, Ctrl-chiffre y va. La touche physique
+        // compte (Maj-1 donne « ! » en QWERTY, « 1 » en AZERTY).
+        if !self.term_focused && !self.db_mode && matches!(self.overlay, Overlay::None) {
+            let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            let mut hit = None;
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    if let egui::Event::Key { key, physical_key, pressed, modifiers, .. } = e
+                        && modifiers.command
+                        && !modifiers.alt
+                        && let Some(d) = digits.iter().position(|k| *k == physical_key.unwrap_or(*key))
+                    {
+                        if *pressed {
+                            hit = Some((d as u8 + 1, modifiers.shift));
+                        }
+                        return false;
+                    }
+                    // Le texte « ! » ou « & » que Ctrl-Maj-1 pourrait produire.
+                    !(hit.is_some() && matches!(e, egui::Event::Text(_)))
+                });
+            });
+            match hit {
+                Some((d, true)) => self.toggle_numbered(d),
+                Some((d, false)) => self.goto_numbered(ctx, d),
+                None => {}
+            }
+        }
         let mut run = Vec::new();
         ctx.input_mut(|i| {
             // Les plus précis d'abord : egui ignore Maj et Alt quand un raccourci ne les nomme
@@ -1673,14 +1733,17 @@ impl App {
                 }
             }
             Cmd::ShowBookmarks => {
-                if self.bookmarks.is_empty() {
+                if self.bookmarks.is_empty() && self.numbered.is_empty() {
                     self.message = Some((t("Aucun signet (F11 pour en poser un)").into(), false));
                 } else {
                     let root = self.root.clone();
-                    let items = self
-                        .bookmarks
+                    let mut numbered = self.numbered.clone();
+                    numbered.sort_by_key(|b| b.0);
+                    let label = |l: &usize, text: &String| if text.is_empty() { format!("{}", l + 1) } else { text.chars().take(90).collect::<String>() };
+                    let items = numbered
                         .iter()
-                        .map(|(p, l, text)| (if text.is_empty() { format!("{}", l + 1) } else { text.chars().take(90).collect() }, format!("{}:{}", p.strip_prefix(&root).unwrap_or(p).display(), l + 1), p.clone(), *l))
+                        .map(|(d, p, l, text)| (format!("{d}  {}", label(l, text)), format!("Ctrl-{d} · {}:{}", p.strip_prefix(&root).unwrap_or(p).display(), l + 1), p.clone(), *l))
+                        .chain(self.bookmarks.iter().map(|(p, l, text)| (label(l, text), format!("{}:{}", p.strip_prefix(&root).unwrap_or(p).display(), l + 1), p.clone(), *l)))
                         .collect();
                     self.overlay = Overlay::Choose { title: t("Signets").to_string(), items, selected: 0 };
                 }
@@ -5873,6 +5936,7 @@ impl eframe::App for App {
                 "commit" => self.run(&ctx, Cmd::GitCommit),
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "about" => self.run(&ctx, Cmd::About),
+                "bookmark" => self.toggle_numbered(3),
                 "delete" => {
                     let a = self.root.join("classes/stocks.php");
                     let b = self.root.join("classes/fpdi");
@@ -6042,7 +6106,7 @@ impl eframe::App for App {
             };
             let (bookmark_lines, blame_lines) = match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
-                    let marks = Self::bookmark_lines(&mut self.bookmarks, t);
+                    let marks = Self::bookmark_lines(&mut self.bookmarks, &mut self.numbered, t);
                     let mut blame = None;
                     t.doc.surround = self.settings.surround_selection;
                     if t.git_base.is_none()
@@ -6077,7 +6141,7 @@ impl eframe::App for App {
                     }
                     (marks, blame)
                 }
-                _ => (Vec::new(), None),
+                _ => ((Vec::new(), Vec::new()), None),
             };
             let git_changes: Vec<tenet_core::diff::LineChange> = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => t.git_changes.1.clone(),
@@ -6110,7 +6174,8 @@ impl eframe::App for App {
                 semantic_marks: self.settings.semantic_marks,
                 sql_marker: self.settings.sql_marker,
                 sql_db: self.sql_db.as_ref().map(|d| (d.database.as_str(), d.state())),
-                bookmarks: &bookmark_lines,
+                bookmarks: &bookmark_lines.0,
+                numbered: &bookmark_lines.1,
                 run_lines: &http_lines,
                 blame: blame_lines.as_deref().map(|v| v.as_slice()),
                 param_names: names_ctx.is_some().then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
