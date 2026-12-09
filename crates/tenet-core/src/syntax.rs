@@ -1,0 +1,615 @@
+//! Syntaxe par Tree-sitter : l'arbre est mis à jour à chaque modification (analyse incrémentale),
+//! et la coloration ne porte que sur les lignes demandées (celles qui sont à l'écran).
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use ropey::Rope;
+use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, TextProvider, Tree};
+
+use crate::language::Language;
+
+/// Catégories de coloration, indépendantes du thème.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Highlight {
+    Comment = 1,
+    Keyword,
+    Modifier,
+    String,
+    Escape,
+    Number,
+    Constant,
+    ConstantBuiltin,
+    Variable,
+    VariableBuiltin,
+    Parameter,
+    Property,
+    Function,
+    FunctionBuiltin,
+    Method,
+    Type,
+    TypeBuiltin,
+    Namespace,
+    Operator,
+    Punctuation,
+    Bracket,
+    Tag,
+    Attribute,
+    Decorator,
+    /// Variable PHP, `$` compris.
+    PhpVariable,
+    /// `<?php`, `?>`.
+    PhpTag,
+    /// Mot-clé SQL dans une chaîne qui contient une requête.
+    SqlKeyword,
+    /// Le reste d'une telle chaîne : noms de tables, de colonnes, alias.
+    SqlString,
+    SqlFunction,
+    SqlType,
+    /// Chaîne littérale dans la requête ('actif').
+    SqlLiteral,
+    SqlNumber,
+    /// Nom entre accents graves.
+    SqlQuoted,
+    /// Paramètre : `?`, `:nom`, `@variable`.
+    SqlParam,
+    SqlComment,
+    SqlPunct,
+}
+
+impl Highlight {
+    /// Une partie d'une requête SQL écrite dans une chaîne.
+    pub fn is_sql(self) -> bool {
+        (self as u8) >= (Highlight::SqlKeyword as u8)
+    }
+}
+
+impl Highlight {
+    const ALL: [Highlight; 36] = [
+        Self::Comment,
+        Self::Keyword,
+        Self::Modifier,
+        Self::String,
+        Self::Escape,
+        Self::Number,
+        Self::Constant,
+        Self::ConstantBuiltin,
+        Self::Variable,
+        Self::VariableBuiltin,
+        Self::Parameter,
+        Self::Property,
+        Self::Function,
+        Self::FunctionBuiltin,
+        Self::Method,
+        Self::Type,
+        Self::TypeBuiltin,
+        Self::Namespace,
+        Self::Operator,
+        Self::Punctuation,
+        Self::Bracket,
+        Self::Tag,
+        Self::Attribute,
+        Self::Decorator,
+        Self::PhpVariable,
+        Self::PhpTag,
+        Self::SqlKeyword,
+        Self::SqlString,
+        Self::SqlFunction,
+        Self::SqlType,
+        Self::SqlLiteral,
+        Self::SqlNumber,
+        Self::SqlQuoted,
+        Self::SqlParam,
+        Self::SqlComment,
+        Self::SqlPunct,
+    ];
+
+    fn from_u8(v: u8) -> Option<Self> {
+        Self::ALL.get((v as usize).wrapping_sub(1)).copied()
+    }
+
+    /// Nom de capture Tree-sitter → catégorie (le préfixe le plus long l'emporte).
+    fn from_capture(name: &str) -> Option<Self> {
+        const TABLE: &[(&str, Highlight)] = &[
+            ("comment", Highlight::Comment),
+            ("variable.php", Highlight::PhpVariable),
+            ("tag.php", Highlight::PhpTag),
+            ("keyword.modifier", Highlight::Modifier),
+            ("keyword", Highlight::Keyword),
+            ("conditional", Highlight::Keyword),
+            ("repeat", Highlight::Keyword),
+            ("include", Highlight::Keyword),
+            ("exception", Highlight::Keyword),
+            ("string.escape", Highlight::Escape),
+            ("escape", Highlight::Escape),
+            ("string", Highlight::String),
+            ("character", Highlight::String),
+            ("number", Highlight::Number),
+            ("float", Highlight::Number),
+            ("boolean", Highlight::ConstantBuiltin),
+            ("constant.builtin", Highlight::ConstantBuiltin),
+            ("constant", Highlight::Constant),
+            ("variable.builtin", Highlight::VariableBuiltin),
+            ("variable.parameter", Highlight::Parameter),
+            ("parameter", Highlight::Parameter),
+            ("variable.member", Highlight::Property),
+            ("variable", Highlight::Variable),
+            ("property", Highlight::Property),
+            ("field", Highlight::Property),
+            ("function.builtin", Highlight::FunctionBuiltin),
+            ("function.method", Highlight::Method),
+            ("method", Highlight::Method),
+            ("function.macro", Highlight::Decorator),
+            ("function", Highlight::Function),
+            ("constructor", Highlight::Type),
+            ("type.builtin", Highlight::TypeBuiltin),
+            ("type", Highlight::Type),
+            ("namespace", Highlight::Namespace),
+            ("module", Highlight::Namespace),
+            ("operator", Highlight::Operator),
+            ("punctuation.special", Highlight::Operator),
+            ("punctuation.bracket", Highlight::Bracket),
+            ("punctuation", Highlight::Punctuation),
+            ("tag.attribute", Highlight::Attribute),
+            ("tag", Highlight::Tag),
+            ("attribute", Highlight::Attribute),
+            ("label", Highlight::Constant),
+            ("embedded", Highlight::Variable),
+        ];
+        let mut best: Option<(usize, Highlight)> = None;
+        for &(prefix, hl) in TABLE {
+            let matches = name == prefix || name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'));
+            if matches && best.is_none_or(|(len, _)| prefix.len() > len) {
+                best = Some((prefix.len(), hl));
+            }
+        }
+        best.map(|(_, hl)| hl)
+    }
+}
+
+/// Grammaire, requête de coloration et requête de structure d'un langage, compilées une fois.
+pub(crate) struct LangConfig {
+    pub language: tree_sitter::Language,
+    pub highlights: Query,
+    capture_map: Vec<Option<Highlight>>,
+    pub outline: Option<Query>,
+}
+
+const PHP_OUTLINE: &str = r#"
+(class_declaration name: (name) @name) @class
+(interface_declaration name: (name) @name) @class
+(trait_declaration name: (name) @name) @class
+(enum_declaration name: (name) @name) @class
+(method_declaration name: (name) @name) @method
+(function_definition name: (name) @name) @function
+"#;
+
+const PYTHON_OUTLINE: &str = r#"
+(class_definition name: (identifier) @name) @class
+(function_definition name: (identifier) @name) @function
+"#;
+
+const JS_OUTLINE: &str = r#"
+(class_declaration name: (identifier) @name) @class
+(method_definition name: (property_identifier) @name) @method
+(function_declaration name: (identifier) @name) @function
+(generator_function_declaration name: (identifier) @name) @function
+"#;
+
+/// Complète la requête de PHP : `$this`, les paramètres, les propriétés déclarées.
+const PHP_EXTRA: &str = r#"
+((variable_name) @variable.builtin (#eq? @variable.builtin "$this"))
+(simple_parameter name: (variable_name) @variable.parameter)
+(property_element (variable_name) @property)
+"#;
+
+/// La requête de PHP, retouchée : une variable est d'une seule couleur, `$` et `$this` compris ;
+/// les balises `<?php` ont leur propre catégorie.
+fn php_highlights() -> String {
+    let q = tree_sitter_php::HIGHLIGHTS_QUERY
+        .replace("(variable_name) @variable\n", "(variable_name) @variable.php\n")
+        .replace("\"$\" @operator", "")
+        .replace("((name) @variable.builtin\n (#eq? @variable.builtin \"this\"))", "")
+        .replace("  (php_end_tag)\n] @tag", "  (php_end_tag)\n] @tag.php");
+    debug_assert!(q.contains("@variable.php") && q.contains("@tag.php"), "requête PHP inattendue");
+    q
+}
+
+/// Une chaîne qui commence par une requête SQL.
+fn sql_start() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)^[\s'"`]*(?:<<<\s*['"]?\w+['"]?\s*)?(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO|WITH|CREATE|ALTER|DROP|TRUNCATE|SHOW|EXPLAIN)\b"#).unwrap()
+    })
+}
+
+/// Le contenu d'une chaîne, sans ses guillemets ni son préfixe (f"", b'', r"""…""") ;
+/// pour un heredoc, les lignes entre `<<<NOM` et `NOM`. Positions en octets dans `text`.
+pub fn string_content(text: &str) -> (usize, usize) {
+    let b = text.as_bytes();
+    if text.starts_with("<<<") {
+        let s = text.find('\n').map_or(text.len(), |i| i + 1);
+        let e = text.rfind('\n').filter(|&e| e >= s).unwrap_or(text.len());
+        return (s, e);
+    }
+    let mut s = b.iter().take_while(|c| c.is_ascii_alphabetic()).count();
+    let Some(&q) = b.get(s).filter(|q| matches!(q, b'"' | b'\'' | b'`')) else { return (0, text.len()) };
+    let n = if b.len() >= s + 6 && b[s..s + 3] == [q, q, q] { 3 } else { 1 };
+    s += n;
+    let e = if b.len() >= s + n && b[b.len() - n..].iter().all(|&c| c == q) { b.len() - n } else { b.len() };
+    (s, e.max(s))
+}
+
+/// Une requête SQL écrite dans une chaîne du code.
+#[derive(Clone, Debug)]
+pub struct SqlString {
+    /// Le contenu de la chaîne, sans guillemets (octets).
+    pub content: Range<usize>,
+    /// Les zones interpolées (`$x`, `{$x}`, `${x}`) : à masquer avant analyse.
+    pub holes: Vec<Range<usize>>,
+    /// Une partie seulement de la requête (interpolée, concaténée, modèle sprintf).
+    pub partial: bool,
+}
+
+/// Une chaîne (texte complet, guillemets compris) qui contient une requête SQL.
+pub fn is_sql_string(text: &str) -> bool {
+    sql_start().is_match(text)
+}
+
+/// La catégorie de couleur d'un jeton SQL (None : espace).
+fn sql_highlight(kind: biodb_sql::sql::lexer::Kind) -> Option<Highlight> {
+    use biodb_sql::sql::lexer::Kind;
+    Some(match kind {
+        Kind::Space => return None,
+        Kind::Comment => Highlight::SqlComment,
+        Kind::String => Highlight::SqlLiteral,
+        Kind::QuotedIdent => Highlight::SqlQuoted,
+        Kind::Number => Highlight::SqlNumber,
+        Kind::Keyword => Highlight::SqlKeyword,
+        Kind::Type => Highlight::SqlType,
+        Kind::Function => Highlight::SqlFunction,
+        Kind::Ident => Highlight::SqlString,
+        Kind::Variable | Kind::Placeholder => Highlight::SqlParam,
+        Kind::Operator | Kind::Punct => Highlight::SqlPunct,
+    })
+}
+
+const TS_OUTLINE: &str = r#"
+(class_declaration name: (type_identifier) @name) @class
+(interface_declaration name: (type_identifier) @name) @class
+(method_definition name: (property_identifier) @name) @method
+(function_declaration name: (identifier) @name) @function
+"#;
+
+const RUST_OUTLINE: &str = r#"
+(struct_item name: (type_identifier) @name) @class
+(enum_item name: (type_identifier) @name) @class
+(trait_item name: (type_identifier) @name) @class
+(impl_item type: (type_identifier) @name) @class
+(impl_item type: (generic_type type: (type_identifier) @name)) @class
+(mod_item name: (identifier) @name) @class
+(function_item name: (identifier) @name) @function
+"#;
+
+/// Compile la grammaire d'un langage ; une requête que la version de Tree-sitter refuse rend
+/// le fichier sans couleurs plutôt que de faire tomber l'éditeur.
+fn try_build(language: tree_sitter::Language, highlights: &str, outline: &str) -> Option<LangConfig> {
+    let hq = match Query::new(&language, highlights) {
+        Ok(q) => q,
+        Err(e) => {
+            eprintln!("tenet : requête de coloration refusée ({e})");
+            return None;
+        }
+    };
+    let capture_map = hq.capture_names().iter().map(|n| Highlight::from_capture(n)).collect();
+    let outline = (!outline.is_empty()).then(|| Query::new(&language, outline).ok()).flatten();
+    Some(LangConfig { language, highlights: hq, capture_map, outline })
+}
+
+pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
+    use std::collections::HashMap as Map;
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<Map<Language, Option<&'static LangConfig>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Map::new()));
+    if let Some(c) = cache.lock().unwrap().get(&lang) {
+        return *c;
+    }
+    let js_ts = |ts: &str| format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, ts);
+    let built = match lang {
+        Language::Php => try_build(tree_sitter_php::LANGUAGE_PHP.into(), &format!("{}\n{}", php_highlights(), PHP_EXTRA), PHP_OUTLINE),
+        Language::Python => try_build(tree_sitter_python::LANGUAGE.into(), tree_sitter_python::HIGHLIGHTS_QUERY, PYTHON_OUTLINE),
+        Language::JavaScript => try_build(tree_sitter_javascript::LANGUAGE.into(), tree_sitter_javascript::HIGHLIGHT_QUERY, JS_OUTLINE),
+        Language::TypeScript => try_build(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), &js_ts(tree_sitter_typescript::HIGHLIGHTS_QUERY), TS_OUTLINE)
+            .or_else(|| try_build(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), tree_sitter_typescript::HIGHLIGHTS_QUERY, TS_OUTLINE)),
+        Language::Tsx => try_build(tree_sitter_typescript::LANGUAGE_TSX.into(), &js_ts(tree_sitter_typescript::HIGHLIGHTS_QUERY), TS_OUTLINE)
+            .or_else(|| try_build(tree_sitter_typescript::LANGUAGE_TSX.into(), tree_sitter_typescript::HIGHLIGHTS_QUERY, TS_OUTLINE)),
+        Language::Css => try_build(tree_sitter_css::LANGUAGE.into(), tree_sitter_css::HIGHLIGHTS_QUERY, ""),
+        Language::Html => try_build(tree_sitter_html::LANGUAGE.into(), tree_sitter_html::HIGHLIGHTS_QUERY, ""),
+        Language::Rust => try_build(tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY, RUST_OUTLINE),
+        Language::Bash => try_build(tree_sitter_bash::LANGUAGE.into(), tree_sitter_bash::HIGHLIGHT_QUERY, ""),
+        Language::Json => try_build(tree_sitter_json::LANGUAGE.into(), tree_sitter_json::HIGHLIGHTS_QUERY, ""),
+        Language::Yaml => try_build(tree_sitter_yaml::LANGUAGE.into(), tree_sitter_yaml::HIGHLIGHTS_QUERY, ""),
+        Language::Toml => try_build(tree_sitter_toml_ng::LANGUAGE.into(), tree_sitter_toml_ng::HIGHLIGHTS_QUERY, ""),
+        Language::Sql => try_build(tree_sitter_sequel::LANGUAGE.into(), tree_sitter_sequel::HIGHLIGHTS_QUERY, ""),
+        Language::Xml => try_build(tree_sitter_xml::LANGUAGE_XML.into(), tree_sitter_xml::XML_HIGHLIGHT_QUERY, ""),
+        Language::Ini => try_build(tree_sitter_ini::LANGUAGE.into(), tree_sitter_ini::HIGHLIGHTS_QUERY, ""),
+        Language::Properties => try_build(tree_sitter_properties::LANGUAGE.into(), tree_sitter_properties::HIGHLIGHTS_QUERY, ""),
+        Language::Nginx => try_build(tree_sitter_nginx::LANGUAGE.into(), include_str!("../queries/nginx.scm"), ""),
+        Language::Pascal => try_build(tree_sitter_pascal::LANGUAGE.into(), include_str!("../queries/pascal.scm"), ""),
+        Language::Lua => try_build(tree_sitter_lua::LANGUAGE.into(), tree_sitter_lua::HIGHLIGHTS_QUERY, ""),
+        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Plain => None,
+    };
+    let leaked: Option<&'static LangConfig> = built.map(|c| &*Box::leak(Box::new(c)));
+    cache.lock().unwrap().insert(lang, leaked);
+    leaked
+}
+
+/// La grammaire Tree-sitter d'un langage.
+pub fn ts_language(lang: Language) -> Option<tree_sitter::Language> {
+    config(lang).map(|c| c.language.clone())
+}
+
+/// Fournit à Tree-sitter le texte d'un nœud, morceau par morceau, sans recopier le document.
+pub(crate) struct RopeText<'a>(pub &'a Rope);
+
+pub(crate) struct Chunks<'a>(ropey::iter::Chunks<'a>);
+
+impl<'a> Iterator for Chunks<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(str::as_bytes)
+    }
+}
+
+impl<'a> TextProvider<&'a [u8]> for RopeText<'a> {
+    type I = Chunks<'a>;
+    fn text(&mut self, node: Node) -> Self::I {
+        let r = node.byte_range();
+        let end = r.end.min(self.0.len_bytes());
+        Chunks(self.0.byte_slice(r.start.min(end)..end).chunks())
+    }
+}
+
+pub struct Syntax {
+    parser: Parser,
+    tree: Option<Tree>,
+    pub(crate) config: &'static LangConfig,
+}
+
+impl Syntax {
+    pub fn new(lang: Language, rope: &Rope) -> Option<Self> {
+        let config = config(lang)?;
+        let mut parser = Parser::new();
+        parser.set_language(&config.language).ok()?;
+        let mut syntax = Self { parser, tree: None, config };
+        syntax.reparse(rope);
+        Some(syntax)
+    }
+
+    pub fn tree(&self) -> Option<&Tree> {
+        self.tree.as_ref()
+    }
+
+    pub fn edit(&mut self, edit: &InputEdit) {
+        if let Some(tree) = &mut self.tree {
+            tree.edit(edit);
+        }
+    }
+
+    /// Analyse incrémentale : seules les zones touchées par les `edit` sont réanalysées.
+    pub fn reparse(&mut self, rope: &Rope) {
+        let len = rope.len_bytes();
+        let mut read = |byte: usize, _: Point| -> &[u8] {
+            if byte >= len {
+                return &[];
+            }
+            let (chunk, start, _, _) = rope.chunk_at_byte(byte);
+            &chunk.as_bytes()[byte - start..]
+        };
+        self.tree = self.parser.parse_with_options(&mut read, self.tree.as_ref(), None);
+    }
+
+    /// Les requêtes SQL écrites dans des chaînes du fichier : le contenu de chaque chaîne
+    /// (sans guillemets), en octets, et pour chacun les zones qui n'en font pas partie
+    /// (variables interpolées, `{$x}`), à masquer avant analyse.
+    pub fn sql_strings(&self, rope: &Rope) -> Vec<SqlString> {
+        let Some(tree) = &self.tree else { return Vec::new() };
+        let mut cursor = QueryCursor::new();
+        let mut out: Vec<SqlString> = Vec::new();
+        let mut last_end = 0;
+        let mut captures = cursor.captures(&self.config.highlights, tree.root_node(), RopeText(rope));
+        while let Some((m, index)) = captures.next() {
+            let cap = m.captures()[*index];
+            let r = cap.node.byte_range();
+            if self.config.capture_map[cap.index as usize] != Some(Highlight::String) || r.len() >= 64 * 1024 || (r.start < last_end && !out.is_empty()) {
+                continue;
+            }
+            last_end = r.end;
+            let text = rope.byte_slice(r.clone()).to_string();
+            if !sql_start().is_match(&text) {
+                continue;
+            }
+            let (ca, cb) = string_content(&text);
+            // Les enfants nommés qui ne sont pas du texte : interpolations.
+            let mut holes = Vec::new();
+            let mut walk = cap.node.walk();
+            for child in cap.node.named_children(&mut walk) {
+                let kind = child.kind();
+                let text_like = |k: &str| k.contains("content") || k.contains("escape") || k == "string_value" || k.ends_with("_start") || k.ends_with("_end");
+                if kind.ends_with("_body") {
+                    let mut w2 = child.walk();
+                    for c in child.named_children(&mut w2) {
+                        if !text_like(c.kind()) {
+                            holes.push(c.byte_range());
+                        }
+                    }
+                } else if !text_like(kind) {
+                    holes.push(child.byte_range());
+                }
+            }
+            // Requête incomplète : interpolée, concaténée (`"… WHERE " . $cond`, `$sql .= …`),
+            // ou modèle de sprintf : ce qui manque est ailleurs.
+            let parent = cap.node.parent().map_or("", |p| p.kind());
+            let partial = !holes.is_empty()
+                || parent.contains("binary")
+                || parent.contains("augmented")
+                || parent.contains("concatenated")
+                || parent.contains("compound")
+                || ["%s", "%d", "%1$"].iter().any(|m| text.contains(m));
+            out.push(SqlString { content: r.start + ca..r.start + cb, holes, partial });
+        }
+        out
+    }
+
+    /// Coloration des lignes `lines` : pour chaque ligne, des tranches (début, fin en caractères
+    /// dans la ligne, catégorie), triées et sans chevauchement.
+    pub fn highlight_lines(&self, rope: &Rope, lines: Range<usize>) -> Vec<Vec<(usize, usize, Highlight)>> {
+        let lines = lines.start.min(rope.len_lines())..lines.end.min(rope.len_lines());
+        let mut out = vec![Vec::new(); lines.len()];
+        let Some(tree) = &self.tree else { return out };
+        if lines.is_empty() {
+            return out;
+        }
+        let start_byte = rope.line_to_byte(lines.start);
+        let end_byte = if lines.end >= rope.len_lines() { rope.len_bytes() } else { rope.line_to_byte(lines.end) };
+        // Une catégorie par octet de la zone, peinte capture par capture : la plus interne gagne,
+        // et pour un même nœud, le premier motif de la requête (convention de Tree-sitter).
+        let mut paint = vec![0u8; end_byte - start_byte];
+        let mut owner: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(start_byte..end_byte);
+        let mut sql_strings: Vec<(usize, usize)> = Vec::new();
+        let mut captures = cursor.captures(&self.config.highlights, tree.root_node(), RopeText(rope));
+        while let Some((m, index)) = captures.next() {
+            let cap = m.captures()[*index];
+            let Some(hl) = self.config.capture_map[cap.index as usize] else {
+                continue;
+            };
+            let r = cap.node.byte_range();
+            if hl == Highlight::String && r.len() < 64 * 1024 && sql_strings.last().is_none_or(|l: &(usize, usize)| r.start >= l.1) {
+                sql_strings.push((r.start, r.end));
+            }
+            let key = (r.start, r.end);
+            if let Some(&pattern) = owner.get(&key)
+                && pattern < m.pattern_index
+            {
+                continue;
+            }
+            owner.insert(key, m.pattern_index);
+            let (a, b) = (r.start.max(start_byte), r.end.min(end_byte));
+            if a < b {
+                paint[a - start_byte..b - start_byte].fill(hl as u8);
+            }
+        }
+        // SQL dans les chaînes : les mots-clés des chaînes qui commencent par une requête, là où
+        // rien d'autre n'est coloré (les variables interpolées gardent leur couleur).
+        let string = Highlight::String as u8;
+        for (a, b) in sql_strings {
+            let text = rope.byte_slice(a..b).to_string();
+            if !sql_start().is_match(&text) {
+                continue;
+            }
+            // Toute la chaîne est du SQL : ce qui est encore « chaîne » le devient.
+            let (sa, sb) = (a.max(start_byte), b.min(end_byte));
+            if sa < sb {
+                for v in &mut paint[sa - start_byte..sb - start_byte] {
+                    if *v == string {
+                        *v = Highlight::SqlString as u8;
+                    }
+                }
+            }
+            // Les jetons du lexer de biodb, là où la chaîne n'a pas d'autre couleur (variables
+            // interpolées, séquences d'échappement).
+            let sql_string = Highlight::SqlString as u8;
+            let (ca, cb) = string_content(&text);
+            biodb_sql::sql::lexer::scan(&text[ca..cb], |tok| {
+                let Some(hl) = sql_highlight(tok.kind) else { return };
+                let (ka, kb) = ((a + ca + tok.start).max(start_byte), (a + ca + tok.end).min(end_byte));
+                if ka < kb {
+                    for v in &mut paint[ka - start_byte..kb - start_byte] {
+                        if *v == sql_string {
+                            *v = hl as u8;
+                        }
+                    }
+                }
+            });
+        }
+        // Octets → tranches en caractères, ligne par ligne.
+        for (i, line_idx) in lines.clone().enumerate() {
+            let line = rope.line(line_idx);
+            let base = rope.line_to_byte(line_idx) - start_byte;
+            let spans = &mut out[i];
+            let (mut byte, mut col) = (0usize, 0usize);
+            let mut current: Option<(usize, u8)> = None;
+            for ch in line.chars() {
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                let v = paint.get(base + byte).copied().unwrap_or(0);
+                match current {
+                    Some((_, cv)) if cv == v => {}
+                    _ => {
+                        if let Some((s, cv)) = current
+                            && let Some(hl) = Highlight::from_u8(cv)
+                        {
+                            spans.push((s, col, hl));
+                        }
+                        current = Some((col, v));
+                    }
+                }
+                byte += ch.len_utf8();
+                col += 1;
+            }
+            if let Some((s, cv)) = current
+                && let Some(hl) = Highlight::from_u8(cv)
+            {
+                spans.push((s, col, hl));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Document;
+
+    #[test]
+    fn every_grammar_loads_and_colors() {
+        let samples: &[(Language, &str)] = &[
+            (Language::Php, "<?php $a = 1;"),
+            (Language::Python, "def f(): return 1"),
+            (Language::JavaScript, "const a = `x ${b}`;"),
+            (Language::TypeScript, "interface A { b: string }"),
+            (Language::Tsx, "const a = <div>{b}</div>;"),
+            (Language::Css, "a { color: red; }"),
+            (Language::Html, "<p class=\"a\">x</p>"),
+            (Language::Rust, "fn main() { let a = 1; }"),
+            (Language::Bash, "echo \"$HOME\" # c"),
+            (Language::Json, "{\"a\": 1}"),
+            (Language::Yaml, "a: 1 # c"),
+            (Language::Toml, "[a]\nb = 1"),
+            (Language::Sql, "SELECT a FROM b WHERE c = 1;"),
+            (Language::Xml, "<a b=\"c\">d</a>"),
+            (Language::Ini, "[s]\nk = v"),
+            (Language::Properties, "a.b = c"),
+            (Language::Nginx, "server { listen 80; }"),
+            (Language::Pascal, "program a; begin end."),
+            (Language::Lua, "local a = 1 -- c"),
+        ];
+        for (lang, text) in samples {
+            assert!(config(*lang).is_some(), "grammaire de {lang:?}");
+            let d = Document::new(text, *lang);
+            let hl = d.highlight_lines(0..d.len_lines());
+            assert!(hl.iter().any(|l| !l.is_empty()), "aucune couleur pour {lang:?}");
+        }
+    }
+}
+
+/// La grammaire PHP (pour analyser un fichier hors document, sur un autre fil).
+pub fn php_language() -> tree_sitter::Language {
+    tree_sitter_php::LANGUAGE_PHP.into()
+}

@@ -1,0 +1,375 @@
+//! Recherche de fichiers et de texte dans le projet, en arrière-plan, avec les bibliothèques de
+//! fd et de ripgrep (`ignore`, `grep-searcher`) appelées directement : le même moteur, sans
+//! lancer de processus, sur toutes les plateformes. Les résultats arrivent au fil de l'eau ;
+//! l'interface n'est redessinée qu'à leur arrivée, au plus 20 fois par seconde.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use grep_matcher::Matcher;
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
+use ignore::{WalkBuilder, WalkState};
+
+use crate::settings::Settings;
+
+const REPAINT_EVERY: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+pub struct Shared<T> {
+    pub items: Vec<T>,
+    pub done: bool,
+    pub error: Option<String>,
+    /// Durée de la recherche, figée à la fin.
+    pub took: Option<std::time::Duration>,
+}
+
+pub struct Job<T> {
+    pub shared: Arc<Mutex<Shared<T>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Ce que les fils d'une recherche partagent : où verser, quand redessiner, quand s'arrêter.
+struct Out<T> {
+    shared: Arc<Mutex<Shared<T>>>,
+    cancel: Arc<AtomicBool>,
+    ctx: egui::Context,
+    started: Instant,
+    /// Dernier redessin, en ms depuis `started`.
+    last_repaint: AtomicUsize,
+    count: AtomicUsize,
+    limit: usize,
+}
+
+impl<T> Out<T> {
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn flush(&self, batch: &mut Vec<T>) {
+        if batch.is_empty() {
+            return;
+        }
+        let n = batch.len();
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.items.append(batch);
+            s.items.truncate(self.limit);
+        }
+        if self.count.fetch_add(n, Ordering::Relaxed) + n >= self.limit {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        let now = self.started.elapsed().as_millis() as usize;
+        let last = self.last_repaint.load(Ordering::Relaxed);
+        if now >= last + REPAINT_EVERY.as_millis() as usize && self.last_repaint.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn finish(&self) {
+        let mut s = self.shared.lock().unwrap();
+        s.done = true;
+        s.took = Some(self.started.elapsed());
+        drop(s);
+        self.ctx.request_repaint();
+    }
+}
+
+/// Un lot de résultats propre à un fil, versé quand il est plein et quand le fil s'arrête.
+struct Batch<T> {
+    out: Arc<Out<T>>,
+    items: Vec<T>,
+}
+
+impl<T> Drop for Batch<T> {
+    fn drop(&mut self) {
+        self.out.flush(&mut self.items);
+    }
+}
+
+fn job<T: Send + 'static>(ctx: &egui::Context, limit: usize, work: impl FnOnce(Arc<Out<T>>) + Send + 'static) -> Job<T> {
+    let shared = Arc::new(Mutex::new(Shared { items: Vec::new(), done: false, error: None, took: None }));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let out = Arc::new(Out { shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone(), started, last_repaint: AtomicUsize::new(0), count: AtomicUsize::new(0), limit });
+    std::thread::Builder::new()
+        .name("tenet-search".into())
+        .spawn(move || {
+            work(out.clone());
+            out.finish();
+        })
+        .expect("fil de recherche");
+    Job { shared, cancel }
+}
+
+/// Le parcours du projet : fichiers cachés compris, règles .gitignore suivies ou non selon les
+/// réglages, dossiers exclus par nom.
+fn walker(root: &Path, settings: &Settings) -> WalkBuilder {
+    walker_without(root, settings, Vec::new())
+}
+
+/// Le parcours, sans les dossiers exclus du projet (`skip`, chemins absolus).
+fn walker_without(root: &Path, settings: &Settings, skip: Vec<PathBuf>) -> WalkBuilder {
+    let respect = !settings.search_ignored;
+    let exclude: Vec<String> = settings.search_exclude.clone();
+    let mut w = WalkBuilder::new(root);
+    w.hidden(false).ignore(respect).git_ignore(respect).git_exclude(respect).git_global(respect).parents(respect).require_git(false);
+    w.filter_entry(move |e| e.file_name().to_str().is_none_or(|n| !exclude.iter().any(|x| x == n)) && !skip.iter().any(|d| e.path() == d));
+    w.threads(std::thread::available_parallelism().map_or(4, |n| n.get()).min(12));
+    w
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
+}
+
+/// Tous les fichiers du projet, chemins relatifs à la racine.
+pub fn list_files(ctx: &egui::Context, root: &Path, settings: &Settings) -> Job<String> {
+    let (root, w) = (root.to_path_buf(), walker(root, settings));
+    job(ctx, 400_000, move |out| {
+        w.build_parallel().run(|| {
+            let root = root.clone();
+            let mut batch = Batch { out: out.clone(), items: Vec::with_capacity(256) };
+            Box::new(move |entry| {
+                if batch.out.stopped() {
+                    return WalkState::Quit;
+                }
+                if let Ok(e) = entry
+                    && e.file_type().is_some_and(|t| t.is_file())
+                {
+                    batch.items.push(relative(&root, e.path()));
+                    if batch.items.len() >= 256 {
+                        batch.out.flush(&mut batch.items);
+                    }
+                }
+                WalkState::Continue
+            })
+        });
+    })
+}
+
+/// Les fichiers du projet d'extensions données (indexation), en une fois.
+pub fn code_files(root: &Path, settings: &Settings, extensions: &[&str]) -> Vec<PathBuf> {
+    /// Verse le reste de son lot à la fin du fil.
+    struct Local<'a>(&'a Mutex<Vec<PathBuf>>, Vec<PathBuf>);
+    impl Drop for Local<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().append(&mut self.1);
+        }
+    }
+    let found = Mutex::new(Vec::new());
+    walker(root, settings).build_parallel().run(|| {
+        let mut local = Local(&found, Vec::new());
+        Box::new(move |entry| {
+            if let Ok(e) = entry
+                && e.file_type().is_some_and(|t| t.is_file())
+                && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| extensions.iter().any(|w| x.eq_ignore_ascii_case(w)))
+            {
+                local.1.push(e.into_path());
+                if local.1.len() >= 256 {
+                    local.0.lock().unwrap().append(&mut local.1);
+                }
+            }
+            WalkState::Continue
+        })
+    });
+    found.into_inner().unwrap()
+}
+
+/// Les dépôts git sous un dossier (projets proposés par « Ouvrir un projet »).
+pub fn find_repos(ctx: &egui::Context, base: &Path) -> Job<String> {
+    let base = base.to_path_buf();
+    job(ctx, 5000, move |out| {
+        let mut w = WalkBuilder::new(&base);
+        w.standard_filters(false)
+            .max_depth(Some(4))
+            .filter_entry(|e| e.file_type().is_some_and(|t| t.is_dir()) && !matches!(e.file_name().to_str(), Some(".git" | "node_modules" | "vendor" | "target" | ".venv" | "__pycache__")));
+        let mut batch = Vec::new();
+        for e in w.build().flatten() {
+            if out.stopped() {
+                break;
+            }
+            if e.depth() > 0 && e.path().join(".git").exists() {
+                batch.push(e.path().to_string_lossy().into_owned());
+                out.flush(&mut batch);
+            }
+        }
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+    pub text: String,
+    /// Toutes les occurrences de la ligne, en colonnes (caractères).
+    pub ranges: Vec<(usize, usize)>,
+}
+
+/// Recherche de texte dans le projet : chaîne exacte, casse « intelligente » (sensible dès
+/// qu'il y a une majuscule), comme Ctrl-Maj-F dans IntelliJ.
+/// `exact` : sensible à la casse (pour remplacer : on remplace exactement ce qu'on a trouvé).
+/// `word` : mot entier, casse respectée (usages, renommage) ; `scope` : un seul fichier ou
+/// dossier du projet au lieu de tout le projet.
+/// `excluded` : dossiers exclus du projet (sauf celui où l'on cherche, ou qui le contient).
+pub fn grep(ctx: &egui::Context, root: &Path, query: &str, exact: bool, word: bool, scope: Option<&Path>, settings: &Settings, excluded: &[PathBuf]) -> Job<Hit> {
+    let insensitive = !exact && !word && !query.chars().any(char::is_uppercase);
+    let matcher = RegexMatcherBuilder::new().case_insensitive(insensitive).fixed_strings(true).word(word).build(query);
+    let skip: Vec<PathBuf> = excluded.iter().filter(|d| !scope.is_some_and(|s| s.starts_with(d))).cloned().collect();
+    let (root, w) = (root.to_path_buf(), walker_without(scope.unwrap_or(root), settings, skip));
+    job(ctx, 20_000, move |out| {
+        let matcher = match matcher {
+            Ok(m) => m,
+            Err(e) => {
+                out.shared.lock().unwrap().error = Some(e.to_string());
+                return;
+            }
+        };
+        w.build_parallel().run(|| {
+            let (out, root, matcher) = (out.clone(), root.clone(), matcher.clone());
+            let mut searcher = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(0)).build();
+            Box::new(move |entry| {
+                if out.stopped() {
+                    return WalkState::Quit;
+                }
+                let Ok(e) = entry else {
+                    return WalkState::Continue;
+                };
+                if !e.file_type().is_some_and(|t| t.is_file()) {
+                    return WalkState::Continue;
+                }
+                let rel = PathBuf::from(relative(&root, e.path()));
+                let mut hits = Vec::new();
+                let _ = searcher.search_path(
+                    &matcher,
+                    e.path(),
+                    UTF8(|lnum, line| {
+                        let line = line.trim_end_matches(['\n', '\r']);
+                        let mut ranges = Vec::new();
+                        let _ = matcher.find_iter(line.as_bytes(), |m| {
+                            let a = line[..m.start()].chars().count();
+                            ranges.push((a, a + line[m.start()..m.end()].chars().count()));
+                            ranges.len() < 64
+                        });
+                        let col = ranges.first().map_or(0, |r| r.0);
+                        let text: String = line.chars().take(400).collect();
+                        hits.push(Hit { path: rel.clone(), line: lnum.saturating_sub(1) as usize, col, text, ranges });
+                        Ok(hits.len() < 2000)
+                    }),
+                );
+                out.flush(&mut hits);
+                WalkState::Continue
+            })
+        });
+        // Résultats dans l'ordre des fichiers, comme ceux de rg trié.
+        let mut s = out.shared.lock().unwrap();
+        s.items.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    })
+}
+
+/// Correspondance floue (lettres dans l'ordre) ; le nom du fichier compte plus que le dossier.
+pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let lower = path.to_lowercase();
+    let name_start = lower.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let mut score: i64 = 0;
+    let mut from = 0;
+    let mut prev: Option<usize> = None;
+    for q in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let found = lower[from..].find(q)? + from;
+        score += if found >= name_start { 10 } else { 2 };
+        if prev == Some(found.wrapping_sub(1)) {
+            score += 8;
+        }
+        if found == name_start || lower[..found].ends_with(['/', '\\', '_', '-', '.']) {
+            score += 6;
+        }
+        prev = Some(found);
+        from = found + q.len_utf8();
+    }
+    Some(score * 10 - path.len() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait<T>(job: &Job<T>) -> usize {
+        while !job.shared.lock().unwrap().done {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        job.shared.lock().unwrap().items.len()
+    }
+
+    #[test]
+    fn lists_and_greps_this_crate() {
+        let ctx = egui::Context::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let settings = Settings::default();
+        let files = list_files(&ctx, root, &settings);
+        assert!(wait(&files) > 5);
+        assert!(files.shared.lock().unwrap().items.iter().any(|f| f == "src/search.rs" || f == "src\\\\search.rs"));
+        let hits = grep(&ctx, root, "lists_and_greps_this_crate", true, false, None, &settings, &[]);
+        assert!(wait(&hits) >= 1);
+        // Le dossier src exclu : plus rien, sauf si l'on cherche dedans.
+        let src = root.join("src");
+        assert_eq!(wait(&grep(&ctx, root, "lists_and_greps_this_crate", true, false, None, &settings, std::slice::from_ref(&src))), 0);
+        assert!(wait(&grep(&ctx, root, "lists_and_greps_this_crate", true, false, Some(&src), &settings, std::slice::from_ref(&src))) >= 1);
+    }
+
+    /// Temps sur un vrai projet : `TENET_BENCH=~/Work/crmchelly cargo test -- --ignored --nocapture bench`
+    #[test]
+    #[ignore]
+    fn bench_walk_and_grep() {
+        let Some(root) = std::env::var_os("TENET_BENCH").map(PathBuf::from) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        for _ in 0..3 {
+            let t = Instant::now();
+            let n = wait(&list_files(&ctx, &root, &settings));
+            let walk = t.elapsed();
+            let t = Instant::now();
+            let h = wait(&grep(&ctx, &root, "function", false, false, None, &settings, &[]));
+            if let Some(dump) = std::env::var_os("TENET_DUMP") {
+                let job = list_files(&ctx, &root, &settings);
+                wait(&job);
+                let mut v = job.shared.lock().unwrap().items.clone();
+                v.sort();
+                std::fs::write(dump, v.join("\n") + "\n").unwrap();
+            }
+            eprintln!("fichiers {n} en {walk:?} ; « function » {h} en {:?}", t.elapsed());
+        }
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+
+    #[test]
+    fn whole_word_search() {
+        let ctx = egui::Context::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let settings = Settings::default();
+        let job = grep(&ctx, root, "word_tests", true, true, Some(&root.join("src/search.rs")), &settings, &[]);
+        while !job.shared.lock().unwrap().done {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let s = job.shared.lock().unwrap();
+        // « mod word_tests » seulement : pas « word_tests_x » ni d'autres fichiers.
+        assert!(!s.items.is_empty() && s.items.iter().all(|h| h.path.ends_with("search.rs")));
+    }
+}

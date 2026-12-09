@@ -1,0 +1,118 @@
+//! Coloration ligne par ligne, par motifs, pour les fichiers sans grammaire Tree-sitter à jour :
+//! Dockerfile, fichiers de configuration génériques (`key value`, .htaccess, redis.conf…) et
+//! Markdown. Une ligne coûte quelques expressions régulières : rien à analyser d'avance.
+
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use crate::language::Language;
+use crate::syntax::Highlight;
+
+struct Rule {
+    re: Regex,
+    /// Groupe de capture colorié (0 : tout le motif).
+    group: usize,
+    hl: Highlight,
+}
+
+fn rules(lang: Language) -> &'static [Rule] {
+    fn r(pat: &str, group: usize, hl: Highlight) -> Rule {
+        Rule { re: Regex::new(pat).expect("motif de coloration"), group, hl }
+    }
+    static DOCKER: OnceLock<Vec<Rule>> = OnceLock::new();
+    static CONF: OnceLock<Vec<Rule>> = OnceLock::new();
+    static MD: OnceLock<Vec<Rule>> = OnceLock::new();
+    match lang {
+        Language::Dockerfile => DOCKER.get_or_init(|| {
+            vec![
+                r(r"(?i)^\s*(FROM|RUN|CMD|LABEL|MAINTAINER|EXPOSE|ENV|ADD|COPY|ENTRYPOINT|VOLUME|USER|WORKDIR|ARG|ONBUILD|STOPSIGNAL|HEALTHCHECK|SHELL)\b", 1, Highlight::Keyword),
+                r(r"(?i)\s(AS)\s+\S+\s*$", 1, Highlight::Keyword),
+                r(r"\s(--[\w-]+)(=\S*)?", 1, Highlight::Attribute),
+                r(r"\b(apt-get|apk|pip|composer|npm|docker-php-ext-install|docker-php-ext-configure|pecl|curl|wget|chmod|chown|mkdir|rm|cp|mv|ln|echo|cd|sed|tar)\b", 1, Highlight::FunctionBuiltin),
+                r(r"&&|\|\||\\$|\|", 0, Highlight::Operator),
+                r(r"\b\d+(\.\d+)*\b", 0, Highlight::Number),
+                r(r#""(?:[^"\\]|\\.)*"|'[^']*'"#, 0, Highlight::String),
+                r(r"\$\{?\w+\}?", 0, Highlight::PhpVariable),
+                r(r"^\s*#.*$", 0, Highlight::Comment),
+            ]
+        }),
+        Language::Conf => CONF.get_or_init(|| {
+            vec![
+                r(r"^\s*(<\/?)(\w+)", 2, Highlight::Tag),
+                r(r"^\s*([A-Za-z_][\w.\-]*)", 1, Highlight::Property),
+                r(r"^\s*\[[^\]]*\]", 0, Highlight::Type),
+                r(r"\b(on|off|yes|no|true|false|none|all)\b", 1, Highlight::ConstantBuiltin),
+                r(r"\b\d+(\.\d+)?[kKmMgGsSh%]?\b", 0, Highlight::Number),
+                r(r"[=:]", 0, Highlight::Operator),
+                r(r#""(?:[^"\\]|\\.)*"|'[^']*'"#, 0, Highlight::String),
+                r(r"[%$]\{?[\w:]+\}?", 0, Highlight::PhpVariable),
+                r(r"^\s*[#;].*$|\s#\s.*$", 0, Highlight::Comment),
+            ]
+        }),
+        Language::Markdown => MD.get_or_init(|| {
+            vec![
+                r(r"^\s*([-*+]|\d+\.)\s", 1, Highlight::Operator),
+                r(r"\*\*[^*]+\*\*|__[^_]+__", 0, Highlight::Constant),
+                r(r"(?:^|[^*])(\*[^*\s][^*]*\*)", 1, Highlight::Modifier),
+                r(r"\[[^\]]*\]", 0, Highlight::Function),
+                r(r"\]\(([^)]*)\)", 1, Highlight::String),
+                r(r"`[^`]+`", 0, Highlight::String),
+                r(r"^\s*>.*$", 0, Highlight::Comment),
+                r(r"^\s*```.*$", 0, Highlight::Escape),
+                r(r"^\s*#{1,6}\s.*$", 0, Highlight::Keyword),
+            ]
+        }),
+        _ => &[],
+    }
+}
+
+/// Les tranches (début, fin en caractères, catégorie) d'une ligne ; la dernière règle qui
+/// couvre un caractère l'emporte (les commentaires et les chaînes sont donc à la fin).
+pub fn highlight_line(lang: Language, line: &str) -> Vec<(usize, usize, Highlight)> {
+    let rules = rules(lang);
+    if rules.is_empty() || line.is_empty() || line.len() > 4000 {
+        return Vec::new();
+    }
+    let mut paint: Vec<Option<Highlight>> = vec![None; line.len()];
+    for rule in rules {
+        for caps in rule.re.captures_iter(line) {
+            if let Some(m) = caps.get(rule.group) {
+                paint[m.start()..m.end()].fill(Some(rule.hl));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut current: Option<(usize, Highlight)> = None;
+    let mut col = 0;
+    for (byte, _) in line.char_indices() {
+        let v = paint[byte];
+        if current.map(|c| Some(c.1)) != Some(v) {
+            if let Some((s, hl)) = current.take() {
+                out.push((s, col, hl));
+            }
+            current = v.map(|hl| (col, hl));
+        }
+        col += 1;
+    }
+    if let Some((s, hl)) = current {
+        out.push((s, col, hl));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dockerfile_and_conf_lines() {
+        let d = highlight_line(Language::Dockerfile, "RUN apt-get install -y curl && echo \"$HOME\"");
+        assert_eq!(d[0], (0, 3, Highlight::Keyword));
+        assert!(d.iter().any(|s| s.2 == Highlight::String));
+        let c = highlight_line(Language::Conf, "maxmemory 256mb # limite");
+        assert_eq!(c[0], (0, 9, Highlight::Property));
+        assert_eq!(c.last().unwrap().2, Highlight::Comment);
+        assert_eq!(highlight_line(Language::Markdown, "## Titre"), vec![(0, 8, Highlight::Keyword)]);
+    }
+}

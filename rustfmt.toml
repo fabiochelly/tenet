@@ -1,0 +1,4 @@
+# Lignes longues, comme le reste des projets (biomerge, csvfab).
+edition = "2024"
+max_width = 200
+use_small_heuristics = "Max"

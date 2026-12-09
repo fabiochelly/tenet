@@ -1,0 +1,206 @@
+//! Aide contextuelle de settings.json : pour chaque clé, sa description (tirée des commentaires
+//! de `Settings`, une seule source), son type, sa valeur par défaut et ses valeurs possibles ;
+//! et la vérification du fichier (clé inconnue, mauvais type, valeur hors liste).
+
+use std::sync::OnceLock;
+
+use serde_json::Value;
+
+use crate::editor::{Diagnostic, Severity};
+use crate::i18n::{t, tr};
+use crate::settings::Settings;
+
+#[derive(Clone, Debug)]
+pub struct KeyDoc {
+    pub key: String,
+    pub doc: String,
+    pub default: Value,
+    /// Valeurs permises (texte entre « »), vide : libre.
+    pub values: Vec<String>,
+    /// Peut valoir null (Option).
+    pub nullable: bool,
+}
+
+impl KeyDoc {
+    pub fn type_name(&self) -> &'static str {
+        match &self.default {
+            Value::Bool(_) => t("booléen"),
+            Value::Number(n) if n.is_f64() => t("nombre"),
+            Value::Number(_) => t("entier"),
+            Value::String(_) => t("texte"),
+            Value::Array(_) => t("liste"),
+            Value::Object(_) => t("objet"),
+            Value::Null => t("texte ou null"),
+        }
+    }
+}
+
+/// Les clés, dans l'ordre de la structure.
+pub fn keys() -> &'static [KeyDoc] {
+    static KEYS: OnceLock<Vec<KeyDoc>> = OnceLock::new();
+    KEYS.get_or_init(|| parse(include_str!("settings.rs")))
+}
+
+fn parse(src: &str) -> Vec<KeyDoc> {
+    let defaults = serde_json::to_value(Settings::default()).unwrap_or(Value::Null);
+    let start = src.find("pub struct Settings {").unwrap_or(0);
+    let body = &src[start..];
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    let mut out = Vec::new();
+    let mut doc: Vec<String> = Vec::new();
+    let mut last_doc = String::new();
+    let mut fresh = false;
+    for line in body.lines().skip(1) {
+        let l = line.trim();
+        if let Some(d) = l.strip_prefix("///") {
+            if !fresh {
+                doc.clear();
+                fresh = true;
+            }
+            doc.push(d.trim().to_string());
+        } else if let Some(rest) = l.strip_prefix("pub ") {
+            let Some((name, ty)) = rest.split_once(':') else { continue };
+            if fresh {
+                last_doc = doc.join(" ");
+                fresh = false;
+            }
+            let values = quoted(&last_doc);
+            let default = defaults.get(name.trim()).cloned().unwrap_or(Value::Null);
+            // Les valeurs « » ne valent liste que pour un texte.
+            let values = if default.is_string() { values } else { Vec::new() };
+            out.push(KeyDoc { key: name.trim().to_string(), doc: last_doc.clone(), default, values, nullable: ty.trim().starts_with("Option<") });
+        }
+    }
+    out
+}
+
+/// Les « valeurs » citées dans une description.
+fn quoted(doc: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut rest = doc;
+    while let Some(a) = rest.find('«') {
+        let after = &rest[a + '«'.len_utf8()..];
+        let Some(b) = after.find('»') else { break };
+        let w = after[..b].trim();
+        if !w.is_empty() && !w.contains(' ') {
+            v.push(w.to_string());
+        }
+        rest = &after[b..];
+    }
+    v
+}
+
+pub fn get(key: &str) -> Option<&'static KeyDoc> {
+    keys().iter().find(|k| k.key == key)
+}
+
+/// La clé de premier niveau écrite sur cette ligne (`  "clé": …`).
+pub fn key_on_line(line: &str) -> Option<String> {
+    let l = line.trim_start();
+    let indent = line.len() - l.len();
+    let rest = l.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let after = rest[end + 1..].trim_start();
+    (after.starts_with(':') && indent <= 4).then(|| rest[..end].to_string())
+}
+
+/// Où est la valeur sur la ligne de la clé : de après « : » jusqu'à la virgule finale.
+pub fn value_span(line: &str) -> Option<(usize, usize)> {
+    let colon = line.find("\":")? + 2;
+    let start = colon + (line[colon..].len() - line[colon..].trim_start().len());
+    let trimmed = line.trim_end();
+    let end = if trimmed.ends_with(',') { trimmed.len() - 1 } else { trimmed.len() };
+    (end > start).then_some((line[..start].chars().count(), line[..end].chars().count()))
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + (ca != *cb) as usize).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Vérifie le fichier : JSON invalide, clés inconnues, types, valeurs hors liste.
+pub fn validate(text: &str) -> Vec<Diagnostic> {
+    let diag = |line: usize, col: usize, len: usize, severity: Severity, message: String| Diagnostic { line, col, end_line: line, end_col: col + len.max(1), severity, message, source: "settings.json" };
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            let line = e.line().saturating_sub(1);
+            let col = e.column().saturating_sub(1);
+            return vec![diag(line, col, 1, Severity::Error, tr!("JSON invalide : {}", e))];
+        }
+    };
+    let Value::Object(map) = value else {
+        return vec![diag(0, 0, 1, Severity::Error, t("Le fichier doit être un objet { … }").into())];
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let line_of = |key: &str| -> (usize, usize) {
+        lines.iter().enumerate().find_map(|(i, l)| (key_on_line(l).as_deref() == Some(key)).then(|| (i, l.find('"').map_or(0, |b| l[..b].chars().count())))).unwrap_or((0, 0))
+    };
+    let mut out = Vec::new();
+    for (key, v) in &map {
+        let (line, col) = line_of(key);
+        let len = key.chars().count() + 2;
+        let Some(k) = get(key) else {
+            let best = keys().iter().map(|k| (distance(key, &k.key), &k.key)).min();
+            let msg = match best {
+                Some((d, near)) if d <= 3 => tr!("Clé inconnue « {} » : vouliez-vous dire « {} » ?", key, near),
+                _ => tr!("Clé inconnue « {} » : elle est ignorée", key),
+            };
+            out.push(diag(line, col, len, Severity::Warning, msg));
+            continue;
+        };
+        let same_type = match (&k.default, v) {
+            (_, Value::Null) => k.nullable,
+            (Value::Null, Value::String(_)) => true,
+            (Value::Bool(_), Value::Bool(_)) | (Value::String(_), Value::String(_)) | (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_)) => true,
+            (Value::Number(d), Value::Number(n)) => d.is_f64() || n.is_u64() || n.is_i64(),
+            _ => false,
+        };
+        if !same_type {
+            out.push(diag(line, col, len, Severity::Error, tr!("« {} » attend un {} ; la valeur par défaut s'applique", key, k.type_name())));
+        } else if let Value::String(s) = v
+            && !k.values.is_empty()
+            && !k.values.iter().any(|x| x == s)
+        {
+            out.push(diag(line, col, len, Severity::Warning, tr!("« {} » n'est pas une valeur connue de « {} » ({})", s, key, k.values.join(", "))));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docs_from_the_struct() {
+        let lang = get("language").unwrap();
+        assert!(lang.doc.contains("Langue"));
+        assert_eq!(lang.values, vec!["auto", "fr", "en", "es"]);
+        // Une description vaut pour les champs qui la suivent sans la leur.
+        assert_eq!(get("trackpad_inertia").unwrap().doc, get("trackpad_speed").unwrap().doc);
+        assert!(get("code_font").unwrap().nullable);
+        assert_eq!(get("method_border").unwrap().values, vec!["thin", "dotted", "none"]);
+        assert_eq!(keys().len(), serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len());
+    }
+
+    #[test]
+    fn checks_the_file() {
+        let d = validate("{\n  \"langage\": \"fr\",\n  \"wheel_lines\": \"3\",\n  \"method_border\": \"bold\",\n  \"code_font\": null\n}");
+        assert_eq!(d.len(), 3, "{d:?}");
+        assert!(d[0].message.contains("language") && d[0].line == 1);
+        assert!(d.iter().any(|x| x.severity == Severity::Error && x.line == 2));
+        assert!(d.iter().any(|x| x.message.contains("bold") && x.line == 3));
+        assert_eq!(validate("{ \"a\": ").len(), 1);
+        assert_eq!(value_span("  \"language\": \"fr\","), Some((14, 18)));
+        assert_eq!(key_on_line("  \"language\": \"fr\","), Some("language".into()));
+    }
+}

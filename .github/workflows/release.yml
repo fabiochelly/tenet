@@ -1,0 +1,42 @@
+# Construit tenet pour Linux à chaque tag « v* » et joint l'archive à la version GitHub.
+# Publier : git tag v0.1.0 && git push origin v0.1.0
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Le SQL et les connexions viennent de biodb, attendu à côté du dépôt (../biodb).
+      - name: Récupérer biodb
+        run: git clone --depth 1 https://github.com/fabiochelly/biodb.git ../biodb
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dépendances système (Wayland, X11, OpenGL)
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --release
+      - name: Construction
+        run: cargo build --release
+      - name: Archive
+        run: |
+          name=tenet-${GITHUB_REF_NAME#v}-x86_64-linux
+          mkdir -p "$name"
+          cp target/release/tenet "$name/"
+          cp packaging/tenet.desktop packaging/tenet.svg packaging/install.sh "$name/"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            tenet-*.tar.gz
+            tenet-*.tar.gz.sha256
+            packaging/install.sh
+          generate_release_notes: true

@@ -1,0 +1,485 @@
+//! Analyse du code par des outils externes, lancés en arrière-plan : PHPStan pour PHP, ruff et
+//! basedpyright pour Python. Les erreurs de syntaxe (tous langages) viennent de Tree-sitter,
+//! dans l'application, sans outil.
+//!
+//! Les outils sont cherchés dans les réglages, le projet (vendor/bin, node_modules/.bin, .venv),
+//! le PATH, puis là où Mason (Neovim) et Zed les ont installés.
+
+use crate::i18n::{t, tr};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use tenet_core::Language;
+use serde_json::Value;
+
+use crate::editor::{Diagnostic, Severity};
+use crate::settings::Settings;
+
+fn home() -> PathBuf {
+    crate::platform::home().unwrap_or_default()
+}
+
+fn is_exe(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Le chemin d'un outil, ou None. Résultat gardé en cache (hors réglages et projet).
+pub fn find_tool(name: &str, root: &Path, settings: &Settings) -> Option<PathBuf> {
+    if let Some(p) = settings.tools.get(name) {
+        return Some(PathBuf::from(p));
+    }
+    for dir in ["vendor/bin", "node_modules/.bin", ".venv/bin"] {
+        let p = root.join(dir).join(name);
+        if is_exe(&p) {
+            return Some(p);
+        }
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(found) = cache.lock().unwrap().get(name) {
+        return found.clone();
+    }
+    let found = (|| {
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let p = dir.join(name);
+                if is_exe(&p) {
+                    return Some(p);
+                }
+            }
+        }
+        let h = home();
+        // Outils installés par cargo install (mago…) ou uv tool install (ty), souvent hors PATH.
+        for dir in [".cargo/bin", ".local/bin"] {
+            let p = h.join(dir).join(name);
+            if is_exe(&p) {
+                return Some(p);
+            }
+        }
+        let mason = h.join(".local/share/nvim/mason");
+        for p in [mason.join("bin").join(name), mason.join("packages").join(name).join(name)] {
+            if is_exe(&p) {
+                return Some(p);
+            }
+        }
+        let zed = h.join(".local/share/zed/languages").join(name);
+        let bin = zed.join("node_modules/.bin").join(name);
+        if is_exe(&bin) {
+            return Some(bin);
+        }
+        // Zed range les binaires par version (ruff-0.17.6/…/ruff) : le plus récent.
+        let mut found: Vec<PathBuf> = Vec::new();
+        let mut stack = vec![(zed, 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && depth < 3 && p.file_name().is_some_and(|n| n != "node_modules") {
+                    stack.push((p, depth + 1));
+                } else if p.file_name().is_some_and(|n| n == name) && is_exe(&p) {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort();
+        found.pop()
+    })();
+    cache.lock().unwrap().insert(name.to_string(), found.clone());
+    found
+}
+
+pub struct LintResult {
+    pub path: PathBuf,
+    pub source: &'static str,
+    pub diagnostics: Vec<Diagnostic>,
+    pub error: Option<String>,
+    pub ms: u64,
+}
+
+pub struct Linter {
+    tx: Sender<LintResult>,
+    rx: Receiver<LintResult>,
+    /// Analyses en cours : (fichier, outil) → début.
+    pub running: HashMap<(PathBuf, &'static str), Instant>,
+    /// Une analyse demandée pendant qu'une autre tournait sur le même fichier : relancée après.
+    pending: HashMap<(PathBuf, &'static str), Option<String>>,
+}
+
+impl Default for Linter {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self { tx, rx, running: HashMap::new(), pending: HashMap::new() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// Ouverture ou enregistrement : tous les outils.
+    Save,
+    /// Pendant la frappe : seulement les outils rapides qui lisent le texte en mémoire (ruff).
+    Edit,
+}
+
+impl Linter {
+    pub fn request(&mut self, ctx: &egui::Context, root: &Path, path: &Path, lang: Language, text: &str, trigger: Trigger, settings: &Settings) {
+        let mut jobs: Vec<&'static str> = Vec::new();
+        match lang {
+            Language::Php => {
+                // Mago (Rust, ~0,1 s par fichier) lit le texte en mémoire : aussi pendant la frappe.
+                // Mago résident : il suit déjà ce fichier.
+                if settings.linter("mago") && !crate::magod::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                    jobs.push("mago");
+                }
+                if trigger == Trigger::Save && settings.linter("phpstan") {
+                    jobs.push("phpstan");
+                }
+            }
+            Language::Python => {
+                if settings.linter("ruff") {
+                    jobs.push("ruff");
+                }
+                if trigger == Trigger::Save && settings.linter("ty") {
+                    jobs.push("ty");
+                }
+                if trigger == Trigger::Save && settings.linter("basedpyright") {
+                    jobs.push("basedpyright");
+                }
+            }
+            Language::JavaScript | Language::TypeScript | Language::Tsx if trigger == Trigger::Save && settings.linter("oxlint") => jobs.push("oxlint"),
+            _ => {}
+        }
+        for tool in jobs {
+            let key = (path.to_path_buf(), tool);
+            if self.running.contains_key(&key) {
+                self.pending.insert(key, reads_text(tool).then(|| text.to_string()));
+                continue;
+            }
+            self.spawn(ctx, root, path, tool, reads_text(tool).then(|| text.to_string()), settings);
+        }
+    }
+
+    fn spawn(&mut self, ctx: &egui::Context, root: &Path, path: &Path, tool: &'static str, text: Option<String>, settings: &Settings) {
+        let Some(exe) = find_tool(tool, root, settings) else {
+            let _ = self.tx.send(LintResult {
+                path: path.to_path_buf(),
+                source: tool,
+                diagnostics: Vec::new(),
+                error: Some(tr!("{} introuvable (réglage « tools » pour indiquer son chemin)", tool)),
+                ms: 0,
+            });
+            return;
+        };
+        self.running.insert((path.to_path_buf(), tool), Instant::now());
+        let (tx, ctx, root, path) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), path.to_path_buf());
+        let memory = settings.phpstan_memory.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let out = run_tool(tool, &exe, &root, &path, text.as_deref(), &memory);
+            let (diagnostics, error) = match out {
+                Ok(d) => (d, None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            let _ = tx.send(LintResult { path, source: tool, diagnostics, error, ms: started.elapsed().as_millis() as u64 });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Résultats arrivés depuis la dernière image ; relance les analyses en attente.
+    pub fn poll(&mut self, ctx: &egui::Context, root: &Path, settings: &Settings) -> Vec<LintResult> {
+        let results: Vec<LintResult> = self.rx.try_iter().collect();
+        for r in &results {
+            let key = (r.path.clone(), r.source);
+            self.running.remove(&key);
+            if let Some(text) = self.pending.remove(&key) {
+                self.spawn(ctx, root, &r.path, r.source, text, settings);
+            }
+        }
+        results
+    }
+}
+
+/// Outils qui analysent le texte en mémoire (entrée standard), même non enregistré.
+fn reads_text(tool: &str) -> bool {
+    matches!(tool, "ruff" | "mago")
+}
+
+/// Codes de Mago écartés : les plus stricts (types `mixed`, types moins précis, redondances,
+/// annotations manquantes), à la manière d'un niveau moyen de PHPStan. Le reste — `null` ou
+/// `false` utilisés sans vérification, appels invalides, noms inconnus — est gardé.
+/// Les analyseurs externes, par leur nom dans le réglage `linters` (aussi la clé de leurs résultats).
+pub const TOOLS: &[&str] = &["mago", "phpstan", "ruff", "ty", "basedpyright", "oxlint"];
+
+pub const MAGO_IGNORED: &[&str] = &[
+    "mixed-argument", "mixed-array-access", "mixed-array-assignment", "mixed-array-index", "mixed-assignment", "mixed-clone", "mixed-destructuring-shape",
+    "mixed-method-access", "mixed-operand", "mixed-property-access", "mixed-property-type-coercion", "mixed-return-statement", "less-specific-argument",
+    "less-specific-nested-argument-type", "less-specific-nested-return-statement", "less-specific-return-statement", "possibly-invalid-argument",
+    "possibly-invalid-array-access", "possibly-invalid-clone", "possibly-invalid-iterator", "possibly-invalid-operand", "possibly-invalid-property-write",
+    "redundant-cast", "redundant-comparison", "redundant-condition", "redundant-docblock-type", "redundant-isset-check", "redundant-key-check",
+    "redundant-logical-operation", "redundant-nonnull-entry-check", "redundant-nonnull-type-comparison", "redundant-null-coalesce", "redundant-nullsafe-operator",
+    "redundant-type-comparison", "unused-method", "unused-parameter", "unused-property", "unused-template-parameter", "missing-api-or-internal",
+    "missing-constant-type", "missing-override-attribute", "missing-parameter-type", "missing-property-type", "missing-return-type", "missing-template-parameter",
+    "invalid-type-cast", "template-constraint-violation", "duplicate-definition",
+];
+
+/// .tenet/mago.toml, régénéré par tenet : tout le projet sert de base de symboles
+/// (vendor/ compris, sans y chercher d'erreurs), seuls les codes utiles sont gardés.
+fn mago_config(root: &Path) -> PathBuf {
+    let path = root.join(".tenet/mago.toml");
+    let ignore = MAGO_IGNORED.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let text = format!(
+        "# Généré par tenet pour Mago : ne pas modifier (un mago.toml à la racine du projet prend le dessus).\n\
+         [source]\npaths = [\".\"]\nincludes = [\"vendor\"]\nexcludes = [\"vendor\", \"node_modules\", \".git\", \".venv\", \".tenet\"]\n\n\
+         [analyzer]\nfind-unused-definitions = false\nignore = [{ignore}]\n"
+    );
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        let _ = std::fs::create_dir_all(root.join(".tenet"));
+        let _ = std::fs::write(&path, text);
+    }
+    path
+}
+
+fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: Option<&str>, memory: &str) -> Result<Vec<Diagnostic>, String> {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    match tool {
+        "phpstan" => {
+            cmd.args(["analyse", "--error-format=json", "--no-progress", "--no-interaction"]);
+            cmd.arg(format!("--memory-limit={memory}"));
+            let cfg = root.join(".tenet/phpstan.neon");
+            if cfg.exists() {
+                cmd.arg("-c").arg(cfg);
+            }
+            cmd.arg(path);
+        }
+        "ruff" => {
+            cmd.args(["check", "--output-format=json", "--no-fix", "--quiet", "--stdin-filename"]).arg(path).arg("-");
+        }
+        "mago" => {
+            cmd.arg("--workspace").arg(root);
+            if !root.join("mago.toml").exists() {
+                cmd.arg("--config").arg(mago_config(root));
+            }
+            cmd.args(["--colors", "never", "analyze", "--reporting-format", "json", "--stdin-input"]).arg(path.strip_prefix(root).unwrap_or(path));
+        }
+        "basedpyright" => {
+            cmd.arg("--outputjson").arg(path);
+        }
+        "ty" => {
+            // Variables et attributs peut-être absents : désactivés par défaut, des bugs fréquents.
+            cmd.args(["check", "--output-format", "gitlab", "--no-progress", "--error", "possibly-unresolved-reference", "--warn", "possibly-missing-attribute", "--warn", "possibly-missing-import"]).arg(path);
+        }
+        "oxlint" => {
+            cmd.args(["--format", "json"]).arg(path);
+        }
+        _ => return Err(tr!("outil inconnu : {}", tool)),
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{tool} : {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(t) = text {
+            let _ = stdin.write_all(t.as_bytes());
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| format!("{tool} : {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // PHPStan peut écrire des avertissements avant son JSON.
+    let json_start = stdout.find(['{', '[']).unwrap_or(0);
+    let value: Value = serde_json::from_str(&stdout[json_start..]).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = err.lines().chain(stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or(t("sortie illisible")).trim().to_string();
+        format!("{tool} : {}", msg.chars().take(200).collect::<String>())
+    })?;
+    Ok(match tool {
+        "phpstan" => parse_phpstan(&value),
+        "ruff" => parse_ruff(&value),
+        "ty" => parse_ty(&value),
+        "mago" => parse_mago(&value, text.unwrap_or("")),
+        "oxlint" => parse_oxlint(&value),
+        _ => parse_pyright(&value),
+    })
+}
+
+fn parse_phpstan(v: &Value) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if let Some(files) = v.get("files").and_then(Value::as_object) {
+        for f in files.values() {
+            for m in f.get("messages").and_then(Value::as_array).into_iter().flatten() {
+                let line = m.get("line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+                let mut message = m.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                let id = m.get("identifier").and_then(Value::as_str).unwrap_or("");
+                // Seul ce qui empêche le code de tourner est une erreur (syntaxe) ; le reste
+                // (types, propriétés inconnues…) est un avertissement : l'onglet ne rougit pas.
+                let severity = if id.starts_with("phpstan.parse") || message.starts_with("Syntax error") { Severity::Error } else { Severity::Warning };
+                // Une phrase claire quand on en a une ; l'original reste en note.
+                let original = message.clone();
+                let clear = crate::phpmsg::humanize(&original);
+                if let Some(c) = &clear {
+                    message = c.clone();
+                }
+                if let Some(id) = m.get("identifier").and_then(Value::as_str) {
+                    message = format!("{message} [{id}]");
+                }
+                if let Some(tip) = m.get("tip").and_then(Value::as_str) {
+                    message = format!("{message}\n→ {}", tip.replace('💡', "").trim());
+                }
+                if clear.is_some() {
+                    message = format!("{message}\n→ PHPStan : {original}");
+                }
+                out.push(Diagnostic { line, col: 0, end_line: line, end_col: 0, severity, message, source: "PHPStan" });
+            }
+        }
+    }
+    for e in v.get("errors").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(msg) = e.as_str() {
+            out.push(Diagnostic { line: 0, col: 0, end_line: 0, end_col: 0, severity: Severity::Warning, message: msg.to_string(), source: "PHPStan" });
+        }
+    }
+    out
+}
+
+fn parse_ruff(v: &Value) -> Vec<Diagnostic> {
+    let pos = |o: Option<&Value>| {
+        let row = o.and_then(|l| l.get("row")).and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+        let col = o.and_then(|l| l.get("column")).and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+        (row, col)
+    };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let (line, col) = pos(d.get("location"));
+            let (end_line, end_col) = pos(d.get("end_location"));
+            let code = d.get("code").and_then(Value::as_str).unwrap_or("");
+            let severity = if code.is_empty() || code.starts_with("E9") || code.starts_with("F8") || code.starts_with("F6") { Severity::Error } else { Severity::Warning };
+            let message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
+            Diagnostic { line, col, end_line, end_col, severity, message, source: "ruff" }
+        })
+        .collect()
+}
+
+/// Mago : positions en octets dans le texte analysé.
+fn parse_mago(v: &Value, text: &str) -> Vec<Diagnostic> {
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let pos = |b: usize| {
+        let b = b.min(text.len());
+        let line = starts.partition_point(|&s| s <= b) - 1;
+        (line, text.get(starts[line]..b).map_or(0, |t| t.chars().count()))
+    };
+    v.get("issues")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let ann = d.get("annotations").and_then(Value::as_array).and_then(|a| a.iter().find(|x| x.get("kind").and_then(Value::as_str) == Some("Primary")).or(a.first()));
+            let span = ann.and_then(|a| a.get("span"))?;
+            let a = span.pointer("/start/offset").and_then(Value::as_u64)? as usize;
+            let z = span.pointer("/end/offset").and_then(Value::as_u64).map_or(a + 1, |z| z as usize);
+            let (line, col) = pos(a);
+            let (end_line, end_col) = pos(z.max(a + 1));
+            let code = d.get("code").and_then(Value::as_str).unwrap_or("");
+            let severity = match d.get("level").and_then(Value::as_str) {
+                Some("Error") => Severity::Error,
+                Some("Warning") => Severity::Warning,
+                _ => Severity::Info,
+            };
+            let mut message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
+            for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
+                message = format!("{message}\n→ {n}");
+            }
+            if let Some(h) = d.get("help").and_then(Value::as_str) {
+                message = format!("{message}\n→ {h}");
+            }
+            Some(Diagnostic { line, col, end_line, end_col, severity, message, source: "Mago" })
+        })
+        .collect()
+}
+
+/// ty (Astral) : format « gitlab », lignes et colonnes à partir de 1.
+fn parse_ty(v: &Value) -> Vec<Diagnostic> {
+    let pos = |o: Option<&Value>| {
+        let line = o.and_then(|p| p.get("line")).and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+        let col = o.and_then(|p| p.get("column")).and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+        (line, col)
+    };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let p = d.pointer("/location/positions");
+            let (line, col) = pos(p.and_then(|p| p.get("begin")));
+            let (end_line, end_col) = pos(p.and_then(|p| p.get("end")));
+            let code = d.get("check_name").and_then(Value::as_str).unwrap_or("");
+            let text = d.get("description").and_then(Value::as_str).unwrap_or("");
+            let text = text.strip_prefix(&format!("{code}: ")).unwrap_or(text);
+            // Un module introuvable dépend de l'environnement (venv), pas du code.
+            let severity = match d.get("severity").and_then(Value::as_str) {
+                _ if code.starts_with("unresolved-import") || code == "import-not-found" => Severity::Warning,
+                Some("major" | "critical" | "blocker") => Severity::Error,
+                Some("minor") => Severity::Warning,
+                _ => Severity::Info,
+            };
+            Diagnostic { line, col, end_line, end_col, severity, message: format!("{text} [{code}]"), source: "ty" }
+        })
+        .collect()
+}
+
+/// Oxlint : une étiquette par diagnostic, ligne et colonne à partir de 1, longueur en octets.
+fn parse_oxlint(v: &Value) -> Vec<Diagnostic> {
+    v.get("diagnostics")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let span = d.pointer("/labels/0/span");
+            let line = span.and_then(|s| s.get("line")).and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+            let col = span.and_then(|s| s.get("column")).and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+            let len = span.and_then(|s| s.get("length")).and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+            let code = d.get("code").and_then(Value::as_str).unwrap_or("");
+            let severity = match d.get("severity").and_then(Value::as_str) {
+                Some("error") => Severity::Error,
+                Some("warning") => Severity::Warning,
+                _ => Severity::Info,
+            };
+            let mut message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
+            if let Some(help) = d.get("help").and_then(Value::as_str) {
+                message = format!("{message}\n→ {help}");
+            }
+            Diagnostic { line, col, end_line: line, end_col: col + len, severity, message, source: "oxlint" }
+        })
+        .collect()
+}
+
+fn parse_pyright(v: &Value) -> Vec<Diagnostic> {
+    let pos = |o: Option<&Value>| {
+        let line = o.and_then(|p| p.get("line")).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let col = o.and_then(|p| p.get("character")).and_then(Value::as_u64).unwrap_or(0) as usize;
+        (line, col)
+    };
+    v.get("generalDiagnostics")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let range = d.get("range");
+            let (line, col) = pos(range.and_then(|r| r.get("start")));
+            let (end_line, end_col) = pos(range.and_then(|r| r.get("end")));
+            let severity = match d.get("severity").and_then(Value::as_str) {
+                Some("error") => Severity::Error,
+                Some("warning") => Severity::Warning,
+                _ => Severity::Info,
+            };
+            let mut message = d.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(rule) = d.get("rule").and_then(Value::as_str) {
+                message = format!("{message} [{rule}]");
+            }
+            Diagnostic { line, col, end_line, end_col, severity, message, source: "basedpyright" }
+        })
+        .collect()
+}

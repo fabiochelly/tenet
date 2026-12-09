@@ -1,0 +1,6071 @@
+//! La fenêtre : menus, explorateur, onglets (fichiers et résultats de recherche), barre de
+//! recherche, panneau des problèmes, barre d'état, et les sélecteurs (fichiers, symboles,
+//! méthodes, projets, commandes).
+
+use crate::i18n::{t, tr};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tenet_core::history::Kind;
+use tenet_core::index::SymbolKind;
+use tenet_core::outline::ItemKind;
+use tenet_core::{Document, Language, Selection};
+use egui::{Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Panel, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+
+use crate::commands::{self, Cmd};
+use crate::diffview::DiffTab;
+use crate::editor::{Diagnostic, EditorView, Metrics, Severity, ViewOptions};
+use crate::icons::{self, Icon};
+use crate::lint::{Linter, Trigger};
+use crate::project::Indexer;
+use crate::search::{self, Hit, Job};
+use crate::settings::{Settings, State};
+use crate::theme;
+use crate::widgets;
+
+struct EditorTab {
+    doc: Document,
+    view: EditorView,
+    /// Erreurs de syntaxe (Tree-sitter) de la version indiquée.
+    syntax: (u64, Vec<Diagnostic>),
+    /// Version vue à la dernière image, et analyse rapide (ruff) à lancer à cette échéance.
+    seen_version: u64,
+    lint_due: Option<Instant>,
+    /// Signatures du fichier (pour l'aide aux paramètres), par version.
+    sigs: (u64, std::sync::Arc<Vec<tenet_core::signature::Signature>>),
+    /// (version, curseur) de la dernière recherche d'appel.
+    param_key: (u64, usize),
+    /// IA : dernière version vue, demande programmée (échéance, version, curseur), demande
+    /// en cours (numéro, curseur, version).
+    ai_seen: u64,
+    ai_due: Option<(Instant, u64, usize)>,
+    ai_req: Option<(u64, usize, u64)>,
+    /// Analysé (PHPStan…) depuis son ouverture ?
+    linted: bool,
+    /// git blame en cours ou reçu, et version du document où les signets ont été recalés.
+    blame: Option<crate::history::Blame>,
+    marks_version: u64,
+    /// Le fichier dans git HEAD (lu en arrière-plan ; None dedans : pas suivi), et les blocs
+    /// modifiés de la version indiquée, avec le moment du dernier calcul.
+    git_base: Option<GitBase>,
+    git_changes: (u64, Vec<tenet_core::diff::LineChange>, Option<Instant>),
+    /// Date et taille du fichier sur le disque à la dernière vérification (rechargement).
+    disk: Option<(std::time::SystemTime, u64)>,
+}
+
+type GitBase = Arc<Mutex<Option<Option<Arc<Vec<String>>>>>>;
+
+/// Le contenu d'un fichier dans git HEAD, lu dans un fil.
+fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
+    let slot: GitBase = Default::default();
+    let (s, ctx, path) = (slot.clone(), ctx.clone(), path.to_path_buf());
+    std::thread::spawn(move || {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+        let spec = format!("HEAD:./{}", name.to_string_lossy());
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["show", &spec]).output();
+        let lines = out.ok().filter(|o| o.status.success()).map(|o| Arc::new(String::from_utf8_lossy(&o.stdout).split('\n').map(str::to_string).collect::<Vec<_>>()));
+        *s.lock().unwrap() = Some(lines);
+        ctx.request_repaint();
+    });
+    slot
+}
+
+impl EditorTab {
+    fn new(doc: Document) -> Self {
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None }
+    }
+}
+
+struct SearchTab {
+    query: String,
+    job: Job<Hit>,
+    selected: usize,
+    /// Remplacer dans le projet : le texte de remplacement, puis le compte rendu.
+    replace: Option<String>,
+    replaced: Option<String>,
+    /// Mot entier, casse respectée (usages, renommage), et titre à la place de la requête.
+    word: bool,
+    title: Option<String>,
+    view: crate::searchview::View,
+}
+
+enum Tab {
+    Editor(Box<EditorTab>),
+    Search(Box<SearchTab>),
+    Diff(Box<DiffTab>),
+    History(Box<crate::historyview::HistoryTab>),
+    Log(Box<crate::logview::LogTab>),
+    Merge(Box<crate::mergeview::MergeTab>),
+}
+
+/// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideView {
+    Project,
+    Changes,
+    Structure,
+    Problems,
+}
+
+/// L'état git du projet : dépôt, et fichiers modifiés (code porcelain, chemin relatif au dépôt).
+#[derive(Clone, Default)]
+struct GitStatus {
+    top: PathBuf,
+    /// Le commit de HEAD : quand il change (commit, checkout), les marques git se recalculent.
+    head: String,
+    files: Vec<(String, PathBuf)>,
+    error: Option<String>,
+    /// Commits à pousser et à tirer par rapport à la branche amont.
+    ahead: usize,
+    behind: usize,
+}
+
+type GitSlot = Arc<Mutex<Option<GitStatus>>>;
+
+fn git_toplevel(root: &Path) -> Option<PathBuf> {
+    let o = std::process::Command::new("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    o.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+}
+
+/// `git status` dans un fil ; l'interface se redessine quand il a fini.
+fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
+    let slot: GitSlot = Arc::new(Mutex::new(None));
+    let (s, ctx, root) = (slot.clone(), ctx.clone(), root.to_path_buf());
+    std::thread::spawn(move || {
+        let status = match git_toplevel(&root) {
+            None => GitStatus { error: Some(t("Pas un dépôt git").into()), ..Default::default() },
+            Some(top) => {
+                let out = std::process::Command::new("git").arg("-C").arg(&top).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output();
+                match out {
+                    Ok(o) if o.status.success() => {
+                        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                        let mut files = Vec::new();
+                        let mut parts = text.split('\0');
+                        while let Some(entry) = parts.next() {
+                            if entry.len() < 4 {
+                                continue;
+                            }
+                            let (code, path) = entry.split_at(3);
+                            let code = code.trim_end().to_string();
+                            if code.starts_with('R') || code.starts_with('C') {
+                                parts.next(); // l'ancien nom
+                            }
+                            files.push((code, PathBuf::from(path)));
+                        }
+                        // Fichiers suivis d'abord, puis les non suivis ; par chemin.
+                        files.sort_by(|a, b| (a.0 == "??", &a.1).cmp(&(b.0 == "??", &b.1)));
+                        let head = std::process::Command::new("git").arg("-C").arg(&top).args(["rev-parse", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+                        let (ahead, behind) = crate::git::ahead_behind(&top);
+                        GitStatus { top, head, files, error: None, ahead, behind }
+                    }
+                    Ok(o) => GitStatus { top, error: Some(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or(t("git a échoué")).to_string()), ..Default::default() },
+                    Err(e) => GitStatus { top, error: Some(tr!("git introuvable : {}", e)), ..Default::default() },
+                }
+            }
+        };
+        *s.lock().unwrap() = Some(status);
+        ctx.request_repaint();
+    });
+    slot
+}
+
+/// Les fichiers modifiés rangés par dossier, pour la vue « Modifications ».
+#[derive(Default)]
+struct ChangeTree {
+    dirs: BTreeMap<String, ChangeTree>,
+    files: Vec<(String, PathBuf)>,
+}
+
+impl ChangeTree {
+    fn build(files: &[(String, PathBuf)]) -> Self {
+        let mut root = ChangeTree::default();
+        for (code, rel) in files {
+            let mut node = &mut root;
+            if let Some(parent) = rel.parent() {
+                for c in parent.components() {
+                    node = node.dirs.entry(c.as_os_str().to_string_lossy().into_owned()).or_default();
+                }
+            }
+            node.files.push((code.clone(), rel.clone()));
+        }
+        root
+    }
+
+    fn all(&self) -> Vec<(String, PathBuf)> {
+        let mut v = self.files.clone();
+        for d in self.dirs.values() {
+            v.extend(d.all());
+        }
+        v
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show(&self, app: &App, ctx: &egui::Context, ui: &mut Ui, top: &Path, at: PathBuf, depth: usize, active: Option<&Path>, ev: &mut ChangeEvents) {
+        let indent = |d: usize| d as f32 * 14.0 + 20.0;
+        for (name, sub) in &self.dirs {
+            // Dossiers à un seul sous-dossier et sans fichier : fusionnés (« src/app/ui »).
+            let (mut label, mut node, mut path) = (name.clone(), sub, at.join(name));
+            while node.files.is_empty() && node.dirs.len() == 1 {
+                let (n, s) = node.dirs.iter().next().unwrap();
+                label = format!("{label}/{n}");
+                path = path.join(n);
+                node = s;
+            }
+            let closed = app.changes_collapsed.contains(&path);
+            let files = node.all();
+            let state = check_state(app, &files);
+            let resp = App::side_row(ctx, ui, indent(depth), Some(if closed { Icon::IjFolder } else { Icon::IjFolderOpen }), &label, &files.len().to_string(), None, false);
+            if check_box(ui, &resp, depth as f32 * 14.0, state) {
+                ev.check.push((files, state != Some(true)));
+            } else if resp.clicked() {
+                ev.toggle = Some(path.clone());
+            }
+            if !closed {
+                node.show(app, ctx, ui, top, path, depth + 1, active, ev);
+            }
+        }
+        for (code, rel) in &self.files {
+            let path = top.join(rel);
+            let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let (label, color) = git_code(code);
+            let resp = App::side_row(ctx, ui, indent(depth), Some(icons::file_icon(&name)), &name, "", Some((label, color)), active == Some(path.as_path()));
+            let on = app.commit_checked(code, rel);
+            if check_box(ui, &resp, depth as f32 * 14.0, Some(on)) {
+                ev.check.push((vec![(code.clone(), rel.clone())], !on));
+            } else if resp.clicked() {
+                if is_conflict(code) {
+                    ev.merge = Some(path.clone());
+                } else {
+                    ev.diff = Some(path.clone());
+                }
+            }
+            let untracked = code.trim() == "??";
+            resp.on_hover_text(format!("{}\n{}", rel.display(), git_code_text(code))).context_menu(|ui| {
+                if !untracked && ui.button(t("Comparer avec HEAD")).clicked() {
+                    ev.diff = Some(path.clone());
+                    ui.close();
+                }
+                if ui.button(t("Ouvrir")).clicked() {
+                    ev.open = Some(path.clone());
+                    ui.close();
+                }
+                if !untracked {
+                    ui.separator();
+                    if ui.button(t("Annuler les modifications (revenir à HEAD)")).clicked() {
+                        ev.rollback = Some(vec![rel.clone()]);
+                        ui.close();
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Ce que l'utilisateur a fait dans la vue « Modifications » pendant cette image.
+#[derive(Default)]
+struct ChangeEvents {
+    diff: Option<PathBuf>,
+    open: Option<PathBuf>,
+    toggle: Option<PathBuf>,
+    /// Fichiers à cocher (vrai) ou décocher.
+    check: Vec<(Vec<(String, PathBuf)>, bool)>,
+    rollback: Option<Vec<PathBuf>>,
+    merge: Option<PathBuf>,
+}
+
+/// État git d'un fichier en conflit (UU, AA, DD, AU…).
+fn is_conflict(code: &str) -> bool {
+    let c = code.trim();
+    c.contains('U') || c == "AA" || c == "DD"
+}
+
+/// Tous cochés (Some(true)), aucun (Some(false)) ou en partie (None).
+fn check_state(app: &App, files: &[(String, PathBuf)]) -> Option<bool> {
+    let n = files.iter().filter(|(c, r)| app.commit_checked(c, r)).count();
+    if n == files.len() {
+        Some(true)
+    } else if n == 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Une case à cocher au début d'une rangée ; vrai si on a cliqué dessus.
+fn check_box(ui: &mut Ui, row: &egui::Response, indent: f32, state: Option<bool>) -> bool {
+    let r = Rect::from_center_size(pos2(row.rect.min.x + indent + 18.0, row.rect.center().y), vec2(14.0, 14.0));
+    let hit = ui.interact(r.expand(3.0), row.id.with("check"), Sense::click());
+    let pt = ui.painter();
+    let on = state != Some(false);
+    let fill = if on { theme::ACCENT } else if hit.hovered() { theme::RAISE_2 } else { theme::FIELD };
+    pt.rect(r, 3.0, fill, Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER_STRONG }), egui::StrokeKind::Inside);
+    match state {
+        Some(true) => {
+            let c = r.center();
+            pt.add(egui::Shape::line(vec![c + vec2(-3.5, 0.0), c + vec2(-1.0, 2.5), c + vec2(3.5, -2.5)], Stroke::new(1.6, Color32::WHITE)));
+        }
+        None => {
+            pt.hline((r.center().x - 3.5)..=(r.center().x + 3.5), r.center().y, Stroke::new(1.6, Color32::WHITE));
+        }
+        Some(false) => {}
+    }
+    hit.clicked()
+}
+
+/// Lettre et couleur d'un état git (comme IntelliJ : bleu modifié, vert ajouté, gris supprimé…).
+fn git_code(code: &str) -> (&'static str, Color32) {
+    let c = code.trim();
+    if c == "??" {
+        ("U", Color32::from_rgb(0xd0, 0x8b, 0x4f))
+    } else if c.contains('U') {
+        ("C", theme::DANGER)
+    } else if c.contains('A') {
+        ("A", theme::SUCCESS)
+    } else if c.contains('D') {
+        ("D", theme::FAINT)
+    } else if c.contains('R') {
+        ("R", Color32::from_rgb(0x6c, 0xa0, 0xf6))
+    } else {
+        ("M", Color32::from_rgb(0x6c, 0xa0, 0xf6))
+    }
+}
+
+fn git_code_text(code: &str) -> &'static str {
+    match git_code(code).0 {
+        "U" => t("non suivi"),
+        "C" => t("en conflit"),
+        "A" => t("ajouté"),
+        "D" => t("supprimé"),
+        "R" => t("renommé"),
+        _ => t("modifié"),
+    }
+}
+
+impl Tab {
+    fn title(&self) -> String {
+        match self {
+            Tab::Editor(e) => e.doc.path.as_deref().and_then(|p| p.file_name()).map_or(t("sans titre").into(), |n| n.to_string_lossy().into_owned()),
+            Tab::Search(s) if s.replace.is_some() => tr!("Remplacer : {}", s.query),
+            Tab::Search(s) => tr!("Recherche : {}", s.query),
+            Tab::Diff(d) => d.title.clone(),
+            Tab::History(h) => h.title.clone(),
+            Tab::Log(l) => l.title.clone(),
+            Tab::Merge(m) => m.title.clone(),
+        }
+    }
+}
+
+/// Une ligne de sélecteur.
+#[derive(Default)]
+struct PickRow {
+    main: String,
+    detail: String,
+    icon: Option<(Icon, Color32)>,
+    badge: Option<(&'static str, Color32)>,
+    keys: &'static str,
+    group: &'static str,
+    right: String,
+    indent: usize,
+}
+
+enum Overlay {
+    None,
+    /// Ctrl-Maj-N : fichiers du projet (fd), filtrés au fil de la frappe.
+    Files {
+        query: String,
+        job: Job<String>,
+        selected: usize,
+        cache: (String, usize, Vec<String>),
+        /// Choisir le fichier à comparer avec le fichier actif, au lieu de l'ouvrir.
+        compare: bool,
+    },
+    /// Ctrl-E : fichiers récents, le précédent présélectionné.
+    Recent {
+        query: String,
+        selected: usize,
+        items: Vec<PathBuf>,
+    },
+    /// Alt-` : branches, mises de côté et opérations git (fetch, pull, push).
+    Git {
+        query: String,
+        selected: usize,
+        refs: crate::git::RefsSlot,
+    },
+    /// Clic sur une marque git de la gouttière : avant / après, et annuler le bloc.
+    GitHunk(Box<crate::hunkview::Hunk>),
+    /// Alt-Entrée : actions contextuelles, en liste sous le curseur.
+    Intentions {
+        items: Vec<tenet_core::intentions::Intention>,
+        version: u64,
+        selected: usize,
+        at: egui::Pos2,
+        /// Code de l'inspection sous le curseur, à désactiver partout.
+        disable: Option<String>,
+    },
+    /// Alt-M : manipulation de texte, opérations filtrées au fil de la frappe.
+    Strings {
+        query: String,
+        selected: usize,
+    },
+    /// Ctrl-N : symboles du projet.
+    Symbols {
+        query: String,
+        selected: usize,
+        cache: (String, Vec<usize>),
+    },
+    /// Ctrl-G : méthodes et fonctions du fichier.
+    Members {
+        query: String,
+        selected: usize,
+        items: Vec<(ItemKind, String, usize, usize)>,
+    },
+    /// Ctrl-Maj-F / Ctrl-Maj-R : texte à chercher (et à remplacer) dans le projet.
+    Grep {
+        query: String,
+        replace: Option<String>,
+    },
+    /// Maj-F6 : renommer un symbole (une variable : dans sa fonction ; sinon dans le projet,
+    /// avec un aperçu avant de remplacer).
+    Rename {
+        old: String,
+        new: String,
+        local: Option<(usize, usize)>,
+    },
+    /// Ctrl-Maj-G : aller à la ligne.
+    GotoLine {
+        query: String,
+    },
+    /// Ctrl-P : commandes.
+    Palette {
+        query: String,
+        selected: usize,
+    },
+    /// Ctrl-Maj-O : projets récents et dépôts git de ~/Work.
+    Projects {
+        query: String,
+        job: Job<String>,
+        selected: usize,
+    },
+    /// La base qui valide les requêtes SQL : (connexion, nom, base).
+    SqlDb {
+        items: Vec<(String, String, String)>,
+        selected: usize,
+    },
+    /// Plusieurs déclarations : choisir.
+    Choose {
+        title: String,
+        items: Vec<(String, String, PathBuf, usize)>,
+        selected: usize,
+    },
+}
+
+#[derive(Default)]
+struct FindBar {
+    open: bool,
+    query: String,
+    replace: String,
+    show_replace: bool,
+    case: bool,
+    word: bool,
+    regex: bool,
+    focus: bool,
+    error: Option<String>,
+    /// (version du document, clé de recherche, occurrences)
+    cache: Option<(u64, String, Arc<Vec<Range<usize>>>)>,
+}
+
+impl FindBar {
+    fn key(&self) -> String {
+        format!("{}\u{0}{}{}{}{}", self.query, self.case, self.word, self.regex, self.open)
+    }
+
+    fn regex(&self) -> Result<regex::Regex, String> {
+        let mut pat = if self.regex { self.query.clone() } else { regex::escape(&self.query) };
+        if self.word {
+            pat = format!(r"\b(?:{pat})\b");
+        }
+        regex::RegexBuilder::new(&pat).case_insensitive(!self.case).multi_line(true).build().map_err(|e| e.to_string().lines().last().unwrap_or("").to_string())
+    }
+}
+
+#[derive(Default)]
+struct Tree {
+    expanded: HashSet<PathBuf>,
+    children: HashMap<PathBuf, Vec<(PathBuf, bool)>>,
+}
+
+impl Tree {
+    fn children(&mut self, dir: &Path) -> &[(PathBuf, bool)] {
+        self.children.entry(dir.to_path_buf()).or_insert_with(|| {
+            let mut list: Vec<(PathBuf, bool)> = std::fs::read_dir(dir).map(|rd| rd.filter_map(Result::ok).map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect()).unwrap_or_default();
+            list.retain(|(p, _)| p.file_name().is_some_and(|n| n != ".git"));
+            list.sort_by_key(|(p, dir)| (!*dir, p.file_name().map(|n| n.to_string_lossy().to_lowercase())));
+            list
+        })
+    }
+}
+
+use crate::platform::{DialogKind, DialogSlot};
+
+pub struct App {
+    root: PathBuf,
+    settings: Settings,
+    state: State,
+    base_code_size: f32,
+    message: Option<(String, bool)>,
+    tree: Tree,
+    show_tree: bool,
+    show_problems: bool,
+    tabs: Vec<Tab>,
+    active: usize,
+    closed: Vec<PathBuf>,
+    overlay: Overlay,
+    find: FindBar,
+    linter: Linter,
+    /// Autocomplétion par l'IA locale (créée à la première demande).
+    ai: Option<crate::ai::Ai>,
+    /// Tailles des panneaux (gardées dans la session).
+    tree_width: f32,
+    problems_height: f32,
+    /// Ouverture sans analyse (restauration d'une session : on analyse en arrivant sur l'onglet).
+    quiet_open: bool,
+    /// Prochain `open` : un tableur en texte, dans l'éditeur (menu « Ouvrir comme texte »).
+    open_as_text: bool,
+    session_check: Instant,
+    /// Fichiers récents (Ctrl-E), le plus récent d'abord.
+    recent_files: Vec<PathBuf>,
+    /// Navigation (Ctrl-Alt-← / →) : emplacements (fichier, position) ; dernier vu, et si le
+    /// déplacement en cours vient de la navigation elle-même.
+    nav_back: Vec<(PathBuf, usize)>,
+    nav_fwd: Vec<(PathBuf, usize)>,
+    nav_last: Option<(PathBuf, usize, usize)>,
+    nav_moving: bool,
+    /// Signets du projet : (fichier, ligne, texte de la ligne).
+    bookmarks: Vec<(PathBuf, usize, String)>,
+    /// Dossiers exclus du projet (chemins absolus).
+    excluded: Vec<PathBuf>,
+    indexer: Indexer,
+    inspector: crate::inspect::Inspector,
+    magod: crate::magod::Daemon,
+    /// Serveurs de langage (LSP).
+    lsp: crate::lsp::Lsp,
+    /// La base qui valide les requêtes SQL du code (choisie par projet).
+    sql_db: Option<crate::sqlcheck::SqlDb>,
+    /// biodb dans la fenêtre : créé au premier affichage (connexions, trousseau), puis gardé.
+    biodb: Option<Box<biodb_app::app::App>>,
+    /// Le mode Bases de données occupe la place de l'explorateur et de l'éditeur.
+    db_mode: bool,
+    /// Fichiers déjà vérifiés : (version du document, génération du catalogue).
+    sql_checked: HashMap<PathBuf, (u64, u64)>,
+    /// Vérification en attente : (fichier, version, depuis).
+    sql_pending: Option<(PathBuf, u64, Instant)>,
+    /// Terminaux intégrés, celui affiché, et le panneau.
+    terminals: Vec<crate::terminal::Terminal>,
+    term_active: usize,
+    term_next_id: u64,
+    show_terminal: bool,
+    terminal_height: f32,
+    /// Le terminal a le focus : les raccourcis de l'IDE lui laissent les touches.
+    term_focused: bool,
+    term_focus_request: bool,
+    /// État docker compose du fichier compose affiché.
+    docker: Option<crate::docker::Watch>,
+    /// Version de settings.json déjà vérifiée.
+    settings_checked: u64,
+    /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q).
+    hover_pending: bool,
+    /// Diagnostics des outils, par fichier puis par outil.
+    tool_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
+    /// Les mêmes, avant le retrait des inspections désactivées (réglage, `@noinspection`).
+    raw_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
+    tool_errors: BTreeMap<&'static str, String>,
+    /// Durée de la dernière analyse de chaque outil, en ms.
+    tool_ms: BTreeMap<&'static str, u64>,
+    dialog: Option<(DialogKind, DialogSlot)>,
+    pending_project: Option<PathBuf>,
+    side_view: SideView,
+    git_status: GitSlot,
+    /// Dernier `git status` lancé, HEAD vu, et états par chemin absolu (explorateur).
+    git_checked: Instant,
+    git_head: String,
+    git_marks: (usize, HashMap<PathBuf, Color32>),
+    /// Bloc git à ouvrir à l'image suivante (navigation ↑ ↓ dans sa fenêtre).
+    git_pending: Option<usize>,
+    /// Vue « Modifications » : dossiers et groupes repliés.
+    changes_collapsed: HashSet<PathBuf>,
+    /// Opération git en cours (commit, push…), une à la fois.
+    git_job: Option<crate::git::Job>,
+    /// Zone de validation : message, « modifier le dernier commit », fichiers décochés (suivis)
+    /// et cochés (non suivis), et le message à prendre au clavier.
+    commit_msg: String,
+    /// Message de commit en cours de rédaction par le modèle local.
+    commit_gen: Option<crate::commitgen::CommitGen>,
+    commit_amend: bool,
+    /// Hauteur de la zone de validation (message, boutons), réglable à la poignée.
+    commit_box_h: f32,
+    commit_excluded: HashSet<PathBuf>,
+    commit_included: HashSet<PathBuf>,
+    focus_commit: bool,
+    /// Dernière vérification des fichiers ouverts sur le disque.
+    disk_checked: Instant,
+    /// Branche git du projet, et quand elle a été lue.
+    git: (Option<Instant>, Option<String>),
+    started: bool,
+    frame_us: u64,
+    test_search_done: bool,
+    ime_composing: bool,
+    modifiers: Modifiers,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, message: Option<String>) -> Self {
+        let mut app = Self {
+            root: root.clone(),
+            base_code_size: settings.code_font_size,
+            settings,
+            state: State::load(),
+            message: message.map(|e| (e, true)),
+            tree: Tree::default(),
+            show_tree: true,
+            show_problems: false,
+            tabs: Vec::new(),
+            active: 0,
+            closed: Vec::new(),
+            overlay: Overlay::None,
+            find: FindBar::default(),
+            linter: Linter::default(),
+            ai: None,
+            tree_width: 290.0,
+            problems_height: 180.0,
+            quiet_open: false,
+            open_as_text: false,
+            session_check: Instant::now(),
+            recent_files: Vec::new(),
+            nav_back: Vec::new(),
+            nav_fwd: Vec::new(),
+            nav_last: None,
+            nav_moving: false,
+            bookmarks: Vec::new(),
+            excluded: Vec::new(),
+            sql_db: None,
+            biodb: None,
+            db_mode: false,
+            sql_checked: HashMap::new(),
+            sql_pending: None,
+            indexer: Indexer::default(),
+            inspector: Default::default(),
+            magod: Default::default(),
+            lsp: Default::default(),
+            terminals: Vec::new(),
+            term_active: 0,
+            term_next_id: 1,
+            show_terminal: false,
+            terminal_height: 280.0,
+            term_focused: false,
+            term_focus_request: false,
+            docker: None,
+            settings_checked: u64::MAX,
+            hover_pending: false,
+            tool_diags: HashMap::new(),
+            raw_diags: HashMap::new(),
+            tool_errors: BTreeMap::new(),
+            tool_ms: BTreeMap::new(),
+            dialog: None,
+            pending_project: None,
+            // Diagnostic : TENET_TEST_SIDE=changes ouvre la vue « Modifications ».
+            side_view: if std::env::var("TENET_TEST_SIDE").is_ok_and(|v| v == "changes") { SideView::Changes } else { SideView::Project },
+            git_status: Arc::new(Mutex::new(None)),
+            git_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
+            git_head: String::new(),
+            git_marks: (usize::MAX, HashMap::new()),
+            git_pending: None,
+            changes_collapsed: HashSet::new(),
+            git_job: None,
+            commit_msg: String::new(),
+            commit_gen: None,
+            commit_amend: false,
+            commit_box_h: 210.0,
+            commit_excluded: HashSet::new(),
+            commit_included: HashSet::new(),
+            focus_commit: false,
+            disk_checked: Instant::now(),
+            git: (None, None),
+            started: false,
+            frame_us: 0,
+            test_search_done: false,
+            ime_composing: false,
+            modifiers: Modifiers::NONE,
+        };
+        app.tree.expanded.insert(root.clone());
+        app.state.touch_project(&root);
+        app.indexer.start(ctx, &root, &app.settings);
+        app.lsp = crate::lsp::Lsp::new(&root, &app.settings.lsp);
+        app.restore_session(ctx);
+        if let Some(path) = open {
+            app.open(ctx, &path, None);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------ fichiers et projets
+
+    fn open(&mut self, ctx: &egui::Context, path: &Path, at: Option<(usize, usize)>) {
+        // Un fichier ouvert (Ctrl-P, recherche…) ramène au code.
+        self.db_mode = false;
+        let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        let existing = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_deref() == Some(&path)));
+        // Un tableur s'ouvre dans csvfab, à part : pas au rétablissement de la session, ni pour
+        // aller à une ligne précise (résultat de recherche), ni s'il est déjà en onglet.
+        if existing.is_none()
+            && at.is_none()
+            && !self.quiet_open
+            && !std::mem::take(&mut self.open_as_text)
+            && crate::spreadsheet::is_spreadsheet(&path)
+            && let Some(bin) = crate::spreadsheet::app(&self.settings.spreadsheet_app)
+        {
+            match crate::spreadsheet::launch(&bin, &path) {
+                Ok(()) => self.message = Some((tr!("{} ouvert dans {}", path.file_name().unwrap_or_default().to_string_lossy(), bin.file_name().unwrap_or_default().to_string_lossy()), false)),
+                Err(e) => self.message = Some((format!("{} : {e}", bin.display()), true)),
+            }
+            return;
+        }
+        self.open_as_text = false;
+        let index = match existing {
+            Some(i) => i,
+            None => match Document::open(&path) {
+                Ok(doc) => {
+                    let text = doc.rope.to_string();
+                    let lang = doc.language;
+                    let at = (self.active + 1).min(self.tabs.len());
+                    let mut tab = EditorTab::new(doc);
+                    tab.view.symbols = self.indexer.current().map(|i| i.names.clone()).unwrap_or_default();
+                    tab.linted = !self.quiet_open;
+                    self.tabs.insert(at, Tab::Editor(Box::new(tab)));
+                    if !self.quiet_open {
+                        self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
+                self.magod.text(&path, &text);
+                    }
+                    at
+                }
+                Err(e) => {
+                    self.message = Some((format!("{} : {e}", path.display()), true));
+                    return;
+                }
+            },
+        };
+        self.active = index;
+        if let Some(Tab::Editor(t)) = self.tabs.get_mut(index) {
+            t.view.focus();
+            if let Some((line, col)) = at {
+                let line = line.min(t.doc.len_lines().saturating_sub(1));
+                let p = t.doc.pos(line, col);
+                t.doc.set_cursor(p, false);
+                t.doc.reveal_cursors();
+                t.view.reveal();
+            }
+        }
+        // L'explorateur déplie les dossiers du fichier ouvert.
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            if !d.starts_with(&self.root) {
+                break;
+            }
+            self.tree.expanded.insert(d.to_path_buf());
+            dir = d.parent();
+        }
+    }
+
+    fn editor(&mut self) -> Option<&mut EditorTab> {
+        match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn save_tab(&mut self, ctx: &egui::Context, index: usize) -> bool {
+        let Some(Tab::Editor(t)) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        let Some(path) = t.doc.path.clone() else {
+            self.active = index;
+            self.start_dialog(ctx, DialogKind::SaveAs);
+            return false;
+        };
+        match t.doc.save() {
+            Ok(()) => {
+                let (lang, text) = (t.doc.language, t.doc.rope.to_string());
+                crate::history::record(&path, text.clone());
+                self.message = Some((tr!("Enregistré : {}", path.strip_prefix(&self.root).unwrap_or(&path).display()), false));
+                self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
+                self.magod.text(&path, &text);
+                self.indexer.update_file(&self.root, &path);
+                self.git_status = git_status(ctx, &self.root);
+                if crate::settings::path().as_deref() == Some(path.as_path()) {
+                    self.reload_settings(ctx);
+                }
+                true
+            }
+            Err(e) => {
+                self.message = Some((tr!("Échec de l'enregistrement de {} : {}", path.display(), e), true));
+                false
+            }
+        }
+    }
+
+    fn save_all(&mut self, ctx: &egui::Context) {
+        for i in 0..self.tabs.len() {
+            if matches!(&self.tabs[i], Tab::Editor(t) if t.doc.is_dirty() && t.doc.path.is_some()) {
+                self.save_tab(ctx, i);
+            }
+        }
+    }
+
+    fn close(&mut self, ctx: &egui::Context, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if let Tab::Editor(t) = &self.tabs[index] {
+            // Comme IntelliJ : un fichier modifié est enregistré, jamais perdu.
+            if t.doc.is_dirty() && t.doc.path.is_some() && !self.save_tab(ctx, index) {
+                return;
+            }
+            if let Tab::Editor(t) = &self.tabs[index]
+                && let Some(p) = &t.doc.path
+            {
+                self.closed.push(p.clone());
+            }
+        }
+        self.tabs.remove(index);
+        if self.active > index || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        if let Some(t) = self.editor() {
+            t.view.focus();
+        }
+    }
+
+    fn reload_settings(&mut self, ctx: &egui::Context) {
+        let (s, err) = Settings::load();
+        let font_changed = s.code_font != self.settings.code_font;
+        crate::i18n::set(&s.language);
+        self.base_code_size = s.code_font_size;
+        if s.lsp != self.settings.lsp {
+            self.lsp.restart(&s.lsp);
+        }
+        let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
+        let linters_changed = s.linters != self.settings.linters;
+        self.settings = s;
+        if disabled_changed {
+            self.refilter_all();
+        }
+        if linters_changed {
+            self.drop_disabled_linters();
+        }
+        theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
+        if font_changed {
+            crate::fonts::install(ctx, self.settings.code_font.as_deref());
+        }
+        self.message = Some(match err {
+            Some(e) => (e, true),
+            None => (t("Réglages appliqués").into(), false),
+        });
+    }
+
+    /// Applique des réglages en cours d'écriture, s'ils sont du JSON valide.
+    fn apply_settings_text(&mut self, ctx: &egui::Context, text: &str) {
+        match serde_json::from_str::<Settings>(text) {
+            Ok(s) => {
+                let font_changed = s.code_font != self.settings.code_font;
+                let size_changed = s.code_font_size != self.base_code_size || s.ui_font_size != self.settings.ui_font_size;
+                crate::i18n::set(&s.language);
+                self.base_code_size = s.code_font_size;
+                if s.lsp != self.settings.lsp {
+                    self.lsp.restart(&s.lsp);
+                }
+                let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
+                let linters_changed = s.linters != self.settings.linters;
+                self.settings = s;
+                if disabled_changed {
+                    self.refilter_all();
+                }
+                if linters_changed {
+                    self.drop_disabled_linters();
+                }
+                if size_changed {
+                    theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
+                }
+                if font_changed {
+                    crate::fonts::install(ctx, self.settings.code_font.as_deref());
+                }
+                self.message = Some((t("Réglages appliqués").into(), false));
+            }
+            Err(e) => self.message = Some((tr!("Réglages : {}", e), true)),
+        }
+    }
+
+    fn switch_project(&mut self, ctx: &egui::Context, root: PathBuf) {
+        self.git_head.clear();
+        self.git_marks = (usize::MAX, HashMap::new());
+        self.git_checked = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
+        self.save_all(ctx);
+        self.save_session();
+        self.recent_files.clear();
+        self.bookmarks.clear();
+        self.excluded.clear();
+        self.sql_db = None;
+        self.sql_checked.clear();
+        self.nav_back.clear();
+        self.nav_fwd.clear();
+        self.nav_last = None;
+        self.tabs.clear();
+        self.active = 0;
+        self.closed.clear();
+        self.tree = Tree::default();
+        self.tree.expanded.insert(root.clone());
+        self.tool_diags.clear();
+        self.raw_diags.clear();
+        self.inspector = Default::default();
+        self.magod = Default::default();
+        self.find = FindBar::default();
+        self.root = root.clone();
+        self.state.touch_project(&root);
+        self.indexer = Indexer::default();
+        self.indexer.start(ctx, &root, &self.settings);
+        self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())));
+        self.message = Some((tr!("Projet : {}", root.display()), false));
+        self.restore_session(ctx);
+    }
+
+    /// Recherche dans le projet, dans un nouvel onglet de résultats.
+    fn start_grep(&mut self, ctx: &egui::Context, q: String, replace: Option<String>, word: bool, scope: Option<PathBuf>, title: Option<String>) {
+        let job = search::grep(ctx, &self.root, &q, replace.is_some(), word, scope.as_deref(), &self.settings, &self.excluded);
+        self.tabs.push(Tab::Search(Box::new(SearchTab { query: q, job, selected: 0, replace, replaced: None, word, title, view: Default::default() })));
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Le mot (identifiant, variable PHP avec son « $ ») à une position de l'onglet actif.
+    fn word_at(&mut self, pos: usize) -> Option<String> {
+        let t = self.editor()?;
+        let w = t.doc.word_at(pos);
+        let word = t.doc.rope.slice(w).to_string();
+        (!word.trim().is_empty() && word.chars().any(|c| c.is_alphanumeric() || c == '_')).then_some(word)
+    }
+
+    /// Alt-F7 : les usages du nom (mot entier) ; une variable PHP, dans son fichier seulement.
+    fn find_usages(&mut self, ctx: &egui::Context, pos: usize) {
+        let Some(word) = self.word_at(pos) else {
+            self.message = Some((t("Aucun symbole sous le curseur").into(), false));
+            return;
+        };
+        let file = self.editor().and_then(|t| t.doc.path.clone());
+        let local = word.starts_with('$') && word != "$this";
+        let title = if local { tr!("Usages de « {} » dans ce fichier", word) } else { tr!("Usages de « {} »", word) };
+        self.start_grep(ctx, word, None, true, if local { file } else { None }, Some(title));
+    }
+
+    /// Maj-F6 : demande le nouveau nom.
+    fn start_rename(&mut self, pos: usize) {
+        let Some(word) = self.word_at(pos) else {
+            self.message = Some((t("Aucun symbole sous le curseur").into(), false));
+            return;
+        };
+        let local = if word.starts_with('$') && word != "$this" {
+            let t = self.editor().expect("onglet actif");
+            let line = t.doc.line_of(pos);
+            let (a, b) = t.doc.member_at(line).unwrap_or((0, t.doc.len_lines().saturating_sub(1)));
+            Some((t.doc.line_start(a), t.doc.line_end(b)))
+        } else {
+            None
+        };
+        self.overlay = Overlay::Rename { new: word.clone(), old: word, local };
+    }
+
+    /// Renomme : une variable directement dans sa fonction ; un autre symbole dans tout le
+    /// projet, d'abord en aperçu (onglet de résultats et bouton Remplacer).
+    fn rename(&mut self, ctx: &egui::Context, old: &str, new: &str, local: Option<(usize, usize)>) {
+        let new = new.trim();
+        if new.is_empty() || new == old {
+            return;
+        }
+        match local {
+            Some((a, b)) => {
+                let re = word_regex(old);
+                let Some(t) = self.editor() else { return };
+                let found: Vec<std::ops::Range<usize>> = t.doc.find_all(&re, usize::MAX).into_iter().filter(|r| r.start >= a && r.end <= b).collect();
+                let n = found.len();
+                t.doc.seal_history();
+                t.doc.apply(found.into_iter().map(|r| (r, new.to_string())).collect(), Kind::Other);
+                t.doc.seal_history();
+                self.message = Some((tr!("{} occurrence(s) renommée(s)", n), false));
+            }
+            None => {
+                let title = tr!("Renommer « {} » en « {} »", old, new);
+                self.start_grep(ctx, old.to_string(), Some(new.to_string()), true, None, Some(title));
+            }
+        }
+    }
+
+    /// Ouvre (ou retrouve) l'onglet d'historique local d'un fichier, juste après l'onglet actif.
+    fn open_history(&mut self, path: &Path) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::History(h) if h.path == path)) {
+            self.active = i;
+            return;
+        }
+        let live = self.tabs.iter().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some((e.doc.rope.to_string(), e.doc.version())),
+            _ => None,
+        });
+        let (text, version) = live.unwrap_or_else(|| (std::fs::read_to_string(path).unwrap_or_default(), u64::MAX));
+        let tab = crate::historyview::HistoryTab::new(path.to_path_buf(), &text, version);
+        if tab.versions() == 0 {
+            self.message = Some((t("Aucune version enregistrée de ce fichier : chaque enregistrement en garde une").into(), false));
+        }
+        let at = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(at, Tab::History(Box::new(tab)));
+        self.active = at;
+    }
+
+    /// Alt-M : une opération de manipulation de texte sur l'onglet actif.
+    fn string_op(&mut self, op: tenet_core::strmanip::Op) {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let Some(t) = self.editor() else { return };
+        t.doc.seal_history();
+        let changed = t.doc.string_op(op, seed);
+        t.doc.seal_history();
+        t.view.reveal();
+        if !changed {
+            self.message = Some((crate::i18n::t("Rien à transformer").into(), false));
+        }
+    }
+
+    /// Ctrl-Alt-L : le formateur du langage s'il est installé (rustfmt, ruff, prettier,
+    /// php-cs-fixer), sinon la réindentation intégrée.
+    fn reformat(&mut self) {
+        let Some(t) = self.editor() else { return };
+        let path = t.doc.path.clone();
+        let only_sel = t.doc.sels.iter().any(|s| !s.is_empty());
+        let file = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let external: Option<(&str, Vec<String>)> = match t.doc.language {
+            Language::Rust => Some(("rustfmt", vec!["--edition".into(), "2024".into(), "--emit".into(), "stdout".into()])),
+            Language::Python => Some(("ruff", vec!["format".into(), "--stdin-filename".into(), file.clone(), "-".into()])),
+            Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Css | Language::Html | Language::Json | Language::Yaml | Language::Markdown => Some(("prettier", vec!["--stdin-filepath".into(), file.clone()])),
+            _ => None,
+        };
+        if !only_sel
+            && let Some((prog, args)) = external
+            && let Some(out) = run_filter(prog, &args, &t.doc.rope.to_string())
+        {
+            let (line, col) = t.doc.line_col(t.doc.primary().head);
+            let len = t.doc.rope.len_chars();
+            if out != t.doc.rope.to_string() {
+                t.doc.seal_history();
+                t.doc.apply(vec![(0..len, out)], Kind::Other);
+                t.doc.seal_history();
+                let line = line.min(t.doc.len_lines().saturating_sub(1));
+                let p = t.doc.pos(line, col);
+                t.doc.set_cursor(p, false);
+            }
+            self.message = Some((tr!("Code reformaté ({})", prog), false));
+            return;
+        }
+        t.doc.seal_history();
+        let n = t.doc.reindent(only_sel);
+        t.doc.seal_history();
+        self.message = Some((
+            match n {
+                Some(n) => tr!("{} ligne(s) réindentée(s)", n),
+                None => crate::i18n::t("Pas de formateur pour ce langage").to_string(),
+            },
+            false,
+        ));
+    }
+
+    /// Lignes des signets du fichier de l'onglet ; ceux dont la ligne a changé sont recalés
+    /// sur la ligne de même texte la plus proche.
+    fn bookmark_lines(bookmarks: &mut [(PathBuf, usize, String)], t: &mut EditorTab) -> Vec<usize> {
+        let Some(path) = t.doc.path.as_ref() else { return Vec::new() };
+        let v = t.doc.version();
+        let n = t.doc.len_lines();
+        let mut out = Vec::new();
+        for b in bookmarks.iter_mut().filter(|b| &b.0 == path) {
+            if t.marks_version != v && !b.2.is_empty() && (b.1 >= n || t.doc.line_text(b.1).trim() != b.2) {
+                let found = (1..400).flat_map(|d| [b.1.checked_sub(d), Some(b.1 + d)]).flatten().find(|&l| l < n && t.doc.line_text(l).trim() == b.2);
+                if let Some(l) = found {
+                    b.1 = l;
+                }
+            }
+            b.1 = b.1.min(n.saturating_sub(1));
+            out.push(b.1);
+        }
+        t.marks_version = v;
+        out
+    }
+
+    // ------------------------------------------------------------------ session
+
+    /// L'état du projet à retrouver à la prochaine ouverture.
+    fn session(&self) -> crate::settings::ProjectSession {
+        let files = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                Tab::Editor(t) => t.doc.path.as_ref().map(|p| crate::settings::FileSession {
+                    path: p.clone(),
+                    cursor: t.doc.primary().head,
+                    scroll: t.view.scroll_y(),
+                    folds: t.doc.folds.iter().map(|f| f.0).collect(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let active = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => t.doc.path.clone(),
+            _ => None,
+        };
+        let mut expanded: Vec<PathBuf> = self.tree.expanded.iter().filter(|p| p.starts_with(&self.root) && **p != self.root).cloned().collect();
+        expanded.sort();
+        expanded.truncate(500);
+        crate::settings::ProjectSession {
+            files,
+            active,
+            expanded,
+            show_tree: self.show_tree,
+            tree_width: self.tree_width,
+            show_problems: self.show_problems,
+            problems_height: self.problems_height,
+            recent_files: self.recent_files.clone(),
+            bookmarks: self.bookmarks.clone(),
+            excluded: self.excluded.clone(),
+            sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
+        }
+    }
+
+    /// Enregistre la session si elle a changé.
+    fn save_session(&mut self) {
+        let s = self.session();
+        if self.state.sessions.get(&self.root) != Some(&s) {
+            self.state.sessions.insert(self.root.clone(), s);
+            self.state.save();
+        }
+    }
+
+    /// Rouvre les onglets, les dossiers dépliés et les panneaux du projet comme on les a laissés.
+    fn restore_session(&mut self, ctx: &egui::Context) {
+        let Some(sess) = self.state.sessions.get(&self.root).cloned() else { return };
+        self.show_tree = sess.show_tree;
+        self.tree_width = sess.tree_width.clamp(160.0, 600.0);
+        self.show_problems = sess.show_problems;
+        self.problems_height = sess.problems_height.clamp(80.0, 600.0);
+        self.recent_files = sess.recent_files.into_iter().filter(|p| p.is_file()).collect();
+        self.bookmarks = sess.bookmarks.into_iter().filter(|b| b.0.is_file()).collect();
+        self.excluded = sess.excluded.into_iter().filter(|d| d.starts_with(&self.root) && d.is_dir()).collect();
+        self.sql_db = sess.sql_db.map(|(c, d)| crate::sqlcheck::SqlDb::open(ctx, &c, &d));
+        for d in sess.expanded {
+            if d.starts_with(&self.root) && d.is_dir() {
+                self.tree.expanded.insert(d);
+            }
+        }
+        // Sans analyse : seul l'onglet affiché sera analysé (et les autres en y arrivant).
+        self.quiet_open = true;
+        for f in &sess.files {
+            if !f.path.is_file() {
+                continue;
+            }
+            self.open(ctx, &f.path, None);
+            if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+                && t.doc.path.as_ref() == Some(&f.path)
+            {
+                for &l in &f.folds {
+                    if l < t.doc.len_lines() && !t.doc.is_folded(l) {
+                        t.doc.toggle_fold(l);
+                    }
+                }
+                t.doc.set_cursor(f.cursor.min(t.doc.rope.len_chars()), false);
+                t.view.restore_scroll(f.scroll);
+            }
+        }
+        self.quiet_open = false;
+        if let Some(a) = &sess.active
+            && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(a)))
+        {
+            self.active = i;
+        }
+        self.nav_last = None;
+    }
+
+    /// Fichiers récents, et historique de navigation : un changement de fichier ou un saut de
+    /// plus de 12 lignes est un nouvel emplacement.
+    fn track_locations(&mut self) {
+        let cur = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => t.doc.path.clone().map(|p| (p, t.doc.primary().head, t.doc.line_of(t.doc.primary().head))),
+            _ => None,
+        };
+        if let Some((p, _, _)) = &cur
+            && self.recent_files.first() != Some(p)
+        {
+            self.recent_files.retain(|r| r != p);
+            self.recent_files.insert(0, p.clone());
+            self.recent_files.truncate(50);
+        }
+        if let (Some((lp, lpos, lline)), Some((p, _, line))) = (&self.nav_last, &cur) {
+            let jump = lp != p || lline.abs_diff(*line) > 12;
+            if jump && !self.nav_moving {
+                self.nav_back.push((lp.clone(), *lpos));
+                if self.nav_back.len() > 100 {
+                    self.nav_back.remove(0);
+                }
+                self.nav_fwd.clear();
+            }
+        }
+        if cur.is_some() {
+            self.nav_last = cur;
+        }
+        self.nav_moving = false;
+    }
+
+    /// Ctrl-Alt-← / → : l'emplacement précédent ou suivant.
+    fn navigate(&mut self, ctx: &egui::Context, back: bool) {
+        let target = if back { self.nav_back.pop() } else { self.nav_fwd.pop() };
+        let Some((path, pos)) = target else { return };
+        if let Some((p, here, _)) = self.nav_last.clone() {
+            if back { self.nav_fwd.push((p, here)) } else { self.nav_back.push((p, here)) }
+        }
+        self.nav_moving = true;
+        self.open(ctx, &path, None);
+        if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
+            t.doc.set_cursor(pos.min(t.doc.rope.len_chars()), false);
+            t.doc.reveal_cursors();
+            t.view.reveal();
+        }
+    }
+
+    fn start_dialog(&mut self, ctx: &egui::Context, kind: DialogKind) {
+        let (title, start) = match kind {
+            DialogKind::OpenFile => (t("Ouvrir un fichier"), self.root.clone()),
+            DialogKind::SaveAs => (t("Enregistrer sous"), self.editor().and_then(|e| e.doc.path.clone()).unwrap_or_else(|| self.root.clone())),
+            DialogKind::OpenProject => (t("Ouvrir un projet"), self.root.clone()),
+        };
+        self.dialog = Some((kind, crate::platform::file_dialog(ctx, kind, title, start)));
+    }
+
+    fn poll_dialog(&mut self, ctx: &egui::Context) {
+        let Some((kind, slot)) = &self.dialog else {
+            return;
+        };
+        let Some(result) = slot.lock().unwrap().take() else {
+            return;
+        };
+        let kind = *kind;
+        self.dialog = None;
+        let Some(path) = result else { return };
+        match kind {
+            DialogKind::OpenFile => self.open(ctx, &path, None),
+            DialogKind::OpenProject => self.switch_project(ctx, path),
+            DialogKind::SaveAs => {
+                if let Some(t) = self.editor() {
+                    t.doc.path = Some(path.clone());
+                    t.doc.language = Language::from_path(&path);
+                }
+                let i = self.active;
+                self.save_tab(ctx, i);
+                if let Some(parent) = path.parent() {
+                    self.tree.children.remove(parent);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ commandes
+
+    /// Les signatures du fichier de l'onglet, recalculées quand il change.
+    fn tab_sigs(t: &mut EditorTab) -> std::sync::Arc<Vec<tenet_core::signature::Signature>> {
+        let v = t.doc.version();
+        if t.sigs.0 != v {
+            t.sigs = (v, std::sync::Arc::new(t.doc.signatures()));
+        }
+        t.sigs.1.clone()
+    }
+
+    fn rel_path(root: &Path, t: &EditorTab) -> String {
+        t.doc.path.as_deref().map(|p| p.strip_prefix(root).unwrap_or(p).display().to_string()).unwrap_or_default()
+    }
+
+    /// Aide aux paramètres : l'appel qui entoure le curseur, recherché quand le texte ou le
+    /// curseur bougent. `force` (Ctrl-Maj-P) la rouvre après un Échap.
+    fn update_param_popup(t: &mut EditorTab, root: &Path, index: Option<&crate::project::ProjectIndex>, enabled: bool, force: bool) {
+        let key = (t.doc.version(), t.doc.primary().head);
+        if (key == t.param_key && !force) || !(enabled || force) {
+            return;
+        }
+        t.param_key = key;
+        // La documentation de Ctrl-Q suit le curseur : elle se ferme s'il bouge.
+        if t.view.doc_popup.as_ref().is_some_and(|d| !d.hover) {
+            t.view.doc_popup = None;
+        }
+        let head = t.doc.primary().head;
+        let Some(call) = (t.doc.primary().is_empty() && t.doc.sels.len() == 1).then(|| t.doc.call_at(head)).flatten() else {
+            t.view.param_popup = None;
+            return;
+        };
+        if force {
+            t.view.param_dismissed = None;
+        }
+        if t.view.param_dismissed == Some(call.open) {
+            t.view.param_popup = None;
+            return;
+        }
+        t.view.param_dismissed = None;
+        // Même appel, autre argument : on garde les signatures trouvées.
+        if let Some(p) = &mut t.view.param_popup
+            && p.anchor == call.open
+            && !force
+        {
+            p.arg = Some(call.arg);
+            return;
+        }
+        let sigs = Self::tab_sigs(t);
+        let lang = t.doc.language;
+        let entries = crate::docpop::for_call(lang, &call, &sigs, &Self::rel_path(root, t), index);
+        t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false });
+    }
+
+    /// Autocomplétion par l'IA : une demande part après une courte pause de frappe, quand le
+    /// curseur est en fin de ligne (ou seulement suivi de fermetures) ; la proposition arrive
+    /// au fil de l'eau et s'affiche en texte fantôme.
+    fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings) {
+        let (version, head) = (t.doc.version(), t.doc.primary().head);
+        // Réception
+        if let Some((id, pos, ver)) = t.ai_req {
+            if ver != version || pos != head {
+                ai.cancel();
+                t.ai_req = None;
+            } else if let Some((text, done)) = ai.answer(id) {
+                let clean = clean_proposal(&t.doc, pos, &text);
+                if !clean.is_empty() && !t.view.completion_open() {
+                    t.view.ghost = Some(crate::editor::Ghost { pos, text: clean, version });
+                }
+                if done {
+                    t.ai_req = None;
+                }
+            }
+        }
+        // Une édition (pas un simple déplacement) programme une demande.
+        if version != t.ai_seen {
+            t.ai_seen = version;
+            t.ai_due = None;
+            if t.view.ghost.is_none() && eligible(&t.doc) {
+                let delay = Duration::from_millis(settings.ai_delay_ms.clamp(0, 2000));
+                t.ai_due = Some((Instant::now() + delay, version, head));
+                ctx.request_repaint_after(delay);
+            }
+        }
+        if let Some((due, ver, pos)) = t.ai_due {
+            if ver != version || pos != head {
+                t.ai_due = None;
+            } else if Instant::now() >= due {
+                t.ai_due = None;
+                let line = t.doc.line_of(head);
+                // Début du préfixe aligné sur 16 lignes : il ne bouge pas pendant la frappe,
+                // le serveur garde son calcul en cache.
+                let start = line.saturating_sub(80) / 16 * 16;
+                let end_line = (line + 40).min(t.doc.len_lines());
+                let a = t.doc.line_start(start);
+                let b = if end_line >= t.doc.len_lines() { t.doc.rope.len_chars() } else { t.doc.line_start(end_line) };
+                let prefix = t.doc.rope.slice(a..head).to_string();
+                let suffix = t.doc.rope.slice(head..b).to_string();
+                if let Some(id) = ai.request(prefix, suffix, settings.ai_max_lines.clamp(1, 40)) {
+                    t.ai_req = Some((id, head, version));
+                }
+            } else {
+                ctx.request_repaint_after(due - Instant::now());
+            }
+        }
+    }
+
+    /// Documentation du nom à cette position (Ctrl-Q, ou survol).
+    fn show_doc(&mut self, ctx: &egui::Context, pos: usize, hover: bool) {
+        let index = self.indexer.current();
+        let root = self.root.clone();
+        let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
+        let Some(target) = t.doc.doc_target(pos) else {
+            if !hover {
+                self.message = Some((crate::i18n::t("Pas de documentation ici").into(), false));
+            }
+            return;
+        };
+        let sigs = Self::tab_sigs(t);
+        let lang = t.doc.language;
+        let entries = crate::docpop::for_target(lang, &target, &sigs, &Self::rel_path(&root, t), index.as_deref());
+        // Rien dans l'index : le serveur de langage répondra peut-être (Event::Hover).
+        if entries.is_empty()
+            && let Some(path) = &t.doc.path
+            && self.lsp.hover(ctx, path, &t.doc, pos)
+        {
+            self.hover_pending = hover;
+            return;
+        }
+        if entries.is_empty() {
+            if !hover {
+                self.message = Some((crate::i18n::t("Pas de documentation trouvée").into(), false));
+            }
+            return;
+        }
+        t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover });
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let mut run = Vec::new();
+        ctx.input_mut(|i| {
+            // Les plus précis d'abord : egui ignore Maj et Alt quand un raccourci ne les nomme
+            // pas, et Ctrl-P répondrait aussi à Ctrl-Maj-P.
+            let mut entries: Vec<&commands::Entry> = commands::ENTRIES.iter().collect();
+            entries.sort_by_key(|e| e.key.map_or(0, |(m, _)| -(m.shift as i32 + m.alt as i32)));
+            let term_focused = self.term_focused;
+            // Bases de données : biodb garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
+            // commandes de la fenêtre restent à tenet.
+            let db_mode = self.db_mode;
+            for e in entries {
+                if term_focused && e.cmd != Cmd::Terminal {
+                    continue;
+                }
+                if db_mode && !matches!(e.cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::FindInProject) {
+                    continue;
+                }
+                if let Some((m, k)) = e.key
+                    && i.consume_key(m, k)
+                {
+                    run.push(e.cmd);
+                    // Alt-0, Alt-1… : la touche arrive aussi en texte, qu'aucun champ ne doit recevoir.
+                    if let Some(c) = k.symbol_or_name().chars().next().filter(|_| m.alt && !m.ctrl) {
+                        i.events.retain(|ev| !matches!(ev, egui::Event::Text(t) if t.chars().eq(std::iter::once(c))));
+                    }
+                }
+            }
+            // Alt-← / Alt-→ aussi, comme dans un navigateur (le raccourci de la table est Ctrl-Alt).
+            if !term_focused && !db_mode {
+                if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
+                    run.push(Cmd::NavBack);
+                }
+                if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
+                    run.push(Cmd::NavForward);
+                }
+            }
+        });
+        // F3 / Maj-F3 : occurrence suivante / précédente de la recherche.
+        let (f3, sf3) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::SHIFT, Key::F3)));
+        for cmd in run {
+            self.run(ctx, cmd);
+        }
+        if f3 {
+            self.find_step(true);
+        }
+        if sf3 {
+            self.find_step(false);
+        }
+    }
+
+    /// Commandes d'édition, sur le document actif. Faux si la commande n'en est pas une.
+    fn run_edit(&mut self, ctx: &egui::Context, cmd: Cmd) -> bool {
+        let Some(t) = self.editor() else { return false };
+        let doc = &mut t.doc;
+        match cmd {
+            Cmd::Undo => {
+                doc.undo();
+            }
+            Cmd::Redo => {
+                doc.redo();
+            }
+            Cmd::Cut => {
+                let text = doc.cut();
+                ctx.copy_text(text);
+            }
+            Cmd::Copy => ctx.copy_text(doc.copy().0),
+            Cmd::Paste => {
+                if let Some(text) = crate::platform::clipboard_text() {
+                    doc.paste(&text);
+                }
+            }
+            Cmd::SelectAll => doc.select_all(),
+            Cmd::Duplicate => doc.duplicate(),
+            Cmd::JoinLines => doc.join_lines(),
+            Cmd::ToggleCase => doc.toggle_case(),
+            Cmd::ExpandSelection => {
+                let before = doc.sels.clone();
+                if doc.expand_selection() {
+                    t.view.sel_stack.push(before);
+                }
+            }
+            Cmd::ShrinkSelection => {
+                if let Some(prev) = t.view.sel_stack.pop() {
+                    doc.primary = doc.primary.min(prev.len().saturating_sub(1));
+                    doc.sels = prev;
+                }
+            }
+            Cmd::DeleteLine => doc.delete_lines(),
+            Cmd::ToggleComment => doc.toggle_comment(),
+            Cmd::NextOccurrence => doc.select_next_occurrence(),
+            Cmd::AllOccurrences => doc.select_all_occurrences(),
+            Cmd::CursorAbove => doc.add_cursor_vertical(false),
+            Cmd::CursorBelow => doc.add_cursor_vertical(true),
+            Cmd::MoveLineUp => doc.move_lines(false),
+            Cmd::MoveLineDown => doc.move_lines(true),
+            Cmd::Indent => doc.indent(false),
+            Cmd::Outdent => doc.indent(true),
+            Cmd::PrevMember => doc.goto_member(false),
+            Cmd::NextMember => doc.goto_member(true),
+            Cmd::Fold => doc.fold_at_cursor(),
+            Cmd::Unfold => doc.unfold_at_cursor(),
+            Cmd::FoldAll => doc.fold_all(),
+            Cmd::UnfoldAll => doc.unfold_all(),
+            Cmd::Complete => t.view.update_completion(&t.doc, true),
+            _ => return false,
+        }
+        t.view.reveal();
+        t.view.focus();
+        true
+    }
+
+    fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        if self.run_edit(ctx, cmd) {
+            return;
+        }
+        match cmd {
+            Cmd::NewFile => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Editor(Box::new(EditorTab::new(Document::new("", Language::Plain)))));
+                self.active = at;
+            }
+            Cmd::OpenFile => self.start_dialog(ctx, DialogKind::OpenFile),
+            Cmd::OpenProject => {
+                let base = crate::platform::home().map(|h| h.join("Work")).filter(|p| p.is_dir()).unwrap_or_else(|| self.root.parent().unwrap_or(&self.root).to_path_buf());
+                self.overlay = Overlay::Projects { query: String::new(), job: search::find_repos(ctx, &base), selected: 0 };
+            }
+            Cmd::Save => {
+                // Comme IntelliJ, Ctrl-S enregistre tout (le fichier actif d'abord, pour le message).
+                let i = self.active;
+                if matches!(self.tabs.get(i), Some(Tab::Editor(_))) {
+                    self.save_tab(ctx, i);
+                }
+                self.save_all(ctx);
+            }
+            Cmd::SaveAs => self.start_dialog(ctx, DialogKind::SaveAs),
+            Cmd::SaveAll => self.save_all(ctx),
+            Cmd::CloseTab => self.close(ctx, self.active),
+            Cmd::ReopenTab => {
+                if let Some(p) = self.closed.pop() {
+                    self.open(ctx, &p, None);
+                }
+            }
+            Cmd::NavBack => self.navigate(ctx, true),
+            Cmd::ToggleBookmark => {
+                if let Some(t) = self.editor()
+                    && let Some(path) = t.doc.path.clone()
+                {
+                    let line = t.doc.line_of(t.doc.primary().head);
+                    let text = t.doc.line_text(line).trim().to_string();
+                    match self.bookmarks.iter().position(|b| b.0 == path && b.1 == line) {
+                        Some(i) => {
+                            self.bookmarks.remove(i);
+                        }
+                        None => self.bookmarks.push((path, line, text)),
+                    }
+                }
+            }
+            Cmd::ShowBookmarks => {
+                if self.bookmarks.is_empty() {
+                    self.message = Some((t("Aucun signet (F11 pour en poser un)").into(), false));
+                } else {
+                    let root = self.root.clone();
+                    let items = self
+                        .bookmarks
+                        .iter()
+                        .map(|(p, l, text)| (if text.is_empty() { format!("{}", l + 1) } else { text.chars().take(90).collect() }, format!("{}:{}", p.strip_prefix(&root).unwrap_or(p).display(), l + 1), p.clone(), *l))
+                        .collect();
+                    self.overlay = Overlay::Choose { title: t("Signets").to_string(), items, selected: 0 };
+                }
+            }
+            Cmd::ToggleBlame => {
+                let root = self.root.clone();
+                if let Some(t) = self.editor() {
+                    if t.blame.is_some() {
+                        t.blame = None;
+                    } else if let Some(p) = t.doc.path.clone() {
+                        t.blame = Some(crate::history::blame(ctx, &root, &p));
+                    }
+                }
+            }
+            Cmd::LocalHistory => {
+                if let Some(path) = self.editor().and_then(|t| t.doc.path.clone()) {
+                    self.open_history(&path);
+                }
+            }
+            Cmd::Terminal => {
+                if self.terminals.is_empty() {
+                    self.new_terminal(ctx, None);
+                } else if self.show_terminal && self.term_focused {
+                    self.show_terminal = false;
+                } else {
+                    self.show_terminal = true;
+                    self.term_focus_request = true;
+                }
+            }
+            Cmd::ClaudeCode => self.new_terminal(ctx, Some("claude")),
+            Cmd::ExternalTerminal => {
+                if let Err(e) = crate::platform::open_terminal(&self.root) {
+                    self.message = Some((tr!("Terminal : {}", e), true));
+                }
+            }
+            Cmd::Reformat => self.reformat(),
+            Cmd::StringManipulation => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
+            Cmd::ShowIntentions => {
+                // L'inspection signalée sous le curseur : la plus grave qui a un code.
+                let line = self.editor().map(|t| t.doc.line_of(t.doc.primary().head));
+                let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line)) && !d.breaks_syntax()).collect();
+                here.sort_by_key(|d| std::cmp::Reverse(d.severity));
+                let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
+                if let Some(t) = self.editor() {
+                    let mut items = t.doc.intentions();
+                    if let (Some(code), Some(line)) = (&code, here.first().map(|d| d.line)) {
+                        items.extend(suppress_intentions(&mut t.doc, code, line));
+                    }
+                    let version = t.doc.version();
+                    let at = t.view.caret_screen;
+                    self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code };
+                }
+            }
+            Cmd::ToggleNameStyle => self.string_op(tenet_core::strmanip::Op::ToggleStyle),
+            Cmd::FindUsages => {
+                if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
+                    self.find_usages(ctx, pos);
+                }
+            }
+            Cmd::Rename => {
+                if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
+                    self.start_rename(pos);
+                }
+            }
+            Cmd::NavForward => self.navigate(ctx, false),
+            Cmd::RecentFiles => {
+                let items: Vec<PathBuf> = self.recent_files.iter().filter(|p| p.is_file()).cloned().collect();
+                let selected = usize::from(items.len() > 1);
+                self.overlay = Overlay::Recent { query: String::new(), selected, items };
+            }
+            Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::QuickDoc => {
+                if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
+                    self.show_doc(ctx, pos, false);
+                }
+            }
+            Cmd::ParameterInfo => {
+                let (index, root, enabled) = (self.indexer.current(), self.root.clone(), self.settings.parameter_hints);
+                if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
+                    Self::update_param_popup(t, &root, index.as_deref(), enabled, true);
+                    if t.view.param_popup.is_none() {
+                        self.message = Some((crate::i18n::t("Pas d'appel de fonction sous le curseur").into(), false));
+                    }
+                }
+            }
+            Cmd::CopyPath => {
+                if let Some(p) = self.editor().and_then(|t| t.doc.path.clone()) {
+                    ctx.copy_text(p.display().to_string());
+                    self.message = Some((tr!("Copié : {}", p.display()), false));
+                }
+            }
+            Cmd::Find | Cmd::Replace => {
+                if let Some(q) = self.selection_text() {
+                    self.find.query = q;
+                }
+                let was_open = self.find.open;
+                self.find.open = true;
+                self.find.focus = true;
+                self.find.show_replace = cmd == Cmd::Replace || (was_open && self.find.show_replace);
+            }
+            Cmd::FindInProject | Cmd::ReplaceInProject => {
+                let query = self.selection_text().unwrap_or_default();
+                // Texte sélectionné : la recherche part aussitôt (le remplacement attend son texte).
+                if cmd == Cmd::FindInProject && !query.trim().is_empty() && !query.contains('\n') {
+                    self.start_grep(ctx, query, None, false, None, None);
+                } else {
+                    self.overlay = Overlay::Grep { query, replace: (cmd == Cmd::ReplaceInProject).then(String::new) };
+                }
+            }
+            Cmd::ToggleTree => self.set_side_view(ctx, SideView::Project),
+            Cmd::ShowChanges => self.set_side_view(ctx, SideView::Changes),
+            Cmd::GitCommit => {
+                if self.side_view != SideView::Changes || !self.show_tree {
+                    self.set_side_view(ctx, SideView::Changes);
+                }
+                self.focus_commit = true;
+            }
+            Cmd::GitPush => {
+                let top = self.git_top();
+                self.start_git(crate::git::push(ctx, &top));
+            }
+            Cmd::GitPull => {
+                let top = self.git_top();
+                self.start_git(crate::git::pull(ctx, &top));
+            }
+            Cmd::GitLog | Cmd::FileHistory => {
+                let top = self.git_top();
+                let file = if cmd == Cmd::FileHistory {
+                    let Some(p) = self.editor().and_then(|t| t.doc.path.clone()) else { return };
+                    Some(p.strip_prefix(&top).unwrap_or(&p).to_path_buf())
+                } else {
+                    None
+                };
+                if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Log(l) if l.file == file)) {
+                    self.active = i;
+                    if let Some(Tab::Log(l)) = self.tabs.get_mut(i) {
+                        l.reload(ctx);
+                    }
+                } else {
+                    let tab = crate::logview::LogTab::new(ctx, &top, file);
+                    let at = (self.active + 1).min(self.tabs.len());
+                    self.tabs.insert(at, Tab::Log(Box::new(tab)));
+                    self.active = at;
+                }
+            }
+            Cmd::GitOperations => {
+                let top = self.git_top();
+                self.overlay = Overlay::Git { query: String::new(), selected: 0, refs: crate::git::refs(ctx, &top) };
+            }
+            Cmd::ShowStructure => self.set_side_view(ctx, SideView::Structure),
+            Cmd::DiffHead => match self.editor().and_then(|t| t.doc.path.clone()) {
+                Some(p) => self.open_diff(ctx, &p),
+                None => self.message = Some((t("Aucun fichier à comparer").into(), false)),
+            },
+            Cmd::ToggleProblems => self.show_problems = !self.show_problems,
+            Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
+            Cmd::ZoomIn => self.zoom(ctx, 1.0),
+            Cmd::ZoomOut => self.zoom(ctx, -1.0),
+            Cmd::ZoomReset => {
+                let d = self.base_code_size - self.settings.code_font_size;
+                self.zoom(ctx, d);
+            }
+            Cmd::Palette => self.overlay = Overlay::Palette { query: String::new(), selected: 0 },
+            Cmd::GotoFile => {
+                let job = search::list_files(ctx, &self.root, &self.settings);
+                self.overlay = Overlay::Files { query: String::new(), job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: false };
+            }
+            Cmd::CompareWith => {
+                let job = search::list_files(ctx, &self.root, &self.settings);
+                self.overlay = Overlay::Files { query: String::new(), job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: true };
+            }
+            Cmd::GotoSymbol => {
+                let query = self.selection_text().unwrap_or_default();
+                self.overlay = Overlay::Symbols { query, selected: 0, cache: (String::from("\u{1}"), Vec::new()) };
+            }
+            Cmd::GotoMember => {
+                if let Some(t) = self.editor() {
+                    let cursor_line = t.doc.line_of(t.doc.primary().head);
+                    let items: Vec<(ItemKind, String, usize, usize)> = t.doc.outline().iter().map(|i| (i.kind, i.name.clone(), i.line, i.depth)).collect();
+                    let selected = items.iter().rposition(|i| i.2 <= cursor_line).unwrap_or(0);
+                    self.overlay = Overlay::Members { query: String::new(), selected, items };
+                }
+            }
+            Cmd::GotoLine => self.overlay = Overlay::GotoLine { query: String::new() },
+            Cmd::GotoDeclaration => {
+                if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
+                    self.goto_declaration(ctx, pos);
+                }
+            }
+            Cmd::NextProblem => self.goto_problem(true),
+            Cmd::PrevProblem => self.goto_problem(false),
+            Cmd::NextTab | Cmd::PrevTab if !self.tabs.is_empty() => {
+                let n = self.tabs.len();
+                self.active = if cmd == Cmd::NextTab { (self.active + 1) % n } else { (self.active + n - 1) % n };
+                if let Some(t) = self.editor() {
+                    t.view.focus();
+                }
+            }
+            Cmd::Analyze => {
+                if let Some(t) = self.editor()
+                    && let Some(path) = t.doc.path.clone()
+                {
+                    let (lang, text) = (t.doc.language, t.doc.rope.to_string());
+                    self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
+                self.magod.text(&path, &text);
+                }
+            }
+            Cmd::InstallServers => self.start_git(crate::lsp::install(ctx)),
+            Cmd::Databases => {
+                self.db_mode = !self.db_mode;
+                if self.db_mode && self.biodb.is_none() {
+                    self.biodb = Some(Box::new(biodb_app::app::App::embedded(ctx)));
+                }
+                if !self.db_mode
+                    && let Some(t) = self.editor()
+                {
+                    t.view.focus();
+                }
+            }
+            Cmd::SqlDatabase => {
+                let mut items: Vec<(String, String, String)> = vec![(String::new(), t("Aucune : seulement les erreurs visibles sans serveur").to_string(), String::new())];
+                items.extend(crate::sqlcheck::choices());
+                if items.len() == 1 {
+                    self.message = Some((t("Aucune connexion MySQL dans biodb (~/.config/biodb/biodb.json)").into(), true));
+                } else {
+                    let selected = self.sql_db.as_ref().and_then(|d| items.iter().position(|i| i.0 == d.conn_id && i.2 == d.database)).unwrap_or(0);
+                    self.overlay = Overlay::SqlDb { items, selected };
+                }
+            }
+            Cmd::Reindex => {
+                self.tree.children.clear();
+                self.indexer.start(ctx, &self.root, &self.settings);
+            }
+            Cmd::Settings => {
+                if let Some(p) = crate::settings::path() {
+                    self.open(ctx, &p, None);
+                }
+            }
+            Cmd::PhpstanBootstrap => {
+                let p = self.root.join(".tenet/constants.php");
+                if p.exists() {
+                    self.open(ctx, &p, None);
+                } else {
+                    self.message = Some((t("Pas encore de constantes déclarées (projet sans PHP, ou index en cours)").into(), false));
+                }
+            }
+            Cmd::About => {
+                self.message = Some((format!("Tenet {} — Rust, egui, Tree-sitter ; analyse : Mago, PHPStan, ruff, ty, oxlint", env!("CARGO_PKG_VERSION")), false));
+            }
+            _ => {}
+        }
+    }
+
+    /// Le texte sélectionné, s'il tient sur une ligne.
+    fn selection_text(&mut self) -> Option<String> {
+        let t = self.editor()?;
+        let s = t.doc.primary();
+        let text = t.doc.rope.slice(s.range()).to_string();
+        (!text.is_empty() && !text.contains('\n')).then_some(text)
+    }
+
+    fn zoom(&mut self, ctx: &egui::Context, delta: f32) {
+        self.settings.code_font_size = (self.settings.code_font_size + delta).clamp(8.0, 40.0);
+        theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
+    }
+
+    // ------------------------------------------------------------------ navigation
+
+    fn goto_declaration(&mut self, ctx: &egui::Context, pos: usize) {
+        let Some(t) = self.editor() else { return };
+        let w = t.doc.word_at(pos);
+        let word: String = t.doc.rope.slice(w.clone()).to_string();
+        if word.trim().is_empty() {
+            return;
+        }
+        let here = t.doc.line_of(pos);
+        // Sur une déclaration, Ctrl-clic montre ses usages (comme IntelliJ).
+        let on_declaration = t.doc.outline().iter().any(|i| i.name == word && i.line == here);
+        if on_declaration {
+            self.find_usages(ctx, pos);
+            return;
+        }
+        // Variable : sa première apparition dans le fichier ; déjà dessus, ses usages.
+        if word.starts_with('$') {
+            match t.doc.find(&word, 0, true) {
+                Some(r) if r.start < w.start => {
+                    t.doc.sels = vec![Selection::new(r.start, r.end)];
+                    t.doc.primary = 0;
+                    t.doc.reveal_cursors();
+                    t.view.reveal();
+                }
+                _ => self.find_usages(ctx, pos),
+            }
+            return;
+        }
+        // Dans le fichier d'abord.
+        let local = t.doc.outline().iter().find(|i| i.name == word && i.line != here).map(|i| i.line);
+        if let Some(line) = local {
+            let text = t.doc.line_text(line).into_owned();
+            let col = text.find(&word).map_or(0, |b| text[..b].chars().count());
+            let p = t.doc.pos(line, col);
+            t.doc.set_cursor(p, false);
+            t.doc.reveal_cursors();
+            t.view.reveal();
+            return;
+        }
+        let current = t.doc.path.clone();
+        // Le serveur de langage d'abord (réponse dans Event::Definition) ; l'index en secours.
+        if let Some(path) = current.clone()
+            && let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+            && self.lsp.definition(ctx, &path, &t.doc, pos, &word)
+        {
+            return;
+        }
+        self.goto_index(ctx, &word, current, here);
+    }
+
+    /// Aller à la déclaration par l'index du projet.
+    fn goto_index(&mut self, ctx: &egui::Context, word: &str, current: Option<PathBuf>, here: usize) {
+        let root = self.root.clone();
+        let Some(index) = self.indexer.current() else {
+            self.message = Some((crate::i18n::t("Index du projet en cours de construction…").into(), false));
+            return;
+        };
+        let excluded = &self.excluded;
+        let mut found: Vec<(String, String, PathBuf, usize)> = index
+            .lookup(word)
+            .into_iter()
+            .filter(|s| !(current.as_deref() == Some(&root.join(&s.path)) && s.line == here))
+            .map(|s| {
+                let label = match &s.container {
+                    Some(c) => format!("{c}::{}", s.name),
+                    None => s.name.clone(),
+                };
+                (label, format!("{}:{}", s.path.display(), s.line + 1), root.join(&s.path), s.line)
+            })
+            .collect();
+        // Les dossiers exclus n'y figurent pas, sauf s'il n'y a rien ailleurs.
+        if found.iter().any(|f| !excluded.iter().any(|d| f.2.starts_with(d))) {
+            found.retain(|f| !excluded.iter().any(|d| f.2.starts_with(d)));
+        }
+        match found.len() {
+            0 => self.message = Some((tr!("Aucune déclaration trouvée pour « {} »", word), false)),
+            1 => {
+                let (_, _, path, line) = found.into_iter().next().unwrap();
+                self.open_at_name(ctx, &path, line, word);
+            }
+            _ => self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items: found, selected: 0 },
+        }
+    }
+
+    /// Ouvre un fichier sur une ligne, le curseur sur `name` s'il y figure.
+    fn open_at_name(&mut self, ctx: &egui::Context, path: &Path, line: usize, name: &str) {
+        let col = std::fs::read_to_string(path).ok().and_then(|t| t.lines().nth(line).and_then(|l| l.find(name).map(|b| l[..b].chars().count()))).unwrap_or(0);
+        self.open(ctx, path, Some((line, col)));
+    }
+
+    fn active_diagnostics(&self) -> Vec<Diagnostic> {
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else {
+            return Vec::new();
+        };
+        let mut out = t.syntax.1.clone();
+        if let Some(p) = &t.doc.path
+            && let Some(map) = self.tool_diags.get(p)
+        {
+            for list in map.values() {
+                out.extend(list.iter().cloned());
+            }
+        }
+        out.sort_by_key(|d| (d.line, d.col));
+        out
+    }
+
+    fn goto_problem(&mut self, forward: bool) {
+        let diags = self.active_diagnostics();
+        let Some(t) = self.editor() else { return };
+        if diags.is_empty() {
+            return;
+        }
+        let line = t.doc.line_of(t.doc.primary().head);
+        let target = if forward { diags.iter().find(|d| d.line > line).or(diags.first()) } else { diags.iter().rev().find(|d| d.line < line).or(diags.last()) };
+        if let Some(d) = target {
+            let p = t.doc.pos(d.line, d.col);
+            t.doc.set_cursor(p, false);
+            t.doc.reveal_cursors();
+            t.view.reveal();
+            t.view.focus();
+            let msg = d.message.lines().next().unwrap_or("").to_string();
+            self.message = Some((format!("{} : {msg}", d.source), d.severity == Severity::Error));
+        }
+    }
+
+    fn find_step(&mut self, forward: bool) {
+        self.refresh_find();
+        let matches = self.find.cache.as_ref().map(|c| c.2.clone()).unwrap_or_default();
+        let Some(t) = self.editor() else { return };
+        if matches.is_empty() {
+            return;
+        }
+        let s = t.doc.primary();
+        let r = if forward {
+            matches.iter().find(|r| r.start >= s.end() && !(r.start == s.start() && r.end == s.end())).or(matches.first())
+        } else {
+            matches.iter().rev().find(|r| r.end <= s.start()).or(matches.last())
+        };
+        if let Some(r) = r {
+            t.doc.sels = vec![Selection::new(r.start, r.end)];
+            t.doc.primary = 0;
+            t.doc.reveal_cursors();
+            t.view.reveal();
+        }
+    }
+
+    /// Texte de remplacement d'une occurrence (avec $1… en mode expression régulière).
+    fn replacement_for(&self, re: &regex::Regex, found: &str) -> String {
+        if self.find.regex { re.replace(found, self.find.replace.as_str()).into_owned() } else { self.find.replace.clone() }
+    }
+
+    fn replace_one(&mut self) {
+        let Ok(re) = self.find.regex() else { return };
+        self.refresh_find();
+        let matches = self.find.cache.as_ref().map(|c| c.2.clone()).unwrap_or_default();
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let s = t.doc.primary();
+        if matches.iter().any(|r| r.start == s.start() && r.end == s.end()) {
+            let found = t.doc.rope.slice(s.range()).to_string();
+            let with = self.replacement_for(&re, &found);
+            if let Some(t) = self.editor() {
+                t.doc.seal_history();
+                t.doc.apply(vec![(s.start()..s.end(), with)], Kind::Other);
+                t.doc.seal_history();
+            }
+        }
+        self.find_step(true);
+    }
+
+    fn replace_all(&mut self) {
+        let Ok(re) = self.find.regex() else { return };
+        self.refresh_find();
+        let matches = self.find.cache.as_ref().map(|c| c.2.clone()).unwrap_or_default();
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let edits: Vec<(Range<usize>, String)> = matches.iter().map(|r| (r.clone(), self.replacement_for(&re, &t.doc.rope.slice(r.clone()).to_string()))).collect();
+        let n = edits.len();
+        if let Some(t) = self.editor() {
+            t.doc.seal_history();
+            t.doc.apply(edits, Kind::Other);
+            t.doc.seal_history();
+        }
+        self.message = Some((tr!("{} occurrence(s) remplacée(s) — Ctrl-Z pour annuler", n), false));
+    }
+
+    /// Occurrences de la recherche pour le document actif, recalculées si besoin.
+    fn refresh_find(&mut self) {
+        let key = self.find.key();
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else {
+            return;
+        };
+        let version = t.doc.version();
+        if self.find.cache.as_ref().is_some_and(|(v, k, _)| *v == version && *k == key) {
+            return;
+        }
+        let matches = if !self.find.open || self.find.query.is_empty() {
+            self.find.error = None;
+            Arc::new(Vec::new())
+        } else {
+            match self.find.regex() {
+                Ok(re) => {
+                    self.find.error = None;
+                    Arc::new(t.doc.find_all(&re, 100_000))
+                }
+                Err(e) => {
+                    self.find.error = Some(e);
+                    Arc::new(Vec::new())
+                }
+            }
+        };
+        self.find.cache = Some((version, key, matches));
+    }
+
+    fn project_replace(&mut self, ctx: &egui::Context, tab_index: usize) {
+        let Some(Tab::Search(s)) = self.tabs.get(tab_index) else {
+            return;
+        };
+        let Some(with) = s.replace.clone() else {
+            return;
+        };
+        let query = s.query.clone();
+        let word = s.word;
+        let paths: Vec<PathBuf> = {
+            let shared = s.job.shared.lock().unwrap();
+            let mut v: Vec<PathBuf> = shared.items.iter().map(|h| self.root.join(&h.path)).collect();
+            v.dedup();
+            v
+        };
+        let re = if word { word_regex(&query) } else { regex::Regex::new(&regex::escape(&query)).expect("motif échappé") };
+        let (mut files, mut count, mut errors) = (0, 0, Vec::new());
+        let mut results: HashMap<PathBuf, bool> = HashMap::new();
+        let mut texts: Vec<(PathBuf, String)> = Vec::new();
+        let root = self.root.clone();
+        let rel = |p: &Path| p.strip_prefix(&root).unwrap_or(p).to_path_buf();
+        for path in paths {
+            let open_tab = self.tabs.iter_mut().find_map(|t| match t {
+                Tab::Editor(e) if e.doc.path.as_deref() == Some(&path) => Some(e),
+                _ => None,
+            });
+            if let Some(t) = open_tab {
+                let found = t.doc.find_all(&re, usize::MAX);
+                if !found.is_empty() {
+                    count += found.len();
+                    files += 1;
+                    t.doc.seal_history();
+                    t.doc.apply(found.into_iter().map(|r| (r, with.clone())).collect(), Kind::Other);
+                    t.doc.seal_history();
+                    results.insert(rel(&path), true);
+                    texts.push((rel(&path), t.doc.rope.to_string()));
+                }
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let n = re.find_iter(&text).count();
+                    if n > 0 {
+                        let new = re.replace_all(&text, regex::NoExpand(&with)).into_owned();
+                        let tmp = path.with_extension("tenet-tmp");
+                        let perms = std::fs::metadata(&path).map(|m| m.permissions()).ok();
+                        let ok = std::fs::write(&tmp, new).is_ok() && perms.is_none_or(|p| std::fs::set_permissions(&tmp, p).is_ok()) && std::fs::rename(&tmp, &path).is_ok();
+                        if ok {
+                            count += n;
+                            files += 1;
+                            self.indexer.update_file(&self.root, &path);
+                        } else {
+                            let _ = std::fs::remove_file(&tmp);
+                            errors.push(path.display().to_string());
+                        }
+                        results.insert(rel(&path), ok);
+                    }
+                }
+                Err(_) => {
+                    errors.push(path.display().to_string());
+                    results.insert(rel(&path), false);
+                }
+            }
+        }
+        let mut msg = tr!("{} occurrence(s) remplacée(s) dans {} fichier(s). Les fichiers ouverts sont modifiés sans être enregistrés (Ctrl-Z possible).", count, files);
+        if !errors.is_empty() {
+            msg.push_str(&tr!(" Échec : {}", errors.join(", ")));
+        }
+        if let Some(Tab::Search(s)) = self.tabs.get_mut(tab_index) {
+            s.replaced = Some(msg);
+            s.view.mark_applied(&root, results, &with, texts);
+        }
+        ctx.request_repaint();
+    }
+
+    // ------------------------------------------------------------------ arrière-plan
+
+    fn background(&mut self, ctx: &egui::Context) {
+        self.poll_dialog(ctx);
+        self.poll_magod(ctx);
+        for r in self.linter.poll(ctx, &self.root, &self.settings) {
+            // Un Mago par fichier lancé avant le Mago résident : son résultat arrive trop tard.
+            if r.source == crate::magod::SOURCE && self.magod.ready {
+                continue;
+            }
+            self.tool_ms.insert(r.source, r.ms);
+            match r.error {
+                Some(e) => {
+                    self.tool_errors.insert(r.source, e);
+                }
+                None => {
+                    self.tool_errors.remove(r.source);
+                    self.put_diags(r.path, r.source, r.diagnostics);
+                }
+            }
+        }
+        let names = self.indexer.current().map(|i| i.names.clone());
+        let now = Instant::now();
+        let (root, settings) = (self.root.clone(), self.settings.clone());
+        let mut lint = Vec::new();
+        let mut live_settings = None;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let Tab::Editor(t) = tab else { continue };
+            if let Some(n) = &names
+                && !Arc::ptr_eq(n, &t.view.symbols)
+            {
+                t.view.symbols = n.clone();
+            }
+            let v = t.doc.version();
+            if v != t.seen_version {
+                t.seen_version = v;
+                // Réglages : appliqués dès qu'ils sont valides, sans attendre l'enregistrement.
+                if t.doc.path.is_some() && t.doc.path == crate::settings::path() {
+                    live_settings = Some(t.doc.rope.to_string());
+                }
+                if matches!(t.doc.language, Language::Python | Language::Php) {
+                    // Mago résident répond en quelques millisecondes : presque à chaque frappe.
+                    let wait = if t.doc.language == Language::Php && crate::magod::RUNNING.load(std::sync::atomic::Ordering::Relaxed) { 60 } else { 350 };
+                    t.lint_due = Some(now + Duration::from_millis(wait));
+                    ctx.request_repaint_after(Duration::from_millis(wait + 10));
+                }
+            }
+            if i == self.active && t.syntax.0 != v {
+                let diags = t
+                    .doc
+                    .syntax_errors()
+                    .into_iter()
+                    .take(50)
+                    .map(|(r, m)| {
+                        let (line, col) = t.doc.line_col(r.start);
+                        let (end_line, end_col) = t.doc.line_col(r.end);
+                        // Le cœur écrit en français : traduit ici.
+                        let message = match m.strip_prefix("Syntaxe : « ").and_then(|r| r.strip_suffix(" » manquant")) {
+                            Some(kind) => tr!("Syntaxe : « {} » manquant", kind),
+                            None => crate::i18n::t("Erreur de syntaxe").to_string(),
+                        };
+                        Diagnostic { line, col, end_line, end_col, severity: Severity::Error, message, source: crate::i18n::t("syntaxe") }
+                    })
+                    .collect();
+                t.syntax = (v, diags);
+            }
+            if t.lint_due.is_some_and(|d| d <= now)
+                && let Some(p) = &t.doc.path
+            {
+                t.lint_due = None;
+                lint.push((p.clone(), t.doc.language, t.doc.rope.to_string()));
+            }
+        }
+        if let Some(text) = live_settings {
+            self.apply_settings_text(ctx, &text);
+        }
+        for (p, lang, text) in lint {
+            if lang == Language::Php {
+                self.magod.text(&p, &text);
+            }
+            // Un commentaire @noinspection ajouté ou retiré.
+            self.refilter(&p, None);
+            self.linter.request(ctx, &root, &p, lang, &text, Trigger::Edit, &settings);
+        }
+    }
+
+    // ------------------------------------------------------------------ barre du haut
+
+    /// La branche git du projet (relue au plus toutes les 2 s, et seulement quand on dessine).
+    fn git_branch(&mut self) -> Option<String> {
+        if self.git.0.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.git = (Some(Instant::now()), read_git_branch(&self.root));
+        }
+        self.git.1.clone()
+    }
+
+    /// La barre du haut : menu, projet, branche, chemin du fichier, recherche (Ctrl-P).
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let bar = ui.max_rect();
+        let cy = bar.center().y.round();
+        let pt = ui.painter().clone();
+        let at = |x: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, (cy - h / 2.0).round()), vec2(w, h));
+
+        // Menu.
+        let mr = at(bar.min.x, 32.0, 32.0);
+        let id = egui::Id::unique("top-menu");
+        let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&ui.interact(mr, id, Sense::hover())));
+        let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
+        let mut chosen = None;
+        let mut project = None;
+        egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
+
+        // Projet : icône, nom, et la branche git.
+        let mut x = mr.max.x + 10.0;
+        let name = self.root.file_name().map_or(self.root.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let g = pt.layout_no_wrap(name, widgets::semibold(13.5), theme::TEXT);
+        let pr = at(x, 16.0 + 8.0 + g.size().x + 12.0 + 10.0 + 12.0, 30.0);
+        let presp = ui.interact(pr, egui::Id::unique("top-project"), Sense::click()).on_hover_text(tr!("{}\nChanger de projet (Ctrl-Maj-O)", self.root.display()));
+        let h = widgets::ease(&ctx, presp.id, presp.hovered());
+        if h > 0.0 {
+            pt.rect_filled(pr, 7.0, theme::RAISE_2.gamma_multiply(h));
+        }
+        let mut px = pr.min.x + 10.0;
+        icons::paint(&pt, Icon::Folder, Rect::from_min_size(pos2(px, cy - 8.0), vec2(16.0, 16.0)), theme::ACCENT_TEXT);
+        px += 24.0;
+        let gw = g.size().x;
+        pt.galley(pos2(px, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+        px += gw + 6.0;
+        icons::paint(&pt, Icon::ChevronDown, Rect::from_center_size(pos2(px + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, h));
+        if presp.clicked() {
+            chosen = Some(Cmd::OpenProject);
+        }
+        x = pr.max.x + 6.0;
+        if let Some(branch) = self.git_branch() {
+            let g = pt.layout_no_wrap(branch.clone(), FontId::proportional(12.5), theme::MUTED);
+            let br = at(x, 14.0 + 6.0 + g.size().x + 20.0, 24.0);
+            pt.rect(br, 12.0, theme::RAISE, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+            icons::paint(&pt, Icon::GitBranch, Rect::from_min_size(pos2(br.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::SUCCESS);
+            pt.galley(pos2(br.min.x + 30.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::MUTED);
+            if ui.interact(br, egui::Id::unique("top-branch"), Sense::click()).on_hover_text(tr!("Branche git : {} — branches et opérations (Alt-`)", branch)).clicked() {
+                chosen = Some(Cmd::GitOperations);
+            }
+            x = br.max.x + 16.0;
+        }
+
+        // Recherche (la palette), à droite.
+        let sw = 300.0_f32.min((bar.max.x - x - 20.0) * 0.45).max(120.0);
+        let sr = at(bar.max.x - sw - 4.0, sw, 30.0);
+        let sresp = ui.interact(sr, egui::Id::unique("top-search"), Sense::click());
+        let h = widgets::ease(&ctx, sresp.id, sresp.hovered());
+        pt.rect(sr, 8.0, theme::mix(theme::FIELD, theme::RAISE, h), Stroke::new(1.0, theme::mix(theme::BORDER, theme::BORDER_STRONG, h)), egui::StrokeKind::Inside);
+        icons::paint(&pt, Icon::Magnifier, Rect::from_min_size(pos2(sr.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::FAINT);
+        let caps_left = widgets::key_caps(&pt, sr.max.x - 7.0, cy, "Ctrl-P");
+        let hint = pt.layout_job({
+            let mut j = egui::text::LayoutJob::simple_singleline(t("Commandes, onglets, projets…").into(), FontId::proportional(12.5), theme::FAINT);
+            j.wrap = egui::text::TextWrapping { max_width: caps_left - sr.min.x - 40.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            j
+        });
+        pt.galley(pos2(sr.min.x + 32.0, widgets::snap(&ctx, cy - hint.size().y / 2.0)), hint, theme::FAINT);
+        if sresp.clicked() {
+            chosen = Some(Cmd::Palette);
+        }
+
+        // Le chemin du fichier actif, entre les deux.
+        let crumbs_max = sr.min.x - 16.0;
+        if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+            && let Some(path) = &t.doc.path
+            && crumbs_max - x > 80.0
+        {
+            let rel = path.strip_prefix(&self.root).unwrap_or(path);
+            let parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let mut job = egui::text::LayoutJob::default();
+            for (i, part) in parts.iter().enumerate() {
+                let last = i + 1 == parts.len();
+                if i > 0 {
+                    job.append("  ›  ", 0.0, egui::text::TextFormat::simple(FontId::proportional(12.5), theme::FAINT));
+                }
+                let (font, color) = if last { (widgets::medium(12.5), theme::TEXT) } else { (FontId::proportional(12.5), theme::MUTED) };
+                job.append(part, 0.0, egui::text::TextFormat::simple(font, color));
+            }
+            let room = crumbs_max - x - 26.0;
+            job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let g = pt.layout_job(job);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            pt.line_segment([pos2(x - 8.0, cy - 9.0), pos2(x - 8.0, cy + 9.0)], Stroke::new(1.0, theme::BORDER));
+            icons::paint_color(&pt, icons::file_icon(&name), Rect::from_min_size(pos2(x + 2.0, cy - 8.0), vec2(16.0, 16.0)));
+            pt.galley(pos2(x + 24.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+        }
+
+        if project.is_some() {
+            self.pending_project = project;
+        }
+        if let Some(cmd) = chosen {
+            self.run(&ctx, cmd);
+        }
+    }
+
+    /// Le menu unique (hamburger) : l'essentiel à plat, le reste en sous-menus.
+    fn main_menu(&self, ui: &mut Ui, chosen: &mut Option<Cmd>, project: &mut Option<PathBuf>) {
+        widgets::width(ui, 300.0);
+        let mut item = |ui: &mut Ui, cmd: Cmd| {
+            let e = commands::entry(cmd);
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
+                *chosen = Some(cmd);
+                ui.close();
+            }
+        };
+        item(ui, Cmd::Palette);
+        widgets::sep(ui);
+        item(ui, Cmd::OpenProject);
+        let others: Vec<&PathBuf> = self.state.recent_projects.iter().filter(|p| **p != self.root).collect();
+        let resp = widgets::Item::new(t("Projets récents")).icon(Some(Icon::History)).submenu().enabled(!others.is_empty()).show(ui);
+        egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+            widgets::width(ui, 340.0);
+            for p in &others {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let dir = p.parent().map(|d| short_home(d)).unwrap_or_default();
+                if widgets::Item::new(&name).icon(Some(Icon::Folder)).keys(&dir).show(ui).clicked() {
+                    *project = Some((*p).clone());
+                    ui.close();
+                }
+            }
+        });
+        item(ui, Cmd::OpenFile);
+        item(ui, Cmd::NewFile);
+        item(ui, Cmd::Save);
+        widgets::sep(ui);
+        item(ui, Cmd::Find);
+        item(ui, Cmd::FindInProject);
+        item(ui, Cmd::ReplaceInProject);
+        widgets::sep(ui);
+        for (title, icon) in [("Édition", Icon::Edit), ("Sélection", Icon::Rows), ("Aller à", Icon::Goto), ("Code", Icon::Code), ("Git", Icon::GitBranch), ("Affichage", Icon::Eye), ("Outils", Icon::Sliders)] {
+            let Some((_, items)) = commands::MENUS.iter().find(|(m, _)| *m == title) else {
+                continue;
+            };
+            let resp = widgets::Item::new(t(title)).icon(Some(icon)).submenu().show(ui);
+            egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+                widgets::width(ui, 320.0);
+                for it in items.iter() {
+                    let Some(cmd) = it else {
+                        widgets::sep(ui);
+                        continue;
+                    };
+                    let e = commands::entry(*cmd);
+                    let checked = match cmd {
+                        Cmd::ToggleTree => Some(self.show_tree),
+                        Cmd::ToggleProblems => Some(self.show_problems),
+                        Cmd::ToggleSeparators => Some(self.settings.method_separators),
+                        _ => None,
+                    };
+                    let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
+                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.shortcut).show(ui).clicked() {
+                        *chosen = Some(*cmd);
+                        ui.close();
+                    }
+                }
+            });
+        }
+        widgets::sep(ui);
+        let mut item = |ui: &mut Ui, cmd: Cmd| {
+            let e = commands::entry(cmd);
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
+                *chosen = Some(cmd);
+                ui.close();
+            }
+        };
+        item(ui, Cmd::Settings);
+        item(ui, Cmd::About);
+        item(ui, Cmd::Quit);
+    }
+
+    // ------------------------------------------------------------------ explorateur
+
+    fn tree_ui(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        self.refresh_git_marks();
+        // Les vues se choisissent dans le pied de page (status_ui) : toute la hauteur au contenu.
+        let full = ui.max_rect();
+        let content = full;
+        // Le panneau mesure son contenu pour garder sa largeur : tout l'espace est à nous.
+        ui.expand_to_include_rect(full);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
+        match self.side_view {
+            SideView::Project => self.project_view(ctx, &mut child),
+            SideView::Changes => self.changes_view(ctx, &mut child),
+            SideView::Structure => self.structure_view(ctx, &mut child),
+            SideView::Problems => self.problems_view(ctx, &mut child),
+        }
+    }
+
+    fn set_side_view(&mut self, ctx: &egui::Context, view: SideView) {
+        if self.side_view == view && self.show_tree {
+            self.show_tree = false;
+            return;
+        }
+        self.side_view = view;
+        self.show_tree = true;
+        if view == SideView::Changes {
+            self.refresh_git(ctx);
+        }
+    }
+
+    fn refresh_git(&mut self, ctx: &egui::Context) {
+        self.git_status = git_status(ctx, &self.root);
+    }
+
+    /// Le dossier du dépôt (celui de `git status`), sinon la racine du projet.
+    fn git_top(&self) -> PathBuf {
+        self.git_status.lock().unwrap().as_ref().map(|g| g.top.clone()).filter(|t| !t.as_os_str().is_empty()).unwrap_or_else(|| self.root.clone())
+    }
+
+    /// Lance une opération git, sauf si une autre est en cours. Les modifications non
+    /// enregistrées sont enregistrées d'abord : git travaille sur le disque.
+    fn start_git(&mut self, job: crate::git::Job) {
+        if let Some(j) = &self.git_job {
+            self.message = Some((tr!("Patientez : {}", j.label), true));
+            return;
+        }
+        self.message = Some((job.label.clone(), false));
+        self.git_job = Some(job);
+    }
+
+    /// Une opération git s'est terminée : compte rendu, état git relu, fichiers rechargés.
+    fn poll_git_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.git_job else { return };
+        let Some(result) = job.slot.lock().unwrap().take() else { return };
+        let kind = job.kind;
+        self.git_job = None;
+        match result {
+            Ok(m) => {
+                self.message = Some((m, false));
+                if kind == crate::git::JobKind::Commit {
+                    self.commit_msg.clear();
+                    self.commit_amend = false;
+                    self.commit_excluded.clear();
+                    self.commit_included.clear();
+                }
+            }
+            Err(e) if matches!(kind, crate::git::JobKind::Install | crate::git::JobKind::Docker) => self.message = Some((e, true)),
+            Err(e) => self.message = Some((tr!("git : {}", e), true)),
+        }
+        if kind == crate::git::JobKind::Install {
+            self.lsp.restart(&self.settings.lsp);
+            return;
+        }
+        if kind == crate::git::JobKind::Docker {
+            if let Some(w) = &mut self.docker {
+                w.soon();
+            }
+            return;
+        }
+        self.refresh_git(ctx);
+        self.git.0 = None;
+        // Checkout, pull, stash : les fichiers ouverts ont pu changer.
+        self.disk_checked = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+    }
+
+    /// Un nouveau terminal dans le projet ; `command` y est lancé (claude…).
+    fn new_terminal(&mut self, ctx: &egui::Context, command: Option<&str>) {
+        let id = self.term_next_id;
+        self.term_next_id += 1;
+        let name = match command {
+            Some("claude") => "Claude Code".to_string(),
+            Some(c) => c.to_string(),
+            None => tr!("Terminal {}", id),
+        };
+        match crate::terminal::Terminal::spawn(ctx, id, &self.root, &name, command) {
+            Ok(t) => {
+                self.terminals.push(t);
+                self.term_active = self.terminals.len() - 1;
+                self.show_terminal = true;
+                self.term_focus_request = true;
+            }
+            Err(e) => self.message = Some((tr!("Terminal : {}", e), true)),
+        }
+    }
+
+    /// Au-dessus de settings.json : l'aide de la clé sous le curseur, ses valeurs en un clic,
+    /// les clés à ajouter ; et la vérification du fichier (dans les problèmes).
+    fn settings_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        use crate::settings_help as help;
+        let Some(settings_path) = crate::settings::path() else { return };
+        let Some(Tab::Editor(tab)) = self.tabs.get(self.active) else { return };
+        if tab.doc.path.as_deref() != Some(settings_path.as_path()) {
+            return;
+        }
+        let version = tab.doc.version();
+        let text = tab.doc.rope.to_string();
+        if self.settings_checked != version {
+            self.settings_checked = version;
+            self.tool_diags.entry(settings_path.clone()).or_default().insert("settings.json", help::validate(&text));
+        }
+        let head = tab.doc.primary().head;
+        let line = tab.doc.line_of(head);
+        let line_text = tab.doc.line_text(line).into_owned();
+        let key = help::key_on_line(&line_text).and_then(|k| help::get(&k));
+        let present: Vec<String> = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.as_object().map(|o| o.keys().cloned().collect())).unwrap_or_default();
+
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+        let pt = ui.painter().clone();
+        pt.rect_filled(bar, 0.0, theme::FIELD);
+        pt.hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0, theme::BORDER));
+        icons::paint(&pt, Icon::Settings, Rect::from_center_size(pos2(bar.min.x + 18.0, bar.min.y + 17.0), vec2(15.0, 15.0)), theme::ACCENT_TEXT);
+        let y1 = bar.min.y + 17.0;
+        let y2 = bar.min.y + 38.0;
+        let mut edit: Option<(std::ops::Range<usize>, String)> = None;
+        let mut rx = bar.max.x - 10.0;
+
+        // « Ajouter une clé » : celles qui manquent au fichier.
+        let missing: Vec<&help::KeyDoc> = help::keys().iter().filter(|k| !present.contains(&k.key)).collect();
+        if !missing.is_empty() {
+            let label = tr!("Ajouter une clé ({})", missing.len());
+            let g = pt.layout_no_wrap(label, widgets::semibold(12.0), theme::TEXT);
+            let r = Rect::from_min_max(pos2(rx - g.size().x - 20.0, y1 - 12.0), pos2(rx, y1 + 12.0));
+            let resp = ui.interact(r, ui.scope_id().with("settings-add"), Sense::click());
+            let h = widgets::ease(ctx, resp.id, resp.hovered());
+            pt.rect(r, 6.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+            pt.galley(pos2(r.min.x + 10.0, y1 - g.size().y / 2.0), g, theme::TEXT);
+            rx = r.min.x - 10.0;
+            egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| {
+                widgets::width(ui, 420.0);
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for k in &missing {
+                        let short: String = k.doc.split(['.', ';', ':']).next().unwrap_or("").chars().take(44).collect();
+                        if widgets::Item::new(&k.key).keys(&short).show(ui).clicked() {
+                            // Juste après « { », avec sa valeur par défaut.
+                            let at = text.find('{').map_or(0, |b| text[..=b].chars().count());
+                            let value = serde_json::to_string(&k.default).unwrap_or_else(|_| "null".into());
+                            edit = Some((at..at, format!("\n  \"{}\": {},", k.key, value)));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
+
+        match key {
+            Some(k) => {
+                let mut x = bar.min.x + 34.0;
+                let g = pt.layout_no_wrap(k.key.clone(), FontId::monospace(12.5), theme::ACCENT_TEXT);
+                pt.galley(pos2(x, y1 - g.size().y / 2.0), g.clone(), theme::ACCENT_TEXT);
+                x += g.size().x + 10.0;
+                let chip = |pt: &egui::Painter, x: f32, text: String, color: Color32| -> f32 {
+                    let g = pt.layout_no_wrap(text, FontId::proportional(11.5), color);
+                    let r = Rect::from_min_size(pos2(x, y1 - 9.0), vec2(g.size().x + 14.0, 18.0));
+                    pt.rect_filled(r, 9.0, color.gamma_multiply(0.14));
+                    pt.galley(pos2(r.min.x + 7.0, y1 - g.size().y / 2.0), g, color);
+                    r.max.x + 6.0
+                };
+                x = chip(&pt, x, k.type_name().to_string(), theme::MUTED);
+                let default = serde_json::to_string(&k.default).unwrap_or_default();
+                let default: String = default.chars().take(60).collect();
+                x = chip(&pt, x, tr!("défaut : {}", default), theme::FAINT);
+                // Valeurs en un clic.
+                let mut choices: Vec<String> = k.values.iter().map(|v| format!("\"{v}\"")).collect();
+                if k.default.is_boolean() {
+                    choices = vec!["true".into(), "false".into()];
+                }
+                let current = help::value_span(&line_text).map(|(a, b)| line_text.chars().skip(a).take(b - a).collect::<String>());
+                x += 8.0;
+                for c in &choices {
+                    let on = current.as_deref() == Some(c.as_str());
+                    let shown = c.trim_matches('"').to_string();
+                    let g = pt.layout_no_wrap(shown, widgets::semibold(11.5), if on { Color32::WHITE } else { theme::TEXT });
+                    let r = Rect::from_min_size(pos2(x, y1 - 11.0), vec2(g.size().x + 16.0, 22.0));
+                    if r.max.x > rx {
+                        break;
+                    }
+                    let resp = ui.interact(r, ui.scope_id().with(("settings-val", c.as_str())), Sense::click());
+                    let h = widgets::ease(ctx, resp.id, resp.hovered());
+                    let fill = if on { theme::ACCENT } else { theme::mix(theme::RAISE, theme::RAISE_2, h) };
+                    pt.rect(r, 6.0, fill, Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER_STRONG }), egui::StrokeKind::Inside);
+                    pt.galley(pos2(r.min.x + 8.0, y1 - g.size().y / 2.0), g, if on { Color32::WHITE } else { theme::TEXT });
+                    if resp.clicked()
+                        && !on
+                        && let Some((a, b)) = help::value_span(&line_text)
+                        && let Some(Tab::Editor(tab)) = self.tabs.get(self.active)
+                    {
+                        let start = tab.doc.line_start(line);
+                        edit = Some((start + a..start + b, c.clone()));
+                    }
+                    x = r.max.x + 6.0;
+                }
+                let mut job = egui::text::LayoutJob::simple_singleline(if k.doc.is_empty() { t("Pas de description").to_string() } else { k.doc.clone() }, FontId::proportional(12.0), theme::MUTED);
+                job.wrap = egui::text::TextWrapping { max_width: bar.width() - 50.0, max_rows: 1, break_anywhere: false, overflow_character: Some('…') };
+                let g = pt.layout_job(job);
+                let doc_rect = Rect::from_min_size(pos2(bar.min.x + 34.0, y2 - g.size().y / 2.0), g.size());
+                pt.galley(doc_rect.min, g, theme::MUTED);
+                ui.interact(doc_rect, ui.scope_id().with("settings-doc"), Sense::hover()).on_hover_text(&k.doc);
+            }
+            None => {
+                let g = pt.layout_no_wrap(t("Réglages").to_string(), widgets::medium(12.5), theme::TEXT);
+                pt.galley(pos2(bar.min.x + 34.0, y1 - g.size().y / 2.0), g, theme::TEXT);
+                let hint = tr!("Placez le curseur sur une clé pour son aide et ses valeurs · {} clés connues · appliqué dès que le JSON est valide", help::keys().len());
+                let g = pt.layout_no_wrap(hint, FontId::proportional(12.0), theme::FAINT);
+                pt.galley(pos2(bar.min.x + 34.0, y2 - g.size().y / 2.0), g, theme::FAINT);
+            }
+        }
+        if let Some((range, text)) = edit
+            && let Some(Tab::Editor(tab)) = self.tabs.get_mut(self.active)
+        {
+            tab.doc.seal_history();
+            tab.doc.apply(vec![(range, text)], Kind::Other);
+            tab.doc.seal_history();
+        }
+    }
+
+    /// Au-dessus d'un fichier compose ou d'un Dockerfile : l'état des services et les actions.
+    fn docker_bar(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        use crate::docker::{self, Kind};
+        let Some(Tab::Editor(tab)) = self.tabs.get(self.active) else { return };
+        let Some(path) = tab.doc.path.clone() else { return };
+        let Some(kind) = docker::kind_of(&path) else {
+            self.docker = None;
+            return;
+        };
+        let declared = if kind == Kind::Compose { docker::declared(&tab.doc.rope.to_string()) } else { Vec::new() };
+        if kind == Kind::Compose {
+            if self.docker.as_ref().is_none_or(|w| w.file != path) {
+                self.docker = Some(docker::Watch::new(&path));
+            }
+            if let Some(w) = &mut self.docker {
+                w.poll(ctx);
+            }
+        }
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let pt = ui.painter().clone();
+        pt.rect_filled(bar, 0.0, theme::FIELD);
+        pt.hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0, theme::BORDER));
+        let cy = bar.center().y;
+        icons::paint_color(&pt, Icon::IjDocker, Rect::from_center_size(pos2(bar.min.x + 18.0, cy), vec2(16.0, 16.0)));
+        let title = if kind == Kind::Compose { "Docker Compose" } else { "Dockerfile" };
+        let g = pt.layout_no_wrap(title.into(), widgets::medium(12.5), theme::TEXT);
+        let mut x = bar.min.x + 34.0;
+        pt.galley(pos2(x, cy - g.size().y / 2.0), g.clone(), theme::TEXT);
+        x += g.size().x + 14.0;
+        let busy = self.git_job.as_ref().is_some_and(|j| j.kind == crate::git::JobKind::Docker);
+        let mut job: Option<(Vec<String>, String)> = None;
+        let mut terminal: Option<(String, String)> = None;
+
+        // Boutons, de droite à gauche.
+        let mut rx = bar.max.x - 10.0;
+        let mut button = |label: &str, tip: &str, primary: bool, id: &str| -> bool {
+            let g = pt.layout_no_wrap(label.to_string(), widgets::semibold(12.0), theme::TEXT);
+            let r = Rect::from_min_max(pos2(rx - g.size().x - 20.0, cy - 13.0), pos2(rx, cy + 13.0));
+            let resp = ui.interact(r, ui.scope_id().with(("docker", id)), if busy { Sense::hover() } else { Sense::click() }).on_hover_text(tip);
+            let h = widgets::ease(ctx, resp.id, resp.hovered() && !busy);
+            let (fill, border, text) = if primary { (theme::mix(theme::SUCCESS.gamma_multiply(0.22), theme::SUCCESS.gamma_multiply(0.35), h), theme::SUCCESS.gamma_multiply(0.7), theme::TEXT) } else { (theme::mix(theme::RAISE, theme::RAISE_2, h), theme::BORDER_STRONG, theme::TEXT) };
+            pt.rect(r, 6.0, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            pt.galley(pos2(r.min.x + 10.0, cy - g.size().y / 2.0), g, if busy { theme::FAINT } else { text });
+            rx = r.min.x - 6.0;
+            !busy && resp.clicked()
+        };
+        let file = path.clone();
+        match kind {
+            Kind::Compose => {
+                if button(t("Journaux"), t("docker compose logs -f, dans un terminal"), false, "logs") {
+                    terminal = Some((t("Journaux").to_string(), docker::compose_line(&file, "logs -f --tail 200")));
+                }
+                if button(t("Supprimer"), t("docker compose down : arrête et supprime les conteneurs"), false, "down") {
+                    job = Some((vec!["down".into()], t("Suppression des conteneurs…").into()));
+                }
+                if button(t("Arrêter"), "docker compose stop", false, "stop") {
+                    job = Some((vec!["stop".into()], t("Arrêt des services…").into()));
+                }
+                if button(t("Redémarrer"), "docker compose restart", false, "restart") {
+                    job = Some((vec!["restart".into()], t("Redémarrage des services…").into()));
+                }
+                if button(t("Démarrer"), "docker compose up -d", true, "up") {
+                    job = Some((vec!["up".into(), "-d".into()], t("Démarrage des services…").into()));
+                }
+            }
+            Kind::Dockerfile => {
+                let image = docker::image_name(&file);
+                let dir = file.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| ".".into());
+                if button(t("Lancer"), &format!("docker run --rm -it {image}"), false, "run") {
+                    terminal = Some((image.clone(), format!("docker run --rm -it {image}")));
+                }
+                if button(t("Construire"), &format!("docker build -t {image}"), true, "build") {
+                    terminal = Some((tr!("Construction de {}", image), format!("docker build -t {image} -f {} {}", docker::shell_quote(&file.to_string_lossy()), docker::shell_quote(&dir))));
+                }
+            }
+        }
+        if busy {
+            let a = ctx.input(|i| i.time) as f32 * 5.0;
+            let c = pos2(rx - 10.0, cy);
+            pt.add(egui::Shape::line((0..12).map(|k| { let t = a + k as f32 * 0.4; c + vec2(t.cos(), t.sin()) * 6.0 }).collect(), Stroke::new(1.5, theme::ACCENT_TEXT)));
+            ctx.request_repaint();
+            rx -= 24.0;
+        }
+
+        // Services : un point d'état, le nom, les ports ; clic : ses actions.
+        if kind == Kind::Compose {
+            let (services, error, loaded) = self.docker.as_ref().map(|w| (w.services.clone(), w.error.clone(), w.loaded)).unwrap_or_default();
+            if let Some(e) = &error {
+                let mut job_ = egui::text::LayoutJob::simple_singleline(e.clone(), FontId::proportional(12.0), theme::WARNING);
+                job_.wrap = egui::text::TextWrapping { max_width: (rx - x - 10.0).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let g = pt.layout_job(job_);
+                pt.galley(pos2(x, cy - g.size().y / 2.0), g, theme::WARNING);
+            } else {
+                for (name, line) in &declared {
+                    let s = services.iter().find(|s| &s.name == name);
+                    let (dot, state) = match s.map(|s| (s.state.as_str(), s.health.as_str())) {
+                        Some(("running", "unhealthy")) => (theme::WARNING, t("en marche, en mauvaise santé").to_string()),
+                        Some(("running", "starting")) => (theme::WARNING, t("démarrage…").to_string()),
+                        Some(("running", _)) => (theme::SUCCESS, t("en marche").to_string()),
+                        Some(("restarting", _)) => (theme::WARNING, t("redémarre en boucle").to_string()),
+                        Some(("paused", _)) => (theme::ACCENT_TEXT, t("en pause").to_string()),
+                        Some(("exited" | "dead", _)) => (theme::DANGER.gamma_multiply(0.8), t("arrêté").to_string()),
+                        Some((other, _)) => (theme::MUTED, other.to_string()),
+                        None if loaded => (theme::FAINT, t("pas de conteneur").to_string()),
+                        None => (theme::FAINT, "…".to_string()),
+                    };
+                    let ports = s.map(|s| s.ports.join(" ")).unwrap_or_default();
+                    let label = if ports.is_empty() { name.clone() } else { format!("{name}  {ports}") };
+                    let g = pt.layout_no_wrap(label, FontId::proportional(12.5), theme::TEXT);
+                    let r = Rect::from_min_size(pos2(x, cy - 12.0), vec2(g.size().x + 30.0, 24.0));
+                    if r.max.x > rx - 8.0 {
+                        break;
+                    }
+                    let id = ui.scope_id().with(("docker-svc", name.as_str()));
+                    let resp = ui.interact(r, id, Sense::click());
+                    let h = widgets::ease(ctx, resp.id, resp.hovered());
+                    pt.rect(r, 12.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, dot.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+                    if s.is_some() {
+                        pt.circle_filled(pos2(r.min.x + 13.0, cy), 4.0, dot);
+                    } else {
+                        pt.circle_stroke(pos2(r.min.x + 13.0, cy), 3.5, Stroke::new(1.2, dot));
+                    }
+                    pt.galley(pos2(r.min.x + 23.0, cy - g.size().y / 2.0), g, theme::TEXT);
+                    let tip = format!("{name} — {state}{}", s.filter(|s| !s.status.is_empty()).map(|s| format!("\n{}", s.status)).unwrap_or_default());
+                    let resp = resp.on_hover_text(tip);
+                    let running = s.is_some_and(|s| s.state == "running");
+                    let line = *line;
+                    let mut goto = false;
+                    egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| {
+                        widgets::width(ui, 240.0);
+                        let item = |ui: &mut Ui, label: &str, icon: Icon| -> bool {
+                            let c = widgets::Item::new(label).icon(Some(icon)).show(ui).clicked();
+                            if c {
+                                ui.close();
+                            }
+                            c
+                        };
+                        if running {
+                            if item(ui, t("Arrêter"), Icon::Cross) {
+                                job = Some((vec!["stop".into(), name.clone()], tr!("Arrêt de {}…", name)));
+                            }
+                            if item(ui, t("Redémarrer"), Icon::Revert) {
+                                job = Some((vec!["restart".into(), name.clone()], tr!("Redémarrage de {}…", name)));
+                            }
+                            if item(ui, t("Ouvrir un shell"), Icon::Terminal) {
+                                terminal = Some((name.clone(), docker::compose_line(&file, &format!("exec {} sh -c 'command -v bash >/dev/null && exec bash || exec sh'", docker::shell_quote(name)))));
+                            }
+                        } else if item(ui, t("Démarrer"), Icon::Push) {
+                            job = Some((vec!["up".into(), "-d".into(), name.clone()], tr!("Démarrage de {}…", name)));
+                        }
+                        if item(ui, t("Journaux"), Icon::FileText) {
+                            terminal = Some((tr!("Journaux de {}", name), docker::compose_line(&file, &format!("logs -f --tail 200 {}", docker::shell_quote(name)))));
+                        }
+                        if item(ui, t("Aller au service"), Icon::Goto) {
+                            goto = true;
+                        }
+                    });
+                    if goto && let Some(Tab::Editor(tab)) = self.tabs.get_mut(self.active) {
+                        let p = tab.doc.pos(line, 2);
+                        tab.doc.set_cursor(p, false);
+                        tab.doc.reveal_cursors();
+                        tab.view.reveal();
+                    }
+                    x = r.max.x + 6.0;
+                }
+            }
+        }
+        if let Some((args, label)) = job {
+            self.start_git(docker::run(ctx, &path, args, label));
+            if let Some(w) = &mut self.docker {
+                w.soon();
+            }
+        }
+        if let Some((name, cmd)) = terminal {
+            self.new_terminal(ctx, Some(&cmd));
+            if let Some(term) = self.terminals.last_mut() {
+                term.rename(&name);
+            }
+        }
+    }
+
+    /// Le panneau des terminaux : onglets, boutons, le terminal affiché.
+    fn terminal_ui(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        // Toute la hauteur du panneau est occupée (sinon il se replie sur son contenu).
+        let full = ui.max_rect();
+        ui.allocate_rect(full, Sense::hover());
+        let bar = Rect::from_min_size(full.min, vec2(full.width(), 32.0));
+        let pt = ui.painter().clone();
+        pt.hline(full.x_range(), bar.max.y - 0.5, Stroke::new(1.0, theme::BORDER));
+        let cy = bar.center().y;
+        let mut x = bar.min.x + 8.0;
+        let mut close: Option<usize> = None;
+        let mut select: Option<usize> = None;
+        for (i, term) in self.terminals.iter().enumerate() {
+            let title = term.title();
+            let g = pt.layout_no_wrap(title.clone(), if i == self.term_active { widgets::medium(12.5) } else { FontId::proportional(12.5) }, theme::TEXT);
+            let w = (g.size().x + 54.0).min(260.0);
+            let r = Rect::from_min_size(pos2(x, bar.min.y + 4.0), vec2(w, 24.0));
+            let resp = ui.interact(r, ui.scope_id().with(("term-tab", term.id)), Sense::click());
+            let h = widgets::ease(ctx, resp.id, resp.hovered());
+            let active = i == self.term_active;
+            if active {
+                pt.rect_filled(r, 6.0, theme::RAISE_2);
+            } else if h > 0.0 {
+                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(h));
+            }
+            let icon = if title.starts_with("Claude") { Icon::Sparkle } else { Icon::Terminal };
+            icons::paint(&pt, icon, Rect::from_center_size(pos2(r.min.x + 14.0, cy), vec2(14.0, 14.0)), if active { theme::ACCENT_TEXT } else { theme::MUTED });
+            let color = if term.exited() { theme::FAINT } else if active { theme::TEXT } else { theme::MUTED };
+            let mut job = egui::text::LayoutJob::simple_singleline(title, if active { widgets::medium(12.5) } else { FontId::proportional(12.5) }, color);
+            job.wrap = egui::text::TextWrapping { max_width: w - 50.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let g = pt.layout_job(job);
+            pt.galley(pos2(r.min.x + 26.0, cy - g.size().y / 2.0), g, color);
+            let xr = Rect::from_center_size(pos2(r.max.x - 12.0, cy), vec2(16.0, 16.0));
+            let xresp = ui.interact(xr, ui.scope_id().with(("term-close", term.id)), Sense::click());
+            if xresp.hovered() {
+                pt.rect_filled(xr, 4.0, theme::RAISE_2);
+            }
+            if active || h > 0.0 || xresp.hovered() {
+                icons::paint(&pt, Icon::Cross, xr.shrink(3.0), theme::MUTED);
+            }
+            if xresp.clicked() {
+                close = Some(i);
+            } else if resp.clicked() {
+                select = Some(i);
+            } else if resp.middle_clicked() {
+                close = Some(i);
+            }
+            x = r.max.x + 4.0;
+        }
+        // Boutons : nouveau shell, Claude Code ; à droite, masquer.
+        let mut button = |x: f32, icon: Icon, tip: &str, id: &str| -> bool {
+            let r = Rect::from_center_size(pos2(x, cy), vec2(24.0, 24.0));
+            let resp = widgets::icon_button(ui, r, ui.scope_id().with(id), icon, 14.0, false).on_hover_text(tip);
+            resp.clicked()
+        };
+        let new_shell = button(x + 14.0, Icon::Plus, t("Nouveau terminal"), "term-new");
+        let claude = button(x + 42.0, Icon::Sparkle, t("Claude Code dans le projet"), "term-claude");
+        let hide = button(bar.max.x - 18.0, Icon::ChevronDown, t("Masquer (Alt-F12)"), "term-hide");
+        if let Some(i) = select {
+            self.term_active = i;
+            self.term_focus_request = true;
+        }
+        if let Some(i) = close {
+            self.terminals.remove(i);
+            self.term_active = self.term_active.min(self.terminals.len().saturating_sub(1));
+            if self.terminals.is_empty() {
+                self.show_terminal = false;
+                self.term_focused = false;
+                return;
+            }
+        }
+        if new_shell {
+            self.new_terminal(ctx, None);
+        }
+        if claude {
+            self.new_terminal(ctx, Some("claude"));
+        }
+        if hide {
+            self.show_terminal = false;
+            self.term_focused = false;
+            return;
+        }
+        let body = Rect::from_min_max(pos2(full.min.x, bar.max.y), full.max);
+        let font = FontId::monospace(self.settings.code_font_size);
+        let focus_now = std::mem::take(&mut self.term_focus_request);
+        if let Some(term) = self.terminals.get_mut(self.term_active) {
+            self.term_focused = term.show(ui, body, &font, focus_now);
+        }
+    }
+
+    /// Serveurs de langage : documents à jour, complétion demandée, réponses reçues.
+    /// Les requêtes SQL du fichier actif, vérifiées 350 ms après la dernière frappe (et dès
+    /// qu'un nouveau schéma arrive).
+    fn poll_sql(&mut self, ctx: &egui::Context) {
+        let generation = self.sql_db.as_ref().map_or(0, |d| d.generation());
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return };
+        let Some(path) = t.doc.path.clone() else { return };
+        if !matches!(t.doc.language, Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) {
+            return;
+        }
+        let version = t.doc.version();
+        if self.sql_checked.get(&path) == Some(&(version, generation)) {
+            return;
+        }
+        let first = !self.sql_checked.contains_key(&path);
+        let due = match &self.sql_pending {
+            Some((p, v, since)) if *p == path && *v == version => since.elapsed() >= Duration::from_millis(350),
+            _ => {
+                self.sql_pending = Some((path.clone(), version, Instant::now()));
+                first
+            }
+        };
+        if !due {
+            ctx.request_repaint_after(Duration::from_millis(360));
+            return;
+        }
+        let diags = match &self.sql_db {
+            Some(db) => db.with_catalog(|c| crate::sqlcheck::diagnostics(&t.doc, c)),
+            None => crate::sqlcheck::diagnostics(&t.doc, None),
+        };
+        self.sql_pending = None;
+        self.sql_checked.insert(path.clone(), (version, generation));
+        let entry = self.tool_diags.entry(path).or_default();
+        if diags.is_empty() {
+            entry.remove(crate::sqlcheck::SOURCE);
+        } else {
+            entry.insert(crate::sqlcheck::SOURCE, diags);
+        }
+    }
+
+    /// Résultats d'un analyseur pour un fichier : gardés bruts, affichés sans les inspections
+    /// désactivées.
+    fn put_diags(&mut self, path: PathBuf, source: &'static str, list: Vec<Diagnostic>) {
+        let raw = self.raw_diags.entry(path.clone()).or_default();
+        if list.is_empty() {
+            raw.remove(source);
+        } else {
+            raw.insert(source, list);
+        }
+        self.refilter(&path, Some(source));
+    }
+
+    /// Réapplique les commentaires `@noinspection` et le réglage aux résultats d'un fichier
+    /// (d'un seul analyseur, ou de tous).
+    fn refilter(&mut self, path: &Path, only: Option<&'static str>) {
+        let Some(raw) = self.raw_diags.get(path) else { return };
+        let sources: Vec<&'static str> = raw.keys().copied().filter(|s| only.is_none_or(|o| o == *s)).collect();
+        let any = sources.iter().any(|s| raw.get(s).is_some_and(|l| !l.is_empty()));
+        // Le texte : celui de l'onglet ouvert, sinon le disque (seulement s'il y a des résultats).
+        let open = self.tabs.iter().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some((e.doc.rope.to_string(), e.doc.language)),
+            _ => None,
+        });
+        let (text, lang) = match open {
+            Some((t, l)) => (Some(t), l),
+            None => ((any).then(|| std::fs::read_to_string(path).ok()).flatten(), Language::from_path(path)),
+        };
+        for source in sources {
+            let list = self.raw_diags.get(path).and_then(|m| m.get(source)).cloned().unwrap_or_default();
+            let kept = crate::suppress::filter(text.as_deref(), lang, list, &self.settings.disabled_inspections);
+            let entry = self.tool_diags.entry(path.to_path_buf()).or_default();
+            if kept.is_empty() {
+                entry.remove(source);
+            } else {
+                entry.insert(source, kept);
+            }
+        }
+    }
+
+    /// Un analyseur retiré du réglage `linters` : ses résultats partent tout de suite.
+    fn drop_disabled_linters(&mut self) {
+        let gone: Vec<&'static str> = crate::lint::TOOLS.iter().copied().filter(|t| !self.settings.linter(t)).collect();
+        for m in self.tool_diags.values_mut().chain(self.raw_diags.values_mut()) {
+            for t in &gone {
+                // Le Mago résident partage la clé « mago » : il reste s'il tourne.
+                if *t == crate::magod::SOURCE && crate::magod::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                m.remove(t);
+            }
+        }
+        for t in &gone {
+            self.tool_errors.remove(t);
+            self.tool_ms.remove(t);
+        }
+    }
+
+    fn refilter_all(&mut self) {
+        let paths: Vec<PathBuf> = self.raw_diags.keys().cloned().collect();
+        for p in paths {
+            self.refilter(&p, None);
+        }
+    }
+
+    /// Mago résident : lancé pour un projet PHP, ses constats couvrent tout le projet.
+    fn poll_magod(&mut self, ctx: &egui::Context) {
+        let has_php = self.indexer.current().is_some_and(|i| i.has_php());
+        self.magod.ensure(ctx, &self.root, &self.settings, has_php);
+        let events = self.magod.poll();
+        // Prêt : les résultats de Mago lancé par fichier, d'avant, ne font plus foi.
+        if events.iter().any(|e| matches!(e, crate::magod::Event::Ready(..))) {
+            for m in self.tool_diags.values_mut().chain(self.raw_diags.values_mut()) {
+                m.remove(crate::magod::SOURCE);
+            }
+        }
+        for e in events {
+            match e {
+                crate::magod::Event::Ready(n, ms) => {
+                    self.tool_ms.insert(crate::magod::SOURCE, ms);
+                    self.tool_errors.remove(crate::magod::SOURCE);
+                    self.message = Some((tr!("Mago : {} fichiers PHP analysés en {} ms, suivis en direct", n, ms), false));
+                    // Les textes non enregistrés déjà ouverts.
+                    let open: Vec<(PathBuf, String)> = self
+                        .tabs
+                        .iter()
+                        .filter_map(|t| match t {
+                            Tab::Editor(e) if e.doc.language == Language::Php && e.doc.is_dirty() => e.doc.path.clone().map(|p| (p, e.doc.rope.to_string())),
+                            _ => None,
+                        })
+                        .collect();
+                    for (p, text) in open {
+                        self.magod.text(&p, &text);
+                    }
+                }
+                crate::magod::Event::File(path, diags) => self.put_diags(path, crate::magod::SOURCE, diags),
+                crate::magod::Event::Done(ms) => {
+                    self.tool_ms.insert(crate::magod::SOURCE, ms);
+                }
+                crate::magod::Event::Error(e) => {
+                    self.tool_errors.insert(crate::magod::SOURCE, e);
+                }
+            }
+        }
+    }
+
+    /// Inspections de tenet : le fichier PHP affiché pendant la frappe, le projet en fond.
+    fn poll_inspect(&mut self, ctx: &egui::Context) {
+        if !self.settings.inspections {
+            return;
+        }
+        let index = self.indexer.current();
+        let active = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) if t.doc.language == Language::Php => t.doc.path.as_deref().map(|p| (p, t.doc.version(), &t.doc)),
+            _ => None,
+        };
+        let updates = self.inspector.poll(ctx, &self.root, index, active);
+        for (path, diags, sweep) in updates {
+            // Un fichier ouvert et modifié garde le résultat de son texte en cours.
+            let open_dirty = self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(&path) && e.doc.is_dirty()));
+            if sweep && open_dirty {
+                continue;
+            }
+            self.put_diags(path, crate::inspect::SOURCE, diags);
+        }
+    }
+
+    fn poll_lsp(&mut self, ctx: &egui::Context) {
+        let docs: Vec<(&Path, &Document)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                Tab::Editor(e) => e.doc.path.as_deref().map(|p| (p, &e.doc)),
+                _ => None,
+            })
+            .collect();
+        self.lsp.sync(ctx, &docs);
+        if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+            && let Some((pos, trigger)) = t.view.lsp_wanted.take()
+            && let Some(p) = &t.doc.path
+        {
+            self.lsp.completion(ctx, p, &t.doc, pos, trigger);
+        }
+        for ev in self.lsp.poll() {
+            match ev {
+                crate::lsp::Event::Diagnostics { path, source, list } => self.put_diags(path, source, list),
+                crate::lsp::Event::Completion { path, pos, version, items } => {
+                    if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+                        && t.doc.path.as_deref() == Some(path.as_path())
+                    {
+                        t.view.lsp_completion(&t.doc, pos, version, items);
+                    }
+                }
+                crate::lsp::Event::Hover { path, pos, text } => {
+                    let hover = std::mem::take(&mut self.hover_pending);
+                    let (sig, doc) = crate::lsp::split_hover(&text);
+                    if sig.is_empty() && doc.is_empty() {
+                        if !hover {
+                            self.message = Some((t("Pas de documentation trouvée").into(), false));
+                        }
+                        continue;
+                    }
+                    let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { continue };
+                    if t.doc.path.as_deref() != Some(path.as_path()) {
+                        continue;
+                    }
+                    let sig = tenet_core::signature::Signature { kind: tenet_core::signature::SigKind::Property, name: sig, doc, ..Default::default() };
+                    let lang = t.doc.language;
+                    t.view.doc_popup = Some(crate::docpop::Popup { entries: vec![crate::docpop::Entry { sig, source: String::new() }], lang, arg: None, anchor: pos, hover });
+                }
+                crate::lsp::Event::Definition { path, pos, word, mut targets } => {
+                    let excluded = &self.excluded;
+                    if targets.iter().any(|t| !excluded.iter().any(|d| t.0.starts_with(d))) {
+                        targets.retain(|t| !excluded.iter().any(|d| t.0.starts_with(d)));
+                    }
+                    match targets.len() {
+                        0 => {
+                            let here = self
+                                .tabs
+                                .iter()
+                                .find_map(|t| match t {
+                                    Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e.doc.line_of(pos.min(e.doc.rope.len_chars()))),
+                                    _ => None,
+                                })
+                                .unwrap_or(usize::MAX);
+                            self.goto_index(ctx, &word, Some(path), here);
+                        }
+                        1 => {
+                            let (p, line, col) = targets.remove(0);
+                            self.open(ctx, &p, Some((line, col)));
+                        }
+                        _ => {
+                            let root = self.root.clone();
+                            let items = targets
+                                .into_iter()
+                                .map(|(p, line, _)| {
+                                    let rel = p.strip_prefix(&root).unwrap_or(&p).display().to_string();
+                                    (word.clone(), format!("{rel}:{}", line + 1), p, line)
+                                })
+                                .collect();
+                            self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items, selected: 0 };
+                        }
+                    }
+                }
+                crate::lsp::Event::Stopped { name } => {
+                    self.message = Some((tr!("Le serveur de langage {} s'est arrêté", name), true));
+                }
+            }
+        }
+    }
+
+    /// Les fichiers ouverts qui ont changé sur le disque (git, autre éditeur, Claude Code…)
+    /// sont rechargés, sauf ceux qui ont des modifications non enregistrées ici.
+    fn sync_disk(&mut self) {
+        if self.disk_checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.disk_checked = Instant::now();
+        let mut reloaded = Vec::new();
+        let mut conflicts = Vec::new();
+        for tab in &mut self.tabs {
+            let Tab::Editor(t) = tab else { continue };
+            let Some(path) = t.doc.path.clone() else { continue };
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+            match t.disk {
+                None => {
+                    t.disk = Some(stamp);
+                    continue;
+                }
+                Some(s) if s == stamp => continue,
+                _ => t.disk = Some(stamp),
+            }
+            if meta.len() > 32 << 20 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            if t.doc.is_dirty() {
+                if t.doc.rope == text.as_ref() {
+                    t.doc.reload_from(&text);
+                } else {
+                    conflicts.push(path);
+                }
+            } else if t.doc.reload_from(&text) {
+                reloaded.push((path, text.into_owned()));
+            }
+        }
+        let rel = |p: &Path| p.strip_prefix(&self.root).unwrap_or(p).display().to_string();
+        if let Some(p) = conflicts.first() {
+            self.message = Some((tr!("{} a changé sur le disque, mais vos modifications ici ne sont pas enregistrées : elles sont gardées", rel(p)), true));
+        } else if reloaded.len() == 1 {
+            self.message = Some((tr!("Rechargé depuis le disque : {}", rel(&reloaded[0].0)), false));
+        } else if reloaded.len() > 1 {
+            self.message = Some((tr!("{} fichiers rechargés depuis le disque", reloaded.len()), false));
+        }
+        for (p, text) in reloaded {
+            self.magod.reload(&p);
+            crate::history::record(&p, text);
+            self.indexer.update_file(&self.root, &p);
+        }
+    }
+
+    /// Le fichier (chemin relatif au dépôt) est-il coché pour la validation ? Les fichiers
+    /// suivis le sont par défaut, les nouveaux non (comme IntelliJ).
+    fn commit_checked(&self, code: &str, rel: &Path) -> bool {
+        if code.trim() == "??" { self.commit_included.contains(rel) } else { !self.commit_excluded.contains(rel) }
+    }
+
+    fn set_commit_checked(&mut self, code: &str, rel: &Path, on: bool) {
+        let set = if code.trim() == "??" { &mut self.commit_included } else { &mut self.commit_excluded };
+        let insert = if code.trim() == "??" { on } else { !on };
+        if insert {
+            set.insert(rel.to_path_buf());
+        } else {
+            set.remove(rel);
+        }
+    }
+
+    /// Tête d'une vue : titre en capitales espacées, et ses boutons à droite.
+    fn side_head(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str)]) -> Option<usize> {
+        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let mut job = egui::text::LayoutJob::simple_singleline(title.to_uppercase(), widgets::semibold(11.0), theme::FAINT);
+        job.sections.iter_mut().for_each(|s| s.format.extra_letter_spacing = 0.6);
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(head.min.x + 10.0, widgets::snap(ctx, head.center().y - g.size().y / 2.0)), g, theme::FAINT);
+        let mut hit = None;
+        for (k, (icon, tip)) in buttons.iter().enumerate() {
+            let r = Rect::from_center_size(pos2(head.max.x - 16.0 - 28.0 * k as f32, head.center().y), vec2(24.0, 24.0));
+            if widgets::icon_button(ui, r, egui::Id::unique(("side-head", title, k)), *icon, 14.0, false).on_hover_text(*tip).clicked() {
+                hit = Some(k);
+            }
+        }
+        ui.add_space(2.0);
+        hit
+    }
+
+    fn project_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let root = self.root.clone();
+        let active = self.tabs.get(self.active).and_then(|t| match t {
+            Tab::Editor(e) => e.doc.path.clone(),
+            _ => None,
+        });
+        let mut open = None;
+        match Self::side_head(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers")), (Icon::IjCollapseAll, t("Tout replier"))]) {
+            Some(0) => self.tree.children.clear(),
+            Some(1) => {
+                self.tree.expanded.clear();
+                self.tree.expanded.insert(root.clone());
+            }
+            _ => {}
+        }
+        egui::ScrollArea::vertical().id_salt("side-project").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            self.tree_rows(ui, &root, 0, active.as_deref(), &mut open);
+            ui.add_space(12.0);
+        });
+        if let Some(p) = open {
+            self.open(ctx, &p, None);
+        }
+    }
+
+    /// Une ligne de liste du panneau : icône en couleurs, texte, détail discret, pastille à droite.
+    #[allow(clippy::too_many_arguments)]
+    fn side_row(ctx: &egui::Context, ui: &mut Ui, indent: f32, icon: Option<Icon>, text: &str, detail: &str, badge: Option<(&str, Color32)>, active: bool) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+        if ui.is_rect_visible(rect) {
+            let pt = ui.painter();
+            let h = widgets::ease(ctx, resp.id, resp.hovered());
+            let fr = rect.shrink2(vec2(4.0, 0.0));
+            if active {
+                pt.rect_filled(fr, 6.0, theme::mix(theme::FIELD, theme::ACCENT, 0.2));
+            } else if h > 0.0 {
+                pt.rect_filled(fr, 6.0, theme::RAISE.gamma_multiply(h));
+            }
+            let cy = rect.center().y;
+            let mut x = rect.min.x + 12.0 + indent;
+            if let Some(i) = icon {
+                icons::paint_color(pt, i, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)));
+                x += 24.0;
+            }
+            let mut right = rect.max.x - 12.0;
+            if let Some((b, c)) = badge {
+                let g = pt.layout_no_wrap(b.to_string(), widgets::semibold(11.0), c);
+                right -= g.size().x;
+                pt.galley(pos2(right, widgets::snap(ctx, cy - g.size().y / 2.0)), g, c);
+                right -= 8.0;
+            }
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                text.to_string(),
+                if active { widgets::medium(13.0) } else { FontId::proportional(13.0) },
+                theme::mix(theme::MUTED, theme::TEXT, 0.6 + 0.4 * h),
+            );
+            if !detail.is_empty() {
+                job.append(&format!("  {detail}"), 0.0, egui::text::TextFormat::simple(FontId::proportional(11.5), theme::FAINT));
+            }
+            job.wrap = egui::text::TextWrapping { max_width: (right - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let g = pt.layout_job(job);
+            pt.galley(pos2(x, widgets::snap(ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+        }
+        resp
+    }
+
+    fn changes_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let status = self.git_status.lock().unwrap().clone();
+        let (ahead, behind) = status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
+        let pull_tip = if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer — Ctrl-T", behind) } else { t("Mettre à jour (pull) — Ctrl-T").to_string() };
+        let push_tip = if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer — Ctrl-Maj-K", ahead) } else { t("Pousser (push) — Ctrl-Maj-K").to_string() };
+        let ops_tip = t("Branches, mises de côté… (Alt-`)");
+        match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip)]) {
+            Some(0) => self.refresh_git(ctx),
+            Some(1) => self.run(ctx, Cmd::GitPush),
+            Some(2) => self.run(ctx, Cmd::GitPull),
+            Some(3) => self.run(ctx, Cmd::GitOperations),
+            _ => {}
+        }
+        // Pastilles « à pousser / à tirer » sur les boutons.
+        {
+            let head = ui.min_rect();
+            let y = head.top() + 6.0;
+            for (n, k, c) in [(ahead, 1.0, theme::ACCENT), (behind, 2.0, theme::WARNING)] {
+                if n > 0 {
+                    let x = head.max.x - 16.0 - 28.0 * k + 9.0;
+                    ui.painter().circle_filled(pos2(x, y), 6.5, c);
+                    ui.painter().text(pos2(x, y), egui::Align2::CENTER_CENTER, n.min(99).to_string(), widgets::semibold(9.0), Color32::BLACK);
+                }
+            }
+        }
+        if let Some(job) = &self.git_job {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(RichText::new(&job.label).color(theme::MUTED).size(12.0));
+            });
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let Some(status) = status else {
+            ui.add_space(10.0);
+            ui.label(RichText::new(t("   Lecture de l'état git…")).color(theme::FAINT));
+            return;
+        };
+        if let Some(e) = &status.error {
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("   {e}")).color(theme::FAINT));
+            return;
+        }
+        let active = match self.tabs.get(self.active) {
+            Some(Tab::Diff(d)) => Some(d.path.clone()),
+            _ => None,
+        };
+        let mut ev = ChangeEvents::default();
+        let (conflicted, rest): (Vec<_>, Vec<_>) = status.files.iter().cloned().partition(|(c, _)| is_conflict(c));
+        let (tracked, untracked): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(c, _)| c.trim() != "??");
+        // La zone de validation garde la hauteur choisie (poignée au-dessus d'elle) ; la liste
+        // prend le reste.
+        let box_h = self.commit_box_h.clamp(150.0, (ui.available_height() - 80.0).max(150.0));
+        let list_h = (ui.available_height() - box_h).max(60.0);
+        egui::ScrollArea::vertical().id_salt("side-changes").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            if status.files.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new(t("   Aucune modification")).color(theme::FAINT));
+            }
+            for (title, files, key) in [(t("Conflits (clic : résoudre)"), &conflicted, "conflicts"), (t("Modifiés"), &tracked, "tracked"), (t("Non suivis"), &untracked, "untracked")] {
+                if files.is_empty() {
+                    continue;
+                }
+                // Groupe : case, chevron, « Modifiés 3 », repliable.
+                let gkey = PathBuf::from(format!("\u{0}{key}"));
+                let closed = self.changes_collapsed.contains(&gkey);
+                let state = check_state(self, files);
+                let resp = Self::side_row(ctx, ui, 20.0, Some(if closed { Icon::ChevronRight } else { Icon::ChevronDown }), title, &files.len().to_string(), None, false);
+                if check_box(ui, &resp, 0.0, state) {
+                    ev.check.push((files.clone(), state != Some(true)));
+                } else if resp.clicked() {
+                    ev.toggle = Some(gkey.clone());
+                }
+                if closed {
+                    continue;
+                }
+                let tree = ChangeTree::build(files);
+                tree.show(self, ctx, ui, &status.top, PathBuf::new(), 1, active.as_deref(), &mut ev);
+                ui.add_space(6.0);
+            }
+            ui.add_space(12.0);
+        });
+        if let Some(k) = ev.toggle
+            && !self.changes_collapsed.remove(&k)
+        {
+            self.changes_collapsed.insert(k);
+        }
+        for (files, on) in ev.check {
+            for (code, rel) in files {
+                self.set_commit_checked(&code, &rel, on);
+            }
+        }
+        if let Some(p) = ev.diff {
+            self.open_diff(ctx, &p);
+        }
+        if let Some(p) = ev.open {
+            self.open(ctx, &p, None);
+        }
+        if let Some(p) = ev.merge {
+            self.open_merge(&p);
+        }
+        if let Some(files) = ev.rollback {
+            // Les onglets ouverts ont des modifications non enregistrées ? On les enregistre
+            // d'abord, puis git les remet comme dans HEAD ; le rechargement suit.
+            let top = status.top.clone();
+            self.start_git(crate::git::rollback(ctx, &top, files));
+        }
+
+        // ---- zone de validation
+        let chosen: Vec<PathBuf> = status.files.iter().filter(|(c, r)| self.commit_checked(c, r)).map(|(_, r)| r.clone()).collect();
+        let chosen_codes: Vec<(String, PathBuf)> = status.files.iter().filter(|(c, r)| self.commit_checked(c, r)).cloned().collect();
+        // Le message rédigé par le modèle arrive au fil de l'eau.
+        if let Some(g) = &self.commit_gen {
+            let (text, done, error, _) = g.poll();
+            if !text.is_empty() || done {
+                self.commit_msg = if done { crate::commitgen::tidy(&text) } else { text.trim_start().to_string() };
+            }
+            if done {
+                if let Some(e) = error {
+                    self.commit_msg.clear();
+                    self.message = Some((tr!("Message de commit : {}", e), true));
+                }
+                self.commit_gen = None;
+            }
+        }
+        // Poignée : glisser vers le haut agrandit la zone du message.
+        let (grip, gresp) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::drag());
+        let gresp = gresp.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text(t("Glisser pour agrandir la zone du message"));
+        if gresp.dragged() {
+            self.commit_box_h = (box_h - gresp.drag_delta().y).max(150.0);
+        }
+        let sep = grip.center().y.round() + 0.5;
+        let hot = gresp.hovered() || gresp.dragged();
+        ui.painter().hline(ui.max_rect().x_range(), sep, Stroke::new(1.0, if hot { theme::ACCENT.gamma_multiply(0.7) } else { theme::BORDER }));
+        if hot {
+            ui.painter().rect_filled(Rect::from_center_size(pos2(grip.center().x, sep), vec2(28.0, 3.0)), 1.5, theme::ACCENT.gamma_multiply(0.8));
+        }
+        ui.add_space(4.0);
+        let mut commit: Option<bool> = None;
+        // Le message défile dans sa zone : boutons et case restent toujours visibles.
+        let msg_h = (box_h - 9.0 - 4.0 - 28.0 - 4.0 - 4.0 - 22.0 - 4.0 - 26.0 - 10.0).max(44.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                let w = ui.available_width() - 10.0;
+                // Rédaction par le modèle local : un bouton au-dessus du message, ou l'étape en
+                // cours et de quoi l'arrêter.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    match &self.commit_gen {
+                        Some(g) => {
+                            ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT_TEXT));
+                            let (text, _, _, phase) = g.poll();
+                            let label = if text.is_empty() { phase } else { t("rédaction…").to_string() };
+                            ui.label(RichText::new(format!("{label} {:.0} s", g.started.elapsed().as_secs_f32())).size(11.5).color(theme::ACCENT_TEXT));
+                            ctx.request_repaint_after(Duration::from_millis(250));
+                            if ui.add(egui::Button::new(RichText::new(t("Arrêter")).size(11.5)).fill(theme::RAISE).corner_radius(5.0)).clicked() {
+                                self.commit_gen = None;
+                            }
+                        }
+                        None => {
+                            let can = !chosen_codes.is_empty();
+                            let g = ui.fonts_mut(|f| f.layout_no_wrap(t("Rédiger le message").to_string(), FontId::proportional(11.5), theme::TEXT));
+                            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 24.0), if can { Sense::click() } else { Sense::hover() });
+                            let h = widgets::ease(ctx, resp.id, resp.hovered() && can);
+                            let pt = ui.painter();
+                            pt.rect(r, 6.0, theme::mix(theme::RAISE, theme::ACCENT, 0.12 + 0.18 * h), Stroke::new(1.0, theme::ACCENT.gamma_multiply(if can { 0.35 + 0.3 * h } else { 0.15 })), egui::StrokeKind::Inside);
+                            icons::paint(pt, Icon::Sparkle, Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(14.0, 14.0)), if can { theme::ACCENT_TEXT } else { theme::FAINT });
+                            pt.galley(pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g, if can { theme::TEXT } else { theme::FAINT });
+                            if resp.on_hover_text(t("Le modèle local résume les fichiers cochés, dans le style des derniers commits")).clicked() {
+                                self.commit_gen = Some(crate::commitgen::start(ctx, &status.top, chosen_codes.clone(), &self.settings.commit_model, &self.settings.ai_server, &self.settings.ai_model));
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let te = egui::TextEdit::multiline(&mut self.commit_msg).hint_text(t("Message du commit (Ctrl-Entrée : valider)")).desired_rows(2).desired_width(w - 8.0).min_size(vec2(0.0, msg_h)).font(FontId::proportional(13.0)).margin(vec2(8.0, 6.0));
+                let resp = egui::ScrollArea::vertical().id_salt("commit-msg").max_height(msg_h).auto_shrink([false, false]).show(ui, |ui| ui.add(te)).inner;
+                if std::mem::take(&mut self.focus_commit) {
+                    resp.request_focus();
+                }
+                if resp.has_focus() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+                    commit = Some(false);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let before = self.commit_amend;
+                    ui.checkbox(&mut self.commit_amend, RichText::new(t("Modifier le dernier commit")).size(12.0).color(theme::MUTED));
+                    if self.commit_amend && !before && self.commit_msg.trim().is_empty() {
+                        self.commit_msg = crate::git::last_message(&status.top);
+                    }
+                });
+                ui.add_space(4.0);
+                // Deux boutons qui se partagent la largeur : jamais de débordement.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let bw = ((w - 6.0) / 2.0).floor();
+                    let ready = (!chosen.is_empty() || self.commit_amend) && !self.commit_msg.trim().is_empty() && self.git_job.is_none();
+                    let n = chosen.len();
+                    let label = if n == 0 { t("Valider").to_string() } else { tr!("Valider {} fichier(s)", n) };
+                    let b = egui::Button::new(RichText::new(label).size(12.5).strong().color(if ready { Color32::WHITE } else { theme::FAINT })).fill(if ready { theme::ACCENT } else { theme::RAISE }).corner_radius(6.0).truncate();
+                    if ui.add_enabled_ui(ready, |ui| ui.add_sized(vec2(bw, 26.0), b)).inner.clicked() {
+                        commit = Some(false);
+                    }
+                    let b2 = egui::Button::new(RichText::new(t("Valider et pousser")).size(12.5).color(if ready { theme::TEXT } else { theme::FAINT })).fill(theme::RAISE).corner_radius(6.0).truncate();
+                    if ui.add_enabled_ui(ready, |ui| ui.add_sized(vec2(bw, 26.0), b2)).inner.on_hover_text(t("Valider, puis envoyer la branche (push)")).clicked() {
+                        commit = Some(true);
+                    }
+                });
+            });
+        });
+        if let Some(push) = commit {
+            if self.commit_msg.trim().is_empty() {
+                self.message = Some((t("Écrivez d'abord un message de commit").into(), true));
+            } else if chosen.is_empty() && !self.commit_amend {
+                self.message = Some((t("Cochez au moins un fichier à valider").into(), true));
+            } else {
+                // git valide ce qui est sur le disque : on enregistre d'abord les onglets modifiés.
+                self.save_all(ctx);
+                let job = crate::git::commit(ctx, &status.top, chosen, self.commit_msg.trim().to_string(), self.commit_amend, push);
+                self.start_git(job);
+            }
+        }
+    }
+
+    fn structure_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        Self::side_head(ctx, ui, t("Structure"), &[]);
+        let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else {
+            ui.label(RichText::new(t("   Aucun fichier")).color(theme::FAINT));
+            return;
+        };
+        let cursor_line = t.doc.line_of(t.doc.primary().head);
+        let items: Vec<(ItemKind, String, usize, usize)> = t.doc.outline().iter().map(|i| (i.kind, i.name.clone(), i.line, i.depth)).collect();
+        let current = items.iter().rposition(|i| i.2 <= cursor_line);
+        let mut goto = None;
+        egui::ScrollArea::vertical().id_salt("side-structure").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for (k, (kind, name, line, depth)) in items.iter().enumerate() {
+                let icon = match kind {
+                    ItemKind::Class => Icon::IjClass,
+                    ItemKind::Method => Icon::IjMethod,
+                    ItemKind::Function => Icon::IjFunction,
+                };
+                if Self::side_row(ctx, ui, *depth as f32 * 16.0, Some(icon), name, &format!("{}", line + 1), None, current == Some(k)).clicked() {
+                    goto = Some((*line, name.clone()));
+                }
+            }
+            ui.add_space(12.0);
+        });
+        if let Some((line, name)) = goto
+            && let Some(t) = self.editor()
+        {
+            let text = t.doc.line_text(line).into_owned();
+            let col = text.find(&name).map_or(0, |b| text[..b].chars().count());
+            let p = t.doc.pos(line, col);
+            t.doc.set_cursor(p, false);
+            t.doc.reveal_cursors();
+            t.view.reveal();
+            t.view.focus();
+        }
+    }
+
+    fn problems_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        Self::side_head(ctx, ui, t("Problèmes"), &[]);
+        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
+        files.sort_by_key(|(p, d)| (!d.iter().any(|x| x.severity == Severity::Error), (*p).clone()));
+        if files.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new(t("   Aucun problème dans les fichiers analysés")).color(theme::FAINT));
+            return;
+        }
+        let mut open = None;
+        let root = self.root.clone();
+        egui::ScrollArea::vertical().id_salt("side-problems").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for (path, diags) in &files {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let dir = path.strip_prefix(&root).ok().and_then(|p| p.parent()).map(|d| d.display().to_string()).unwrap_or_default();
+                let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
+                let badge = if errors > 0 { (errors.to_string(), theme::DANGER) } else { (diags.len().to_string(), theme::WARNING) };
+                if Self::side_row(ctx, ui, 0.0, Some(icons::file_icon(&name)), &name, &dir, Some((&badge.0, badge.1)), false).clicked() {
+                    open = Some(((*path).clone(), None));
+                }
+                let mut sorted = diags.clone();
+                sorted.sort_by_key(|d| (d.line, d.col));
+                for d in sorted.iter().take(50) {
+                    let msg = d.message.lines().next().unwrap_or("");
+                    let icon = if d.severity == Severity::Error { Icon::IjProblems } else { Icon::Warning };
+                    let resp = Self::side_row(ctx, ui, 18.0, None, msg, &format!("{}", d.line + 1), None, false);
+                    let p = pos2(resp.rect.min.x + 26.0, resp.rect.center().y);
+                    crate::diagview::badge(ui.painter(), p, 10.0, d.severity);
+                    let _ = icon;
+                    if resp.clicked() {
+                        open = Some(((*path).clone(), Some((d.line, d.col))));
+                    }
+                    if let Some(pos) = resp.hover_pos() {
+                        crate::diagview::card(ui, pos + vec2(0.0, 12.0), &[*d]);
+                    }
+                }
+            }
+            ui.add_space(12.0);
+        });
+        if let Some((p, at)) = open {
+            self.open(ctx, &p, at);
+        }
+    }
+
+    /// Ouvre (ou rafraîchit) l'onglet de comparaison d'un fichier avec sa version git (HEAD).
+    fn open_diff(&mut self, ctx: &egui::Context, path: &Path) {
+        let _ = ctx;
+        let top = git_toplevel(&self.root).unwrap_or_else(|| self.root.clone());
+        let rel = path.strip_prefix(&top).unwrap_or(path).to_path_buf();
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .arg("show")
+            .arg(format!("HEAD:{}", rel.display()))
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let current = self.tabs.iter().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some(e.doc.rope.to_string()),
+            _ => None,
+        });
+        let current = current.or_else(|| std::fs::read_to_string(path).ok());
+        let left_label = if head.is_some() { "HEAD".to_string() } else { t("absent de HEAD").to_string() };
+        let right_label = if current.is_some() { t("copie de travail").to_string() } else { t("supprimé").to_string() };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tab = DiffTab::new(format!("{name} ↔ HEAD"), path.to_path_buf(), left_label, head.as_deref().unwrap_or(""), right_label, current.as_deref().unwrap_or(""), Language::from_path(path));
+        let existing = self.tabs.iter().position(|t| matches!(t, Tab::Diff(d) if d.path == path));
+        match existing {
+            Some(i) => {
+                self.tabs[i] = Tab::Diff(Box::new(tab));
+                self.active = i;
+            }
+            None => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                self.active = at;
+            }
+        }
+    }
+
+    /// Reprend un bloc de gauche (HEAD) dans le fichier : dans son onglet s'il est ouvert (Ctrl-Z
+    /// possible), sinon sur le disque.
+    fn take_block(&mut self, ctx: &egui::Context, tab_index: usize, block: usize) {
+        let Some(Tab::Diff(d)) = self.tabs.get(tab_index) else {
+            return;
+        };
+        let Some(new_text) = d.taken(block) else {
+            return;
+        };
+        let path = d.path.clone();
+        let open = self.tabs.iter_mut().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e),
+            _ => None,
+        });
+        let ok = match open {
+            Some(e) => {
+                let len = e.doc.rope.len_chars();
+                e.doc.seal_history();
+                e.doc.apply(vec![(0..len, new_text.clone())], Kind::Other);
+                e.doc.seal_history();
+                self.message = Some((t("Bloc repris dans l'onglet du fichier (non enregistré, Ctrl-Z possible)").into(), false));
+                true
+            }
+            None => match std::fs::write(&path, &new_text) {
+                Ok(()) => {
+                    self.message = Some((tr!("Bloc repris dans {}", path.display()), false));
+                    true
+                }
+                Err(e) => {
+                    self.message = Some((tr!("Échec de l'écriture de {} : {}", path.display(), e), true));
+                    false
+                }
+            },
+        };
+        if ok && let Some(Tab::Diff(d)) = self.tabs.get_mut(tab_index) {
+            d.set_right(&new_text);
+        }
+        self.refresh_git(ctx);
+    }
+
+    /// ← dans une comparaison de deux fichiers : le bloc de droite copié dans le fichier de gauche.
+    fn take_block_left(&mut self, ctx: &egui::Context, tab_index: usize, block: usize) {
+        let Some(Tab::Diff(d)) = self.tabs.get(tab_index) else { return };
+        let (Some(path), Some(new_text)) = (d.left_path.clone(), d.taken_left(block)) else { return };
+        let open = self.tabs.iter_mut().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e),
+            _ => None,
+        });
+        let ok = match open {
+            Some(e) => {
+                let len = e.doc.rope.len_chars();
+                e.doc.seal_history();
+                e.doc.apply(vec![(0..len, new_text.clone())], Kind::Other);
+                e.doc.seal_history();
+                self.message = Some((t("Bloc copié dans l'onglet du fichier de gauche (non enregistré, Ctrl-Z possible)").into(), false));
+                true
+            }
+            None => match std::fs::write(&path, &new_text) {
+                Ok(()) => {
+                    self.message = Some((tr!("Bloc copié dans {}", path.display()), false));
+                    true
+                }
+                Err(e) => {
+                    self.message = Some((tr!("Échec de l'écriture de {} : {}", path.display(), e), true));
+                    false
+                }
+            },
+        };
+        if ok && let Some(Tab::Diff(d)) = self.tabs.get_mut(tab_index) {
+            d.set_left(&new_text);
+        }
+        self.refresh_git(ctx);
+    }
+
+    /// Ouvre la résolution des conflits d'un fichier (marqueurs `<<<<<<<` dans le fichier).
+    fn open_merge(&mut self, path: &Path) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Merge(m) if m.path == path)) {
+            self.active = i;
+            return;
+        }
+        let text = self
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some(e.doc.rope.to_string()),
+                _ => None,
+            })
+            .or_else(|| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let tab = crate::mergeview::MergeTab::new(path.to_path_buf(), &text);
+        if tab.remaining() == 0 {
+            self.message = Some((t("Pas de marqueur de conflit dans ce fichier : ouvrez-le pour choisir la version à garder").into(), true));
+            return;
+        }
+        let at = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(at, Tab::Merge(Box::new(tab)));
+        self.active = at;
+    }
+
+    /// Compare un fichier choisi (à gauche, modifiable) avec le fichier actif (à droite).
+    fn compare_files(&mut self, left: &Path) {
+        let Some(right) = self.tabs.get(self.active).and_then(|t| match t {
+            Tab::Editor(e) => e.doc.path.clone(),
+            _ => None,
+        }) else {
+            self.message = Some((t("Ouvrez d'abord le fichier à comparer").into(), true));
+            return;
+        };
+        let text_of = |p: &Path| {
+            self.tabs
+                .iter()
+                .find_map(|t| match t {
+                    Tab::Editor(e) if e.doc.path.as_deref() == Some(p) => Some(e.doc.rope.to_string()),
+                    _ => None,
+                })
+                .or_else(|| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+        };
+        let (lt, rt) = (text_of(left), text_of(&right));
+        let rel = |p: &Path| p.strip_prefix(&self.root).unwrap_or(p).display().to_string();
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut tab = DiffTab::new(format!("{} ↔ {}", name(left), name(&right)), right.clone(), rel(left), &lt, rel(&right), &rt, Language::from_path(&right));
+        tab.left_path = Some(left.to_path_buf());
+        let at = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+        self.active = at;
+    }
+
+    /// Couleur git de chaque chemin de l'explorateur (les dossiers prennent celle de leurs
+    /// fichiers modifiés), recalculée quand `git status` change.
+    fn refresh_git_marks(&mut self) {
+        let status = self.git_status.lock().unwrap();
+        let Some(st) = status.as_ref() else { return };
+        let key = st.files.len().wrapping_mul(31) ^ st.files.iter().map(|f| f.1.as_os_str().len() + f.0.len()).sum::<usize>() ^ st.head.len();
+        if key == self.git_marks.0 && !self.git_marks.1.is_empty() || (st.files.is_empty() && self.git_marks.1.is_empty() && key == self.git_marks.0) {
+            return;
+        }
+        let mut marks = HashMap::new();
+        for (code, rel) in &st.files {
+            let c = code.trim();
+            let color = if c == "??" {
+                theme::GIT_UNTRACKED
+            } else if c.contains('U') {
+                theme::DANGER
+            } else if c.contains('A') {
+                theme::GIT_ADDED
+            } else if c.contains('D') {
+                continue;
+            } else {
+                theme::GIT_MODIFIED
+            };
+            let abs = st.top.join(rel);
+            // Les dossiers parents (jusqu'au projet) : modifiés.
+            let mut dir = abs.parent();
+            while let Some(d) = dir {
+                if !d.starts_with(&self.root) || marks.contains_key(d) {
+                    break;
+                }
+                marks.insert(d.to_path_buf(), theme::GIT_MODIFIED);
+                dir = d.parent();
+            }
+            marks.insert(abs, color);
+        }
+        marks.remove(&self.root);
+        drop(status);
+        self.git_marks = (key, marks);
+    }
+
+    fn tree_rows(&mut self, ui: &mut Ui, dir: &Path, depth: usize, active: Option<&Path>, open: &mut Option<PathBuf>) {
+        const ROW: f32 = 26.0;
+        const INDENT: f32 = 16.0;
+        let entries = self.tree.children(dir).to_vec();
+        let top = ui.cursor().min.y;
+        for (path, is_dir) in entries {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let expanded = is_dir && self.tree.expanded.contains(&path);
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                let is_active = active == Some(path.as_path());
+                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                let fill_r = rect.shrink2(vec2(4.0, 0.0));
+                if is_active {
+                    painter.rect_filled(fill_r, 6.0, theme::mix(theme::FIELD, theme::ACCENT, 0.2));
+                } else if h > 0.0 {
+                    painter.rect_filled(fill_r, 6.0, theme::RAISE.gamma_multiply(h));
+                }
+                let cy = rect.center().y;
+                let x = rect.left() + 10.0 + depth as f32 * INDENT;
+                // Rouge seulement pour un fichier qui ne peut pas tourner du tout (syntaxe) : les
+                // erreurs supposées des analyseurs restent dans le code.
+                let errors = !is_dir
+                    && (self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(&path) && !e.syntax.1.is_empty()))
+                        || self.tool_diags.get(&path).is_some_and(|m| m.values().flatten().any(crate::editor::Diagnostic::breaks_syntax)));
+                if is_dir {
+                    let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+                    icons::paint(painter, chevron, Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, h));
+                    let icon = if expanded { Icon::IjFolderOpen } else { Icon::IjFolder };
+                    icons::paint_color(painter, icon, Rect::from_min_size(pos2(x + 16.0, cy - 8.0), vec2(16.0, 16.0)));
+                } else {
+                    icons::paint_color(painter, icons::file_icon(&name), Rect::from_min_size(pos2(x + 16.0, cy - 8.0), vec2(16.0, 16.0)));
+                }
+                let git = self.git_marks.1.get(&path).copied();
+                let is_excluded = is_dir && self.excluded.contains(&path);
+                let color = if is_excluded {
+                    theme::mix(theme::WARNING, theme::FAINT, 0.45)
+                } else if errors {
+                    theme::DANGER
+                } else if let Some(c) = git {
+                    if is_active { c } else { theme::mix(c, theme::TEXT, 0.12 * h) }
+                } else if is_active || is_dir {
+                    theme::TEXT
+                } else if name.starts_with('.') {
+                    theme::FAINT
+                } else {
+                    theme::mix(theme::MUTED, theme::TEXT, 0.55 + 0.45 * h)
+                };
+                let font = if is_active { widgets::medium(13.0) } else { FontId::proportional(13.0) };
+                let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), font, color);
+                job.wrap = egui::text::TextWrapping { max_width: (rect.right() - x - 48.0).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let g = painter.layout_job(job);
+                painter.galley(pos2(x + 40.0, widgets::snap(ui.ctx(), cy - g.size().y / 2.0)), g, color);
+                if errors {
+                    painter.circle_filled(pos2(rect.right() - 14.0, cy), 3.0, theme::DANGER);
+                }
+                if is_excluded {
+                    painter.text(pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, t("exclu"), FontId::proportional(11.0), theme::FAINT);
+                }
+            }
+            if resp.clicked() {
+                if is_dir {
+                    if expanded {
+                        self.tree.expanded.remove(&path);
+                    } else {
+                        self.tree.expanded.insert(path.clone());
+                        self.tree.children.remove(&path); // relu à chaque dépliage
+                    }
+                } else {
+                    *open = Some(path.clone());
+                }
+            }
+            let resp = resp.on_hover_text(path.strip_prefix(&self.root).unwrap_or(&path).display().to_string());
+            if is_dir {
+                let mut toggle = false;
+                let excluded_now = self.excluded.contains(&path);
+                resp.context_menu(|ui| {
+                    widgets::width(ui, 330.0);
+                    let label = if excluded_now { t("Ne plus exclure") } else { t("Exclure de la recherche et du Ctrl-clic") };
+                    if widgets::Item::new(label).icon(Some(Icon::Eye)).show(ui).clicked() {
+                        toggle = true;
+                        ui.close();
+                    }
+                });
+                if toggle {
+                    if excluded_now {
+                        self.excluded.retain(|d| d != &path);
+                    } else {
+                        self.excluded.push(path.clone());
+                    }
+                    self.save_session();
+                }
+            }
+            if !is_dir && crate::spreadsheet::is_spreadsheet(&path) {
+                let mut pick = None;
+                resp.context_menu(|ui| {
+                    widgets::width(ui, 260.0);
+                    if crate::spreadsheet::app(&self.settings.spreadsheet_app).is_some() && widgets::Item::new(t("Ouvrir dans csvfab")).icon(Some(Icon::FileText)).show(ui).clicked() {
+                        pick = Some(false);
+                        ui.close();
+                    }
+                    if widgets::Item::new(t("Ouvrir comme texte")).icon(Some(Icon::File)).show(ui).clicked() {
+                        pick = Some(true);
+                        ui.close();
+                    }
+                });
+                match pick {
+                    Some(true) => {
+                        self.open_as_text = true;
+                        *open = Some(path.clone());
+                    }
+                    Some(false) => *open = Some(path.clone()),
+                    None => {}
+                }
+            }
+            if expanded {
+                self.tree_rows(ui, &path, depth + 1, active, open);
+            }
+        }
+        // Ligne guide du niveau : du premier au dernier enfant.
+        if depth > 0 {
+            let bottom = ui.cursor().min.y;
+            let gx = ui.painter().round_to_pixel_center(ui.max_rect().left() + 10.0 + (depth as f32 - 1.0) * INDENT + 6.0);
+            ui.painter().vline(gx, top..=bottom - 2.0, Stroke::new(1.0, theme::BORDER));
+        }
+    }
+
+    // ------------------------------------------------------------------ onglets
+
+    fn tabs_ui(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let mut close = None;
+        let mut focus_tab = None;
+        let bar = ui.max_rect();
+        let cy = bar.center().y.round();
+        egui::ScrollArea::horizontal().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.add_space(6.0);
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    let active = i == self.active;
+                    let dirty = matches!(tab, Tab::Editor(t) if t.doc.is_dirty());
+                    // Nombre d'erreurs et d'avertissements (pour la bulle de l'onglet).
+                    let (n_err, n_warn) = match tab {
+                        Tab::Editor(t) => {
+                            let tools = t.doc.path.as_ref().and_then(|p| self.tool_diags.get(p));
+                            let count = |sev: Severity| tools.map_or(0, |m| m.values().flatten().filter(|d| d.severity == sev).count());
+                            (t.syntax.1.len() + count(Severity::Error), count(Severity::Warning))
+                        }
+                        _ => (0, 0),
+                    };
+                    let _ = n_warn;
+                    let title = tab.title();
+                    let icon = match tab {
+                        Tab::Editor(_) => icons::file_icon(&title),
+                        Tab::Search(_) => Icon::IjFind,
+                        Tab::Diff(_) => Icon::IjVcsDiff,
+                        Tab::History(_) => Icon::History,
+                        Tab::Log(_) => Icon::IjCommit,
+                        Tab::Merge(_) => Icon::IjVcsMerge,
+                    };
+                    let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), if active { widgets::medium(12.5) } else { FontId::proportional(12.5) }, theme::TEXT);
+                    job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                    let g = ui.painter().layout_job(job);
+                    let w = 10.0 + 14.0 + 8.0 + g.size().x + 8.0 + 16.0 + 8.0;
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+                    let r = Rect::from_min_size(pos2(r.min.x, cy - 14.0), r.size());
+                    let h = widgets::ease(ctx, resp.id, resp.hovered() && !active);
+                    let pt = ui.painter();
+                    if active {
+                        pt.rect(r, 7.0, theme::RAISE_2, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+                    } else if h > 0.0 {
+                        pt.rect_filled(r, 7.0, theme::RAISE.gamma_multiply(h));
+                    }
+                    let mut x = r.min.x + 10.0;
+                    icons::paint(pt, icon, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT });
+                    x += 22.0;
+                    let name_c = if active {
+                        theme::TEXT
+                    } else {
+                        theme::mix(theme::MUTED, theme::TEXT, h)
+                    };
+                    let name_w = g.size().x;
+                    let name_bottom = widgets::snap(ctx, cy - g.size().y / 2.0) + g.size().y;
+                    pt.galley_with_override_text_color(pos2(x, widgets::snap(ctx, cy - g.size().y / 2.0)), g, name_c);
+                    // Le nom légèrement souligné d'une ondulation rouge (un rond se confondait avec
+                    // les modifications non enregistrées).
+                    // Seulement un fichier qui ne compile pas (erreur de syntaxe), comme IntelliJ : les
+                    // erreurs supposées des analyseurs (fonction inconnue…) restent dans le code.
+                    let broken = matches!(tab, Tab::Editor(t) if !t.syntax.1.is_empty());
+                    if broken {
+                        crate::editor::wavy(pt, x, x + name_w, name_bottom + 1.0, theme::DANGER.gamma_multiply(0.8));
+                    }
+                    // Croix (au survol ou onglet actif), sinon le point des modifications.
+                    let xr = Rect::from_center_size(pos2(r.max.x - 16.0, cy), vec2(18.0, 18.0));
+                    let xresp = ui.interact(xr, resp.id.with("x"), Sense::click());
+                    let xh = widgets::ease(ctx, xresp.id, xresp.hovered());
+                    let pt = ui.painter();
+                    if xh > 0.0 {
+                        pt.rect_filled(xr, 6.0, theme::TEXT.gamma_multiply(0.12 * xh));
+                    }
+                    if dirty && !xresp.hovered() {
+                        pt.circle_filled(xr.center(), 3.5, theme::ACCENT_TEXT);
+                    } else if active || resp.hovered() || xh > 0.0 {
+                        widgets::close_cross(pt, xr.center(), 3.5, theme::mix(theme::MUTED, theme::TEXT, 0.5 + 0.5 * xh));
+                    }
+                    if xresp.clicked() {
+                        close = Some(i);
+                    } else if resp.clicked() {
+                        focus_tab = Some(i);
+                    }
+                    if resp.middle_clicked() {
+                        close = Some(i);
+                    }
+                    resp.on_hover_text(match tab {
+                        Tab::Editor(t) => {
+                            let path = t.doc.path.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+                            match (n_err, n_warn) {
+                                (0, 0) => path,
+                                (e, w) => format!("{path}\n{}", tr!("{} erreur(s), {} avertissement(s)", e, w)),
+                            }
+                        }
+                        Tab::Search(s) => s.query.clone(),
+                        Tab::Diff(d) => d.path.display().to_string(),
+                        Tab::History(h) => h.path.display().to_string(),
+                        Tab::Merge(m) => m.path.display().to_string(),
+                        Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
+                    });
+                }
+            });
+        });
+        if let Some(i) = focus_tab {
+            self.active = i;
+            if let Some(Tab::Editor(t)) = self.tabs.get_mut(i) {
+                t.view.focus();
+            }
+        }
+        if let Some(i) = close {
+            self.close(ctx, i);
+        }
+    }
+
+    // ------------------------------------------------------------------ panneaux
+
+    fn status_ui(&mut self, ui: &mut Ui) {
+        let diags = self.active_diagnostics();
+        let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
+        let warnings = diags.len() - errors;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            // Les vues du panneau latéral, puis les bases : au début du pied de page, comme les
+            // fenêtres d'outils d'IntelliJ, sans prendre de hauteur au panneau.
+            {
+                let ctx = ui.ctx().clone();
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let views = [
+                    (SideView::Project, Icon::IjProject, t("Projet (Alt-1)")),
+                    (SideView::Changes, Icon::IjChanges, t("Fichiers modifiés, git (Alt-0)")),
+                    (SideView::Structure, Icon::IjStructure, t("Structure du fichier (Alt-7)")),
+                    (SideView::Problems, Icon::IjProblems, t("Problèmes du projet")),
+                ];
+                let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| !g.files.is_empty());
+                for (view, icon, tip) in views {
+                    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+                    let on = !self.db_mode && self.show_tree && self.side_view == view;
+                    let h = widgets::ease(&ctx, resp.id, resp.hovered());
+                    if on {
+                        ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.24));
+                    } else if h > 0.0 {
+                        ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
+                    }
+                    icons::paint(ui.painter(), icon, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), if on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) });
+                    if view == SideView::Changes && dirty {
+                        ui.painter().circle_filled(pos2(r.max.x - 4.0, r.min.y + 4.0), 3.0, theme::ORANGE);
+                    }
+                    if resp.on_hover_text(tip).clicked() {
+                        if self.db_mode {
+                            self.db_mode = false;
+                            self.side_view = view;
+                            self.show_tree = true;
+                        } else {
+                            self.set_side_view(&ctx, view);
+                        }
+                    }
+                }
+            }
+            // Bases de données (biodb) : l'icône bascule entre le code et les bases.
+            {
+                let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                if self.db_mode {
+                    ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.28));
+                } else if h > 0.0 {
+                    ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
+                }
+                let color = if self.db_mode { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+                icons::paint(ui.painter(), Icon::Database, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
+                if resp.on_hover_text(if self.db_mode { t("Retour au code (Alt-8)") } else { t("Bases de données (Alt-8)") }).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.run(&ctx, Cmd::Databases);
+                }
+                ui.add_space(8.0);
+                let x = ui.cursor().min.x;
+                ui.painter().vline(x.round() + 0.5, (r.top() + 2.0)..=(r.bottom() - 2.0), Stroke::new(1.0, theme::BORDER));
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 16.0;
+            }
+            if crate::diagview::counters(ui, errors, warnings).on_hover_text(t("Problèmes (Alt-6)")).clicked() {
+                self.show_problems = !self.show_problems;
+            }
+            let running: std::collections::BTreeSet<&str> = self.linter.running.keys().map(|(_, t)| *t).collect();
+            if !running.is_empty() {
+                ui.label(RichText::new(format!("{}…", running.into_iter().collect::<Vec<_>>().join(", "))).size(12.0).color(theme::ACCENT_TEXT));
+            }
+            if self.indexer.is_busy() {
+                ui.label(RichText::new(t("indexation…")).size(12.0).color(theme::ACCENT_TEXT));
+            }
+            for (name, work) in self.lsp.status() {
+                let (text, color) = match work {
+                    Some(w) if w.is_empty() => (tr!("{} : démarrage…", name), theme::ACCENT_TEXT),
+                    Some(w) => (format!("{name} : {w}"), theme::ACCENT_TEXT),
+                    None => (name, theme::FAINT),
+                };
+                ui.label(RichText::new(text).size(12.0).color(color)).on_hover_text(t("Serveur de langage (LSP)"));
+            }
+            if let Some(db) = &self.sql_db {
+                use crate::editor::SqlState;
+                let (text, color) = match db.state() {
+                    SqlState::Loading => (tr!("SQL : {} (schéma…)", db.database), theme::ACCENT_TEXT),
+                    SqlState::Ready => (tr!("SQL : {} ({} tables)", db.database, db.tables()), theme::FAINT),
+                    SqlState::Failed => (tr!("SQL : {} injoignable", db.database), theme::WARNING),
+                };
+                let hover = match db.error() {
+                    Some(e) => format!("{}\n{e}", t("Base qui valide les requêtes SQL du projet")),
+                    None => t("Base qui valide les requêtes SQL du projet").to_string(),
+                };
+                if ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click())).on_hover_text(hover).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.run(&ctx, Cmd::SqlDatabase);
+                }
+            }
+            if let Some((msg, error)) = &self.message {
+                let first = msg.lines().next().unwrap_or("");
+                if *error {
+                    // Une erreur : pastille et texte clair sur un fond teinté, pas du texte rouge.
+                    let g = ui.fonts_mut(|f| f.layout_no_wrap(first.to_string(), FontId::proportional(12.0), theme::TEXT));
+                    let w = (g.size().x + 34.0).min(ui.available_width() * 0.6);
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                    let p = ui.painter_at(r);
+                    p.rect(r, 5.0, theme::mix(theme::SOLID, theme::DANGER, 0.14), Stroke::new(1.0, theme::DANGER.gamma_multiply(0.35)), egui::StrokeKind::Inside);
+                    crate::diagview::badge(&p, pos2(r.left() + 13.0, r.center().y), 11.0, Severity::Error);
+                    p.galley(pos2(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, theme::TEXT);
+                    resp.on_hover_text(msg.as_str());
+                } else {
+                    ui.label(RichText::new(first).size(12.0).color(theme::MUTED)).on_hover_text(msg.as_str());
+                }
+            } else if let Some((tool, e)) = self.tool_errors.iter().next() {
+                ui.label(RichText::new(e).size(12.0).color(theme::WARNING)).on_hover_text(*tool);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let frame = self.frame_us;
+                if let Some(Tab::Editor(t)) = self.tabs.get(self.active).filter(|_| !self.db_mode) {
+                    let p = t.doc.primary();
+                    let (line, col) = t.doc.line_col(p.head);
+                    if self.settings.show_frame_time {
+                        let perf = format!("frappe {:.2} ms · image {:.2} ms", t.doc.last_edit_us as f64 / 1000.0, frame as f64 / 1000.0);
+                        ui.label(RichText::new(perf).size(12.0).color(theme::FAINT));
+                    }
+                    ui.label(RichText::new(t.doc.language.name()).size(12.0).color(theme::MUTED));
+                    if t.doc.sels.len() > 1 {
+                        ui.label(RichText::new(format!("{} curseurs", t.doc.sels.len())).size(12.0).color(theme::ACCENT_TEXT));
+                    }
+                    ui.label(RichText::new(format!("{}:{}", line + 1, col + 1)).size(12.0).color(theme::MUTED));
+                }
+                if let Some(idx) = self.indexer.current() {
+                    ui.label(RichText::new(tr!("{} symboles", idx.symbols.len())).size(12.0).color(theme::FAINT)).on_hover_text(tr!("{} fichiers indexés en {} ms", idx.files.len(), idx.ms));
+                }
+            });
+        });
+    }
+
+    fn problems_ui(&mut self, ui: &mut Ui) {
+        let diags = self.active_diagnostics();
+        let mut goto = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PROBLÈMES").size(11.5).color(theme::MUTED).strong());
+            ui.label(RichText::new(tr!("{} dans ce fichier — F2 / Maj-F2 pour les parcourir", diags.len())).size(12.0).color(theme::FAINT));
+            for (tool, ms) in &self.tool_ms {
+                ui.label(RichText::new(format!("{tool} : {:.1} s", *ms as f64 / 1000.0)).size(12.0).color(theme::FAINT));
+            }
+            for (tool, e) in &self.tool_errors {
+                ui.label(RichText::new(format!("{tool} : {e}")).size(12.0).color(theme::WARNING));
+            }
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 22.0, diags.len(), |ui, range| {
+            for d in &diags[range] {
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::RAISE);
+                }
+                let painter = ui.painter_at(rect);
+                crate::diagview::badge(&painter, pos2(rect.left() + 12.0, rect.center().y), 11.0, d.severity);
+                let loc = format!("{}:{}", d.line + 1, d.col + 1);
+                painter.text(pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, &loc, FontId::monospace(12.5), theme::FAINT);
+                let parts = crate::diagview::parts(&d.message);
+                let g = painter.text(pos2(rect.left() + 90.0, rect.center().y), egui::Align2::LEFT_CENTER, parts.text, FontId::proportional(13.0), theme::TEXT);
+                let src = match parts.code {
+                    Some(c) => format!("{} · {c}", d.source),
+                    None => d.source.to_string(),
+                };
+                painter.text(pos2(g.right() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, src, FontId::proportional(12.0), theme::FAINT);
+                if resp.clicked() {
+                    goto = Some((d.line, d.col));
+                }
+                if let Some(pos) = resp.hover_pos() {
+                    crate::diagview::card(ui, pos + vec2(0.0, 12.0), &[d]);
+                }
+            }
+        });
+        if let Some((line, col)) = goto
+            && let Some(t) = self.editor()
+        {
+            let p = t.doc.pos(line, col);
+            t.doc.set_cursor(p, false);
+            t.doc.reveal_cursors();
+            t.view.reveal();
+            t.view.focus();
+        }
+    }
+
+    fn find_bar(&mut self, ui: &mut Ui) {
+        let qid = egui::Id::unique("find-query");
+        let rid = egui::Id::unique("find-replace");
+        let (q_focus, r_focus) = ui.memory(|m| (m.has_focus(qid), m.has_focus(rid)));
+        let (mut next, mut prev, mut close, mut rep, mut rep_all) = (false, false, false, false, false);
+        if q_focus || r_focus {
+            ui.input_mut(|i| {
+                prev = i.consume_key(Modifiers::SHIFT, Key::Enter);
+                rep_all = r_focus && i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Enter);
+                let enter = i.consume_key(Modifiers::NONE, Key::Enter);
+                if r_focus {
+                    rep = enter;
+                } else {
+                    next = enter;
+                }
+                close = i.consume_key(Modifiers::NONE, Key::Escape);
+            });
+        }
+        let count = self.find.cache.as_ref().map_or(0, |c| c.2.len());
+        let current = match (self.tabs.get(self.active), &self.find.cache) {
+            (Some(Tab::Editor(t)), Some(c)) => {
+                let s = t.doc.primary();
+                c.2.iter().position(|r| r.start == s.start() && r.end == s.end())
+            }
+            _ => None,
+        };
+        Frame::new().fill(theme::SOLID).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let toggle = |ui: &mut Ui, on: &mut bool, label: &str, tip: &str| {
+                    let b = ui.add(egui::Button::new(RichText::new(label).monospace().color(if *on { theme::ACCENT_TEXT } else { theme::MUTED })).selected(*on)).on_hover_text(tip);
+                    if b.clicked() {
+                        *on = !*on;
+                    }
+                };
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.find.query).id(qid).hint_text(t("Rechercher")).desired_width(320.0).font(FontId::monospace(14.0)));
+                if std::mem::take(&mut self.find.focus) && !resp.has_focus() {
+                    resp.request_focus();
+                }
+                toggle(ui, &mut self.find.case, "Aa", t("Respecter la casse"));
+                toggle(ui, &mut self.find.word, "W", t("Mot entier"));
+                toggle(ui, &mut self.find.regex, ".*", t("Expression régulière"));
+                let state = match (&self.find.error, current) {
+                    (Some(e), _) => RichText::new(e).color(theme::DANGER),
+                    (None, Some(i)) => RichText::new(format!("{}/{count}", i + 1)).color(theme::MUTED),
+                    (None, None) if self.find.query.is_empty() => RichText::new(""),
+                    (None, None) => RichText::new(tr!("{} résultat(s)", count)).color(if count == 0 { theme::DANGER } else { theme::MUTED }),
+                };
+                ui.label(state.size(12.5));
+                if ui.small_button("↑").on_hover_text(t("Précédent (Maj-Entrée, Maj-F3)")).clicked() {
+                    prev = true;
+                }
+                if ui.small_button("↓").on_hover_text(t("Suivant (Entrée, F3)")).clicked() {
+                    next = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("✕").on_hover_text(t("Fermer (Échap)")).clicked() {
+                        close = true;
+                    }
+                    if !self.find.show_replace && ui.small_button(t("Remplacer…")).clicked() {
+                        self.find.show_replace = true;
+                    }
+                });
+            });
+            if self.find.show_replace {
+                ui.horizontal(|ui| {
+                    let hint = if self.find.regex { t("Remplacer par ($1, $2…)") } else { t("Remplacer par") };
+                    ui.add(egui::TextEdit::singleline(&mut self.find.replace).id(rid).hint_text(hint).desired_width(320.0).font(FontId::monospace(14.0)));
+                    if ui.button(t("Remplacer")).on_hover_text("Entrée").clicked() {
+                        rep = true;
+                    }
+                    if ui.button(t("Tout remplacer")).on_hover_text("Ctrl-Alt-Entrée").clicked() {
+                        rep_all = true;
+                    }
+                });
+            }
+        });
+        self.refresh_find();
+        if next {
+            self.find_step(true);
+        }
+        if prev {
+            self.find_step(false);
+        }
+        if rep {
+            self.replace_one();
+        }
+        if rep_all {
+            self.replace_all();
+        }
+        if close {
+            self.find.open = false;
+            self.find.cache = None;
+            if let Some(t) = self.editor() {
+                t.view.find_matches = Arc::new(Vec::new());
+                t.view.focus();
+            }
+        }
+    }
+
+    fn search_tab_ui(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let root = self.root.clone();
+        let index = self.active;
+        let Some(Tab::Search(tab)) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let outcome = {
+            let s = tab.job.shared.lock().unwrap();
+            let head = crate::searchview::Header {
+                title: tab.title.clone().unwrap_or_else(|| format!("« {} »", tab.query)),
+                replace: tab.replace.as_deref(),
+                replaced: tab.replaced.as_deref(),
+                done: s.done,
+                took_ms: s.took.map(|d| d.as_secs_f64() * 1000.0),
+                error: s.error.clone(),
+            };
+            crate::searchview::show(ui, &root, &head, &s.items, &mut tab.view)
+        };
+        tab.selected = tab.view.selected;
+        let (mut do_replace, mut open) = (false, None);
+        match outcome {
+            crate::searchview::Outcome::Open(p, l, c) => open = Some((p, l, c)),
+            crate::searchview::Outcome::Replace => do_replace = true,
+            crate::searchview::Outcome::None => {}
+        }
+        if do_replace {
+            self.project_replace(ctx, index);
+        }
+        if let Some((path, line, col)) = open {
+            self.open(ctx, &path, Some((line, col)));
+        }
+    }
+
+    // ------------------------------------------------------------------ sélecteurs
+
+    /// Un sélecteur (celui de la palette de csvfab) : champ de saisie, liste filtrée, flèches et
+    /// Entrée. Renvoie l'indice choisi et si Maj était enfoncée.
+    #[allow(clippy::too_many_arguments)]
+    fn picker(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, rows: &[PickRow], selected: &mut usize, footer: &str, width: f32) -> Option<(usize, bool)> {
+        const ROW: f32 = 34.0;
+        const SHOWN: usize = 13;
+        let (up, down, enter, shift_enter, pgup, pgdn) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::SHIFT, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::PageUp),
+                i.consume_key(Modifiers::NONE, Key::PageDown),
+            )
+        });
+        let n = rows.len();
+        if n > 0 {
+            if down {
+                *selected = (*selected + 1).min(n - 1);
+            }
+            if up {
+                *selected = selected.saturating_sub(1);
+            }
+            if pgdn {
+                *selected = (*selected + SHOWN).min(n - 1);
+            }
+            if pgup {
+                *selected = selected.saturating_sub(SHOWN);
+            }
+        }
+        *selected = (*selected).min(n.saturating_sub(1));
+        let screen = ctx.content_rect();
+        let width = width.min(screen.width() - 40.0);
+        let mut chosen = None;
+        let mut changed = false;
+        let frame = Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(14).inner_margin(0).shadow(egui::Shadow {
+            offset: [0, 28],
+            blur: 70,
+            spread: 0,
+            color: Color32::from_black_alpha(150),
+        });
+        let top = screen.top() + (screen.height() * 0.11).round();
+        egui::Area::new(egui::Id::unique("picker")).fixed_pos(pos2(screen.center().x - width / 2.0, top)).order(egui::Order::Foreground).show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                // Ligne de saisie, 52 de haut.
+                let (row, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
+                let pt = ui.painter().clone();
+                icons::paint(&pt, Icon::Magnifier, Rect::from_center_size(pos2(row.min.x + 25.0, row.center().y), vec2(18.0, 18.0)), if query.is_empty() { theme::FAINT } else { theme::ACCENT_TEXT });
+                let esc = widgets::key_cap(&pt, row.max.x - 16.0, row.center().y, "Échap");
+                let mut right = esc.min.x - 12.0;
+                if !title.is_empty() {
+                    let g = pt.layout_no_wrap(title.to_string(), FontId::proportional(12.0), theme::FAINT);
+                    right -= g.size().x;
+                    pt.galley(pos2(right, widgets::snap(ctx, row.center().y - g.size().y / 2.0)), g, theme::FAINT);
+                    right -= 12.0;
+                }
+                let field = Rect::from_min_max(pos2(row.min.x + 50.0, row.min.y), pos2(right, row.max.y));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(Layout::left_to_right(Align::Center)));
+                child.spacing_mut().interact_size.y = 0.0;
+                let edit = child.add(
+                    egui::TextEdit::singleline(query)
+                        .font(FontId::proportional(16.0))
+                        .text_color(theme::TEXT)
+                        .frame(Frame::NONE)
+                        .margin(Margin::ZERO)
+                        .desired_width(field.width())
+                        .hint_text(RichText::new(hint).size(16.0).color(theme::FAINT)),
+                );
+                keep_focus(&edit);
+                changed = edit.changed();
+                pt.hline(row.x_range(), pt.round_to_pixel_center(row.max.y - 0.5), Stroke::new(1.0, theme::BORDER));
+                Frame::new().inner_margin(6).show(ui, |ui| {
+                    let w = width - 12.0;
+                    ui.set_width(w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    if rows.is_empty() {
+                        let (r, _) = ui.allocate_exact_size(vec2(w, 70.0), Sense::hover());
+                        let msg = if query.trim().is_empty() { t("Rien à afficher").to_string() } else { tr!("Rien ne correspond à « {} »", query.trim()) };
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::FAINT);
+                        return;
+                    }
+                    let q = query.trim().to_string();
+                    let offset = selected.saturating_sub(SHOWN - 1);
+                    for (i, row) in rows.iter().enumerate().skip(offset).take(SHOWN) {
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, ROW), Sense::click());
+                        let sel = i == *selected;
+                        let h = widgets::ease(ctx, resp.id, resp.hovered() && !sel);
+                        let pt = ui.painter();
+                        if sel {
+                            pt.rect_filled(r, 8.0, theme::mix(theme::SOLID, theme::ACCENT, 0.2));
+                        } else if h > 0.0 {
+                            pt.rect_filled(r, 8.0, theme::RAISE_2.gamma_multiply(0.7 * h));
+                        }
+                        let cy = r.center().y;
+                        let mut x = r.min.x + 12.0 + row.indent as f32 * 18.0;
+                        if let Some((icon, c)) = row.icon {
+                            let c = if icon.colored() {
+                                Color32::WHITE
+                            } else if sel {
+                                theme::ACCENT_TEXT
+                            } else {
+                                c
+                            };
+                            icons::paint(pt, icon, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), c);
+                            x += 28.0;
+                        } else if let Some((badge, color)) = row.badge {
+                            let br = Rect::from_min_size(pos2(x, cy - 9.0), vec2(18.0, 18.0));
+                            pt.rect_filled(br, 5.0, color.gamma_multiply(0.16));
+                            pt.text(br.center(), egui::Align2::CENTER_CENTER, badge, widgets::semibold(11.0), color);
+                            x += 28.0;
+                        }
+                        // Droite : touches, groupe, texte.
+                        let mut rx = r.max.x - 12.0;
+                        if !row.keys.is_empty() {
+                            rx = widgets::key_caps(pt, rx, cy, row.keys) - 10.0;
+                        }
+                        if !row.right.is_empty() {
+                            let g = pt.layout_no_wrap(row.right.clone(), FontId::proportional(12.0), theme::FAINT);
+                            rx -= g.size().x;
+                            pt.galley(pos2(rx, widgets::snap(ctx, cy - g.size().y / 2.0)), g, theme::FAINT);
+                            rx -= 10.0;
+                        }
+                        if !row.group.is_empty() {
+                            let g = pt.layout_no_wrap(row.group.to_string(), FontId::proportional(11.0), theme::MUTED);
+                            let gr = Rect::from_min_size(pos2(rx - g.size().x - 14.0, cy - 9.0), vec2(g.size().x + 14.0, 18.0));
+                            pt.rect_filled(gr, 9.0, theme::RAISE_2);
+                            pt.galley(pos2(gr.min.x + 7.0, widgets::snap(ctx, cy - g.size().y / 2.0)), g, theme::MUTED);
+                            rx = gr.min.x - 10.0;
+                        }
+                        let base = if sel { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.7) };
+                        let hits = if q.is_empty() { Vec::new() } else { widgets::fuzzy(&q, &row.main).map(|h| h.1).unwrap_or_default() };
+                        let mut job = widgets::highlighted(&row.main, &hits, 13.5, base);
+                        if !row.detail.is_empty() {
+                            job.append(&format!("   {}", row.detail), 0.0, egui::text::TextFormat::simple(FontId::proportional(12.0), theme::FAINT));
+                        }
+                        job.wrap = egui::text::TextWrapping { max_width: (rx - x).max(40.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        let g = pt.layout_job(job);
+                        pt.galley(pos2(x, widgets::snap(ctx, cy - g.size().y / 2.0)), g, base);
+                        if resp.clicked() {
+                            chosen = Some((i, ui.input(|i| i.modifiers.shift)));
+                        }
+                    }
+                });
+                if !footer.is_empty() {
+                    let (fr, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+                    let pt = ui.painter();
+                    pt.hline(fr.x_range(), pt.round_to_pixel_center(fr.min.y + 0.5), Stroke::new(1.0, theme::BORDER));
+                    pt.text(pos2(fr.min.x + 16.0, fr.center().y), egui::Align2::LEFT_CENTER, footer, FontId::proportional(11.5), theme::FAINT);
+                }
+            });
+        });
+        if changed {
+            *selected = 0;
+        }
+        if (enter || shift_enter) && n > 0 && chosen.is_none() {
+            chosen = Some((*selected, shift_enter));
+        }
+        chosen
+    }
+
+    fn overlay_ui(&mut self, ctx: &egui::Context) {
+        if matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.overlay = Overlay::None;
+            if let Some(t) = self.editor() {
+                t.view.focus();
+            }
+            return;
+        }
+        let mut action: Option<Action> = None;
+        let index = self.indexer.current();
+        let root = self.root.clone();
+        match &mut self.overlay {
+            Overlay::None => {}
+            Overlay::Files { query, job, selected, cache, compare } => {
+                let (total, done, err) = {
+                    let s = job.shared.lock().unwrap();
+                    if cache.0 != *query || cache.1 != s.items.len() {
+                        let mut scored: Vec<(i64, &String)> = s.items.iter().filter_map(|p| search::fuzzy_score(p, query).map(|sc| (sc, p))).collect();
+                        scored.sort_by(|a, b| b.0.cmp(&a.0));
+                        *cache = (query.clone(), s.items.len(), scored.into_iter().take(200).map(|(_, p)| p.clone()).collect());
+                    }
+                    (s.items.len(), s.done, s.error.clone())
+                };
+                let rows: Vec<PickRow> = cache
+                    .2
+                    .iter()
+                    .map(|p| {
+                        let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
+                        PickRow { main: name.to_string(), detail: dir.to_string(), badge: None, right: String::new(), indent: 0, ..Default::default() }
+                    })
+                    .collect();
+                let footer = err.unwrap_or(if done { format!("{total} fichiers") } else { format!("{total} fichiers…") });
+                let title = if *compare { t("Comparer le fichier actif avec…") } else { "" };
+                if let Some((i, _)) = Self::picker(ctx, title, t("Fichier…"), query, &rows, selected, &footer, 760.0) {
+                    let p = root.join(&cache.2[i]);
+                    action = Some(if *compare { Action::CompareWith(p) } else { Action::Open(p, None, None) });
+                }
+            }
+            Overlay::Recent { query, selected, items } => {
+                let shown: Vec<&PathBuf> = items
+                    .iter()
+                    .filter(|p| query.is_empty() || search::fuzzy_score(&p.strip_prefix(&root).unwrap_or(p).to_string_lossy(), query).is_some())
+                    .collect();
+                let rows: Vec<PickRow> = shown
+                    .iter()
+                    .map(|p| {
+                        let rel = p.strip_prefix(&root).unwrap_or(p);
+                        let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let dir = rel.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                        let icon = icons::file_icon(&name);
+                        PickRow { main: name, detail: dir, icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })), ..Default::default() }
+                    })
+                    .collect();
+                if let Some((i, _)) = Self::picker(ctx, t("Fichiers récents"), t("Fichier…"), query, &rows, selected, "", 640.0) {
+                    action = Some(Action::Open(shown[i].clone(), None, None));
+                }
+            }
+            Overlay::GitHunk(h) => match h.show(ctx) {
+                crate::hunkview::HunkAction::None => {}
+                crate::hunkview::HunkAction::Close => {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+                crate::hunkview::HunkAction::Revert => action = Some(Action::RevertHunk(h.change.clone(), h.old.clone(), h.version)),
+                crate::hunkview::HunkAction::Go(i) => action = Some(Action::GitGo(i)),
+            },
+            Overlay::Intentions { items, version, selected, at, disable } => {
+                let extra = usize::from(disable.is_some());
+                let n = items.len() + extra + 1; // + « Désactiver partout », « Manipulation de texte… »
+                let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+                if down {
+                    *selected = (*selected + 1) % n;
+                }
+                if up {
+                    *selected = (*selected + n - 1) % n;
+                }
+                let mut clicked = None;
+                let screen = ctx.content_rect();
+                let pos = pos2(at.x.min(screen.right() - 380.0).max(screen.left() + 4.0), at.y + 2.0);
+                let resp = egui::Area::new(egui::Id::unique("intentions")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().inner_margin(4).show(ui, |ui| {
+                        ui.set_min_width(300.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        let labels: Vec<String> = items
+                            .iter()
+                            .map(|i| t(i.title).to_string())
+                            .chain(disable.iter().map(|c| tr!("Désactiver « {} » partout", c)))
+                            .chain(std::iter::once(t("Manipulation de texte…").to_string()))
+                            .collect();
+                        if items.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(t("Aucune action ici")).color(theme::MUTED));
+                            ui.add_space(4.0);
+                        }
+                        for (i, label) in labels.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 26.0), Sense::click());
+                            if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
+                                *selected = i;
+                            }
+                            if i == *selected {
+                                ui.painter().rect_filled(r, 6.0, theme::PAIR_FILL);
+                            }
+                            let dot = if i < items.len() + extra { theme::WARNING } else { theme::FAINT };
+                            ui.painter().circle_filled(pos2(r.left() + 16.0, r.center().y), 3.5, dot);
+                            ui.painter().text(pos2(r.left() + 32.0, r.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), theme::TEXT);
+                            if resp.clicked() {
+                                clicked = Some(i);
+                            }
+                        }
+                    });
+                });
+                let outside = ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
+                let choice = clicked.or(enter.then_some(*selected));
+                if let Some(i) = choice {
+                    action = Some(if i < items.len() {
+                        Action::Intention(items[i].clone(), *version)
+                    } else if i < items.len() + extra {
+                        Action::DisableInspection(disable.clone().unwrap_or_default())
+                    } else {
+                        Action::StringsMenu
+                    });
+                } else if outside {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+            }
+            Overlay::Git { query, selected, refs } => {
+                let refs = refs.lock().unwrap().clone();
+                let q = query.trim().to_lowercase();
+                let keep = |text: &str| q.is_empty() || q.split_whitespace().all(|w| text.to_lowercase().contains(w));
+                let mut all: Vec<(PickRow, GitPick)> = Vec::new();
+                let name = query.trim().to_string();
+                let refs_ready = refs.is_some();
+                let refs = refs.unwrap_or_default();
+                if !name.is_empty() && !name.contains(' ') && !refs.local.iter().any(|b| b.0 == name) {
+                    all.push((PickRow { main: tr!("Nouvelle branche « {} »", name), detail: t("créée ici et activée").to_string(), icon: Some((Icon::Plus, theme::SUCCESS)), group: t("Actions"), ..Default::default() }, GitPick::NewBranch(name.clone())));
+                }
+                let sync = |n: usize, word: &str| if n > 0 { format!("{n} {word}") } else { String::new() };
+                for (label, detail, icon, pick) in [
+                    (t("Mettre à jour le projet (pull)"), sync(refs.behind, t("à récupérer")), Icon::Pull, GitPick::Pull),
+                    (t("Pousser (push)"), sync(refs.ahead, t("à envoyer")), Icon::Push, GitPick::Push),
+                    (t("Récupérer les dépôts distants (fetch)"), String::new(), Icon::IjRefresh, GitPick::Fetch),
+                    (t("Mettre de côté les modifications (stash)"), String::new(), Icon::Stash, GitPick::Stash),
+                ] {
+                    if keep(label) {
+                        all.push((PickRow { main: label.to_string(), detail, icon: Some((icon, theme::ACCENT_TEXT)), group: t("Actions"), ..Default::default() }, pick));
+                    }
+                }
+                for (b, up, track, when) in &refs.local {
+                    if keep(b) {
+                        let cur = *b == refs.current;
+                        let detail = [up.as_str(), track.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ");
+                        all.push((PickRow { main: b.clone(), detail, icon: Some((if cur { Icon::Check } else { Icon::GitBranch }, if cur { theme::SUCCESS } else { theme::MUTED })), group: t("Branches locales"), right: when.clone(), ..Default::default() }, GitPick::Checkout(b.clone())));
+                    }
+                }
+                for (b, when) in &refs.remote {
+                    if keep(b) {
+                        all.push((PickRow { main: b.clone(), icon: Some((Icon::GitBranch, theme::FAINT)), group: t("Branches distantes"), right: when.clone(), ..Default::default() }, GitPick::Checkout(b.clone())));
+                    }
+                }
+                for (id, msg, when) in &refs.stashes {
+                    if keep(msg) || keep(id) {
+                        all.push((PickRow { main: msg.clone(), detail: id.clone(), icon: Some((Icon::Stash, theme::WARNING)), group: t("Mises de côté"), right: when.clone(), ..Default::default() }, GitPick::Unstash(id.clone())));
+                    }
+                }
+                let rows: Vec<PickRow> = all.iter().map(|(r, _)| PickRow { main: r.main.clone(), detail: r.detail.clone(), icon: r.icon, group: r.group, right: r.right.clone(), ..Default::default() }).collect();
+                let title = if refs.current.is_empty() { t("Git").to_string() } else { tr!("Git — branche {}", refs.current) };
+                let hint = if refs_ready { t("Branche, action ou nom d'une nouvelle branche…") } else { t("Lecture des branches…") };
+                if let Some((i, shift)) = Self::picker(ctx, &title, hint, query, &rows, selected, t("Entrée : passer sur la branche ou lancer  ·  sur une mise de côté, Maj-Entrée : l'appliquer sans la retirer"), 640.0) {
+                    action = Some(Action::Git(all[i].1.clone(), shift));
+                }
+            }
+            Overlay::Strings { query, selected } => {
+                let q = query.trim().to_lowercase();
+                let ops: Vec<&(tenet_core::strmanip::Op, &str, &str)> = tenet_core::strmanip::OPS
+                    .iter()
+                    .filter(|(_, fr, kw)| {
+                        let label = t(fr).to_lowercase();
+                        q.is_empty() || q.split_whitespace().all(|w| label.contains(w) || fr.to_lowercase().contains(w) || kw.contains(w))
+                    })
+                    .collect();
+                let rows: Vec<PickRow> = ops.iter().map(|(_, fr, _)| PickRow { main: t(fr).to_string(), ..Default::default() }).collect();
+                if let Some((i, _)) = Self::picker(ctx, t("Manipulation de texte"), t("Opération…"), query, &rows, selected, "", 560.0) {
+                    action = Some(Action::StringOp(ops[i].0));
+                }
+            }
+            Overlay::Symbols { query, selected, cache } => {
+                let Some(index) = index else {
+                    Self::picker(ctx, t("Symboles du projet"), t("Indexation en cours…"), query, &[], selected, "", 760.0);
+                    return;
+                };
+                if cache.0 != *query {
+                    let q = query.trim().to_string();
+                    let lower = q.to_lowercase();
+                    let mut scored: Vec<(i64, usize)> = if q.is_empty() {
+                        Vec::new()
+                    } else {
+                        index
+                            .symbols
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, s)| {
+                                let bonus = if s.name.eq_ignore_ascii_case(&q) {
+                                    10_000
+                                } else if s.name.to_lowercase().starts_with(&lower) {
+                                    5_000
+                                } else {
+                                    0
+                                };
+                                search::fuzzy_score(&s.name, &q).map(|sc| (sc + bonus, i))
+                            })
+                            .collect()
+                    };
+                    scored.sort_by(|a, b| b.0.cmp(&a.0));
+                    *cache = (query.clone(), scored.into_iter().take(200).map(|(_, i)| i).collect());
+                }
+                let rows: Vec<PickRow> = cache
+                    .1
+                    .iter()
+                    .map(|&i| {
+                        let s = &index.symbols[i];
+                        let main = match &s.container {
+                            Some(c) => format!("{c}::{}", s.name),
+                            None => s.name.clone(),
+                        };
+                        PickRow {
+                            main,
+                            detail: format!("{}:{}", s.path.display(), s.line + 1),
+                            icon: Some((symbol_icon(s.kind), Color32::WHITE)),
+                            right: String::new(),
+                            indent: 0,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                let footer = tr!("{} symboles dans {} fichiers", index.symbols.len(), index.files.len());
+                if let Some((i, _)) = Self::picker(ctx, t("Symboles du projet"), t("Classe, méthode, fonction, constante…"), query, &rows, selected, &footer, 820.0) {
+                    let s = &index.symbols[cache.1[i]];
+                    action = Some(Action::Open(root.join(&s.path), Some(s.line), Some(s.name.clone())));
+                }
+            }
+            Overlay::Members { query, selected, items } => {
+                let q = query.trim().to_string();
+                let filtered: Vec<usize> = items.iter().enumerate().filter(|(_, it)| q.is_empty() || search::fuzzy_score(&it.1, &q).is_some()).map(|(i, _)| i).collect();
+                let rows: Vec<PickRow> = filtered
+                    .iter()
+                    .map(|&i| {
+                        let (kind, name, line, depth) = &items[i];
+                        let icon = match kind {
+                            ItemKind::Class => Icon::IjClass,
+                            ItemKind::Method => Icon::IjMethod,
+                            ItemKind::Function => Icon::IjFunction,
+                        };
+                        PickRow {
+                            main: name.clone(),
+                            detail: String::new(),
+                            icon: Some((icon, Color32::WHITE)),
+                            right: format!("{}", line + 1),
+                            indent: if q.is_empty() { *depth } else { 0 },
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                if let Some((i, _)) = Self::picker(ctx, t("Structure du fichier"), t("Méthode, fonction, classe…"), query, &rows, selected, "", 560.0) {
+                    let (_, name, line, _) = &items[filtered[i]];
+                    action = Some(Action::GotoName(*line, name.clone()));
+                }
+            }
+            Overlay::Palette { query, selected } => {
+                let q = query.trim().to_string();
+                // Commandes, puis onglets ouverts et projets récents.
+                let mut all: Vec<(PickRow, Action)> = commands::ENTRIES
+                    .iter()
+                    .map(|e| {
+                        let row =
+                            PickRow { main: e.label().to_string(), icon: commands::icon(e.cmd).map(|i| (i, theme::MUTED)), keys: e.shortcut, group: commands::group(e.cmd), ..Default::default() };
+                        (row, Action::Run(e.cmd))
+                    })
+                    .collect();
+                let n_cmds = all.len();
+                for (i, t) in self.tabs.iter().enumerate() {
+                    let title = t.title();
+                    let icon = match t {
+                        Tab::Editor(_) => icons::file_icon(&title),
+                        Tab::Search(_) => Icon::IjFind,
+                        Tab::Diff(_) => Icon::IjVcsDiff,
+                        Tab::History(_) => Icon::History,
+                        Tab::Log(_) => Icon::IjCommit,
+                        Tab::Merge(_) => Icon::IjVcsMerge,
+                    };
+                    all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), ..Default::default() }, Action::Tab(i)));
+                }
+                for p in &self.state.recent_projects {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let detail = p.parent().map(short_home).unwrap_or_default();
+                    all.push((PickRow { main: name, detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), ..Default::default() }, Action::Project(p.clone(), false)));
+                }
+                let mut scored: Vec<(i32, usize)> = if q.is_empty() {
+                    (0..all.len()).map(|i| (0, i)).collect()
+                } else {
+                    all.iter()
+                        .enumerate()
+                        .filter_map(|(i, (r, _))| {
+                            let kw = if i < n_cmds { commands::keywords(commands::ENTRIES[i].cmd) } else { "" };
+                            widgets::fuzzy(&q, &r.main)
+                                .map(|(s, _)| (s, i))
+                                // Le libellé français reste trouvable dans toutes les langues.
+                                .or_else(|| (i < n_cmds).then(|| widgets::fuzzy(&q, commands::ENTRIES[i].fr)).flatten().map(|(s, _)| (s - 5, i)))
+                                .or_else(|| widgets::fuzzy(&q, kw).map(|(s, _)| (s - 10, i)))
+                                .or_else(|| widgets::fuzzy(&q, r.group).map(|(s, _)| (s - 20, i)))
+                        })
+                        .collect()
+                };
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                let order: Vec<usize> = scored.into_iter().map(|(_, i)| i).collect();
+                let mut slots: Vec<Option<(PickRow, Action)>> = all.into_iter().map(Some).collect();
+                let (rows, actions): (Vec<PickRow>, Vec<Action>) = order.iter().filter_map(|&i| slots[i].take()).unzip();
+                if let Some((i, _)) = Self::picker(ctx, "", t("Une commande, un onglet, un projet…"), query, &rows, selected, "", 680.0) {
+                    action = actions.into_iter().nth(i);
+                }
+            }
+            Overlay::Projects { query, job, selected } => {
+                let browse = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
+                let tab = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+                let q = query.trim().to_string();
+                // Un chemin tapé (/…, ~/…) : ses sous-dossiers, complétés par Tab.
+                let typed_path = q.starts_with('/') || q.starts_with('~');
+                let (paths, recent): (Vec<PathBuf>, usize) = if typed_path {
+                    (path_candidates(&q), 0)
+                } else {
+                    let mut paths: Vec<PathBuf> = self.state.recent_projects.clone();
+                    let s = job.shared.lock().unwrap();
+                    for p in &s.items {
+                        let p = PathBuf::from(p);
+                        if !paths.contains(&p) {
+                            paths.push(p);
+                        }
+                    }
+                    (paths, self.state.recent_projects.len())
+                };
+                let filtered: Vec<usize> = (0..paths.len()).filter(|&i| typed_path || q.is_empty() || search::fuzzy_score(&paths[i].to_string_lossy(), &q).is_some()).collect();
+                let mut rows: Vec<PickRow> = filtered
+                    .iter()
+                    .map(|&i| {
+                        let p = &paths[i];
+                        PickRow {
+                            main: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
+                            detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
+                            badge: Some(if i < recent { ("●", theme::ACCENT_TEXT) } else { ("○", theme::FAINT) }),
+                            right: if *p == root { "ouvert".into() } else { String::new() },
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                // Dernière ligne : le dialogue du système.
+                rows.push(PickRow { main: t("Parcourir…").to_string(), detail: t("Choisir n'importe quel dossier").to_string(), badge: Some(("…", theme::FAINT)), ..Default::default() });
+                if tab && typed_path && let Some(&i) = filtered.get(*selected) {
+                    *query = format!("{}/", paths[i].display());
+                    *selected = 0;
+                }
+                let footer = t("Entrée : dans cette fenêtre  ·  Maj-Entrée : nouvelle fenêtre  ·  / ou ~ : chemin (Tab complète)  ·  Ctrl-O : parcourir…");
+                if let Some((i, shift)) = Self::picker(ctx, t("Ouvrir un projet"), t("Projet ou chemin…"), query, &rows, selected, footer, 760.0) {
+                    action = Some(match filtered.get(i) {
+                        Some(&k) => Action::Project(paths[k].clone(), shift),
+                        None => Action::Browse,
+                    });
+                }
+                if browse {
+                    action = Some(Action::Browse);
+                }
+            }
+            Overlay::SqlDb { items, selected } => {
+                let rows: Vec<PickRow> = items
+                    .iter()
+                    .map(|(id, name, db)| if id.is_empty() { PickRow { main: name.clone(), ..Default::default() } } else { PickRow { main: db.clone(), detail: name.clone(), ..Default::default() } })
+                    .collect();
+                let mut q = String::new();
+                if let Some((i, _)) = Self::picker(ctx, t("Base qui valide les requêtes SQL du projet"), "", &mut q, &rows, selected, t("Tables et colonnes inconnues signalées dans le code ; connexions de biodb"), 620.0) {
+                    let (id, _, db) = items[i].clone();
+                    action = Some(Action::SqlDb(id, db));
+                }
+            }
+            Overlay::Choose { title, items, selected } => {
+                let rows: Vec<PickRow> =
+                    items.iter().map(|(label, detail, _, _)| PickRow { main: label.clone(), detail: detail.clone(), badge: None, right: String::new(), indent: 0, ..Default::default() }).collect();
+                let mut q = String::new();
+                if let Some((i, _)) = Self::picker(ctx, title, "", &mut q, &rows, selected, "", 760.0) {
+                    let (label, _, path, line) = &items[i];
+                    let name = label.rsplit("::").next().unwrap_or(label).to_string();
+                    action = Some(Action::Open(path.clone(), Some(*line), Some(name)));
+                }
+            }
+            Overlay::Grep { query, replace } => {
+                let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                let screen = ctx.content_rect();
+                let width = 640.0_f32.min(screen.width() - 40.0);
+                egui::Area::new(egui::Id::unique("grep")).fixed_pos(pos2(screen.center().x - width / 2.0, screen.top() + 64.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().show(ui, |ui| {
+                        ui.set_width(width);
+                        let title = if replace.is_some() { t("Remplacer dans le projet (texte exact, casse respectée)") } else { t("Rechercher dans le projet (rg)") };
+                        ui.label(RichText::new(title).size(12.0).color(theme::MUTED));
+                        let q = ui.add(egui::TextEdit::singleline(query).hint_text(t("Texte…")).desired_width(f32::INFINITY).font(FontId::monospace(15.0)));
+                        match replace {
+                            Some(r) => {
+                                let rr = ui.add(egui::TextEdit::singleline(r).hint_text(t("Remplacer par…")).desired_width(f32::INFINITY).font(FontId::monospace(15.0)));
+                                if !q.has_focus() && !rr.has_focus() {
+                                    q.request_focus();
+                                }
+                            }
+                            None => keep_focus(&q),
+                        }
+                        ui.label(RichText::new(t("Entrée : chercher — les résultats s'ouvrent dans un onglet")).size(11.5).color(theme::FAINT));
+                    });
+                });
+                if enter && !query.is_empty() {
+                    action = Some(Action::Grep(query.clone(), replace.clone()));
+                }
+            }
+            Overlay::Rename { old, new, local } => {
+                let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                let screen = ctx.content_rect();
+                let width = 480.0_f32.min(screen.width() - 40.0);
+                egui::Area::new(egui::Id::unique("rename")).fixed_pos(pos2(screen.center().x - width / 2.0, screen.top() + 64.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.label(RichText::new(tr!("Renommer « {} »", old)).size(12.0).color(theme::MUTED));
+                        keep_focus(&ui.add(egui::TextEdit::singleline(new).desired_width(f32::INFINITY).font(FontId::monospace(15.0))));
+                        let hint = if local.is_some() { t("Entrée : renommer dans la fonction") } else { t("Entrée : aperçu des remplacements dans le projet") };
+                        ui.label(RichText::new(hint).size(11.5).color(theme::FAINT));
+                    });
+                });
+                if enter {
+                    action = Some(Action::Rename(old.clone(), new.clone(), *local));
+                }
+            }
+            Overlay::GotoLine { query } => {
+                let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                let screen = ctx.content_rect();
+                egui::Area::new(egui::Id::unique("goto-line")).fixed_pos(pos2(screen.center().x - 140.0, screen.top() + 64.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().show(ui, |ui| {
+                        ui.set_width(260.0);
+                        keep_focus(&ui.add(egui::TextEdit::singleline(query).hint_text(t("Ligne[:colonne]")).desired_width(f32::INFINITY).font(FontId::monospace(15.0))));
+                    });
+                });
+                if enter {
+                    let mut parts = query.split(':');
+                    let line = parts.next().and_then(|l| l.trim().parse::<usize>().ok()).unwrap_or(1).max(1) - 1;
+                    let col = parts.next().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(1).max(1) - 1;
+                    action = Some(Action::Goto(line, col));
+                }
+            }
+        }
+        let Some(action) = action else { return };
+        self.overlay = Overlay::None;
+        match action {
+            Action::SqlDb(id, db) => {
+                self.sql_db = (!id.is_empty()).then(|| crate::sqlcheck::SqlDb::open(ctx, &id, &db));
+                self.sql_checked.clear();
+                self.message = Some(match &self.sql_db {
+                    Some(_) => (tr!("Requêtes SQL validées par {} (chargement du schéma…)", db), false),
+                    None => (t("Requêtes SQL : vérification sans base").into(), false),
+                });
+                self.save_session();
+            }
+            Action::Open(path, line, name) => match (line, name) {
+                (Some(l), Some(n)) => self.open_at_name(ctx, &path, l, &n),
+                (Some(l), None) => self.open(ctx, &path, Some((l, 0))),
+                _ => self.open(ctx, &path, None),
+            },
+            Action::GotoName(line, name) => {
+                if let Some(t) = self.editor() {
+                    let text = t.doc.line_text(line).into_owned();
+                    let col = text.find(&name).map_or(0, |b| text[..b].chars().count());
+                    let p = t.doc.pos(line, col);
+                    t.doc.set_cursor(p, false);
+                    t.doc.reveal_cursors();
+                    t.view.reveal();
+                    t.view.focus();
+                }
+            }
+            Action::Grep(q, replace) => self.start_grep(ctx, q, replace, false, None, None),
+            Action::Rename(old, new, local) => self.rename(ctx, &old, &new, local),
+            Action::StringOp(op) => self.string_op(op),
+            Action::RevertHunk(change, old, version) => {
+                if let Some(t) = self.editor()
+                    && t.doc.version() == version
+                {
+                    revert_hunk(&mut t.doc, &change, &old);
+                    t.view.focus();
+                }
+            }
+            Action::GitGo(i) => {
+                if let Some(t) = self.editor()
+                    && let Some(c) = t.git_changes.1.get(i)
+                {
+                    let line = c.lines.start.min(t.doc.len_lines().saturating_sub(1));
+                    let at = t.doc.line_start(line);
+                    t.doc.set_cursor(at, false);
+                    t.view.reveal();
+                    self.git_pending = Some(i);
+                }
+            }
+            Action::CompareWith(p) => self.compare_files(&p),
+            Action::Git(pick, shift) => {
+                let top = self.git_top();
+                // git travaille sur le disque : les onglets modifiés sont enregistrés avant.
+                if matches!(pick, GitPick::Checkout(_) | GitPick::NewBranch(_) | GitPick::Pull | GitPick::Stash | GitPick::Unstash(_)) {
+                    self.save_all(ctx);
+                }
+                let job = match pick {
+                    GitPick::Pull => crate::git::pull(ctx, &top),
+                    GitPick::Push => crate::git::push(ctx, &top),
+                    GitPick::Fetch => crate::git::fetch(ctx, &top),
+                    GitPick::Stash => crate::git::stash_push(ctx, &top, String::new()),
+                    GitPick::NewBranch(b) => crate::git::checkout(ctx, &top, b, true),
+                    GitPick::Checkout(b) => crate::git::checkout(ctx, &top, b, false),
+                    GitPick::Unstash(id) => crate::git::stash_apply(ctx, &top, id, !shift),
+                };
+                self.start_git(job);
+            }
+            Action::StringsMenu => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
+            Action::Intention(it, version) => {
+                if let Some(t) = self.editor()
+                    && t.doc.version() == version
+                {
+                    t.doc.apply_intention(&it);
+                    t.view.reveal();
+                    t.view.focus();
+                }
+            }
+            Action::DisableInspection(code) => {
+                let Some(path) = crate::settings::path() else { return };
+                let mut v: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+                if let Some(obj) = v.as_object_mut() {
+                    let list = obj.entry("disabled_inspections").or_insert_with(|| serde_json::json!([]));
+                    if let Some(a) = list.as_array_mut()
+                        && !a.iter().any(|x| x.as_str() == Some(code.as_str()))
+                    {
+                        a.push(serde_json::Value::String(code.clone()));
+                    }
+                }
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").is_ok() {
+                    self.reload_settings(ctx);
+                    self.message = Some((tr!("« {} » désactivé partout (réglage disabled_inspections)", code), false));
+                }
+            }
+            Action::Goto(line, col) => {
+                if let Some(t) = self.editor() {
+                    let line = line.min(t.doc.len_lines().saturating_sub(1));
+                    let p = t.doc.pos(line, col);
+                    t.doc.set_cursor(p, false);
+                    t.doc.reveal_cursors();
+                    t.view.reveal();
+                    t.view.focus();
+                }
+            }
+            Action::Run(cmd) => self.run(ctx, cmd),
+            Action::Tab(i) => {
+                if i < self.tabs.len() {
+                    self.active = i;
+                    if let Some(t) = self.editor() {
+                        t.view.focus();
+                    }
+                }
+            }
+            Action::Project(path, new_window) => {
+                if new_window {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).arg(&path).spawn();
+                    }
+                } else if path != self.root {
+                    self.switch_project(ctx, path);
+                }
+            }
+            Action::Browse => self.start_dialog(ctx, DialogKind::OpenProject),
+        }
+    }
+}
+
+enum Action {
+    /// Base SQL du projet (identifiant vide : aucune).
+    SqlDb(String, String),
+    Open(PathBuf, Option<usize>, Option<String>),
+    GotoName(usize, String),
+    Grep(String, Option<String>),
+    Rename(String, String, Option<(usize, usize)>),
+    StringOp(tenet_core::strmanip::Op),
+    Intention(tenet_core::intentions::Intention, u64),
+    /// Ajoute un code d'inspection au réglage `disabled_inspections`.
+    DisableInspection(String),
+    StringsMenu,
+    RevertHunk(tenet_core::diff::LineChange, Vec<String>, u64),
+    Git(GitPick, bool),
+    CompareWith(PathBuf),
+    GitGo(usize),
+    Goto(usize, usize),
+    Run(Cmd),
+    Tab(usize),
+    Project(PathBuf, bool),
+    Browse,
+}
+
+fn overlay_frame() -> Frame {
+    Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(CornerRadius::same(theme::RADIUS + 3)).inner_margin(Margin::same(10)).shadow(egui::Shadow {
+        offset: [0, 16],
+        blur: 40,
+        spread: 0,
+        color: Color32::from_black_alpha(190),
+    })
+}
+
+fn symbol_icon(kind: SymbolKind) -> Icon {
+    match kind {
+        SymbolKind::Class => Icon::IjClass,
+        SymbolKind::Method => Icon::IjMethod,
+        SymbolKind::Function => Icon::IjFunction,
+        SymbolKind::Constant => Icon::IjConstant,
+    }
+}
+
+/// Faux pour la pré-édition vide d'une méthode de saisie qui ne compose rien (repris de biodb).
+/// Le compositeur en renvoie une à chaque zone de curseur qu'egui lui signale, et egui la
+/// resignale à chaque événement : une image sans fin à la fréquence de l'écran tant qu'un champ
+/// texte a le focus, et des caractères déplacés dans ce champ. Une pré-édition vide ne compte
+/// que lorsqu'elle termine une composition.
+fn ime_event_counts(composing: &mut bool, event: &egui::ImeEvent) -> bool {
+    match event {
+        egui::ImeEvent::Preedit { text, .. } => {
+            let idle = text.is_empty() && !*composing;
+            *composing = !text.is_empty();
+            !idle
+        }
+        egui::ImeEvent::Commit(_) => {
+            *composing = false;
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Ce qu'on choisit dans la fenêtre git (Alt-`).
+#[derive(Clone)]
+enum GitPick {
+    Pull,
+    Push,
+    Fetch,
+    Stash,
+    NewBranch(String),
+    Checkout(String),
+    Unstash(String),
+}
+
+/// La fenêtre du bloc git `i` d'un onglet : lignes de HEAD et lignes actuelles.
+fn open_hunk(t: &EditorTab, i: usize, at: egui::Pos2) -> Option<crate::hunkview::Hunk> {
+    let change = t.git_changes.1.get(i)?.clone();
+    let base = t.git_base.as_ref().and_then(|b| b.lock().unwrap().clone()).flatten()?;
+    let old = base.get(change.old.clone()).map(<[String]>::to_vec).unwrap_or_default();
+    let new: Vec<String> = change.lines.clone().filter(|&l| l < t.doc.len_lines()).map(|l| t.doc.line_text(l).trim_end_matches(['\n', '\r']).to_string()).collect();
+    Some(crate::hunkview::Hunk::new(change, old, new, t.doc.language, t.doc.version(), at, i, t.git_changes.1.len()))
+}
+
+static TEST_HUNK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Remet un bloc tel qu'il est dans HEAD (une seule étape d'annulation).
+fn revert_hunk(doc: &mut Document, change: &tenet_core::diff::LineChange, old: &[String]) {
+    let n = doc.len_lines();
+    let start_line = change.lines.start.min(n);
+    let (range, text) = if start_line >= n {
+        // Après la dernière ligne : on rajoute les lignes à la fin.
+        let end = doc.rope.len_chars();
+        (end..end, format!("\n{}", old.join("\n")))
+    } else {
+        let start = doc.line_start(start_line);
+        let end = if change.lines.end < n { doc.line_start(change.lines.end) } else { doc.rope.len_chars() };
+        let at_end = change.lines.end >= n;
+        let body = old.join("\n");
+        let text = if old.is_empty() { String::new() } else if at_end { body } else { format!("{body}\n") };
+        (start..end, text)
+    };
+    doc.seal_history();
+    doc.apply(vec![(range.clone(), text)], Kind::Other);
+    doc.seal_history();
+    doc.set_cursor(range.start.min(doc.rope.len_chars()), false);
+}
+
+/// Donne le focus à un champ qui ne l'a pas. Jamais à chaque image : dans egui, chaque
+/// request_focus interrompt la méthode de saisie (fcitx5 désactivé puis réactivé), qui perd les
+/// touches en cours et répond par des événements qui redemandent une image, sans fin.
+fn keep_focus(response: &egui::Response) {
+    if !response.has_focus() {
+        response.request_focus();
+    }
+}
+
+/// La branche courante d'un dépôt git (lue dans .git/HEAD, sans lancer git), ou le commit court.
+fn read_git_branch(root: &Path) -> Option<String> {
+    let mut git = root.join(".git");
+    if git.is_file() {
+        let text = std::fs::read_to_string(&git).ok()?;
+        let dir = text.strip_prefix("gitdir:")?.trim();
+        git = root.join(dir);
+    }
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(b) => Some(b.to_string()),
+        None => Some(head.chars().take(8).collect()),
+    }
+}
+
+/// Un dossier, ~ pour le dossier personnel.
+fn short_home(p: &Path) -> String {
+    match crate::platform::home() {
+        Some(h) if p.starts_with(&h) => format!("~{}{}", std::path::MAIN_SEPARATOR, p.strip_prefix(&h).unwrap().display()),
+        _ => p.display().to_string(),
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Première image : la taille et l'échelle de la fenêtre ne sont pas encore connues.
+        if !std::mem::replace(&mut self.started, true) {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BG);
+            ui.ctx().request_repaint();
+            return;
+        }
+        // Diagnostic : TENET_TEST_OPEN=fichier[:ligne[:colonne]] l'ouvre au démarrage (colonne
+        // absente : fin de ligne).
+        if let Some(f) = std::env::var("TENET_TEST_OPEN").ok().filter(|_| !self.test_search_done) {
+            let ctx = ui.ctx().clone();
+            let mut parts: Vec<&str> = f.split(':').collect();
+            let mut nums = Vec::new();
+            while nums.len() < 2 && parts.len() > 1 && parts.last().is_some_and(|l| l.parse::<usize>().is_ok()) {
+                nums.insert(0, parts.pop().unwrap().parse::<usize>().unwrap());
+            }
+            let path = parts.join(":");
+            let line = nums.first().map_or(0, |l| l.saturating_sub(1));
+            self.open(&ctx, Path::new(&path), Some((line, 0)));
+            if !nums.is_empty()
+                && let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+            {
+                let len = t.doc.line_text(line).trim_end_matches(['\n', '\r']).chars().count();
+                let col = nums.get(1).map_or(len, |c| c.saturating_sub(1).min(len));
+                t.doc.set_cursor(t.doc.line_start(line) + col, false);
+            }
+            if std::env::var_os("TENET_TEST_SEARCH").is_none() && std::env::var_os("TENET_TEST_CMD").is_none() {
+                self.test_search_done = true;
+            }
+        }
+        // Diagnostic : TENET_TEST_CMD=git|commit lance une commande au démarrage.
+        if let Some(c) = std::env::var("TENET_TEST_CMD").ok().filter(|_| !self.test_search_done) {
+            let ctx = ui.ctx().clone();
+            self.test_search_done = true;
+            match c.as_str() {
+                "git" => self.run(&ctx, Cmd::GitOperations),
+                "commit" => self.run(&ctx, Cmd::GitCommit),
+                "log" => self.run(&ctx, Cmd::GitLog),
+                "terminal" => self.run(&ctx, Cmd::Terminal),
+                "claude" => self.run(&ctx, Cmd::ClaudeCode),
+                c if c.starts_with("merge=") => self.open_merge(Path::new(&c[6..])),
+                _ => {}
+            }
+        }
+        // Diagnostic : TENET_TEST_HISTORY=fichier ouvre son historique local.
+        if let Some(f) = std::env::var_os("TENET_TEST_HISTORY").filter(|_| !self.test_search_done) {
+            self.open_history(Path::new(&f));
+            self.test_search_done = true;
+        }
+        // Diagnostic : TENET_TEST_DIFF=fichier ouvre sa comparaison avec HEAD.
+        if let Some(f) = std::env::var_os("TENET_TEST_DIFF").filter(|_| !self.test_search_done) {
+            let ctx = ui.ctx().clone();
+            self.open_diff(&ctx, Path::new(&f));
+            self.test_search_done = true;
+        }
+        // Diagnostic : TENET_TEST_SEARCH=motif[=>remplacement] lance une recherche au démarrage.
+        if let Some(q) = std::env::var("TENET_TEST_SEARCH").ok().filter(|_| !self.test_search_done) {
+            self.test_search_done = true;
+            let ctx = ui.ctx().clone();
+            let (q, with) = match q.split_once("=>") {
+                Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                None => (q, None),
+            };
+            self.start_grep(&ctx, q, with, false, None, None);
+        }
+        if std::env::var_os("TENET_TEST_APPLY").is_some()
+            && let Some(Tab::Search(st)) = self.tabs.get(self.active)
+            && st.replaced.is_none()
+            && st.job.shared.lock().unwrap().done
+        {
+            let (ctx, i) = (ui.ctx().clone(), self.active);
+            self.project_replace(&ctx, i);
+        }
+        if std::env::var_os("TENET_DEBUG_EVENTS").is_some() {
+            eprintln!("-- image, focus = {:?}, glissé = {:?}", ui.memory(|m| m.focused()), ui.ctx().dragged_id());
+        }
+        let ctx = ui.ctx().clone();
+        let started = Instant::now();
+        // Molette dans les listes (explorateur, modifications, recherche…) : autant de lignes
+        // par cran que dans l'éditeur (egui n'avance que de 40 points par défaut).
+        {
+            let want = self.settings.wheel_lines * 26.0;
+            let ctx = ui.ctx();
+            if ctx.options(|o| o.input_options.line_scroll_speed) != want {
+                ctx.options_mut(|o| o.input_options.line_scroll_speed = want);
+            }
+        }
+        self.background(&ctx);
+        if let Some(p) = self.pending_project.take() {
+            self.switch_project(&ctx, p);
+        }
+        self.shortcuts(&ctx);
+        self.overlay_ui(&ctx);
+
+        Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
+        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(12, 3))).exact_size(24.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
+        if self.show_problems {
+            let height = self.problems_height;
+            let r = Panel::bottom("problems")
+                .frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(10, 6)))
+                .resizable(true)
+                .default_size(height)
+                .size_range(80.0..=600.0)
+                .show(ui, |ui| self.problems_ui(ui));
+            self.problems_height = r.response.rect.height();
+        }
+        if self.show_terminal && !self.terminals.is_empty() {
+            let height = self.terminal_height;
+            let r = Panel::bottom("terminal").frame(Frame::new().fill(theme::FIELD)).resizable(true).default_size(height).size_range(120.0..=900.0).show(ui, |ui| self.terminal_ui(&ctx, ui));
+            self.terminal_height = r.response.rect.height();
+        } else {
+            self.term_focused = false;
+        }
+        if self.db_mode
+            && let Some(db) = self.biodb.as_mut()
+        {
+            egui::CentralPanel::default().frame(Frame::new().fill(theme::BG)).show(ui, |ui| db.show(ui));
+            self.track_locations();
+            self.frame_us = started.elapsed().as_micros() as u64;
+            return;
+        }
+        if self.show_tree {
+            let width = self.tree_width;
+            let r = Panel::left("tree")
+                .frame(Frame::new().fill(theme::FIELD).inner_margin(Margin { left: 6, right: 6, top: 6, bottom: 0 }))
+                .resizable(true)
+                .default_size(width)
+                .size_range(160.0..=600.0)
+                .show_separator_line(true)
+                .show(ui, |ui| self.tree_ui(&ctx, ui));
+            self.tree_width = r.response.rect.width();
+        }
+        Panel::top("tabs").frame(Frame::new().fill(theme::FIELD)).exact_size(40.0).show_separator_line(false).show(ui, |ui| self.tabs_ui(&ctx, ui));
+
+        self.track_locations();
+        if self.session_check.elapsed() > Duration::from_secs(15) {
+            self.session_check = Instant::now();
+            self.save_session();
+        }
+        let metrics = Metrics::new(ui, self.settings.code_font_size, self.settings.line_height);
+        let diags = self.active_diagnostics();
+        let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
+        let mut git_popup = None;
+        let mut git_pending = self.git_pending.take();
+        egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: 5, ..Margin::ZERO })).show(ui, |ui| {
+            if is_editor && self.find.open {
+                self.find_bar(ui);
+            }
+            if is_editor {
+                self.docker_bar(&ctx, ui);
+                self.settings_bar(&ctx, ui);
+            }
+            let matches = if self.find.open { self.find.cache.as_ref().map(|c| c.2.clone()) } else { None };
+            // Noms des paramètres pour les indications : mêmes sources que l'aide aux paramètres,
+            // et rien quand plusieurs signatures possibles ne s'accordent pas.
+            let names_ctx = match self.tabs.get_mut(self.active) {
+                Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs(t), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
+                _ => None,
+            };
+            let names_of = |call: &tenet_core::signature::CallArgs| -> Option<Vec<String>> {
+                let (sigs, lang, path, index) = names_ctx.as_ref()?;
+                let entries = crate::docpop::resolve(*lang, &call.name, &call.receiver, sigs, path, index.as_deref());
+                let mut it = entries.iter().filter(|e| e.sig.kind != tenet_core::signature::SigKind::Property);
+                let first = it.next()?;
+                let names: Vec<String> = first.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$').to_string()).collect();
+                let same = |e: &crate::docpop::Entry| e.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$')).eq(names.iter().map(String::as_str));
+                (!names.is_empty() && it.all(same)).then_some(names)
+            };
+            let (bookmark_lines, blame_lines) = match self.tabs.get_mut(self.active) {
+                Some(Tab::Editor(t)) => {
+                    let marks = Self::bookmark_lines(&mut self.bookmarks, t);
+                    let mut blame = None;
+                    t.doc.surround = self.settings.surround_selection;
+                    if t.git_base.is_none()
+                        && let Some(p) = &t.doc.path
+                    {
+                        t.git_base = Some(git_base(&ctx, p));
+                    }
+                    let base = t.git_base.as_ref().and_then(|b| b.lock().unwrap().clone()).flatten();
+                    match base {
+                        Some(base) if t.git_changes.0 != t.doc.version() => {
+                            // Recalcul à chaque modification, espacé sur les gros fichiers.
+                            let big = t.doc.len_lines() > 4000;
+                            if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                                let lines: Vec<String> = t.doc.rope.lines().map(|l| l.to_string().trim_end_matches('\n').to_string()).collect();
+                                t.git_changes = (t.doc.version(), tenet_core::diff::line_changes(&base, &lines), Some(Instant::now()));
+                            } else {
+                                ctx.request_repaint_after(Duration::from_millis(260));
+                            }
+                        }
+                        Some(_) => {}
+                        None => t.git_changes.1.clear(),
+                    }
+                    if let Some(slot) = &t.blame {
+                        match slot.lock().unwrap().as_ref() {
+                            Some(Ok(lines)) if !t.doc.is_dirty() => blame = Some(lines.clone()),
+                            Some(Err(e)) => self.message = Some((tr!("git blame : {}", e), true)),
+                            _ => {}
+                        }
+                    }
+                    if matches!(t.blame.as_ref().map(|s| s.lock().unwrap().as_ref().map(|r| r.is_err())), Some(Some(true))) {
+                        t.blame = None;
+                    }
+                    (marks, blame)
+                }
+                _ => (Vec::new(), None),
+            };
+            let git_changes: Vec<tenet_core::diff::LineChange> = match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) => t.git_changes.1.clone(),
+                _ => Vec::new(),
+            };
+            let blocked = !matches!(self.overlay, Overlay::None);
+            let opts = ViewOptions {
+                blocked,
+                git_changes: &git_changes,
+                separators: self.settings.method_separators,
+                diagnostics: &diags,
+                smooth_scroll: self.settings.smooth_scroll,
+                wheel_lines: self.settings.wheel_lines,
+                current_member: self.settings.highlight_current_method,
+                hover_docs: self.settings.hover_docs,
+                member_bg: theme::member_bg(&self.settings.method_background),
+                member_bar: match self.settings.method_border.as_str() {
+                    "none" => crate::editor::MemberBar::None,
+                    "dotted" => crate::editor::MemberBar::Dotted,
+                    _ => crate::editor::MemberBar::Thin,
+                },
+                trackpad_speed: self.settings.trackpad_speed.clamp(0.2, 10.0),
+                trackpad_inertia: self.settings.trackpad_inertia,
+                usages: self.settings.highlight_usages,
+                semantic_marks: self.settings.semantic_marks,
+                sql_marker: self.settings.sql_marker,
+                sql_db: self.sql_db.as_ref().map(|d| (d.database.as_str(), d.state())),
+                bookmarks: &bookmark_lines,
+                blame: blame_lines.as_deref().map(|v| v.as_slice()),
+                param_names: names_ctx.is_some().then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
+            };
+            match self.tabs.get_mut(self.active) {
+                Some(Tab::Editor(t)) => {
+                    if !t.linted
+                        && let Some(p) = t.doc.path.clone()
+                    {
+                        t.linted = true;
+                        let text = t.doc.rope.to_string();
+                        self.linter.request(&ctx, &self.root, &p, t.doc.language, &text, Trigger::Save, &self.settings);
+                        self.magod.text(&p, &text);
+                    }
+                    let index = self.indexer.current();
+                    Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
+                    if self.settings.ai_completion {
+                        let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings.ai_server, &self.settings.ai_model));
+                        Self::update_ai(&ctx, ai, t, &self.settings);
+                        if let Some(p) = ai.problem.take() {
+                            self.message = Some((p, true));
+                        }
+                    }
+                    t.view.find_matches = matches.unwrap_or_default();
+                    t.view.show(ui, &mut t.doc, &metrics, &opts);
+                    // Diagnostic : TENET_TEST_HUNK=n ouvre le bloc git n une fois.
+                    if let Some(n) = std::env::var("TENET_TEST_HUNK").ok().and_then(|v| v.parse::<usize>().ok())
+                        && !t.git_changes.1.is_empty()
+                        && t.view.git_click.is_none()
+                        && !TEST_HUNK_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        t.view.git_click = Some((n, pos2(380.0, 205.0)));
+                    }
+                    let click = t.view.git_click.take().or_else(|| {
+                        git_pending.take().map(|i| {
+                            let n = t.git_changes.1.get(i).map_or(1, |c| c.lines.len().max(1));
+                            (i, t.view.caret_screen + vec2(0.0, (n - 1) as f32 * metrics.line_h))
+                        })
+                    });
+                    if let Some((i, at)) = click {
+                        git_popup = open_hunk(t, i, at).map(|h| Overlay::GitHunk(Box::new(h)));
+                    }
+                }
+                Some(Tab::Search(_)) => self.search_tab_ui(&ctx, ui),
+                Some(Tab::Log(l)) => l.show(ui),
+                Some(Tab::Merge(m)) => m.show(ui, &metrics),
+                Some(Tab::History(h)) => {
+                    // L'entrée « actuelle » suit le tampon de l'éditeur.
+                    let path = h.path.clone();
+                    let live = self.tabs.iter().find_map(|t| match t {
+                        Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some((e.doc.version(), e)),
+                        _ => None,
+                    });
+                    let update = live.filter(|(v, _)| {
+                        let Some(Tab::History(h)) = self.tabs.get(self.active) else { return false };
+                        *v != h.live_version
+                    });
+                    let update = update.map(|(v, e)| (v, e.doc.rope.to_string()));
+                    if let Some(Tab::History(h)) = self.tabs.get_mut(self.active) {
+                        if let Some((v, text)) = update {
+                            h.set_current(&text, v);
+                        }
+                        h.show(ui, &metrics, self.settings.smooth_scroll);
+                    }
+                }
+                Some(Tab::Diff(d)) => {
+                    if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed) {
+                        self.state.diff_framed = !self.state.diff_framed;
+                        self.state.save();
+                    }
+                }
+                None => {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(t("Ctrl-Maj-N : fichier   ·   Ctrl-N : symbole   ·   Ctrl-Maj-F : chercher dans le projet   ·   Ctrl-Maj-O : projet   ·   Ctrl-P : commandes"))
+                                .color(theme::FAINT),
+                        );
+                    });
+                }
+            }
+        });
+        if let Some(o) = git_popup {
+            self.overlay = o;
+        }
+        self.poll_git_job(&ctx);
+        self.sync_disk();
+        self.poll_lsp(&ctx);
+        self.poll_sql(&ctx);
+        self.poll_inspect(&ctx);
+        // git status régulier (toutes les 5 s) : explorateur à jour, et si HEAD a changé
+        // (commit, checkout), les marques de la gouttière repartent de la nouvelle version.
+        if self.git_checked.elapsed() > Duration::from_secs(5) {
+            self.git_checked = Instant::now();
+            self.git_status = git_status(&ctx, &self.root);
+        }
+        let head = self.git_status.lock().unwrap().as_ref().map(|g| g.head.clone());
+        if let Some(head) = head.filter(|h| !h.is_empty() && *h != self.git_head) {
+            let first = self.git_head.is_empty();
+            let old = std::mem::replace(&mut self.git_head, head.clone());
+            if !first {
+                // Commit : l'historique local des fichiers validés se vide (git a pris le relais).
+                crate::history::clear_committed(&self.root, &old, &head);
+                for tab in &mut self.tabs {
+                    if let Tab::Editor(t) = tab {
+                        t.git_base = None;
+                        t.git_changes.0 = u64::MAX;
+                    }
+                }
+            }
+        }
+        // Conflits : enregistrer le résultat et `git add`, ou ouvrir le fichier.
+        let merge = match self.tabs.get_mut(self.active) {
+            Some(Tab::Merge(m)) => Some((m.path.clone(), m.save_request.take(), std::mem::take(&mut m.open_request))),
+            _ => None,
+        };
+        if let Some((path, save, open)) = merge {
+            if let Some(text) = save {
+                let written = match self.tabs.iter_mut().find_map(|t| match t {
+                    Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e),
+                    _ => None,
+                }) {
+                    Some(e) => {
+                        let len = e.doc.rope.len_chars();
+                        e.doc.seal_history();
+                        e.doc.apply(vec![(0..len, text.clone())], Kind::Other);
+                        e.doc.seal_history();
+                        e.doc.save().map_err(|e| e.to_string())
+                    }
+                    None => std::fs::write(&path, &text).map_err(|e| e.to_string()),
+                };
+                match written {
+                    Ok(()) => {
+                        crate::history::record(&path, text);
+                        let top = self.git_top();
+                        let rel = path.strip_prefix(&top).unwrap_or(&path).to_path_buf();
+                        self.start_git(crate::git::mark_resolved(&ctx, &top, rel));
+                        let i = self.active;
+                        self.tabs.remove(i);
+                        self.active = i.min(self.tabs.len().saturating_sub(1));
+                    }
+                    Err(e) => self.message = Some((tr!("Échec de l'écriture de {} : {}", path.display(), e), true)),
+                }
+            }
+            if open {
+                self.open(&ctx, &path, None);
+            }
+        }
+        // Journal git : comparer un fichier entre un commit et son parent (lecture seule).
+        let log_diff = match self.tabs.get_mut(self.active) {
+            Some(Tab::Log(l)) => l.diff_request.take().map(|r| (l.top.clone(), r)),
+            _ => None,
+        };
+        if let Some((top, (parent, hash, path))) = log_diff {
+            let old = if parent.is_empty() { None } else { crate::logview::show_file(&top, &parent, &path) };
+            let new = crate::logview::show_file(&top, &hash, &path);
+            let short = |h: &str| h[..h.len().min(8)].to_string();
+            let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let left_label = if parent.is_empty() { t("absent").to_string() } else { short(&parent) };
+            let mut tab = DiffTab::new(format!("{name} @ {}", short(&hash)), top.join(&path), left_label, old.as_deref().unwrap_or(""), short(&hash), new.as_deref().unwrap_or(""), Language::from_path(Path::new(&path)));
+            tab.read_only = true;
+            let at = (self.active + 1).min(self.tabs.len());
+            self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+            self.active = at;
+        }
+        // Historique local : restaurer une version, ou la comparer à l'actuelle.
+        let hist = match self.tabs.get_mut(self.active) {
+            Some(Tab::History(h)) => Some((h.path.clone(), h.restore_request.take(), h.compare_request.take())),
+            _ => None,
+        };
+        if let Some((path, restore, compare)) = hist {
+            if let Some(text) = restore {
+                let back = self.active;
+                self.open(&ctx, &path, None);
+                if let Some(t) = self.editor() {
+                    // L'état actuel reste dans l'historique : la restauration se défait aussi par là.
+                    crate::history::record(&path, t.doc.rope.to_string());
+                    let len = t.doc.rope.len_chars();
+                    t.doc.seal_history();
+                    t.doc.apply(vec![(0..len, text)], Kind::Other);
+                    t.doc.seal_history();
+                }
+                self.message = Some((t("Version restaurée dans l'éditeur (Ctrl-Z pour annuler)").into(), false));
+                let _ = back;
+            }
+            if let Some((label, old)) = compare {
+                let current = self.tabs.iter().find_map(|t| match t {
+                    Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e.doc.rope.to_string()),
+                    _ => None,
+                });
+                let current = current.or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let tab = DiffTab::new(format!("{name} ↔ {label}"), path.clone(), label, &old, t("version actuelle").to_string(), &current, Language::from_path(&path));
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                self.active = at;
+            }
+        }
+        // Bloc repris dans une comparaison.
+        let (take, take_left) = match self.tabs.get_mut(self.active) {
+            Some(Tab::Diff(d)) => (d.take_request.take(), d.take_left_request.take()),
+            _ => (None, None),
+        };
+        if let Some(b) = take {
+            let i = self.active;
+            self.take_block(&ctx, i, b);
+        }
+        if let Some(b) = take_left {
+            let i = self.active;
+            self.take_block_left(&ctx, i, b);
+        }
+        // Survol : la documentation du nom sous la souris.
+        let hover = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => t.view.hover_request.take(),
+            _ => None,
+        };
+        if let Some(pos) = hover {
+            self.show_doc(&ctx, pos, true);
+        }
+        // Demandes de l'éditeur : déclaration (Ctrl-clic), zoom (Ctrl-molette).
+        let (goto, zoom) = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => (t.view.goto_request.take(), std::mem::take(&mut t.view.zoom_request)),
+            Some(Tab::Diff(d)) => (None, std::mem::take(&mut d.zoom_request)),
+            Some(Tab::History(h)) => (None, std::mem::take(&mut h.zoom_request)),
+            _ => (None, 0),
+        };
+        if let Some(pos) = goto {
+            self.goto_declaration(&ctx, pos);
+        }
+        if zoom != 0 {
+            self.zoom(&ctx, zoom as f32);
+        }
+        self.frame_us = started.elapsed().as_micros() as u64;
+        if std::env::var_os("TENET_FRAME_LOG").is_some() {
+            eprintln!("image {:.3} ms", self.frame_us as f64 / 1000.0);
+        }
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Test de performance : TENET_FAKE_POINTER fait balader une souris fictive.
+        if std::env::var_os("TENET_FAKE_POINTER").is_some() {
+            let t = raw.time.unwrap_or(0.0) as f32;
+            let p = egui::pos2(400.0 + 300.0 * (t * 1.3).sin(), 400.0 + 250.0 * (t * 0.9).cos());
+            raw.events.push(egui::Event::PointerMoved(p));
+            ctx.request_repaint();
+        }
+        if std::env::var_os("TENET_DEBUG_EVENTS").is_some() {
+            for e in &raw.events {
+                if !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)) {
+                    eprintln!("{e:?}");
+                }
+            }
+        }
+        // Test : TENET_TEST_POINTER="m:x,y;c:x,y;…" déplace (m) ou clique (c) une souris
+        // fictive, une étape toutes les 0,7 s à partir de 2 s.
+        if let Ok(script) = std::env::var("TENET_TEST_POINTER") {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            static STEP: AtomicUsize = AtomicUsize::new(0);
+            static RELEASE: AtomicBool = AtomicBool::new(false);
+            let steps: Vec<&str> = script.split(';').filter(|s| !s.is_empty()).collect();
+            let time = raw.time.unwrap_or(0.0);
+            let parse = |s: &str| -> Option<(char, egui::Pos2)> {
+                let (k, xy) = s.split_once(':')?;
+                let (x, y) = xy.split_once(',')?;
+                Some((k.chars().next()?, egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?)))
+            };
+            if RELEASE.swap(false, Ordering::Relaxed)
+                && let Some((k, p)) = steps.get(STEP.load(Ordering::Relaxed).saturating_sub(1)).and_then(|s| parse(s))
+            {
+                let button = if k == 'r' { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+                raw.events.push(egui::Event::PointerButton { pos: p, button, pressed: false, modifiers: Default::default() });
+            }
+            let i = STEP.load(Ordering::Relaxed);
+            if i < steps.len() && time > 2.0 + 0.7 * i as f64 {
+                STEP.store(i + 1, Ordering::Relaxed);
+                // w:dx,dy : molette (crans) ; z:dx,dy : la même avec Ctrl ; s:dx,dy : avec Maj.
+                if let Some((k @ ('w' | 'z' | 's'), d)) = parse(steps[i]).filter(|(k, _)| matches!(k, 'w' | 'z' | 's')) {
+                    let modifiers = match k {
+                        'z' => egui::Modifiers::COMMAND,
+                        's' => egui::Modifiers::SHIFT,
+                        _ => Default::default(),
+                    };
+                    raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(d.x, d.y), phase: egui::TouchPhase::Move, modifiers, source: egui::MouseWheelSource::Wheel });
+                } else if let Some(text) = steps[i].strip_prefix("t:") {
+                    raw.events.push(egui::Event::Text(text.to_string()));
+                } else if steps[i] == "e:" {
+                    raw.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+                } else if let Some((k, p)) = parse(steps[i]) {
+                    raw.events.push(egui::Event::PointerMoved(p));
+                    if k == 'c' || k == 'r' {
+                        let button = if k == 'r' { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+                        raw.events.push(egui::Event::PointerButton { pos: p, button, pressed: true, modifiers: Default::default() });
+                        RELEASE.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        // fcitx5 répond à chaque position de curseur de saisie qu'egui lui envoie par une
+        // pré-édition vide et un « changement » de modificateurs identique au précédent.
+        let composing = &mut self.ime_composing;
+        let modifiers = &mut self.modifiers;
+        raw.events.retain(|e| match e {
+            egui::Event::Ime(ime) => ime_event_counts(composing, ime),
+            egui::Event::ModifiersChanged(m) => std::mem::replace(modifiers, *m) != *m,
+            _ => true,
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_session();
+        if let Some(db) = &self.biodb {
+            db.save_state();
+        }
+        // Comme IntelliJ : rien n'est perdu en quittant, les fichiers modifiés sont enregistrés.
+        for tab in &mut self.tabs {
+            if let Tab::Editor(t) = tab
+                && t.doc.is_dirty()
+                && t.doc.path.is_some()
+            {
+                let _ = t.doc.save();
+            }
+        }
+    }
+}
+
+/// Le curseur se prête-t-il à une proposition de l'IA : un seul curseur, sans sélection, et
+/// après lui sur la ligne seulement des espaces ou des fermetures.
+fn eligible(doc: &Document) -> bool {
+    if doc.sels.len() != 1 || !doc.primary().is_empty() {
+        return false;
+    }
+    let (line, col) = doc.line_col(doc.primary().head);
+    doc.line_text(line).chars().skip(col).all(|c| c.is_whitespace() || ")]}'\";,".contains(c))
+}
+
+/// Nettoie une proposition : rien après la fin du bloc où l'on écrit, rien qui répète les
+/// lignes déjà présentes après le curseur, pas d'espaces en fin.
+fn clean_proposal(doc: &Document, pos: usize, text: &str) -> String {
+    let line = doc.line_of(pos);
+    let cur = doc.line_text(line);
+    let indent = |s: &str| s.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+    let base = indent(&cur);
+    let rest: String = cur.chars().skip(pos - doc.line_start(line)).collect();
+    let next = (line + 1..(line + 40).min(doc.len_lines())).map(|l| doc.line_text(l).trim_end().to_string()).find(|l| !l.trim().is_empty());
+    let mut out: Vec<&str> = Vec::new();
+    for (k, l) in text.split('\n').enumerate() {
+        if k > 0 {
+            if next.as_deref() == Some(l.trim_end()) {
+                break;
+            }
+            if !l.trim().is_empty() && indent(l) < base {
+                // Le bloc se ferme : on garde l'accolade, pas ce qui suit.
+                if l.trim().chars().all(|c| ")]};,".contains(c)) {
+                    out.push(l);
+                }
+                break;
+            }
+        }
+        out.push(l);
+    }
+    let mut s = out.join("\n").trim_end().to_string();
+    // « foo(|) » : la fin de ligne existe déjà.
+    let rest = rest.trim();
+    if !s.contains('\n') && !rest.is_empty() && s.ends_with(rest) {
+        s.truncate(s.len() - rest.len());
+    }
+    s
+}
+
+#[cfg(test)]
+mod ai_tests {
+    use super::*;
+
+    #[test]
+    fn proposals_are_trimmed_to_the_block() {
+        let src = "<?php\nfunction f() {\n    $a = \n}\n";
+        let doc = Document::new(src, Language::Php);
+        let pos = src.find("= ").unwrap() + 2;
+        // S'arrête à l'accolade déjà présente, et à ce qui suit la fin du bloc.
+        assert_eq!(clean_proposal(&doc, pos, "1;\n    return $a;\n}\nfunction g() {}"), "1;\n    return $a;");
+        // Fin de ligne existante : « foo(|) ».
+        let src = "<?php\nfoo()\n";
+        let doc = Document::new(src, Language::Php);
+        assert_eq!(clean_proposal(&doc, 10, "$x, 2)"), "$x, 2");
+        assert!(eligible(&{
+            let mut d = Document::new(src, Language::Php);
+            d.set_cursor(10, false);
+            d
+        }));
+    }
+}
+
+/// Une expression qui trouve `word` en mot entier (« $x » compris).
+/// Les dossiers qui complètent un chemin tapé : le dossier lui-même s'il existe et finit
+/// par « / », puis ses sous-dossiers dont le nom commence par (ou contient) la fin tapée.
+fn path_candidates(q: &str) -> Vec<PathBuf> {
+    let expanded = match q.strip_prefix('~') {
+        Some(rest) => format!("{}{rest}", crate::platform::home().unwrap_or_default().display()),
+        None => q.to_string(),
+    };
+    let (dir, prefix) = match expanded.rfind('/') {
+        Some(i) => (&expanded[..=i], &expanded[i + 1..]),
+        None => ("/", expanded.as_str()),
+    };
+    let dir = PathBuf::from(dir);
+    let mut out = Vec::new();
+    if prefix.is_empty() && dir.is_dir() {
+        out.push(dir.components().collect::<PathBuf>());
+    }
+    let lower = prefix.to_lowercase();
+    let mut subs: Vec<(u8, String, PathBuf)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir())))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && !prefix.starts_with('.') {
+                return None;
+            }
+            let n = name.to_lowercase();
+            let rank = if n.starts_with(&lower) { 0 } else if n.contains(&lower) { 1 } else { return None };
+            Some((rank, n, e.path()))
+        })
+        .collect();
+    subs.sort();
+    out.extend(subs.into_iter().take(300).map(|(_, _, p)| p));
+    out
+}
+
+fn word_regex(word: &str) -> regex::Regex {
+    let w = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let pre = if w(word.chars().next()) { r"\b" } else { "" };
+    let post = if w(word.chars().last()) { r"\b" } else { "" };
+    regex::Regex::new(&format!("{pre}{}{post}", regex::escape(word))).expect("motif échappé")
+}
+
+/// Passe un texte dans un formateur (entrée standard → sortie standard) ; None s'il est absent
+/// ou échoue.
+fn run_filter(prog: &str, args: &[String], input: &str) -> Option<String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new(prog).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let text = input.to_string();
+    let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
+    let out = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    (out.status.success() && !out.stdout.is_empty()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod path_tests {
+    #[test]
+    fn completes_typed_paths() {
+        let dir = std::env::temp_dir().join(format!("tenet-paths-{}", std::process::id()));
+        for d in ["Alpha", "beta", ".cache", "zalpha"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("file.txt"), "").unwrap();
+        let names = |q: &str| super::path_candidates(q).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let base = dir.display().to_string();
+        assert_eq!(names(&format!("{base}/al")), ["Alpha", "zalpha"]);
+        let all = names(&format!("{base}/"));
+        assert_eq!(all[0], dir.file_name().unwrap().to_string_lossy());
+        assert_eq!(&all[1..], ["Alpha", "beta", "zalpha"]);
+        assert_eq!(names(&format!("{base}/.c")), [".cache"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod git_tests {
+    use tenet_core::diff::line_changes;
+    use tenet_core::{Document, Language};
+
+    #[test]
+    fn revert_each_kind_of_hunk() {
+        let base: Vec<String> = "a\nb\nc\nd\n".split('\n').map(str::to_string).collect();
+        for current in ["a\nB\nc\nd\n", "a\nc\nd\n", "a\nb\nnew\nc\nd\n", "a\nb\nc\nd\nend", "a\nb\nc\nd"] {
+            let mut doc = Document::new(current, Language::Plain);
+            let lines: Vec<String> = current.split('\n').map(str::to_string).collect();
+            let changes = line_changes(&base, &lines);
+            assert!(!changes.is_empty(), "{current:?}");
+            // Du dernier au premier : les indices des blocs précédents restent justes.
+            for c in changes.iter().rev() {
+                let old = base[c.old.clone()].to_vec();
+                super::revert_hunk(&mut doc, c, &old);
+            }
+            assert_eq!(doc.rope.to_string(), "a\nb\nc\nd\n", "{current:?}");
+        }
+    }
+}
+
+/// Alt-Entrée sur une inspection : la faire taire pour l'instruction, la fonction ou le fichier,
+/// par un commentaire `@noinspection` comme IntelliJ.
+fn suppress_intentions(doc: &mut Document, code: &str, line: usize) -> Vec<tenet_core::intentions::Intention> {
+    use tenet_core::intentions::Intention;
+    let lang = doc.language;
+    let indent = |doc: &Document, l: usize| doc.line_text(l).chars().take_while(|c| c.is_whitespace() && *c != '\n').collect::<String>();
+    let byte = |doc: &Document, l: usize| doc.rope.char_to_byte(doc.line_start(l));
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let mut out = Vec::new();
+    let at = byte(doc, line);
+    out.push(Intention { title: leak(tr!("Ignorer « {} » pour cette instruction", code)), edits: vec![(at..at, crate::suppress::comment(lang, code, &indent(doc, line)))], caret: None });
+    if let Some((top, _)) = doc.member_at(line) {
+        let first = doc.line_text(top);
+        // Une doc /** sur plusieurs lignes reçoit la mention ; sinon, un commentaire au-dessus.
+        let edit = if lang == Language::Php && first.trim() == "/**" {
+            let at = byte(doc, top + 1);
+            (at..at, format!("{} * @noinspection {code}\n", indent(doc, top)))
+        } else {
+            let at = byte(doc, top);
+            (at..at, crate::suppress::comment(lang, code, &indent(doc, top)))
+        };
+        out.push(Intention { title: leak(tr!("Ignorer « {} » pour la fonction", code)), edits: vec![edit], caret: None });
+    }
+    let head = if doc.line_text(0).trim_start().starts_with("<?php") || doc.line_text(0).starts_with("#!") { 1 } else { 0 };
+    let at = byte(doc, head.min(doc.len_lines().saturating_sub(1)));
+    out.push(Intention { title: leak(tr!("Ignorer « {} » pour le fichier", code)), edits: vec![(at..at, crate::suppress::comment(lang, code, ""))], caret: None });
+    out
+}
+
+#[cfg(test)]
+mod suppress_tests {
+    use super::*;
+
+    #[test]
+    fn alt_enter_writes_intellij_comments() {
+        let src = "<?php\nclass A {\n    /**\n     * Doc.\n     */\n    public function f() {\n        $t = db::row($sql);\n        echo $t['x'];\n    }\n}\n";
+        let run = |pick: usize| {
+            let mut doc = Document::new(src, Language::Php);
+            let items = suppress_intentions(&mut doc, "possibly-null-array-access", 7);
+            doc.apply_intention(&items[pick]);
+            doc.rope.to_string()
+        };
+        assert!(run(0).contains("        $t = db::row($sql);\n        /** @noinspection possibly-null-array-access */\n        echo $t['x'];"));
+        assert!(run(1).contains("    /**\n     * @noinspection possibly-null-array-access\n     * Doc."));
+        assert!(run(2).starts_with("<?php\n/** @noinspection possibly-null-array-access */\nclass A {"));
+        // Et le diagnostic disparaît bien dans chacun des trois cas.
+        for pick in 0..3 {
+            let text = run(pick);
+            let line = text.lines().position(|l| l.contains("echo $t")).unwrap();
+            let d = Diagnostic { line, col: 8, end_line: line, end_col: 10, severity: Severity::Warning, message: "x [possibly-null-array-access]".into(), source: "Mago" };
+            assert!(crate::suppress::filter(Some(&text), Language::Php, vec![d], &[]).is_empty(), "choix {pick}");
+        }
+    }
+}

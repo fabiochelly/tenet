@@ -1,0 +1,97 @@
+//! tenet : un IDE pour PHP, Python, HTML, JS et CSS, rapide et à la main de Fabio.
+
+mod ai;
+mod app;
+mod commands;
+mod commitgen;
+mod diagview;
+mod diffview;
+mod docker;
+mod docpop;
+mod editor;
+#[allow(dead_code)]
+mod fonts;
+mod git;
+mod history;
+mod historyview;
+mod hunkview;
+mod logview;
+mod lsp;
+mod terminal;
+mod mergeview;
+mod i18n;
+mod icons;
+mod lint;
+mod platform;
+mod project;
+mod search;
+mod searchview;
+mod settings;
+mod settings_help;
+mod sqlcheck;
+mod spreadsheet;
+mod phpmsg;
+mod inspect;
+mod magod;
+mod suppress;
+#[allow(dead_code)]
+mod theme;
+mod widgets;
+
+use std::path::PathBuf;
+
+/// Garde les tampons d'une image dans le tas (repris de biodb) : sans cela, glibc mappe et
+/// démappe les gros blocs de sommets à chaque image.
+fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: deux réglages entiers de l'allocateur de glibc, qui prend son propre verrou.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 8 << 20);
+    }
+}
+
+fn main() -> eframe::Result {
+    tune_allocator();
+    if std::env::args().any(|a| a == "--version") {
+        println!("tenet {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    fonts::prefetch();
+    // tenet [dossier | fichier] : un fichier ouvre son dossier comme projet.
+    let arg = std::env::args().nth(1).map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Sans argument, lancé depuis le dossier personnel (menu, raccourci) : le dernier projet.
+    let launcher = arg.is_none() && (Some(&cwd) == platform::home().as_ref() || cwd == std::path::Path::new("/"));
+    let last = if launcher { settings::State::load().recent_projects.into_iter().find(|p| p.is_dir()) } else { None };
+    let target = arg.map(|p| if p.is_absolute() { p } else { cwd.join(p) }).or(last).unwrap_or(cwd.clone());
+    let target = target.canonicalize().unwrap_or(target);
+    let (settings, mut message) = settings::Settings::load();
+    i18n::set(&settings.language);
+    // Un fichier ouvre son projet : le dossier git qui le contient, sinon son dossier.
+    let (root, open) = if target.is_file() {
+        let dir = target.parent().map(PathBuf::from).unwrap_or(cwd.clone());
+        let project = dir.ancestors().find(|d| d.join(".git").exists()).map(PathBuf::from).unwrap_or(dir);
+        (project, Some(target))
+    } else if target.is_dir() {
+        (target, None)
+    } else {
+        message = Some(format!("{} : introuvable", target.display()));
+        (cwd, None)
+    };
+    let title = format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let app_id = std::env::var("TENET_APP_ID").unwrap_or_else(|_| "tenet".into());
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]).with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).unwrap_or_default())),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "tenet",
+        options,
+        Box::new(move |cc| {
+            fonts::install(&cc.egui_ctx, settings.code_font.as_deref());
+            theme::apply_style(&cc.egui_ctx, settings.ui_font_size, settings.code_font_size);
+            Ok(Box::new(app::App::new(&cc.egui_ctx, root, open, settings, message)))
+        }),
+    )
+}

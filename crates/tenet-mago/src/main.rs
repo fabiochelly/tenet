@@ -1,0 +1,371 @@
+//! Analyse PHP de Mago gardée en mémoire pour un projet.
+//!
+//! Lancement : `tenet-mago <racine> [--ignore code,…] [--exclude dossier]… [--php 8.4]`. Les fichiers ignorés par git
+//! sont exclus d'office. Le projet entier (avec `vendor/`) est chargé
+//! une fois, puis chaque fichier modifié n'est réanalysé qu'avec ce qui en dépend.
+//!
+//! Entrée, une ligne JSON par message :
+//! - `{"path": "/abs/x.php", "text": "…"}` : contenu d'un éditeur, même non enregistré ;
+//! - `{"path": "/abs/x.php"}` : relire le fichier sur le disque ;
+//! - `{"delete": "/abs/x.php"}`.
+//!
+//! Sortie, une ligne JSON par message :
+//! - `{"ready": fichiers, "ms": durée}` après la première analyse, avant ses constats ;
+//! - `{"path": "/abs/x.php", "issues": [{level, code, message, notes, help, line, col, end_line, end_col}]}`
+//!   (lignes depuis 0, colonnes en caractères), pour chaque
+//!   fichier dont les constats ont changé (tous ceux qui en ont, au départ) ;
+//! - `{"done": ms}` après chaque réanalyse ;
+//! - `{"error": "…"}`.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use mago_database::file::{File, FileId, FileType};
+use mago_database::DatabaseReader;
+use mago_orchestrator::config::OrchestratorConfiguration;
+use mago_orchestrator::Orchestrator;
+use mago_php_version::PHPVersion;
+use mago_prelude::Prelude;
+use mago_reporting::{Issue, Level};
+use serde_json::{json, Value};
+
+static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
+
+fn prelude() -> Prelude {
+    let (size, packed) = PRELUDE.split_at(size_of::<usize>());
+    let size = usize::from_le_bytes(size.try_into().unwrap());
+    let bytes = zstd::bulk::decompress(packed, size).expect("prélude Mago");
+    Prelude::decode(&bytes).expect("prélude Mago")
+}
+
+fn send(v: Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+enum Msg {
+    Text(PathBuf, Option<String>),
+    Delete(PathBuf),
+}
+
+fn level(l: Level) -> &'static str {
+    match l {
+        Level::Error => "error",
+        Level::Warning => "warning",
+        Level::Note | Level::Help => "info",
+    }
+}
+
+/// Ligne (depuis 0) et colonne en caractères d'un décalage en octets.
+fn line_col(f: &File, offset: u32) -> (u32, u32) {
+    let offset = offset.min(f.size);
+    let line = f.line_number(offset);
+    let start = f.lines[line as usize] as usize;
+    let col = String::from_utf8_lossy(&f.contents[start..offset as usize]).chars().count() as u32;
+    (line, col)
+}
+
+fn issue_json(db: &mago_database::ReadDatabase, i: &Issue) -> Option<(FileId, Value)> {
+    let a = i.annotations.iter().find(|a| a.is_primary()).or(i.annotations.first())?;
+    let s = a.span;
+    let f = db.get_ref(&s.file_id).ok()?;
+    let (line, col) = line_col(f, s.start.offset);
+    let (end_line, end_col) = line_col(f, s.end.offset.max(s.start.offset + 1));
+    Some((
+        s.file_id,
+        json!({
+            "level": level(i.level),
+            "code": i.code,
+            "message": i.message,
+            "notes": i.notes,
+            "help": i.help,
+            "line": line, "col": col, "end_line": end_line, "end_col": end_col,
+        }),
+    ))
+}
+
+/// Dossiers et fichiers ignorés par git (journaux, caches, copies locales), chemins relatifs à la racine.
+fn git_ignored(root: &Path) -> Vec<String> {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim_end_matches('/'))
+        // vendor/ est souvent ignoré par git, mais ses symboles servent à l'analyse.
+        .filter(|l| !l.is_empty() && *l != "vendor" && !l.starts_with("vendor/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let Some(root) = args.next() else {
+        eprintln!("usage : tenet-mago <racine> [--ignore codes,…] [--exclude dossier]…");
+        std::process::exit(2);
+    };
+    let root: &'static Path = Box::leak(std::fs::canonicalize(&root).unwrap_or_else(|_| PathBuf::from(&root)).into_boxed_path());
+    let mut ignored: HashSet<String> = HashSet::new();
+    let mut php = PHPVersion::LATEST;
+    let mut excludes: Vec<String> = ["node_modules", ".git", ".venv", ".tenet"].map(String::from).to_vec();
+    while let Some(a) = args.next() {
+        let v = args.next().unwrap_or_default();
+        match a.as_str() {
+            "--ignore" => ignored.extend(v.split(',').filter(|s| !s.is_empty()).map(str::to_owned)),
+            "--exclude" => excludes.push(v),
+            "--php" => php = v.parse().unwrap_or(php),
+            _ => {}
+        }
+    }
+    excludes.extend(git_ignored(root));
+    let excludes: Vec<&'static str> = excludes.into_iter().map(|e| &*Box::leak(e.into_boxed_str())).collect();
+
+    // Lecture de l'entrée sur un fil à part : les messages arrivés pendant une analyse sont regroupés.
+    let (tx, rx) = mpsc::channel::<Msg>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let msg = if let Some(p) = v["delete"].as_str() {
+                Msg::Delete(PathBuf::from(p))
+            } else if let Some(p) = v["path"].as_str() {
+                Msg::Text(PathBuf::from(p), v["text"].as_str().map(str::to_owned))
+            } else {
+                continue;
+            };
+            if tx.send(msg).is_err() {
+                break;
+            }
+        }
+        // tenet fermé : on s'arrête.
+        std::process::exit(0);
+    });
+
+    let started = Instant::now();
+    let mut settings = mago_analyzer::settings::Settings::new(php);
+    settings.find_unused_definitions = false;
+    settings.find_unused_parameters = false;
+    settings.find_unused_expressions = false;
+    settings.use_colors = false;
+    let config = OrchestratorConfiguration {
+        php_version: php,
+        paths: vec![root.to_string_lossy().into_owned()],
+        includes: vec!["vendor".into()],
+        patches: vec![],
+        excludes,
+        extensions: vec!["php"],
+        glob: Default::default(),
+        parser_settings: Default::default(),
+        analyzer_settings: settings,
+        linter_settings: Default::default(),
+        guard_settings: Default::default(),
+        formatter_settings: Default::default(),
+        disable_default_analyzer_plugins: false,
+        analyzer_plugins: vec![],
+        use_progress_bars: false,
+        use_colors: false,
+    };
+    let orchestrator = Orchestrator::new(config);
+    let Prelude { database: prelude_db, metadata, symbol_references } = prelude();
+    let mut db = match orchestrator.load_database(root, true, Some(prelude_db), None) {
+        Ok(db) => db,
+        Err(e) => {
+            send(json!({"error": e.to_string()}));
+            std::process::exit(1);
+        }
+    };
+    if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
+        for f in db.files().filter(|f| f.file_type == FileType::Host).take(3) {
+            eprintln!("{:?} {:?}", String::from_utf8_lossy(&f.name), f.path);
+        }
+    }
+    let mut service = orchestrator.get_incremental_analysis_service(db.read_only(), metadata, symbol_references);
+
+    // Les constats sont rangés par Mago en groupes partagés (par fichier, analyse ou structure) : un groupe
+    // inchangé garde le même pointeur, seuls les groupes neufs sont convertis.
+    let mut groups: HashMap<(Option<FileId>, bool), (usize, Vec<(FileId, Value)>)> = HashMap::new();
+    // Constats déjà envoyés, par fichier : seuls les changements repartent.
+    let mut sent: HashMap<FileId, (PathBuf, Vec<Value>)> = HashMap::new();
+    let mut report = |db: &mago_database::ReadDatabase, service: &mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService| {
+        let mut touched: HashSet<FileId> = HashSet::new();
+        let mut alive: HashSet<(Option<FileId>, bool)> = HashSet::new();
+        for (owner, codebase, issues) in service.shared_issue_collections() {
+            let key = (owner, codebase);
+            alive.insert(key);
+            let ptr = std::sync::Arc::as_ptr(issues) as usize;
+            if groups.get(&key).is_some_and(|(p, _)| *p == ptr) {
+                continue;
+            }
+            let list: Vec<(FileId, Value)> = issues
+                .iter()
+                .filter(|i| !matches!(i.level, Level::Note | Level::Help) && !i.code.as_deref().is_some_and(|c| ignored.contains(c)))
+                .filter_map(|i| issue_json(db, i))
+                .collect();
+            if let Some((_, old)) = groups.get(&key) {
+                touched.extend(old.iter().map(|(f, _)| *f));
+            }
+            touched.extend(list.iter().map(|(f, _)| *f));
+            groups.insert(key, (ptr, list));
+        }
+        groups.retain(|k, (_, old)| {
+            let keep = alive.contains(k);
+            if !keep {
+                touched.extend(old.iter().map(|(f, _)| *f));
+            }
+            keep
+        });
+        if touched.is_empty() {
+            return;
+        }
+        let mut now: HashMap<FileId, Vec<Value>> = HashMap::new();
+        for (_, list) in groups.values() {
+            for (f, v) in list {
+                if touched.contains(f) {
+                    now.entry(*f).or_default().push(v.clone());
+                }
+            }
+        }
+        for id in touched {
+            let mut new = now.remove(&id).unwrap_or_default();
+            new.sort_by_key(|v| (v["line"].as_u64(), v["col"].as_u64()));
+            if sent.get(&id).map_or(new.is_empty(), |(_, old)| *old == new) {
+                continue;
+            }
+            // Un fichier supprimé n'est plus dans la base : son chemin vient des envois précédents.
+            let path = match db.get_ref(&id) {
+                Ok(f) if f.file_type == FileType::Host => f.path.clone(),
+                Ok(_) => None,
+                Err(_) => sent.get(&id).map(|(p, _)| p.clone()),
+            };
+            let Some(path) = path else { continue };
+            send(json!({"path": path, "issues": new}));
+            if new.is_empty() {
+                sent.remove(&id);
+            } else {
+                sent.insert(id, (path, new));
+            }
+        }
+    };
+
+    match service.analyze_without_collecting() {
+        Ok(()) => {
+            let read = db.read_only();
+            let n = read.files_with_type(FileType::Host).count();
+            // « ready » d'abord : tenet efface alors les anciens résultats, puis reçoit les nouveaux.
+            send(json!({"ready": n, "ms": started.elapsed().as_millis() as u64}));
+            report(&read, &service);
+        }
+        Err(e) => {
+            send(json!({"error": e.to_string()}));
+            std::process::exit(1);
+        }
+    }
+
+    // Fichiers dont le texte vient d'un éditeur : le disque ne fait plus foi pour eux.
+    let mut edited: HashSet<PathBuf> = HashSet::new();
+    let mut stamps: HashMap<PathBuf, std::time::SystemTime> = HashMap::new();
+    let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    for f in db.read_only().files_with_type(FileType::Host) {
+        if let Some(p) = &f.path
+            && let Some(t) = stamp(p)
+        {
+            stamps.insert(p.clone(), t);
+        }
+    }
+    loop {
+        let received = rx.recv_timeout(std::time::Duration::from_secs(2));
+        // Relecture du disque sur minuterie : rien à répondre si rien n'a changé.
+        let timer = received.is_err();
+        let first = match received {
+            Ok(m) => vec![m],
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // Calme : les fichiers changés hors de tenet (git, autre éditeur) sont relus.
+            Err(mpsc::RecvTimeoutError::Timeout) => stamps
+                .iter_mut()
+                .filter(|(p, _)| !edited.contains(*p))
+                .filter_map(|(p, t)| match stamp(p) {
+                    Some(now) if now != *t => {
+                        *t = now;
+                        Some(Msg::Text(p.clone(), None))
+                    }
+                    Some(_) => None,
+                    None => Some(Msg::Delete(p.clone())),
+                })
+                .collect(),
+        };
+        if first.is_empty() {
+            continue;
+        }
+        let t = Instant::now();
+        let mut changed = Vec::new();
+        for msg in first.into_iter().chain(rx.try_iter()) {
+            match msg {
+                Msg::Text(path, text) => {
+                    if text.is_some() {
+                        edited.insert(path.clone());
+                    } else {
+                        edited.remove(&path);
+                        if let Some(t) = stamp(&path) {
+                            stamps.insert(path.clone(), t);
+                        }
+                    }
+                    let contents = match text {
+                        Some(t) => t.into_bytes(),
+                        None => match std::fs::read(&path) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        },
+                    };
+                    let id = match db.get_by_path(&path) {
+                        Ok(f) => {
+                            if f.contents.as_ref() == contents.as_slice() {
+                                continue;
+                            }
+                            db.update(f.id, Cow::Owned(contents));
+                            f.id
+                        }
+                        Err(_) => {
+                            let Ok(rel) = path.strip_prefix(root) else { continue };
+                            let name = rel.as_os_str().as_encoded_bytes().to_owned();
+                            db.add(File::new(Cow::Owned(name), FileType::Host, Some(path.clone()), Cow::Owned(contents)))
+                        }
+                    };
+                    changed.push(id);
+                }
+                Msg::Delete(path) => {
+                    stamps.remove(&path);
+                    edited.remove(&path);
+                    if let Ok(f) = db.get_by_path(&path) {
+                        db.delete(f.id);
+                        changed.push(f.id);
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            if !timer {
+                send(json!({"done": 0, "analysis": 0}));
+            }
+            continue;
+        }
+        let read = db.read_only();
+        service.update_database(db.read_only());
+        let analysis = service.analyze_incremental_without_collecting(Some(&changed));
+        let analysed = t.elapsed().as_millis() as u64;
+        match analysis {
+            Ok(()) => report(&read, &service),
+            Err(e) => send(json!({"error": e.to_string()})),
+        }
+        send(json!({"done": t.elapsed().as_millis() as u64, "analysis": analysed}));
+    }
+}

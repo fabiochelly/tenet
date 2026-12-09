@@ -1,0 +1,20 @@
+[package]
+name = "tenet-mago"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Analyse PHP de Mago, résidente : tenet lui envoie les fichiers modifiés, elle répond en quelques millisecondes."
+
+[dependencies]
+mago-orchestrator = "=1.65.1"
+mago-prelude = { version = "=1.65.1", features = ["serde"] }
+mago-database = "=1.65.1"
+mago-reporting = "=1.65.1"
+mago-analyzer = "=1.65.1"
+mago-php-version = "=1.65.1"
+serde_json = "1.0.157"
+zstd = "0.13"
+
+[build-dependencies]
+mago-prelude = { version = "=1.65.1", features = ["build"] }
+zstd = "0.13"

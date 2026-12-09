@@ -1,0 +1,25 @@
+//! Cœur de tenet : le texte (ropey), les sélections multiples, l'historique et la syntaxe
+//! (Tree-sitter incrémental). Aucune dépendance graphique : tout se teste et se mesure sans fenêtre.
+
+pub mod diff;
+pub mod docs;
+pub mod document;
+pub mod fold;
+pub mod history;
+pub mod ignore_rules;
+pub mod index;
+pub mod language;
+pub mod locals;
+pub mod outline;
+pub mod phpcheck;
+pub mod selection;
+pub mod intentions;
+pub mod signature;
+pub mod strmanip;
+pub mod simple;
+pub mod syntax;
+
+pub use document::Document;
+pub use language::Language;
+pub use selection::Selection;
+pub use syntax::Highlight;

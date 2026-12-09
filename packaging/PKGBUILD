@@ -1,0 +1,24 @@
+# Paquet Arch (AUR) : tenet-bin, à partir de l'archive publiée sur GitHub.
+# Mettre à jour : changer pkgver, puis `updpkgsums` et `makepkg --printsrcinfo > .SRCINFO`.
+pkgname=tenet-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast IDE for PHP, JavaScript, Python and more (egui, tree-sitter)"
+arch=('x86_64')
+url="https://github.com/fabiochelly/tenet"
+license=('MIT')
+depends=('fontconfig' 'libxkbcommon' 'wayland' 'libgl' 'git')
+optdepends=('docker: start and stop compose services from the editor'
+            'nodejs: language servers (intelephense, typescript)'
+            'claude-code: Claude Code in the integrated terminal')
+provides=('tenet')
+conflicts=('tenet')
+source=("$url/releases/download/v$pkgver/tenet-$pkgver-x86_64-linux.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "tenet-$pkgver-x86_64-linux"
+    install -Dm755 tenet "$pkgdir/usr/bin/tenet"
+    install -Dm644 tenet.desktop "$pkgdir/usr/share/applications/tenet.desktop"
+    install -Dm644 tenet.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/tenet.svg"
+}

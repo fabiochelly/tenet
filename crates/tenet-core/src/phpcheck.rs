@@ -1,0 +1,886 @@
+//! Inspections PHP faites par tenet lui-même, sur l'arbre de syntaxe et l'index du projet,
+//! à la manière d'IntelliJ : appels au mauvais nombre d'arguments, fonctions, classes,
+//! méthodes et constantes inconnues, erreurs fatales de PHP 8 (méthode d'instance appelée en
+//! statique, classe abstraite instanciée, méthode abstraite non écrite, visibilité), et petites
+//! fautes visibles dans le texte (affectation dans une condition, clé ou `case` en double…).
+//!
+//! Principe : ne rien dire quand on ne sait pas. Une classe dont un ancêtre ou un trait est
+//! introuvable, ou qui a `__call` / `__callStatic`, est « ouverte » : aucun membre inconnu n'y
+//! est signalé. Un nom déclaré plusieurs fois (fichiers en miroir) prend la version la plus
+//! permissive.
+//!
+//! Un fichier se vérifie en une seule descente de l'arbre (quelques centaines de µs) ; le
+//! projet entier, fichier par fichier sur tous les cœurs (`check_all`).
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
+use tree_sitter::Node;
+
+// ---------------------------------------------------------------- déclarations
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FnInfo {
+    pub name: String,
+    /// Arguments obligatoires.
+    pub min: usize,
+    /// Arguments au plus ; `None` : variadique, ou `func_get_args()` dans le corps.
+    pub max: Option<usize>,
+    /// Noms des paramètres, sans `$` (arguments nommés).
+    pub params: Vec<String>,
+    pub deprecated: bool,
+    pub line: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vis {
+    #[default]
+    Public,
+    Protected,
+    Private,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MethodInfo {
+    pub f: FnInfo,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub vis: Vis,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClassKind {
+    #[default]
+    Class,
+    Interface,
+    Trait,
+    Enum,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClassInfo {
+    pub name: String,
+    pub kind: ClassKind,
+    pub is_abstract: bool,
+    pub parent: Option<String>,
+    pub interfaces: Vec<String>,
+    pub traits: Vec<String>,
+    pub methods: Vec<MethodInfo>,
+    /// Constantes et cas d'enum.
+    pub consts: Vec<String>,
+    /// `__call` ou `__callStatic` : n'importe quel nom de méthode est valable.
+    pub magic_call: bool,
+    pub magic_static: bool,
+    pub line: usize,
+}
+
+/// Ce qu'un fichier PHP déclare.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decls {
+    pub classes: Vec<ClassInfo>,
+    pub functions: Vec<FnInfo>,
+}
+
+fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
+}
+
+/// Clé de recherche d'un nom de classe ou de fonction : sans espace de noms, en minuscules.
+pub fn key(name: &str) -> String {
+    name.trim().trim_start_matches('\\').rsplit('\\').next().unwrap_or("").to_ascii_lowercase()
+}
+
+fn has_child(n: Node, kind: &str) -> bool {
+    let mut c = n.walk();
+    n.children(&mut c).any(|ch| ch.kind() == kind)
+}
+
+fn fn_info(n: Node, src: &[u8]) -> Option<FnInfo> {
+    let name = text(n.child_by_field_name("name")?, src).to_string();
+    let mut f = FnInfo { name, line: n.start_position().row, ..Default::default() };
+    let mut variadic = false;
+    if let Some(ps) = n.child_by_field_name("parameters") {
+        let mut c = ps.walk();
+        for (i, p) in ps.named_children(&mut c).filter(|p| p.kind().ends_with("parameter")).enumerate() {
+            let pname = p.child_by_field_name("name").map(|v| text(v, src).trim_start_matches('$').to_string()).unwrap_or_default();
+            f.params.push(pname);
+            if p.kind() == "variadic_parameter" {
+                variadic = true;
+            } else if p.child_by_field_name("default_value").is_none() {
+                f.min = i + 1;
+            }
+        }
+    }
+    let body = n.child_by_field_name("body").map(|b| text(b, src)).unwrap_or("");
+    let dynamic = body.contains("func_get_arg") || body.contains("func_num_args");
+    f.max = if variadic || dynamic { None } else { Some(f.params.len()) };
+    if dynamic {
+        f.min = f.min.min(f.params.len());
+    }
+    f.deprecated = n.prev_named_sibling().is_some_and(|d| d.kind() == "comment" && text(d, src).contains("@deprecated"));
+    Some(f)
+}
+
+fn names_in(n: Node, src: &[u8]) -> Vec<String> {
+    let mut c = n.walk();
+    n.named_children(&mut c).filter(|x| matches!(x.kind(), "name" | "qualified_name")).map(|x| text(x, src).to_string()).collect()
+}
+
+fn class_info(n: Node, src: &[u8]) -> Option<ClassInfo> {
+    let kind = match n.kind() {
+        "class_declaration" => ClassKind::Class,
+        "interface_declaration" => ClassKind::Interface,
+        "trait_declaration" => ClassKind::Trait,
+        "enum_declaration" => ClassKind::Enum,
+        _ => return None,
+    };
+    let mut ci = ClassInfo { name: text(n.child_by_field_name("name")?, src).to_string(), kind, line: n.start_position().row, ..Default::default() };
+    ci.is_abstract = has_child(n, "abstract_modifier");
+    let mut c = n.walk();
+    for ch in n.named_children(&mut c) {
+        match ch.kind() {
+            "base_clause" if kind == ClassKind::Interface => ci.interfaces.extend(names_in(ch, src)),
+            "base_clause" => ci.parent = names_in(ch, src).into_iter().next(),
+            "class_interface_clause" => ci.interfaces.extend(names_in(ch, src)),
+            _ => {}
+        }
+    }
+    let Some(body) = n.child_by_field_name("body") else { return Some(ci) };
+    let mut c = body.walk();
+    for m in body.named_children(&mut c) {
+        match m.kind() {
+            "use_declaration" => ci.traits.extend(names_in(m, src)),
+            "const_declaration" => {
+                let mut cc = m.walk();
+                for el in m.named_children(&mut cc).filter(|e| e.kind() == "const_element") {
+                    if let Some(nm) = el.named_child(0) {
+                        ci.consts.push(text(nm, src).to_string());
+                    }
+                }
+            }
+            "enum_case" => {
+                if let Some(nm) = m.child_by_field_name("name") {
+                    ci.consts.push(text(nm, src).to_string());
+                }
+            }
+            "method_declaration" => {
+                let Some(f) = fn_info(m, src) else { continue };
+                let lname = f.name.to_ascii_lowercase();
+                ci.magic_call |= lname == "__call";
+                ci.magic_static |= lname == "__callstatic";
+                let mut cc = m.walk();
+                let vis = m.named_children(&mut cc).find(|x| x.kind() == "visibility_modifier").map_or(Vis::Public, |v| match text(v, src) {
+                    "private" => Vis::Private,
+                    "protected" => Vis::Protected,
+                    _ => Vis::Public,
+                });
+                let is_abstract = kind == ClassKind::Interface || has_child(m, "abstract_modifier");
+                ci.methods.push(MethodInfo { f, is_static: has_child(m, "static_modifier"), is_abstract, vis });
+            }
+            _ => {}
+        }
+    }
+    Some(ci)
+}
+
+/// Les classes et fonctions déclarées dans un fichier PHP.
+pub fn declarations(root: Node, src: &[u8]) -> Decls {
+    let mut d = Decls::default();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "function_definition" => {
+                if let Some(f) = fn_info(n, src) {
+                    d.functions.push(f);
+                }
+            }
+            k if k.ends_with("_declaration") && k != "method_declaration" => {
+                if let Some(c) = class_info(n, src) {
+                    d.classes.push(c);
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    d
+}
+
+// ---------------------------------------------------------------- noms natifs
+
+struct Natives {
+    classes: HashSet<String>,
+    /// Fonction native → (obligatoires, maximum ou `None` si variadique, noms des paramètres),
+    /// d'après la réflexion de PHP.
+    functions: HashMap<String, (usize, Option<usize>, Vec<String>)>,
+}
+
+/// Classes et fonctions de PHP (liste tirée de `php -r`, voir docs/php_names.txt) et des
+/// extensions documentées (phpstorm-stubs).
+fn natives() -> &'static Natives {
+    static N: OnceLock<Natives> = OnceLock::new();
+    N.get_or_init(|| {
+        let mut n = Natives { classes: HashSet::new(), functions: HashMap::new() };
+        let mut section = "";
+        for l in include_str!("../docs/php_names.txt").lines() {
+            if let Some(s) = l.strip_prefix('#') {
+                section = if s == "classes" { "c" } else if s == "functions" { "f" } else { "" };
+                continue;
+            }
+            match section {
+                "c" => {
+                    n.classes.insert(key(l));
+                }
+                "f" => {
+                    let mut it = l.split(' ');
+                    let name = key(it.next().unwrap_or(""));
+                    let min = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let max = it.next().and_then(|x| x.parse().ok());
+                    let params = it.next().map(|p| p.split(',').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default();
+                    n.functions.insert(name, (min, max, params));
+                }
+                _ => {}
+            }
+        }
+        for c in crate::docs::php_containers() {
+            n.classes.insert(c.clone());
+        }
+        n
+    })
+}
+
+fn native_function(k: &str) -> bool {
+    natives().functions.contains_key(k) || crate::docs::lookup(crate::docs::Db::Php, k, None).iter().any(|s| s.container.is_empty())
+}
+
+/// Constructions du langage que l'arbre range parmi les appels.
+const CONSTRUCTS: &[&str] = &["isset", "empty", "eval", "exit", "die", "list", "array", "print", "echo", "unset", "include", "require", "include_once", "require_once"];
+
+// ---------------------------------------------------------------- recherche dans le projet
+
+/// L'index du projet, vu par les inspections. Les clés sont celles de [`key`].
+pub trait Lookup: Sync {
+    fn functions(&self, key: &str) -> Vec<&FnInfo>;
+    fn classes(&self, key: &str) -> Vec<&ClassInfo>;
+    /// Nom cité par les dépendances (composer.lock) : classe d'une bibliothèque de vendor/.
+    fn in_vendor(&self, key: &str) -> bool;
+}
+
+/// Ce que l'on sait d'un membre cherché dans une hiérarchie.
+enum Found<'a> {
+    Yes(Vec<(&'a ClassInfo, &'a MethodInfo)>),
+    No,
+    /// Hiérarchie incomplète ou magique : on ne sait pas.
+    Open,
+}
+
+struct Ctx<'a> {
+    look: &'a dyn Lookup,
+    src: &'a [u8],
+    /// Noms importés par `use` (alias en minuscules) : classes d'ailleurs, jamais signalées.
+    imported: HashSet<String>,
+    /// Fichier dans un espace de noms (bibliothèque recopiée) : les noms s'y résolvent
+    /// autrement que par leur dernier segment ; on ne vérifie pas les noms.
+    namespaced: bool,
+    /// Texte du fichier en minuscules : gardes `function_exists`, `method_exists`, `class_exists`.
+    lower: String,
+    out: Vec<Finding>,
+}
+
+impl<'a> Ctx<'a> {
+    fn guarded(&self, what: &str, name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        self.lower.contains(what) && (self.lower.contains(&format!("'{n}'")) || self.lower.contains(&format!("\"{n}\"")))
+    }
+
+    fn class_exists(&self, k: &str) -> bool {
+        self.namespaced || self.guarded("class_exists", k) || !self.look.classes(k).is_empty() || natives().classes.contains(k) || self.look.in_vendor(k) || self.imported.contains(k)
+    }
+
+    /// Les déclarations de la classe et de tous ses ancêtres et traits ; `None` si une partie
+    /// manque ou si une classe de la chaîne est magique.
+    fn lineage(&self, k: &str, statics: bool) -> Option<Vec<&'a ClassInfo>> {
+        let mut out: Vec<&'a ClassInfo> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut todo = vec![k.to_string()];
+        while let Some(k) = todo.pop() {
+            if !seen.insert(k.clone()) || seen.len() > 64 {
+                continue;
+            }
+            let defs = self.look.classes(&k);
+            if defs.is_empty() {
+                return None; // ancêtre natif, de vendor ou introuvable
+            }
+            for d in defs {
+                if (statics && d.magic_static) || (!statics && d.magic_call) {
+                    return None;
+                }
+                if let Some(p) = &d.parent {
+                    todo.push(key(p));
+                }
+                todo.extend(d.traits.iter().map(|t| key(t)));
+                todo.extend(d.interfaces.iter().map(|t| key(t)));
+                out.push(d);
+            }
+        }
+        Some(out)
+    }
+
+    fn method(&self, class: &str, name: &str, statics: bool) -> Found<'a> {
+        let Some(line) = self.lineage(class, statics) else { return Found::Open };
+        let hits: Vec<_> = line.iter().flat_map(|c| c.methods.iter().filter(|m| m.f.name.eq_ignore_ascii_case(name)).map(move |m| (*c, m))).collect();
+        if hits.is_empty() { Found::No } else { Found::Yes(hits) }
+    }
+
+    fn has_const(&self, class: &str, name: &str) -> Option<bool> {
+        let line = self.lineage(class, true)?;
+        Some(line.iter().any(|c| c.consts.iter().any(|x| x == name)))
+    }
+
+    /// `sub` est-elle `sup` ou une de ses descendantes ?
+    fn inherits(&self, sub: &str, sup: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![sub.to_string()];
+        while let Some(k) = todo.pop() {
+            if k == sup {
+                return true;
+            }
+            if !seen.insert(k.clone()) || seen.len() > 64 {
+                continue;
+            }
+            for d in self.look.classes(&k) {
+                if let Some(p) = &d.parent {
+                    todo.push(key(p));
+                }
+            }
+        }
+        false
+    }
+
+    fn push(&mut self, r: Range<usize>, level: Level, code: &'static str, args: Vec<String>) {
+        self.out.push(Finding { range: r, level, code, args });
+    }
+}
+
+// ---------------------------------------------------------------- résultats
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Plante à l'exécution.
+    Error,
+    Warning,
+    /// Remarque discrète (déprécié…).
+    Info,
+}
+
+/// Une anomalie : où (octets), gravité, code stable, et les noms à mettre dans le message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    pub range: Range<usize>,
+    pub level: Level,
+    pub code: &'static str,
+    pub args: Vec<String>,
+}
+
+// ---------------------------------------------------------------- vérifications
+
+/// La classe qui entoure un nœud (`None` hors classe), et si c'est un trait.
+fn enclosing_class<'t>(n: Node<'t>) -> Option<Node<'t>> {
+    let mut up = n.parent();
+    while let Some(p) = up {
+        if matches!(p.kind(), "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration") {
+            return Some(p);
+        }
+        if p.kind() == "anonymous_class" {
+            return None;
+        }
+        up = p.parent();
+    }
+    None
+}
+
+/// Une expression de portée (`self`, `static`, `parent`, `A`) → clé de classe, et si c'est un
+/// nom explicite. `None` : variable, trait, ou classe inconnue d'ici.
+fn scope_class(cx: &Ctx, scope: Node, at: Node) -> Option<(String, bool)> {
+    let raw = text(scope, cx.src).trim();
+    if raw.trim_start_matches('\\').contains('\\') {
+        return None; // nom d'un espace de noms : bibliothèque résolue par l'autoload
+    }
+    let encl = enclosing_class(at);
+    if encl.is_some_and(|c| c.kind() == "trait_declaration") && matches!(raw.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
+        return None;
+    }
+    let own = || encl.and_then(|c| c.child_by_field_name("name")).map(|n| key(text(n, cx.src)));
+    match raw.to_ascii_lowercase().as_str() {
+        "self" | "static" => Some((own()?, false)),
+        "parent" => {
+            let me = own()?;
+            let p = cx.look.classes(&me).into_iter().find_map(|c| c.parent.clone())?;
+            Some((key(&p), false))
+        }
+        _ if matches!(scope.kind(), "name" | "qualified_name") => Some((key(raw), true)),
+        _ => None,
+    }
+}
+
+/// Arguments d'un appel : nombre de positionnels, noms des nommés ; `None` si `...$x`.
+fn args_of<'s>(args: Node, src: &'s [u8]) -> Option<(usize, Vec<(&'s str, Range<usize>)>)> {
+    let mut pos = 0;
+    let mut named = Vec::new();
+    let mut c = args.walk();
+    for a in args.named_children(&mut c).filter(|a| a.kind() == "argument") {
+        if has_child(a, "variadic_unpacking") {
+            return None;
+        }
+        match a.child_by_field_name("name") {
+            Some(n) => named.push((text(n, src), n.byte_range())),
+            None => pos += 1,
+        }
+    }
+    // `f(...)` : syntaxe d'appelable de première classe.
+    if text(args, src).split_whitespace().collect::<String>() == "(...)" {
+        return None;
+    }
+    Some((pos, named))
+}
+
+fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usize, max: Option<usize>, params: &[String], strict_extra: bool) {
+    let Some(args) = call.child_by_field_name("arguments").or_else(|| {
+        let mut c = call.walk();
+        call.named_children(&mut c).find(|x| x.kind() == "arguments")
+    }) else {
+        return;
+    };
+    let Some((pos, named)) = args_of(args, cx.src) else { return };
+    for (n, r) in &named {
+        if !params.is_empty() && max.is_some() && !params.iter().any(|p| p == n) {
+            cx.push(r.clone(), Level::Error, "named-arg-unknown", vec![label.to_string(), format!("${n}")]);
+        }
+    }
+    let given = (0..min).filter(|i| *i < pos || params.get(*i).is_some_and(|p| named.iter().any(|(n, _)| n == p))).count();
+    if given < min {
+        cx.push(name_node.byte_range(), Level::Error, "too-few-args", vec![label.to_string(), (pos + named.len()).to_string(), min.to_string()]);
+    } else if let Some(max) = max
+        && pos > max
+    {
+        let level = if strict_extra { Level::Error } else { Level::Warning };
+        cx.push(args.byte_range(), level, "too-many-args", vec![label.to_string(), pos.to_string(), max.to_string()]);
+    }
+}
+
+/// Arité fusionnée de déclarations homonymes : la plus permissive.
+fn merged<'f>(fs: impl Iterator<Item = &'f FnInfo>) -> Option<(usize, Option<usize>, Vec<String>, bool)> {
+    let mut out: Option<(usize, Option<usize>, Vec<String>, bool)> = None;
+    for f in fs {
+        out = Some(match out {
+            None => (f.min, f.max, f.params.clone(), f.deprecated),
+            Some((a, b, p, d)) => (a.min(f.min), b.zip(f.max).map(|(x, y)| x.max(y)), if p == f.params { p } else { Vec::new() }, d && f.deprecated),
+        });
+    }
+    out
+}
+
+fn is_literal(n: Node, src: &[u8]) -> bool {
+    match n.kind() {
+        "integer" | "float" | "boolean" | "null" | "string" => true,
+        "encapsed_string" => !text(n, src).contains('$'),
+        "unary_op_expression" => n.named_child(0).is_some_and(|x| matches!(x.kind(), "integer" | "float")),
+        _ => false,
+    }
+}
+
+/// Valeur normalisée d'une clé ou d'un `case` littéral (`'1'` et `1` sont la même clé).
+fn literal_key(n: Node, src: &[u8]) -> Option<String> {
+    let t = text(n, src).trim();
+    match n.kind() {
+        "integer" => Some(t.replace('_', "")),
+        "string" | "encapsed_string" if !t.contains('$') && t.len() >= 2 => {
+            let inner = &t[1..t.len() - 1];
+            Some(if inner.parse::<i64>().is_ok_and(|v| v.to_string() == inner) { inner.to_string() } else { format!("'{inner}") })
+        }
+        "boolean" | "null" => Some(t.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn visit(cx: &mut Ctx, n: Node) {
+    let src = cx.src;
+    match n.kind() {
+        "function_call_expression" => {
+            let Some(f) = n.child_by_field_name("function").filter(|f| matches!(f.kind(), "name" | "qualified_name")) else { return };
+            let name = text(f, src);
+            let k = key(name);
+            let defs = cx.look.functions(&k);
+            if let Some((min, max, params, dep)) = merged(defs.into_iter()) {
+                check_arity(cx, n, f, &format!("{name}()"), min, max, &params, false);
+                if dep {
+                    cx.push(f.byte_range(), Level::Info, "deprecated", vec![format!("{name}()")]);
+                }
+            } else if let Some((min, max, params)) = natives().functions.get(&k) {
+                let (min, max, params) = (*min, *max, params.clone());
+                check_arity(cx, n, f, &format!("{name}()"), min, max, &params, true);
+            } else if native_function(&k) || CONSTRUCTS.contains(&k.as_str()) || cx.namespaced {
+            } else if !cx.guarded("function_exists", &k) {
+                cx.push(f.byte_range(), Level::Error, "unknown-function", vec![format!("{name}()")]);
+            }
+        }
+        "scoped_call_expression" => {
+            let (Some(scope), Some(mname)) = (n.child_by_field_name("scope"), n.child_by_field_name("name")) else { return };
+            if mname.kind() != "name" {
+                return;
+            }
+            if cx.namespaced {
+                return;
+            }
+            let Some((ck, explicit)) = scope_class(cx, scope, n) else { return };
+            if explicit && !cx.class_exists(&ck) {
+                cx.push(scope.byte_range(), Level::Warning, "unknown-class", vec![text(scope, src).to_string()]);
+                return;
+            }
+            let m = text(mname, src);
+            let label = format!("{}::{m}()", text(scope, src));
+            match cx.method(&ck, m, true) {
+                Found::Open => {}
+                Found::No => {
+                    if !cx.guarded("method_exists", m) && (explicit || cx.lineage(&ck, false).is_some()) {
+                        cx.push(mname.byte_range(), Level::Error, "unknown-method", vec![m.to_string(), text(scope, src).to_string()]);
+                    }
+                }
+                Found::Yes(hits) => {
+                    if let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f)) {
+                        check_arity(cx, n, mname, &label, min, max, &params, false);
+                    }
+                    let encl = enclosing_class(n).and_then(|c| c.child_by_field_name("name")).map(|x| key(text(x, src)));
+                    let related = |cx: &Ctx, owner: &str| encl.as_deref().is_some_and(|e| cx.inherits(e, owner) || cx.inherits(owner, e));
+                    if explicit && hits.iter().all(|(_, h)| !h.is_static) && !hits.iter().any(|(c, _)| related(cx, &key(&c.name))) {
+                        cx.push(mname.byte_range(), Level::Error, "static-call-instance", vec![label.clone()]);
+                    }
+                    if hits.iter().all(|(c, h)| h.vis == Vis::Private && encl.as_deref() != Some(key(&c.name).as_str())) {
+                        cx.push(mname.byte_range(), Level::Error, "private-access", vec![label.clone()]);
+                    } else if hits.iter().all(|(c, h)| h.vis == Vis::Protected && !related(cx, &key(&c.name))) {
+                        cx.push(mname.byte_range(), Level::Error, "protected-access", vec![label.clone()]);
+                    }
+                    if hits.iter().all(|(_, h)| h.f.deprecated) {
+                        cx.push(mname.byte_range(), Level::Info, "deprecated", vec![label]);
+                    }
+                }
+            }
+        }
+        "member_call_expression" => {
+            let (Some(obj), Some(mname)) = (n.child_by_field_name("object"), n.child_by_field_name("name")) else { return };
+            if text(obj, src) != "$this" || mname.kind() != "name" {
+                return;
+            }
+            let Some(c) = enclosing_class(n).filter(|c| c.kind() == "class_declaration" || c.kind() == "enum_declaration") else { return };
+            let Some(cn) = c.child_by_field_name("name") else { return };
+            let ck = key(text(cn, src));
+            let m = text(mname, src);
+            match cx.method(&ck, m, false) {
+                Found::Open => {}
+                Found::No if cx.guarded("method_exists", m) || cx.namespaced => {}
+                Found::No => cx.push(mname.byte_range(), Level::Error, "unknown-method", vec![m.to_string(), text(cn, src).to_string()]),
+                Found::Yes(hits) => {
+                    if let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f)) {
+                        check_arity(cx, n, mname, &format!("{m}()"), min, max, &params, false);
+                    }
+                }
+            }
+        }
+        "class_constant_access_expression" => {
+            let (Some(scope), Some(cname)) = (n.named_child(0), n.named_child(1)) else { return };
+            let c = text(cname, src);
+            if c.eq_ignore_ascii_case("class") || cname.kind() != "name" || cx.namespaced {
+                return;
+            }
+            let Some((ck, explicit)) = scope_class(cx, scope, n) else { return };
+            if explicit && !cx.class_exists(&ck) {
+                cx.push(scope.byte_range(), Level::Warning, "unknown-class", vec![text(scope, src).to_string()]);
+                return;
+            }
+            if cx.has_const(&ck, c) == Some(false) {
+                cx.push(cname.byte_range(), Level::Error, "unknown-constant", vec![c.to_string(), text(scope, src).to_string()]);
+            }
+        }
+        "object_creation_expression" => {
+            let Some(cls) = n.named_child(0).filter(|x| matches!(x.kind(), "name" | "qualified_name")) else { return };
+            if cx.namespaced || (cls.kind() == "qualified_name" && text(cls, src).trim_start_matches('\\').contains('\\')) {
+                return; // classe d'un espace de noms : d'une bibliothèque, résolue par l'autoload
+            }
+            let raw = text(cls, src);
+            let (ck, explicit) = match raw.to_ascii_lowercase().as_str() {
+                "self" | "static" | "parent" => match scope_class(cx, cls, n) {
+                    Some(x) => x,
+                    None => return,
+                },
+                _ => (key(raw), true),
+            };
+            if explicit && !cx.class_exists(&ck) {
+                cx.push(cls.byte_range(), Level::Warning, "unknown-class", vec![raw.to_string()]);
+                return;
+            }
+            let defs = cx.look.classes(&ck);
+            if raw.eq_ignore_ascii_case("static") {
+                return;
+            }
+            if !defs.is_empty() && defs.iter().all(|d| d.is_abstract || d.kind != ClassKind::Class) {
+                cx.push(cls.byte_range(), Level::Error, "instantiate-abstract", vec![raw.to_string()]);
+                return;
+            }
+            if let Found::Yes(hits) = cx.method(&ck, "__construct", false)
+                && let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f))
+            {
+                check_arity(cx, n, cls, &format!("new {raw}"), min, max, &params, false);
+            }
+        }
+        "class_declaration" => {
+            // Classe concrète : toutes les méthodes abstraites héritées doivent être écrites.
+            if has_child(n, "abstract_modifier") {
+                return;
+            }
+            let Some(name) = n.child_by_field_name("name") else { return };
+            if cx.namespaced {
+                return;
+            }
+            let ck = key(text(name, src));
+            let Some(line) = cx.lineage(&ck, false) else { return };
+            let concrete: HashSet<String> = line.iter().filter(|c| c.kind != ClassKind::Interface).flat_map(|c| c.methods.iter().filter(|m| !m.is_abstract).map(|m| m.f.name.to_ascii_lowercase())).collect();
+            let mut missing: Vec<String> = Vec::new();
+            for c in &line {
+                for m in c.methods.iter().filter(|m| m.is_abstract) {
+                    let l = m.f.name.to_ascii_lowercase();
+                    if !concrete.contains(&l) && !missing.iter().any(|x| x.eq_ignore_ascii_case(&m.f.name)) {
+                        missing.push(m.f.name.clone());
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                missing.sort();
+                let shown = missing.iter().take(4).map(|m| format!("{m}()")).collect::<Vec<_>>().join(", ");
+                cx.push(name.byte_range(), Level::Error, "abstract-missing", vec![text(name, src).to_string(), shown]);
+            }
+        }
+        "if_statement" | "while_statement" | "else_if_clause" => {
+            let Some(cond) = n.child_by_field_name("condition") else { return };
+            let inner = if cond.kind() == "parenthesized_expression" { cond.named_child(0) } else { Some(cond) };
+            if let Some(a) = inner.filter(|a| a.kind() == "assignment_expression")
+                && let Some(r) = a.child_by_field_name("right")
+                && is_literal(r, src)
+            {
+                cx.push(a.byte_range(), Level::Warning, "assign-in-condition", vec![text(a, src).to_string()]);
+            }
+        }
+        "array_creation_expression" => {
+            let mut seen: HashMap<String, ()> = HashMap::new();
+            let mut c = n.walk();
+            for el in n.named_children(&mut c).filter(|e| e.kind() == "array_element_initializer") {
+                if el.named_child_count() != 2 {
+                    continue;
+                }
+                let Some(k) = el.named_child(0) else { continue };
+                if let Some(v) = literal_key(k, src)
+                    && seen.insert(v, ()).is_some()
+                {
+                    cx.push(k.byte_range(), Level::Warning, "duplicate-key", vec![text(k, src).to_string()]);
+                }
+            }
+        }
+        "switch_block" => {
+            let mut seen = HashSet::new();
+            let mut c = n.walk();
+            for cs in n.named_children(&mut c).filter(|e| e.kind() == "case_statement") {
+                let Some(v) = cs.child_by_field_name("value") else { continue };
+                if let Some(k) = literal_key(v, src)
+                    && !seen.insert(k)
+                {
+                    cx.push(v.byte_range(), Level::Warning, "duplicate-case", vec![text(v, src).to_string()]);
+                }
+            }
+        }
+        "binary_expression" => {
+            let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+            let op = src.get(l.end_byte()..r.start_byte()).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("").trim();
+            let simple = |x: Node| matches!(x.kind(), "variable_name" | "member_access_expression" | "subscript_expression") && !text(x, src).contains('(');
+            if matches!(op, "==" | "===" | "!=" | "!==" | "<>" | "<" | ">" | "<=" | ">=") && simple(l) && text(l, src) == text(r, src) {
+                cx.push(n.byte_range(), Level::Warning, "self-compare", vec![text(n, src).to_string()]);
+            }
+        }
+        "formal_parameters" => {
+            let mut c = n.walk();
+            let ps: Vec<Node> = n.named_children(&mut c).filter(|p| p.kind().ends_with("parameter")).collect();
+            let last_required = ps.iter().rposition(|p| p.kind() != "variadic_parameter" && p.child_by_field_name("default_value").is_none());
+            if let Some(lr) = last_required {
+                for p in &ps[..lr] {
+                    if let Some(d) = p.child_by_field_name("default_value") {
+                        let name = p.child_by_field_name("name").map(|x| text(x, src)).unwrap_or("");
+                        cx.push(d.byte_range(), Level::Warning, "optional-before-required", vec![name.to_string()]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Les anomalies d'un fichier PHP.
+pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
+    let file_text = std::str::from_utf8(src).unwrap_or("");
+    let mut imported = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "namespace_use_clause" {
+            let last = n.child_by_field_name("alias").or_else(|| n.named_child(n.named_child_count().saturating_sub(1) as u32));
+            if let Some(x) = last {
+                imported.insert(key(text(x, src)));
+            }
+        }
+        if n.kind() == "namespace_use_declaration" || n.kind() == "program" || n.kind() == "namespace_definition" || n.kind() == "compound_statement" && n.parent().is_some_and(|p| p.kind() == "namespace_definition") || n.kind() == "namespace_use_group" {
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+    }
+    let namespaced = {
+        let mut c = root.walk();
+        root.named_children(&mut c).any(|n| n.kind() == "namespace_definition")
+    };
+    let mut cx = Ctx { look, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.is_error() || n.is_missing() {
+            continue;
+        }
+        visit(&mut cx, n);
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    cx.out.sort_by_key(|f| f.range.start);
+    cx.out
+}
+
+/// Tous les fichiers à la fois, sur tous les cœurs : chaque fichier est lu, analysé et
+/// vérifié par un fil de rayon.
+pub fn check_all<P: AsRef<std::path::Path> + Sync>(files: &[P], look: &dyn Lookup) -> Vec<(usize, Vec<Finding>)> {
+    files
+        .par_iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let text = std::fs::read_to_string(p.as_ref()).ok()?;
+            if text.len() > 3 << 20 {
+                return None;
+            }
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&crate::syntax::php_language()).ok()?;
+            let tree = parser.parse(&text, None)?;
+            let found = check(tree.root_node(), text.as_bytes(), look);
+            Some((i, found))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Mem {
+        d: Decls,
+    }
+
+    impl Lookup for Mem {
+        fn functions(&self, k: &str) -> Vec<&FnInfo> {
+            self.d.functions.iter().filter(|f| key(&f.name) == k).collect()
+        }
+        fn classes(&self, k: &str) -> Vec<&ClassInfo> {
+            self.d.classes.iter().filter(|c| key(&c.name) == k).collect()
+        }
+        fn in_vendor(&self, k: &str) -> bool {
+            k == "tcpdf"
+        }
+    }
+
+    fn run(code: &str) -> Vec<(&'static str, String)> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::syntax::php_language()).unwrap();
+        let tree = parser.parse(code, None).unwrap();
+        let look = Mem { d: declarations(tree.root_node(), code.as_bytes()) };
+        check(tree.root_node(), code.as_bytes(), &look).into_iter().map(|f| (f.code, code[f.range].to_string())).collect()
+    }
+
+    fn codes(code: &str) -> Vec<&'static str> {
+        run(code).into_iter().map(|(c, _)| c).collect()
+    }
+
+    #[test]
+    fn arity_of_calls() {
+        let src = "<?php
+function two($a, $b, $c = 1) {}
+function any() { return func_get_args(); }
+two(1); two(1, 2); two(1, 2, 3, 4); two(...$x); any(1, 2, 3);
+two(1, c: 3); two(a: 1, b: 2); two(1, 2, d: 4);
+strlen(); strlen('a', 'b'); str_replace('a', 'b', 'c');
+class K { function __construct(int $x) {} static function s($a) {} function i() {} }
+new K(); new K(1); K::s(); K::s(1);
+";
+        let r = run(src);
+        let c: Vec<_> = r.iter().map(|(c, t)| format!("{c}:{t}")).collect();
+        assert_eq!(c, vec![
+            "too-few-args:two",
+            "too-many-args:(1, 2, 3, 4)",
+            "too-few-args:two",
+            "named-arg-unknown:d",
+            "too-few-args:strlen",
+            "too-many-args:('a', 'b')",
+            "too-few-args:K",
+            "too-few-args:s",
+        ], "{r:?}");
+    }
+
+    #[test]
+    fn unknown_names_and_fatal_errors() {
+        let src = "<?php
+use Vendor\\Thing;
+abstract class Base { abstract function run(); function inst() {} private static function hidden() {} const A = 1; }
+class Child extends Base { function run() {} function go() { parent::inst(); $this->inst(); $this->nope(); self::A; self::B; } }
+class Missing extends Base {}
+interface I { function m(); }
+class Impl implements I { function m() {} }
+class Magic { function __call($n, $a) {} function x() { $this->whatever(); } }
+nofunc(); if (function_exists('maybe')) { maybe(); }
+new Base(); new Unknown(); new Thing(); new TCPDF(); new DateTime(); new I();
+Base::inst(); Base::hidden(); Base::A; Base::Z; Base::class; Ghost::x();
+";
+        let r: Vec<String> = run(src).iter().map(|(c, t)| format!("{c}:{t}")).collect();
+        assert_eq!(r, vec![
+            "unknown-method:nope",
+            "unknown-constant:B",
+            "abstract-missing:Missing",
+            "unknown-function:nofunc",
+            "instantiate-abstract:Base",
+            "unknown-class:Unknown",
+            "instantiate-abstract:I",
+            "static-call-instance:inst",
+            "private-access:hidden",
+            "unknown-constant:Z",
+            "unknown-class:Ghost",
+        ]);
+    }
+
+    #[test]
+    fn small_mistakes() {
+        let src = "<?php
+if ($a = 1) {} if ($row = db::row()) {} while ($x = 'a') {}
+$t = ['a' => 1, 'b' => 2, 'a' => 3, 1 => 'x', '1' => 'y', 'c'];
+switch ($v) { case 'x': break; case 'y': break; case 'x': break; }
+$a == $a; $a == $b; $o->p === $o->p; f() == f();
+function opt($a = 1, $b) {}
+";
+        let c = codes(src);
+        assert_eq!(c.iter().filter(|c| **c == "assign-in-condition").count(), 2, "{c:?}");
+        assert_eq!(c.iter().filter(|c| **c == "duplicate-key").count(), 2, "{c:?}");
+        assert_eq!(c.iter().filter(|c| **c == "duplicate-case").count(), 1, "{c:?}");
+        assert_eq!(c.iter().filter(|c| **c == "self-compare").count(), 2, "{c:?}");
+        assert_eq!(c.iter().filter(|c| **c == "optional-before-required").count(), 1, "{c:?}");
+    }
+}

@@ -1,0 +1,3974 @@
+#classes
+InternalIterator
+Exception
+ErrorException
+Error
+CompileError
+ParseError
+TypeError
+ArgumentCountError
+ValueError
+ArithmeticError
+DivisionByZeroError
+UnhandledMatchError
+RequestParseBodyException
+Closure
+Generator
+ClosedGeneratorException
+WeakReference
+WeakMap
+Attribute
+ReturnTypeWillChange
+AllowDynamicProperties
+SensitiveParameter
+SensitiveParameterValue
+Override
+Deprecated
+NoDiscard
+DelayedTargetValidation
+Fiber
+FiberError
+stdClass
+DateTime
+DateTimeImmutable
+DateTimeZone
+DateInterval
+DatePeriod
+DateError
+DateObjectError
+DateRangeError
+DateException
+DateInvalidTimeZoneException
+DateInvalidOperationException
+DateMalformedStringException
+DateMalformedIntervalStringException
+DateMalformedPeriodStringException
+Uri\Rfc3986\Uri
+Uri\WhatWg\Url
+Uri\UriComparisonMode
+Uri\UriException
+Uri\UriError
+Uri\InvalidUriException
+Uri\WhatWg\InvalidUrlException
+Uri\WhatWg\UrlValidationError
+Uri\WhatWg\UrlValidationErrorType
+InflateContext
+DeflateContext
+JsonException
+LogicException
+BadFunctionCallException
+BadMethodCallException
+DomainException
+InvalidArgumentException
+LengthException
+OutOfRangeException
+RuntimeException
+OutOfBoundsException
+OverflowException
+RangeException
+UnderflowException
+UnexpectedValueException
+RecursiveIteratorIterator
+IteratorIterator
+FilterIterator
+RecursiveFilterIterator
+CallbackFilterIterator
+RecursiveCallbackFilterIterator
+ParentIterator
+LimitIterator
+CachingIterator
+RecursiveCachingIterator
+NoRewindIterator
+AppendIterator
+InfiniteIterator
+RegexIterator
+RecursiveRegexIterator
+EmptyIterator
+RecursiveTreeIterator
+ArrayObject
+ArrayIterator
+RecursiveArrayIterator
+SplFileInfo
+DirectoryIterator
+FilesystemIterator
+RecursiveDirectoryIterator
+GlobIterator
+SplFileObject
+SplTempFileObject
+SplDoublyLinkedList
+SplQueue
+SplStack
+SplHeap
+SplMinHeap
+SplMaxHeap
+SplPriorityQueue
+SplFixedArray
+SplObjectStorage
+MultipleIterator
+finfo
+Filter\FilterException
+Filter\FilterFailedException
+HashContext
+SessionHandler
+Pcntl\QosClass
+__PHP_Incomplete_Class
+AssertionError
+RoundingMode
+php_user_filter
+StreamBucket
+Directory
+LibXMLError
+PDOException
+PDO
+PDOStatement
+PDORow
+OpenSSLCertificate
+OpenSSLCertificateSigningRequest
+OpenSSLAsymmetricKey
+Random\RandomError
+Random\BrokenRandomEngineError
+Random\RandomException
+Random\Engine\Mt19937
+Random\Engine\PcgOneseq128XslRr64
+Random\Engine\Xoshiro256StarStar
+Random\Engine\Secure
+Random\Randomizer
+Random\IntervalBoundary
+ReflectionException
+Reflection
+ReflectionFunctionAbstract
+ReflectionFunction
+ReflectionGenerator
+ReflectionParameter
+ReflectionType
+ReflectionNamedType
+ReflectionUnionType
+ReflectionIntersectionType
+ReflectionMethod
+ReflectionClass
+ReflectionObject
+ReflectionProperty
+ReflectionClassConstant
+ReflectionExtension
+ReflectionZendExtension
+ReflectionReference
+ReflectionAttribute
+ReflectionEnum
+ReflectionEnumUnitCase
+ReflectionEnumBackedCase
+ReflectionFiber
+ReflectionConstant
+PropertyHookType
+Dom\AdjacentPosition
+DOMException
+dom\domexception
+DOMImplementation
+Dom\Implementation
+DOMNode
+Dom\Node
+DOMNameSpaceNode
+Dom\NamespaceInfo
+DOMDocumentFragment
+Dom\DocumentFragment
+Dom\Document
+DOMDocument
+Dom\HTMLDocument
+Dom\XMLDocument
+DOMNodeList
+Dom\NodeList
+DOMNamedNodeMap
+Dom\NamedNodeMap
+Dom\DtdNamedNodeMap
+Dom\HTMLCollection
+DOMCharacterData
+Dom\CharacterData
+DOMAttr
+Dom\Attr
+DOMElement
+Dom\Element
+Dom\HTMLElement
+DOMText
+Dom\Text
+DOMComment
+Dom\Comment
+DOMCdataSection
+Dom\CDATASection
+DOMDocumentType
+Dom\DocumentType
+DOMNotation
+Dom\Notation
+DOMEntity
+Dom\Entity
+DOMEntityReference
+Dom\EntityReference
+DOMProcessingInstruction
+Dom\ProcessingInstruction
+DOMXPath
+Dom\XPath
+Dom\TokenList
+SimpleXMLElement
+SimpleXMLIterator
+PhpToken
+PharException
+Phar
+PharData
+PharFileInfo
+XMLParser
+XMLReader
+XMLWriter
+CurlHandle
+CurlMultiHandle
+CurlShareHandle
+CurlSharePersistentHandle
+CURLFile
+CURLStringFile
+GMP
+Collator
+NumberFormatter
+IntlListFormatter
+Normalizer
+Locale
+MessageFormatter
+IntlDateFormatter
+IntlDatePatternGenerator
+ResourceBundle
+Transliterator
+IntlTimeZone
+IntlCalendar
+IntlGregorianCalendar
+Spoofchecker
+IntlException
+IntlIterator
+IntlBreakIterator
+IntlRuleBasedBreakIterator
+IntlCodePointBreakIterator
+IntlPartsIterator
+UConverter
+IntlChar
+mysqli_sql_exception
+mysqli_driver
+mysqli
+mysqli_warning
+mysqli_result
+mysqli_stmt
+ZipArchive
+Traversable
+IteratorAggregate
+Iterator
+Serializable
+ArrayAccess
+Countable
+Stringable
+Throwable
+UnitEnum
+BackedEnum
+DateTimeInterface
+JsonSerializable
+RecursiveIterator
+OuterIterator
+SeekableIterator
+SplObserver
+SplSubject
+SessionHandlerInterface
+SessionIdInterface
+SessionUpdateTimestampHandlerInterface
+Random\Engine
+Random\CryptoSafeEngine
+Reflector
+DOMParentNode
+Dom\ParentNode
+DOMChildNode
+Dom\ChildNode
+#functions
+clone 1 2 object,withProperties
+exit 0 1 status
+die 0 1 status
+zend_version 0 0 
+func_num_args 0 0 
+func_get_arg 1 1 position
+func_get_args 0 0 
+strlen 1 1 string
+strcmp 2 2 string1,string2
+strncmp 3 3 string1,string2,length
+strcasecmp 2 2 string1,string2
+strncasecmp 3 3 string1,string2,length
+error_reporting 0 1 error_level
+define 2 3 constant_name,value,case_insensitive
+defined 1 1 constant_name
+get_class 0 1 object
+get_called_class 0 0 
+get_parent_class 0 1 object_or_class
+is_subclass_of 2 3 object_or_class,class,allow_string
+is_a 2 3 object_or_class,class,allow_string
+get_class_vars 1 1 class
+get_object_vars 1 1 object
+get_mangled_object_vars 1 1 object
+get_class_methods 1 1 object_or_class
+method_exists 2 2 object_or_class,method
+property_exists 2 2 object_or_class,property
+class_exists 1 2 class,autoload
+interface_exists 1 2 interface,autoload
+trait_exists 1 2 trait,autoload
+enum_exists 1 2 enum,autoload
+function_exists 1 1 function
+class_alias 2 3 class,alias,autoload
+get_included_files 0 0 
+get_required_files 0 0 
+trigger_error 1 2 message,error_level
+user_error 1 2 message,error_level
+set_error_handler 1 2 callback,error_levels
+restore_error_handler 0 0 
+get_error_handler 0 0 
+set_exception_handler 1 1 callback
+restore_exception_handler 0 0 
+get_exception_handler 0 0 
+get_declared_classes 0 0 
+get_declared_traits 0 0 
+get_declared_interfaces 0 0 
+get_defined_functions 0 1 exclude_disabled
+get_defined_vars 0 0 
+get_resource_type 1 1 resource
+get_resource_id 1 1 resource
+get_resources 0 1 type
+get_loaded_extensions 0 1 zend_extensions
+get_defined_constants 0 1 categorize
+debug_backtrace 0 2 options,limit
+debug_print_backtrace 0 2 options,limit
+extension_loaded 1 1 extension
+get_extension_funcs 1 1 extension
+gc_mem_caches 0 0 
+gc_collect_cycles 0 0 
+gc_enabled 0 0 
+gc_enable 0 0 
+gc_disable 0 0 
+gc_status 0 0 
+strtotime 1 2 datetime,baseTimestamp
+date 1 2 format,timestamp
+idate 1 2 format,timestamp
+gmdate 1 2 format,timestamp
+mktime 1 6 hour,minute,second,month,day,year
+gmmktime 1 6 hour,minute,second,month,day,year
+checkdate 3 3 month,day,year
+strftime 1 2 format,timestamp
+gmstrftime 1 2 format,timestamp
+time 0 0 
+localtime 0 2 timestamp,associative
+getdate 0 1 timestamp
+date_create 0 2 datetime,timezone
+date_create_immutable 0 2 datetime,timezone
+date_create_from_format 2 3 format,datetime,timezone
+date_create_immutable_from_format 2 3 format,datetime,timezone
+date_parse 1 1 datetime
+date_parse_from_format 2 2 format,datetime
+date_get_last_errors 0 0 
+date_format 2 2 object,format
+date_modify 2 2 object,modifier
+date_add 2 2 object,interval
+date_sub 2 2 object,interval
+date_timezone_get 1 1 object
+date_timezone_set 2 2 object,timezone
+date_offset_get 1 1 object
+date_diff 2 3 baseObject,targetObject,absolute
+date_time_set 3 5 object,hour,minute,second,microsecond
+date_date_set 4 4 object,year,month,day
+date_isodate_set 3 4 object,year,week,dayOfWeek
+date_timestamp_set 2 2 object,timestamp
+date_timestamp_get 1 1 object
+timezone_open 1 1 timezone
+timezone_name_get 1 1 object
+timezone_name_from_abbr 1 3 abbr,utcOffset,isDST
+timezone_offset_get 2 2 object,datetime
+timezone_transitions_get 1 3 object,timestampBegin,timestampEnd
+timezone_location_get 1 1 object
+timezone_identifiers_list 0 2 timezoneGroup,countryCode
+timezone_abbreviations_list 0 0 
+timezone_version_get 0 0 
+date_interval_create_from_date_string 1 1 datetime
+date_interval_format 2 2 object,format
+date_default_timezone_set 1 1 timezoneId
+date_default_timezone_get 0 0 
+date_sunrise 1 6 timestamp,returnFormat,latitude,longitude,zenith,utcOffset
+date_sunset 1 6 timestamp,returnFormat,latitude,longitude,zenith,utcOffset
+date_sun_info 3 3 timestamp,latitude,longitude
+libxml_set_streams_context 1 1 context
+libxml_use_internal_errors 0 1 use_errors
+libxml_get_last_error 0 0 
+libxml_get_errors 0 0 
+libxml_clear_errors 0 0 
+libxml_disable_entity_loader 0 1 disable
+libxml_set_external_entity_loader 1 1 resolver_function
+libxml_get_external_entity_loader 0 0 
+openssl_x509_export_to_file 2 3 certificate,output_filename,no_text
+openssl_x509_export 2 3 certificate,output,no_text
+openssl_x509_fingerprint 1 3 certificate,digest_algo,binary
+openssl_x509_check_private_key 2 2 certificate,private_key
+openssl_x509_verify 2 2 certificate,public_key
+openssl_x509_parse 1 2 certificate,short_names
+openssl_x509_checkpurpose 2 4 certificate,purpose,ca_info,untrusted_certificates_file
+openssl_x509_read 1 1 certificate
+openssl_x509_free 1 1 certificate
+openssl_pkcs12_export_to_file 4 5 certificate,output_filename,private_key,passphrase,options
+openssl_pkcs12_export 4 5 certificate,output,private_key,passphrase,options
+openssl_pkcs12_read 3 3 pkcs12,certificates,passphrase
+openssl_csr_export_to_file 2 3 csr,output_filename,no_text
+openssl_csr_export 2 3 csr,output,no_text
+openssl_csr_sign 4 7 csr,ca_certificate,private_key,days,options,serial,serial_hex
+openssl_csr_new 2 4 distinguished_names,private_key,options,extra_attributes
+openssl_csr_get_subject 1 2 csr,short_names
+openssl_csr_get_public_key 1 2 csr,short_names
+openssl_pkey_new 0 1 options
+openssl_pkey_export_to_file 2 4 key,output_filename,passphrase,options
+openssl_pkey_export 2 4 key,output,passphrase,options
+openssl_pkey_get_public 1 1 public_key
+openssl_get_publickey 1 1 public_key
+openssl_pkey_free 1 1 key
+openssl_free_key 1 1 key
+openssl_pkey_get_private 1 2 private_key,passphrase
+openssl_get_privatekey 1 2 private_key,passphrase
+openssl_pkey_get_details 1 1 key
+openssl_pbkdf2 4 5 password,salt,key_length,iterations,digest_algo
+openssl_pkcs7_verify 2 7 input_filename,flags,signers_certificates_filename,ca_info,untrusted_certificates_filename,content,output_filename
+openssl_pkcs7_encrypt 4 6 input_filename,output_filename,certificate,headers,flags,cipher_algo
+openssl_pkcs7_sign 5 7 input_filename,output_filename,certificate,private_key,headers,flags,untrusted_certificates_filename
+openssl_pkcs7_decrypt 3 4 input_filename,output_filename,certificate,private_key
+openssl_pkcs7_read 2 2 data,certificates
+openssl_cms_verify 1 9 input_filename,flags,certificates,ca_info,untrusted_certificates_filename,content,pk7,sigfile,encoding
+openssl_cms_encrypt 4 7 input_filename,output_filename,certificate,headers,flags,encoding,cipher_algo
+openssl_cms_sign 5 8 input_filename,output_filename,certificate,private_key,headers,flags,encoding,untrusted_certificates_filename
+openssl_cms_decrypt 3 5 input_filename,output_filename,certificate,private_key,encoding
+openssl_cms_read 2 2 input_filename,certificates
+openssl_private_encrypt 3 4 data,encrypted_data,private_key,padding
+openssl_private_decrypt 3 5 data,decrypted_data,private_key,padding,digest_algo
+openssl_public_encrypt 3 5 data,encrypted_data,public_key,padding,digest_algo
+openssl_public_decrypt 3 4 data,decrypted_data,public_key,padding
+openssl_error_string 0 0 
+openssl_sign 3 5 data,signature,private_key,algorithm,padding
+openssl_verify 3 5 data,signature,public_key,algorithm,padding
+openssl_seal 5 6 data,sealed_data,encrypted_keys,public_key,cipher_algo,iv
+openssl_open 5 6 data,output,encrypted_key,private_key,cipher_algo,iv
+openssl_get_md_methods 0 1 aliases
+openssl_get_cipher_methods 0 1 aliases
+openssl_get_curve_names 0 0 
+openssl_digest 2 3 data,digest_algo,binary
+openssl_encrypt 3 8 data,cipher_algo,passphrase,options,iv,tag,aad,tag_length
+openssl_decrypt 3 7 data,cipher_algo,passphrase,options,iv,tag,aad
+openssl_cipher_iv_length 1 1 cipher_algo
+openssl_cipher_key_length 1 1 cipher_algo
+openssl_dh_compute_key 2 2 public_key,private_key
+openssl_pkey_derive 2 3 public_key,private_key,key_length
+openssl_random_pseudo_bytes 1 2 length,strong_result
+openssl_spki_new 2 3 private_key,challenge,digest_algo
+openssl_spki_verify 1 1 spki
+openssl_spki_export 1 1 spki
+openssl_spki_export_challenge 1 1 spki
+openssl_get_cert_locations 0 0 
+openssl_password_hash 2 3 algo,password,options
+openssl_password_verify 3 3 algo,password,hash
+preg_match 2 5 pattern,subject,matches,flags,offset
+preg_match_all 2 5 pattern,subject,matches,flags,offset
+preg_replace 3 5 pattern,replacement,subject,limit,count
+preg_filter 3 5 pattern,replacement,subject,limit,count
+preg_replace_callback 3 6 pattern,callback,subject,limit,count,flags
+preg_replace_callback_array 2 5 pattern,subject,limit,count,flags
+preg_split 2 4 pattern,subject,limit,flags
+preg_quote 1 2 str,delimiter
+preg_grep 2 3 pattern,array,flags
+preg_last_error 0 0 
+preg_last_error_msg 0 0 
+ob_gzhandler 2 2 data,flags
+zlib_get_coding_type 0 0 
+gzfile 1 2 filename,use_include_path
+gzopen 2 3 filename,mode,use_include_path
+readgzfile 1 2 filename,use_include_path
+zlib_encode 2 3 data,encoding,level
+zlib_decode 1 2 data,max_length
+gzdeflate 1 3 data,level,encoding
+gzencode 1 3 data,level,encoding
+gzcompress 1 3 data,level,encoding
+gzinflate 1 2 data,max_length
+gzdecode 1 2 data,max_length
+gzuncompress 1 2 data,max_length
+gzwrite 2 3 stream,data,length
+gzputs 2 3 stream,data,length
+gzrewind 1 1 stream
+gzclose 1 1 stream
+gzeof 1 1 stream
+gzgetc 1 1 stream
+gzpassthru 1 1 stream
+gzseek 2 3 stream,offset,whence
+gztell 1 1 stream
+gzread 2 2 stream,length
+gzgets 1 2 stream,length
+deflate_init 1 2 encoding,options
+deflate_add 2 3 context,data,flush_mode
+inflate_init 1 2 encoding,options
+inflate_add 2 3 context,data,flush_mode
+inflate_get_status 1 1 context
+inflate_get_read_len 1 1 context
+ctype_alnum 1 1 text
+ctype_alpha 1 1 text
+ctype_cntrl 1 1 text
+ctype_digit 1 1 text
+ctype_lower 1 1 text
+ctype_graph 1 1 text
+ctype_print 1 1 text
+ctype_punct 1 1 text
+ctype_space 1 1 text
+ctype_upper 1 1 text
+ctype_xdigit 1 1 text
+dom_import_simplexml 1 1 node
+dom\import_simplexml 1 1 node
+finfo_open 0 2 flags,magic_database
+finfo_close 1 1 finfo
+finfo_set_flags 2 2 finfo,flags
+finfo_file 2 4 finfo,filename,flags,context
+finfo_buffer 2 4 finfo,string,flags,context
+mime_content_type 1 1 filename
+filter_has_var 2 2 input_type,var_name
+filter_input 2 4 type,var_name,filter,options
+filter_var 1 3 value,filter,options
+filter_input_array 1 3 type,options,add_empty
+filter_var_array 1 3 array,options,add_empty
+filter_list 0 0 
+filter_id 1 1 name
+hash 2 4 algo,data,binary,options
+hash_file 2 4 algo,filename,binary,options
+hash_hmac 3 4 algo,data,key,binary
+hash_hmac_file 3 4 algo,filename,key,binary
+hash_init 1 4 algo,flags,key,options
+hash_update 2 2 context,data
+hash_update_stream 2 3 context,stream,length
+hash_update_file 2 3 context,filename,stream_context
+hash_final 1 2 context,binary
+hash_copy 1 1 context
+hash_algos 0 0 
+hash_hmac_algos 0 0 
+hash_pbkdf2 4 7 algo,password,salt,iterations,length,binary,options
+hash_equals 2 2 known_string,user_string
+hash_hkdf 2 5 algo,key,length,info,salt
+mhash_get_block_size 1 1 algo
+mhash_get_hash_name 1 1 algo
+mhash_keygen_s2k 4 4 algo,password,salt,length
+mhash_count 0 0 
+mhash 2 3 algo,data,key
+json_encode 1 3 value,flags,depth
+json_decode 1 4 json,associative,depth,flags
+json_validate 1 3 json,depth,flags
+json_last_error 0 0 
+json_last_error_msg 0 0 
+mb_language 0 1 language
+mb_internal_encoding 0 1 encoding
+mb_http_input 0 1 type
+mb_http_output 0 1 encoding
+mb_detect_order 0 1 encoding
+mb_substitute_character 0 1 substitute_character
+mb_preferred_mime_name 1 1 encoding
+mb_parse_str 2 2 string,result
+mb_output_handler 2 2 string,status
+mb_str_split 1 3 string,length,encoding
+mb_strlen 1 2 string,encoding
+mb_strpos 2 4 haystack,needle,offset,encoding
+mb_strrpos 2 4 haystack,needle,offset,encoding
+mb_stripos 2 4 haystack,needle,offset,encoding
+mb_strripos 2 4 haystack,needle,offset,encoding
+mb_strstr 2 4 haystack,needle,before_needle,encoding
+mb_strrchr 2 4 haystack,needle,before_needle,encoding
+mb_stristr 2 4 haystack,needle,before_needle,encoding
+mb_strrichr 2 4 haystack,needle,before_needle,encoding
+mb_substr_count 2 3 haystack,needle,encoding
+mb_substr 2 4 string,start,length,encoding
+mb_strcut 2 4 string,start,length,encoding
+mb_strwidth 1 2 string,encoding
+mb_strimwidth 3 5 string,start,width,trim_marker,encoding
+mb_convert_encoding 2 3 string,to_encoding,from_encoding
+mb_convert_case 2 3 string,mode,encoding
+mb_strtoupper 1 2 string,encoding
+mb_strtolower 1 2 string,encoding
+mb_ucfirst 1 2 string,encoding
+mb_lcfirst 1 2 string,encoding
+mb_trim 1 3 string,characters,encoding
+mb_ltrim 1 3 string,characters,encoding
+mb_rtrim 1 3 string,characters,encoding
+mb_detect_encoding 1 3 string,encodings,strict
+mb_list_encodings 0 0 
+mb_encoding_aliases 1 1 encoding
+mb_encode_mimeheader 1 5 string,charset,transfer_encoding,newline,indent
+mb_decode_mimeheader 1 1 string
+mb_convert_kana 1 3 string,mode,encoding
+mb_convert_variables 3 * to_encoding,from_encoding,var,vars
+mb_encode_numericentity 2 4 string,map,encoding,hex
+mb_decode_numericentity 2 3 string,map,encoding
+mb_send_mail 3 5 to,subject,message,additional_headers,additional_params
+mb_get_info 0 1 type
+mb_check_encoding 0 2 value,encoding
+mb_scrub 1 2 string,encoding
+mb_ord 1 2 string,encoding
+mb_chr 1 2 codepoint,encoding
+mb_str_pad 2 5 string,length,pad_string,pad_type,encoding
+mb_regex_encoding 0 1 encoding
+mb_ereg 2 3 pattern,string,matches
+mb_eregi 2 3 pattern,string,matches
+mb_ereg_replace 3 4 pattern,replacement,string,options
+mb_eregi_replace 3 4 pattern,replacement,string,options
+mb_ereg_replace_callback 3 4 pattern,callback,string,options
+mb_split 2 3 pattern,string,limit
+mb_ereg_match 2 3 pattern,string,options
+mb_ereg_search 0 2 pattern,options
+mb_ereg_search_pos 0 2 pattern,options
+mb_ereg_search_regs 0 2 pattern,options
+mb_ereg_search_init 1 3 string,pattern,options
+mb_ereg_search_getregs 0 0 
+mb_ereg_search_getpos 0 0 
+mb_ereg_search_setpos 1 1 offset
+mb_regex_set_options 0 1 options
+opcache_reset 0 0 
+opcache_get_status 0 1 include_scripts
+opcache_compile_file 1 1 filename
+opcache_invalidate 1 2 filename,force
+opcache_jit_blacklist 1 1 closure
+opcache_get_configuration 0 0 
+opcache_is_script_cached 1 1 filename
+opcache_is_script_cached_in_file_cache 1 1 filename
+pcntl_fork 0 0 
+pcntl_waitpid 2 4 process_id,status,flags,resource_usage
+pcntl_waitid 0 5 idtype,id,info,flags,resource_usage
+pcntl_wait 1 3 status,flags,resource_usage
+pcntl_signal 2 3 signal,handler,restart_syscalls
+pcntl_signal_get_handler 1 1 signal
+pcntl_signal_dispatch 0 0 
+pcntl_sigprocmask 2 3 mode,signals,old_signals
+pcntl_sigwaitinfo 1 2 signals,info
+pcntl_sigtimedwait 1 4 signals,info,seconds,nanoseconds
+pcntl_wifexited 1 1 status
+pcntl_wifstopped 1 1 status
+pcntl_wifcontinued 1 1 status
+pcntl_wifsignaled 1 1 status
+pcntl_wexitstatus 1 1 status
+pcntl_wtermsig 1 1 status
+pcntl_wstopsig 1 1 status
+pcntl_exec 1 3 path,args,env_vars
+pcntl_alarm 1 1 seconds
+pcntl_get_last_error 0 0 
+pcntl_errno 0 0 
+pcntl_getpriority 0 2 process_id,mode
+pcntl_setpriority 1 3 priority,process_id,mode
+pcntl_strerror 1 1 error_code
+pcntl_async_signals 0 1 enable
+pcntl_unshare 1 1 flags
+pcntl_getcpuaffinity 0 1 process_id
+pcntl_setcpuaffinity 0 2 process_id,cpu_ids
+pcntl_getcpu 0 0 
+set_time_limit 1 1 seconds
+header_register_callback 1 1 callback
+ob_start 0 3 callback,chunk_size,flags
+ob_flush 0 0 
+ob_clean 0 0 
+ob_end_flush 0 0 
+ob_end_clean 0 0 
+ob_get_flush 0 0 
+ob_get_clean 0 0 
+ob_get_contents 0 0 
+ob_get_level 0 0 
+ob_get_length 0 0 
+ob_list_handlers 0 0 
+ob_get_status 0 1 full_status
+ob_implicit_flush 0 1 enable
+output_reset_rewrite_vars 0 0 
+output_add_rewrite_var 2 2 name,value
+stream_wrapper_register 2 3 protocol,class,flags
+stream_register_wrapper 2 3 protocol,class,flags
+stream_wrapper_unregister 1 1 protocol
+stream_wrapper_restore 1 1 protocol
+array_push 1 * array,values
+krsort 1 2 array,flags
+ksort 1 2 array,flags
+count 1 2 value,mode
+sizeof 1 2 value,mode
+natsort 1 1 array
+natcasesort 1 1 array
+asort 1 2 array,flags
+arsort 1 2 array,flags
+sort 1 2 array,flags
+rsort 1 2 array,flags
+usort 2 2 array,callback
+uasort 2 2 array,callback
+uksort 2 2 array,callback
+end 1 1 array
+prev 1 1 array
+next 1 1 array
+reset 1 1 array
+current 1 1 array
+pos 1 1 array
+key 1 1 array
+min 1 * value,values
+max 1 * value,values
+array_walk 2 3 array,callback,arg
+array_walk_recursive 2 3 array,callback,arg
+in_array 2 3 needle,haystack,strict
+array_search 2 3 needle,haystack,strict
+extract 1 3 array,flags,prefix
+compact 1 * var_name,var_names
+array_fill 3 3 start_index,count,value
+array_fill_keys 2 2 keys,value
+range 2 3 start,end,step
+shuffle 1 1 array
+array_pop 1 1 array
+array_shift 1 1 array
+array_unshift 1 * array,values
+array_splice 2 4 array,offset,length,replacement
+array_slice 2 4 array,offset,length,preserve_keys
+array_merge 0 * arrays
+array_merge_recursive 0 * arrays
+array_replace 1 * array,replacements
+array_replace_recursive 1 * array,replacements
+array_keys 1 3 array,filter_value,strict
+array_key_first 1 1 array
+array_key_last 1 1 array
+array_first 1 1 array
+array_last 1 1 array
+array_values 1 1 array
+array_count_values 1 1 array
+array_column 2 3 array,column_key,index_key
+array_reverse 1 2 array,preserve_keys
+array_pad 3 3 array,length,value
+array_flip 1 1 array
+array_change_key_case 1 2 array,case
+array_unique 1 2 array,flags
+array_intersect_key 1 * array,arrays
+array_intersect_ukey 1 * array,rest
+array_intersect 1 * array,arrays
+array_uintersect 1 * array,rest
+array_intersect_assoc 1 * array,arrays
+array_uintersect_assoc 1 * array,rest
+array_intersect_uassoc 1 * array,rest
+array_uintersect_uassoc 1 * array,rest
+array_diff_key 1 * array,arrays
+array_diff_ukey 1 * array,rest
+array_diff 1 * array,arrays
+array_udiff 1 * array,rest
+array_diff_assoc 1 * array,arrays
+array_diff_uassoc 1 * array,rest
+array_udiff_assoc 1 * array,rest
+array_udiff_uassoc 1 * array,rest
+array_multisort 1 * array,rest
+array_rand 1 2 array,num
+array_sum 1 1 array
+array_product 1 1 array
+array_reduce 2 3 array,callback,initial
+array_filter 1 3 array,callback,mode
+array_find 2 2 array,callback
+array_find_key 2 2 array,callback
+array_any 2 2 array,callback
+array_all 2 2 array,callback
+array_map 2 * callback,array,arrays
+array_key_exists 2 2 key,array
+key_exists 2 2 key,array
+array_chunk 2 3 array,length,preserve_keys
+array_combine 2 2 keys,values
+array_is_list 1 1 array
+base64_encode 1 1 string
+base64_decode 1 2 string,strict
+constant 1 1 name
+ip2long 1 1 ip
+long2ip 1 1 ip
+getenv 0 2 name,local_only
+putenv 1 1 assignment
+getopt 1 3 short_options,long_options,rest_index
+flush 0 0 
+sleep 1 1 seconds
+usleep 1 1 microseconds
+time_nanosleep 2 2 seconds,nanoseconds
+time_sleep_until 1 1 timestamp
+get_current_user 0 0 
+get_cfg_var 1 1 option
+error_log 1 4 message,message_type,destination,additional_headers
+error_get_last 0 0 
+error_clear_last 0 0 
+call_user_func 1 * callback,args
+call_user_func_array 2 2 callback,args
+forward_static_call 1 * callback,args
+forward_static_call_array 2 2 callback,args
+register_shutdown_function 1 * callback,args
+highlight_file 1 2 filename,return
+show_source 1 2 filename,return
+php_strip_whitespace 1 1 filename
+highlight_string 1 2 string,return
+ini_get 1 1 option
+ini_get_all 0 2 extension,details
+ini_set 2 2 option,value
+ini_alter 2 2 option,value
+ini_restore 1 1 option
+ini_parse_quantity 1 1 shorthand
+set_include_path 1 1 include_path
+get_include_path 0 0 
+print_r 1 2 value,return
+connection_aborted 0 0 
+connection_status 0 0 
+ignore_user_abort 0 1 enable
+getservbyname 2 2 service,protocol
+getservbyport 2 2 port,protocol
+getprotobyname 1 1 protocol
+getprotobynumber 1 1 protocol
+register_tick_function 1 * callback,args
+unregister_tick_function 1 1 callback
+is_uploaded_file 1 1 filename
+move_uploaded_file 2 2 from,to
+parse_ini_file 1 3 filename,process_sections,scanner_mode
+parse_ini_string 1 3 ini_string,process_sections,scanner_mode
+sys_getloadavg 0 0 
+get_browser 0 2 user_agent,return_array
+crc32 1 1 string
+crypt 2 2 string,salt
+strptime 2 2 timestamp,format
+gethostname 0 0 
+gethostbyaddr 1 1 ip
+gethostbyname 1 1 hostname
+gethostbynamel 1 1 hostname
+dns_check_record 1 2 hostname,type
+checkdnsrr 1 2 hostname,type
+dns_get_record 1 5 hostname,type,authoritative_name_servers,additional_records,raw
+dns_get_mx 2 3 hostname,hosts,weights
+getmxrr 2 3 hostname,hosts,weights
+net_get_interfaces 0 0 
+ftok 2 2 filename,project_id
+hrtime 0 1 as_number
+md5 1 2 string,binary
+md5_file 1 2 filename,binary
+getmyuid 0 0 
+getmygid 0 0 
+getmypid 0 0 
+getmyinode 0 0 
+getlastmod 0 0 
+sha1 1 2 string,binary
+sha1_file 1 2 filename,binary
+openlog 3 3 prefix,flags,facility
+closelog 0 0 
+syslog 2 2 priority,message
+inet_ntop 1 1 ip
+inet_pton 1 1 ip
+metaphone 1 2 string,max_phonemes
+header 1 3 header,replace,response_code
+header_remove 0 1 name
+setrawcookie 1 7 name,value,expires_or_options,path,domain,secure,httponly
+setcookie 1 7 name,value,expires_or_options,path,domain,secure,httponly
+http_response_code 0 1 response_code
+headers_sent 0 2 filename,line
+headers_list 0 0 
+htmlspecialchars 1 4 string,flags,encoding,double_encode
+htmlspecialchars_decode 1 2 string,flags
+html_entity_decode 1 3 string,flags,encoding
+htmlentities 1 4 string,flags,encoding,double_encode
+get_html_translation_table 0 3 table,flags,encoding
+assert 1 2 assertion,description
+assert_options 1 2 option,value
+bin2hex 1 1 string
+hex2bin 1 1 string
+strspn 2 4 string,characters,offset,length
+strcspn 2 4 string,characters,offset,length
+nl_langinfo 1 1 item
+strcoll 2 2 string1,string2
+trim 1 2 string,characters
+rtrim 1 2 string,characters
+chop 1 2 string,characters
+ltrim 1 2 string,characters
+wordwrap 1 4 string,width,break,cut_long_words
+explode 2 3 separator,string,limit
+implode 1 2 separator,array
+join 1 2 separator,array
+strtok 1 2 string,token
+strtoupper 1 1 string
+strtolower 1 1 string
+str_increment 1 1 string
+str_decrement 1 1 string
+basename 1 2 path,suffix
+dirname 1 2 path,levels
+pathinfo 1 2 path,flags
+stristr 2 3 haystack,needle,before_needle
+strstr 2 3 haystack,needle,before_needle
+strchr 2 3 haystack,needle,before_needle
+strpos 2 3 haystack,needle,offset
+stripos 2 3 haystack,needle,offset
+strrpos 2 3 haystack,needle,offset
+strripos 2 3 haystack,needle,offset
+strrchr 2 3 haystack,needle,before_needle
+str_contains 2 2 haystack,needle
+str_starts_with 2 2 haystack,needle
+str_ends_with 2 2 haystack,needle
+chunk_split 1 3 string,length,separator
+substr 2 3 string,offset,length
+substr_replace 3 4 string,replace,offset,length
+quotemeta 1 1 string
+ord 1 1 character
+chr 1 1 codepoint
+ucfirst 1 1 string
+lcfirst 1 1 string
+ucwords 1 2 string,separators
+strtr 2 3 string,from,to
+strrev 1 1 string
+similar_text 2 3 string1,string2,percent
+addcslashes 2 2 string,characters
+addslashes 1 1 string
+stripcslashes 1 1 string
+stripslashes 1 1 string
+str_replace 3 4 search,replace,subject,count
+str_ireplace 3 4 search,replace,subject,count
+hebrev 1 2 string,max_chars_per_line
+nl2br 1 2 string,use_xhtml
+strip_tags 1 2 string,allowed_tags
+setlocale 2 * category,locales,rest
+parse_str 2 2 string,result
+str_getcsv 1 4 string,separator,enclosure,escape
+str_repeat 2 2 string,times
+count_chars 1 2 string,mode
+strnatcmp 2 2 string1,string2
+localeconv 0 0 
+strnatcasecmp 2 2 string1,string2
+substr_count 2 4 haystack,needle,offset,length
+str_pad 2 4 string,length,pad_string,pad_type
+sscanf 2 * string,format,vars
+str_rot13 1 1 string
+str_shuffle 1 1 string
+str_word_count 1 3 string,format,characters
+str_split 1 2 string,length
+strpbrk 2 2 string,characters
+substr_compare 3 5 haystack,needle,offset,length,case_insensitive
+utf8_encode 1 1 string
+utf8_decode 1 1 string
+opendir 1 2 directory,context
+dir 1 2 directory,context
+closedir 0 1 dir_handle
+chdir 1 1 directory
+chroot 1 1 directory
+getcwd 0 0 
+rewinddir 0 1 dir_handle
+readdir 0 1 dir_handle
+scandir 1 3 directory,sorting_order,context
+glob 1 2 pattern,flags
+exec 1 3 command,output,result_code
+system 1 2 command,result_code
+passthru 1 2 command,result_code
+escapeshellcmd 1 1 command
+escapeshellarg 1 1 arg
+shell_exec 1 1 command
+proc_nice 1 1 priority
+flock 2 3 stream,operation,would_block
+get_meta_tags 1 2 filename,use_include_path
+pclose 1 1 handle
+popen 2 2 command,mode
+readfile 1 3 filename,use_include_path,context
+rewind 1 1 stream
+rmdir 1 2 directory,context
+umask 0 1 mask
+fclose 1 1 stream
+feof 1 1 stream
+fgetc 1 1 stream
+fgets 1 2 stream,length
+fread 2 2 stream,length
+fopen 2 4 filename,mode,use_include_path,context
+fscanf 2 * stream,format,vars
+fpassthru 1 1 stream
+ftruncate 2 2 stream,size
+fstat 1 1 stream
+fseek 2 3 stream,offset,whence
+ftell 1 1 stream
+fflush 1 1 stream
+fsync 1 1 stream
+fdatasync 1 1 stream
+fwrite 2 3 stream,data,length
+fputs 2 3 stream,data,length
+mkdir 1 4 directory,permissions,recursive,context
+rename 2 3 from,to,context
+copy 2 3 from,to,context
+tempnam 2 2 directory,prefix
+tmpfile 0 0 
+file 1 3 filename,flags,context
+file_get_contents 1 5 filename,use_include_path,context,offset,length
+unlink 1 2 filename,context
+file_put_contents 2 4 filename,data,flags,context
+fputcsv 2 6 stream,fields,separator,enclosure,escape,eol
+fgetcsv 1 5 stream,length,separator,enclosure,escape
+realpath 1 1 path
+fnmatch 2 3 pattern,filename,flags
+sys_get_temp_dir 0 0 
+fileatime 1 1 filename
+filectime 1 1 filename
+filegroup 1 1 filename
+fileinode 1 1 filename
+filemtime 1 1 filename
+fileowner 1 1 filename
+fileperms 1 1 filename
+filesize 1 1 filename
+filetype 1 1 filename
+file_exists 1 1 filename
+is_writable 1 1 filename
+is_writeable 1 1 filename
+is_readable 1 1 filename
+is_executable 1 1 filename
+is_file 1 1 filename
+is_dir 1 1 filename
+is_link 1 1 filename
+stat 1 1 filename
+lstat 1 1 filename
+chown 2 2 filename,user
+chgrp 2 2 filename,group
+lchown 2 2 filename,user
+lchgrp 2 2 filename,group
+chmod 2 2 filename,permissions
+touch 1 3 filename,mtime,atime
+clearstatcache 0 2 clear_realpath_cache,filename
+disk_total_space 1 1 directory
+disk_free_space 1 1 directory
+diskfreespace 1 1 directory
+realpath_cache_get 0 0 
+realpath_cache_size 0 0 
+sprintf 1 * format,values
+printf 1 * format,values
+vprintf 2 2 format,values
+vsprintf 2 2 format,values
+fprintf 2 * stream,format,values
+vfprintf 3 3 stream,format,values
+fsockopen 1 5 hostname,port,error_code,error_message,timeout
+pfsockopen 1 5 hostname,port,error_code,error_message,timeout
+http_build_query 1 4 data,numeric_prefix,arg_separator,encoding_type
+http_get_last_response_headers 0 0 
+http_clear_last_response_headers 0 0 
+request_parse_body 0 1 options
+image_type_to_mime_type 1 1 image_type
+image_type_to_extension 1 2 image_type,include_dot
+getimagesize 1 2 filename,image_info
+getimagesizefromstring 1 2 string,image_info
+phpinfo 0 1 flags
+phpversion 0 1 extension
+phpcredits 0 1 flags
+php_sapi_name 0 0 
+php_uname 0 1 mode
+php_ini_scanned_files 0 0 
+php_ini_loaded_file 0 0 
+iptcembed 2 3 iptc_data,filename,spool
+iptcparse 1 1 iptc_block
+levenshtein 2 5 string1,string2,insertion_cost,replacement_cost,deletion_cost
+readlink 1 1 path
+linkinfo 1 1 path
+symlink 2 2 target,link
+link 2 2 target,link
+mail 3 5 to,subject,message,additional_headers,additional_params
+abs 1 1 num
+ceil 1 1 num
+floor 1 1 num
+round 1 3 num,precision,mode
+sin 1 1 num
+cos 1 1 num
+tan 1 1 num
+asin 1 1 num
+acos 1 1 num
+atan 1 1 num
+atanh 1 1 num
+atan2 2 2 y,x
+sinh 1 1 num
+cosh 1 1 num
+tanh 1 1 num
+asinh 1 1 num
+acosh 1 1 num
+expm1 1 1 num
+log1p 1 1 num
+pi 0 0 
+is_finite 1 1 num
+is_nan 1 1 num
+intdiv 2 2 num1,num2
+is_infinite 1 1 num
+pow 2 2 num,exponent
+exp 1 1 num
+log 1 2 num,base
+log10 1 1 num
+sqrt 1 1 num
+hypot 2 2 x,y
+deg2rad 1 1 num
+rad2deg 1 1 num
+bindec 1 1 binary_string
+hexdec 1 1 hex_string
+octdec 1 1 octal_string
+decbin 1 1 num
+decoct 1 1 num
+dechex 1 1 num
+base_convert 3 3 num,from_base,to_base
+number_format 1 4 num,decimals,decimal_separator,thousands_separator
+fmod 2 2 num1,num2
+fdiv 2 2 num1,num2
+fpow 2 2 num,exponent
+microtime 0 1 as_float
+gettimeofday 0 1 as_float
+getrusage 0 1 mode
+pack 1 * format,values
+unpack 2 3 format,string,offset
+password_get_info 1 1 hash
+password_hash 2 3 password,algo,options
+password_needs_rehash 2 3 hash,algo,options
+password_verify 2 2 password,hash
+password_algos 0 0 
+proc_open 3 6 command,descriptor_spec,pipes,cwd,env_vars,options
+proc_close 1 1 process
+proc_terminate 1 2 process,signal
+proc_get_status 1 1 process
+quoted_printable_decode 1 1 string
+quoted_printable_encode 1 1 string
+soundex 1 1 string
+stream_select 4 5 read,write,except,seconds,microseconds
+stream_context_create 0 2 options,params
+stream_context_set_params 2 2 context,params
+stream_context_get_params 1 1 context
+stream_context_set_option 2 4 context,wrapper_or_options,option_name,value
+stream_context_set_options 2 2 context,options
+stream_context_get_options 1 1 stream_or_context
+stream_context_get_default 0 1 options
+stream_context_set_default 1 1 options
+stream_filter_prepend 2 4 stream,filter_name,mode,params
+stream_filter_append 2 4 stream,filter_name,mode,params
+stream_filter_remove 1 1 stream_filter
+stream_socket_client 1 6 address,error_code,error_message,timeout,flags,context
+stream_socket_server 1 5 address,error_code,error_message,flags,context
+stream_socket_accept 1 3 socket,timeout,peer_name
+stream_socket_get_name 2 2 socket,remote
+stream_socket_recvfrom 2 4 socket,length,flags,address
+stream_socket_sendto 2 4 socket,data,flags,address
+stream_socket_enable_crypto 2 4 stream,enable,crypto_method,session_stream
+stream_socket_shutdown 2 2 stream,mode
+stream_socket_pair 3 3 domain,type,protocol
+stream_copy_to_stream 2 4 from,to,length,offset
+stream_get_contents 1 3 stream,length,offset
+stream_supports_lock 1 1 stream
+stream_set_write_buffer 2 2 stream,size
+set_file_buffer 2 2 stream,size
+stream_set_read_buffer 2 2 stream,size
+stream_set_blocking 2 2 stream,enable
+socket_set_blocking 2 2 stream,enable
+stream_get_meta_data 1 1 stream
+socket_get_status 1 1 stream
+stream_get_line 2 3 stream,length,ending
+stream_resolve_include_path 1 1 filename
+stream_get_wrappers 0 0 
+stream_get_transports 0 0 
+stream_is_local 1 1 stream
+stream_isatty 1 1 stream
+stream_set_chunk_size 2 2 stream,size
+stream_set_timeout 2 3 stream,seconds,microseconds
+socket_set_timeout 2 3 stream,seconds,microseconds
+gettype 1 1 value
+get_debug_type 1 1 value
+settype 2 2 var,type
+intval 1 2 value,base
+floatval 1 1 value
+doubleval 1 1 value
+boolval 1 1 value
+strval 1 1 value
+is_null 1 1 value
+is_resource 1 1 value
+is_bool 1 1 value
+is_int 1 1 value
+is_integer 1 1 value
+is_long 1 1 value
+is_float 1 1 value
+is_double 1 1 value
+is_numeric 1 1 value
+is_string 1 1 value
+is_array 1 1 value
+is_object 1 1 value
+is_scalar 1 1 value
+is_callable 1 3 value,syntax_only,callable_name
+is_iterable 1 1 value
+is_countable 1 1 value
+uniqid 0 2 prefix,more_entropy
+parse_url 1 2 url,component
+urlencode 1 1 string
+urldecode 1 1 string
+rawurlencode 1 1 string
+rawurldecode 1 1 string
+get_headers 1 3 url,associative,context
+stream_bucket_make_writeable 1 1 brigade
+stream_bucket_prepend 2 2 brigade,bucket
+stream_bucket_append 2 2 brigade,bucket
+stream_bucket_new 2 2 stream,buffer
+stream_get_filters 0 0 
+stream_filter_register 2 2 filter_name,class
+convert_uuencode 1 1 string
+convert_uudecode 1 1 string
+var_dump 1 * value,values
+var_export 1 2 value,return
+debug_zval_dump 1 * value,values
+serialize 1 1 value
+unserialize 1 2 data,options
+memory_get_usage 0 1 real_usage
+memory_get_peak_usage 0 1 real_usage
+memory_reset_peak_usage 0 0 
+version_compare 2 3 version1,version2,operator
+class_implements 1 2 object_or_class,autoload
+class_parents 1 2 object_or_class,autoload
+class_uses 1 2 object_or_class,autoload
+spl_autoload 1 2 class,file_extensions
+spl_autoload_call 1 1 class
+spl_autoload_extensions 0 1 file_extensions
+spl_autoload_functions 0 0 
+spl_autoload_register 0 3 callback,throw,prepend
+spl_autoload_unregister 1 1 callback
+spl_classes 0 0 
+spl_object_hash 1 1 object
+spl_object_id 1 1 object
+iterator_apply 2 3 iterator,callback,args
+iterator_count 1 1 iterator
+iterator_to_array 1 2 iterator,preserve_keys
+pdo_drivers 0 0 
+posix_kill 2 2 process_id,signal
+posix_getpid 0 0 
+posix_getppid 0 0 
+posix_getuid 0 0 
+posix_setuid 1 1 user_id
+posix_geteuid 0 0 
+posix_seteuid 1 1 user_id
+posix_getgid 0 0 
+posix_setgid 1 1 group_id
+posix_getegid 0 0 
+posix_setegid 1 1 group_id
+posix_getgroups 0 0 
+posix_getlogin 0 0 
+posix_getpgrp 0 0 
+posix_setsid 0 0 
+posix_setpgid 2 2 process_id,process_group_id
+posix_getpgid 1 1 process_id
+posix_getsid 1 1 process_id
+posix_uname 0 0 
+posix_times 0 0 
+posix_ctermid 0 0 
+posix_ttyname 1 1 file_descriptor
+posix_isatty 1 1 file_descriptor
+posix_getcwd 0 0 
+posix_mkfifo 2 2 filename,permissions
+posix_mknod 2 4 filename,flags,major,minor
+posix_access 1 2 filename,flags
+posix_eaccess 1 2 filename,flags
+posix_getgrnam 1 1 name
+posix_getgrgid 1 1 group_id
+posix_getpwnam 1 1 username
+posix_getpwuid 1 1 user_id
+posix_getrlimit 0 1 resource
+posix_setrlimit 3 3 resource,soft_limit,hard_limit
+posix_get_last_error 0 0 
+posix_errno 0 0 
+posix_strerror 1 1 error_code
+posix_initgroups 2 2 username,group_id
+posix_sysconf 1 1 conf_id
+posix_pathconf 2 2 path,name
+posix_fpathconf 2 2 file_descriptor,name
+lcg_value 0 0 
+mt_srand 0 2 seed,mode
+srand 0 2 seed,mode
+rand 0 2 min,max
+mt_rand 0 2 min,max
+mt_getrandmax 0 0 
+getrandmax 0 0 
+random_bytes 1 1 length
+random_int 2 2 min,max
+readline 0 1 prompt
+readline_info 0 2 var_name,value
+readline_add_history 1 1 prompt
+readline_clear_history 0 0 
+readline_list_history 0 0 
+readline_read_history 0 1 filename
+readline_write_history 0 1 filename
+readline_completion_function 1 1 callback
+readline_callback_handler_install 2 2 prompt,callback
+readline_callback_read_char 0 0 
+readline_callback_handler_remove 0 0 
+readline_redisplay 0 0 
+readline_on_new_line 0 0 
+session_name 0 1 name
+session_module_name 0 1 module
+session_save_path 0 1 path
+session_id 0 1 id
+session_create_id 0 1 prefix
+session_regenerate_id 0 1 delete_old_session
+session_decode 1 1 data
+session_encode 0 0 
+session_destroy 0 0 
+session_unset 0 0 
+session_gc 0 0 
+session_get_cookie_params 0 0 
+session_write_close 0 0 
+session_abort 0 0 
+session_reset 0 0 
+session_status 0 0 
+session_register_shutdown 0 0 
+session_commit 0 0 
+session_set_save_handler 1 9 open,close,read,write,destroy,gc,create_sid,validate_sid,update_timestamp
+session_cache_limiter 0 1 value
+session_cache_expire 0 1 value
+session_set_cookie_params 1 5 lifetime_or_options,path,domain,secure,httponly
+session_start 0 1 options
+simplexml_load_file 1 5 filename,class_name,options,namespace_or_prefix,is_prefix
+simplexml_load_string 1 5 data,class_name,options,namespace_or_prefix,is_prefix
+simplexml_import_dom 1 2 node,class_name
+token_get_all 1 2 code,flags
+token_name 1 1 id
+xml_parser_create 0 1 encoding
+xml_parser_create_ns 0 2 encoding,separator
+xml_set_object 2 2 parser,object
+xml_set_element_handler 3 3 parser,start_handler,end_handler
+xml_set_character_data_handler 2 2 parser,handler
+xml_set_processing_instruction_handler 2 2 parser,handler
+xml_set_default_handler 2 2 parser,handler
+xml_set_unparsed_entity_decl_handler 2 2 parser,handler
+xml_set_notation_decl_handler 2 2 parser,handler
+xml_set_external_entity_ref_handler 2 2 parser,handler
+xml_set_start_namespace_decl_handler 2 2 parser,handler
+xml_set_end_namespace_decl_handler 2 2 parser,handler
+xml_parse 2 3 parser,data,is_final
+xml_parse_into_struct 3 4 parser,data,values,index
+xml_get_error_code 1 1 parser
+xml_error_string 1 1 error_code
+xml_get_current_line_number 1 1 parser
+xml_get_current_column_number 1 1 parser
+xml_get_current_byte_index 1 1 parser
+xml_parser_free 1 1 parser
+xml_parser_set_option 3 3 parser,option,value
+xml_parser_get_option 2 2 parser,option
+xmlwriter_open_uri 1 1 uri
+xmlwriter_open_memory 0 0 
+xmlwriter_set_indent 2 2 writer,enable
+xmlwriter_set_indent_string 2 2 writer,indentation
+xmlwriter_start_comment 1 1 writer
+xmlwriter_end_comment 1 1 writer
+xmlwriter_start_attribute 2 2 writer,name
+xmlwriter_end_attribute 1 1 writer
+xmlwriter_write_attribute 3 3 writer,name,value
+xmlwriter_start_attribute_ns 4 4 writer,prefix,name,namespace
+xmlwriter_write_attribute_ns 5 5 writer,prefix,name,namespace,value
+xmlwriter_start_element 2 2 writer,name
+xmlwriter_end_element 1 1 writer
+xmlwriter_full_end_element 1 1 writer
+xmlwriter_start_element_ns 4 4 writer,prefix,name,namespace
+xmlwriter_write_element 2 3 writer,name,content
+xmlwriter_write_element_ns 4 5 writer,prefix,name,namespace,content
+xmlwriter_start_pi 2 2 writer,target
+xmlwriter_end_pi 1 1 writer
+xmlwriter_write_pi 3 3 writer,target,content
+xmlwriter_start_cdata 1 1 writer
+xmlwriter_end_cdata 1 1 writer
+xmlwriter_write_cdata 2 2 writer,content
+xmlwriter_text 2 2 writer,content
+xmlwriter_write_raw 2 2 writer,content
+xmlwriter_start_document 1 4 writer,version,encoding,standalone
+xmlwriter_end_document 1 1 writer
+xmlwriter_write_comment 2 2 writer,content
+xmlwriter_start_dtd 2 4 writer,qualifiedName,publicId,systemId
+xmlwriter_end_dtd 1 1 writer
+xmlwriter_write_dtd 2 5 writer,name,publicId,systemId,content
+xmlwriter_start_dtd_element 2 2 writer,qualifiedName
+xmlwriter_end_dtd_element 1 1 writer
+xmlwriter_write_dtd_element 3 3 writer,name,content
+xmlwriter_start_dtd_attlist 2 2 writer,name
+xmlwriter_end_dtd_attlist 1 1 writer
+xmlwriter_write_dtd_attlist 3 3 writer,name,content
+xmlwriter_start_dtd_entity 3 3 writer,name,isParam
+xmlwriter_end_dtd_entity 1 1 writer
+xmlwriter_write_dtd_entity 3 7 writer,name,content,isParam,publicId,systemId,notationData
+xmlwriter_output_memory 1 2 writer,flush
+xmlwriter_flush 1 2 writer,empty
+curl_close 1 1 handle
+curl_copy_handle 1 1 handle
+curl_errno 1 1 handle
+curl_error 1 1 handle
+curl_escape 2 2 handle,string
+curl_unescape 2 2 handle,string
+curl_multi_setopt 3 3 multi_handle,option,value
+curl_exec 1 1 handle
+curl_file_create 1 3 filename,mime_type,posted_filename
+curl_getinfo 1 2 handle,option
+curl_init 0 1 url
+curl_upkeep 1 1 handle
+curl_multi_add_handle 2 2 multi_handle,handle
+curl_multi_get_handles 1 1 multi_handle
+curl_multi_close 1 1 multi_handle
+curl_multi_errno 1 1 multi_handle
+curl_multi_exec 2 2 multi_handle,still_running
+curl_multi_getcontent 1 1 handle
+curl_multi_info_read 1 2 multi_handle,queued_messages
+curl_multi_init 0 0 
+curl_multi_remove_handle 2 2 multi_handle,handle
+curl_multi_select 1 2 multi_handle,timeout
+curl_multi_strerror 1 1 error_code
+curl_pause 2 2 handle,flags
+curl_reset 1 1 handle
+curl_setopt_array 2 2 handle,options
+curl_setopt 3 3 handle,option,value
+curl_share_close 1 1 share_handle
+curl_share_errno 1 1 share_handle
+curl_share_init 0 0 
+curl_share_setopt 3 3 share_handle,option,value
+curl_share_strerror 1 1 error_code
+curl_share_init_persistent 1 1 share_options
+curl_strerror 1 1 error_code
+curl_version 0 0 
+gmp_init 1 2 num,base
+gmp_import 1 3 data,word_size,flags
+gmp_export 1 3 num,word_size,flags
+gmp_intval 1 1 num
+gmp_strval 1 2 num,base
+gmp_add 2 2 num1,num2
+gmp_sub 2 2 num1,num2
+gmp_mul 2 2 num1,num2
+gmp_div_qr 2 3 num1,num2,rounding_mode
+gmp_div_q 2 3 num1,num2,rounding_mode
+gmp_div_r 2 3 num1,num2,rounding_mode
+gmp_div 2 3 num1,num2,rounding_mode
+gmp_mod 2 2 num1,num2
+gmp_divexact 2 2 num1,num2
+gmp_neg 1 1 num
+gmp_abs 1 1 num
+gmp_fact 1 1 num
+gmp_sqrt 1 1 num
+gmp_sqrtrem 1 1 num
+gmp_root 2 2 num,nth
+gmp_rootrem 2 2 num,nth
+gmp_pow 2 2 num,exponent
+gmp_powm 3 3 num,exponent,modulus
+gmp_perfect_square 1 1 num
+gmp_perfect_power 1 1 num
+gmp_prob_prime 1 2 num,repetitions
+gmp_gcd 2 2 num1,num2
+gmp_gcdext 2 2 num1,num2
+gmp_lcm 2 2 num1,num2
+gmp_invert 2 2 num1,num2
+gmp_jacobi 2 2 num1,num2
+gmp_legendre 2 2 num1,num2
+gmp_kronecker 2 2 num1,num2
+gmp_cmp 2 2 num1,num2
+gmp_sign 1 1 num
+gmp_random_seed 1 1 seed
+gmp_random_bits 1 1 bits
+gmp_random_range 2 2 min,max
+gmp_and 2 2 num1,num2
+gmp_or 2 2 num1,num2
+gmp_com 1 1 num
+gmp_xor 2 2 num1,num2
+gmp_setbit 2 3 num,index,value
+gmp_clrbit 2 2 num,index
+gmp_testbit 2 2 num,index
+gmp_scan0 2 2 num1,start
+gmp_scan1 2 2 num1,start
+gmp_popcount 1 1 num
+gmp_hamdist 2 2 num1,num2
+gmp_nextprime 1 1 num
+gmp_binomial 2 2 n,k
+iconv_strlen 1 2 string,encoding
+iconv_substr 2 4 string,offset,length,encoding
+iconv_strpos 2 4 haystack,needle,offset,encoding
+iconv_strrpos 2 3 haystack,needle,encoding
+iconv_mime_encode 2 3 field_name,field_value,options
+iconv_mime_decode 1 3 string,mode,encoding
+iconv_mime_decode_headers 1 3 headers,mode,encoding
+iconv 3 3 from_encoding,to_encoding,string
+iconv_set_encoding 2 2 type,encoding
+iconv_get_encoding 0 1 type
+intlcal_create_instance 0 2 timezone,locale
+intlcal_get_keyword_values_for_locale 3 3 keyword,locale,onlyCommon
+intlcal_get_now 0 0 
+intlcal_get_available_locales 0 0 
+intlcal_get 2 2 calendar,field
+intlcal_get_time 1 1 calendar
+intlcal_set_time 2 2 calendar,timestamp
+intlcal_add 3 3 calendar,field,value
+intlcal_set_time_zone 2 2 calendar,timezone
+intlcal_after 2 2 calendar,other
+intlcal_before 2 2 calendar,other
+intlcal_set 3 7 calendar,year,month,dayOfMonth,hour,minute,second
+intlcal_roll 3 3 calendar,field,value
+intlcal_clear 1 2 calendar,field
+intlcal_field_difference 3 3 calendar,timestamp,field
+intlcal_get_actual_maximum 2 2 calendar,field
+intlcal_get_actual_minimum 2 2 calendar,field
+intlcal_get_day_of_week_type 2 2 calendar,dayOfWeek
+intlcal_get_first_day_of_week 1 1 calendar
+intlcal_get_least_maximum 2 2 calendar,field
+intlcal_get_greatest_minimum 2 2 calendar,field
+intlcal_get_locale 2 2 calendar,type
+intlcal_get_maximum 2 2 calendar,field
+intlcal_get_minimal_days_in_first_week 1 1 calendar
+intlcal_set_minimal_days_in_first_week 2 2 calendar,days
+intlcal_get_minimum 2 2 calendar,field
+intlcal_get_time_zone 1 1 calendar
+intlcal_get_type 1 1 calendar
+intlcal_get_weekend_transition 2 2 calendar,dayOfWeek
+intlcal_in_daylight_time 1 1 calendar
+intlcal_is_lenient 1 1 calendar
+intlcal_is_set 2 2 calendar,field
+intlcal_is_equivalent_to 2 2 calendar,other
+intlcal_is_weekend 1 2 calendar,timestamp
+intlcal_set_first_day_of_week 2 2 calendar,dayOfWeek
+intlcal_set_lenient 2 2 calendar,lenient
+intlcal_get_repeated_wall_time_option 1 1 calendar
+intlcal_equals 2 2 calendar,other
+intlcal_get_skipped_wall_time_option 1 1 calendar
+intlcal_set_repeated_wall_time_option 2 2 calendar,option
+intlcal_set_skipped_wall_time_option 2 2 calendar,option
+intlcal_from_date_time 1 2 datetime,locale
+intlcal_to_date_time 1 1 calendar
+intlcal_get_error_code 1 1 calendar
+intlcal_get_error_message 1 1 calendar
+intlgregcal_create_instance 0 6 timezoneOrYear,localeOrMonth,day,hour,minute,second
+intlgregcal_set_gregorian_change 2 2 calendar,timestamp
+intlgregcal_get_gregorian_change 1 1 calendar
+intlgregcal_is_leap_year 2 2 calendar,year
+collator_create 1 1 locale
+collator_compare 3 3 object,string1,string2
+collator_get_attribute 2 2 object,attribute
+collator_set_attribute 3 3 object,attribute,value
+collator_get_strength 1 1 object
+collator_set_strength 2 2 object,strength
+collator_sort 2 3 object,array,flags
+collator_sort_with_sort_keys 2 2 object,array
+collator_asort 2 3 object,array,flags
+collator_get_locale 2 2 object,type
+collator_get_error_code 1 1 object
+collator_get_error_message 1 1 object
+collator_get_sort_key 2 2 object,string
+intl_get_error_code 0 0 
+intl_get_error_message 0 0 
+intl_is_failure 1 1 errorCode
+intl_error_name 1 1 errorCode
+datefmt_create 1 6 locale,dateType,timeType,timezone,calendar,pattern
+datefmt_get_datetype 1 1 formatter
+datefmt_get_timetype 1 1 formatter
+datefmt_get_calendar 1 1 formatter
+datefmt_set_calendar 2 2 formatter,calendar
+datefmt_get_timezone_id 1 1 formatter
+datefmt_get_calendar_object 1 1 formatter
+datefmt_get_timezone 1 1 formatter
+datefmt_set_timezone 2 2 formatter,timezone
+datefmt_set_pattern 2 2 formatter,pattern
+datefmt_get_pattern 1 1 formatter
+datefmt_get_locale 1 2 formatter,type
+datefmt_set_lenient 2 2 formatter,lenient
+datefmt_is_lenient 1 1 formatter
+datefmt_format 2 2 formatter,datetime
+datefmt_format_object 1 3 datetime,format,locale
+datefmt_parse 2 3 formatter,string,offset
+datefmt_localtime 2 3 formatter,string,offset
+datefmt_get_error_code 1 1 formatter
+datefmt_get_error_message 1 1 formatter
+numfmt_create 2 3 locale,style,pattern
+numfmt_format 2 3 formatter,num,type
+numfmt_parse 2 4 formatter,string,type,offset
+numfmt_format_currency 3 3 formatter,amount,currency
+numfmt_parse_currency 3 4 formatter,string,currency,offset
+numfmt_set_attribute 3 3 formatter,attribute,value
+numfmt_get_attribute 2 2 formatter,attribute
+numfmt_set_text_attribute 3 3 formatter,attribute,value
+numfmt_get_text_attribute 2 2 formatter,attribute
+numfmt_set_symbol 3 3 formatter,symbol,value
+numfmt_get_symbol 2 2 formatter,symbol
+numfmt_set_pattern 2 2 formatter,pattern
+numfmt_get_pattern 1 1 formatter
+numfmt_get_locale 1 2 formatter,type
+numfmt_get_error_code 1 1 formatter
+numfmt_get_error_message 1 1 formatter
+grapheme_strlen 1 1 string
+grapheme_strpos 2 4 haystack,needle,offset,locale
+grapheme_stripos 2 4 haystack,needle,offset,locale
+grapheme_strrpos 2 4 haystack,needle,offset,locale
+grapheme_strripos 2 4 haystack,needle,offset,locale
+grapheme_substr 2 4 string,offset,length,locale
+grapheme_strstr 2 4 haystack,needle,beforeNeedle,locale
+grapheme_stristr 2 4 haystack,needle,beforeNeedle,locale
+grapheme_str_split 1 2 string,length
+grapheme_levenshtein 2 6 string1,string2,insertion_cost,replacement_cost,deletion_cost,locale
+grapheme_extract 2 5 haystack,size,type,offset,next
+idn_to_ascii 1 4 domain,flags,variant,idna_info
+idn_to_utf8 1 4 domain,flags,variant,idna_info
+locale_get_default 0 0 
+locale_set_default 1 1 locale
+locale_get_primary_language 1 1 locale
+locale_get_script 1 1 locale
+locale_get_region 1 1 locale
+locale_get_keywords 1 1 locale
+locale_get_display_script 1 2 locale,displayLocale
+locale_get_display_region 1 2 locale,displayLocale
+locale_get_display_name 1 2 locale,displayLocale
+locale_get_display_language 1 2 locale,displayLocale
+locale_get_display_variant 1 2 locale,displayLocale
+locale_compose 1 1 subtags
+locale_parse 1 1 locale
+locale_get_all_variants 1 1 locale
+locale_filter_matches 2 3 languageTag,locale,canonicalize
+locale_canonicalize 1 1 locale
+locale_lookup 2 4 languageTag,locale,canonicalize,defaultLocale
+locale_accept_from_http 1 1 header
+locale_is_right_to_left 1 1 locale
+locale_add_likely_subtags 1 1 locale
+locale_minimize_subtags 1 1 locale
+msgfmt_create 2 2 locale,pattern
+msgfmt_format 2 2 formatter,values
+msgfmt_format_message 3 3 locale,pattern,values
+msgfmt_parse 2 2 formatter,string
+msgfmt_parse_message 3 3 locale,pattern,message
+msgfmt_set_pattern 2 2 formatter,pattern
+msgfmt_get_pattern 1 1 formatter
+msgfmt_get_locale 1 1 formatter
+msgfmt_get_error_code 1 1 formatter
+msgfmt_get_error_message 1 1 formatter
+normalizer_normalize 1 2 string,form
+normalizer_is_normalized 1 2 string,form
+normalizer_get_raw_decomposition 1 2 string,form
+resourcebundle_create 2 3 locale,bundle,fallback
+resourcebundle_get 2 3 bundle,index,fallback
+resourcebundle_count 1 1 bundle
+resourcebundle_locales 1 1 bundle
+resourcebundle_get_error_code 1 1 bundle
+resourcebundle_get_error_message 1 1 bundle
+intltz_count_equivalent_ids 1 1 timezoneId
+intltz_create_default 0 0 
+intltz_create_enumeration 0 1 countryOrRawOffset
+intltz_create_time_zone 1 1 timezoneId
+intltz_create_time_zone_id_enumeration 1 3 type,region,rawOffset
+intltz_from_date_time_zone 1 1 timezone
+intltz_get_canonical_id 1 2 timezoneId,isSystemId
+intltz_get_display_name 1 4 timezone,dst,style,locale
+intltz_get_dst_savings 1 1 timezone
+intltz_get_equivalent_id 2 2 timezoneId,offset
+intltz_get_error_code 1 1 timezone
+intltz_get_error_message 1 1 timezone
+intltz_get_gmt 0 0 
+intltz_get_id 1 1 timezone
+intltz_get_offset 5 5 timezone,timestamp,local,rawOffset,dstOffset
+intltz_get_raw_offset 1 1 timezone
+intltz_get_region 1 1 timezoneId
+intltz_get_tz_data_version 0 0 
+intltz_get_unknown 0 0 
+intltz_get_windows_id 1 1 timezoneId
+intltz_get_id_for_windows_id 1 2 timezoneId,region
+intltz_has_same_rules 2 2 timezone,other
+intltz_to_date_time_zone 1 1 timezone
+intltz_use_daylight_time 1 1 timezone
+intltz_get_iana_id 1 1 timezoneId
+transliterator_create 1 2 id,direction
+transliterator_create_from_rules 1 2 rules,direction
+transliterator_list_ids 0 0 
+transliterator_create_inverse 1 1 transliterator
+transliterator_transliterate 2 4 transliterator,string,start,end
+transliterator_get_error_code 1 1 transliterator
+transliterator_get_error_message 1 1 transliterator
+mysqli_affected_rows 1 1 mysql
+mysqli_autocommit 2 2 mysql,enable
+mysqli_begin_transaction 1 3 mysql,flags,name
+mysqli_change_user 4 4 mysql,username,password,database
+mysqli_character_set_name 1 1 mysql
+mysqli_close 1 1 mysql
+mysqli_commit 1 3 mysql,flags,name
+mysqli_connect 0 6 hostname,username,password,database,port,socket
+mysqli_connect_errno 0 0 
+mysqli_connect_error 0 0 
+mysqli_data_seek 2 2 result,offset
+mysqli_dump_debug_info 1 1 mysql
+mysqli_debug 1 1 options
+mysqli_errno 1 1 mysql
+mysqli_error 1 1 mysql
+mysqli_error_list 1 1 mysql
+mysqli_stmt_execute 1 2 statement,params
+mysqli_execute 1 2 statement,params
+mysqli_execute_query 2 3 mysql,query,params
+mysqli_fetch_field 1 1 result
+mysqli_fetch_fields 1 1 result
+mysqli_fetch_field_direct 2 2 result,index
+mysqli_fetch_lengths 1 1 result
+mysqli_fetch_all 1 2 result,mode
+mysqli_fetch_array 1 2 result,mode
+mysqli_fetch_assoc 1 1 result
+mysqli_fetch_object 1 3 result,class,constructor_args
+mysqli_fetch_row 1 1 result
+mysqli_fetch_column 1 2 result,column
+mysqli_field_count 1 1 mysql
+mysqli_field_seek 2 2 result,index
+mysqli_field_tell 1 1 result
+mysqli_free_result 1 1 result
+mysqli_get_connection_stats 1 1 mysql
+mysqli_get_client_stats 0 0 
+mysqli_get_charset 1 1 mysql
+mysqli_get_client_info 0 1 mysql
+mysqli_get_client_version 0 0 
+mysqli_get_links_stats 0 0 
+mysqli_get_host_info 1 1 mysql
+mysqli_get_proto_info 1 1 mysql
+mysqli_get_server_info 1 1 mysql
+mysqli_get_server_version 1 1 mysql
+mysqli_get_warnings 1 1 mysql
+mysqli_init 0 0 
+mysqli_info 1 1 mysql
+mysqli_insert_id 1 1 mysql
+mysqli_kill 2 2 mysql,process_id
+mysqli_more_results 1 1 mysql
+mysqli_multi_query 2 2 mysql,query
+mysqli_next_result 1 1 mysql
+mysqli_num_fields 1 1 result
+mysqli_num_rows 1 1 result
+mysqli_options 3 3 mysql,option,value
+mysqli_set_opt 3 3 mysql,option,value
+mysqli_ping 1 1 mysql
+mysqli_poll 4 5 read,error,reject,seconds,microseconds
+mysqli_prepare 2 2 mysql,query
+mysqli_report 1 1 flags
+mysqli_query 2 3 mysql,query,result_mode
+mysqli_real_connect 1 8 mysql,hostname,username,password,database,port,socket,flags
+mysqli_real_escape_string 2 2 mysql,string
+mysqli_escape_string 2 2 mysql,string
+mysqli_real_query 2 2 mysql,query
+mysqli_reap_async_query 1 1 mysql
+mysqli_release_savepoint 2 2 mysql,name
+mysqli_rollback 1 3 mysql,flags,name
+mysqli_savepoint 2 2 mysql,name
+mysqli_select_db 2 2 mysql,database
+mysqli_set_charset 2 2 mysql,charset
+mysqli_stmt_affected_rows 1 1 statement
+mysqli_stmt_attr_get 2 2 statement,attribute
+mysqli_stmt_attr_set 3 3 statement,attribute,value
+mysqli_stmt_bind_param 2 * statement,types,vars
+mysqli_stmt_bind_result 1 * statement,vars
+mysqli_stmt_close 1 1 statement
+mysqli_stmt_data_seek 2 2 statement,offset
+mysqli_stmt_errno 1 1 statement
+mysqli_stmt_error 1 1 statement
+mysqli_stmt_error_list 1 1 statement
+mysqli_stmt_fetch 1 1 statement
+mysqli_stmt_field_count 1 1 statement
+mysqli_stmt_free_result 1 1 statement
+mysqli_stmt_get_result 1 1 statement
+mysqli_stmt_get_warnings 1 1 statement
+mysqli_stmt_init 1 1 mysql
+mysqli_stmt_insert_id 1 1 statement
+mysqli_stmt_more_results 1 1 statement
+mysqli_stmt_next_result 1 1 statement
+mysqli_stmt_num_rows 1 1 statement
+mysqli_stmt_param_count 1 1 statement
+mysqli_stmt_prepare 2 2 statement,query
+mysqli_stmt_reset 1 1 statement
+mysqli_stmt_result_metadata 1 1 statement
+mysqli_stmt_send_long_data 3 3 statement,param_num,data
+mysqli_stmt_store_result 1 1 statement
+mysqli_stmt_sqlstate 1 1 statement
+mysqli_sqlstate 1 1 mysql
+mysqli_ssl_set 6 6 mysql,key,certificate,ca_certificate,ca_path,cipher_algos
+mysqli_stat 1 1 mysql
+mysqli_store_result 1 2 mysql,mode
+mysqli_thread_id 1 1 mysql
+mysqli_thread_safe 0 0 
+mysqli_use_result 1 1 mysql
+mysqli_warning_count 1 1 mysql
+mysqli_refresh 2 2 mysql,flags
+zip_open 1 1 filename
+zip_close 1 1 zip
+zip_read 1 1 zip
+zip_entry_open 2 3 zip_dp,zip_entry,mode
+zip_entry_close 1 1 zip_entry
+zip_entry_read 1 2 zip_entry,len
+zip_entry_name 1 1 zip_entry
+zip_entry_compressedsize 1 1 zip_entry
+zip_entry_filesize 1 1 zip_entry
+zip_entry_compressionmethod 1 1 zip_entry
+dl 1 1 extension_filename
+cli_set_process_title 1 1 title
+cli_get_process_title 0 0 
+#constants
+E_ERROR
+E_WARNING
+E_PARSE
+E_NOTICE
+E_CORE_ERROR
+E_CORE_WARNING
+E_COMPILE_ERROR
+E_COMPILE_WARNING
+E_USER_ERROR
+E_USER_WARNING
+E_USER_NOTICE
+E_STRICT
+E_RECOVERABLE_ERROR
+E_DEPRECATED
+E_USER_DEPRECATED
+E_ALL
+DEBUG_BACKTRACE_PROVIDE_OBJECT
+DEBUG_BACKTRACE_IGNORE_ARGS
+ZEND_THREAD_SAFE
+ZEND_DEBUG_BUILD
+ZEND_VM_KIND
+TRUE
+FALSE
+NULL
+PHP_VERSION
+PHP_MAJOR_VERSION
+PHP_MINOR_VERSION
+PHP_RELEASE_VERSION
+PHP_EXTRA_VERSION
+PHP_VERSION_ID
+PHP_BUILD_DATE
+PHP_ZTS
+PHP_DEBUG
+PHP_OS
+PHP_OS_FAMILY
+DEFAULT_INCLUDE_PATH
+PEAR_INSTALL_DIR
+PEAR_EXTENSION_DIR
+PHP_EXTENSION_DIR
+PHP_PREFIX
+PHP_BINDIR
+PHP_SBINDIR
+PHP_MANDIR
+PHP_LIBDIR
+PHP_DATADIR
+PHP_SYSCONFDIR
+PHP_LOCALSTATEDIR
+PHP_CONFIG_FILE_PATH
+PHP_CONFIG_FILE_SCAN_DIR
+PHP_SHLIB_SUFFIX
+PHP_EOL
+PHP_MAXPATHLEN
+PHP_INT_MAX
+PHP_INT_MIN
+PHP_INT_SIZE
+PHP_FD_SETSIZE
+PHP_FLOAT_DIG
+PHP_FLOAT_EPSILON
+PHP_FLOAT_MAX
+PHP_FLOAT_MIN
+PHP_OUTPUT_HANDLER_START
+PHP_OUTPUT_HANDLER_WRITE
+PHP_OUTPUT_HANDLER_FLUSH
+PHP_OUTPUT_HANDLER_CLEAN
+PHP_OUTPUT_HANDLER_FINAL
+PHP_OUTPUT_HANDLER_CONT
+PHP_OUTPUT_HANDLER_END
+PHP_OUTPUT_HANDLER_CLEANABLE
+PHP_OUTPUT_HANDLER_FLUSHABLE
+PHP_OUTPUT_HANDLER_REMOVABLE
+PHP_OUTPUT_HANDLER_STDFLAGS
+PHP_OUTPUT_HANDLER_STARTED
+PHP_OUTPUT_HANDLER_DISABLED
+PHP_OUTPUT_HANDLER_PROCESSED
+UPLOAD_ERR_OK
+UPLOAD_ERR_INI_SIZE
+UPLOAD_ERR_FORM_SIZE
+UPLOAD_ERR_PARTIAL
+UPLOAD_ERR_NO_FILE
+UPLOAD_ERR_NO_TMP_DIR
+UPLOAD_ERR_CANT_WRITE
+UPLOAD_ERR_EXTENSION
+PHP_SAPI
+PHP_BINARY
+DATE_ATOM
+DATE_COOKIE
+DATE_ISO8601
+DATE_ISO8601_EXPANDED
+DATE_RFC822
+DATE_RFC850
+DATE_RFC1036
+DATE_RFC1123
+DATE_RFC7231
+DATE_RFC2822
+DATE_RFC3339
+DATE_RFC3339_EXTENDED
+DATE_RSS
+DATE_W3C
+SUNFUNCS_RET_TIMESTAMP
+SUNFUNCS_RET_STRING
+SUNFUNCS_RET_DOUBLE
+PREG_PATTERN_ORDER
+PREG_SET_ORDER
+PREG_OFFSET_CAPTURE
+PREG_UNMATCHED_AS_NULL
+PREG_SPLIT_NO_EMPTY
+PREG_SPLIT_DELIM_CAPTURE
+PREG_SPLIT_OFFSET_CAPTURE
+PREG_GREP_INVERT
+PREG_NO_ERROR
+PREG_INTERNAL_ERROR
+PREG_BACKTRACK_LIMIT_ERROR
+PREG_RECURSION_LIMIT_ERROR
+PREG_BAD_UTF8_ERROR
+PREG_BAD_UTF8_OFFSET_ERROR
+PREG_JIT_STACKLIMIT_ERROR
+PCRE_VERSION
+PCRE_VERSION_MAJOR
+PCRE_VERSION_MINOR
+PCRE_JIT_SUPPORT
+FORCE_GZIP
+FORCE_DEFLATE
+ZLIB_ENCODING_RAW
+ZLIB_ENCODING_GZIP
+ZLIB_ENCODING_DEFLATE
+ZLIB_NO_FLUSH
+ZLIB_PARTIAL_FLUSH
+ZLIB_SYNC_FLUSH
+ZLIB_FULL_FLUSH
+ZLIB_BLOCK
+ZLIB_FINISH
+ZLIB_FILTERED
+ZLIB_HUFFMAN_ONLY
+ZLIB_RLE
+ZLIB_FIXED
+ZLIB_DEFAULT_STRATEGY
+ZLIB_VERSION
+ZLIB_VERNUM
+ZLIB_OK
+ZLIB_STREAM_END
+ZLIB_NEED_DICT
+ZLIB_ERRNO
+ZLIB_STREAM_ERROR
+ZLIB_DATA_ERROR
+ZLIB_MEM_ERROR
+ZLIB_BUF_ERROR
+ZLIB_VERSION_ERROR
+JSON_HEX_TAG
+JSON_HEX_AMP
+JSON_HEX_APOS
+JSON_HEX_QUOT
+JSON_FORCE_OBJECT
+JSON_NUMERIC_CHECK
+JSON_UNESCAPED_SLASHES
+JSON_PRETTY_PRINT
+JSON_UNESCAPED_UNICODE
+JSON_PARTIAL_OUTPUT_ON_ERROR
+JSON_PRESERVE_ZERO_FRACTION
+JSON_UNESCAPED_LINE_TERMINATORS
+JSON_OBJECT_AS_ARRAY
+JSON_BIGINT_AS_STRING
+JSON_INVALID_UTF8_IGNORE
+JSON_INVALID_UTF8_SUBSTITUTE
+JSON_THROW_ON_ERROR
+JSON_ERROR_NONE
+JSON_ERROR_DEPTH
+JSON_ERROR_STATE_MISMATCH
+JSON_ERROR_CTRL_CHAR
+JSON_ERROR_SYNTAX
+JSON_ERROR_UTF8
+JSON_ERROR_RECURSION
+JSON_ERROR_INF_OR_NAN
+JSON_ERROR_UNSUPPORTED_TYPE
+JSON_ERROR_INVALID_PROPERTY_NAME
+JSON_ERROR_UTF16
+JSON_ERROR_NON_BACKED_ENUM
+FILEINFO_NONE
+FILEINFO_SYMLINK
+FILEINFO_MIME
+FILEINFO_MIME_TYPE
+FILEINFO_MIME_ENCODING
+FILEINFO_DEVICES
+FILEINFO_CONTINUE
+FILEINFO_PRESERVE_ATIME
+FILEINFO_RAW
+FILEINFO_APPLE
+FILEINFO_EXTENSION
+INPUT_POST
+INPUT_GET
+INPUT_COOKIE
+INPUT_ENV
+INPUT_SERVER
+FILTER_FLAG_NONE
+FILTER_REQUIRE_SCALAR
+FILTER_REQUIRE_ARRAY
+FILTER_FORCE_ARRAY
+FILTER_NULL_ON_FAILURE
+FILTER_THROW_ON_FAILURE
+FILTER_VALIDATE_INT
+FILTER_VALIDATE_BOOLEAN
+FILTER_VALIDATE_BOOL
+FILTER_VALIDATE_FLOAT
+FILTER_VALIDATE_REGEXP
+FILTER_VALIDATE_DOMAIN
+FILTER_VALIDATE_URL
+FILTER_VALIDATE_EMAIL
+FILTER_VALIDATE_IP
+FILTER_VALIDATE_MAC
+FILTER_DEFAULT
+FILTER_UNSAFE_RAW
+FILTER_SANITIZE_STRING
+FILTER_SANITIZE_STRIPPED
+FILTER_SANITIZE_ENCODED
+FILTER_SANITIZE_SPECIAL_CHARS
+FILTER_SANITIZE_FULL_SPECIAL_CHARS
+FILTER_SANITIZE_EMAIL
+FILTER_SANITIZE_URL
+FILTER_SANITIZE_NUMBER_INT
+FILTER_SANITIZE_NUMBER_FLOAT
+FILTER_SANITIZE_ADD_SLASHES
+FILTER_CALLBACK
+FILTER_FLAG_ALLOW_OCTAL
+FILTER_FLAG_ALLOW_HEX
+FILTER_FLAG_STRIP_LOW
+FILTER_FLAG_STRIP_HIGH
+FILTER_FLAG_STRIP_BACKTICK
+FILTER_FLAG_ENCODE_LOW
+FILTER_FLAG_ENCODE_HIGH
+FILTER_FLAG_ENCODE_AMP
+FILTER_FLAG_NO_ENCODE_QUOTES
+FILTER_FLAG_EMPTY_STRING_NULL
+FILTER_FLAG_ALLOW_FRACTION
+FILTER_FLAG_ALLOW_THOUSAND
+FILTER_FLAG_ALLOW_SCIENTIFIC
+FILTER_FLAG_PATH_REQUIRED
+FILTER_FLAG_QUERY_REQUIRED
+FILTER_FLAG_IPV4
+FILTER_FLAG_IPV6
+FILTER_FLAG_NO_RES_RANGE
+FILTER_FLAG_NO_PRIV_RANGE
+FILTER_FLAG_GLOBAL_RANGE
+FILTER_FLAG_HOSTNAME
+FILTER_FLAG_EMAIL_UNICODE
+HASH_HMAC
+MHASH_CRC32
+MHASH_MD5
+MHASH_SHA1
+MHASH_HAVAL256
+MHASH_RIPEMD160
+MHASH_TIGER
+MHASH_GOST
+MHASH_CRC32B
+MHASH_HAVAL224
+MHASH_HAVAL192
+MHASH_HAVAL160
+MHASH_HAVAL128
+MHASH_TIGER128
+MHASH_TIGER160
+MHASH_MD4
+MHASH_SHA256
+MHASH_ADLER32
+MHASH_SHA224
+MHASH_SHA512
+MHASH_SHA384
+MHASH_WHIRLPOOL
+MHASH_RIPEMD128
+MHASH_RIPEMD256
+MHASH_RIPEMD320
+MHASH_SNEFRU256
+MHASH_MD2
+MHASH_FNV132
+MHASH_FNV1A32
+MHASH_FNV164
+MHASH_FNV1A64
+MHASH_JOAAT
+MHASH_CRC32C
+MHASH_MURMUR3A
+MHASH_MURMUR3C
+MHASH_MURMUR3F
+MHASH_XXH32
+MHASH_XXH64
+MHASH_XXH3
+MHASH_XXH128
+PHP_SESSION_DISABLED
+PHP_SESSION_NONE
+PHP_SESSION_ACTIVE
+MB_ONIGURUMA_VERSION
+MB_CASE_UPPER
+MB_CASE_LOWER
+MB_CASE_TITLE
+MB_CASE_FOLD
+MB_CASE_UPPER_SIMPLE
+MB_CASE_LOWER_SIMPLE
+MB_CASE_TITLE_SIMPLE
+MB_CASE_FOLD_SIMPLE
+WNOHANG
+WUNTRACED
+WCONTINUED
+WEXITED
+WSTOPPED
+WNOWAIT
+P_ALL
+P_PID
+P_PGID
+P_PIDFD
+SIG_IGN
+SIG_DFL
+SIG_ERR
+SIGHUP
+SIGINT
+SIGQUIT
+SIGILL
+SIGTRAP
+SIGABRT
+SIGIOT
+SIGBUS
+SIGFPE
+SIGKILL
+SIGUSR1
+SIGSEGV
+SIGUSR2
+SIGPIPE
+SIGALRM
+SIGTERM
+SIGSTKFLT
+SIGCLD
+SIGCHLD
+SIGCONT
+SIGSTOP
+SIGTSTP
+SIGTTIN
+SIGTTOU
+SIGURG
+SIGXCPU
+SIGXFSZ
+SIGVTALRM
+SIGPROF
+SIGWINCH
+SIGPOLL
+SIGIO
+SIGPWR
+SIGSYS
+SIGBABY
+SIGRTMIN
+SIGRTMAX
+PRIO_PGRP
+PRIO_USER
+PRIO_PROCESS
+SIG_BLOCK
+SIG_UNBLOCK
+SIG_SETMASK
+SI_USER
+SI_KERNEL
+SI_QUEUE
+SI_TIMER
+SI_MESGQ
+SI_ASYNCIO
+SI_SIGIO
+SI_TKILL
+CLD_EXITED
+CLD_KILLED
+CLD_DUMPED
+CLD_TRAPPED
+CLD_STOPPED
+CLD_CONTINUED
+TRAP_BRKPT
+TRAP_TRACE
+POLL_IN
+POLL_OUT
+POLL_MSG
+POLL_ERR
+POLL_PRI
+POLL_HUP
+ILL_ILLOPC
+ILL_ILLOPN
+ILL_ILLADR
+ILL_ILLTRP
+ILL_PRVOPC
+ILL_PRVREG
+ILL_COPROC
+ILL_BADSTK
+FPE_INTDIV
+FPE_INTOVF
+FPE_FLTDIV
+FPE_FLTOVF
+FPE_FLTUND
+FPE_FLTRES
+FPE_FLTINV
+FPE_FLTSUB
+SEGV_MAPERR
+SEGV_ACCERR
+BUS_ADRALN
+BUS_ADRERR
+BUS_OBJERR
+CLONE_NEWNS
+CLONE_NEWIPC
+CLONE_NEWUTS
+CLONE_NEWNET
+CLONE_NEWPID
+CLONE_NEWUSER
+CLONE_NEWCGROUP
+PCNTL_EINTR
+PCNTL_ECHILD
+PCNTL_EINVAL
+PCNTL_EAGAIN
+PCNTL_ESRCH
+PCNTL_EACCES
+PCNTL_EPERM
+PCNTL_ENOMEM
+PCNTL_E2BIG
+PCNTL_EFAULT
+PCNTL_EIO
+PCNTL_EISDIR
+PCNTL_ELIBBAD
+PCNTL_ELOOP
+PCNTL_EMFILE
+PCNTL_ENAMETOOLONG
+PCNTL_ENFILE
+PCNTL_ENOENT
+PCNTL_ENOEXEC
+PCNTL_ENOTDIR
+PCNTL_ETXTBSY
+PCNTL_ENOSPC
+PCNTL_EUSERS
+EXTR_OVERWRITE
+EXTR_SKIP
+EXTR_PREFIX_SAME
+EXTR_PREFIX_ALL
+EXTR_PREFIX_INVALID
+EXTR_PREFIX_IF_EXISTS
+EXTR_IF_EXISTS
+EXTR_REFS
+SORT_ASC
+SORT_DESC
+SORT_REGULAR
+SORT_NUMERIC
+SORT_STRING
+SORT_LOCALE_STRING
+SORT_NATURAL
+SORT_FLAG_CASE
+CASE_LOWER
+CASE_UPPER
+COUNT_NORMAL
+COUNT_RECURSIVE
+ARRAY_FILTER_USE_BOTH
+ARRAY_FILTER_USE_KEY
+ASSERT_ACTIVE
+ASSERT_CALLBACK
+ASSERT_BAIL
+ASSERT_WARNING
+ASSERT_EXCEPTION
+CONNECTION_ABORTED
+CONNECTION_NORMAL
+CONNECTION_TIMEOUT
+INI_USER
+INI_PERDIR
+INI_SYSTEM
+INI_ALL
+INI_SCANNER_NORMAL
+INI_SCANNER_RAW
+INI_SCANNER_TYPED
+PHP_URL_SCHEME
+PHP_URL_HOST
+PHP_URL_PORT
+PHP_URL_USER
+PHP_URL_PASS
+PHP_URL_PATH
+PHP_URL_QUERY
+PHP_URL_FRAGMENT
+PHP_QUERY_RFC1738
+PHP_QUERY_RFC3986
+M_E
+M_LOG2E
+M_LOG10E
+M_LN2
+M_LN10
+M_PI
+M_PI_2
+M_PI_4
+M_1_PI
+M_2_PI
+M_SQRTPI
+M_2_SQRTPI
+M_LNPI
+M_EULER
+M_SQRT2
+M_SQRT1_2
+M_SQRT3
+INF
+NAN
+PHP_ROUND_HALF_UP
+PHP_ROUND_HALF_DOWN
+PHP_ROUND_HALF_EVEN
+PHP_ROUND_HALF_ODD
+CRYPT_SALT_LENGTH
+CRYPT_STD_DES
+CRYPT_EXT_DES
+CRYPT_MD5
+CRYPT_BLOWFISH
+CRYPT_SHA256
+CRYPT_SHA512
+DNS_A
+DNS_NS
+DNS_CNAME
+DNS_SOA
+DNS_PTR
+DNS_HINFO
+DNS_CAA
+DNS_MX
+DNS_TXT
+DNS_SRV
+DNS_NAPTR
+DNS_AAAA
+DNS_A6
+DNS_ANY
+DNS_ALL
+HTML_SPECIALCHARS
+HTML_ENTITIES
+ENT_COMPAT
+ENT_QUOTES
+ENT_NOQUOTES
+ENT_IGNORE
+ENT_SUBSTITUTE
+ENT_DISALLOWED
+ENT_HTML401
+ENT_XML1
+ENT_XHTML
+ENT_HTML5
+IMAGETYPE_GIF
+IMAGETYPE_JPEG
+IMAGETYPE_PNG
+IMAGETYPE_SWF
+IMAGETYPE_PSD
+IMAGETYPE_BMP
+IMAGETYPE_TIFF_II
+IMAGETYPE_TIFF_MM
+IMAGETYPE_JPC
+IMAGETYPE_JP2
+IMAGETYPE_JPX
+IMAGETYPE_JB2
+IMAGETYPE_SWC
+IMAGETYPE_IFF
+IMAGETYPE_WBMP
+IMAGETYPE_JPEG2000
+IMAGETYPE_XBM
+IMAGETYPE_ICO
+IMAGETYPE_WEBP
+IMAGETYPE_AVIF
+IMAGETYPE_HEIF
+IMAGETYPE_UNKNOWN
+IMAGETYPE_COUNT
+INFO_GENERAL
+INFO_CREDITS
+INFO_CONFIGURATION
+INFO_MODULES
+INFO_ENVIRONMENT
+INFO_VARIABLES
+INFO_LICENSE
+INFO_ALL
+CREDITS_GROUP
+CREDITS_GENERAL
+CREDITS_SAPI
+CREDITS_MODULES
+CREDITS_DOCS
+CREDITS_FULLPAGE
+CREDITS_QA
+CREDITS_ALL
+LOG_EMERG
+LOG_ALERT
+LOG_CRIT
+LOG_ERR
+LOG_WARNING
+LOG_NOTICE
+LOG_INFO
+LOG_DEBUG
+LOG_KERN
+LOG_USER
+LOG_MAIL
+LOG_DAEMON
+LOG_AUTH
+LOG_SYSLOG
+LOG_LPR
+LOG_NEWS
+LOG_UUCP
+LOG_CRON
+LOG_AUTHPRIV
+LOG_LOCAL0
+LOG_LOCAL1
+LOG_LOCAL2
+LOG_LOCAL3
+LOG_LOCAL4
+LOG_LOCAL5
+LOG_LOCAL6
+LOG_LOCAL7
+LOG_PID
+LOG_CONS
+LOG_ODELAY
+LOG_NDELAY
+LOG_NOWAIT
+LOG_PERROR
+STR_PAD_LEFT
+STR_PAD_RIGHT
+STR_PAD_BOTH
+PATHINFO_DIRNAME
+PATHINFO_BASENAME
+PATHINFO_EXTENSION
+PATHINFO_FILENAME
+PATHINFO_ALL
+CHAR_MAX
+LC_CTYPE
+LC_NUMERIC
+LC_TIME
+LC_COLLATE
+LC_MONETARY
+LC_ALL
+LC_MESSAGES
+ABDAY_1
+ABDAY_2
+ABDAY_3
+ABDAY_4
+ABDAY_5
+ABDAY_6
+ABDAY_7
+DAY_1
+DAY_2
+DAY_3
+DAY_4
+DAY_5
+DAY_6
+DAY_7
+ABMON_1
+ABMON_2
+ABMON_3
+ABMON_4
+ABMON_5
+ABMON_6
+ABMON_7
+ABMON_8
+ABMON_9
+ABMON_10
+ABMON_11
+ABMON_12
+MON_1
+MON_2
+MON_3
+MON_4
+MON_5
+MON_6
+MON_7
+MON_8
+MON_9
+MON_10
+MON_11
+MON_12
+AM_STR
+PM_STR
+D_T_FMT
+D_FMT
+T_FMT
+T_FMT_AMPM
+ERA
+ERA_YEAR
+ERA_D_T_FMT
+ERA_D_FMT
+ERA_T_FMT
+ALT_DIGITS
+INT_CURR_SYMBOL
+CURRENCY_SYMBOL
+CRNCYSTR
+MON_DECIMAL_POINT
+MON_THOUSANDS_SEP
+MON_GROUPING
+POSITIVE_SIGN
+NEGATIVE_SIGN
+INT_FRAC_DIGITS
+FRAC_DIGITS
+P_CS_PRECEDES
+P_SEP_BY_SPACE
+N_CS_PRECEDES
+N_SEP_BY_SPACE
+P_SIGN_POSN
+N_SIGN_POSN
+DECIMAL_POINT
+RADIXCHAR
+THOUSANDS_SEP
+THOUSEP
+GROUPING
+YESEXPR
+NOEXPR
+YESSTR
+NOSTR
+CODESET
+SEEK_SET
+SEEK_CUR
+SEEK_END
+LOCK_SH
+LOCK_EX
+LOCK_UN
+LOCK_NB
+STREAM_NOTIFY_CONNECT
+STREAM_NOTIFY_AUTH_REQUIRED
+STREAM_NOTIFY_AUTH_RESULT
+STREAM_NOTIFY_MIME_TYPE_IS
+STREAM_NOTIFY_FILE_SIZE_IS
+STREAM_NOTIFY_REDIRECTED
+STREAM_NOTIFY_PROGRESS
+STREAM_NOTIFY_FAILURE
+STREAM_NOTIFY_COMPLETED
+STREAM_NOTIFY_RESOLVE
+STREAM_NOTIFY_SEVERITY_INFO
+STREAM_NOTIFY_SEVERITY_WARN
+STREAM_NOTIFY_SEVERITY_ERR
+STREAM_FILTER_READ
+STREAM_FILTER_WRITE
+STREAM_FILTER_ALL
+STREAM_CLIENT_PERSISTENT
+STREAM_CLIENT_ASYNC_CONNECT
+STREAM_CLIENT_CONNECT
+STREAM_CRYPTO_METHOD_ANY_CLIENT
+STREAM_CRYPTO_METHOD_SSLv2_CLIENT
+STREAM_CRYPTO_METHOD_SSLv3_CLIENT
+STREAM_CRYPTO_METHOD_SSLv23_CLIENT
+STREAM_CRYPTO_METHOD_TLS_CLIENT
+STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT
+STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT
+STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT
+STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT
+STREAM_CRYPTO_METHOD_ANY_SERVER
+STREAM_CRYPTO_METHOD_SSLv2_SERVER
+STREAM_CRYPTO_METHOD_SSLv3_SERVER
+STREAM_CRYPTO_METHOD_SSLv23_SERVER
+STREAM_CRYPTO_METHOD_TLS_SERVER
+STREAM_CRYPTO_METHOD_TLSv1_0_SERVER
+STREAM_CRYPTO_METHOD_TLSv1_1_SERVER
+STREAM_CRYPTO_METHOD_TLSv1_2_SERVER
+STREAM_CRYPTO_METHOD_TLSv1_3_SERVER
+STREAM_CRYPTO_PROTO_SSLv3
+STREAM_CRYPTO_PROTO_TLSv1_0
+STREAM_CRYPTO_PROTO_TLSv1_1
+STREAM_CRYPTO_PROTO_TLSv1_2
+STREAM_CRYPTO_PROTO_TLSv1_3
+STREAM_SHUT_RD
+STREAM_SHUT_WR
+STREAM_SHUT_RDWR
+STREAM_PF_INET
+STREAM_PF_INET6
+STREAM_PF_UNIX
+STREAM_IPPROTO_IP
+STREAM_IPPROTO_TCP
+STREAM_IPPROTO_UDP
+STREAM_IPPROTO_ICMP
+STREAM_IPPROTO_RAW
+STREAM_SOCK_STREAM
+STREAM_SOCK_DGRAM
+STREAM_SOCK_RAW
+STREAM_SOCK_SEQPACKET
+STREAM_SOCK_RDM
+STREAM_PEEK
+STREAM_OOB
+STREAM_SERVER_BIND
+STREAM_SERVER_LISTEN
+FILE_USE_INCLUDE_PATH
+FILE_IGNORE_NEW_LINES
+FILE_SKIP_EMPTY_LINES
+FILE_APPEND
+FILE_NO_DEFAULT_CONTEXT
+FILE_TEXT
+FILE_BINARY
+FNM_NOESCAPE
+FNM_PATHNAME
+FNM_PERIOD
+FNM_CASEFOLD
+PSFS_PASS_ON
+PSFS_FEED_ME
+PSFS_ERR_FATAL
+PSFS_FLAG_NORMAL
+PSFS_FLAG_FLUSH_INC
+PSFS_FLAG_FLUSH_CLOSE
+PASSWORD_DEFAULT
+PASSWORD_BCRYPT
+PASSWORD_BCRYPT_DEFAULT_COST
+PASSWORD_ARGON2I
+PASSWORD_ARGON2ID
+PASSWORD_ARGON2_PROVIDER
+PASSWORD_ARGON2_DEFAULT_MEMORY_COST
+PASSWORD_ARGON2_DEFAULT_TIME_COST
+PASSWORD_ARGON2_DEFAULT_THREADS
+DIRECTORY_SEPARATOR
+PATH_SEPARATOR
+GLOB_BRACE
+GLOB_ERR
+GLOB_MARK
+GLOB_NOCHECK
+GLOB_NOESCAPE
+GLOB_NOSORT
+GLOB_ONLYDIR
+GLOB_AVAILABLE_FLAGS
+SCANDIR_SORT_ASCENDING
+SCANDIR_SORT_DESCENDING
+SCANDIR_SORT_NONE
+STREAM_USE_PATH
+STREAM_IGNORE_URL
+STREAM_REPORT_ERRORS
+STREAM_MUST_SEEK
+STREAM_URL_STAT_LINK
+STREAM_URL_STAT_QUIET
+STREAM_MKDIR_RECURSIVE
+STREAM_IS_URL
+STREAM_OPTION_BLOCKING
+STREAM_OPTION_READ_TIMEOUT
+STREAM_OPTION_READ_BUFFER
+STREAM_OPTION_WRITE_BUFFER
+STREAM_BUFFER_NONE
+STREAM_BUFFER_LINE
+STREAM_BUFFER_FULL
+STREAM_CAST_AS_STREAM
+STREAM_CAST_FOR_SELECT
+STREAM_META_TOUCH
+STREAM_META_OWNER
+STREAM_META_OWNER_NAME
+STREAM_META_GROUP
+STREAM_META_GROUP_NAME
+STREAM_META_ACCESS
+LIBXML_VERSION
+LIBXML_DOTTED_VERSION
+LIBXML_LOADED_VERSION
+LIBXML_RECOVER
+LIBXML_NOENT
+LIBXML_NO_XXE
+LIBXML_DTDLOAD
+LIBXML_DTDATTR
+LIBXML_DTDVALID
+LIBXML_NOERROR
+LIBXML_NOWARNING
+LIBXML_NOBLANKS
+LIBXML_XINCLUDE
+LIBXML_NSCLEAN
+LIBXML_NOCDATA
+LIBXML_NONET
+LIBXML_PEDANTIC
+LIBXML_COMPACT
+LIBXML_NOXMLDECL
+LIBXML_PARSEHUGE
+LIBXML_BIGLINES
+LIBXML_NOEMPTYTAG
+LIBXML_SCHEMA_CREATE
+LIBXML_HTML_NOIMPLIED
+LIBXML_HTML_NODEFDTD
+LIBXML_ERR_NONE
+LIBXML_ERR_WARNING
+LIBXML_ERR_ERROR
+LIBXML_ERR_FATAL
+IMAGETYPE_SVG
+OPENSSL_VERSION_TEXT
+OPENSSL_VERSION_NUMBER
+X509_PURPOSE_SSL_CLIENT
+X509_PURPOSE_SSL_SERVER
+X509_PURPOSE_NS_SSL_SERVER
+X509_PURPOSE_SMIME_SIGN
+X509_PURPOSE_SMIME_ENCRYPT
+X509_PURPOSE_CRL_SIGN
+X509_PURPOSE_ANY
+X509_PURPOSE_OCSP_HELPER
+X509_PURPOSE_TIMESTAMP_SIGN
+OPENSSL_ALGO_SHA1
+OPENSSL_ALGO_MD5
+OPENSSL_ALGO_MD4
+OPENSSL_ALGO_SHA224
+OPENSSL_ALGO_SHA256
+OPENSSL_ALGO_SHA384
+OPENSSL_ALGO_SHA512
+OPENSSL_ALGO_RMD160
+PKCS7_DETACHED
+PKCS7_TEXT
+PKCS7_NOINTERN
+PKCS7_NOVERIFY
+PKCS7_NOCHAIN
+PKCS7_NOCERTS
+PKCS7_NOATTR
+PKCS7_BINARY
+PKCS7_NOSIGS
+PKCS7_NOOLDMIMETYPE
+PKCS7_NOSMIMECAP
+PKCS7_CRLFEOL
+PKCS7_NOCRL
+PKCS7_NO_DUAL_CONTENT
+OPENSSL_CMS_DETACHED
+OPENSSL_CMS_TEXT
+OPENSSL_CMS_NOINTERN
+OPENSSL_CMS_NOVERIFY
+OPENSSL_CMS_NOCERTS
+OPENSSL_CMS_NOATTR
+OPENSSL_CMS_BINARY
+OPENSSL_CMS_NOSIGS
+OPENSSL_CMS_OLDMIMETYPE
+OPENSSL_PKCS1_PADDING
+OPENSSL_NO_PADDING
+OPENSSL_PKCS1_OAEP_PADDING
+OPENSSL_PKCS1_PSS_PADDING
+OPENSSL_DEFAULT_STREAM_CIPHERS
+OPENSSL_CIPHER_RC2_40
+OPENSSL_CIPHER_RC2_128
+OPENSSL_CIPHER_RC2_64
+OPENSSL_CIPHER_DES
+OPENSSL_CIPHER_3DES
+OPENSSL_CIPHER_AES_128_CBC
+OPENSSL_CIPHER_AES_192_CBC
+OPENSSL_CIPHER_AES_256_CBC
+OPENSSL_KEYTYPE_RSA
+OPENSSL_KEYTYPE_DSA
+OPENSSL_KEYTYPE_DH
+OPENSSL_KEYTYPE_EC
+OPENSSL_KEYTYPE_X25519
+OPENSSL_KEYTYPE_ED25519
+OPENSSL_KEYTYPE_X448
+OPENSSL_KEYTYPE_ED448
+OPENSSL_RAW_DATA
+OPENSSL_ZERO_PADDING
+OPENSSL_DONT_ZERO_PAD_KEY
+OPENSSL_TLSEXT_SERVER_NAME
+OPENSSL_ENCODING_DER
+OPENSSL_ENCODING_SMIME
+OPENSSL_ENCODING_PEM
+POSIX_F_OK
+POSIX_X_OK
+POSIX_W_OK
+POSIX_R_OK
+POSIX_S_IFREG
+POSIX_S_IFCHR
+POSIX_S_IFBLK
+POSIX_S_IFIFO
+POSIX_S_IFSOCK
+POSIX_RLIMIT_AS
+POSIX_RLIMIT_CORE
+POSIX_RLIMIT_CPU
+POSIX_RLIMIT_DATA
+POSIX_RLIMIT_FSIZE
+POSIX_RLIMIT_LOCKS
+POSIX_RLIMIT_MEMLOCK
+POSIX_RLIMIT_MSGQUEUE
+POSIX_RLIMIT_NICE
+POSIX_RLIMIT_NOFILE
+POSIX_RLIMIT_NPROC
+POSIX_RLIMIT_RSS
+POSIX_RLIMIT_RTPRIO
+POSIX_RLIMIT_RTTIME
+POSIX_RLIMIT_SIGPENDING
+POSIX_RLIMIT_STACK
+POSIX_RLIMIT_INFINITY
+POSIX_SC_ARG_MAX
+POSIX_SC_CHILD_MAX
+POSIX_SC_CLK_TCK
+POSIX_SC_PAGESIZE
+POSIX_SC_NPROCESSORS_CONF
+POSIX_SC_NPROCESSORS_ONLN
+POSIX_PC_LINK_MAX
+POSIX_PC_MAX_CANON
+POSIX_PC_MAX_INPUT
+POSIX_PC_NAME_MAX
+POSIX_PC_PATH_MAX
+POSIX_PC_PIPE_BUF
+POSIX_PC_CHOWN_RESTRICTED
+POSIX_PC_NO_TRUNC
+POSIX_PC_ALLOC_SIZE_MIN
+POSIX_PC_SYMLINK_MAX
+POSIX_SC_OPEN_MAX
+MT_RAND_MT19937
+MT_RAND_PHP
+READLINE_LIB
+XML_ELEMENT_NODE
+XML_ATTRIBUTE_NODE
+XML_TEXT_NODE
+XML_CDATA_SECTION_NODE
+XML_ENTITY_REF_NODE
+XML_ENTITY_NODE
+XML_PI_NODE
+XML_COMMENT_NODE
+XML_DOCUMENT_NODE
+XML_DOCUMENT_TYPE_NODE
+XML_DOCUMENT_FRAG_NODE
+XML_NOTATION_NODE
+XML_HTML_DOCUMENT_NODE
+XML_DTD_NODE
+XML_ELEMENT_DECL_NODE
+XML_ATTRIBUTE_DECL_NODE
+XML_ENTITY_DECL_NODE
+XML_NAMESPACE_DECL_NODE
+XML_LOCAL_NAMESPACE
+XML_ATTRIBUTE_CDATA
+XML_ATTRIBUTE_ID
+XML_ATTRIBUTE_IDREF
+XML_ATTRIBUTE_IDREFS
+XML_ATTRIBUTE_ENTITY
+XML_ATTRIBUTE_NMTOKEN
+XML_ATTRIBUTE_NMTOKENS
+XML_ATTRIBUTE_ENUMERATION
+XML_ATTRIBUTE_NOTATION
+DOM_PHP_ERR
+DOM_INDEX_SIZE_ERR
+DOMSTRING_SIZE_ERR
+DOM_HIERARCHY_REQUEST_ERR
+DOM_WRONG_DOCUMENT_ERR
+DOM_INVALID_CHARACTER_ERR
+DOM_NO_DATA_ALLOWED_ERR
+DOM_NO_MODIFICATION_ALLOWED_ERR
+DOM_NOT_FOUND_ERR
+DOM_NOT_SUPPORTED_ERR
+DOM_INUSE_ATTRIBUTE_ERR
+DOM_INVALID_STATE_ERR
+DOM_SYNTAX_ERR
+DOM_INVALID_MODIFICATION_ERR
+DOM_NAMESPACE_ERR
+DOM_INVALID_ACCESS_ERR
+DOM_VALIDATION_ERR
+Dom\INDEX_SIZE_ERR
+Dom\STRING_SIZE_ERR
+Dom\HIERARCHY_REQUEST_ERR
+Dom\WRONG_DOCUMENT_ERR
+Dom\INVALID_CHARACTER_ERR
+Dom\NO_DATA_ALLOWED_ERR
+Dom\NO_MODIFICATION_ALLOWED_ERR
+Dom\NOT_FOUND_ERR
+Dom\NOT_SUPPORTED_ERR
+Dom\INUSE_ATTRIBUTE_ERR
+Dom\INVALID_STATE_ERR
+Dom\SYNTAX_ERR
+Dom\INVALID_MODIFICATION_ERR
+Dom\NAMESPACE_ERR
+Dom\VALIDATION_ERR
+Dom\HTML_NO_DEFAULT_NS
+T_LNUMBER
+T_DNUMBER
+T_STRING
+T_NAME_FULLY_QUALIFIED
+T_NAME_RELATIVE
+T_NAME_QUALIFIED
+T_VARIABLE
+T_INLINE_HTML
+T_ENCAPSED_AND_WHITESPACE
+T_CONSTANT_ENCAPSED_STRING
+T_STRING_VARNAME
+T_NUM_STRING
+T_INCLUDE
+T_INCLUDE_ONCE
+T_EVAL
+T_REQUIRE
+T_REQUIRE_ONCE
+T_LOGICAL_OR
+T_LOGICAL_XOR
+T_LOGICAL_AND
+T_PRINT
+T_YIELD
+T_YIELD_FROM
+T_INSTANCEOF
+T_NEW
+T_CLONE
+T_EXIT
+T_IF
+T_ELSEIF
+T_ELSE
+T_ENDIF
+T_ECHO
+T_DO
+T_WHILE
+T_ENDWHILE
+T_FOR
+T_ENDFOR
+T_FOREACH
+T_ENDFOREACH
+T_DECLARE
+T_ENDDECLARE
+T_AS
+T_SWITCH
+T_ENDSWITCH
+T_CASE
+T_DEFAULT
+T_MATCH
+T_BREAK
+T_CONTINUE
+T_GOTO
+T_FUNCTION
+T_FN
+T_CONST
+T_RETURN
+T_TRY
+T_CATCH
+T_FINALLY
+T_THROW
+T_USE
+T_INSTEADOF
+T_GLOBAL
+T_STATIC
+T_ABSTRACT
+T_FINAL
+T_PRIVATE
+T_PROTECTED
+T_PUBLIC
+T_PRIVATE_SET
+T_PROTECTED_SET
+T_PUBLIC_SET
+T_READONLY
+T_VAR
+T_UNSET
+T_ISSET
+T_EMPTY
+T_HALT_COMPILER
+T_CLASS
+T_TRAIT
+T_INTERFACE
+T_ENUM
+T_EXTENDS
+T_IMPLEMENTS
+T_NAMESPACE
+T_LIST
+T_ARRAY
+T_CALLABLE
+T_LINE
+T_FILE
+T_DIR
+T_CLASS_C
+T_TRAIT_C
+T_METHOD_C
+T_FUNC_C
+T_PROPERTY_C
+T_NS_C
+T_ATTRIBUTE
+T_PLUS_EQUAL
+T_MINUS_EQUAL
+T_MUL_EQUAL
+T_DIV_EQUAL
+T_CONCAT_EQUAL
+T_MOD_EQUAL
+T_AND_EQUAL
+T_OR_EQUAL
+T_XOR_EQUAL
+T_SL_EQUAL
+T_SR_EQUAL
+T_COALESCE_EQUAL
+T_BOOLEAN_OR
+T_BOOLEAN_AND
+T_IS_EQUAL
+T_IS_NOT_EQUAL
+T_IS_IDENTICAL
+T_IS_NOT_IDENTICAL
+T_IS_SMALLER_OR_EQUAL
+T_IS_GREATER_OR_EQUAL
+T_SPACESHIP
+T_SL
+T_SR
+T_INC
+T_DEC
+T_INT_CAST
+T_DOUBLE_CAST
+T_STRING_CAST
+T_ARRAY_CAST
+T_OBJECT_CAST
+T_BOOL_CAST
+T_UNSET_CAST
+T_VOID_CAST
+T_OBJECT_OPERATOR
+T_NULLSAFE_OBJECT_OPERATOR
+T_DOUBLE_ARROW
+T_COMMENT
+T_DOC_COMMENT
+T_OPEN_TAG
+T_OPEN_TAG_WITH_ECHO
+T_CLOSE_TAG
+T_WHITESPACE
+T_START_HEREDOC
+T_END_HEREDOC
+T_DOLLAR_OPEN_CURLY_BRACES
+T_CURLY_OPEN
+T_PAAMAYIM_NEKUDOTAYIM
+T_NS_SEPARATOR
+T_ELLIPSIS
+T_COALESCE
+T_POW
+T_POW_EQUAL
+T_PIPE
+T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG
+T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG
+T_BAD_CHARACTER
+T_DOUBLE_COLON
+TOKEN_PARSE
+XML_ERROR_NONE
+XML_ERROR_NO_MEMORY
+XML_ERROR_SYNTAX
+XML_ERROR_NO_ELEMENTS
+XML_ERROR_INVALID_TOKEN
+XML_ERROR_UNCLOSED_TOKEN
+XML_ERROR_PARTIAL_CHAR
+XML_ERROR_TAG_MISMATCH
+XML_ERROR_DUPLICATE_ATTRIBUTE
+XML_ERROR_JUNK_AFTER_DOC_ELEMENT
+XML_ERROR_PARAM_ENTITY_REF
+XML_ERROR_UNDEFINED_ENTITY
+XML_ERROR_RECURSIVE_ENTITY_REF
+XML_ERROR_ASYNC_ENTITY
+XML_ERROR_BAD_CHAR_REF
+XML_ERROR_BINARY_ENTITY_REF
+XML_ERROR_ATTRIBUTE_EXTERNAL_ENTITY_REF
+XML_ERROR_MISPLACED_XML_PI
+XML_ERROR_UNKNOWN_ENCODING
+XML_ERROR_INCORRECT_ENCODING
+XML_ERROR_UNCLOSED_CDATA_SECTION
+XML_ERROR_EXTERNAL_ENTITY_HANDLING
+XML_OPTION_CASE_FOLDING
+XML_OPTION_TARGET_ENCODING
+XML_OPTION_SKIP_TAGSTART
+XML_OPTION_SKIP_WHITE
+XML_OPTION_PARSE_HUGE
+XML_SAX_IMPL
+CURLOPT_AUTOREFERER
+CURLOPT_BINARYTRANSFER
+CURLOPT_BUFFERSIZE
+CURLOPT_CAINFO
+CURLOPT_CAPATH
+CURLOPT_CONNECTTIMEOUT
+CURLOPT_COOKIE
+CURLOPT_COOKIEFILE
+CURLOPT_COOKIEJAR
+CURLOPT_COOKIESESSION
+CURLOPT_CRLF
+CURLOPT_CUSTOMREQUEST
+CURLOPT_DNS_CACHE_TIMEOUT
+CURLOPT_DNS_USE_GLOBAL_CACHE
+CURLOPT_EGDSOCKET
+CURLOPT_ENCODING
+CURLOPT_FAILONERROR
+CURLOPT_FILE
+CURLOPT_FILETIME
+CURLOPT_FOLLOWLOCATION
+CURLOPT_FORBID_REUSE
+CURLOPT_FRESH_CONNECT
+CURLOPT_FTPAPPEND
+CURLOPT_FTPLISTONLY
+CURLOPT_FTPPORT
+CURLOPT_FTP_USE_EPRT
+CURLOPT_FTP_USE_EPSV
+CURLOPT_HEADER
+CURLOPT_HEADERFUNCTION
+CURLOPT_HTTP200ALIASES
+CURLOPT_HTTPGET
+CURLOPT_HTTPHEADER
+CURLOPT_HTTPPROXYTUNNEL
+CURLOPT_HTTP_VERSION
+CURLOPT_INFILE
+CURLOPT_INFILESIZE
+CURLOPT_INFILESIZE_LARGE
+CURLOPT_INTERFACE
+CURLOPT_KRB4LEVEL
+CURLOPT_LOW_SPEED_LIMIT
+CURLOPT_LOW_SPEED_TIME
+CURLOPT_MAXCONNECTS
+CURLOPT_MAXREDIRS
+CURLOPT_NETRC
+CURLOPT_NOBODY
+CURLOPT_NOPROGRESS
+CURLOPT_NOSIGNAL
+CURLOPT_PORT
+CURLOPT_POST
+CURLOPT_POSTFIELDS
+CURLOPT_POSTQUOTE
+CURLOPT_PREQUOTE
+CURLOPT_PRIVATE
+CURLOPT_PROGRESSFUNCTION
+CURLOPT_PROXY
+CURLOPT_PROXYPORT
+CURLOPT_PROXYTYPE
+CURLOPT_PROXYUSERPWD
+CURLOPT_PUT
+CURLOPT_QUOTE
+CURLOPT_RANDOM_FILE
+CURLOPT_RANGE
+CURLOPT_READDATA
+CURLOPT_READFUNCTION
+CURLOPT_REFERER
+CURLOPT_RESUME_FROM
+CURLOPT_RETURNTRANSFER
+CURLOPT_SHARE
+CURLOPT_SSLCERT
+CURLOPT_SSLCERTPASSWD
+CURLOPT_SSLCERTTYPE
+CURLOPT_SSLENGINE
+CURLOPT_SSLENGINE_DEFAULT
+CURLOPT_SSLKEY
+CURLOPT_SSLKEYPASSWD
+CURLOPT_SSLKEYTYPE
+CURLOPT_SSLVERSION
+CURLOPT_SSL_CIPHER_LIST
+CURLOPT_SSL_VERIFYHOST
+CURLOPT_SSL_VERIFYPEER
+CURLOPT_STDERR
+CURLOPT_TCP_KEEPCNT
+CURLOPT_TELNETOPTIONS
+CURLOPT_TIMECONDITION
+CURLOPT_TIMEOUT
+CURLOPT_TIMEVALUE
+CURLOPT_TRANSFERTEXT
+CURLOPT_UNRESTRICTED_AUTH
+CURLOPT_UPLOAD
+CURLOPT_URL
+CURLOPT_USERAGENT
+CURLOPT_USERPWD
+CURLOPT_VERBOSE
+CURLOPT_WRITEFUNCTION
+CURLOPT_WRITEHEADER
+CURLOPT_XFERINFOFUNCTION
+CURLOPT_DEBUGFUNCTION
+CURLFOLLOW_ALL
+CURLFOLLOW_OBEYCODE
+CURLFOLLOW_FIRSTONLY
+CURLINFO_TEXT
+CURLINFO_HEADER_IN
+CURLINFO_DATA_IN
+CURLINFO_DATA_OUT
+CURLINFO_SSL_DATA_OUT
+CURLINFO_SSL_DATA_IN
+CURLE_ABORTED_BY_CALLBACK
+CURLE_BAD_CALLING_ORDER
+CURLE_BAD_CONTENT_ENCODING
+CURLE_BAD_DOWNLOAD_RESUME
+CURLE_BAD_FUNCTION_ARGUMENT
+CURLE_BAD_PASSWORD_ENTERED
+CURLE_COULDNT_CONNECT
+CURLE_COULDNT_RESOLVE_HOST
+CURLE_COULDNT_RESOLVE_PROXY
+CURLE_FAILED_INIT
+CURLE_FILE_COULDNT_READ_FILE
+CURLE_FTP_ACCESS_DENIED
+CURLE_FTP_BAD_DOWNLOAD_RESUME
+CURLE_FTP_CANT_GET_HOST
+CURLE_FTP_CANT_RECONNECT
+CURLE_FTP_COULDNT_GET_SIZE
+CURLE_FTP_COULDNT_RETR_FILE
+CURLE_FTP_COULDNT_SET_ASCII
+CURLE_FTP_COULDNT_SET_BINARY
+CURLE_FTP_COULDNT_STOR_FILE
+CURLE_FTP_COULDNT_USE_REST
+CURLE_FTP_PARTIAL_FILE
+CURLE_FTP_PORT_FAILED
+CURLE_FTP_QUOTE_ERROR
+CURLE_FTP_USER_PASSWORD_INCORRECT
+CURLE_FTP_WEIRD_227_FORMAT
+CURLE_FTP_WEIRD_PASS_REPLY
+CURLE_FTP_WEIRD_PASV_REPLY
+CURLE_FTP_WEIRD_SERVER_REPLY
+CURLE_FTP_WEIRD_USER_REPLY
+CURLE_FTP_WRITE_ERROR
+CURLE_FUNCTION_NOT_FOUND
+CURLE_GOT_NOTHING
+CURLE_HTTP_NOT_FOUND
+CURLE_HTTP_PORT_FAILED
+CURLE_HTTP_POST_ERROR
+CURLE_HTTP_RANGE_ERROR
+CURLE_HTTP_RETURNED_ERROR
+CURLE_LDAP_CANNOT_BIND
+CURLE_LDAP_SEARCH_FAILED
+CURLE_LIBRARY_NOT_FOUND
+CURLE_MALFORMAT_USER
+CURLE_OBSOLETE
+CURLE_OK
+CURLE_OPERATION_TIMEDOUT
+CURLE_OPERATION_TIMEOUTED
+CURLE_OUT_OF_MEMORY
+CURLE_PARTIAL_FILE
+CURLE_READ_ERROR
+CURLE_RECV_ERROR
+CURLE_SEND_ERROR
+CURLE_SHARE_IN_USE
+CURLE_SSL_CACERT
+CURLE_SSL_CERTPROBLEM
+CURLE_SSL_CIPHER
+CURLE_SSL_CONNECT_ERROR
+CURLE_SSL_ENGINE_NOTFOUND
+CURLE_SSL_ENGINE_SETFAILED
+CURLE_SSL_PEER_CERTIFICATE
+CURLE_SSL_PINNEDPUBKEYNOTMATCH
+CURLE_TELNET_OPTION_SYNTAX
+CURLE_TOO_MANY_REDIRECTS
+CURLE_UNKNOWN_TELNET_OPTION
+CURLE_UNSUPPORTED_PROTOCOL
+CURLE_URL_MALFORMAT
+CURLE_URL_MALFORMAT_USER
+CURLE_WRITE_ERROR
+CURLINFO_CONNECT_TIME
+CURLINFO_CONTENT_LENGTH_DOWNLOAD
+CURLINFO_CONTENT_LENGTH_UPLOAD
+CURLINFO_CONTENT_TYPE
+CURLINFO_EFFECTIVE_URL
+CURLINFO_FILETIME
+CURLINFO_HEADER_OUT
+CURLINFO_HEADER_SIZE
+CURLINFO_HTTP_CODE
+CURLINFO_LASTONE
+CURLINFO_NAMELOOKUP_TIME
+CURLINFO_PRETRANSFER_TIME
+CURLINFO_PRIVATE
+CURLINFO_REDIRECT_COUNT
+CURLINFO_REDIRECT_TIME
+CURLINFO_REQUEST_SIZE
+CURLINFO_SIZE_DOWNLOAD
+CURLINFO_SIZE_UPLOAD
+CURLINFO_SPEED_DOWNLOAD
+CURLINFO_SPEED_UPLOAD
+CURLINFO_SSL_VERIFYRESULT
+CURLINFO_STARTTRANSFER_TIME
+CURLINFO_TOTAL_TIME
+CURLINFO_EFFECTIVE_METHOD
+CURLINFO_CAPATH
+CURLINFO_CAINFO
+CURLINFO_HTTPAUTH_USED
+CURLINFO_PROXYAUTH_USED
+CURLMSG_DONE
+CURLVERSION_NOW
+CURLM_BAD_EASY_HANDLE
+CURLM_BAD_HANDLE
+CURLM_CALL_MULTI_PERFORM
+CURLM_INTERNAL_ERROR
+CURLM_OK
+CURLM_OUT_OF_MEMORY
+CURLM_ADDED_ALREADY
+CURLPROXY_HTTP
+CURLPROXY_SOCKS4
+CURLPROXY_SOCKS5
+CURLSHOPT_NONE
+CURLSHOPT_SHARE
+CURLSHOPT_UNSHARE
+CURL_HTTP_VERSION_1_0
+CURL_HTTP_VERSION_1_1
+CURL_HTTP_VERSION_NONE
+CURL_LOCK_DATA_COOKIE
+CURL_LOCK_DATA_DNS
+CURL_LOCK_DATA_SSL_SESSION
+CURL_NETRC_IGNORED
+CURL_NETRC_OPTIONAL
+CURL_NETRC_REQUIRED
+CURL_SSLVERSION_DEFAULT
+CURL_SSLVERSION_SSLv2
+CURL_SSLVERSION_SSLv3
+CURL_SSLVERSION_TLSv1
+CURL_TIMECOND_IFMODSINCE
+CURL_TIMECOND_IFUNMODSINCE
+CURL_TIMECOND_LASTMOD
+CURL_TIMECOND_NONE
+CURL_VERSION_ASYNCHDNS
+CURL_VERSION_CONV
+CURL_VERSION_DEBUG
+CURL_VERSION_GSSNEGOTIATE
+CURL_VERSION_IDN
+CURL_VERSION_IPV6
+CURL_VERSION_KERBEROS4
+CURL_VERSION_LARGEFILE
+CURL_VERSION_LIBZ
+CURL_VERSION_NTLM
+CURL_VERSION_SPNEGO
+CURL_VERSION_SSL
+CURL_VERSION_SSPI
+CURLOPT_HTTPAUTH
+CURLAUTH_ANY
+CURLAUTH_ANYSAFE
+CURLAUTH_BASIC
+CURLAUTH_DIGEST
+CURLAUTH_GSSNEGOTIATE
+CURLAUTH_NONE
+CURLAUTH_NTLM
+CURLINFO_HTTP_CONNECTCODE
+CURLOPT_FTP_CREATE_MISSING_DIRS
+CURLOPT_PROXYAUTH
+CURLE_FILESIZE_EXCEEDED
+CURLE_LDAP_INVALID_URL
+CURLINFO_HTTPAUTH_AVAIL
+CURLINFO_RESPONSE_CODE
+CURLINFO_PROXYAUTH_AVAIL
+CURLOPT_FTP_RESPONSE_TIMEOUT
+CURLOPT_SERVER_RESPONSE_TIMEOUT
+CURLOPT_IPRESOLVE
+CURLOPT_MAXFILESIZE
+CURL_IPRESOLVE_V4
+CURL_IPRESOLVE_V6
+CURL_IPRESOLVE_WHATEVER
+CURLE_FTP_SSL_FAILED
+CURLFTPSSL_ALL
+CURLFTPSSL_CONTROL
+CURLFTPSSL_NONE
+CURLFTPSSL_TRY
+CURLOPT_FTP_SSL
+CURLOPT_NETRC_FILE
+CURLOPT_MAXFILESIZE_LARGE
+CURLOPT_TCP_NODELAY
+CURLFTPAUTH_DEFAULT
+CURLFTPAUTH_SSL
+CURLFTPAUTH_TLS
+CURLOPT_FTPSSLAUTH
+CURLOPT_FTP_ACCOUNT
+CURLINFO_OS_ERRNO
+CURLINFO_NUM_CONNECTS
+CURLINFO_SSL_ENGINES
+CURLINFO_COOKIELIST
+CURLOPT_COOKIELIST
+CURLOPT_IGNORE_CONTENT_LENGTH
+CURLOPT_FTP_SKIP_PASV_IP
+CURLOPT_FTP_FILEMETHOD
+CURLOPT_CONNECT_ONLY
+CURLOPT_LOCALPORT
+CURLOPT_LOCALPORTRANGE
+CURLFTPMETHOD_DEFAULT
+CURLFTPMETHOD_MULTICWD
+CURLFTPMETHOD_NOCWD
+CURLFTPMETHOD_SINGLECWD
+CURLINFO_FTP_ENTRY_PATH
+CURLOPT_FTP_ALTERNATIVE_TO_USER
+CURLOPT_MAX_RECV_SPEED_LARGE
+CURLOPT_MAX_SEND_SPEED_LARGE
+CURLE_SSL_CACERT_BADFILE
+CURLOPT_SSL_SESSIONID_CACHE
+CURLMOPT_PIPELINING
+CURLE_SSH
+CURLOPT_FTP_SSL_CCC
+CURLOPT_SSH_AUTH_TYPES
+CURLOPT_SSH_PRIVATE_KEYFILE
+CURLOPT_SSH_PUBLIC_KEYFILE
+CURLFTPSSL_CCC_ACTIVE
+CURLFTPSSL_CCC_NONE
+CURLFTPSSL_CCC_PASSIVE
+CURLOPT_CONNECTTIMEOUT_MS
+CURLOPT_HTTP_CONTENT_DECODING
+CURLOPT_HTTP_TRANSFER_DECODING
+CURLOPT_TIMEOUT_MS
+CURLMOPT_MAXCONNECTS
+CURLOPT_KRBLEVEL
+CURLOPT_NEW_DIRECTORY_PERMS
+CURLOPT_NEW_FILE_PERMS
+CURLOPT_APPEND
+CURLOPT_DIRLISTONLY
+CURLOPT_USE_SSL
+CURLUSESSL_ALL
+CURLUSESSL_CONTROL
+CURLUSESSL_NONE
+CURLUSESSL_TRY
+CURLOPT_SSH_HOST_PUBLIC_KEY_MD5
+CURLOPT_PROXY_TRANSFER_MODE
+CURLPAUSE_ALL
+CURLPAUSE_CONT
+CURLPAUSE_RECV
+CURLPAUSE_RECV_CONT
+CURLPAUSE_SEND
+CURLPAUSE_SEND_CONT
+CURL_READFUNC_PAUSE
+CURL_WRITEFUNC_PAUSE
+CURLPROXY_SOCKS4A
+CURLPROXY_SOCKS5_HOSTNAME
+CURLINFO_REDIRECT_URL
+CURLINFO_APPCONNECT_TIME
+CURLINFO_PRIMARY_IP
+CURLOPT_ADDRESS_SCOPE
+CURLOPT_CRLFILE
+CURLOPT_ISSUERCERT
+CURLOPT_KEYPASSWD
+CURLSSH_AUTH_ANY
+CURLSSH_AUTH_DEFAULT
+CURLSSH_AUTH_HOST
+CURLSSH_AUTH_KEYBOARD
+CURLSSH_AUTH_NONE
+CURLSSH_AUTH_PASSWORD
+CURLSSH_AUTH_PUBLICKEY
+CURLINFO_CERTINFO
+CURLOPT_CERTINFO
+CURLOPT_PASSWORD
+CURLOPT_POSTREDIR
+CURLOPT_PROXYPASSWORD
+CURLOPT_PROXYUSERNAME
+CURLOPT_USERNAME
+CURL_REDIR_POST_301
+CURL_REDIR_POST_302
+CURL_REDIR_POST_ALL
+CURLAUTH_DIGEST_IE
+CURLINFO_CONDITION_UNMET
+CURLOPT_NOPROXY
+CURLOPT_PROTOCOLS
+CURLOPT_REDIR_PROTOCOLS
+CURLOPT_SOCKS5_GSSAPI_NEC
+CURLOPT_SOCKS5_GSSAPI_SERVICE
+CURLOPT_TFTP_BLKSIZE
+CURLPROTO_ALL
+CURLPROTO_DICT
+CURLPROTO_FILE
+CURLPROTO_FTP
+CURLPROTO_FTPS
+CURLPROTO_HTTP
+CURLPROTO_HTTPS
+CURLPROTO_LDAP
+CURLPROTO_LDAPS
+CURLPROTO_SCP
+CURLPROTO_SFTP
+CURLPROTO_TELNET
+CURLPROTO_TFTP
+CURLPROXY_HTTP_1_0
+CURLFTP_CREATE_DIR
+CURLFTP_CREATE_DIR_NONE
+CURLFTP_CREATE_DIR_RETRY
+CURL_VERSION_CURLDEBUG
+CURLOPT_SSH_KNOWNHOSTS
+CURLKHMATCH_OK
+CURLKHMATCH_MISMATCH
+CURLKHMATCH_MISSING
+CURLKHMATCH_LAST
+CURLINFO_RTSP_CLIENT_CSEQ
+CURLINFO_RTSP_CSEQ_RECV
+CURLINFO_RTSP_SERVER_CSEQ
+CURLINFO_RTSP_SESSION_ID
+CURLOPT_FTP_USE_PRET
+CURLOPT_MAIL_FROM
+CURLOPT_MAIL_RCPT
+CURLOPT_RTSP_CLIENT_CSEQ
+CURLOPT_RTSP_REQUEST
+CURLOPT_RTSP_SERVER_CSEQ
+CURLOPT_RTSP_SESSION_ID
+CURLOPT_RTSP_STREAM_URI
+CURLOPT_RTSP_TRANSPORT
+CURLPROTO_IMAP
+CURLPROTO_IMAPS
+CURLPROTO_POP3
+CURLPROTO_POP3S
+CURLPROTO_RTSP
+CURLPROTO_SMTP
+CURLPROTO_SMTPS
+CURL_RTSPREQ_ANNOUNCE
+CURL_RTSPREQ_DESCRIBE
+CURL_RTSPREQ_GET_PARAMETER
+CURL_RTSPREQ_OPTIONS
+CURL_RTSPREQ_PAUSE
+CURL_RTSPREQ_PLAY
+CURL_RTSPREQ_RECEIVE
+CURL_RTSPREQ_RECORD
+CURL_RTSPREQ_SET_PARAMETER
+CURL_RTSPREQ_SETUP
+CURL_RTSPREQ_TEARDOWN
+CURLINFO_LOCAL_IP
+CURLINFO_LOCAL_PORT
+CURLINFO_PRIMARY_PORT
+CURLOPT_FNMATCH_FUNCTION
+CURLOPT_WILDCARDMATCH
+CURLPROTO_RTMP
+CURLPROTO_RTMPE
+CURLPROTO_RTMPS
+CURLPROTO_RTMPT
+CURLPROTO_RTMPTE
+CURLPROTO_RTMPTS
+CURL_FNMATCHFUNC_FAIL
+CURL_FNMATCHFUNC_MATCH
+CURL_FNMATCHFUNC_NOMATCH
+CURLPROTO_GOPHER
+CURLAUTH_ONLY
+CURLOPT_RESOLVE
+CURLOPT_TLSAUTH_PASSWORD
+CURLOPT_TLSAUTH_TYPE
+CURLOPT_TLSAUTH_USERNAME
+CURL_TLSAUTH_SRP
+CURL_VERSION_TLSAUTH_SRP
+CURLOPT_ACCEPT_ENCODING
+CURLOPT_TRANSFER_ENCODING
+CURLAUTH_NTLM_WB
+CURLGSSAPI_DELEGATION_FLAG
+CURLGSSAPI_DELEGATION_POLICY_FLAG
+CURLOPT_GSSAPI_DELEGATION
+CURL_VERSION_NTLM_WB
+CURLOPT_ACCEPTTIMEOUT_MS
+CURLOPT_DNS_SERVERS
+CURLOPT_MAIL_AUTH
+CURLOPT_SSL_OPTIONS
+CURLOPT_TCP_KEEPALIVE
+CURLOPT_TCP_KEEPIDLE
+CURLOPT_TCP_KEEPINTVL
+CURLSSLOPT_ALLOW_BEAST
+CURL_REDIR_POST_303
+CURLSSH_AUTH_AGENT
+CURLMOPT_CHUNK_LENGTH_PENALTY_SIZE
+CURLMOPT_CONTENT_LENGTH_PENALTY_SIZE
+CURLMOPT_MAX_HOST_CONNECTIONS
+CURLMOPT_MAX_PIPELINE_LENGTH
+CURLMOPT_MAX_TOTAL_CONNECTIONS
+CURLOPT_SASL_IR
+CURLOPT_DNS_INTERFACE
+CURLOPT_DNS_LOCAL_IP4
+CURLOPT_DNS_LOCAL_IP6
+CURLOPT_XOAUTH2_BEARER
+CURL_HTTP_VERSION_2_0
+CURL_VERSION_HTTP2
+CURLOPT_LOGIN_OPTIONS
+CURL_SSLVERSION_TLSv1_0
+CURL_SSLVERSION_TLSv1_1
+CURL_SSLVERSION_TLSv1_2
+CURLOPT_EXPECT_100_TIMEOUT_MS
+CURLOPT_SSL_ENABLE_ALPN
+CURLOPT_SSL_ENABLE_NPN
+CURLHEADER_SEPARATE
+CURLHEADER_UNIFIED
+CURLOPT_HEADEROPT
+CURLOPT_PROXYHEADER
+CURLAUTH_NEGOTIATE
+CURL_VERSION_GSSAPI
+CURLOPT_PINNEDPUBLICKEY
+CURLOPT_UNIX_SOCKET_PATH
+CURLPROTO_SMB
+CURLPROTO_SMBS
+CURL_VERSION_KERBEROS5
+CURL_VERSION_UNIX_SOCKETS
+CURLOPT_SSL_VERIFYSTATUS
+CURLOPT_PATH_AS_IS
+CURLOPT_SSL_FALSESTART
+CURL_HTTP_VERSION_2
+CURLOPT_PIPEWAIT
+CURLOPT_PROXY_SERVICE_NAME
+CURLOPT_SERVICE_NAME
+CURLPIPE_NOTHING
+CURLPIPE_HTTP1
+CURLPIPE_MULTIPLEX
+CURLSSLOPT_NO_REVOKE
+CURLOPT_DEFAULT_PROTOCOL
+CURLOPT_STREAM_WEIGHT
+CURLMOPT_PUSHFUNCTION
+CURL_PUSH_OK
+CURL_PUSH_DENY
+CURL_HTTP_VERSION_2TLS
+CURL_VERSION_PSL
+CURLOPT_TFTP_NO_OPTIONS
+CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE
+CURLOPT_CONNECT_TO
+CURLOPT_TCP_FASTOPEN
+CURLINFO_HTTP_VERSION
+CURLE_WEIRD_SERVER_REPLY
+CURLOPT_KEEP_SENDING_ON_ERROR
+CURL_SSLVERSION_TLSv1_3
+CURL_VERSION_HTTPS_PROXY
+CURLINFO_PROTOCOL
+CURLINFO_PROXY_SSL_VERIFYRESULT
+CURLINFO_SCHEME
+CURLOPT_PRE_PROXY
+CURLOPT_PROXY_CAINFO
+CURLOPT_PROXY_CAPATH
+CURLOPT_PROXY_CRLFILE
+CURLOPT_PROXY_KEYPASSWD
+CURLOPT_PROXY_PINNEDPUBLICKEY
+CURLOPT_PROXY_SSL_CIPHER_LIST
+CURLOPT_PROXY_SSL_OPTIONS
+CURLOPT_PROXY_SSL_VERIFYHOST
+CURLOPT_PROXY_SSL_VERIFYPEER
+CURLOPT_PROXY_SSLCERT
+CURLOPT_PROXY_SSLCERTTYPE
+CURLOPT_PROXY_SSLKEY
+CURLOPT_PROXY_SSLKEYTYPE
+CURLOPT_PROXY_SSLVERSION
+CURLOPT_PROXY_TLSAUTH_PASSWORD
+CURLOPT_PROXY_TLSAUTH_TYPE
+CURLOPT_PROXY_TLSAUTH_USERNAME
+CURLPROXY_HTTPS
+CURL_MAX_READ_SIZE
+CURLOPT_ABSTRACT_UNIX_SOCKET
+CURL_SSLVERSION_MAX_DEFAULT
+CURL_SSLVERSION_MAX_NONE
+CURL_SSLVERSION_MAX_TLSv1_0
+CURL_SSLVERSION_MAX_TLSv1_1
+CURL_SSLVERSION_MAX_TLSv1_2
+CURL_SSLVERSION_MAX_TLSv1_3
+CURLOPT_SUPPRESS_CONNECT_HEADERS
+CURLAUTH_GSSAPI
+CURLINFO_CONTENT_LENGTH_DOWNLOAD_T
+CURLINFO_CONTENT_LENGTH_UPLOAD_T
+CURLINFO_SIZE_DOWNLOAD_T
+CURLINFO_SIZE_UPLOAD_T
+CURLINFO_SPEED_DOWNLOAD_T
+CURLINFO_SPEED_UPLOAD_T
+CURLOPT_REQUEST_TARGET
+CURLOPT_SOCKS5_AUTH
+CURLOPT_SSH_COMPRESSION
+CURL_VERSION_MULTI_SSL
+CURL_VERSION_BROTLI
+CURL_LOCK_DATA_CONNECT
+CURLSSH_AUTH_GSSAPI
+CURLINFO_FILETIME_T
+CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS
+CURLOPT_TIMEVALUE_LARGE
+CURLOPT_DNS_SHUFFLE_ADDRESSES
+CURLOPT_HAPROXYPROTOCOL
+CURL_LOCK_DATA_PSL
+CURLAUTH_BEARER
+CURLINFO_QUEUE_TIME_T
+CURLINFO_APPCONNECT_TIME_T
+CURLINFO_CONNECT_TIME_T
+CURLINFO_NAMELOOKUP_TIME_T
+CURLINFO_PRETRANSFER_TIME_T
+CURLINFO_REDIRECT_TIME_T
+CURLINFO_STARTTRANSFER_TIME_T
+CURLINFO_TOTAL_TIME_T
+CURLINFO_USED_PROXY
+CURLINFO_POSTTRANSFER_TIME_T
+CURLINFO_CONN_ID
+CURLOPT_DISALLOW_USERNAME_IN_URL
+CURLOPT_PROXY_TLS13_CIPHERS
+CURLOPT_TLS13_CIPHERS
+CURLOPT_DOH_URL
+CURLOPT_UPKEEP_INTERVAL_MS
+CURLOPT_UPLOAD_BUFFERSIZE
+CURLOPT_HTTP09_ALLOWED
+CURLALTSVC_H1
+CURLALTSVC_H2
+CURLALTSVC_H3
+CURLALTSVC_READONLYFILE
+CURLOPT_ALTSVC
+CURLOPT_ALTSVC_CTRL
+CURL_VERSION_ALTSVC
+CURLOPT_MAXAGE_CONN
+CURLOPT_SASL_AUTHZID
+CURL_VERSION_HTTP3
+CURLINFO_RETRY_AFTER
+CURL_HTTP_VERSION_3
+CURLMOPT_MAX_CONCURRENT_STREAMS
+CURLSSLOPT_NO_PARTIALCHAIN
+CURLOPT_MAIL_RCPT_ALLLOWFAILS
+CURLSSLOPT_REVOKE_BEST_EFFORT
+CURLOPT_ISSUERCERT_BLOB
+CURLOPT_PROXY_ISSUERCERT
+CURLOPT_PROXY_ISSUERCERT_BLOB
+CURLOPT_PROXY_SSLCERT_BLOB
+CURLOPT_PROXY_SSLKEY_BLOB
+CURLOPT_SSLCERT_BLOB
+CURLOPT_SSLKEY_BLOB
+CURLPROTO_MQTT
+CURLSSLOPT_NATIVE_CA
+CURL_VERSION_UNICODE
+CURL_VERSION_ZSTD
+CURLE_PROXY
+CURLINFO_PROXY_ERROR
+CURLOPT_SSL_EC_CURVES
+CURLOPT_SSL_SIGNATURE_ALGORITHMS
+CURLPX_BAD_ADDRESS_TYPE
+CURLPX_BAD_VERSION
+CURLPX_CLOSED
+CURLPX_GSSAPI
+CURLPX_GSSAPI_PERMSG
+CURLPX_GSSAPI_PROTECTION
+CURLPX_IDENTD
+CURLPX_IDENTD_DIFFER
+CURLPX_LONG_HOSTNAME
+CURLPX_LONG_PASSWD
+CURLPX_LONG_USER
+CURLPX_NO_AUTH
+CURLPX_OK
+CURLPX_RECV_ADDRESS
+CURLPX_RECV_AUTH
+CURLPX_RECV_CONNECT
+CURLPX_RECV_REQACK
+CURLPX_REPLY_ADDRESS_TYPE_NOT_SUPPORTED
+CURLPX_REPLY_COMMAND_NOT_SUPPORTED
+CURLPX_REPLY_CONNECTION_REFUSED
+CURLPX_REPLY_GENERAL_SERVER_FAILURE
+CURLPX_REPLY_HOST_UNREACHABLE
+CURLPX_REPLY_NETWORK_UNREACHABLE
+CURLPX_REPLY_NOT_ALLOWED
+CURLPX_REPLY_TTL_EXPIRED
+CURLPX_REPLY_UNASSIGNED
+CURLPX_REQUEST_FAILED
+CURLPX_RESOLVE_HOST
+CURLPX_SEND_AUTH
+CURLPX_SEND_CONNECT
+CURLPX_SEND_REQUEST
+CURLPX_UNKNOWN_FAIL
+CURLPX_UNKNOWN_MODE
+CURLPX_USER_REJECTED
+CURLHSTS_ENABLE
+CURLHSTS_READONLYFILE
+CURLOPT_HSTS
+CURLOPT_HSTS_CTRL
+CURL_VERSION_HSTS
+CURLAUTH_AWS_SIGV4
+CURLOPT_AWS_SIGV4
+CURLINFO_REFERER
+CURLOPT_DOH_SSL_VERIFYHOST
+CURLOPT_DOH_SSL_VERIFYPEER
+CURLOPT_DOH_SSL_VERIFYSTATUS
+CURL_VERSION_GSASL
+CURLOPT_CAINFO_BLOB
+CURLOPT_PROXY_CAINFO_BLOB
+CURLSSLOPT_AUTO_CLIENT_CERT
+CURLOPT_MAXLIFETIME_CONN
+CURLOPT_SSH_HOST_PUBLIC_KEY_SHA256
+CURLOPT_PREREQFUNCTION
+CURL_PREREQFUNC_OK
+CURL_PREREQFUNC_ABORT
+CURLOPT_MIME_OPTIONS
+CURLMIMEOPT_FORMESCAPE
+CURLOPT_SSH_HOSTKEYFUNCTION
+CURLOPT_PROTOCOLS_STR
+CURLOPT_REDIR_PROTOCOLS_STR
+CURLOPT_WS_OPTIONS
+CURLWS_RAW_MODE
+CURLOPT_CA_CACHE_TIMEOUT
+CURLOPT_QUICK_EXIT
+CURL_HTTP_VERSION_3ONLY
+CURLOPT_SAFE_UPLOAD
+GMP_ROUND_ZERO
+GMP_ROUND_PLUSINF
+GMP_ROUND_MINUSINF
+GMP_VERSION
+GMP_MSW_FIRST
+GMP_LSW_FIRST
+GMP_LITTLE_ENDIAN
+GMP_BIG_ENDIAN
+GMP_NATIVE_ENDIAN
+ICONV_IMPL
+ICONV_VERSION
+ICONV_MIME_DECODE_STRICT
+ICONV_MIME_DECODE_CONTINUE_ON_ERROR
+INTL_MAX_LOCALE_LEN
+INTL_ICU_VERSION
+INTL_ICU_DATA_VERSION
+GRAPHEME_EXTR_COUNT
+GRAPHEME_EXTR_MAXBYTES
+GRAPHEME_EXTR_MAXCHARS
+IDNA_DEFAULT
+IDNA_ALLOW_UNASSIGNED
+IDNA_USE_STD3_RULES
+IDNA_CHECK_BIDI
+IDNA_CHECK_CONTEXTJ
+IDNA_NONTRANSITIONAL_TO_ASCII
+IDNA_NONTRANSITIONAL_TO_UNICODE
+INTL_IDNA_VARIANT_UTS46
+IDNA_ERROR_EMPTY_LABEL
+IDNA_ERROR_LABEL_TOO_LONG
+IDNA_ERROR_DOMAIN_NAME_TOO_LONG
+IDNA_ERROR_LEADING_HYPHEN
+IDNA_ERROR_TRAILING_HYPHEN
+IDNA_ERROR_HYPHEN_3_4
+IDNA_ERROR_LEADING_COMBINING_MARK
+IDNA_ERROR_DISALLOWED
+IDNA_ERROR_PUNYCODE
+IDNA_ERROR_LABEL_HAS_DOT
+IDNA_ERROR_INVALID_ACE_LABEL
+IDNA_ERROR_BIDI
+IDNA_ERROR_CONTEXTJ
+ULOC_ACTUAL_LOCALE
+ULOC_VALID_LOCALE
+U_USING_FALLBACK_WARNING
+U_ERROR_WARNING_START
+U_USING_DEFAULT_WARNING
+U_SAFECLONE_ALLOCATED_WARNING
+U_STATE_OLD_WARNING
+U_STRING_NOT_TERMINATED_WARNING
+U_SORT_KEY_TOO_SHORT_WARNING
+U_AMBIGUOUS_ALIAS_WARNING
+U_DIFFERENT_UCA_VERSION
+U_ERROR_WARNING_LIMIT
+U_ZERO_ERROR
+U_ILLEGAL_ARGUMENT_ERROR
+U_MISSING_RESOURCE_ERROR
+U_INVALID_FORMAT_ERROR
+U_FILE_ACCESS_ERROR
+U_INTERNAL_PROGRAM_ERROR
+U_MESSAGE_PARSE_ERROR
+U_MEMORY_ALLOCATION_ERROR
+U_INDEX_OUTOFBOUNDS_ERROR
+U_PARSE_ERROR
+U_INVALID_CHAR_FOUND
+U_TRUNCATED_CHAR_FOUND
+U_ILLEGAL_CHAR_FOUND
+U_INVALID_TABLE_FORMAT
+U_INVALID_TABLE_FILE
+U_BUFFER_OVERFLOW_ERROR
+U_UNSUPPORTED_ERROR
+U_RESOURCE_TYPE_MISMATCH
+U_ILLEGAL_ESCAPE_SEQUENCE
+U_UNSUPPORTED_ESCAPE_SEQUENCE
+U_NO_SPACE_AVAILABLE
+U_CE_NOT_FOUND_ERROR
+U_PRIMARY_TOO_LONG_ERROR
+U_STATE_TOO_OLD_ERROR
+U_TOO_MANY_ALIASES_ERROR
+U_ENUM_OUT_OF_SYNC_ERROR
+U_INVARIANT_CONVERSION_ERROR
+U_INVALID_STATE_ERROR
+U_COLLATOR_VERSION_MISMATCH
+U_USELESS_COLLATOR_ERROR
+U_NO_WRITE_PERMISSION
+U_STANDARD_ERROR_LIMIT
+U_BAD_VARIABLE_DEFINITION
+U_PARSE_ERROR_START
+U_MALFORMED_RULE
+U_MALFORMED_SET
+U_MALFORMED_SYMBOL_REFERENCE
+U_MALFORMED_UNICODE_ESCAPE
+U_MALFORMED_VARIABLE_DEFINITION
+U_MALFORMED_VARIABLE_REFERENCE
+U_MISMATCHED_SEGMENT_DELIMITERS
+U_MISPLACED_ANCHOR_START
+U_MISPLACED_CURSOR_OFFSET
+U_MISPLACED_QUANTIFIER
+U_MISSING_OPERATOR
+U_MISSING_SEGMENT_CLOSE
+U_MULTIPLE_ANTE_CONTEXTS
+U_MULTIPLE_CURSORS
+U_MULTIPLE_POST_CONTEXTS
+U_TRAILING_BACKSLASH
+U_UNDEFINED_SEGMENT_REFERENCE
+U_UNDEFINED_VARIABLE
+U_UNQUOTED_SPECIAL
+U_UNTERMINATED_QUOTE
+U_RULE_MASK_ERROR
+U_MISPLACED_COMPOUND_FILTER
+U_MULTIPLE_COMPOUND_FILTERS
+U_INVALID_RBT_SYNTAX
+U_INVALID_PROPERTY_PATTERN
+U_MALFORMED_PRAGMA
+U_UNCLOSED_SEGMENT
+U_ILLEGAL_CHAR_IN_SEGMENT
+U_VARIABLE_RANGE_EXHAUSTED
+U_VARIABLE_RANGE_OVERLAP
+U_ILLEGAL_CHARACTER
+U_INTERNAL_TRANSLITERATOR_ERROR
+U_INVALID_ID
+U_INVALID_FUNCTION
+U_PARSE_ERROR_LIMIT
+U_UNEXPECTED_TOKEN
+U_FMT_PARSE_ERROR_START
+U_MULTIPLE_DECIMAL_SEPARATORS
+U_MULTIPLE_DECIMAL_SEPERATORS
+U_MULTIPLE_EXPONENTIAL_SYMBOLS
+U_MALFORMED_EXPONENTIAL_PATTERN
+U_MULTIPLE_PERCENT_SYMBOLS
+U_MULTIPLE_PERMILL_SYMBOLS
+U_MULTIPLE_PAD_SPECIFIERS
+U_PATTERN_SYNTAX_ERROR
+U_ILLEGAL_PAD_POSITION
+U_UNMATCHED_BRACES
+U_UNSUPPORTED_PROPERTY
+U_UNSUPPORTED_ATTRIBUTE
+U_FMT_PARSE_ERROR_LIMIT
+U_BRK_INTERNAL_ERROR
+U_BRK_ERROR_START
+U_BRK_HEX_DIGITS_EXPECTED
+U_BRK_SEMICOLON_EXPECTED
+U_BRK_RULE_SYNTAX
+U_BRK_UNCLOSED_SET
+U_BRK_ASSIGN_ERROR
+U_BRK_VARIABLE_REDFINITION
+U_BRK_MISMATCHED_PAREN
+U_BRK_NEW_LINE_IN_QUOTED_STRING
+U_BRK_UNDEFINED_VARIABLE
+U_BRK_INIT_ERROR
+U_BRK_RULE_EMPTY_SET
+U_BRK_UNRECOGNIZED_OPTION
+U_BRK_MALFORMED_RULE_TAG
+U_BRK_ERROR_LIMIT
+U_REGEX_INTERNAL_ERROR
+U_REGEX_ERROR_START
+U_REGEX_RULE_SYNTAX
+U_REGEX_INVALID_STATE
+U_REGEX_BAD_ESCAPE_SEQUENCE
+U_REGEX_PROPERTY_SYNTAX
+U_REGEX_UNIMPLEMENTED
+U_REGEX_MISMATCHED_PAREN
+U_REGEX_NUMBER_TOO_BIG
+U_REGEX_BAD_INTERVAL
+U_REGEX_MAX_LT_MIN
+U_REGEX_INVALID_BACK_REF
+U_REGEX_INVALID_FLAG
+U_REGEX_LOOK_BEHIND_LIMIT
+U_REGEX_SET_CONTAINS_STRING
+U_REGEX_ERROR_LIMIT
+U_IDNA_PROHIBITED_ERROR
+U_IDNA_ERROR_START
+U_IDNA_UNASSIGNED_ERROR
+U_IDNA_CHECK_BIDI_ERROR
+U_IDNA_STD3_ASCII_RULES_ERROR
+U_IDNA_ACE_PREFIX_ERROR
+U_IDNA_VERIFICATION_ERROR
+U_IDNA_LABEL_TOO_LONG_ERROR
+U_IDNA_ZERO_LENGTH_LABEL_ERROR
+U_IDNA_DOMAIN_NAME_TOO_LONG_ERROR
+U_IDNA_ERROR_LIMIT
+U_STRINGPREP_PROHIBITED_ERROR
+U_STRINGPREP_UNASSIGNED_ERROR
+U_STRINGPREP_CHECK_BIDI_ERROR
+U_ERROR_LIMIT
+MYSQLI_READ_DEFAULT_GROUP
+MYSQLI_READ_DEFAULT_FILE
+MYSQLI_OPT_CONNECT_TIMEOUT
+MYSQLI_OPT_LOCAL_INFILE
+MYSQLI_OPT_LOAD_DATA_LOCAL_DIR
+MYSQLI_INIT_COMMAND
+MYSQLI_OPT_READ_TIMEOUT
+MYSQLI_OPT_NET_CMD_BUFFER_SIZE
+MYSQLI_OPT_NET_READ_BUFFER_SIZE
+MYSQLI_OPT_INT_AND_FLOAT_NATIVE
+MYSQLI_OPT_SSL_VERIFY_SERVER_CERT
+MYSQLI_SERVER_PUBLIC_KEY
+MYSQLI_CLIENT_SSL
+MYSQLI_CLIENT_COMPRESS
+MYSQLI_CLIENT_INTERACTIVE
+MYSQLI_CLIENT_IGNORE_SPACE
+MYSQLI_CLIENT_NO_SCHEMA
+MYSQLI_CLIENT_FOUND_ROWS
+MYSQLI_CLIENT_SSL_VERIFY_SERVER_CERT
+MYSQLI_CLIENT_SSL_DONT_VERIFY_SERVER_CERT
+MYSQLI_CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS
+MYSQLI_OPT_CAN_HANDLE_EXPIRED_PASSWORDS
+MYSQLI_STORE_RESULT
+MYSQLI_USE_RESULT
+MYSQLI_ASYNC
+MYSQLI_STORE_RESULT_COPY_DATA
+MYSQLI_ASSOC
+MYSQLI_NUM
+MYSQLI_BOTH
+MYSQLI_STMT_ATTR_UPDATE_MAX_LENGTH
+MYSQLI_STMT_ATTR_CURSOR_TYPE
+MYSQLI_CURSOR_TYPE_NO_CURSOR
+MYSQLI_CURSOR_TYPE_READ_ONLY
+MYSQLI_NOT_NULL_FLAG
+MYSQLI_PRI_KEY_FLAG
+MYSQLI_UNIQUE_KEY_FLAG
+MYSQLI_MULTIPLE_KEY_FLAG
+MYSQLI_BLOB_FLAG
+MYSQLI_UNSIGNED_FLAG
+MYSQLI_ZEROFILL_FLAG
+MYSQLI_AUTO_INCREMENT_FLAG
+MYSQLI_TIMESTAMP_FLAG
+MYSQLI_SET_FLAG
+MYSQLI_NUM_FLAG
+MYSQLI_PART_KEY_FLAG
+MYSQLI_GROUP_FLAG
+MYSQLI_ENUM_FLAG
+MYSQLI_BINARY_FLAG
+MYSQLI_NO_DEFAULT_VALUE_FLAG
+MYSQLI_ON_UPDATE_NOW_FLAG
+MYSQLI_TYPE_DECIMAL
+MYSQLI_TYPE_TINY
+MYSQLI_TYPE_SHORT
+MYSQLI_TYPE_LONG
+MYSQLI_TYPE_FLOAT
+MYSQLI_TYPE_DOUBLE
+MYSQLI_TYPE_NULL
+MYSQLI_TYPE_TIMESTAMP
+MYSQLI_TYPE_LONGLONG
+MYSQLI_TYPE_INT24
+MYSQLI_TYPE_DATE
+MYSQLI_TYPE_TIME
+MYSQLI_TYPE_DATETIME
+MYSQLI_TYPE_YEAR
+MYSQLI_TYPE_NEWDATE
+MYSQLI_TYPE_ENUM
+MYSQLI_TYPE_SET
+MYSQLI_TYPE_TINY_BLOB
+MYSQLI_TYPE_MEDIUM_BLOB
+MYSQLI_TYPE_LONG_BLOB
+MYSQLI_TYPE_BLOB
+MYSQLI_TYPE_VAR_STRING
+MYSQLI_TYPE_STRING
+MYSQLI_TYPE_CHAR
+MYSQLI_TYPE_GEOMETRY
+MYSQLI_TYPE_VECTOR
+MYSQLI_TYPE_JSON
+MYSQLI_TYPE_NEWDECIMAL
+MYSQLI_TYPE_BIT
+MYSQLI_SET_CHARSET_NAME
+MYSQLI_NO_DATA
+MYSQLI_DATA_TRUNCATED
+MYSQLI_REPORT_INDEX
+MYSQLI_REPORT_ERROR
+MYSQLI_REPORT_STRICT
+MYSQLI_REPORT_ALL
+MYSQLI_REPORT_OFF
+MYSQLI_DEBUG_TRACE_ENABLED
+MYSQLI_SERVER_QUERY_NO_GOOD_INDEX_USED
+MYSQLI_SERVER_QUERY_NO_INDEX_USED
+MYSQLI_SERVER_QUERY_WAS_SLOW
+MYSQLI_SERVER_PS_OUT_PARAMS
+MYSQLI_REFRESH_GRANT
+MYSQLI_REFRESH_LOG
+MYSQLI_REFRESH_TABLES
+MYSQLI_REFRESH_HOSTS
+MYSQLI_REFRESH_STATUS
+MYSQLI_REFRESH_THREADS
+MYSQLI_REFRESH_REPLICA
+MYSQLI_REFRESH_SLAVE
+MYSQLI_REFRESH_MASTER
+MYSQLI_REFRESH_BACKUP_LOG
+MYSQLI_TRANS_START_WITH_CONSISTENT_SNAPSHOT
+MYSQLI_TRANS_START_READ_WRITE
+MYSQLI_TRANS_START_READ_ONLY
+MYSQLI_TRANS_COR_AND_CHAIN
+MYSQLI_TRANS_COR_AND_NO_CHAIN
+MYSQLI_TRANS_COR_RELEASE
+MYSQLI_TRANS_COR_NO_RELEASE
+MYSQLI_IS_MARIADB
+PHP_CLI_PROCESS_TITLE
+STDIN
+STDOUT
+STDERR

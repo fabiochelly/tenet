@@ -1,0 +1,295 @@
+//! Mago résident (`tenet-mago`) : le projet PHP reste analysé en mémoire, chaque modification est
+//! réanalysée en quelques millisecondes avec les fichiers qui en dépendent.
+//!
+//! Absent (binaire introuvable, planté), on retombe sur `mago` lancé fichier par fichier (lint.rs).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::editor::{Diagnostic, Severity};
+use crate::settings::Settings;
+
+/// Clé des résultats : la même que pour Mago lancé fichier par fichier, que ceux-ci remplacent.
+pub const SOURCE: &str = "mago";
+/// Nom affiché sur les fiches.
+const LABEL: &str = "Mago";
+
+/// Vrai tant qu'un Mago résident sert le projet : le Mago lancé par fichier est alors inutile.
+pub static RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub enum Event {
+    /// Premier passage fini : fichiers du projet, durée.
+    Ready(usize, u64),
+    /// Nouveaux constats d'un fichier (vide : plus rien).
+    File(PathBuf, Vec<Diagnostic>),
+    /// Réanalyse finie, en millisecondes.
+    Done(u64),
+    Error(String),
+}
+
+#[derive(Default)]
+pub struct Daemon {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    rx: Option<Receiver<Event>>,
+    root: PathBuf,
+    /// Dernier texte envoyé par fichier : un texte identique ne repart pas.
+    sent: HashMap<PathBuf, u64>,
+    /// Lancement raté ou programme arrêté : pas de nouvel essai pour ce projet.
+    failed: bool,
+    pub ready: bool,
+    started: Option<Instant>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Codes que Mago classe en erreur et qui le sont sûrement à l'exécution. Le reste (types déduits,
+/// valeurs peut-être nulles…) n'est qu'un avertissement.
+const SURE_ERRORS: &[&str] = &[
+    "syntax",
+    "parse",
+    "non-existent-function",
+    "non-existent-method",
+    "non-existent-class",
+    "non-existent-class-like",
+    "non-existent-constant",
+    "non-existent-class-constant",
+    "non-existent-property",
+    "too-few-arguments",
+    "too-many-arguments",
+    "undefined-variable",
+    "abstract-instantiation",
+    "interface-instantiation",
+    "duplicate-definition",
+];
+
+fn binary() -> Option<PathBuf> {
+    let here = std::env::current_exe().ok()?.parent()?.join("tenet-mago");
+    if here.is_file() {
+        return Some(here);
+    }
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("tenet-mago")).find(|p| p.is_file()))
+}
+
+/// Exclusions et version de PHP du projet, lues dans `mago.toml` et `phpstan.neon` (copies générées,
+/// caches…), sans quoi Mago analyserait des doublons.
+fn project_args(root: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    for name in ["phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"] {
+        let Ok(text) = std::fs::read_to_string(root.join(name)) else { continue };
+        let mut in_excludes = false;
+        let mut indent = 0;
+        for line in text.lines() {
+            let t = line.trim();
+            let ind = line.len() - line.trim_start().len();
+            if t.starts_with("excludePaths:") {
+                in_excludes = true;
+                indent = ind;
+                continue;
+            }
+            if in_excludes && !t.is_empty() && !t.starts_with('#') && ind <= indent {
+                in_excludes = false;
+            }
+            if in_excludes && let Some(item) = t.strip_prefix("- ") {
+                let item = item.trim().trim_end_matches("(?)").trim().trim_matches(['\'', '"']).trim_end_matches('/');
+                // vendor sert à connaître les classes : il reste chargé (sans être signalé).
+                if !item.is_empty() && item != "vendor" && !item.contains('*') {
+                    args.extend(["--exclude".to_string(), item.trim_start_matches("./").to_string()]);
+                }
+            }
+            if let Some(v) = t.strip_prefix("phpVersion:")
+                && let Ok(id) = v.trim().parse::<u32>()
+            {
+                args.extend(["--php".to_string(), format!("{}.{}", id / 10000, id / 100 % 100)]);
+            }
+        }
+        break;
+    }
+    if let Ok(text) = std::fs::read_to_string(root.join("mago.toml")) {
+        let mut in_source = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_source = t == "[source]";
+            } else if in_source && t.starts_with("excludes") {
+                for item in t.split('"').skip(1).step_by(2) {
+                    args.extend(["--exclude".to_string(), item.trim_end_matches('/').to_string()]);
+                }
+            } else if let Some(v) = t.strip_prefix("php-version").or_else(|| t.strip_prefix("php_version")) {
+                let v = v.trim_start_matches([' ', '=']).trim().trim_matches('"');
+                args.extend(["--php".to_string(), v.to_string()]);
+            }
+        }
+    }
+    args
+}
+
+fn diagnostics(issues: &[Value]) -> Vec<Diagnostic> {
+    issues
+        .iter()
+        .map(|d| {
+            let n = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let code = d.get("code").and_then(Value::as_str).unwrap_or("");
+            let severity = match d.get("level").and_then(Value::as_str) {
+                Some("error") if SURE_ERRORS.contains(&code) => Severity::Error,
+                Some("error" | "warning") => Severity::Warning,
+                _ => Severity::Info,
+            };
+            let mut message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
+            for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
+                message = format!("{message}\n→ {n}");
+            }
+            if let Some(h) = d.get("help").and_then(Value::as_str) {
+                message = format!("{message}\n→ {h}");
+            }
+            Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL }
+        })
+        .collect()
+}
+
+fn hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+impl Daemon {
+    /// Lance Mago pour ce projet s'il le faut (projet PHP, réglage actif, pas déjà lancé).
+    pub fn ensure(&mut self, ctx: &egui::Context, root: &Path, settings: &Settings, has_php: bool) {
+        if self.child.is_some() || self.failed || !has_php || !settings.linter("mago") {
+            return;
+        }
+        self.root = root.to_path_buf();
+        let Some(bin) = binary() else {
+            self.failed = true;
+            return;
+        };
+        let mut cmd = Command::new(bin);
+        cmd.arg(root).args(["--ignore", &crate::lint::MAGO_IGNORED.join(",")]).args(project_args(root));
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else {
+            self.failed = true;
+            return;
+        };
+        let stdout = child.stdout.take().unwrap();
+        self.stdin = child.stdin.take();
+        self.child = Some(child);
+        self.started = Some(Instant::now());
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
+                    let codes: Vec<String> = v.get("issues").and_then(Value::as_array).into_iter().flatten().map(|i| format!("{}:{}", i["line"].as_u64().unwrap_or(0) + 1, i["code"].as_str().unwrap_or(""))).collect();
+                    eprintln!("magod ← {} {}", v.get("path").and_then(Value::as_str).map_or_else(|| line.chars().take(80).collect(), String::from), codes.join(" "));
+                }
+                let event = if let Some(n) = v.get("ready").and_then(Value::as_u64) {
+                    Event::Ready(n as usize, v.get("ms").and_then(Value::as_u64).unwrap_or(0))
+                } else if let Some(p) = v.get("path").and_then(Value::as_str) {
+                    Event::File(PathBuf::from(p), diagnostics(v.get("issues").and_then(Value::as_array).map_or(&[][..], Vec::as_slice)))
+                } else if let Some(ms) = v.get("done").and_then(Value::as_u64) {
+                    Event::Done(ms)
+                } else if let Some(e) = v.get("error").and_then(Value::as_str) {
+                    Event::Error(e.to_string())
+                } else {
+                    continue;
+                };
+                if tx.send(event).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+            RUNNING.store(false, Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn stop(&mut self) {
+        self.stdin = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if self.ready {
+            RUNNING.store(false, Ordering::Relaxed);
+        }
+        self.ready = false;
+    }
+
+    /// Texte d'un éditeur, enregistré ou non.
+    pub fn text(&mut self, path: &Path, text: &str) {
+        if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
+            eprintln!("magod text {} ready={} déjà={}", path.display(), self.ready, self.sent.get(path) == Some(&hash(text)));
+        }
+        if !self.ready {
+            return;
+        }
+        let h = hash(text);
+        if self.sent.get(path) == Some(&h) {
+            return;
+        }
+        self.sent.insert(path.to_path_buf(), h);
+        self.write(&serde_json::json!({"path": path, "text": text}));
+    }
+
+    /// Le disque fait foi à nouveau pour ce fichier (onglet fermé sans enregistrer, fichier remplacé).
+    pub fn reload(&mut self, path: &Path) {
+        self.sent.remove(path);
+        self.write(&serde_json::json!({"path": path}));
+    }
+
+    fn write(&mut self, v: &Value) {
+        if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
+            eprintln!("magod → {} ready={} {}", v.get("path").and_then(Value::as_str).unwrap_or(""), self.ready, v.get("text").is_some());
+        }
+        if !self.ready || !path_is_php(v) {
+            return;
+        }
+        if let Some(w) = &mut self.stdin
+            && writeln!(w, "{v}").and_then(|_| w.flush()).is_err()
+        {
+            self.stdin = None;
+        }
+    }
+
+    /// Événements reçus depuis le dernier appel. Un programme arrêté n'est pas relancé.
+    pub fn poll(&mut self) -> Vec<Event> {
+        let Some(rx) = &self.rx else { return Vec::new() };
+        let events: Vec<Event> = rx.try_iter().collect();
+        for e in &events {
+            if let Event::Ready(..) = e {
+                self.ready = true;
+                RUNNING.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(c) = &mut self.child
+            && matches!(c.try_wait(), Ok(Some(_)))
+        {
+            self.child = None;
+            self.stdin = None;
+            self.failed = true;
+            self.ready = false;
+            RUNNING.store(false, Ordering::Relaxed);
+        }
+        events
+    }
+}
+
+fn path_is_php(v: &Value) -> bool {
+    v.get("path").and_then(Value::as_str).is_some_and(|p| p.ends_with(".php"))
+}

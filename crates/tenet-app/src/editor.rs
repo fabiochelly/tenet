@@ -1,0 +1,2258 @@
+//! Le composant d'édition. Contrairement au TextEdit d'egui (qui recolore et remet en page tout
+//! le texte à chaque frappe), il ne colore et ne met en page que les lignes visibles : le coût
+//! d'une frappe ne dépend pas de la longueur du fichier.
+//!
+//! Il dessine aussi : guides d'indentation, séparateurs de méthodes, couples de délimiteurs,
+//! régions repliées, diagnostics (soulignés, marge, bulle), et ses propres barres de défilement
+//! avec leurs repères (erreurs, occurrences, curseurs, méthodes).
+
+use crate::i18n::tr;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tenet_core::document::{Document, Move};
+use tenet_core::history::Kind;
+use tenet_core::{Highlight, Selection};
+use egui::text::{CCursor, LayoutJob, TextFormat};
+use egui::{Color32, CornerRadius, Event, EventFilter, FontFamily, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+
+use crate::fonts::CODE_ITALIC;
+use crate::theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub severity: Severity,
+    pub message: String,
+    pub source: &'static str,
+}
+
+impl Diagnostic {
+    /// Erreur de syntaxe : le fichier ne peut pas être chargé du tout.
+    pub fn breaks_syntax(&self) -> bool {
+        self.severity == Severity::Error
+            // PHPStan ne classe en erreur que la syntaxe ; ruff la signale sans code.
+            && (self.source == "PHPStan" || ["[]", "[syntax]", "[parse]", "[invalid-syntax]", "[syntax-error]", "[E999]", "[phpstan.parse]"].iter().any(|c| self.message.lines().next().is_some_and(|l| l.ends_with(c))))
+    }
+}
+
+/// L'état de la validation des requêtes par la base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlState {
+    Loading,
+    Ready,
+    Failed,
+}
+
+impl Severity {
+    pub fn color(self) -> Color32 {
+        match self {
+            Severity::Error => theme::DANGER,
+            Severity::Warning => theme::WARNING,
+            Severity::Info => theme::ACCENT_TEXT,
+        }
+    }
+}
+
+/// Ce que l'application fournit à l'éditeur pour une image.
+pub struct ViewOptions<'a> {
+    pub separators: bool,
+    pub diagnostics: &'a [Diagnostic],
+    pub smooth_scroll: bool,
+    pub wheel_lines: f32,
+    /// Met en valeur la méthode du curseur, entre ses deux séparateurs : fond (None : aucun)
+    /// et liseré gauche.
+    pub current_member: bool,
+    pub member_bg: Option<MemberBg>,
+    pub member_bar: MemberBar,
+    /// Documentation au survol de la souris.
+    pub hover_docs: bool,
+    /// Pavé tactile : multiplicateur des déplacements, et élan au lâcher.
+    pub trackpad_speed: f32,
+    pub trackpad_inertia: bool,
+    /// Pastilles sur les occurrences du nom sous le curseur (lecture / écriture).
+    pub usages: bool,
+    /// Variables inutilisées et code mort atténués, variables réaffectées soulignées.
+    pub semantic_marks: bool,
+    /// Requêtes SQL sur plusieurs lignes : trait lumineux à gauche et étiquette.
+    pub sql_marker: bool,
+    /// La base qui valide les requêtes (étiquette des requêtes), et son état.
+    pub sql_db: Option<(&'a str, SqlState)>,
+    /// Lignes marquées d'un signet (F11).
+    pub bookmarks: &'a [usize],
+    /// Une fenêtre est ouverte par-dessus : l'éditeur ignore le survol et les clics.
+    pub blocked: bool,
+    /// Lignes modifiées par rapport à git HEAD : barres et triangles dans la gouttière.
+    pub git_changes: &'a [tenet_core::diff::LineChange],
+    /// Annotations git blame (une par ligne), affichées dans la gouttière.
+    pub blame: Option<&'a [String]>,
+    /// Noms des paramètres devant les valeurs littérales : l'application les trouve.
+    pub param_names: Option<&'a dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>>,
+}
+
+/// Une occurrence du nom sous le curseur, sur une ligne : colonnes, et si on y écrit.
+type Usage = (usize, usize, bool);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MemberBg {
+    Solid(egui::Color32),
+    /// Voile translucide, plus lumineux en haut (reflet), sur le fond du code.
+    Glass,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MemberBar {
+    None,
+    Thin,
+    Dotted,
+}
+
+struct Completion {
+    prefix_chars: usize,
+    items: Vec<CompItem>,
+    selected: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CompItem {
+    label: String,
+    insert: String,
+    /// Type, signature ou origine (serveur de langage).
+    detail: String,
+    /// Couleur de syntaxe selon le genre LSP (méthode, variable, classe…).
+    highlight: Option<tenet_core::Highlight>,
+}
+
+impl CompItem {
+    fn word(w: &str) -> Self {
+        Self { label: w.to_string(), insert: w.to_string(), detail: String::new(), highlight: None }
+    }
+}
+
+const SCROLLBAR_W: f32 = 20.0;
+/// Rayon des coins du cadre de la méthode du curseur.
+const MEMBER_RADIUS: f32 = 6.0;
+/// La carte de la méthode déborde d'autant sur la gouttière.
+const MEMBER_OVERHANG: f32 = 6.0;
+
+/// Teinte du verre : blanc légèrement bleuté, d'opacité `a` (sur 255), prémultiplié.
+fn glass_tint(a: f32) -> Color32 {
+    let a = a.clamp(0.0, 255.0);
+    Color32::from_rgba_premultiplied((a * 0.78) as u8, (a * 0.86) as u8, a as u8, a as u8)
+}
+
+/// Le voile d'une carte vitrée : une grille qui suit les coins arrondis ; presque transparent,
+/// avec un reflet diagonal qui part du coin haut gauche et s'éteint vite.
+fn glass_mesh(r: Rect, radius: f32) -> egui::Shape {
+    let radius = radius.min(r.height() / 2.0).min(r.width() / 2.0);
+    let (reach_x, reach_y) = (r.width() * 0.55, (r.height() * 0.6).min(140.0));
+    let alpha = |x: f32, y: f32| {
+        let dx = ((x - r.left()) / reach_x).clamp(0.0, 1.0);
+        let dy = ((y - r.top()) / reach_y).clamp(0.0, 1.0);
+        let d = (dx * 0.55 + dy * 0.45).min(1.0);
+        theme::GLASS_BASE + theme::GLASS_SHEEN * (1.0 - d) * (1.0 - d)
+    };
+    let inset = |dy: f32| radius - (radius * radius - dy * dy).max(0.0).sqrt();
+    let mut rows: Vec<(f32, f32, f32)> = Vec::with_capacity(32);
+    for k in 0..=6 {
+        let dy = radius * (1.0 - k as f32 / 6.0);
+        rows.push((r.top() + radius - dy, r.left() + inset(dy), r.right() - inset(dy)));
+    }
+    for k in 1..=6 {
+        let y = r.top() + reach_y * k as f32 / 6.0;
+        if y > r.top() + radius && y < r.bottom() - radius {
+            rows.push((y, r.left(), r.right()));
+        }
+    }
+    for k in 0..=6 {
+        let dy = radius * k as f32 / 6.0;
+        rows.push((r.bottom() - radius + dy, r.left() + inset(dy), r.right() - inset(dy)));
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    const COLS: u32 = 8;
+    let mut mesh = egui::Mesh::default();
+    for (y, l, rr) in &rows {
+        for j in 0..=COLS {
+            let x = l + (rr - l) * j as f32 / COLS as f32;
+            mesh.colored_vertex(pos2(x, *y), glass_tint(alpha(x, *y)));
+        }
+    }
+    let w = COLS + 1;
+    for i in 0..rows.len() as u32 - 1 {
+        for j in 0..COLS {
+            let (a, b, c, d) = (i * w + j, i * w + j + 1, (i + 1) * w + j, (i + 1) * w + j + 1);
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// Un filet horizontal de 1 px dont l'éclat culmine à `peak_at` (fraction de la largeur) et
+/// s'éteint vers les deux bouts : l'arête éclairée du verre.
+fn glint(y: f32, left: f32, right: f32, peak_at: f32, peak: f32) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    let xs = [0.0, peak_at * 0.5, peak_at, peak_at + (1.0 - peak_at) * 0.5, 1.0];
+    let level = [0.0, 0.7, 1.0, 0.35, 0.0];
+    for (k, (&f, &l)) in xs.iter().zip(level.iter()).enumerate() {
+        let x = left + (right - left) * f;
+        let c = glass_tint(peak * l);
+        mesh.colored_vertex(pos2(x, y - 0.5), c);
+        mesh.colored_vertex(pos2(x, y + 0.5), c);
+        if k > 0 {
+            let i = 2 * k as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// Le contour d'un rectangle aux coins arrondis, fermé, partant du coin haut gauche : les
+/// pointillés tracés dessus suivent le défilement.
+fn rounded_path(r: Rect, radius: f32) -> Vec<egui::Pos2> {
+    let radius = radius.min(r.height() / 2.0).min(r.width() / 2.0);
+    let corners = [
+        (pos2(r.left() + radius, r.top() + radius), std::f32::consts::PI),
+        (pos2(r.right() - radius, r.top() + radius), std::f32::consts::PI * 1.5),
+        (pos2(r.right() - radius, r.bottom() - radius), 0.0),
+        (pos2(r.left() + radius, r.bottom() - radius), std::f32::consts::PI * 0.5),
+    ];
+    let mut pts = Vec::with_capacity(40);
+    for (c, start) in corners {
+        for k in 0..=8 {
+            let a = start + std::f32::consts::FRAC_PI_2 * k as f32 / 8.0;
+            pts.push(pos2(c.x + radius * a.cos(), c.y + radius * a.sin()));
+        }
+    }
+    pts.push(pts[0]);
+    pts
+}
+
+pub struct EditorView {
+    /// Défilement affiché, et sa cible (l'animation rapproche l'un de l'autre).
+    pub scroll: Vec2,
+    target: Vec2,
+    max_width: f32,
+    highlights: (u64, HashMap<usize, Vec<(usize, usize, Highlight)>>),
+    separators: (u64, HashSet<usize>),
+    fold_marks: (u64, HashMap<usize, bool>),
+    /// Lignes visibles où commence un `return` : (version, première, dernière ligne, lignes).
+    return_marks: (u64, usize, usize, HashSet<usize>),
+    drag_anchor: Option<usize>,
+    thumb_grab: Option<f32>,
+    hthumb_grab: Option<f32>,
+    reveal_cursor: bool,
+    /// Prendre le focus à la prochaine image (fichier ouvert, superposition fermée). Une seule
+    /// fois : redemander le focus à chaque image réinitialise la méthode de saisie.
+    want_focus: bool,
+    /// Occurrences de la recherche en cours (positions en caractères, triées).
+    pub find_matches: Arc<Vec<Range<usize>>>,
+    /// Temps passé dans l'éditeur à la dernière image (saisie + coloration + mise en page), en µs.
+    pub frame_us: u64,
+    pub page_lines: usize,
+    completion: Option<Completion>,
+    words: (Option<Instant>, Arc<Vec<String>>),
+    /// Noms des symboles du projet, pour la complétion.
+    pub symbols: Arc<Vec<String>>,
+    /// Ctrl-clic : position dont il faut chercher la déclaration.
+    pub goto_request: Option<usize>,
+    /// Ctrl-molette : pas de zoom demandé (+1 / -1).
+    pub zoom_request: i32,
+    /// Ctrl-molette en cours de cumul (voir `widgets::zoom_steps`).
+    zoom_acc: f32,
+    /// Aide aux paramètres (pendant la saisie) et documentation (Ctrl-Q, survol).
+    pub param_popup: Option<crate::docpop::Popup>,
+    pub doc_popup: Option<crate::docpop::Popup>,
+    /// Complétion à demander au serveur de langage : position, caractère déclencheur.
+    pub lsp_wanted: Option<(usize, Option<char>)>,
+    /// Coin bas-gauche du curseur principal à l'écran (menus contextuels).
+    pub caret_screen: Pos2,
+    /// Clic sur une marque git de la gouttière : (indice du bloc, position à l'écran).
+    pub git_click: Option<(usize, Pos2)>,
+    /// Parenthèse dont l'aide a été fermée par Échap : elle ne revient pas pour cet appel.
+    pub param_dismissed: Option<usize>,
+    /// Survol : position sous la souris, depuis quand, déjà demandée.
+    hover: Option<(usize, Instant, bool)>,
+    /// Position survolée assez longtemps : l'application cherche sa documentation.
+    pub hover_request: Option<usize>,
+    /// Place occupée par la bulle de documentation (la souris peut y aller sans la fermer).
+    doc_rect: Rect,
+    /// Pavé tactile : vitesse du geste en cours (points par seconde, lissée), heure du dernier
+    /// déplacement, et élan après le lâcher.
+    pad_velocity: Vec2,
+    pad_last: Option<Instant>,
+    pad_coast: Vec2,
+    /// Indications en ligne par ligne, pour (version, première, dernière ligne visibles).
+    inlays: (u64, usize, usize, HashMap<usize, Vec<(usize, String)>>),
+    /// Variables inutilisées, réaffectées, code mort, par version.
+    marks: (u64, Arc<tenet_core::locals::LocalMarks>),
+    /// Ctrl-W : les sélections d'avant chaque extension, pour Ctrl-Maj-W.
+    pub sel_stack: Vec<Vec<Selection>>,
+    /// Proposition de l'IA en attente (texte fantôme), et ses couleurs (par texte).
+    pub ghost: Option<Ghost>,
+    ghost_colors: (String, Vec<Vec<(String, Color32)>>),
+}
+
+/// Une proposition de l'IA, à insérer à `pos` ; valable tant que le document est à `version`.
+#[derive(Clone, Debug)]
+pub struct Ghost {
+    pub pos: usize,
+    pub text: String,
+    pub version: u64,
+}
+
+impl Default for EditorView {
+    fn default() -> Self {
+        Self {
+            scroll: Vec2::ZERO,
+            target: Vec2::ZERO,
+            param_popup: None,
+            doc_popup: None,
+            lsp_wanted: None,
+            caret_screen: Pos2::ZERO,
+            git_click: None,
+            param_dismissed: None,
+            hover: None,
+            hover_request: None,
+            doc_rect: Rect::NOTHING,
+            pad_velocity: Vec2::ZERO,
+            pad_last: None,
+            pad_coast: Vec2::ZERO,
+            inlays: (u64::MAX, 0, 0, HashMap::new()),
+            marks: (u64::MAX, Default::default()),
+            sel_stack: Vec::new(),
+            ghost: None,
+            ghost_colors: (String::new(), Vec::new()),
+            max_width: 0.0,
+            highlights: (u64::MAX, HashMap::new()),
+            separators: (u64::MAX, HashSet::new()),
+            fold_marks: (u64::MAX, HashMap::new()),
+            return_marks: (u64::MAX, 0, 0, HashSet::new()),
+            drag_anchor: None,
+            thumb_grab: None,
+            hthumb_grab: None,
+            reveal_cursor: true,
+            want_focus: true,
+            find_matches: Arc::new(Vec::new()),
+            frame_us: 0,
+            page_lines: 30,
+            completion: None,
+            words: (None, Arc::new(Vec::new())),
+            symbols: Arc::new(Vec::new()),
+            goto_request: None,
+            zoom_request: 0,
+            zoom_acc: 0.0,
+        }
+    }
+}
+
+pub struct Metrics {
+    pub font: FontId,
+    pub italic: FontId,
+    pub line_h: f32,
+    pub char_w: f32,
+}
+
+impl Metrics {
+    pub fn new(ui: &Ui, size: f32, line_height: f32) -> Self {
+        let font = FontId::monospace(size);
+        let italic = FontId::new(size, FontFamily::Name(CODE_ITALIC.into()));
+        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
+        Self { font, italic, line_h: (size * line_height).round(), char_w }
+    }
+}
+
+/// Texte affiché d'une ligne (tabulations développées) et correspondance colonne → affichage.
+fn display_line(text: &str) -> (String, Option<Vec<usize>>) {
+    if !text.contains('\t') {
+        return (text.to_string(), None);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut map = Vec::with_capacity(text.len() + 1);
+    let mut v = 0;
+    for c in text.chars() {
+        map.push(v);
+        if c == '\t' {
+            let n = tenet_core::document::TAB - v % tenet_core::document::TAB;
+            out.extend(std::iter::repeat_n(' ', n));
+            v += n;
+        } else {
+            out.push(c);
+            v += 1;
+        }
+    }
+    map.push(v);
+    (out, Some(map))
+}
+
+pub(crate) fn to_display(map: &Option<Vec<usize>>, col: usize) -> usize {
+    match map {
+        Some(m) => m.get(col).copied().unwrap_or_else(|| *m.last().unwrap_or(&0)),
+        None => col,
+    }
+}
+
+fn from_display(map: &Option<Vec<usize>>, dcol: usize) -> usize {
+    match map {
+        Some(m) => m.iter().rposition(|&d| d <= dcol).unwrap_or(0),
+        None => dcol,
+    }
+}
+
+pub(crate) struct LaidLine {
+    pub galley: Arc<Galley>,
+    pub map: Option<Vec<usize>>,
+    /// Indications insérées (noms de paramètres) : plages en colonnes affichées.
+    pub inlays: Vec<(usize, usize)>,
+}
+
+/// Ce qu'on ajoute à une ligne en plus de sa coloration.
+#[derive(Default)]
+pub(crate) struct LineExtras<'a> {
+    /// (colonne, texte) : indications affichées avant le caractère de cette colonne.
+    pub inlays: &'a [(usize, String)],
+    /// Plages (colonnes) atténuées : variables inutilisées, code inatteignable.
+    pub fade: &'a [(usize, usize)],
+    /// Proposition de l'IA : (colonne, morceaux colorés de sa première ligne), affichée après
+    /// le curseur.
+    pub ghost: Option<(usize, &'a [(String, Color32)])>,
+}
+
+pub(crate) fn layout_line(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)]) -> LaidLine {
+    layout_line_ex(ui, m, text, spans, &LineExtras::default())
+}
+
+pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)], extras: &LineExtras) -> LaidLine {
+    let mut ghost_ranges: Vec<(usize, usize, Color32)> = Vec::new();
+    let (shown, map, ends, inlay_ranges) = if extras.inlays.is_empty() && extras.ghost.is_none() {
+        let (shown, map) = display_line(text);
+        (shown, map, None, Vec::new())
+    } else {
+        // Tabulations développées sans compter les indications ; `map` donne la colonne
+        // affichée après l'indication (le curseur se place devant la valeur), `ends` avant.
+        let mut out = String::with_capacity(text.len() + 32);
+        let (mut map, mut ends, mut ranges) = (Vec::with_capacity(text.len() + 1), Vec::with_capacity(text.len() + 1), Vec::new());
+        let (mut d, mut v) = (0, 0);
+        let mut next = extras.inlays.iter().peekable();
+        for (col, c) in text.chars().chain(std::iter::once('\n')).enumerate() {
+            ends.push(d);
+            while let Some((at, label)) = next.next_if(|(at, _)| *at <= col) {
+                let _ = at;
+                let n = label.chars().count();
+                out.push_str(label);
+                ranges.push((d, d + n));
+                d += n;
+            }
+            map.push(d);
+            // La proposition vient après le curseur : le curseur reste devant elle.
+            if let Some((at, parts)) = extras.ghost
+                && at == col
+            {
+                for (piece, color) in parts {
+                    let n = piece.chars().count();
+                    out.push_str(piece);
+                    ghost_ranges.push((d, d + n, *color));
+                    d += n;
+                }
+            }
+            if c == '\n' {
+                break;
+            }
+            if c == '\t' {
+                let n = tenet_core::document::TAB - v % tenet_core::document::TAB;
+                out.extend(std::iter::repeat_n(' ', n));
+                v += n;
+                d += n;
+            } else {
+                out.push(c);
+                v += 1;
+                d += 1;
+            }
+        }
+        (out, Some(map), Some(ends), ranges)
+    };
+    let mut job = LayoutJob { wrap: egui::text::TextWrapping::no_max_width(), break_on_newline: false, ..Default::default() };
+    job.text = shown;
+    let total = job.text.chars().count();
+    let end_of = |col: usize| match &ends {
+        Some(e) => e.get(col).copied().unwrap_or(total),
+        None => to_display(&map, col),
+    };
+    // Format de chaque colonne affichée (indice dans `formats`), puis atténuation.
+    let mut formats = vec![TextFormat { font_id: m.font.clone(), color: theme::CODE_TEXT, ..Default::default() }];
+    let mut of = vec![0u16; total];
+    for &(s, e, hl) in spans {
+        let (ds, de) = (to_display(&map, s), end_of(e).min(total));
+        if ds >= de {
+            continue;
+        }
+        let (color, italic) = theme::syntax(hl);
+        formats.push(TextFormat { font_id: if italic { m.italic.clone() } else { m.font.clone() }, color, ..Default::default() });
+        let k = (formats.len() - 1) as u16;
+        of[ds..de].fill(k);
+    }
+    if !inlay_ranges.is_empty() {
+        formats.push(TextFormat {
+            font_id: FontId::new(m.font.size * 0.8, m.font.family.clone()),
+            color: theme::INLAY_TEXT,
+            valign: egui::Align::Center,
+            ..Default::default()
+        });
+        let k = (formats.len() - 1) as u16;
+        for &(a, b) in &inlay_ranges {
+            of[a..b.min(total)].fill(k);
+        }
+    }
+    for &(a, b, color) in &ghost_ranges {
+        formats.push(TextFormat { font_id: m.font.clone(), color, ..Default::default() });
+        let k = (formats.len() - 1) as u16;
+        of[a..b.min(total)].fill(k);
+    }
+    let mut faded = vec![false; total];
+    for &(s, e) in extras.fade {
+        let (ds, de) = (to_display(&map, s), end_of(e).min(total));
+        if ds < de {
+            faded[ds..de].fill(true);
+        }
+    }
+    let byte_of: Vec<usize> = job.text.char_indices().map(|(b, _)| b).chain(std::iter::once(job.text.len())).collect();
+    let mut i = 0;
+    while i < total {
+        let (k, f) = (of[i], faded[i]);
+        let mut j = i + 1;
+        while j < total && of[j] == k && faded[j] == f {
+            j += 1;
+        }
+        let mut format = formats[k as usize].clone();
+        if f {
+            format.color = format.color.gamma_multiply(theme::FADE);
+        }
+        job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: egui::text::ByteIndex(byte_of[i])..egui::text::ByteIndex(byte_of[j]), format });
+        i = j;
+    }
+    if job.sections.is_empty() {
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(0),
+            format: TextFormat { font_id: m.font.clone(), ..Default::default() },
+        });
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    LaidLine { galley, map, inlays: inlay_ranges }
+}
+
+/// Longueur (octets) du prochain « mot » d'une proposition : espaces de tête (saut de ligne
+/// et indentation compris), puis un mot, ou un signe.
+fn next_word_len(text: &str) -> usize {
+    let mut it = text.char_indices().peekable();
+    let mut end = 0;
+    while let Some(&(i, c)) = it.peek() {
+        if !c.is_whitespace() {
+            break;
+        }
+        end = i + c.len_utf8();
+        it.next();
+    }
+    match it.next() {
+        Some((i, c)) if is_word_char(c) => {
+            end = i + c.len_utf8();
+            for (j, c) in it {
+                if !is_word_char(c) {
+                    break;
+                }
+                end = j + c.len_utf8();
+            }
+        }
+        Some((i, c)) => end = i + c.len_utf8(),
+        None => {}
+    }
+    end
+}
+
+/// Les lignes d'une proposition en morceaux colorés : on colore la ligne du curseur suivie
+/// de la proposition comme un petit fichier, puis on atténue.
+pub(crate) fn ghost_segments(lang: tenet_core::Language, before: &str, ghost: &str) -> Vec<Vec<(String, Color32)>> {
+    let head = if lang == tenet_core::Language::Php { "<?php\n" } else { "" };
+    let snippet = format!("{head}{before}{ghost}");
+    let doc = Document::new(&snippet, lang);
+    let first = head.matches('\n').count();
+    let n = ghost.matches('\n').count() + 1;
+    let spans = doc.highlight_lines(first..first + n);
+    let skip = before.chars().count();
+    ghost
+        .split('\n')
+        .enumerate()
+        .map(|(k, text)| {
+            let start = if k == 0 { skip } else { 0 };
+            let line_spans = spans.get(k).map_or(&[][..], |v| v.as_slice());
+            let mut parts: Vec<(String, Color32)> = Vec::new();
+            for (i, c) in text.chars().enumerate() {
+                let col = start + i;
+                let hl = line_spans.iter().find(|s| s.0 <= col && col < s.1).map(|s| s.2);
+                let color = hl.map_or(theme::CODE_TEXT, |h| theme::syntax(h).0).gamma_multiply(theme::GHOST);
+                let piece = if c == '\t' { " ".repeat(tenet_core::document::TAB) } else { c.to_string() };
+                match parts.last_mut() {
+                    Some((s, cl)) if *cl == color => s.push_str(&piece),
+                    _ => parts.push((piece, color)),
+                }
+            }
+            parts
+        })
+        .collect()
+}
+
+/// Les parties d'une ligne écrites en SQL (colonnes) : mots-clés et texte des chaînes SQL
+/// qui se touchent, variables interpolées comprises ; une concaténation les sépare.
+/// Abscisse des marques git : entre les numéros de ligne et la zone de repliage.
+fn git_bar_x(fold_zone: Rect) -> f32 {
+    fold_zone.left() - 3.0
+}
+
+/// Le bloc git sous la souris (barre ou triangle de la gouttière), s'il y en a un.
+fn git_change_at(doc: &Document, changes: &[tenet_core::diff::LineChange], p: Pos2, rect: Rect, fold_zone: Rect, line_h: f32, scroll_y: f32) -> Option<usize> {
+    let x = git_bar_x(fold_zone);
+    if changes.is_empty() || p.x < x - 4.0 || p.x > x + 8.0 || p.y < rect.top() || p.y > rect.bottom() {
+        return None;
+    }
+    let fy = (p.y - rect.top() + scroll_y) / line_h;
+    let row = fy.floor().max(0.0) as usize;
+    let line = doc.row_to_line(row.min(doc.visible_lines().saturating_sub(1)));
+    // Les blocs pleins d'abord, puis un triangle proche de la frontière de lignes.
+    if let Some(i) = changes.iter().position(|c| c.kind != tenet_core::diff::ChangeKind::Deleted && c.lines.contains(&line)) {
+        return Some(i);
+    }
+    let boundary = fy.round() as usize;
+    if (fy - fy.round()).abs() < 0.35 {
+        let bl = doc.row_to_line(boundary.min(doc.visible_lines()));
+        let bl = if boundary >= doc.visible_lines() { doc.len_lines() } else { bl };
+        return changes.iter().position(|c| c.kind == tenet_core::diff::ChangeKind::Deleted && c.lines.start == bl);
+    }
+    None
+}
+
+/// Les requêtes SQL sur plusieurs lignes parmi les lignes affichées. Une ligne continue la précédente quand la chaîne SQL va jusqu'au bout de l'une et
+/// reprend au début de l'autre.
+struct SqlBlock {
+    /// La ligne qui ouvre la chaîne (porte l'étiquette), si elle est affichée.
+    open: Option<usize>,
+    /// Premier et dernier indices (dans `lines`) longés par le trait.
+    first: usize,
+    last: usize,
+    /// Colonne visuelle du texte le plus à gauche.
+    col: usize,
+}
+
+fn sql_blocks(doc: &Document, lines: &[usize], spans_of: &dyn Fn(usize) -> Option<Vec<(usize, usize, Highlight)>>) -> Vec<SqlBlock> {
+    let continues = |a: usize, b: usize| -> Option<bool> {
+        let sa = spans_of(a)?;
+        let sb = spans_of(b)?;
+        let end_sql = sa.last().is_some_and(|s| s.2.is_sql() && s.1 >= doc.line_len(a));
+        let start_sql = sb.first().is_some_and(|s| s.2.is_sql() && s.0 == 0);
+        Some(end_sql && start_sql)
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let mut j = i;
+        while j + 1 < lines.len() && lines[j + 1] == lines[j] + 1 && continues(lines[j], lines[j + 1]) == Some(true) {
+            j += 1;
+        }
+        // Commencée plus haut, hors de l'écran ?
+        let started_above = i == 0 && lines[0] > 0 && continues(lines[0] - 1, lines[0]) == Some(true);
+        if j > i || started_above {
+            // Le trait longe la requête elle-même : ni la ligne qui ouvre la chaîne (`$sql = "`),
+            // ni celle qui ne fait que la fermer (`";`, `SQL;`).
+            let first = if started_above { i } else { i + 1 };
+            let closing = |l: usize| {
+                let t = doc.line_text(l);
+                let t = t.trim();
+                t.len() <= 12 && t.trim_start_matches(|c: char| c.is_ascii_uppercase() || c == '_').chars().all(|c| matches!(c, '"' | '\'' | '`' | ';' | ')' | ',' | ' '))
+            };
+            let last = if j > first && closing(lines[j]) { j - 1 } else { j };
+            if last >= first {
+                let col = (first..=last)
+                    .filter_map(|k| {
+                        let t = doc.line_text(lines[k]);
+                        let c = t.chars().take_while(|c| c.is_whitespace()).count();
+                        (c < t.trim_end_matches(['\n', '\r']).chars().count()).then(|| doc.visual_col(lines[k], c))
+                    })
+                    .min()
+                    .unwrap_or(0);
+                out.push(SqlBlock { open: (!started_above).then_some(i), first, last, col });
+            }
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// Dégradé vertical dans `r`.
+fn vgradient(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.left_top(), top);
+    mesh.colored_vertex(r.right_top(), top);
+    mesh.colored_vertex(r.left_bottom(), bottom);
+    mesh.colored_vertex(r.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    p.add(mesh);
+}
+
+/// Ligne ondulée sous un diagnostic.
+pub(crate) fn wavy(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    if x1 <= x0 {
+        return;
+    }
+    let step = 2.0;
+    let mut pts = Vec::with_capacity(((x1 - x0) / step) as usize + 2);
+    let mut x = x0;
+    let mut up = true;
+    while x <= x1 {
+        pts.push(pos2(x, if up { y - 1.2 } else { y + 1.2 }));
+        x += step;
+        up = !up;
+    }
+    painter.add(Shape::line(pts, Stroke::new(1.0, color)));
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+impl EditorView {
+    pub fn reveal(&mut self) {
+        self.reveal_cursor = true;
+    }
+
+    /// Défilement retrouvé (session) : sans animation, sans ramener le curseur.
+    pub fn restore_scroll(&mut self, y: f32) {
+        self.scroll.y = y.max(0.0);
+        self.target.y = y.max(0.0);
+        self.reveal_cursor = false;
+    }
+
+    pub fn scroll_y(&self) -> f32 {
+        self.target.y
+    }
+
+    pub fn focus(&mut self) {
+        self.want_focus = true;
+    }
+
+    /// Coloration des lignes demandées, gardée tant que le document ne change pas. Les lignes
+    /// manquantes sont colorées par séries contiguës, avec de la marge pour le défilement.
+    fn ensure_highlights(&mut self, doc: &Document, lines: &[usize]) {
+        if self.highlights.0 != doc.version() {
+            self.highlights = (doc.version(), HashMap::new());
+        }
+        let missing: Vec<usize> = lines.iter().copied().filter(|l| !self.highlights.1.contains_key(l)).collect();
+        let mut i = 0;
+        while i < missing.len() {
+            let start = missing[i];
+            let mut end = start;
+            while i + 1 < missing.len() && missing[i + 1] == end + 1 {
+                i += 1;
+                end = missing[i];
+            }
+            i += 1;
+            let from = start.saturating_sub(30);
+            let to = (end + 31).min(doc.len_lines());
+            for (k, spans) in doc.highlight_lines(from..to).into_iter().enumerate() {
+                self.highlights.1.entry(from + k).or_insert(spans);
+            }
+        }
+    }
+
+    /// Les occurrences visibles du nom sous le curseur (au moins deux), hors chaînes et
+    /// commentaires ; une occurrence est une écriture si une affectation la suit.
+    fn usages(&self, doc: &Document, lines: &[usize]) -> HashMap<usize, Vec<Usage>> {
+        let mut out = HashMap::new();
+        let sel = doc.primary();
+        if !sel.is_empty() || doc.sels.len() > 1 {
+            return out;
+        }
+        let w = doc.word_at(sel.head);
+        if w.end <= w.start || w.end - w.start > 80 {
+            return out;
+        }
+        let word: Vec<char> = doc.rope.slice(w.clone()).chars().collect();
+        if word.len() < 2 || !(word[0].is_alphabetic() || word[0] == '_' || word[0] == '$') {
+            return out;
+        }
+        let skip = |line: usize, col: usize| {
+            self.highlights.1.get(&line).and_then(|sp| sp.iter().find(|s| s.0 <= col && col < s.1)).is_some_and(|s| {
+                matches!(s.2, Highlight::String | Highlight::Comment | Highlight::Keyword | Highlight::Number | Highlight::SqlString | Highlight::SqlKeyword)
+            })
+        };
+        let (cl, cc) = doc.line_col(w.start);
+        if skip(cl, cc) {
+            return out;
+        }
+        let mut count = 0;
+        for &line in lines {
+            let text: Vec<char> = doc.line_text(line).chars().collect();
+            let mut found = Vec::new();
+            let mut k = 0;
+            while k + word.len() <= text.len() {
+                if text[k..k + word.len()] == word[..]
+                    && (k == 0 || !is_word_char(text[k - 1]) || word[0] == '$' && text[k - 1] != '$')
+                    && text.get(k + word.len()).is_none_or(|&c| !is_word_char(c))
+                    && !skip(line, k)
+                {
+                    let after: String = text[k + word.len()..].iter().collect::<String>();
+                    let after = after.trim_start();
+                    let before: String = text[..k].iter().collect::<String>();
+                    let before = before.trim_end();
+                    let write = (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"))
+                        || ["+=", "-=", "*=", "/=", ".=", "%=", "??=", "||=", "&&=", "|=", "&=", "^=", "<<=", ">>=", "**=", "++", "--"].iter().any(|op| after.starts_with(op))
+                        || before.ends_with("++")
+                        || before.ends_with("--")
+                        || before.ends_with(" as")
+                        || ["let", "const", "var"].iter().any(|kw| before.ends_with(kw) && before[..before.len() - kw.len()].chars().last().is_none_or(|c| !is_word_char(c)));
+                    found.push((k, k + word.len(), write));
+                    k += word.len();
+                } else {
+                    k += 1;
+                }
+            }
+            if !found.is_empty() {
+                count += found.len();
+                out.insert(line, found);
+            }
+        }
+        if count < 2 {
+            out.clear();
+        }
+        out
+    }
+
+    /// Ligne et position (caractère) sous un point de l'écran.
+    fn pos_at(&self, ui: &Ui, doc: &Document, m: &Metrics, text_rect: Rect, p: Pos2) -> usize {
+        let mut row = ((p.y - text_rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize;
+        // Les lignes de la proposition de l'IA décalent celles qui suivent.
+        if let Some(g) = &self.ghost {
+            let (gr, n) = (doc.line_to_row(doc.line_of(g.pos)), g.text.matches('\n').count());
+            if row > gr {
+                row = if row <= gr + n { gr } else { row - n };
+            }
+        }
+        let line = doc.row_to_line(row.min(doc.visible_lines().saturating_sub(1)));
+        let text = doc.line_text(line);
+        let inlays = self.inlays.3.get(&line).map_or(&[][..], |v| v.as_slice());
+        let laid = layout_line_ex(ui, m, &text, &[], &LineExtras { inlays, ..Default::default() });
+        let x = p.x - text_rect.left() - m.char_w * 0.5 + self.scroll.x;
+        let dcol = laid.galley.cursor_from_pos(vec2(x.max(0.0), 0.0)).index.0;
+        doc.line_start(line) + from_display(&laid.map, dcol).min(doc.line_len(line))
+    }
+
+    fn scroll_to(&mut self, y: f32, animate: bool) {
+        self.target.y = y;
+        if !animate {
+            self.scroll.y = y;
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, doc: &mut Document, m: &Metrics, opts: &ViewOptions) {
+        let started = Instant::now();
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
+        let blame_w = if opts.blame.is_some() { (16.0 * m.char_w * 0.82).round() + 10.0 } else { 0.0 };
+        let gutter_w = (digits + 4.0) * m.char_w + blame_w;
+        let content_w = (self.max_width + m.char_w * 8.0).max(0.0);
+        let hbar = content_w > full.width() - gutter_w - SCROLLBAR_W;
+        let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
+        let response = ui.interact(rect, ui.scope_id().with("editor"), Sense::click_and_drag());
+        let id = response.id;
+        let text_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.top()), rect.max);
+        let gutter = Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom()));
+        let fold_zone = Rect::from_min_max(pos2(gutter.right() - m.char_w * 1.8, gutter.top()), gutter.max);
+        self.page_lines = ((rect.height() / m.line_h) as usize).saturating_sub(2).max(1);
+        // Une fenêtre (sélecteur, menu…) est ouverte : pas de survol ni de clic dans l'éditeur.
+        let hover_p = if opts.blocked { None } else { response.hover_pos() };
+        if opts.blocked && self.doc_popup.as_ref().is_some_and(|d| d.hover) {
+            self.doc_popup = None;
+        }
+        let pointer_in_text = hover_p.is_some_and(|p| text_rect.contains(p));
+
+        // ---- bulles : Échap ferme la documentation, puis l'aide aux paramètres.
+        if (self.doc_popup.is_some() || self.param_popup.is_some()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if self.doc_popup.take().is_none()
+                && let Some(p) = self.param_popup.take()
+            {
+                self.param_dismissed = p.arg.map(|_| p.anchor);
+            }
+        }
+        // ---- survol : la documentation du nom sous la souris, après un court arrêt.
+        let pointer = hover_p.filter(|p| text_rect.contains(*p));
+        let over_doc = ui.ctx().pointer_hover_pos().is_some_and(|p| self.doc_rect.expand(6.0).contains(p));
+        if opts.hover_docs && !over_doc {
+            let buttons = ui.input(|i| i.pointer.any_down());
+            match pointer.filter(|_| !buttons) {
+                Some(p) => {
+                    let pos = self.pos_at(ui, doc, m, text_rect, p);
+                    let same_word = self.hover.is_some_and(|(h, _, _)| doc.word_at(h) == doc.word_at(pos));
+                    if !same_word {
+                        self.hover = Some((pos, Instant::now(), false));
+                        if self.doc_popup.as_ref().is_some_and(|d| d.hover) {
+                            self.doc_popup = None;
+                        }
+                    }
+                    if let Some((h, since, asked)) = &mut self.hover
+                        && !*asked
+                    {
+                        let wait = Duration::from_millis(450);
+                        if since.elapsed() >= wait {
+                            *asked = true;
+                            self.hover_request = Some(*h);
+                        } else {
+                            ui.ctx().request_repaint_after(wait - since.elapsed());
+                        }
+                    }
+                }
+                None => {
+                    self.hover = None;
+                    if self.doc_popup.as_ref().is_some_and(|d| d.hover) {
+                        self.doc_popup = None;
+                    }
+                }
+            }
+        }
+        if pointer_in_text {
+            ui.ctx().set_cursor_icon(if ui.input(|i| i.modifiers.command) { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
+        }
+
+        // ---- molette : lignes (molette) animées, points (pavé tactile) directs, Ctrl = zoom
+        if ui.rect_contains_pointer(full) {
+            let events = ui.input(|i| i.events.clone());
+            for e in events {
+                if let Event::MouseWheel { unit, delta, modifiers, phase, .. } = e {
+                    if modifiers.command {
+                        self.zoom_request += crate::widgets::zoom_steps(&mut self.zoom_acc, unit, delta.y);
+                        continue;
+                    }
+                    let delta = if modifiers.shift { vec2(delta.y, delta.x) } else { delta };
+                    match unit {
+                        egui::MouseWheelUnit::Line => {
+                            self.target -= delta * opts.wheel_lines * m.line_h;
+                            if !opts.smooth_scroll {
+                                self.scroll = self.target;
+                            }
+                        }
+                        egui::MouseWheelUnit::Point => {
+                            // Pavé tactile : direct, accéléré ; au lâcher (phase End), l'élan
+                            // continue avec la vitesse du geste, comme GTK ou macOS.
+                            let d = delta * opts.trackpad_speed;
+                            self.target -= d;
+                            self.scroll -= d;
+                            let now = Instant::now();
+                            match phase {
+                                egui::TouchPhase::Start => {
+                                    self.pad_velocity = Vec2::ZERO;
+                                    self.pad_coast = Vec2::ZERO;
+                                }
+                                egui::TouchPhase::Move => {
+                                    self.pad_coast = Vec2::ZERO;
+                                    if let Some(last) = self.pad_last {
+                                        let dt = now.duration_since(last).as_secs_f32().clamp(0.004, 0.1);
+                                        self.pad_velocity = self.pad_velocity * 0.6 + (d / dt) * 0.4;
+                                    }
+                                }
+                                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                                    let fresh = self.pad_last.is_some_and(|l| now.duration_since(l).as_secs_f32() < 0.06);
+                                    if opts.trackpad_inertia && fresh && self.pad_velocity.length() > 120.0 {
+                                        self.pad_coast = self.pad_velocity;
+                                    }
+                                    self.pad_velocity = Vec2::ZERO;
+                                }
+                            }
+                            self.pad_last = Some(now);
+                        }
+                        egui::MouseWheelUnit::Page => {
+                            self.target.y -= delta.y * rect.height();
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- souris dans le texte et la marge
+        let (pressed, modifiers, pointer) = ui.input(|i| (i.pointer.primary_pressed() && !opts.blocked, i.modifiers, i.pointer.interact_pos()));
+        let mut gutter_click = false;
+        if pressed && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+            if !ui.memory(|mem| mem.has_focus(id)) {
+                ui.memory_mut(|mem| mem.request_focus(id));
+            }
+            self.completion = None;
+            let git_hit = git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y);
+            if let Some(i) = git_hit {
+                gutter_click = true;
+                // La fenêtre s'ouvre sous le bloc : bord bas de sa dernière ligne.
+                let c = &opts.git_changes[i];
+                let last = c.lines.end.max(c.lines.start + 1) - 1;
+                let row = doc.line_to_row(last.min(doc.len_lines().saturating_sub(1)));
+                let bottom = rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y;
+                self.git_click = Some((i, pos2(p.x, bottom)));
+            } else if gutter.contains(p) {
+                gutter_click = true;
+                let row = ((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize;
+                let line = doc.row_to_line(row.min(doc.visible_lines().saturating_sub(1)));
+                if fold_zone.contains(p) && (doc.is_folded(line) || doc.fold_range(line).is_some()) {
+                    doc.toggle_fold(line);
+                } else {
+                    let end = if line + 1 < doc.len_lines() { doc.line_start(line + 1) } else { doc.line_end(line) };
+                    doc.sels = vec![Selection::new(doc.line_start(line), end)];
+                    doc.primary = 0;
+                }
+            } else {
+                let pos = self.pos_at(ui, doc, m, text_rect, p);
+                if modifiers.command && !modifiers.shift {
+                    doc.set_cursor(pos, false);
+                    self.goto_request = Some(pos);
+                    self.drag_anchor = None;
+                } else if modifiers.alt {
+                    doc.toggle_cursor(pos);
+                    self.drag_anchor = None;
+                } else {
+                    doc.set_cursor(pos, modifiers.shift);
+                    self.drag_anchor = Some(doc.primary().anchor);
+                }
+            }
+        }
+        if !gutter_click && let Some(p) = pointer.filter(|p| text_rect.contains(*p)) {
+            if response.double_clicked() {
+                let pos = self.pos_at(ui, doc, m, text_rect, p);
+                let w = doc.word_at(pos);
+                doc.sels = vec![Selection::new(w.start, w.end)];
+                doc.primary = 0;
+                self.drag_anchor = None;
+            } else if response.triple_clicked() {
+                let line = doc.line_of(self.pos_at(ui, doc, m, text_rect, p));
+                let end = if line + 1 < doc.len_lines() { doc.line_start(line + 1) } else { doc.line_end(line) };
+                doc.sels = vec![Selection::new(doc.line_start(line), end)];
+                doc.primary = 0;
+            }
+        }
+        if response.dragged()
+            && let (Some(anchor), Some(p)) = (self.drag_anchor, pointer)
+        {
+            let pos = self.pos_at(ui, doc, m, text_rect, p);
+            doc.sels = vec![Selection::new(anchor, pos)];
+            doc.primary = 0;
+            // Défilement automatique en sortant de la zone, d'autant plus vite qu'on s'en éloigne.
+            let out = if p.y < text_rect.top() {
+                p.y - text_rect.top()
+            } else if p.y > text_rect.bottom() {
+                p.y - text_rect.bottom()
+            } else {
+                0.0
+            };
+            if out != 0.0 {
+                let step = out.signum() * m.line_h * (1.0 + out.abs() / 30.0);
+                self.target.y += step;
+                self.scroll.y += step;
+                ui.ctx().request_repaint();
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag_anchor = None;
+        }
+
+        if std::mem::take(&mut self.want_focus) && !ui.memory(|mem| mem.has_focus(id)) {
+            ui.memory_mut(|mem| mem.request_focus(id));
+        }
+
+        // ---- clavier
+        let focused = ui.memory(|mem| mem.has_focus(id));
+        if focused {
+            ui.memory_mut(|mem| mem.set_focus_lock_filter(id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+            let events = ui.input(|i| i.events.clone());
+            let mut typed = false;
+            for event in &events {
+                if self.ghost.is_some() && self.ghost_key(doc, event) {
+                    self.reveal_cursor = true;
+                    continue;
+                }
+                if self.completion.is_some() && self.completion_key(doc, event) {
+                    self.reveal_cursor = true;
+                    continue;
+                }
+                let (reveal, word) = self.handle_event(ui, doc, event);
+                self.reveal_cursor |= reveal;
+                typed |= word;
+                // `->`, `::`, `.` : la liste des membres (serveur de langage).
+                if let Event::Text(t) = event
+                    && matches!(t.as_str(), ">" | ":" | ".")
+                {
+                    typed = true;
+                }
+                if !word && !matches!(event, Event::Key { pressed: false, .. } | Event::PointerMoved(_) | Event::MouseMoved(_) | Event::ModifiersChanged(_)) && reveal {
+                    self.completion = None;
+                }
+            }
+            if typed {
+                self.update_completion(doc, false);
+            }
+        }
+        doc.reveal_cursors();
+        // La proposition ne survit pas à un autre changement (clic, édition, liste ouverte).
+        if self.ghost.as_ref().is_some_and(|g| {
+            g.version != doc.version() || doc.sels.len() > 1 || !doc.primary().is_empty() || doc.primary().head != g.pos || self.completion.is_some() || g.text.is_empty()
+        }) {
+            self.ghost = None;
+        }
+
+        // ---- défilement : curseur principal visible, bornes, animation
+        let rows = doc.visible_lines();
+        let content_h = rows as f32 * m.line_h;
+        let max_y = (content_h - text_rect.height() * 0.5).max(0.0);
+        let max_x = (content_w - text_rect.width()).max(0.0);
+        if self.reveal_cursor {
+            self.reveal_cursor = false;
+            let (line, col) = doc.line_col(doc.primary().head);
+            let y = doc.line_to_row(line) as f32 * m.line_h;
+            let margin = m.line_h * 3.0;
+            if y < self.target.y + margin.min(text_rect.height() / 3.0) {
+                self.target.y = y - margin;
+            } else if y + m.line_h > self.target.y + text_rect.height() - margin {
+                self.target.y = y + m.line_h + margin - text_rect.height();
+            }
+            let x = doc.visual_col(line, col) as f32 * m.char_w;
+            if x < self.target.x + m.char_w * 2.0 {
+                self.target.x = (x - m.char_w * 8.0).max(0.0);
+            } else if x + m.char_w * 4.0 > self.target.x + text_rect.width() {
+                self.target.x = x + m.char_w * 8.0 - text_rect.width();
+            }
+            // Un saut lointain (aller à, recherche) n'est pas animé : on arrive directement.
+            if (self.target.y - self.scroll.y).abs() > text_rect.height() * 3.0 {
+                self.scroll.y = self.target.y;
+            }
+        }
+        // Élan du pavé tactile : décroît en ~0,3 s (frottement exponentiel).
+        if self.pad_coast != Vec2::ZERO {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+            let step = self.pad_coast * dt;
+            self.target -= step;
+            self.scroll -= step;
+            self.pad_coast *= (-dt / 0.32).exp();
+            let at_edge = (self.target.y <= 0.0 && self.pad_coast.y > 0.0) || (self.target.y >= max_y && self.pad_coast.y < 0.0);
+            if self.pad_coast.length() < 40.0 || at_edge {
+                self.pad_coast = Vec2::ZERO;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+        self.target.y = self.target.y.clamp(0.0, max_y);
+        self.target.x = self.target.x.clamp(0.0, max_x);
+        if opts.smooth_scroll {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+            let k = 1.0 - (-dt / 0.045).exp();
+            self.scroll += (self.target - self.scroll) * k;
+            if (self.target - self.scroll).length() < 0.5 {
+                self.scroll = self.target;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            self.scroll = self.target;
+        }
+        self.scroll.y = self.scroll.y.clamp(0.0, max_y);
+        self.scroll.x = self.scroll.x.clamp(0.0, max_x);
+
+        // ---- lignes visibles
+        let painter = ui.painter_at(full);
+        painter.rect_filled(full, CornerRadius::ZERO, theme::EDITOR_BG);
+        let first_row = (self.scroll.y / m.line_h).floor() as usize;
+        let last_row = (first_row + (rect.height() / m.line_h).ceil() as usize + 1).min(rows);
+        let lines: Vec<usize> = (first_row..last_row).map(|r| doc.row_to_line(r)).collect();
+        self.ensure_highlights(doc, &lines);
+        if opts.separators && self.separators.0 != doc.version() {
+            self.separators = (doc.version(), doc.separator_lines().into_iter().collect());
+        }
+        if self.fold_marks.0 != doc.version() {
+            self.fold_marks = (doc.version(), HashMap::new());
+        }
+        for &l in &lines {
+            if !self.fold_marks.1.contains_key(&l) {
+                let foldable = doc.fold_range(l).is_some();
+                self.fold_marks.1.insert(l, foldable);
+            }
+        }
+        if let (Some(&first), Some(&last)) = (lines.iter().min(), lines.iter().max())
+            && (self.return_marks.0, self.return_marks.1, self.return_marks.2) != (doc.version(), first, last)
+        {
+            self.return_marks = (doc.version(), first, last, return_lines(doc, first, last));
+        }
+        let cursor_lines: HashSet<usize> = doc.sels.iter().map(|s| doc.line_of(s.head)).collect();
+        let member = if opts.current_member { doc.member_at(doc.line_of(doc.primary().head)) } else { None };
+        let text_painter = ui.painter_at(text_rect);
+        let pad = m.char_w * 0.5;
+        let gutter_hovered = hover_p.is_some_and(|p| gutter.contains(p));
+
+        // Guides d'indentation : niveau de chaque ligne visible (une ligne vide prend celui de
+        // la ligne non vide qui suit), et bloc du curseur principal, mis en évidence.
+        let tab = tenet_core::document::TAB;
+        let indents: Vec<usize> = {
+            let raw: Vec<Option<usize>> = lines.iter().map(|&l| indent_of(&doc.line_text(l))).collect();
+            let after = lines.last().map_or(0, |&l| l + 1);
+            let mut next = (after..(after + 200).min(doc.len_lines())).find_map(|l| indent_of(&doc.line_text(l))).unwrap_or(0);
+            let mut out = vec![0; raw.len()];
+            for i in (0..raw.len()).rev() {
+                if let Some(v) = raw[i] {
+                    next = v;
+                }
+                out[i] = raw[i].unwrap_or(next);
+            }
+            out
+        };
+        // Couple touché par le curseur : ses deux délimiteurs s'allument, et le guide du bloc
+        // qu'ils encadrent aussi ; sinon, le guide du bloc qui contient le curseur.
+        let pair = if doc.primary().is_empty() { doc.matching_pair(doc.primary().head) } else { None };
+        let active_block = match pair {
+            Some((a, b)) if doc.line_of(b) > doc.line_of(a) + 1 => {
+                let open_line = doc.line_of(a);
+                indent_of(&doc.line_text(open_line)).map(|v| (v / tab, open_line, doc.line_of(b)))
+            }
+            _ => active_block(doc, doc.line_of(doc.primary().head)),
+        };
+        let ghost = self.ghost_parts(doc);
+        let guide_x = |level: usize| text_rect.left() + pad - self.scroll.x + (level * tab) as f32 * m.char_w;
+        let hover_pos = hover_p.filter(|p| text_rect.contains(*p));
+        let mut hovered_diag: Vec<&Diagnostic> = Vec::new();
+        let mut hovered_line_y = 0.0f32;
+        let mut placeholder_click: Option<usize> = None;
+
+        // Méthode du curseur : une carte surélevée au-dessus du code (fond un rien plus clair,
+        // ombre douce dessous), qui déborde un peu sur la gouttière et masque les guides des
+        // niveaux extérieurs ; son liseré est peint après les lignes.
+        let ghost_shift = |line: usize| match ghost {
+            Some((gl, _, n)) if line > gl => n as f32 * m.line_h,
+            _ => 0.0,
+        };
+        let member_rect = member.map(|(a, b)| {
+            let top = rect.top() + doc.line_to_row(a) as f32 * m.line_h - self.scroll.y;
+            let bottom = rect.top() + (doc.line_to_row(b) + 1) as f32 * m.line_h - self.scroll.y + ghost_shift(b);
+            Rect::from_min_max(pos2(text_rect.left() - MEMBER_OVERHANG, top.round()), pos2(text_rect.right() - 4.0, bottom.round()))
+        });
+        let member_level = member.and_then(|(a, b)| (a..=b.min(a + 50)).find_map(|l| indent_of(&doc.line_text(l)))).map_or(0, |v| v / tab);
+        if let (Some(r), Some(bg)) = (member_rect, opts.member_bg) {
+            let radius = CornerRadius::same(MEMBER_RADIUS as u8);
+            painter.add(egui::epaint::Shadow { offset: [0, 5], blur: 22, spread: 0, color: Color32::from_black_alpha(100) }.as_shape(r, radius));
+            match bg {
+                MemberBg::Solid(c) => {
+                    painter.rect_filled(r, radius, c);
+                }
+                MemberBg::Glass => {
+                    painter.rect_filled(r, radius, theme::EDITOR_BG);
+                    painter.add(glass_mesh(r, MEMBER_RADIUS));
+                }
+            }
+        }
+
+        // ---- marques sémantiques, indications, occurrences (calculées une fois par image)
+        if opts.semantic_marks && self.marks.0 != doc.version() {
+            self.marks = (doc.version(), Arc::new(doc.local_marks().clone()));
+        }
+        let marks = if opts.semantic_marks { Some(self.marks.1.clone()) } else { None };
+        match (opts.param_names, lines.first(), lines.last()) {
+            (Some(names_of), Some(&fl), Some(&ll)) => {
+                if (self.inlays.0, self.inlays.1, self.inlays.2) != (doc.version(), fl, ll) {
+                    let mut map: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+                    for call in doc.calls_in_lines(fl..ll + 1) {
+                        let Some(names) = names_of(&call) else { continue };
+                        for (k, &(pos, literal)) in call.args.iter().enumerate() {
+                            let Some(name) = names.get(k) else { break };
+                            if literal && !name.is_empty() {
+                                let (line, col) = doc.line_col(pos);
+                                map.entry(line).or_default().push((col, format!("{name}:\u{a0}")));
+                            }
+                        }
+                    }
+                    for v in map.values_mut() {
+                        v.sort_by_key(|x| x.0);
+                    }
+                    self.inlays = (doc.version(), fl, ll, map);
+                }
+            }
+            _ => self.inlays = (u64::MAX, 0, 0, HashMap::new()),
+        }
+        let usages: HashMap<usize, Vec<Usage>> = if opts.usages { self.usages(doc, &lines) } else { HashMap::new() };
+
+        let sql_blocks = if opts.sql_marker {
+            let hl = &self.highlights.1;
+            sql_blocks(doc, &lines, &|l| hl.get(&l).cloned().or_else(|| doc.highlight_lines(l..l + 1).pop()))
+        } else {
+            Vec::new()
+        };
+        for (i, &line) in lines.iter().enumerate() {
+            let row_i = first_row + i;
+            let y = rect.top() + row_i as f32 * m.line_h - self.scroll.y + ghost_shift(line);
+            let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), m.line_h));
+            if cursor_lines.contains(&line) {
+                match member_rect.filter(|r| r.y_range().contains(y + m.line_h / 2.0)) {
+                    // Dans la carte : la ligne du curseur reste dans la carte, un cran plus sombre.
+                    Some(r) if opts.member_bg.is_some() => {
+                        painter.rect_filled(Rect::from_min_max(row.min, pos2(r.left(), row.bottom())), CornerRadius::ZERO, theme::CURRENT_LINE);
+                        // Assombrie en transparence : le verre reste visible dessous.
+                        painter.rect_filled(Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), y + m.line_h)), CornerRadius::ZERO, theme::MEMBER_CURRENT_LINE);
+                    }
+                    _ => {
+                        painter.rect_filled(row, CornerRadius::ZERO, theme::CURRENT_LINE);
+                    }
+                }
+            }
+            let text = doc.line_text(line).into_owned();
+            let spans = self.highlights.1.get(&line).map_or(&[][..], |v| v.as_slice());
+            let line_start = doc.line_start(line);
+            let line_len = doc.line_len(line);
+            let on_line = |list: &[std::ops::Range<usize>]| -> Vec<(usize, usize)> {
+                list.iter().filter(|r| r.start <= line_start + line_len && r.end > line_start).map(|r| (r.start.max(line_start) - line_start, r.end.min(line_start + line_len) - line_start)).collect()
+            };
+            let (fade, reassigned) = match &marks {
+                Some(mk) => {
+                    let mut f = on_line(&mk.unused);
+                    f.extend(on_line(&mk.unreachable));
+                    (f, on_line(&mk.reassigned))
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            let inlays = self.inlays.3.get(&line).map_or(&[][..], |v| v.as_slice());
+            let ghost_here = ghost.filter(|g| g.0 == line).map(|g| (g.1, self.ghost_colors.1.first().map_or(&[][..], |v| v.as_slice())));
+            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here });
+            self.max_width = self.max_width.max(laid.galley.size().x + pad * 2.0);
+            let origin = pos2(text_rect.left() + pad - self.scroll.x, y + (m.line_h - laid.galley.size().y) / 2.0);
+            let x_of = |col: usize| origin.x + laid.galley.pos_from_cursor(CCursor::new(to_display(&laid.map, col))).min.x;
+
+            // Requête SQL sur plusieurs lignes : un trait de lumière à sa gauche, du violet des
+            // mots-clés au cyan, avec un halo ; vif quand le curseur est dedans. Sur sa première
+            // ligne, après le code, une étiquette « SQL » (et la base qui la valide).
+            for b in sql_blocks.iter().filter(|b| b.first == i || b.open == Some(i)) {
+                let span = b.open.unwrap_or(b.first)..=b.last.max(b.first);
+                let active = lines[span].iter().any(|l| cursor_lines.contains(l));
+                let k = if active { 1.0 } else { 0.5 };
+                let (c0, c1) = (theme::SQL_SPINE_TOP, theme::SQL_SPINE_BOTTOM);
+                if b.first == i {
+                    let y1 = rect.top() + (first_row + b.last) as f32 * m.line_h - self.scroll.y + ghost_shift(lines[b.last]) + m.line_h;
+                    let x = (text_rect.left() + pad - self.scroll.x + b.col as f32 * m.char_w - m.char_w * 1.2).max(text_rect.left() + 3.0);
+                    let (top, bottom) = (y + 4.0, y1 - 4.0);
+                    for (w, a) in [(14.0, 0.035), (7.0, 0.09), (2.0, 1.0)] {
+                        let r = Rect::from_min_max(pos2(x - w / 2.0, top), pos2(x + w / 2.0, bottom));
+                        vgradient(&text_painter, r, c0.gamma_multiply(a * k), c1.gamma_multiply(a * k));
+                    }
+                    if b.open.is_some() {
+                        text_painter.circle_filled(pos2(x, top), 2.6, c0.gamma_multiply(k));
+                    }
+                    text_painter.circle_filled(pos2(x, bottom), 2.6, c1.gamma_multiply(k));
+                }
+                if b.open == Some(i) {
+                    let label = match opts.sql_db {
+                        Some((db, _)) => format!("SQL · {db}"),
+                        None => "SQL".to_string(),
+                    };
+                    let g = ui.fonts_mut(|f| f.layout_no_wrap(label, crate::widgets::semibold(10.5), c0));
+                    let w = g.size().x + 14.0 + if opts.sql_db.is_some() { 10.0 } else { 0.0 };
+                    let cx = origin.x + laid.galley.size().x + m.char_w * 2.0;
+                    let chip = Rect::from_min_size(pos2(cx, y + (m.line_h - 17.0) / 2.0), vec2(w, 17.0));
+                    text_painter.rect(chip, 8.5, theme::mix(theme::EDITOR_BG, c0, 0.10 * k + 0.04), Stroke::new(1.0, c0.gamma_multiply(0.25 + 0.25 * k)), StrokeKind::Inside);
+                    let mut tx = chip.left() + 7.0;
+                    if let Some((_, state)) = opts.sql_db {
+                        let color = match state {
+                            SqlState::Ready => theme::SUCCESS,
+                            SqlState::Loading => theme::FAINT,
+                            SqlState::Failed => theme::DANGER,
+                        };
+                        text_painter.circle_filled(pos2(tx + 3.0, chip.center().y), 3.0, color);
+                        tx += 10.0;
+                    }
+                    text_painter.galley(pos2(tx, chip.center().y - g.size().y / 2.0), g, c0.gamma_multiply(0.6 + 0.4 * k));
+                }
+            }
+
+            // Occurrences recherchées
+            let matches = &self.find_matches;
+            let from = matches.partition_point(|r| r.end <= line_start);
+            for r in matches[from..].iter().take_while(|r| r.start <= line_start + line_len) {
+                let a = r.start.max(line_start) - line_start;
+                let b = r.end.min(line_start + line_len) - line_start;
+                let rr = Rect::from_min_max(pos2(x_of(a), y + 1.0), pos2(x_of(b).max(x_of(a) + 2.0), y + m.line_h - 1.0));
+                text_painter.rect_filled(rr, CornerRadius::same(3), theme::find_match());
+            }
+            // Sélections
+            for s in &doc.sels {
+                if s.is_empty() || s.end() < line_start || s.start() > line_start + line_len + 1 {
+                    continue;
+                }
+                let a = s.start().max(line_start) - line_start;
+                let b = s.end().min(line_start + line_len) - line_start;
+                let mut right = x_of(b);
+                if s.end() > line_start + line_len {
+                    right += m.char_w * 0.6; // le saut de ligne est sélectionné
+                }
+                if right > x_of(a) {
+                    let r = Rect::from_min_max(pos2(x_of(a), y), pos2(right, y + m.line_h));
+                    text_painter.rect_filled(r, CornerRadius::same(3), theme::selection());
+                }
+            }
+            // Guides d'indentation
+            let in_member = member.is_some_and(|(a, b)| a <= line && line <= b);
+            for level in (if in_member { member_level } else { 0 })..indents[i] / tab {
+                let active = active_block.is_some_and(|(lv, a, b)| lv == level && line > a && line < b);
+                let x = guide_x(level).round() + 0.5;
+                if x > text_rect.left() {
+                    let color = if active { theme::GUIDE_ACTIVE } else { theme::GUIDE };
+                    text_painter.vline(x, y..=y + m.line_h, Stroke::new(1.0, color));
+                }
+            }
+            // Séparateur de méthodes
+            if opts.separators && self.separators.1.contains(&line) && member.is_none_or(|(a, _)| a != line) {
+                text_painter.hline(text_rect.left()..=text_rect.right(), y.round() + 0.5, Stroke::new(1.0, theme::SEPARATOR));
+            }
+            // Couple de délimiteurs
+            if let Some((a, b)) = pair {
+                for p in [a, b] {
+                    if p >= line_start && p < line_start + line_len.max(1) && doc.line_of(p) == line {
+                        let c = p - line_start;
+                        let r = Rect::from_min_max(pos2(x_of(c) - 0.5, y + 2.0), pos2(x_of(c + 1) + 0.5, y + m.line_h - 2.0));
+                        text_painter.rect_filled(r, CornerRadius::same(3), theme::PAIR_FILL);
+                        text_painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, theme::PAIR_STROKE), StrokeKind::Inside);
+                    }
+                }
+            }
+            // Occurrences du nom sous le curseur : pastilles, ambrées là où on écrit.
+            for &(a, b, write) in usages.get(&line).map_or(&[][..], |v| v.as_slice()) {
+                let r = Rect::from_min_max(pos2(x_of(a) - 1.0, y + 2.0), pos2(x_of(b) + 1.0, y + m.line_h - 2.0));
+                text_painter.rect_filled(r, CornerRadius::same(4), if write { theme::USAGE_WRITE } else { theme::USAGE_READ });
+            }
+            // Indications : une pastille discrète sous chaque nom de paramètre.
+            for &(a, b) in &laid.inlays {
+                let x0 = origin.x + laid.galley.pos_from_cursor(CCursor::new(a)).min.x;
+                let x1 = origin.x + laid.galley.pos_from_cursor(CCursor::new(b.saturating_sub(1))).min.x;
+                let r = Rect::from_min_max(pos2(x0 - 1.0, y + 3.5), pos2(x1 + 1.0, y + m.line_h - 3.5));
+                text_painter.rect_filled(r, CornerRadius::same(4), theme::INLAY_BG);
+            }
+            text_painter.galley(origin, laid.galley.clone(), theme::CODE_TEXT);
+            // Lignes suivantes de la proposition : insérées sous la ligne du curseur.
+            if ghost.is_some_and(|g| g.0 == line) {
+                for (k, parts) in self.ghost_colors.1.iter().enumerate().skip(1) {
+                    let mut job = LayoutJob { wrap: egui::text::TextWrapping::no_max_width(), ..Default::default() };
+                    for (piece, color) in parts {
+                        job.append(piece, 0.0, TextFormat { font_id: m.font.clone(), color: *color, ..Default::default() });
+                    }
+                    let g = ui.fonts_mut(|f| f.layout_job(job));
+                    let gy = y + k as f32 * m.line_h;
+                    text_painter.galley(pos2(text_rect.left() + pad - self.scroll.x, gy + (m.line_h - g.size().y) / 2.0), g, theme::CODE_TEXT);
+                }
+            }
+            // Variables réaffectées : un trait fin de leur couleur, comme RustRover.
+            if !reassigned.is_empty() {
+                let uy = (y + m.line_h / 2.0 + m.font.size * 0.62).round() + 0.5;
+                for &(a, b) in &reassigned {
+                    let hl = spans.iter().find(|sp| sp.0 <= a && a < sp.1).map(|sp| sp.2);
+                    let color = hl.map_or(theme::CODE_TEXT, |h| theme::syntax(h).0).gamma_multiply(theme::REASSIGNED);
+                    text_painter.hline(x_of(a)..=x_of(b), uy, Stroke::new(1.0, color));
+                }
+            }
+            // Région repliée : résumé cliquable après la ligne.
+            if let Some(&(_, end)) = doc.folds.iter().find(|&&(a, _)| a == line) {
+                let label = doc.fold_placeholder(end);
+                let g = ui.fonts_mut(|f| f.layout_no_wrap(label, m.font.clone(), theme::MUTED));
+                let x = origin.x + laid.galley.size().x + m.char_w;
+                let r = Rect::from_min_size(pos2(x, y + 3.0), vec2(g.size().x + m.char_w, m.line_h - 6.0));
+                text_painter.rect_filled(r, CornerRadius::same(4), theme::RAISE_2);
+                text_painter.galley(pos2(r.left() + m.char_w * 0.5, y + (m.line_h - g.size().y) / 2.0), g, theme::MUTED);
+                if response.clicked() && pointer.is_some_and(|p| r.contains(p)) {
+                    placeholder_click = Some(line);
+                }
+            }
+            // Diagnostics : soulignés ondulés
+            let mut worst: Option<Severity> = None;
+            for d in opts.diagnostics.iter().filter(|d| d.line <= line && d.end_line >= line) {
+                let a = if d.line == line { d.col.min(line_len) } else { 0 };
+                let mut b = if d.end_line == line { d.end_col.min(line_len) } else { line_len };
+                // Un diagnostic sans largeur (PHPStan ne donne que la ligne) souligne le code de la ligne.
+                let (a, b2) = if b <= a {
+                    let start = text.chars().take_while(|c| c.is_whitespace()).count();
+                    (start.min(a.max(start)), line_len)
+                } else {
+                    (a, b)
+                };
+                b = b2.max(a + 1);
+                let (x0, x1) = (x_of(a), x_of(b.min(line_len)).max(x_of(a) + m.char_w));
+                wavy(&text_painter, x0, x1, y + m.line_h - 3.0, d.severity.color());
+                worst = worst.max(Some(d.severity));
+                if let Some(p) = hover_pos
+                    && p.y >= y
+                    && p.y < y + m.line_h
+                    && p.x >= x0 - 2.0
+                    && p.x <= x1 + 2.0
+                    && !hovered_diag.iter().any(|h| h.message == d.message && h.source == d.source)
+                {
+                    hovered_diag.push(d);
+                    hovered_line_y = y + m.line_h;
+                }
+            }
+            if let Some(sev) = worst {
+                painter.circle_filled(pos2(rect.left() + blame_w + m.char_w * 0.7, y + m.line_h / 2.0), 3.0, sev.color());
+            }
+            // Curseurs
+            if focused || doc.sels.len() > 1 {
+                for s in &doc.sels {
+                    if s.head >= line_start && s.head <= line_start + line_len && doc.line_of(s.head) == line {
+                        let x = x_of(s.head - line_start);
+                        let r = Rect::from_min_size(pos2(x - 1.0, y + m.line_h * 0.12), vec2(2.0, m.line_h * 0.76));
+                        text_painter.rect_filled(r, CornerRadius::same(1), if focused { theme::ACCENT } else { theme::FAINT });
+                    }
+                }
+            }
+            // Numéro de ligne et marque de repliage
+            let color = if cursor_lines.contains(&line) { theme::LINE_NUMBER_ACTIVE } else { theme::LINE_NUMBER };
+            let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
+            let num_x = fold_zone.left() - m.char_w * 0.6 - num.size().x;
+            painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
+            // Signet : un petit ruban devant le numéro.
+            if opts.bookmarks.contains(&line) {
+                let (x, cy) = (num_x - 9.0, y + m.line_h / 2.0);
+                // Ruban à encoche : deux quadrilatères convexes.
+                let (top, bot, notch) = (cy - 5.5, cy + 5.5, cy + 2.5);
+                painter.add(Shape::convex_polygon(vec![pos2(x - 3.0, top), pos2(x, top), pos2(x, notch), pos2(x - 3.0, bot)], theme::ACCENT, Stroke::NONE));
+                painter.add(Shape::convex_polygon(vec![pos2(x, top), pos2(x + 3.0, top), pos2(x + 3.0, bot), pos2(x, notch)], theme::ACCENT, Stroke::NONE));
+            }
+            // git blame : date et auteur, en petit, à gauche de la gouttière.
+            if let Some(label) = opts.blame.and_then(|b| b.get(line)).filter(|l| !l.is_empty()) {
+                let f = FontId::new(m.font.size * 0.82, m.font.family.clone());
+                let g = ui.fonts_mut(|fo| fo.layout_no_wrap(label.chars().take(16).collect(), f, theme::FAINT));
+                painter.galley(pos2(rect.left() + 6.0, y + (m.line_h - g.size().y) / 2.0), g, theme::FAINT);
+            }
+            let folded = doc.is_folded(line);
+            if folded || (gutter_hovered && self.fold_marks.1.get(&line).copied().unwrap_or(false)) {
+                let mark = if folded { "›" } else { "⌄" };
+                let c = if folded { theme::ACCENT_TEXT } else { theme::FAINT };
+                painter.text(pos2(fold_zone.center().x, y + m.line_h / 2.0), egui::Align2::CENTER_CENTER, mark, FontId::proportional(m.font.size), c);
+            } else if self.return_marks.3.contains(&line) {
+                return_mark(&painter, pos2(fold_zone.center().x, y + m.line_h / 2.0), m.line_h);
+            }
+        }
+        if let Some(r) = member_rect {
+            // Arêtes du verre : un contour à peine visible, un filet de lumière en haut qui
+            // s'éteint vers les bords, un filet sombre en bas (l'épaisseur de la vitre).
+            let radius = CornerRadius::same(MEMBER_RADIUS as u8);
+            let r = r.shrink(0.5);
+            match opts.member_bar {
+                MemberBar::None => {}
+                MemberBar::Thin => {
+                    painter.rect_stroke(r, radius, Stroke::new(1.0, theme::MEMBER_RIM), StrokeKind::Middle);
+                    painter.add(glint(r.top(), r.left() + MEMBER_RADIUS, r.right() - MEMBER_RADIUS, 0.22, theme::GLASS_GLINT));
+                    painter.hline(r.left() + MEMBER_RADIUS..=r.right() - MEMBER_RADIUS, r.bottom() - 1.0, Stroke::new(1.0, theme::MEMBER_RIM_BOTTOM));
+                }
+                MemberBar::Dotted => {
+                    painter.extend(egui::Shape::dashed_line(&rounded_path(r, MEMBER_RADIUS), Stroke::new(1.0, theme::MEMBER_RIM), 2.0, 3.0));
+                }
+            }
+        }
+        if let Some(line) = placeholder_click {
+            doc.unfold_line(line);
+        }
+
+        // Marques git : barre verte (ajout), bleue (modification), triangle (suppression).
+        if !opts.git_changes.is_empty() {
+            let x = git_bar_x(fold_zone);
+            let gp = painter.with_clip_rect(Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(fold_zone.right(), rect.bottom())));
+            let first_row = (self.scroll.y / m.line_h).floor().max(0.0) as usize;
+            let last_row = first_row + (rect.height() / m.line_h).ceil() as usize + 1;
+            let y_of = |line: usize| rect.top() + doc.line_to_row(line.min(doc.len_lines().saturating_sub(1))) as f32 * m.line_h - self.scroll.y + if line >= doc.len_lines() { m.line_h } else { 0.0 };
+            let hovered = hover_p.and_then(|p| git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y));
+            for (i, c) in opts.git_changes.iter().enumerate() {
+                let (r0, r1) = (doc.line_to_row(c.lines.start.min(doc.len_lines().saturating_sub(1))), doc.line_to_row(c.lines.end.saturating_sub(1).min(doc.len_lines().saturating_sub(1))));
+                if r1 + 1 < first_row || r0 > last_row {
+                    continue;
+                }
+                let wide = hovered == Some(i);
+                match c.kind {
+                    tenet_core::diff::ChangeKind::Deleted => {
+                        let y = y_of(c.lines.start);
+                        let s = if wide { 5.5 } else { 4.5 };
+                        gp.add(Shape::convex_polygon(vec![pos2(x - 1.0, y - s), pos2(x + s + 1.0, y), pos2(x - 1.0, y + s)], theme::GIT_DELETED, Stroke::NONE));
+                    }
+                    kind => {
+                        let color = if kind == tenet_core::diff::ChangeKind::Added { theme::GIT_ADDED } else { theme::GIT_MODIFIED };
+                        let (y0, y1) = (y_of(c.lines.start), y_of(c.lines.end.saturating_sub(1)) + m.line_h);
+                        let w = if wide { 5.0 } else { 3.0 };
+                        gp.rect_filled(Rect::from_min_max(pos2(x, y0 + 1.0), pos2(x + w, y1 - 1.0)), 1.0, color);
+                    }
+                }
+            }
+            if hovered.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
+        // Bulle du diagnostic survolé
+        if let Some(p) = hover_pos
+            && !hovered_diag.is_empty()
+        {
+            hovered_diag.sort_by_key(|d| std::cmp::Reverse(d.severity));
+            hovered_diag.truncate(4);
+            crate::diagview::card(ui, pos2(p.x, hovered_line_y), &hovered_diag);
+        }
+
+        // Complétion
+        if let Some(c) = &self.completion {
+            let (line, col) = doc.line_col(doc.primary().head);
+            let row = doc.line_to_row(line);
+            let y = rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y;
+            let x = text_rect.left() + pad - self.scroll.x + doc.visual_col(line, col.saturating_sub(c.prefix_chars)) as f32 * m.char_w - 8.0;
+            let layer = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("completion"));
+            let cp = ui.ctx().layer_painter(layer);
+            let row_h = m.line_h.max(22.0);
+            const SHOWN: usize = 12;
+            let first = c.selected.saturating_sub(SHOWN - 1).min(c.items.len().saturating_sub(SHOWN));
+            let visible = &c.items[first..(first + SHOWN).min(c.items.len())];
+            let label_w = visible.iter().map(|s| s.label.chars().count()).max().unwrap_or(10) as f32 * m.char_w;
+            let detail_font = FontId::proportional((m.font.size - 1.5).max(10.0));
+            let detail_w = visible.iter().map(|s| s.detail.chars().count().min(48)).max().unwrap_or(0) as f32 * detail_font.size * 0.55;
+            let w = (label_w + if detail_w > 0.0 { detail_w + 30.0 } else { 0.0 } + 28.0).max(160.0).min(ui.ctx().content_rect().width() * 0.6);
+            let r = Rect::from_min_size(pos2(x, y + 2.0), vec2(w, row_h * visible.len() as f32 + 8.0));
+            cp.add(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(170) }.as_shape(r, 7.0));
+            cp.rect(r, 7.0, theme::SOLID, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+            for (k, item) in visible.iter().enumerate() {
+                let k = k + first;
+                let ir = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0 + (k - first) as f32 * row_h), vec2(r.width() - 8.0, row_h));
+                if k == c.selected {
+                    cp.rect_filled(ir, 5.0, theme::mix(theme::SOLID, theme::ACCENT, 0.25));
+                }
+                let color = match item.highlight {
+                    Some(h) => theme::syntax(h).0,
+                    None if k == c.selected => theme::TEXT,
+                    None => theme::CODE_TEXT,
+                };
+                cp.text(pos2(ir.left() + 10.0, ir.center().y), egui::Align2::LEFT_CENTER, &item.label, m.font.clone(), color);
+                if !item.detail.is_empty() {
+                    let mut job = egui::text::LayoutJob::simple_singleline(item.detail.clone(), detail_font.clone(), theme::FAINT);
+                    job.wrap = egui::text::TextWrapping { max_width: (ir.width() - label_w - 40.0).max(30.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                    let g = cp.layout_job(job);
+                    cp.galley(pos2(ir.right() - 8.0 - g.size().x, ir.center().y - g.size().y / 2.0), g, theme::FAINT);
+                }
+            }
+        }
+
+        // ---- bulles d'aide (paramètres au-dessus de l'appel, documentation sous le nom)
+        let char_pos = |pos: usize| {
+            let (line, col) = doc.line_col(pos);
+            let row = doc.line_to_row(line);
+            let x = text_rect.left() + pad - self.scroll.x + doc.visual_col(line, col) as f32 * m.char_w;
+            (x, rect.top() + row as f32 * m.line_h - self.scroll.y)
+        };
+        let bounds = full;
+        {
+            let (x, y) = char_pos(doc.primary().head);
+            self.caret_screen = pos2(x, y + m.line_h);
+        }
+        let mut param_rect = Rect::NOTHING;
+        if self.completion.is_none()
+            && let Some(pp) = &self.param_popup
+        {
+            let (x, y) = char_pos(pp.anchor);
+            let (cx, cy) = char_pos(doc.primary().head);
+            // Au-dessus de la ligne de l'appel ; dessous s'il n'y a pas la place.
+            let above = y - 6.0 > rect.top() + 60.0;
+            let at = if above { pos2(x - 10.0, y.min(cy) - 4.0) } else { pos2(cx.min(x) - 10.0, cy + m.line_h + 4.0) };
+            if y + m.line_h > rect.top() && y < rect.bottom() {
+                param_rect = crate::docpop::draw(ui, pp, at, above, &m.font, bounds);
+            }
+        }
+        self.doc_rect = Rect::NOTHING;
+        if let Some(dp) = &self.doc_popup {
+            let (x, y) = char_pos(doc.word_at(dp.anchor).start);
+            let below = y + m.line_h + 4.0;
+            let above = below + 200.0 > rect.bottom() && y > rect.top() + 200.0;
+            let at = if above { pos2(x - 12.0, y - 4.0) } else { pos2(x - 12.0, below.max(param_rect.bottom() + 6.0)) };
+            self.doc_rect = crate::docpop::draw(ui, dp, at, above, &m.font, bounds);
+        }
+
+        // ---- barres de défilement
+        self.vertical_scrollbar(ui, doc, full, rect, m, opts, max_y, content_h);
+        if hbar {
+            self.horizontal_scrollbar(ui, full, rect, text_rect, max_x);
+        }
+        if self.zoom_request != 0 {
+            ui.ctx().request_repaint();
+        }
+        self.frame_us = started.elapsed().as_micros() as u64;
+    }
+
+    /// Barre verticale à la csvfab : glisser le pouce défile sans délai, un clic dans la bande y
+    /// saute ; la bande porte des repères (erreurs, avertissements, occurrences, curseurs,
+    /// méthodes) et, au survol, une bulle dit la ligne et la méthode qui s'y trouvent.
+    #[allow(clippy::too_many_arguments)]
+    fn vertical_scrollbar(&mut self, ui: &Ui, doc: &Document, full: Rect, rect: Rect, m: &Metrics, opts: &ViewOptions, max_y: f32, content_h: f32) {
+        let track_r = Rect::from_min_max(pos2(full.right() - SCROLLBAR_W, full.top()), pos2(full.right(), rect.bottom()));
+        let painter = ui.painter_at(track_r);
+        painter.rect_filled(track_r, 0.0, theme::FIELD);
+        painter.vline(track_r.left() + 0.5, track_r.y_range(), Stroke::new(1.0, theme::BORDER));
+        let r = ui.interact(track_r, ui.scope_id().with("vscroll"), Sense::click_and_drag());
+        let hot = r.hovered() || r.dragged();
+        let track = track_r.shrink2(vec2(0.0, 3.0));
+        let total_lines = doc.len_lines().max(1) as f32;
+        // Position dans la bande proportionnelle aux lignes affichées (repliage compris).
+        let rows = doc.visible_lines().max(1) as f32;
+        let y_of_line = |line: usize| track.top() + track.height() * (doc.line_to_row(line) as f32 / rows);
+        let _ = total_lines;
+
+        // Méthodes et classes : traits discrets à gauche.
+        // (l'aperçu est en cache dans le document ; on le lit sans le recalculer)
+        // Repères : occurrences, diagnostics, curseurs.
+        let lane = |x0: f32, x1: f32, y: f32, color: Color32, h: f32| {
+            painter.rect_filled(Rect::from_min_max(pos2(track_r.left() + x0, y - h / 2.0), pos2(track_r.left() + x1, y + h / 2.0)), 1.0, color);
+        };
+        if self.find_matches.len() < 20_000 {
+            let mut last = f32::MIN;
+            for mr in self.find_matches.iter() {
+                let y = y_of_line(doc.line_of(mr.start));
+                if y - last >= 1.0 {
+                    lane(3.0, SCROLLBAR_W - 3.0, y, theme::WARNING.gamma_multiply(0.55), 2.0);
+                    last = y;
+                }
+            }
+        }
+        // Modifications git : une bande à droite, de la hauteur du bloc (ajout vert,
+        // modification bleue, suppression : un trait gris).
+        for c in opts.git_changes {
+            let last = doc.len_lines().saturating_sub(1);
+            let y0 = y_of_line(c.lines.start.min(last));
+            let (color, y1) = match c.kind {
+                tenet_core::diff::ChangeKind::Deleted => (theme::GIT_DELETED, y0 + 2.0),
+                tenet_core::diff::ChangeKind::Added => (theme::GIT_ADDED, y_of_line(c.lines.end.min(last + 1).saturating_sub(1)) + track.height() / rows),
+                tenet_core::diff::ChangeKind::Modified => (theme::GIT_MODIFIED, y_of_line(c.lines.end.min(last + 1).saturating_sub(1)) + track.height() / rows),
+            };
+            let y1 = y1.max(y0 + 2.0);
+            painter.rect_filled(Rect::from_min_max(pos2(track_r.right() - 6.0, y0 - 1.0), pos2(track_r.right() - 2.0, y1)), 1.0, color);
+        }
+        for d in opts.diagnostics {
+            let y = y_of_line(d.line);
+            let (x0, x1) = if d.severity == Severity::Error { (2.0, SCROLLBAR_W - 2.0) } else { (4.0, SCROLLBAR_W - 4.0) };
+            lane(x0, x1, y, d.severity.color(), 3.0);
+        }
+        for s in &doc.sels {
+            lane(1.0, 4.0, y_of_line(doc.line_of(s.head)), theme::ACCENT, 3.0);
+        }
+
+        if max_y > 0.0 {
+            let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(24.0, track.height());
+            let ty = track.top() + (track.height() - th) * (self.scroll.y / max_y);
+            let thumb = Rect::from_min_size(pos2(track_r.left() + 2.0, ty), vec2(SCROLLBAR_W - 4.0, th));
+            if r.drag_started()
+                && let Some(q) = r.interact_pointer_pos()
+            {
+                self.thumb_grab = Some(if thumb.contains(q) { q.y - thumb.top() } else { th / 2.0 });
+            }
+            if let (Some(grab), Some(q)) = (self.thumb_grab, r.interact_pointer_pos())
+                && (r.dragged() || r.drag_started())
+            {
+                let f = ((q.y - grab - track.top()) / (track.height() - th)).clamp(0.0, 1.0);
+                self.scroll_to(f * max_y, false);
+            }
+            if r.clicked()
+                && let Some(q) = r.interact_pointer_pos()
+            {
+                let f = ((q.y - th / 2.0 - track.top()) / (track.height() - th)).clamp(0.0, 1.0);
+                self.scroll_to(f * max_y, opts.smooth_scroll);
+                ui.ctx().request_repaint();
+            }
+            if r.drag_stopped() {
+                self.thumb_grab = None;
+            }
+            if r.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            let fill = if hot { Color32::from_white_alpha(38) } else { Color32::from_white_alpha(20) };
+            painter.rect(thumb, 4.0, fill, Stroke::new(1.0, if hot { theme::BORDER_STRONG } else { Color32::TRANSPARENT }), StrokeKind::Inside);
+
+            // Bulle : ligne et méthode à cet endroit (ou au centre de l'écran pendant le glisser).
+            if let Some(q) = r.hover_pos().or(r.interact_pointer_pos()).filter(|_| hot) {
+                let row = if r.dragged() { ((self.scroll.y + rect.height() / 2.0) / m.line_h) as usize } else { (((q.y - track.top()) / track.height()).clamp(0.0, 1.0) * rows) as usize };
+                let line = doc.row_to_line(row);
+                let mut text = tr!("Ligne {}", line + 1);
+                if let Some(item) = doc.outline_cached().and_then(|o| o.iter().rev().find(|i| i.top_line <= line)) {
+                    text = format!("{text} · {}", item.name);
+                }
+                if let Some(d) = opts.diagnostics.iter().find(|d| (y_of_line(d.line) - q.y).abs() < 3.0) {
+                    text = format!("{text}\n{}", d.message.chars().take(90).collect::<String>());
+                }
+                let g = ui.fonts_mut(|f| f.layout(text, FontId::proportional(12.5), theme::TEXT, 420.0));
+                let tr = Rect::from_min_size(pos2(track_r.left() - 10.0 - g.size().x - 18.0, q.y - g.size().y / 2.0 - 5.0), g.size() + vec2(18.0, 10.0));
+                let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("strip-tip")));
+                fg.add(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(110) }.as_shape(tr, 6.0));
+                fg.rect(tr, 6.0, theme::SOLID, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+                fg.galley(tr.min + vec2(9.0, 5.0), g, theme::TEXT);
+            }
+        }
+    }
+
+    fn horizontal_scrollbar(&mut self, ui: &Ui, full: Rect, rect: Rect, text_rect: Rect, max_x: f32) {
+        let lane = Rect::from_min_max(pos2(text_rect.left(), rect.bottom()), pos2(rect.right(), full.bottom()));
+        let painter = ui.painter_at(Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max));
+        painter.rect_filled(Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max), 0.0, theme::EDITOR_BG);
+        if max_x <= 0.0 {
+            return;
+        }
+        let r = ui.interact(lane, ui.scope_id().with("hscroll"), Sense::click_and_drag());
+        let hot = r.hovered() || r.dragged();
+        let tw = (lane.width() * text_rect.width() / (text_rect.width() + max_x)).max(30.0);
+        let tx = lane.left() + (lane.width() - tw) * (self.scroll.x / max_x);
+        let thumb = Rect::from_min_size(pos2(tx, lane.top() + 2.0), vec2(tw, lane.height() - 4.0));
+        if r.drag_started()
+            && let Some(q) = r.interact_pointer_pos()
+        {
+            self.hthumb_grab = Some(if thumb.contains(q) { q.x - thumb.left() } else { tw / 2.0 });
+        }
+        if let (Some(grab), Some(q)) = (self.hthumb_grab, r.interact_pointer_pos())
+            && (r.dragged() || r.drag_started())
+        {
+            let f = ((q.x - grab - lane.left()) / (lane.width() - tw)).clamp(0.0, 1.0);
+            self.target.x = f * max_x;
+            self.scroll.x = self.target.x;
+        }
+        if r.drag_stopped() {
+            self.hthumb_grab = None;
+        }
+        painter.rect_filled(thumb, 4.0, if hot { Color32::from_white_alpha(38) } else { Color32::from_white_alpha(18) });
+    }
+
+    // ------------------------------------------------------------------ complétion
+
+    fn doc_words(&mut self, doc: &Document) -> Arc<Vec<String>> {
+        let stale = self.words.0.is_none_or(|t| t.elapsed().as_secs_f32() > 1.5);
+        if stale {
+            let mut set = HashSet::new();
+            let mut word = String::new();
+            for chunk in doc.rope.chunks() {
+                for c in chunk.chars() {
+                    if is_word_char(c) {
+                        word.push(c);
+                    } else if !word.is_empty() {
+                        if word.chars().count() >= 3 && !word.starts_with(|c: char| c.is_ascii_digit()) {
+                            set.insert(std::mem::take(&mut word));
+                        }
+                        word.clear();
+                    }
+                }
+            }
+            if word.chars().count() >= 3 {
+                set.insert(word);
+            }
+            let mut v: Vec<String> = set.into_iter().collect();
+            v.sort_unstable();
+            self.words = (Some(Instant::now()), Arc::new(v));
+        }
+        self.words.1.clone()
+    }
+
+    /// Complétion à partir des mots du fichier et des symboles du projet. `forced` : Ctrl-Espace,
+    /// même avec un préfixe court.
+    pub fn update_completion(&mut self, doc: &Document, forced: bool) {
+        let head = doc.primary().head;
+        let line_start = doc.line_start(doc.line_of(head));
+        let mut start = head;
+        while start > line_start && is_word_char(doc.rope.char(start - 1)) {
+            start -= 1;
+        }
+        let prefix: String = doc.rope.slice(start..head).to_string();
+        let meaningful = prefix.trim_start_matches('$').chars().count();
+        let before = |k: usize| if start >= k { doc.rope.slice(start - k..start).to_string() } else { String::new() };
+        let trigger = if before(2) == "->" {
+            Some('>')
+        } else if before(2) == "::" {
+            Some(':')
+        } else if before(1) == "." && doc.language != tenet_core::Language::Php {
+            Some('.')
+        } else {
+            None
+        };
+        if forced || meaningful >= 1 || trigger.is_some() {
+            self.lsp_wanted = Some((head, trigger));
+        }
+        if !forced && meaningful < 2 {
+            self.completion = None;
+            return;
+        }
+        let words = self.doc_words(doc);
+        let lower = prefix.to_lowercase();
+        let mut items: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        // Membres (après -> :: .) : les mots du fichier n'ont rien à y faire, le serveur répondra.
+        if trigger.is_some() {
+            self.completion = None;
+            return;
+        }
+        let push = |w: &String, items: &mut Vec<String>, seen: &mut HashSet<String>| {
+            if w != &prefix && seen.insert(w.clone()) {
+                items.push(w.clone());
+            }
+        };
+        let variable = prefix.starts_with('$');
+        for w in words.iter().filter(|w| w.to_lowercase().starts_with(&lower)) {
+            push(w, &mut items, &mut seen);
+        }
+        if !variable {
+            for w in self.symbols.iter().filter(|w| w.to_lowercase().starts_with(&lower)).take(200) {
+                push(w, &mut items, &mut seen);
+            }
+        }
+        // Les mots qui commencent avec la même casse d'abord, puis les plus courts.
+        items.sort_by_key(|w| (!w.starts_with(&prefix), w.len()));
+        items.truncate(10);
+        if items.is_empty() {
+            self.completion = None;
+        } else {
+            let selected = 0;
+            self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: items.iter().map(|w| CompItem::word(w)).collect(), selected });
+        }
+    }
+
+    /// Réponse du serveur de langage : ses propositions d'abord, puis les mots déjà listés.
+    pub fn lsp_completion(&mut self, doc: &Document, pos: usize, version: u64, items: Vec<crate::lsp::CompletionItem>) {
+        if doc.version() != version || doc.primary().head != pos || doc.sels.len() > 1 || !doc.primary().is_empty() {
+            return;
+        }
+        let line_start = doc.line_start(doc.line_of(pos));
+        let mut start = pos;
+        while start > line_start && is_word_char(doc.rope.char(start - 1)) {
+            start -= 1;
+        }
+        let prefix: String = doc.rope.slice(start..pos).to_string();
+        let lower = prefix.to_lowercase();
+        let bare = lower.trim_start_matches('$').to_string();
+        let mut out: Vec<CompItem> = items
+            .into_iter()
+            .filter(|it| {
+                let l = it.label.to_lowercase();
+                let l = l.trim_start_matches('$');
+                bare.is_empty() || l.starts_with(&bare) || it.insert.to_lowercase().trim_start_matches('$').starts_with(&bare)
+            })
+            .filter(|it| it.insert != prefix)
+            .map(|it| {
+                use tenet_core::Highlight as H;
+                let highlight = match it.kind {
+                    2 | 3 | 4 => Some(H::Function),
+                    5 | 10 => Some(H::Property),
+                    6 => Some(if it.label.starts_with('$') { H::PhpVariable } else { H::Variable }),
+                    7 | 8 | 13 | 22 | 25 => Some(H::Type),
+                    14 => Some(H::Keyword),
+                    21 => Some(H::Constant),
+                    _ => None,
+                };
+                CompItem { label: it.label, insert: it.insert, detail: it.detail.lines().next().unwrap_or("").to_string(), highlight }
+            })
+            .collect();
+        // Les plus courts d'abord à préfixe égal, comme les mots.
+        out.sort_by_key(|it| (!it.label.trim_start_matches('$').starts_with(prefix.trim_start_matches('$')), it.label.len()));
+        out.truncate(60);
+        if let Some(c) = &self.completion {
+            for w in &c.items {
+                if !out.iter().any(|o| o.insert == w.insert) {
+                    out.push(w.clone());
+                }
+            }
+        }
+        if out.is_empty() {
+            return;
+        }
+        self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: out, selected: 0 });
+    }
+
+    /// La liste de complétion est-elle ouverte ?
+    pub fn completion_open(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    /// Touches de la proposition de l'IA : Tab l'accepte, Ctrl-→ mot par mot, Échap l'écarte ;
+    /// taper ce qu'elle propose la fait avancer. Renvoie vrai si l'événement est consommé.
+    fn ghost_key(&mut self, doc: &mut Document, event: &Event) -> bool {
+        let Some(g) = self.ghost.clone() else { return false };
+        match event {
+            Event::Key { key: Key::Tab, pressed: true, modifiers, .. } if modifiers.is_none() => {
+                self.accept_ghost(doc, g.text.len());
+                true
+            }
+            Event::Key { key: Key::ArrowRight, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift => {
+                self.accept_ghost(doc, next_word_len(&g.text));
+                true
+            }
+            Event::Key { key: Key::Escape, pressed: true, .. } => {
+                self.ghost = None;
+                true
+            }
+            Event::Text(t) if g.text.starts_with(t.as_str()) && !t.is_empty() => {
+                let before = doc.rope.len_chars();
+                doc.type_text(t);
+                let n = t.chars().count();
+                // Fermeture automatique (parenthèse, guillemet) : le texte ne suit plus.
+                self.ghost = (doc.rope.len_chars() - before == n && doc.primary().head == g.pos + n && g.text.len() > t.len())
+                    .then(|| Ghost { pos: g.pos + n, text: g.text[t.len()..].to_string(), version: doc.version() });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Insère les `bytes` premiers octets de la proposition ; le reste reste proposé.
+    fn accept_ghost(&mut self, doc: &mut Document, bytes: usize) {
+        let Some(g) = self.ghost.take() else { return };
+        let bytes = bytes.min(g.text.len());
+        let (part, rest) = g.text.split_at(bytes);
+        doc.seal_history();
+        doc.apply(vec![(g.pos..g.pos, part.to_string())], Kind::Other);
+        let at = g.pos + part.chars().count();
+        doc.set_cursor(at, false);
+        doc.seal_history();
+        if !rest.is_empty() {
+            self.ghost = Some(Ghost { pos: at, text: rest.to_string(), version: doc.version() });
+        }
+    }
+
+    /// Les couleurs de la proposition : chaque ligne en morceaux (texte, couleur atténuée),
+    /// colorés comme s'ils étaient déjà dans le fichier.
+    fn ghost_parts(&mut self, doc: &Document) -> Option<(usize, usize, usize)> {
+        let g = self.ghost.as_ref()?;
+        let (line, col) = doc.line_col(g.pos);
+        if self.ghost_colors.0 != g.text {
+            let before: String = doc.line_text(line).chars().take(col).collect();
+            self.ghost_colors = (g.text.clone(), ghost_segments(doc.language, &before, &g.text));
+        }
+        Some((line, col, g.text.matches('\n').count()))
+    }
+
+    /// Touches de la liste de complétion. Renvoie vrai si l'événement est consommé.
+    fn completion_key(&mut self, doc: &mut Document, event: &Event) -> bool {
+        let Event::Key { key, pressed: true, modifiers, .. } = event else {
+            return false;
+        };
+        let Some(c) = &mut self.completion else {
+            return false;
+        };
+        match key {
+            Key::ArrowDown if modifiers.is_none() => c.selected = (c.selected + 1) % c.items.len(),
+            Key::ArrowUp if modifiers.is_none() => c.selected = (c.selected + c.items.len() - 1) % c.items.len(),
+            Key::Enter | Key::Tab if modifiers.is_none() => {
+                let item = c.items[c.selected].insert.clone();
+                let n = c.prefix_chars;
+                let edits: Vec<(Range<usize>, String)> = doc.sels.iter().filter(|s| s.is_empty() && s.head >= n).map(|s| (s.head - n..s.head, item.clone())).collect();
+                doc.seal_history();
+                doc.apply(edits, Kind::Other);
+                self.completion = None;
+            }
+            Key::Escape => self.completion = None,
+            _ => return false,
+        }
+        true
+    }
+
+    // ------------------------------------------------------------------ clavier
+
+    /// Une entrée clavier. Renvoie (garder le curseur visible, un mot vient d'être tapé).
+    fn handle_event(&mut self, ui: &Ui, doc: &mut Document, event: &Event) -> (bool, bool) {
+        match event {
+            Event::Text(t) => {
+                if !t.chars().any(char::is_control) {
+                    doc.type_text(t);
+                }
+                (true, t.chars().all(is_word_char))
+            }
+            Event::Ime(egui::ImeEvent::Commit(t)) => {
+                doc.type_text(t);
+                (true, t.chars().all(is_word_char))
+            }
+            Event::Copy => {
+                ui.ctx().copy_text(doc.copy().0);
+                (false, false)
+            }
+            Event::Cut => {
+                let text = doc.cut();
+                ui.ctx().copy_text(text);
+                (true, false)
+            }
+            Event::Paste(t) => {
+                doc.paste(t);
+                (true, false)
+            }
+            Event::Key { key, pressed: true, modifiers, .. } => {
+                if *key == Key::Space && modifiers.command {
+                    self.update_completion(doc, true);
+                    return (true, false);
+                }
+                let backspace = *key == Key::Backspace;
+                let handled = self.handle_key(doc, *key, *modifiers);
+                if backspace && self.completion.is_some() {
+                    self.update_completion(doc, false);
+                    return (handled, true);
+                }
+                (handled, false)
+            }
+            _ => (false, false),
+        }
+    }
+
+    /// Raccourcis d'édition, à la IntelliJ (avec les personnalisations de Fabio).
+    fn handle_key(&mut self, doc: &mut Document, key: Key, mods: Modifiers) -> bool {
+        let (ctrl, shift, alt) = (mods.command, mods.shift, mods.alt);
+        let page = self.page_lines;
+        match key {
+            // Déplacements
+            Key::ArrowLeft if ctrl => doc.move_sels(Move::WordLeft, shift),
+            Key::ArrowRight if ctrl => doc.move_sels(Move::WordRight, shift),
+            Key::ArrowLeft => doc.move_sels(Move::Left, shift),
+            Key::ArrowRight => doc.move_sels(Move::Right, shift),
+            Key::ArrowUp if ctrl && !alt => doc.goto_member(false),
+            Key::ArrowDown if ctrl && !alt => doc.goto_member(true),
+            Key::ArrowUp if alt && shift => doc.move_lines(false),
+            Key::ArrowDown if alt && shift => doc.move_lines(true),
+            Key::ArrowUp if alt => doc.add_cursor_vertical(false),
+            Key::ArrowDown if alt => doc.add_cursor_vertical(true),
+            Key::ArrowUp => doc.move_sels(Move::Up, shift),
+            Key::ArrowDown => doc.move_sels(Move::Down, shift),
+            Key::Home if ctrl => doc.move_sels(Move::DocStart, shift),
+            Key::End if ctrl => doc.move_sels(Move::DocEnd, shift),
+            Key::Home => doc.move_sels(Move::Home, shift),
+            Key::End => doc.move_sels(Move::End, shift),
+            Key::PageUp => doc.move_sels(Move::PageUp(page), shift),
+            Key::PageDown => doc.move_sels(Move::PageDown(page), shift),
+            // Édition
+            Key::Enter if shift => {
+                doc.move_sels(Move::End, false);
+                doc.type_text("\n");
+            }
+            Key::Enter => doc.type_text("\n"),
+            Key::Backspace => doc.backspace(ctrl),
+            Key::Delete => doc.delete(ctrl),
+            Key::Tab => doc.indent(shift),
+            Key::Z if ctrl && shift => {
+                doc.redo();
+            }
+            Key::Z if ctrl => {
+                doc.undo();
+            }
+            Key::D if ctrl => doc.duplicate(),
+            Key::Y if ctrl => doc.delete_lines(),
+            Key::Slash | Key::Colon if ctrl => doc.toggle_comment(),
+            Key::A if ctrl => doc.select_all(),
+            // Repliage : Ctrl-moins / Ctrl-plus, avec Maj pour tout le fichier
+            Key::Minus if ctrl && shift => doc.fold_all(),
+            Key::Minus if ctrl => doc.fold_at_cursor(),
+            Key::Plus | Key::Equals if ctrl && shift => doc.unfold_all(),
+            Key::Plus | Key::Equals if ctrl => doc.unfold_at_cursor(),
+            // Multicurseur : F4 / Alt-J occurrence suivante, Ctrl-J / Maj-F4 toutes
+            Key::F4 if shift => doc.select_all_occurrences(),
+            Key::F4 if !ctrl => doc.select_next_occurrence(),
+            Key::J if alt => doc.select_next_occurrence(),
+            Key::J if ctrl => doc.select_all_occurrences(),
+            Key::Escape => {
+                if doc.sels.len() > 1 {
+                    let p = doc.primary();
+                    doc.sels = vec![p];
+                    doc.primary = 0;
+                } else {
+                    let h = doc.primary().head;
+                    doc.set_cursor(h, false);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Largeur de l'indentation d'une ligne, en colonnes ; None pour une ligne vide.
+fn indent_of(text: &str) -> Option<usize> {
+    let mut v = 0;
+    for c in text.chars() {
+        match c {
+            ' ' => v += 1,
+            '\t' => v += tenet_core::document::TAB - v % tenet_core::document::TAB,
+            '\n' | '\r' => return None,
+            _ => return Some(v),
+        }
+    }
+    None
+}
+
+/// Le bloc qui contient la ligne `line` : (niveau du guide, ligne d'ouverture, ligne de fermeture
+/// ou première ligne hors du bloc). Le guide est celui de la ligne d'ouverture.
+fn active_block(doc: &Document, line: usize) -> Option<(usize, usize, usize)> {
+    let tab = tenet_core::document::TAB;
+    const SCAN: usize = 3000;
+    let indent = |l: usize| indent_of(&doc.line_text(l));
+    let here = (line..(line + 50).min(doc.len_lines())).find_map(indent)?;
+    let start = (line.saturating_sub(SCAN)..line).rev().find(|&l| indent(l).is_some_and(|v| v < here))?;
+    let open = indent(start)?;
+    let level = open / tab;
+    let end = (line + 1..(line + SCAN).min(doc.len_lines())).find(|&l| indent(l).is_some_and(|v| v <= open)).unwrap_or(doc.len_lines());
+    Some((level, start, end))
+}
+
+#[cfg(test)]
+mod ghost_tests {
+    use super::*;
+
+    #[test]
+    fn word_by_word_and_colors() {
+        assert_eq!(next_word_len("users::auth(9);"), 5);
+        assert_eq!(next_word_len("\n        $x = 1;"), "\n        $x".len());
+        assert_eq!(next_word_len("();"), 1);
+        let parts = ghost_segments(tenet_core::Language::Php, "        $sale", "smen = users::auth(9);\n        return 1;");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].iter().map(|p| p.0.as_str()).collect::<String>(), "smen = users::auth(9);");
+        // Coloré (plusieurs couleurs), et atténué.
+        assert!(parts[0].len() > 2 && parts[0].iter().all(|p| p.1.a() < 255));
+    }
+}
+
+/// Lignes (entre `first` et `last`) où commence une instruction `return`.
+fn return_lines(doc: &Document, first: usize, last: usize) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let Some(tree) = doc.tree() else { return out };
+    let mut cursor = tree.walk();
+    loop {
+        let n = cursor.node();
+        let (a, b) = (n.start_position().row, n.end_position().row);
+        let inside = b >= first && a <= last;
+        if inside && matches!(n.kind(), "return_statement" | "return_expression") {
+            out.insert(a);
+        }
+        if inside && cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return out;
+            }
+        }
+    }
+}
+
+/// Marque d'un `return` dans la gouttière : une petite flèche coudée vers la gauche, discrète.
+fn return_mark(painter: &egui::Painter, c: egui::Pos2, line_h: f32) {
+    let s = (line_h * 0.17).clamp(2.5, 4.0);
+    let color = theme::FAINT.gamma_multiply(0.9);
+    let stroke = Stroke::new(1.2, color);
+    let (top, mid) = (c.y - s, c.y + s * 0.6);
+    let (right, left) = (c.x + s, c.x - s);
+    painter.line_segment([pos2(right, top), pos2(right, mid)], stroke);
+    painter.line_segment([pos2(right, mid), pos2(left + 1.0, mid)], stroke);
+    painter.add(Shape::convex_polygon(vec![pos2(left - 0.5, mid), pos2(left + s * 0.8, mid - s * 0.6), pos2(left + s * 0.8, mid + s * 0.6)], color, Stroke::NONE));
+}

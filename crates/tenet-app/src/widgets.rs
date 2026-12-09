@@ -1,0 +1,273 @@
+//! Le kit de composants, repris de csvfab : lignes de menu (icône, libellé, raccourci), têtes de
+//! section, séparateurs, touches, bouton d'icône, cadre des menus, recherche floue. Les
+//! transitions de survol ne demandent des images que pendant qu'elles bougent (90 ms).
+
+use egui::{Align2, Color32, Context, FontFamily, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+
+use crate::icons::{self, Icon};
+use crate::theme;
+
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(crate::fonts::UI_MEDIUM.into()))
+}
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(crate::fonts::UI_SEMIBOLD.into()))
+}
+
+/// Sur un pixel physique entier.
+pub fn snap(ctx: &Context, x: f32) -> f32 {
+    let ppp = ctx.pixels_per_point();
+    (x * ppp).round() / ppp
+}
+
+pub fn alpha(c: Color32, a: f32) -> Color32 {
+    c.gamma_multiply(a)
+}
+
+/// 0 → 1 quand `on` devient vrai (et retour), en 90 ms.
+pub fn ease(ctx: &Context, id: Id, on: bool) -> f32 {
+    ctx.animate_bool_with_time(id.with("ease"), on, 0.09)
+}
+
+/// Le cadre des menus : fond relevé, bordure fine, rayon 8, marge 6, ombre douce.
+pub fn menu_frame() -> egui::Frame {
+    egui::Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(8).inner_margin(6).shadow(egui::Shadow {
+        offset: [0, 10],
+        blur: 30,
+        spread: 0,
+        color: Color32::from_black_alpha(128),
+    })
+}
+
+pub struct Item<'a> {
+    icon: Option<Icon>,
+    label: &'a str,
+    keys: &'a str,
+    enabled: bool,
+    checked: Option<bool>,
+    submenu: bool,
+}
+
+impl<'a> Item<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Item { icon: None, label, keys: "", enabled: true, checked: None, submenu: false }
+    }
+    pub fn icon(mut self, i: Option<Icon>) -> Self {
+        self.icon = i;
+        self
+    }
+    pub fn keys(mut self, k: &'a str) -> Self {
+        self.keys = k;
+        self
+    }
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+    pub fn checked(mut self, on: Option<bool>) -> Self {
+        self.checked = on;
+        self
+    }
+    pub fn submenu(mut self) -> Self {
+        self.submenu = true;
+        self
+    }
+
+    /// Une ligne de 30 : icône 16, libellé, raccourci (ou ✓, ou ›) à droite.
+    pub fn show(self, ui: &mut Ui) -> Response {
+        let w = ui.available_width().max(ui.min_size().x);
+        let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), if self.enabled { Sense::click() } else { Sense::hover() });
+        let hot = self.enabled && (resp.hovered() || resp.has_focus());
+        let t = ease(ui.ctx(), resp.id, hot);
+        let pt = ui.painter();
+        if t > 0.0 {
+            pt.rect_filled(r, 5.0, theme::RAISE_2.gamma_multiply(t));
+        }
+        let fade = |c: Color32| {
+            if self.enabled { c } else { c.gamma_multiply(0.4) }
+        };
+        let fg = fade(theme::TEXT);
+        let y = r.center().y;
+        let mut x = r.min.x + 10.0;
+        if let Some(i) = self.icon {
+            icons::paint(pt, i, Rect::from_min_size(pos2(x, y - 8.0), vec2(16.0, 16.0)), fade(theme::mix(theme::MUTED, theme::TEXT, t)));
+            x += 26.0;
+        } else if self.checked.is_some() {
+            x += 26.0;
+        }
+        let mut job = egui::text::LayoutJob::simple_singleline(self.label.to_string(), FontId::proportional(13.0), fg);
+        job.wrap = egui::text::TextWrapping { max_width: r.max.x - x - 10.0 - 90.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let g = pt.layout_job(job);
+        let gy = snap(ui.ctx(), y - g.size().y / 2.0);
+        pt.galley(pos2(x, gy), g, fg);
+        let right = r.max.x - 10.0;
+        if self.submenu {
+            icons::paint(pt, Icon::ChevronRight, Rect::from_center_size(pos2(right - 6.0, y), vec2(14.0, 14.0)), theme::mix(theme::FAINT, theme::TEXT, t));
+        } else if !self.keys.is_empty() {
+            pt.text(pos2(right, y), Align2::RIGHT_CENTER, crate::i18n::shortcut(self.keys), FontId::proportional(11.5), fade(theme::FAINT));
+        }
+        if self.checked == Some(true) {
+            icons::paint(pt, Icon::MenuCheck, Rect::from_min_size(pos2(r.min.x + 10.0, y - 8.0), vec2(16.0, 16.0)), theme::ACCENT_TEXT);
+        }
+        resp
+    }
+}
+
+/// Un séparateur : 1 px, 5 au-dessus et au-dessous, 4 depuis les bords.
+pub fn sep(ui: &mut Ui) {
+    let w = ui.available_width().max(ui.min_size().x);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 11.0), Sense::hover());
+    ui.painter().hline(r.min.x + 4.0..=r.max.x - 4.0, ui.painter().round_to_pixel_center(r.center().y), Stroke::new(1.0, theme::BORDER));
+}
+
+/// Largeur fixe du contenu d'un menu.
+pub fn width(ui: &mut Ui, w: f32) {
+    ui.set_min_width(w);
+    ui.set_max_width(w);
+    ui.spacing_mut().item_spacing.y = 0.0;
+}
+
+/// Une touche (`Ctrl`, `P`) dessinée, son bord droit en `right` ; renvoie son rectangle.
+pub fn key_cap(pt: &egui::Painter, right: f32, cy: f32, text: &str) -> Rect {
+    let g = pt.layout_no_wrap(crate::i18n::key(text).to_string(), FontId::monospace(11.0), theme::MUTED);
+    let r = Rect::from_min_size(pos2(right - g.size().x - 10.0, cy - 9.0), vec2(g.size().x + 10.0, 18.0));
+    pt.rect(r, 4.0, alpha(Color32::WHITE, 0.04), Stroke::new(1.0, alpha(Color32::WHITE, 0.14)), StrokeKind::Inside);
+    pt.galley(pos2(r.min.x + 5.0, snap(pt.ctx(), cy - g.size().y / 2.0)), g, theme::MUTED);
+    r
+}
+
+/// Un raccourci en touches (« Ctrl-Maj-S » → trois touches), aligné à droite ; renvoie le bord
+/// gauche. Les variantes (« F4 · Alt-J ») : seule la première est dessinée.
+pub fn key_caps(pt: &egui::Painter, right: f32, cy: f32, keys: &str) -> f32 {
+    let first = keys.split(" · ").next().unwrap_or(keys);
+    let parts: Vec<&str> = if first.chars().count() > 1 { first.split('-').filter(|s| !s.is_empty()).collect() } else { vec![first] };
+    let mut x = right;
+    for k in parts.iter().rev() {
+        x = key_cap(pt, x, cy, k).min.x - 3.0;
+    }
+    x + 3.0
+}
+
+/// Bouton d'icône discret : se remplit au survol (ou ouvert).
+pub fn icon_button(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, size: f32, open: bool) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let h = ease(ui.ctx(), resp.id, resp.hovered() || open);
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 7.0, theme::RAISE_2.gamma_multiply(h));
+    }
+    icons::paint(ui.painter(), icon, Rect::from_center_size(rect.center(), vec2(size, size)), theme::mix(theme::MUTED, theme::TEXT, h));
+    resp
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        'à' | 'â' | 'ä' | 'À' | 'Â' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' => 'e',
+        'î' | 'ï' | 'Î' => 'i',
+        'ô' | 'ö' | 'Ô' => 'o',
+        'ù' | 'û' | 'ü' | 'Û' => 'u',
+        'ç' | 'Ç' => 'c',
+        c => c.to_ascii_lowercase(),
+    }
+}
+
+/// Recherche floue (celle de csvfab) : chaque mot de `query` doit figurer dans `text`, ses lettres
+/// dans l'ordre (casse et accents ignorés). Renvoie un score (débuts de mots, lettres contiguës,
+/// début précoce comptent ; les trous retirent) et les indices des caractères trouvés.
+pub fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
+    let t: Vec<char> = text.chars().map(fold_char).collect();
+    let mut score = 0;
+    let mut hits = Vec::new();
+    for w in query.split_whitespace() {
+        let w: Vec<char> = w.chars().map(fold_char).collect();
+        let mut best: Option<(i32, Vec<usize>)> = None;
+        for start in (0..t.len()).filter(|&i| t[i] == w[0]) {
+            let mut idx = vec![start];
+            let mut i = start + 1;
+            for &c in &w[1..] {
+                let Some(mut j) = (i..t.len()).find(|&j| t[j] == c) else {
+                    break;
+                };
+                if j != i
+                    && let Some(b) = (j..t.len()).find(|&k| t[k] == c && (k == 0 || !t[k - 1].is_alphanumeric()))
+                {
+                    j = b;
+                }
+                idx.push(j);
+                i = j + 1;
+            }
+            if idx.len() < w.len() {
+                continue;
+            }
+            let mut s = if start == 0 { 10 } else { 0 };
+            for (k, &i) in idx.iter().enumerate() {
+                if i == 0 || !t[i - 1].is_alphanumeric() {
+                    s += 8;
+                }
+                if k > 0 {
+                    let gap = i - idx[k - 1] - 1;
+                    s += if gap == 0 { 6 } else { -(gap.min(6) as i32) };
+                }
+            }
+            if best.as_ref().is_none_or(|b| s > b.0) {
+                best = Some((s, idx));
+            }
+        }
+        let (s, idx) = best?;
+        score += s;
+        hits.extend(idx);
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    Some((score - t.len() as i32 / 8, hits))
+}
+
+/// `text` avec les caractères `hits` en demi-gras accentué.
+pub fn highlighted(text: &str, hits: &[usize], size: f32, base: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut run = String::new();
+    let mut run_hit = false;
+    let fmt = |hit: bool| egui::text::TextFormat::simple(if hit { semibold(size) } else { FontId::proportional(size) }, if hit { theme::ACCENT_TEXT } else { base });
+    for (ci, ch) in text.chars().enumerate() {
+        let hit = hits.binary_search(&ci).is_ok();
+        if hit != run_hit && !run.is_empty() {
+            job.append(&run, 0.0, fmt(run_hit));
+            run.clear();
+        }
+        run_hit = hit;
+        run.push(ch);
+    }
+    job.append(&run, 0.0, fmt(run_hit));
+    job
+}
+
+/// Ctrl-molette : des crans de zoom entiers. Une molette donne un cran par cran (±1) ; un pavé
+/// tactile ou une molette fine envoient des dizaines de petits pas par geste, qui s'ajoutent
+/// dans `acc` : un cran tous les 40 points. Sans ce cumul, chaque événement valait un cran, le
+/// zoom s'emballait jusqu'à sa borne et oscillait sur les pas de sens contraire.
+pub fn zoom_steps(acc: &mut f32, unit: egui::MouseWheelUnit, dy: f32) -> i32 {
+    let step = match unit {
+        egui::MouseWheelUnit::Point => 40.0,
+        _ => 1.0,
+    };
+    // Changement de sens : on repart de zéro (pas de cran fantôme dû au reste).
+    if *acc != 0.0 && acc.signum() != dy.signum() {
+        *acc = 0.0;
+    }
+    *acc += dy;
+    let n = (*acc / step).trunc();
+    *acc -= n * step;
+    n as i32
+}
+
+/// Croix de fermeture : deux traits à bouts ronds, `half` du centre à chaque pointe.
+pub fn close_cross(pt: &egui::Painter, c: egui::Pos2, half: f32, color: egui::Color32) {
+    let w = 1.4;
+    let stroke = egui::Stroke::new(w, color);
+    for (a, b) in [(egui::vec2(-half, -half), egui::vec2(half, half)), (egui::vec2(-half, half), egui::vec2(half, -half))] {
+        pt.line_segment([c + a, c + b], stroke);
+        pt.circle_filled(c + a, w / 2.0, color);
+        pt.circle_filled(c + b, w / 2.0, color);
+    }
+}

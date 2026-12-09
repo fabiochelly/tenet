@@ -1,0 +1,118 @@
+//! Repliage : les régions repliables viennent de l'arbre syntaxique (blocs entre accolades,
+//! tableaux, listes d'arguments, commentaires sur plusieurs lignes, blocs Python, éléments HTML).
+
+use tree_sitter::{Node, Tree};
+
+/// Catégories de régions, par ordre de préférence quand plusieurs commencent sur la même ligne.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Rank {
+    Other,
+    Bracket,
+    PythonBlock,
+}
+
+/// Dernière ligne de la région repliable qui commence sur `line` (la ligne reste visible, les
+/// suivantes jusqu'à celle-ci comprise sont cachées).
+pub fn fold_end(tree: &Tree, line: usize) -> Option<usize> {
+    let mut best: Option<(Rank, usize)> = None;
+    visit(tree.root_node(), line, &mut best);
+    best.map(|(_, end)| end).filter(|&end| end > line)
+}
+
+fn consider(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
+    let first = node.kind().chars().next().unwrap_or(' ');
+    // Un bloc Python commence à la ligne suivante : on le rattache à la ligne d'en-tête.
+    let mut cursor = node.walk();
+    let block = node.children(&mut cursor).find(|c| c.kind() == "block" && c.start_position().row > line);
+    let (rank, end) = if let Some(b) = block {
+        (Rank::PythonBlock, b.end_position().row)
+    } else if matches!(first, '{' | '[' | '(') || node.child(0).is_some_and(|c| matches!(c.kind(), "{" | "[" | "(")) {
+        if node.start_position().row != line {
+            return;
+        }
+        (Rank::Bracket, closing_row(node))
+    } else {
+        if node.start_position().row != line {
+            return;
+        }
+        (Rank::Other, closing_row(node))
+    };
+    if end <= line {
+        return;
+    }
+    if best.is_none_or(|(r, e)| rank > r || (rank == r && end > e)) {
+        *best = Some((rank, end));
+    }
+}
+
+/// Dernière ligne d'un nœud ; s'il finit en colonne 0 (fin de ligne incluse), la précédente.
+fn closing_row(node: Node) -> usize {
+    let end = node.end_position();
+    if end.column == 0 && end.row > 0 { end.row - 1 } else { end.row }
+}
+
+fn visit(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        let (s, e) = (child.start_position().row, child.end_position().row);
+        if e < line {
+            continue;
+        }
+        if s > line {
+            break;
+        }
+        if s == line && e > line {
+            consider(child, line, best);
+        }
+        visit(child, line, best);
+    }
+}
+
+/// Ligne d'ouverture de la plus petite région repliable qui contient `line` (Ctrl-moins).
+pub fn enclosing_fold_start(tree: &Tree, line: usize) -> Option<usize> {
+    let point = tree_sitter::Point::new(line, 0);
+    let mut node = tree.root_node().descendant_for_point_range(point, tree_sitter::Point::new(line, usize::MAX))?;
+    loop {
+        let start = node.start_position().row;
+        if node.parent().is_none() {
+            return None;
+        }
+        if start < line || node.end_position().row > line {
+            // La région de la ligne d'ouverture de ce nœud doit couvrir `line`.
+            if let Some(end) = fold_end(tree, start)
+                && end >= line
+                && start <= line
+                && (start < line || end > line)
+            {
+                return Some(start);
+            }
+        }
+        node = node.parent()?;
+    }
+}
+
+/// Erreurs de syntaxe : nœuds ERROR et éléments manquants. Plages en octets.
+pub fn syntax_errors(tree: &Tree, limit: usize) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if out.len() >= limit {
+            break;
+        }
+        if node.is_missing() {
+            out.push((node.start_byte()..node.end_byte(), format!("Syntaxe : « {} » manquant", node.kind())));
+            continue;
+        }
+        if node.is_error() {
+            out.push((node.start_byte()..node.end_byte(), "Erreur de syntaxe".to_string()));
+            continue;
+        }
+        if node.has_error() {
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
+    }
+    out.sort_by_key(|(r, _)| r.start);
+    out
+}

@@ -1,0 +1,2322 @@
+//! Un fichier ouvert : le texte, ses sélections, son historique et sa syntaxe.
+//!
+//! Toutes les positions sont en caractères depuis le début du texte. Une modification est une
+//! liste de remplacements (plage d'origine → nouveau texte), triés et disjoints, appliqués en une
+//! fois à toutes les sélections : c'est ce qui rend le multicurseur naturel.
+
+use std::borrow::Cow;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use ropey::Rope;
+use tree_sitter::{InputEdit, Point};
+
+use crate::history::{Change, History, Kind};
+use crate::language::Language;
+use crate::outline::{self, ItemKind, OutlineItem};
+use crate::selection::{self, Selection};
+use crate::syntax::{Highlight, Syntax};
+
+pub const TAB: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Left,
+    Right,
+    Up,
+    Down,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    DocStart,
+    DocEnd,
+    PageUp(usize),
+    PageDown(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Space,
+    Newline,
+    Other,
+}
+
+fn class_of(c: char) -> CharClass {
+    if c == '\n' || c == '\r' {
+        CharClass::Newline
+    } else if c.is_whitespace() {
+        CharClass::Space
+    } else if c.is_alphanumeric() || c == '_' || c == '$' {
+        CharClass::Word
+    } else {
+        CharClass::Other
+    }
+}
+
+pub struct Document {
+    pub rope: Rope,
+    pub sels: Vec<Selection>,
+    pub primary: usize,
+    pub language: Language,
+    pub path: Option<PathBuf>,
+    history: History,
+    syntax: Option<Syntax>,
+    local_marks: Option<(u64, crate::locals::LocalMarks)>,
+    version: u64,
+    saved_version: u64,
+    outline: Option<(u64, Vec<OutlineItem>)>,
+    /// Régions repliées (ligne d'ouverture, dernière ligne cachée), triées, disjointes.
+    pub folds: Vec<(usize, usize)>,
+    /// Durée de la dernière modification (texte + analyse incrémentale), en microsecondes.
+    pub last_edit_us: u64,
+    /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre.
+    pub surround: bool,
+}
+
+impl Document {
+    pub fn new(text: &str, language: Language) -> Self {
+        let rope = Rope::from_str(text);
+        let syntax = Syntax::new(language, &rope);
+        Self {
+            rope,
+            sels: vec![Selection::cursor(0)],
+            primary: 0,
+            language,
+            path: None,
+            history: History::default(),
+            syntax,
+            local_marks: None,
+            version: 0,
+            saved_version: 0,
+            outline: None,
+            folds: Vec::new(),
+            last_edit_us: 0,
+            surround: true,
+        }
+    }
+
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut doc = Self::new(&text, Language::from_path(path));
+        doc.path = Some(path.to_path_buf());
+        Ok(doc)
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let tmp = path.with_extension(format!("{}.tenet-tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("")));
+        {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            for chunk in self.rope.chunks() {
+                std::io::Write::write_all(&mut file, chunk.as_bytes())?;
+            }
+            std::io::Write::flush(&mut file)?;
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, path)?;
+        self.saved_version = self.version;
+        self.history.seal();
+        Ok(())
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Le fichier a changé sur le disque (autre programme, checkout, pull…) : le tampon prend
+    /// le nouveau texte. Seule la partie différente est remplacée (curseurs et repliages restent
+    /// en place ailleurs), l'opération s'annule par Ctrl-Z et le document est « enregistré ».
+    pub fn reload_from(&mut self, text: &str) -> bool {
+        let old = self.rope.to_string();
+        if old == text {
+            self.saved_version = self.version;
+            return false;
+        }
+        let (a, b): (Vec<char>, Vec<char>) = (old.chars().collect(), text.chars().collect());
+        let mut pre = 0;
+        while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+            pre += 1;
+        }
+        let mut suf = 0;
+        while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
+            suf += 1;
+        }
+        let middle: String = b[pre..b.len() - suf].iter().collect();
+        self.seal_history();
+        self.apply(vec![(pre..a.len() - suf, middle)], crate::history::Kind::Other);
+        self.seal_history();
+        self.saved_version = self.version;
+        true
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.version != self.saved_version
+    }
+
+    pub fn primary(&self) -> Selection {
+        self.sels[self.primary.min(self.sels.len() - 1)]
+    }
+
+    // ---------------------------------------------------------------- lignes
+
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    pub fn line_of(&self, pos: usize) -> usize {
+        self.rope.char_to_line(pos.min(self.rope.len_chars()))
+    }
+
+    pub fn line_start(&self, line: usize) -> usize {
+        self.rope.line_to_char(line.min(self.rope.len_lines()))
+    }
+
+    /// Longueur de la ligne en caractères, sans le saut de ligne.
+    pub fn line_len(&self, line: usize) -> usize {
+        if line >= self.rope.len_lines() {
+            return 0;
+        }
+        let l = self.rope.line(line);
+        let mut n = l.len_chars();
+        if n > 0 && l.char(n - 1) == '\n' {
+            n -= 1;
+            if n > 0 && l.char(n - 1) == '\r' {
+                n -= 1;
+            }
+        }
+        n
+    }
+
+    pub fn line_end(&self, line: usize) -> usize {
+        self.line_start(line) + self.line_len(line)
+    }
+
+    /// Texte de la ligne, sans le saut de ligne.
+    pub fn line_text(&self, line: usize) -> Cow<'_, str> {
+        if line >= self.rope.len_lines() {
+            return Cow::Borrowed("");
+        }
+        let start = self.line_start(line);
+        Cow::from(self.rope.slice(start..start + self.line_len(line)))
+    }
+
+    pub fn line_col(&self, pos: usize) -> (usize, usize) {
+        let line = self.line_of(pos);
+        (line, pos - self.line_start(line))
+    }
+
+    pub fn pos(&self, line: usize, col: usize) -> usize {
+        let line = line.min(self.rope.len_lines().saturating_sub(1));
+        self.line_start(line) + col.min(self.line_len(line))
+    }
+
+    /// Colonne affichée (tabulations développées) d'une colonne en caractères.
+    pub fn visual_col(&self, line: usize, col: usize) -> usize {
+        let mut v = 0;
+        for c in self.line_text(line).chars().take(col) {
+            v = if c == '\t' { (v / TAB + 1) * TAB } else { v + 1 };
+        }
+        v
+    }
+
+    pub fn col_from_visual(&self, line: usize, visual: usize) -> usize {
+        let mut v = 0;
+        for (i, c) in self.line_text(line).chars().enumerate() {
+            let next = if c == '\t' { (v / TAB + 1) * TAB } else { v + 1 };
+            if next > visual {
+                return i;
+            }
+            v = next;
+        }
+        self.line_len(line)
+    }
+
+    fn indent_of(&self, line: usize) -> String {
+        self.line_text(line).chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+    }
+
+    fn char_at(&self, pos: usize) -> Option<char> {
+        (pos < self.rope.len_chars()).then(|| self.rope.char(pos))
+    }
+
+    // ---------------------------------------------------------------- syntaxe
+
+    /// Le couple (ouvrant, fermant) touché par `pos` : accolade, parenthèse, crochet ou
+    /// guillemets d'une chaîne. Cherché dans l'arbre syntaxique : une accolade dans une chaîne
+    /// ou un commentaire n'est pas appariée. Positions en caractères, sur le délimiteur.
+    pub fn matching_pair(&self, pos: usize) -> Option<(usize, usize)> {
+        let tree = self.syntax.as_ref()?.tree()?;
+        let len = self.rope.len_chars();
+        // Le caractère sous le curseur d'abord, puis celui qui le précède (comme IntelliJ).
+        for at in [Some(pos).filter(|&p| p < len), pos.checked_sub(1)].into_iter().flatten() {
+            let c = self.rope.char(at);
+            if !"(){}[]\"'`".contains(c) {
+                continue;
+            }
+            let byte = self.rope.char_to_byte(at);
+            let Some(leaf) = tree.root_node().descendant_for_byte_range(byte, byte + c.len_utf8()) else {
+                continue;
+            };
+            let pair = |node: tree_sitter::Node| -> Option<(usize, usize)> {
+                let (s, e) = (node.start_byte(), node.end_byte());
+                if e < s + 2 {
+                    return None;
+                }
+                let first = self.rope.char(self.rope.byte_to_char(s));
+                let last_at = self.rope.byte_to_char(e) - 1;
+                let last = self.rope.char(last_at);
+                let ok = matches!((first, last), ('(', ')') | ('{', '}') | ('[', ']')) || (first == last && "\"'`".contains(first));
+                ok.then(|| (self.rope.byte_to_char(s), last_at))
+            };
+            // Le délimiteur est une feuille : son parent est le nœud qu'il encadre.
+            let mut node = Some(leaf);
+            for _ in 0..3 {
+                let Some(n) = node else { break };
+                if let Some((a, b)) = pair(n)
+                    && (a == at || b == at)
+                {
+                    return Some((a, b));
+                }
+                node = n.parent();
+            }
+        }
+        None
+    }
+
+    // ---------------------------------------------------------------- repliage
+
+    /// Reporte les régions repliées après des modifications (ligne de début, ligne de fin de
+    /// la plage remplacée, lignes ajoutées moins lignes ôtées). Une région touchée est dépliée.
+    fn shift_folds(&mut self, line_edits: &[(usize, usize, isize)]) {
+        let mut folds = std::mem::take(&mut self.folds);
+        folds.retain_mut(|(a, b)| {
+            let mut delta: isize = 0;
+            for &(s, e, d) in line_edits {
+                if e < *a {
+                    delta += d;
+                } else if s <= *b && !(s == *a && e == *a && d == 0) {
+                    return false;
+                }
+            }
+            *a = (*a as isize + delta) as usize;
+            *b = (*b as isize + delta) as usize;
+            true
+        });
+        self.folds = folds;
+    }
+
+    /// Fin de la région repliable qui commence sur `line`, si elle existe.
+    pub fn fold_range(&self, line: usize) -> Option<(usize, usize)> {
+        let tree = self.syntax.as_ref()?.tree()?;
+        crate::fold::fold_end(tree, line).map(|end| (line, end.min(self.len_lines().saturating_sub(1))))
+    }
+
+    pub fn is_folded(&self, line: usize) -> bool {
+        self.folds.iter().any(|&(a, _)| a == line)
+    }
+
+    pub fn fold_line(&mut self, line: usize) -> bool {
+        let Some((a, b)) = self.fold_range(line) else {
+            return false;
+        };
+        if b <= a {
+            return false;
+        }
+        // Les régions intérieures disparaissent dans la nouvelle.
+        self.folds.retain(|&(x, y)| y < a || x > b);
+        let at = self.folds.partition_point(|&(x, _)| x < a);
+        self.folds.insert(at, (a, b));
+        // Les curseurs cachés remontent sur la ligne d'ouverture.
+        let end = self.line_end(a);
+        for s in &mut self.sels {
+            let l = self.rope.char_to_line(s.head.min(self.rope.len_chars()));
+            if l > a && l <= b {
+                *s = Selection::cursor(end);
+            }
+        }
+        self.primary = selection::normalize(&mut self.sels, self.primary);
+        true
+    }
+
+    pub fn unfold_line(&mut self, line: usize) -> bool {
+        let n = self.folds.len();
+        self.folds.retain(|&(a, b)| !(a == line || (line > a && line <= b)));
+        n != self.folds.len()
+    }
+
+    pub fn toggle_fold(&mut self, line: usize) {
+        if !self.unfold_line(line) {
+            self.fold_line(line);
+        }
+    }
+
+    /// Ctrl-moins : replie le plus petit bloc autour du curseur (ou qui s'ouvre sur sa ligne).
+    pub fn fold_at_cursor(&mut self) {
+        let line = self.line_of(self.primary().head);
+        if !self.is_folded(line) && self.fold_range(line).is_some() {
+            self.fold_line(line);
+            return;
+        }
+        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else {
+            return;
+        };
+        if let Some(start) = crate::fold::enclosing_fold_start(tree, line) {
+            self.fold_line(start);
+        }
+    }
+
+    /// Ctrl-plus : déplie le bloc du curseur.
+    pub fn unfold_at_cursor(&mut self) {
+        let line = self.line_of(self.primary().head);
+        self.unfold_line(line);
+    }
+
+    /// Ctrl-Maj-moins : replie le corps de toutes les méthodes et fonctions.
+    pub fn fold_all(&mut self) {
+        let lines: Vec<usize> = self.outline().iter().filter(|i| i.kind != crate::outline::ItemKind::Class).map(|i| i.line).collect();
+        for l in lines {
+            // La région peut commencer sur la ligne du nom ou, en style PSR, sur l'accolade.
+            if self.fold_range(l).is_some() {
+                self.fold_line(l);
+            }
+        }
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.folds.clear();
+    }
+
+    pub fn is_hidden(&self, line: usize) -> bool {
+        self.folds.iter().any(|&(a, b)| line > a && line <= b)
+    }
+
+    /// Nombre de lignes affichées (les lignes cachées par un repliage ne comptent pas).
+    pub fn visible_lines(&self) -> usize {
+        self.len_lines() - self.folds.iter().map(|&(a, b)| b - a).sum::<usize>()
+    }
+
+    pub fn line_to_row(&self, line: usize) -> usize {
+        let mut hidden = 0;
+        for &(a, b) in &self.folds {
+            if b < line {
+                hidden += b - a;
+            } else if a < line {
+                return a - hidden; // ligne cachée : celle de l'en-tête
+            } else {
+                break;
+            }
+        }
+        line - hidden
+    }
+
+    pub fn row_to_line(&self, row: usize) -> usize {
+        let mut line = row;
+        for &(a, b) in &self.folds {
+            if a < line {
+                line += b - a;
+            } else {
+                break;
+            }
+        }
+        line.min(self.len_lines().saturating_sub(1))
+    }
+
+    /// La ligne visible située `delta` lignes affichées plus loin.
+    pub fn step_visible(&self, line: usize, delta: isize) -> usize {
+        let row = self.line_to_row(line) as isize + delta;
+        self.row_to_line(row.clamp(0, self.visible_lines().saturating_sub(1) as isize) as usize)
+    }
+
+    /// Déplie les régions où un curseur se retrouve caché (recherche, aller à, annulation…).
+    pub fn reveal_cursors(&mut self) {
+        if self.folds.is_empty() {
+            return;
+        }
+        let lines: Vec<usize> = self.sels.iter().map(|s| self.line_of(s.head)).collect();
+        self.folds.retain(|&(a, b)| !lines.iter().any(|&l| l > a && l <= b));
+    }
+
+    /// Texte résumé d'une région repliée : « … » suivi de la ligne de fermeture si c'est
+    /// une fermeture (« } », « ]); »…).
+    pub fn fold_placeholder(&self, end: usize) -> String {
+        let last = self.line_text(end);
+        let t = last.trim();
+        if t.starts_with(['}', ']', ')']) || t.starts_with("*/") || t.starts_with("</") { format!("…{t}") } else { "…".to_string() }
+    }
+
+    /// Erreurs de syntaxe de l'arbre, en positions (caractères).
+    /// L'arbre de syntaxe à jour (copie bon marché, pour l'analyser sur un autre fil).
+    pub fn tree(&self) -> Option<tree_sitter::Tree> {
+        self.syntax.as_ref()?.tree().cloned()
+    }
+
+    pub fn syntax_errors(&self) -> Vec<(Range<usize>, String)> {
+        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else {
+            return Vec::new();
+        };
+        crate::fold::syntax_errors(tree, 200)
+            .into_iter()
+            .map(|(r, m)| {
+                let a = self.rope.byte_to_char(r.start.min(self.rope.len_bytes()));
+                let b = self.rope.byte_to_char(r.end.min(self.rope.len_bytes()));
+                (a..b.max(a + 1).min(self.rope.len_chars().max(a)), m)
+            })
+            .collect()
+    }
+
+    /// Toutes les occurrences d'une expression régulière, en positions (caractères).
+    pub fn find_all(&self, re: &regex::Regex, limit: usize) -> Vec<Range<usize>> {
+        let text = self.rope.to_string();
+        let mut out = Vec::new();
+        let mut last_byte = 0;
+        let mut last_char = 0;
+        for m in re.find_iter(&text) {
+            if m.start() == m.end() {
+                continue;
+            }
+            // Conversion octets → caractères incrémentale (les occurrences sont dans l'ordre).
+            last_char += text[last_byte..m.start()].chars().count();
+            last_byte = m.start();
+            let len = m.as_str().chars().count();
+            out.push(last_char..last_char + len);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Les requêtes SQL des chaînes : contenu (octets) et zones interpolées.
+    pub fn sql_strings(&self) -> Vec<crate::syntax::SqlString> {
+        self.syntax.as_ref().map(|s| s.sql_strings(&self.rope)).unwrap_or_default()
+    }
+
+    pub fn highlight_lines(&self, lines: Range<usize>) -> Vec<Vec<(usize, usize, Highlight)>> {
+        match &self.syntax {
+            Some(s) => s.highlight_lines(&self.rope, lines.clone()),
+            None => {
+                let end = lines.end.min(self.len_lines());
+                (lines.start..end.max(lines.start)).map(|l| crate::simple::highlight_line(self.language, &self.line_text(l))).collect()
+            }
+        }
+    }
+
+    /// L'aperçu déjà calculé pour cette version, sans le recalculer.
+    pub fn outline_cached(&self) -> Option<&[OutlineItem]> {
+        self.outline.as_ref().filter(|(v, _)| *v == self.version).map(|(_, o)| o.as_slice())
+    }
+
+    pub fn outline(&mut self) -> &[OutlineItem] {
+        let stale = self.outline.as_ref().is_none_or(|(v, _)| *v != self.version);
+        if stale {
+            let items = self.syntax.as_ref().map(|s| outline::outline(s, &self.rope)).unwrap_or_default();
+            self.outline = Some((self.version, items));
+        }
+        &self.outline.as_ref().unwrap().1
+    }
+
+    /// L'appel dont les parenthèses entourent la position (en caractères) : nom, receveur,
+    /// argument en cours. Fonctionne sur du code incomplet.
+    pub fn call_at(&mut self, pos: usize) -> Option<crate::signature::CallSite> {
+        let pos = pos.min(self.rope.len_chars());
+        let byte = self.rope.char_to_byte(pos);
+        let from = self.rope.byte_to_char(byte.saturating_sub(4000));
+        let line = self.line_of(pos);
+        let class = self.class_at(line);
+        let text = self.rope.slice(from..pos).to_string();
+        let mut c = crate::signature::call_at(self.language, &text, text.len(), &class)?;
+        c.open = self.rope.byte_to_char(self.rope.char_to_byte(from) + c.open);
+        Some(c)
+    }
+
+    /// Les appels dont les arguments commencent dans ces lignes (positions en caractères).
+    pub fn calls_in_lines(&self, lines: Range<usize>) -> Vec<crate::signature::CallArgs> {
+        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else { return Vec::new() };
+        let end_line = lines.end.min(self.len_lines());
+        if lines.start >= end_line {
+            return Vec::new();
+        }
+        let (a, b) = (self.rope.line_to_byte(lines.start), self.rope.line_to_byte(end_line));
+        // Le texte des appels seulement : les nœuds n'ont besoin que de leurs octets.
+        let src = self.rope.to_string();
+        let mut calls = crate::signature::calls_in(self.language, tree.root_node(), src.as_bytes(), a..b);
+        for c in &mut calls {
+            for arg in &mut c.args {
+                arg.0 = self.rope.byte_to_char(arg.0);
+            }
+        }
+        calls
+    }
+
+    /// Variables inutilisées, réaffectées, code inatteignable (en caractères), par version.
+    pub fn local_marks(&mut self) -> &crate::locals::LocalMarks {
+        if self.local_marks.as_ref().is_none_or(|(v, _)| *v != self.version) {
+            let marks = match self.syntax.as_ref().and_then(|s| s.tree()) {
+                Some(tree) => {
+                    let src = self.rope.to_string();
+                    let mut m = crate::locals::analyze(self.language, tree.root_node(), src.as_bytes());
+                    for list in [&mut m.unused, &mut m.reassigned, &mut m.unreachable] {
+                        for r in list.iter_mut() {
+                            *r = self.rope.byte_to_char(r.start)..self.rope.byte_to_char(r.end);
+                        }
+                    }
+                    m
+                }
+                None => Default::default(),
+            };
+            self.local_marks = Some((self.version, marks));
+        }
+        &self.local_marks.as_ref().unwrap().1
+    }
+
+    /// La classe qui contient une ligne (la plus interne), ou "".
+    pub fn class_at(&mut self, line: usize) -> String {
+        self.outline().iter().filter(|i| i.kind == ItemKind::Class && i.top_line <= line && line <= i.end_line).max_by_key(|i| i.top_line).map(|i| i.name.clone()).unwrap_or_default()
+    }
+
+    /// Ce que désigne la position, pour la documentation rapide et le survol.
+    pub fn doc_target(&self, pos: usize) -> Option<crate::signature::DocTarget> {
+        let tree = self.syntax.as_ref()?.tree()?;
+        let src = self.rope.to_string();
+        let byte = self.rope.char_to_byte(pos.min(self.rope.len_chars()));
+        crate::signature::doc_target(self.language, tree.root_node(), src.as_bytes(), byte)
+    }
+
+    /// Les signatures du fichier tel qu'il est (modifications non enregistrées comprises).
+    pub fn signatures(&self) -> Vec<crate::signature::Signature> {
+        match &self.syntax {
+            Some(s) => crate::signature::signatures(s, &self.rope, self.language),
+            None => Vec::new(),
+        }
+    }
+
+    /// La méthode ou fonction la plus interne qui contient `line` : (première ligne, commentaire
+    /// de doc compris, dernière ligne).
+    pub fn member_at(&mut self, line: usize) -> Option<(usize, usize)> {
+        self.outline().iter().filter(|i| i.kind != ItemKind::Class && i.top_line <= line && line <= i.end_line).max_by_key(|i| i.top_line).map(|i| (i.top_line, i.end_line))
+    }
+
+    /// Lignes qui reçoivent un séparateur : au-dessus de chaque méthode ou fonction, sauf la
+    /// première d'un bloc (juste après l'accolade ou les deux-points qui l'ouvrent).
+    pub fn separator_lines(&mut self) -> Vec<usize> {
+        let tops: Vec<usize> = self.outline().iter().filter(|i| i.kind != ItemKind::Class).map(|i| i.top_line).collect();
+        tops.into_iter()
+            .filter(|&top| {
+                let mut l = top;
+                while l > 0 {
+                    l -= 1;
+                    let text = self.line_text(l);
+                    let t = text.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    return !(t.ends_with('{') || t.ends_with(':') || t.starts_with("<?php"));
+                }
+                false
+            })
+            .collect()
+    }
+
+    // ---------------------------------------------------------------- modifications
+
+    fn point_at_char(&self, pos: usize) -> Point {
+        let line = self.rope.char_to_line(pos);
+        let col_bytes = self.rope.char_to_byte(pos) - self.rope.line_to_byte(line);
+        Point::new(line, col_bytes)
+    }
+
+    /// Applique des remplacements (plages en caractères du texte actuel, triées, disjointes).
+    /// Les sélections sont reportées : une position dans une plage remplacée passe après le
+    /// nouveau texte. Renvoie la table de report, pour qui veut placer les curseurs autrement.
+    pub fn apply(&mut self, mut edits: Vec<(Range<usize>, String)>, kind: Kind) -> Vec<(Range<usize>, usize)> {
+        edits.retain(|(r, s)| !(r.is_empty() && s.is_empty()));
+        if edits.is_empty() {
+            return Vec::new();
+        }
+        let started = Instant::now();
+        edits.sort_by_key(|(r, _)| r.start);
+        let before = self.sels.clone();
+        if !self.folds.is_empty() {
+            let line_edits: Vec<(usize, usize, isize)> = edits
+                .iter()
+                .map(|(r, t)| {
+                    let (a, b) = (self.line_of(r.start.min(self.rope.len_chars())), self.line_of(r.end.min(self.rope.len_chars())));
+                    (a, b, t.matches('\n').count() as isize - (b - a) as isize)
+                })
+                .collect();
+            self.shift_folds(&line_edits);
+        }
+        let mut changes = Vec::with_capacity(edits.len());
+        // De la fin vers le début : les positions des plages précédentes restent valables.
+        for (range, text) in edits.iter().rev() {
+            let (start, end) = (range.start.min(self.rope.len_chars()), range.end.min(self.rope.len_chars()));
+            let start_byte = self.rope.char_to_byte(start);
+            let old_end_byte = self.rope.char_to_byte(end);
+            let start_position = self.point_at_char(start);
+            let old_end_position = self.point_at_char(end);
+            let old: String = self.rope.slice(start..end).into();
+            self.rope.remove(start..end);
+            self.rope.insert(start, text);
+            let new_end = start + text.chars().count();
+            let edit = InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + text.len(), start_position, old_end_position, new_end_position: self.point_at_char(new_end) };
+            if let Some(s) = &mut self.syntax {
+                s.edit(&edit);
+            }
+            changes.push(Change { start, old, new: text.clone() });
+        }
+        // Report des sélections.
+        let mapping: Vec<(Range<usize>, usize)> = edits.iter().map(|(r, s)| (r.clone(), s.chars().count())).collect();
+        for s in &mut self.sels {
+            // Une sélection remplacée par le texte saisi devient un curseur après ce texte.
+            if !s.is_empty() && edits.iter().any(|(r, _)| *r == s.range()) {
+                s.anchor = map_pos(&mapping, s.end());
+                s.head = s.anchor;
+            } else {
+                s.anchor = map_pos(&mapping, s.anchor);
+                s.head = map_pos(&mapping, s.head);
+            }
+            s.goal = None;
+        }
+        self.primary = selection::normalize(&mut self.sels, self.primary);
+        if let Some(s) = &mut self.syntax {
+            s.reparse(&self.rope);
+        }
+        self.version += 1;
+        self.history.record(changes, before, self.sels.clone(), kind);
+        self.last_edit_us = started.elapsed().as_micros() as u64;
+        mapping
+    }
+
+    fn replay(&mut self, changes: &[Change], inverse: bool) {
+        let started = Instant::now();
+        let list: Vec<&Change> = if inverse { changes.iter().rev().collect() } else { changes.iter().collect() };
+        for c in list {
+            let (remove, insert) = if inverse { (&c.new, &c.old) } else { (&c.old, &c.new) };
+            let start = c.start.min(self.rope.len_chars());
+            let end = (start + remove.chars().count()).min(self.rope.len_chars());
+            let start_byte = self.rope.char_to_byte(start);
+            let old_end_byte = self.rope.char_to_byte(end);
+            let start_position = self.point_at_char(start);
+            let old_end_position = self.point_at_char(end);
+            if !self.folds.is_empty() {
+                let (la, lb) = (self.line_of(start), self.line_of(end));
+                self.shift_folds(&[(la, lb, insert.matches('\n').count() as isize - (lb - la) as isize)]);
+            }
+            self.rope.remove(start..end);
+            self.rope.insert(start, insert);
+            let edit =
+                InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + insert.len(), start_position, old_end_position, new_end_position: self.point_at_char(start + insert.chars().count()) };
+            if let Some(s) = &mut self.syntax {
+                s.edit(&edit);
+            }
+        }
+        if let Some(s) = &mut self.syntax {
+            s.reparse(&self.rope);
+        }
+        self.version += 1;
+        self.last_edit_us = started.elapsed().as_micros() as u64;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(t) = self.history.pop_undo() else {
+            return false;
+        };
+        self.replay(&t.changes, true);
+        self.sels = t.before;
+        self.clamp_sels();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(t) = self.history.pop_redo() else {
+            return false;
+        };
+        self.replay(&t.changes, false);
+        self.sels = t.after;
+        self.clamp_sels();
+        true
+    }
+
+    fn clamp_sels(&mut self) {
+        let len = self.rope.len_chars();
+        for s in &mut self.sels {
+            s.anchor = s.anchor.min(len);
+            s.head = s.head.min(len);
+        }
+        self.primary = selection::normalize(&mut self.sels, self.primary);
+    }
+
+    /// Coupe le regroupement des frappes (le curseur a bougé, le fichier a été enregistré…).
+    pub fn seal_history(&mut self) {
+        self.history.seal();
+    }
+
+    // ---------------------------------------------------------------- saisie
+
+    /// Saisie d'un texte à chaque sélection. Un retour à la ligne reprend l'indentation, et
+    /// l'augmente après une ligne qui ouvre un bloc ; entre deux accolades, il ouvre le bloc.
+    pub fn type_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // Fermant tapé devant le même fermant : on passe par-dessus.
+        if text.chars().count() == 1 {
+            let c = text.chars().next().unwrap();
+            if matches!(c, ')' | ']' | '}' | '"' | '\'') && self.sels.iter().all(|s| s.is_empty() && self.char_at(s.head) == Some(c)) {
+                self.move_sels(Move::Right, false);
+                return;
+            }
+        }
+        if text == "\n" {
+            return self.newline();
+        }
+        if self.surround && self.sels.iter().all(|s| !s.is_empty()) && self.surround_selection(text) {
+            return;
+        }
+        let edits = self.sels.iter().map(|s| (s.range(), text.to_string())).collect();
+        self.apply(edits, Kind::Typing);
+    }
+
+    /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre au lieu de la
+    /// remplacer. Une sélection déjà entre guillemets en change ; « { » sur des lignes entières
+    /// en fait un bloc indenté. La sélection reste sur le texte encadré.
+    fn surround_selection(&mut self, text: &str) -> bool {
+        let mut it = text.chars();
+        let (Some(c), None) = (it.next(), it.next()) else { return false };
+        let markup = matches!(self.language, Language::Html | Language::Markdown);
+        let (open, close) = match c {
+            '"' | '\'' | '`' => (c, c),
+            '(' | ')' => ('(', ')'),
+            '[' | ']' => ('[', ']'),
+            '{' | '}' => ('{', '}'),
+            '<' if markup => ('<', '>'),
+            '*' | '_' | '~' if self.language == Language::Markdown => (c, c),
+            _ => return false,
+        };
+        let quote = open == close && matches!(c, '"' | '\'' | '`');
+        let mut edits = Vec::new();
+        let mut sels = Vec::new(); // (début, longueur) du texte encadré, avant décalage
+        for s in &self.sels {
+            let (a, b) = (s.start(), s.end());
+            let sel: String = self.rope.slice(a..b).into();
+            let first = sel.chars().next().unwrap();
+            let last = sel.chars().last().unwrap();
+            let n = sel.chars().count();
+            // Déjà entre guillemets : on change de guillemets (et d'échappements).
+            if quote && n >= 2 && first == last && matches!(first, '"' | '\'' | '`') {
+                let inner: String = sel.chars().skip(1).take(n - 2).collect();
+                let inner = if first == c { inner } else { requote(&inner, first, c) };
+                let len = inner.chars().count();
+                edits.push((a..b, format!("{c}{inner}{c}")));
+                sels.push((a, len + 2, 0));
+                continue;
+            }
+            let (la, lb) = (self.line_of(a), self.line_of(b));
+            let whole_lines = lb > la
+                && a <= self.line_start(la) + self.indent_of(la).chars().count()
+                && (b == self.line_start(lb) || b >= self.line_start(lb) + self.line_text(lb).trim_end_matches(['\n', '\r']).chars().count());
+            if open == '{' && whole_lines && !self.language.is_markup() {
+                let last_line = if b == self.line_start(lb) { lb - 1 } else { lb };
+                let indent = self.indent_of(la);
+                let unit = if indent.starts_with('\t') { "\t".to_string() } else { " ".repeat(TAB) };
+                let start = self.line_start(la);
+                let end = self.line_start(last_line) + self.line_text(last_line).trim_end_matches(['\n', '\r']).chars().count();
+                let body: Vec<String> = (la..=last_line)
+                    .map(|l| {
+                        let t = self.line_text(l);
+                        let t = t.trim_end_matches(['\n', '\r']);
+                        if t.trim().is_empty() { String::new() } else { format!("{unit}{t}") }
+                    })
+                    .collect();
+                let new = format!("{indent}{{\n{}\n{indent}}}", body.join("\n"));
+                let skip = indent.chars().count() + 2;
+                let len = new.chars().count() - skip - 1 - indent.chars().count() - 1;
+                edits.push((start..end, new));
+                sels.push((start, len, skip));
+                continue;
+            }
+            // Guillemets autour d'un texte qui en contient : on échappe ceux qui ne le sont pas.
+            let inner = if quote && !sel.contains('\n') && self.language.is_code() { escape_quote(&sel, c) } else { sel.clone() };
+            let len = inner.chars().count();
+            edits.push((a..b, format!("{open}{inner}{close}")));
+            sels.push((a, len, 1));
+        }
+        // Positions finales : les remplacements précédents décalent les suivants.
+        let mut order: Vec<usize> = (0..edits.len()).collect();
+        order.sort_by_key(|&i| edits[i].0.start);
+        let mut delta: isize = 0;
+        let mut new_sels = vec![Selection::cursor(0); edits.len()];
+        for &i in &order {
+            let (start, len, skip) = sels[i];
+            let s = (start as isize + delta) as usize + skip;
+            new_sels[i] = Selection::new(s, s + len);
+            delta += edits[i].1.chars().count() as isize - (edits[i].0.end - edits[i].0.start) as isize;
+        }
+        self.seal_history();
+        self.apply(edits, Kind::Other);
+        self.seal_history();
+        self.sels = new_sels;
+        let primary = self.primary.min(self.sels.len().saturating_sub(1));
+        self.primary = selection::normalize(&mut self.sels, primary);
+        true
+    }
+
+    fn newline(&mut self) {
+        let mut edits = Vec::new();
+        let mut middles = Vec::new(); // (indice, décalage du curseur dans le texte inséré)
+        for (i, s) in self.sels.iter().enumerate() {
+            let line = self.line_of(s.start());
+            let indent = self.indent_of(line);
+            let unit = if indent.starts_with('\t') { "\t".to_string() } else { " ".repeat(TAB) };
+            let before: String = self.rope.slice(self.line_start(line)..s.start()).into();
+            let opens = self.language.opens_block(before.trim_end());
+            let next = self.char_at(s.end());
+            let closes = opens && matches!((before.trim_end().chars().last(), next), (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']')));
+            let inner = if opens { format!("{indent}{unit}") } else { indent.clone() };
+            let text = if closes { format!("\n{inner}\n{indent}") } else { format!("\n{inner}") };
+            if closes {
+                middles.push((i, 1 + inner.chars().count()));
+            }
+            edits.push((s.range(), text));
+        }
+        let starts: Vec<usize> = self.sels.iter().map(|s| s.start()).collect();
+        let mapping = self.apply(edits, Kind::Typing);
+        if !middles.is_empty() {
+            // Le curseur va sur la ligne du milieu, pas après l'accolade fermante.
+            for (i, offset) in middles {
+                let new_start = map_pos_before(&mapping, starts[i]);
+                if let Some(s) = self.sels.get_mut(i) {
+                    *s = Selection::cursor(new_start + offset);
+                }
+            }
+            self.primary = selection::normalize(&mut self.sels, self.primary);
+        }
+    }
+
+    pub fn backspace(&mut self, word: bool) {
+        let mut edits = Vec::new();
+        for s in &self.sels {
+            if !s.is_empty() {
+                edits.push((s.range(), String::new()));
+                continue;
+            }
+            let p = s.head;
+            if p == 0 {
+                continue;
+            }
+            let start = if word {
+                self.word_boundary_left(p)
+            } else {
+                let (line, col) = self.line_col(p);
+                let before: String = self.rope.slice(self.line_start(line)..p).into();
+                if col > 0 && before.chars().all(|c| c == ' ') {
+                    // Dans l'indentation : retour au cran de tabulation précédent.
+                    p - (((col - 1) % TAB) + 1)
+                } else if self.char_at(p - 1) == Some('\n') && p >= 2 && self.char_at(p - 2) == Some('\r') {
+                    p - 2
+                } else {
+                    p - 1
+                }
+            };
+            edits.push((start..p, String::new()));
+        }
+        dedup_ranges(&mut edits);
+        self.apply(edits, Kind::Deleting);
+    }
+
+    pub fn delete(&mut self, word: bool) {
+        let len = self.rope.len_chars();
+        let mut edits = Vec::new();
+        for s in &self.sels {
+            if !s.is_empty() {
+                edits.push((s.range(), String::new()));
+            } else if s.head < len {
+                let end = if word {
+                    self.word_boundary_right(s.head)
+                } else if self.char_at(s.head) == Some('\r') && self.char_at(s.head + 1) == Some('\n') {
+                    s.head + 2
+                } else {
+                    s.head + 1
+                };
+                edits.push((s.head..end, String::new()));
+            }
+        }
+        dedup_ranges(&mut edits);
+        self.apply(edits, Kind::Deleting);
+    }
+
+    // ---------------------------------------------------------------- déplacements
+
+    fn word_boundary_left(&self, pos: usize) -> usize {
+        let mut p = pos;
+        while p > 0 && class_of(self.rope.char(p - 1)) == CharClass::Space {
+            p -= 1;
+        }
+        if p > 0 {
+            let cls = class_of(self.rope.char(p - 1));
+            if cls == CharClass::Newline {
+                return p - 1;
+            }
+            while p > 0 && class_of(self.rope.char(p - 1)) == cls {
+                p -= 1;
+            }
+        }
+        p
+    }
+
+    fn word_boundary_right(&self, pos: usize) -> usize {
+        let len = self.rope.len_chars();
+        let mut p = pos;
+        if p < len && class_of(self.rope.char(p)) == CharClass::Newline {
+            return p + 1;
+        }
+        if p < len {
+            let cls = class_of(self.rope.char(p));
+            while p < len && class_of(self.rope.char(p)) == cls && cls != CharClass::Newline {
+                p += 1;
+            }
+        }
+        while p < len && class_of(self.rope.char(p)) == CharClass::Space {
+            p += 1;
+        }
+        p
+    }
+
+    fn target(&self, s: Selection, m: Move, extend: bool) -> (usize, Option<usize>) {
+        let len = self.rope.len_chars();
+        let p = s.head;
+        let vertical = |doc: &Self, delta: isize| {
+            let (line, col) = doc.line_col(p);
+            let goal = s.goal.unwrap_or_else(|| doc.visual_col(line, col));
+            let target = line as isize + delta;
+            if target < 0 {
+                return (0, Some(goal));
+            }
+            if target as usize >= doc.len_lines() {
+                return (len, Some(goal));
+            }
+            let t = doc.step_visible(line, delta).min(doc.len_lines() - 1);
+            let _ = target;
+            (doc.line_start(t) + doc.col_from_visual(t, goal), Some(goal))
+        };
+        match m {
+            Move::Left if !extend && !s.is_empty() => (s.start(), None),
+            Move::Right if !extend && !s.is_empty() => (s.end(), None),
+            Move::Left => (p.saturating_sub(if p >= 2 && self.char_at(p - 1) == Some('\n') && self.char_at(p - 2) == Some('\r') { 2 } else { 1 }), None),
+            Move::Right => ((p + if self.char_at(p) == Some('\r') && self.char_at(p + 1) == Some('\n') { 2 } else { 1 }).min(len), None),
+            Move::Up => vertical(self, -1),
+            Move::Down => vertical(self, 1),
+            Move::PageUp(n) => vertical(self, -(n as isize)),
+            Move::PageDown(n) => vertical(self, n as isize),
+            Move::WordLeft => (self.word_boundary_left(p), None),
+            Move::WordRight => (self.word_boundary_right(p), None),
+            Move::Home => {
+                // Début « intelligent » : d'abord après l'indentation, puis colonne 0.
+                let (line, col) = self.line_col(p);
+                let indent = self.indent_of(line).chars().count();
+                (self.line_start(line) + if col == indent { 0 } else { indent }, None)
+            }
+            Move::End => (self.line_end(self.line_of(p)), None),
+            Move::DocStart => (0, None),
+            Move::DocEnd => (len, None),
+        }
+    }
+
+    pub fn move_sels(&mut self, m: Move, extend: bool) {
+        for i in 0..self.sels.len() {
+            let s = self.sels[i];
+            let (head, goal) = self.target(s, m, extend);
+            self.sels[i] = Selection { anchor: if extend { s.anchor } else { head }, head, goal };
+        }
+        self.primary = selection::normalize(&mut self.sels, self.primary);
+        self.history.seal();
+    }
+
+    pub fn set_cursor(&mut self, pos: usize, extend: bool) {
+        let pos = pos.min(self.rope.len_chars());
+        let anchor = if extend { self.primary().anchor } else { pos };
+        self.sels = vec![Selection::new(anchor, pos)];
+        self.primary = 0;
+        self.history.seal();
+    }
+
+    /// Alt-clic : ajoute un curseur, ou retire celui qui est déjà là.
+    pub fn toggle_cursor(&mut self, pos: usize) {
+        if self.sels.len() > 1
+            && let Some(i) = self.sels.iter().position(|s| s.is_empty() && s.head == pos)
+        {
+            self.sels.remove(i);
+            self.primary = self.primary.min(self.sels.len() - 1);
+            return;
+        }
+        self.sels.push(Selection::cursor(pos));
+        self.primary = self.sels.len() - 1;
+        self.primary = selection::normalize(&mut self.sels, self.primary);
+    }
+
+    pub fn select_all(&mut self) {
+        self.sels = vec![Selection::new(0, self.rope.len_chars())];
+        self.primary = 0;
+    }
+
+    pub fn word_at(&self, pos: usize) -> Range<usize> {
+        let len = self.rope.len_chars();
+        let is_word = |p: usize| p < len && class_of(self.rope.char(p)) == CharClass::Word;
+        let mut start = pos;
+        let mut end = pos;
+        if !is_word(pos) && pos > 0 && is_word(pos - 1) {
+            start = pos - 1;
+            end = pos - 1;
+        }
+        if !is_word(start) {
+            return pos..pos;
+        }
+        while start > 0 && is_word(start - 1) {
+            start -= 1;
+        }
+        while is_word(end) {
+            end += 1;
+        }
+        start..end
+    }
+
+    /// Alt-↑ / Alt-↓ : un curseur de plus sur la ligne au-dessus ou au-dessous.
+    pub fn add_cursor_vertical(&mut self, down: bool) {
+        let edge = if down { *self.sels.iter().max_by_key(|s| s.head).unwrap() } else { *self.sels.iter().min_by_key(|s| s.head).unwrap() };
+        let (line, col) = self.line_col(edge.head);
+        let goal = edge.goal.unwrap_or_else(|| self.visual_col(line, col));
+        let target = if down { line + 1 } else { line.wrapping_sub(1) };
+        if target >= self.len_lines() {
+            return;
+        }
+        let pos = self.line_start(target) + self.col_from_visual(target, goal);
+        self.sels.push(Selection { anchor: pos, head: pos, goal: Some(goal) });
+        self.primary = self.sels.len() - 1;
+        self.primary = selection::normalize(&mut self.sels, self.primary);
+    }
+
+    fn selected_text(&self, s: Selection) -> String {
+        self.rope.slice(s.range()).into()
+    }
+
+    /// F4 / Alt-J : sélectionne le mot sous le curseur, puis ajoute l'occurrence suivante.
+    pub fn select_next_occurrence(&mut self) {
+        let p = self.primary();
+        if p.is_empty() {
+            let w = self.word_at(p.head);
+            if !w.is_empty() {
+                self.sels[self.primary] = Selection::new(w.start, w.end);
+            }
+            return;
+        }
+        let needle = self.selected_text(p);
+        let from = self.sels.iter().map(|s| s.end()).max().unwrap_or(0);
+        let hit = self.find(&needle, from, true).filter(|r| !self.sels.iter().any(|s| s.range() == *r));
+        if let Some(r) = hit {
+            self.sels.push(Selection::new(r.start, r.end));
+            self.primary = self.sels.len() - 1;
+            self.primary = selection::normalize(&mut self.sels, self.primary);
+        }
+    }
+
+    /// Ctrl-J / Maj-F4 : toutes les occurrences du texte sélectionné (ou du mot sous le curseur).
+    pub fn select_all_occurrences(&mut self) {
+        let p = self.primary();
+        let range = if p.is_empty() { self.word_at(p.head) } else { p.range() };
+        if range.is_empty() {
+            return;
+        }
+        let needle: String = self.rope.slice(range.clone()).into();
+        let text: String = self.rope.to_string();
+        let mut sels = Vec::new();
+        let mut char_pos = 0;
+        let mut last_byte = 0;
+        for (byte, _) in text.match_indices(needle.as_str()) {
+            char_pos += text[last_byte..byte].chars().count();
+            last_byte = byte;
+            sels.push(Selection::new(char_pos, char_pos + needle.chars().count()));
+        }
+        if !sels.is_empty() {
+            self.primary = sels.iter().position(|s| s.start() == range.start).unwrap_or(0);
+            self.sels = sels;
+            self.primary = selection::normalize(&mut self.sels, self.primary);
+        }
+    }
+
+    /// Recherche simple (sensible à la casse), en avant ou en arrière, avec retour au début.
+    pub fn find(&self, needle: &str, from: usize, forward: bool) -> Option<Range<usize>> {
+        if needle.is_empty() {
+            return None;
+        }
+        let text: String = self.rope.to_string();
+        let from_byte = self.rope.char_to_byte(from.min(self.rope.len_chars()));
+        let hit = if forward { text[from_byte..].find(needle).map(|b| b + from_byte).or_else(|| text.find(needle)) } else { text[..from_byte].rfind(needle).or_else(|| text.rfind(needle)) }?;
+        let start = self.rope.byte_to_char(hit);
+        Some(start..start + needle.chars().count())
+    }
+
+    // ---------------------------------------------------------------- lignes entières
+
+    /// Lignes couvertes par les sélections (une sélection qui finit en colonne 0 n'inclut pas
+    /// cette ligne), regroupées en blocs disjoints.
+    fn line_blocks(&self) -> Vec<Range<usize>> {
+        let mut blocks: Vec<Range<usize>> = Vec::new();
+        for s in &self.sels {
+            let first = self.line_of(s.start());
+            let (end_line, end_col) = self.line_col(s.end());
+            let last = if !s.is_empty() && end_col == 0 && end_line > first { end_line - 1 } else { end_line };
+            match blocks.last_mut() {
+                Some(b) if first <= b.end => b.end = b.end.max(last + 1),
+                _ => blocks.push(first..last + 1),
+            }
+        }
+        blocks
+    }
+
+    /// Plage en caractères de lignes entières, saut de ligne final compris.
+    fn lines_range(&self, lines: &Range<usize>) -> Range<usize> {
+        self.line_start(lines.start)..self.line_start(lines.end).max(self.line_end(lines.end.saturating_sub(1)))
+    }
+
+    /// Ctrl-D : duplique la ligne (ou la sélection).
+    pub fn duplicate(&mut self) {
+        if self.sels.iter().all(|s| !s.is_empty()) {
+            let edits = self.sels.iter().map(|s| (s.end()..s.end(), self.selected_text(*s))).collect();
+            self.apply(edits, Kind::Other);
+            return;
+        }
+        let blocks = self.line_blocks();
+        let mut edits = Vec::new();
+        for b in &blocks {
+            let r = self.lines_range(b);
+            let mut text: String = self.rope.slice(r.clone()).into();
+            let at = if text.ends_with('\n') {
+                r.end
+            } else {
+                text.insert(0, '\n');
+                r.end
+            };
+            if !text.ends_with('\n') && at != r.end {
+                text.push('\n');
+            }
+            edits.push((at..at, text));
+        }
+        let before: Vec<(usize, usize)> = self.sels.iter().map(|s| self.line_col(s.head)).collect();
+        let lines_per_block: Vec<(Range<usize>, usize)> = blocks.iter().map(|b| (b.clone(), b.len())).collect();
+        self.apply(edits, Kind::Other);
+        // Les curseurs descendent sur la copie, à la même colonne.
+        let mut shift = 0;
+        let mut new = Vec::new();
+        for (b, n) in &lines_per_block {
+            shift += n;
+            for &(line, col) in &before {
+                if b.contains(&line) {
+                    let p = self.pos(line + shift, col);
+                    new.push(Selection::cursor(p));
+                }
+            }
+        }
+        if !new.is_empty() {
+            self.sels = new;
+            self.primary = selection::normalize(&mut self.sels, 0);
+        }
+    }
+
+    /// Ctrl-Y : supprime les lignes des sélections.
+    pub fn delete_lines(&mut self) {
+        let blocks = self.line_blocks();
+        let len = self.rope.len_chars();
+        let mut edits = Vec::new();
+        for b in &blocks {
+            let mut r = self.lines_range(b);
+            if r.end == len && r.start > 0 && !self.rope.slice(r.clone()).to_string().ends_with('\n') {
+                r.start -= 1; // dernière ligne : on retire le saut de ligne qui la précède
+            } else if r.end < len && self.char_at(r.end.saturating_sub(1)) != Some('\n') {
+                r.end += 1;
+            }
+            edits.push((r, String::new()));
+        }
+        self.apply(edits, Kind::Other);
+    }
+
+    /// Ctrl-W : étend chaque sélection au mot, puis au nœud de syntaxe qui l'englobe
+    /// (chaîne sans ses guillemets, puis la chaîne, l'argument, l'appel, l'instruction, le
+    /// bloc…). Renvoie faux si rien ne s'étend.
+    pub fn expand_selection(&mut self) -> bool {
+        let mut changed = false;
+        let mut sels = self.sels.clone();
+        for sel in &mut sels {
+            let (a, b) = (sel.start(), sel.end());
+            let w = self.word_at(sel.head);
+            let next = if a == b && w.end > w.start { Some(w) } else { self.syntax_range_around(a..b) };
+            if let Some(r) = next.filter(|r| r.start <= a && r.end >= b && (r.start < a || r.end > b)) {
+                *sel = Selection::new(r.start, r.end);
+                changed = true;
+            }
+        }
+        if changed {
+            self.sels = sels;
+            self.primary = selection::normalize(&mut self.sels, self.primary);
+        }
+        changed
+    }
+
+    /// La plus petite plage de syntaxe (caractères) qui contient strictement `range` : le
+    /// contenu d'un nœud entre ses délimiteurs compte comme une étape.
+    pub fn syntax_range_around(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let tree = self.syntax.as_ref()?.tree()?;
+        let (ab, bb) = (self.rope.char_to_byte(range.start), self.rope.char_to_byte(range.end));
+        let mut node = tree.root_node().descendant_for_byte_range(ab, bb)?;
+        loop {
+            let (s, e) = (node.start_byte(), node.end_byte());
+            // Intérieur : entre le premier et le dernier enfant quand ce sont des délimiteurs.
+            if node.child_count() >= 2 {
+                let (first, last) = (node.child(0)?, node.child(node.child_count() - 1)?);
+                let delim = |n: tree_sitter::Node| !n.is_named() && n.end_byte() - n.start_byte() <= 3;
+                if delim(first) && delim(last) {
+                    let (is, ie) = (first.end_byte(), last.start_byte());
+                    if is <= ab && ie >= bb && (is < ab || ie > bb) && is < ie {
+                        return Some(self.rope.byte_to_char(is)..self.rope.byte_to_char(ie));
+                    }
+                }
+            }
+            if s <= ab && e >= bb && (s < ab || e > bb) {
+                // Une instruction s'étend à ses lignes entières si elle les occupe seule.
+                return Some(self.rope.byte_to_char(s)..self.rope.byte_to_char(e));
+            }
+            node = node.parent()?;
+        }
+    }
+
+    /// Ctrl-Maj-J : joint chaque ligne des sélections à la suivante (un espace, sauf devant
+    /// une fermeture ou après une ouverture).
+    pub fn join_lines(&mut self) {
+        let mut lines: Vec<usize> = Vec::new();
+        for s in &self.sels {
+            let (a, b) = (self.line_of(s.start()), self.line_of(s.end()));
+            let last = if b > a { b - 1 } else { a };
+            for l in a..=last {
+                if l + 1 < self.len_lines() && !lines.contains(&l) {
+                    lines.push(l);
+                }
+            }
+        }
+        lines.sort_unstable();
+        let edits: Vec<(Range<usize>, String)> = lines
+            .iter()
+            .map(|&l| {
+                let text = self.line_text(l);
+                let kept = text.trim_end().chars().count();
+                let next = self.line_text(l + 1);
+                let lead = next.chars().take_while(|c| c.is_whitespace()).count();
+                let start = self.line_start(l) + kept;
+                let end = self.line_start(l + 1) + lead;
+                let after = next.trim_start();
+                let before = text.trim_end();
+                let glue = if after.is_empty() || before.is_empty() || after.starts_with([')', ']', '}', ',', ';', '.']) && !after.starts_with("..") || before.ends_with(['(', '[']) { "" } else { " " };
+                (start..end, glue.to_string())
+            })
+            .collect();
+        self.apply(edits, Kind::Other);
+    }
+
+    /// Ctrl-Alt-L (sans formateur externe) : réindente les lignes (toutes, ou celles des
+    /// sélections) d'après la profondeur des accolades, crochets et parenthèses. Les chaînes,
+    /// commentaires et le HTML d'un fichier PHP ne comptent pas, et une ligne qui commence dans
+    /// une chaîne ou un commentaire de plusieurs lignes n'est pas touchée. Les lignes de
+    /// continuation (« -> », « . », « && »…) prennent un cran de plus. Renvoie le nombre de
+    /// lignes changées, ou None si le langage ne s'y prête pas.
+    pub fn reindent(&mut self, only_selection: bool) -> Option<usize> {
+        use Language as L;
+        if !matches!(self.language, L::Php | L::JavaScript | L::TypeScript | L::Tsx | L::Css | L::Json | L::Rust) {
+            return None;
+        }
+        let tree = self.syntax.as_ref()?.tree()?.clone();
+        let src = self.rope.to_string();
+        // Plages ignorées pour le comptage, et celles (sur plusieurs lignes) qu'on ne touche pas.
+        let mut skip: Vec<(usize, usize)> = Vec::new();
+        let mut keep: Vec<(usize, usize)> = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(n) = stack.pop() {
+            let k = n.kind();
+            let opaque = k.contains("string") || k.contains("comment") || k.contains("heredoc") || k.contains("nowdoc") || k == "template_string" || k == "regex" || (self.language == L::Php && k == "text");
+            if opaque {
+                skip.push((n.start_byte(), n.end_byte()));
+                if n.start_position().row != n.end_position().row {
+                    keep.push((n.start_byte(), n.end_byte()));
+                }
+                continue;
+            }
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        skip.sort_unstable();
+        keep.sort_unstable();
+        let inside = |list: &[(usize, usize)], b: usize| {
+            let i = list.partition_point(|r| r.0 <= b);
+            i > 0 && list[..i].iter().rev().take(64).any(|r| r.0 < b && b < r.1)
+        };
+        let lines: Vec<usize> = if only_selection && self.sels.iter().any(|s| !s.is_empty()) {
+            let mut v: Vec<usize> = self.sels.iter().flat_map(|s| self.line_of(s.start())..=self.line_of(s.end())).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else {
+            (0..self.len_lines()).collect()
+        };
+        // Unité : tabulation, ou le plus petit retrait en espaces courant dans le fichier.
+        let sample: Vec<String> = (0..self.len_lines().min(600)).map(|l| self.line_text(l).into_owned()).filter(|t| !t.trim().is_empty() && !t.trim_start().starts_with('*')).collect();
+        let tabs = sample.iter().filter(|t| t.starts_with('\t')).count();
+        let widths: Vec<usize> = sample.iter().map(|t| t.chars().take_while(|c| *c == ' ').count()).filter(|&w| w > 0).collect();
+        let spaces = widths.len();
+        // La plus grande unité qui divise au moins 90 % des retraits (les chaînes SQL sur
+        // plusieurs lignes ont les leurs).
+        let step = [8, 4, 3, 2].into_iter().find(|&u| widths.iter().filter(|&&w| w % u == 0).count() * 10 >= widths.len() * 9 && widths.contains(&u)).unwrap_or(TAB);
+        let unit = if tabs > spaces { "\t".to_string() } else { " ".repeat(step) };
+        let bytes = src.as_bytes();
+        // Ouvertures en attente, par ligne d'ouverture : plusieurs sur une même ligne
+        // (« (function () { ») ne valent qu'un cran.
+        // (ligne, cran supplémentaire de cette ligne : continuation, corps sans accolades)
+        let mut open: Vec<(usize, i64)> = Vec::new();
+        let levels = |st: &[(usize, i64)]| {
+            let mut n = 0;
+            let mut prev = usize::MAX;
+            for &(x, _) in st {
+                if x != prev {
+                    n += 1;
+                    prev = x;
+                }
+            }
+            n as i64
+        };
+        let mut edits = Vec::new();
+        let wanted: std::collections::HashSet<usize> = lines.iter().copied().collect();
+        let last = *lines.last().unwrap_or(&0);
+        for l in 0..=last.min(self.len_lines().saturating_sub(1)) {
+            let start = self.rope.line_to_byte(l);
+            let end = if l + 1 < self.len_lines() { self.rope.line_to_byte(l + 1) } else { bytes.len() };
+            let line = &src[start..end];
+            let body = line.trim_start_matches([' ', '\t']);
+            let lead = line.len() - body.len();
+            let content = body.trim_end_matches(['\n', '\r']);
+            // Profondeur de la ligne : les fermetures en tête la ramènent d'un cran chacune.
+            let closers = content.bytes().take_while(|b| matches!(b, b'}' | b')' | b']')).count() as i64;
+            let continuation = ["->", "?->", "&&", "||", "? ", ": "].iter().any(|p| content.starts_with(p)) || (content.starts_with('.') && !content.starts_with("..") && !content.starts_with(".="));
+            // Crans propres à la ligne : continuation, corps d'un « case », corps d'un if/for/while
+            // sans accolades.
+            let (case_n, flow) = {
+                let mut case_n = 0;
+                let mut n = i64::from(continuation);
+                let mut node = tree.root_node().descendant_for_byte_range(start + lead, start + lead);
+                while let Some(x) = node {
+                    let parent = x.parent();
+                    if matches!(x.kind(), "case_statement" | "default_statement" | "switch_case" | "switch_default") && x.start_position().row < l {
+                        case_n += 1;
+                    }
+                    if let Some(p) = parent
+                        && x.start_position().row == l
+                        && p.start_position().row < l
+                        && matches!(p.kind(), "if_statement" | "else_clause" | "else_if_clause" | "for_statement" | "foreach_statement" | "while_statement" | "for_in_statement" | "do_statement")
+                        && !matches!(x.kind(), "compound_statement" | "statement_block" | "else_clause" | "else_if_clause" | "colon_block" | "parenthesized_expression" | "comment")
+                        && !content.starts_with(['{', '}'])
+                    {
+                        n += 1;
+                    }
+                    node = parent;
+                }
+                (case_n, n)
+            };
+            let base_extra = open.last().map_or(0, |o| o.1);
+            // Code commenté collé à gauche : laissé tel quel.
+            let column0_comment = lead == 0 && (content.starts_with("//") || content.starts_with('#'));
+            if wanted.contains(&l) && !column0_comment && !inside(&keep, start + lead) && !inside(&skip, start + lead) {
+                // Une fermeture en tête reprend le niveau de la ligne qui l'avait ouverte.
+                let mut cut = open.len().saturating_sub(closers as usize);
+                let mut inherited = cut.checked_sub(1).map_or(0, |i| open[i].1);
+                if closers > 0 && cut < open.len() {
+                    let opener_line = open[cut].0;
+                    inherited = open[cut].1;
+                    cut = open.iter().position(|&x| x.0 == opener_line).unwrap_or(cut);
+                }
+                let level = levels(&open[..cut]) + case_n + flow + inherited;
+                let want = if content.is_empty() { String::new() } else { unit.repeat(level as usize) };
+                if line[..lead] != want {
+                    let a = self.rope.byte_to_char(start);
+                    edits.push((a..a + line[..lead].chars().count(), want));
+                }
+            }
+            // Comptage, hors chaînes et commentaires.
+            for (i, b) in content.bytes().enumerate() {
+                let at = start + lead + i;
+                match b {
+                    b'{' | b'(' | b'[' if !inside(&skip, at) => open.push((l, base_extra + flow)),
+                    b'}' | b')' | b']' if !inside(&skip, at) => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let n = edits.len();
+        self.apply(edits, Kind::Other);
+        Some(n)
+    }
+
+    /// Manipulation de texte (Alt-M) : sur chaque sélection, ou à défaut le mot (styles de
+    /// nommage, casse) ou la ligne (encodages) du curseur ; sur les lignes des sélections ou
+    /// tout le fichier (tri, doublons, alignement) ; sur les nombres des curseurs (incrément,
+    /// suite). Le résultat reste sélectionné. Renvoie faux si rien n'a changé.
+    pub fn string_op(&mut self, op: crate::strmanip::Op, seed: u64) -> bool {
+        use crate::strmanip::{self as sm, Scope};
+        match op.scope() {
+            Scope::Word | Scope::Text => {
+                let mut ranges: Vec<Range<usize>> = self
+                    .sels
+                    .iter()
+                    .map(|s| {
+                        if !s.is_empty() {
+                            s.start()..s.end()
+                        } else if op.scope() == Scope::Word {
+                            self.word_at(s.head)
+                        } else {
+                            let l = self.line_of(s.head);
+                            let text = self.line_text(l);
+                            let lead = text.chars().take_while(|c| c.is_whitespace()).count();
+                            let len = text.trim_end().chars().count();
+                            self.line_start(l) + lead.min(len)..self.line_start(l) + len
+                        }
+                    })
+                    .filter(|r| r.end > r.start)
+                    .collect();
+                ranges.sort_by_key(|r| r.start);
+                ranges.dedup_by(|b, a| b.start < a.end);
+                let mut edits = Vec::new();
+                for r in ranges {
+                    let text: String = self.rope.slice(r.clone()).into();
+                    if let Some(new) = sm::transform(op, &text).filter(|n| *n != text) {
+                        edits.push((r, new));
+                    }
+                }
+                self.apply_selecting(edits)
+            }
+            Scope::Lines => {
+                let (a, b) = if self.sels.iter().any(|s| !s.is_empty()) {
+                    let a = self.sels.iter().map(|s| self.line_of(s.start())).min().unwrap_or(0);
+                    let end = self.sels.iter().map(|s| s.end()).max().unwrap_or(0);
+                    let mut b = self.line_of(end);
+                    if b > a && end == self.line_start(b) {
+                        b -= 1;
+                    }
+                    (a, b)
+                } else {
+                    (0, self.len_lines().saturating_sub(1))
+                };
+                let mut lines: Vec<String> = (a..=b).map(|l| self.line_text(l).trim_end_matches(['\n', '\r']).to_string()).collect();
+                // Dernière ligne vide d'un fichier qui finit par un saut de ligne : hors du lot.
+                let mut b = b;
+                if lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) && b + 1 == self.len_lines() {
+                    lines.pop();
+                    b -= 1;
+                }
+                let new = sm::transform_lines(op, lines.clone(), seed);
+                if new == lines {
+                    return false;
+                }
+                let range = self.line_start(a)..self.line_start(b) + self.line_text(b).trim_end_matches(['\n', '\r']).chars().count();
+                self.apply_selecting(vec![(range, new.join("\n"))])
+            }
+            Scope::Numbers => {
+                let re = regex::Regex::new(r"0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?").expect("motif");
+                let mut found: Vec<(Range<usize>, String)> = Vec::new();
+                for s in &self.sels {
+                    let l = self.line_of(s.head);
+                    let ls = self.line_start(l);
+                    let text = self.line_text(l).into_owned();
+                    let to_char = |b: usize| text[..b].chars().count();
+                    let mut nums: Vec<(usize, usize, String)> = re
+                        .find_iter(&text)
+                        .map(|m| {
+                            // Signe moins devant un nombre qui n'est pas une soustraction.
+                            let neg = m.start() > 0 && text[..m.start()].ends_with('-') && !text[..m.start() - 1].trim_end().ends_with(|c: char| c.is_alphanumeric() || c == ')' || c == '_' || c == ']');
+                            let st = if neg { m.start() - 1 } else { m.start() };
+                            (ls + to_char(st), ls + to_char(m.end()), text[st..m.end()].to_string())
+                        })
+                        .collect();
+                    if s.is_empty() {
+                        let col = s.head;
+                        // Le nombre sous le curseur, sinon le premier à sa droite.
+                        let pick = nums.iter().position(|n| n.0 <= col && col <= n.1).or_else(|| nums.iter().position(|n| n.0 >= col));
+                        nums = pick.map(|i| vec![nums[i].clone()]).unwrap_or_default();
+                    } else {
+                        nums.retain(|n| n.0 >= s.start() && n.1 <= s.end());
+                    }
+                    found.extend(nums.into_iter().map(|(a, b, t)| (a..b, t)));
+                }
+                found.sort_by_key(|f| f.0.start);
+                found.dedup_by(|b, a| b.0.start < a.0.end);
+                let first = found.first().map(|f| f.1.clone());
+                let edits: Vec<(Range<usize>, String)> = found
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(k, (r, t))| {
+                        let new = match op {
+                            sm::Op::Increment => sm::add_to_number(&t, 1),
+                            sm::Op::Decrement => sm::add_to_number(&t, -1),
+                            _ => sm::add_to_number(first.as_deref()?, k as i64),
+                        }?;
+                        (new != t).then_some((r, new))
+                    })
+                    .collect();
+                self.apply_selecting(edits)
+            }
+        }
+    }
+
+    /// Alt-Entrée : les actions contextuelles au curseur principal.
+    pub fn intentions(&self) -> Vec<crate::intentions::Intention> {
+        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else { return Vec::new() };
+        let src = self.rope.to_string();
+        let pos = self.rope.char_to_byte(self.primary().head);
+        crate::intentions::available(self.language, tree.root_node(), src.as_bytes(), pos)
+    }
+
+    /// Applique une action d'Alt-Entrée (calculée sur la version actuelle).
+    pub fn apply_intention(&mut self, it: &crate::intentions::Intention) {
+        let edits: Vec<(Range<usize>, String)> = it
+            .edits
+            .iter()
+            .map(|(r, t)| (self.rope.byte_to_char(r.start)..self.rope.byte_to_char(r.end), t.clone()))
+            .collect();
+        // Début de chaque remplacement une fois les précédents faits (positions en caractères).
+        let mut delta: isize = 0;
+        let mut starts = Vec::new();
+        for (r, t) in &edits {
+            starts.push((r.start as isize + delta) as usize);
+            delta += t.chars().count() as isize - (r.end - r.start) as isize;
+        }
+        let first = edits.first().map(|e| e.0.start);
+        self.seal_history();
+        self.apply(edits, Kind::Other);
+        self.seal_history();
+        let caret = match it.caret {
+            Some((i, off)) => it.edits.get(i).map(|(_, t)| starts[i] + t[..off.min(t.len())].chars().count()),
+            None => first.map(|f| f.min(self.rope.len_chars())).filter(|_| false),
+        };
+        if let Some(c) = caret {
+            self.sels = vec![Selection::cursor(c)];
+            self.primary = 0;
+        }
+    }
+
+    /// Applique des remplacements et sélectionne chacun des textes insérés.
+    fn apply_selecting(&mut self, mut edits: Vec<(Range<usize>, String)>) -> bool {
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|e| e.0.start);
+        let mut delta: isize = 0;
+        let mut sels = Vec::with_capacity(edits.len());
+        for (r, t) in &edits {
+            let start = (r.start as isize + delta) as usize;
+            let n = t.chars().count();
+            sels.push(Selection::new(start, start + n));
+            delta += n as isize - (r.end - r.start) as isize;
+        }
+        self.apply(edits, Kind::Other);
+        self.sels = sels;
+        self.primary = 0;
+        true
+    }
+
+    /// Ctrl-Maj-U : majuscules ↔ minuscules, sur la sélection ou le mot du curseur.
+    pub fn toggle_case(&mut self) {
+        let ranges: Vec<Range<usize>> = self.sels.iter().map(|s| if s.is_empty() { self.word_at(s.head) } else { s.start()..s.end() }).filter(|r| r.end > r.start).collect();
+        let sels = self.sels.clone();
+        let edits: Vec<(Range<usize>, String)> = ranges
+            .into_iter()
+            .map(|r| {
+                let t: String = self.rope.slice(r.clone()).into();
+                let to = if t.chars().any(char::is_lowercase) { t.to_uppercase() } else { t.to_lowercase() };
+                (r, to)
+            })
+            .collect();
+        self.apply(edits, Kind::Other);
+        // Même longueur : les sélections restent en place.
+        if self.sels.len() == sels.len() {
+            self.sels = sels;
+        }
+    }
+
+    /// Alt-Maj-↑ / Alt-Maj-↓ : déplace les lignes des sélections.
+    pub fn move_lines(&mut self, down: bool) {
+        let blocks = self.line_blocks();
+        if blocks.iter().any(|b| if down { b.end >= self.len_lines() } else { b.start == 0 }) {
+            return;
+        }
+        let sels_before: Vec<(usize, usize, usize, usize)> = self
+            .sels
+            .iter()
+            .map(|s| {
+                let (al, ac) = self.line_col(s.anchor);
+                let (hl, hc) = self.line_col(s.head);
+                (al, ac, hl, hc)
+            })
+            .collect();
+        let mut edits = Vec::new();
+        for b in &blocks {
+            let swap = if down { b.start..b.end + 1 } else { b.start - 1..b.end };
+            let r = self.line_start(swap.start)..self.line_end(swap.end - 1);
+            let mut lines: Vec<String> = (swap.start..swap.end).map(|l| self.line_text(l).into_owned()).collect();
+            let eol = if self.rope.slice(r.clone()).to_string().contains("\r\n") { "\r\n" } else { "\n" };
+            if down {
+                let last = lines.pop().unwrap();
+                lines.insert(0, last);
+            } else {
+                let first = lines.remove(0);
+                lines.push(first);
+            }
+            edits.push((r, lines.join(eol)));
+        }
+        self.apply(edits, Kind::Other);
+        let delta: isize = if down { 1 } else { -1 };
+        self.sels = sels_before
+            .into_iter()
+            .map(|(al, ac, hl, hc)| {
+                let a = self.pos((al as isize + delta) as usize, ac);
+                let h = self.pos((hl as isize + delta) as usize, hc);
+                Selection::new(a, h)
+            })
+            .collect();
+        self.primary = selection::normalize(&mut self.sels, self.primary);
+    }
+
+    /// Ctrl-/ : commente ou décommente les lignes des sélections.
+    pub fn toggle_comment(&mut self) {
+        let Some((open, close)) = self.language.line_comment() else {
+            return;
+        };
+        let blocks = self.line_blocks();
+        let lines: Vec<usize> = blocks.iter().flat_map(|b| b.clone()).filter(|&l| !self.line_text(l).trim().is_empty()).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let commented = lines.iter().all(|&l| {
+            let t = self.line_text(l);
+            let t = t.trim();
+            t.starts_with(open) && (close.is_empty() || t.ends_with(close))
+        });
+        let min_indent = lines.iter().map(|&l| self.indent_of(l).chars().count()).min().unwrap_or(0);
+        let mut edits = Vec::new();
+        for &l in &lines {
+            let start = self.line_start(l);
+            let text = self.line_text(l).into_owned();
+            if commented {
+                let indent = text.chars().take_while(|c| c.is_whitespace()).count();
+                let rest: String = text.chars().skip(indent).collect();
+                let mut body = rest.strip_prefix(open).unwrap_or(&rest).to_string();
+                if body.starts_with(' ') {
+                    body.remove(0);
+                }
+                if !close.is_empty() {
+                    body = body.trim_end().strip_suffix(close).unwrap_or(&body).trim_end().to_string();
+                }
+                let from = start + indent;
+                edits.push((from..start + text.chars().count(), body));
+            } else {
+                let at = start + min_indent;
+                if close.is_empty() {
+                    edits.push((at..at, format!("{open} ")));
+                } else {
+                    let end = start + text.chars().count();
+                    let body: String = text.chars().skip(min_indent).collect();
+                    edits.push((at..end, format!("{open} {body} {close}")));
+                }
+            }
+        }
+        self.apply(edits, Kind::Other);
+    }
+
+    /// Tab / Maj-Tab sur une sélection de plusieurs lignes : indente ou désindente.
+    pub fn indent(&mut self, outdent: bool) {
+        let multi = self.sels.iter().any(|s| self.line_of(s.start()) != self.line_of(s.end()));
+        if !outdent && !multi {
+            // Simple tabulation : des espaces jusqu'au cran suivant.
+            let edits = self
+                .sels
+                .iter()
+                .map(|s| {
+                    let (line, col) = self.line_col(s.start());
+                    let v = self.visual_col(line, col);
+                    (s.range(), " ".repeat(TAB - v % TAB))
+                })
+                .collect();
+            self.apply(edits, Kind::Typing);
+            return;
+        }
+        let mut edits = Vec::new();
+        for b in self.line_blocks() {
+            for l in b {
+                let start = self.line_start(l);
+                if outdent {
+                    let text = self.line_text(l);
+                    let n = if text.starts_with('\t') { 1 } else { text.chars().take(TAB).take_while(|c| *c == ' ').count() };
+                    if n > 0 {
+                        edits.push((start..start + n, String::new()));
+                    }
+                } else if !self.line_text(l).trim().is_empty() {
+                    edits.push((start..start, " ".repeat(TAB)));
+                }
+            }
+        }
+        let before: Vec<Selection> = self.sels.clone();
+        self.apply(edits, Kind::Other);
+        if !outdent {
+            // L'ancre en début de ligne ne doit pas glisser après l'indentation ajoutée.
+            for (s, b) in self.sels.iter_mut().zip(before) {
+                if b.start() == self.rope.line_to_char(self.rope.char_to_line(b.start().min(self.rope.len_chars()))) && !b.is_empty() {
+                    let line = self.rope.char_to_line(s.start());
+                    let ls = self.rope.line_to_char(line);
+                    if s.anchor < s.head {
+                        s.anchor = ls;
+                    } else {
+                        s.head = ls;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- presse-papiers
+
+    /// Texte à copier. Sans sélection, les lignes entières des curseurs (comme IntelliJ) :
+    /// le booléen l'indique, pour que le collage insère des lignes.
+    pub fn copy(&self) -> (String, bool) {
+        if self.sels.iter().all(|s| s.is_empty()) {
+            let mut out = String::new();
+            for b in self.line_blocks() {
+                let mut t: String = self.rope.slice(self.lines_range(&b)).into();
+                if !t.ends_with('\n') {
+                    t.push('\n');
+                }
+                out.push_str(&t);
+            }
+            return (out, true);
+        }
+        let parts: Vec<String> = self.sels.iter().filter(|s| !s.is_empty()).map(|s| self.selected_text(*s)).collect();
+        (parts.join("\n"), false)
+    }
+
+    pub fn cut(&mut self) -> String {
+        let (text, whole_lines) = self.copy();
+        if whole_lines {
+            self.delete_lines();
+        } else {
+            let edits = self.sels.iter().filter(|s| !s.is_empty()).map(|s| (s.range(), String::new())).collect();
+            self.apply(edits, Kind::Other);
+        }
+        text
+    }
+
+    /// Collage : autant de lignes que de curseurs → une ligne par curseur ; une ligne entière
+    /// copiée sans sélection → insérée au-dessus de la ligne du curseur.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n");
+        let pieces: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
+        let edits: Vec<(Range<usize>, String)> = if self.sels.len() > 1 && pieces.len() == self.sels.len() {
+            self.sels.iter().zip(&pieces).map(|(s, p)| (s.range(), p.to_string())).collect()
+        } else if text.ends_with('\n') && self.sels.iter().all(|s| s.is_empty()) && pieces.len() == text.matches('\n').count() {
+            self.sels
+                .iter()
+                .map(|s| {
+                    let at = self.line_start(self.line_of(s.head));
+                    (at..at, text.clone())
+                })
+                .collect()
+        } else {
+            self.sels.iter().map(|s| (s.range(), text.clone())).collect()
+        };
+        self.apply(edits, Kind::Other);
+    }
+
+    // ---------------------------------------------------------------- structure
+
+    /// Ctrl-Alt-↑/↓ : méthode précédente ou suivante.
+    pub fn goto_member(&mut self, down: bool) {
+        let line = self.line_of(self.primary().head);
+        let target = {
+            let items = self.outline();
+            if down { items.iter().find(|i| i.line > line).map(|i| i.line) } else { items.iter().rev().find(|i| i.line < line).map(|i| i.line) }
+        };
+        if let Some(l) = target {
+            let col = self.indent_of(l).chars().count();
+            let p = self.line_start(l) + col;
+            self.set_cursor(p, false);
+        }
+    }
+}
+
+/// Report d'une position à travers des remplacements (plages d'origine, longueur insérée).
+fn map_pos(mapping: &[(Range<usize>, usize)], pos: usize) -> usize {
+    let mut delta: isize = 0;
+    for (r, new_len) in mapping {
+        if r.end <= pos && !(r.is_empty() && r.start == pos && false) {
+            delta += *new_len as isize - r.len() as isize;
+        } else if r.start < pos {
+            // À l'intérieur d'une plage remplacée : après le nouveau texte.
+            return (r.start as isize + delta) as usize + new_len;
+        } else {
+            break;
+        }
+    }
+    (pos as isize + delta).max(0) as usize
+}
+
+/// Position d'origine `pos` → nouvelle position, en restant avant un texte inséré à `pos`.
+fn map_pos_before(mapping: &[(Range<usize>, usize)], pos: usize) -> usize {
+    let mut delta: isize = 0;
+    for (r, new_len) in mapping {
+        if r.end <= pos && r.start < pos {
+            delta += *new_len as isize - r.len() as isize;
+        } else {
+            break;
+        }
+    }
+    (pos as isize + delta).max(0) as usize
+}
+
+/// Change le délimiteur d'un contenu de chaîne : `\'` perd sa barre si l'apostrophe n'est
+/// plus le délimiteur, le nouveau délimiteur est échappé.
+fn requote(inner: &str, from: char, to: char) -> String {
+    let mut o = String::new();
+    let mut it = inner.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some(q) if q == from && q != to => o.push(q),
+                Some(x) => {
+                    o.push('\\');
+                    o.push(x);
+                }
+                None => o.push('\\'),
+            }
+        } else if c == to {
+            o.push('\\');
+            o.push(c);
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+/// Échappe les guillemets `q` qui ne le sont pas encore.
+fn escape_quote(s: &str, q: char) -> String {
+    let mut o = String::new();
+    let mut backslashes = 0;
+    for c in s.chars() {
+        if c == q && backslashes % 2 == 0 {
+            o.push('\\');
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        o.push(c);
+    }
+    o
+}
+
+fn dedup_ranges(edits: &mut Vec<(Range<usize>, String)>) {
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out: Vec<(Range<usize>, String)> = Vec::with_capacity(edits.len());
+    for (r, s) in edits.drain(..) {
+        if let Some((last, _)) = out.last_mut()
+            && r.start < last.end
+        {
+            last.end = last.end.max(r.end);
+            continue;
+        }
+        out.push((r, s));
+    }
+    *edits = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(text: &str) -> Document {
+        Document::new(text, Language::Php)
+    }
+
+    #[test]
+    fn typing_over_a_selection_replaces_it_once() {
+        for back in [false, true] {
+            let mut d = doc("hello world");
+            d.sels = vec![if back { Selection { anchor: 5, head: 0, goal: None } } else { Selection { anchor: 0, head: 5, goal: None } }];
+            for c in ["b", "o", "n"] {
+                d.type_text(c);
+            }
+            assert_eq!(d.rope.to_string(), "bon world");
+            assert!(d.sels[0].is_empty() && d.sels[0].head == 3);
+        }
+        let mut d = doc("abc");
+        d.sels = vec![Selection { anchor: 0, head: 3, goal: None }];
+        d.paste("xy");
+        assert_eq!(d.rope.to_string(), "xy");
+        d.type_text("z");
+        assert_eq!(d.rope.to_string(), "xyz");
+    }
+
+    #[test]
+    fn typing_run_undoes_at_once() {
+        let mut d = Document::new("", Language::Php);
+        for c in ["a", "b", " ", "c", "\n", "d"] {
+            d.type_text(c);
+        }
+        assert_eq!(d.rope.to_string(), "ab c\nd");
+        d.undo();
+        assert_eq!(d.rope.to_string(), "");
+        d.redo();
+        d.move_sels(Move::Left, false);
+        d.type_text("x");
+        d.undo();
+        assert_eq!(d.rope.to_string(), "ab c\nd");
+    }
+
+    #[test]
+    fn folding_hides_lines_and_follows_edits() {
+        let src = "<?php\nclass A {\n    function f() {\n        a();\n        b();\n    }\n    function g() {\n        c();\n    }\n}\n";
+        let mut d = Document::new(src, Language::Php);
+        assert_eq!(d.fold_range(2), Some((2, 5)));
+        assert!(d.fold_line(2));
+        assert_eq!(d.visible_lines(), d.len_lines() - 3);
+        assert_eq!(d.row_to_line(3), 6);
+        assert_eq!(d.line_to_row(6), 3);
+        assert_eq!(d.fold_placeholder(5), "…}");
+        // Une ligne ajoutée au-dessus décale la région.
+        d.set_cursor(d.line_end(1), false);
+        d.type_text("\n");
+        assert_eq!(d.folds, vec![(3, 6)]);
+        // ↓ depuis l'en-tête saute la région.
+        let p = d.line_start(3);
+        d.set_cursor(p, false);
+        d.move_sels(Move::Down, false);
+        assert_eq!(d.line_of(d.primary().head), 7);
+        d.unfold_all();
+        d.fold_all();
+        assert_eq!(d.folds.len(), 2);
+        assert!(d.syntax_errors().is_empty());
+        let bad = Document::new("<?php\nfunction f( {\n", Language::Php);
+        assert!(!bad.syntax_errors().is_empty());
+    }
+
+    #[test]
+    fn python_blocks_fold_from_header() {
+        let d = Document::new("def f():\n    a = 1\n    return a\n\nx = 2\n", Language::Python);
+        assert_eq!(d.fold_range(0), Some((0, 2)));
+    }
+
+    #[test]
+    fn index_finds_symbols_and_defines() {
+        let src = "<?php\ndefine('A_B', 'x');\ndefine('N', 3);\ndefine('P', ROOT . '/p');\ndefine('F', getenv('F'));\nclass K { function m() {} }\nfunction top() {}\n";
+        let idx = crate::index::index_text(Language::Php, src);
+        let names: Vec<_> = idx.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"K") && names.contains(&"m") && names.contains(&"top") && names.contains(&"A_B"));
+        assert_eq!(idx.symbols.iter().find(|s| s.name == "m").unwrap().container.as_deref(), Some("K"));
+        let d: Vec<_> = idx.defines.iter().map(|d| (d.name.as_str(), d.literal.clone(), d.guess)).collect();
+        assert_eq!(d, vec![("A_B", Some("'x'".into()), ""), ("N", Some("3".into()), ""), ("P", None, "string"), ("F", None, "mixed")]);
+    }
+
+    #[test]
+    fn brackets_pair_through_the_tree() {
+        let d = Document::new("<?php\nif ($a) {\n    echo '{';\n}\n", Language::Php);
+        let text = d.rope.to_string();
+        let open = text.find('{').unwrap();
+        let close = text.rfind('}').unwrap();
+        assert_eq!(d.matching_pair(open), Some((open, close)));
+        assert_eq!(d.matching_pair(close + 1), Some((open, close)));
+        let q = text.find('\'').unwrap();
+        assert_eq!(d.matching_pair(q), Some((q, q + 2)));
+        let paren = text.find('(').unwrap();
+        assert_eq!(d.matching_pair(paren), Some((paren, paren + 3)));
+    }
+
+    #[test]
+    fn typing_with_multiple_cursors() {
+        let mut d = doc("ab\ncd\nef");
+        d.sels = vec![Selection::cursor(0), Selection::cursor(3), Selection::cursor(6)];
+        d.type_text("x");
+        assert_eq!(d.rope.to_string(), "xab\nxcd\nxef");
+        assert_eq!(d.sels.iter().map(|s| s.head).collect::<Vec<_>>(), vec![1, 5, 9]);
+        d.undo();
+        assert_eq!(d.rope.to_string(), "ab\ncd\nef");
+        d.redo();
+        assert_eq!(d.rope.to_string(), "xab\nxcd\nxef");
+    }
+
+    #[test]
+    fn newline_between_braces_opens_block() {
+        let mut d = doc("<?php\nfunction f() {}");
+        let p = d.rope.to_string().find('}').unwrap();
+        d.set_cursor(p, false);
+        d.type_text("\n");
+        assert_eq!(d.rope.to_string(), "<?php\nfunction f() {\n    \n}");
+        assert_eq!(d.line_col(d.primary().head), (2, 4));
+    }
+
+    #[test]
+    fn backspace_in_indent_removes_a_tab_stop() {
+        let mut d = doc("        x");
+        d.set_cursor(8, false);
+        d.backspace(false);
+        assert_eq!(d.rope.to_string(), "    x");
+    }
+
+    #[test]
+    fn select_next_and_all_occurrences() {
+        let mut d = doc("$a = $a + $a;");
+        d.set_cursor(1, false);
+        d.select_next_occurrence();
+        assert_eq!(d.sels.len(), 1);
+        d.select_next_occurrence();
+        assert_eq!(d.sels.len(), 2);
+        d.select_all_occurrences();
+        assert_eq!(d.sels.len(), 3);
+        // En PHP, le mot sous le curseur inclut le $ de la variable.
+        d.type_text("$b");
+        assert_eq!(d.rope.to_string(), "$b = $b + $b;");
+    }
+
+    #[test]
+    fn duplicate_and_move_lines() {
+        let mut d = doc("one\ntwo\nthree");
+        d.set_cursor(4, false); // « two »
+        d.duplicate();
+        assert_eq!(d.rope.to_string(), "one\ntwo\ntwo\nthree");
+        assert_eq!(d.line_of(d.primary().head), 2);
+        d.move_lines(false);
+        assert_eq!(d.rope.to_string(), "one\ntwo\ntwo\nthree");
+        d.set_cursor(0, false);
+        d.move_lines(true);
+        assert_eq!(d.rope.to_string(), "two\none\ntwo\nthree");
+    }
+
+    #[test]
+    fn comment_toggle() {
+        let mut d = Document::new("a();\n  b();", Language::JavaScript);
+        d.select_all();
+        d.toggle_comment();
+        assert_eq!(d.rope.to_string(), "// a();\n//   b();");
+        d.select_all();
+        d.toggle_comment();
+        assert_eq!(d.rope.to_string(), "a();\n  b();");
+    }
+
+    #[test]
+    fn php_outline_and_separators() {
+        let src = "<?php\nclass A {\n    public function one() {}\n\n    /** doc */\n    public function two() {}\n}\nfunction three() {}\n";
+        let mut d = doc(src);
+        let names: Vec<String> = d.outline().iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names, vec!["A", "one", "two", "three"]);
+        // Pas de séparateur au-dessus de one (première du bloc) ; au-dessus du doc de two.
+        assert_eq!(d.separator_lines(), vec![4, 7]);
+    }
+
+    #[test]
+    fn surround_selection() {
+        let mut d = Document::new("a = foo;\n", Language::JavaScript);
+        d.sels = vec![Selection::new(4, 7)];
+        d.type_text("\"");
+        assert_eq!(d.rope.to_string(), "a = \"foo\";\n");
+        assert_eq!((d.sels[0].start(), d.sels[0].end()), (5, 8));
+        d.type_text("(");
+        assert_eq!(d.rope.to_string(), "a = \"(foo)\";\n");
+        // Une sélection déjà entre guillemets en change.
+        let mut d = Document::new("x('it\\'s');", Language::JavaScript);
+        d.sels = vec![Selection::new(2, 9)];
+        d.type_text("\"");
+        assert_eq!(d.rope.to_string(), "x(\"it's\");");
+        // « { » sur des lignes entières : un bloc.
+        let mut d = Document::new("if (a)\n    f();\n    g();\n", Language::Php);
+        d.sels = vec![Selection::new(7, 25)];
+        d.type_text("{");
+        assert_eq!(d.rope.to_string(), "if (a)\n    {\n        f();\n        g();\n    }\n");
+        assert_eq!(d.rope.slice(d.sels[0].start()..d.sels[0].end()).to_string(), "        f();\n        g();");
+        // Désactivé : la sélection est remplacée.
+        let mut d = Document::new("abc", Language::Plain);
+        d.surround = false;
+        d.sels = vec![Selection::new(0, 3)];
+        d.type_text("(");
+        assert_eq!(d.rope.to_string(), "(");
+    }
+
+    #[test]
+    fn string_manipulation_on_selections() {
+        use crate::strmanip::Op;
+        let mut d = Document::new("$userName = 1;\n$b = 7;\n", Language::Php);
+        d.set_cursor(3, false);
+        assert!(d.string_op(Op::Snake, 0));
+        assert_eq!(d.rope.to_string(), "$user_name = 1;\n$b = 7;\n");
+        // Une suite sur deux curseurs.
+        let a = d.rope.to_string().find('1').unwrap();
+        let b = d.rope.to_string().find('7').unwrap();
+        d.sels = vec![Selection::new(a, a), Selection::new(b, b)];
+        assert!(d.string_op(Op::Sequence, 0));
+        assert_eq!(d.rope.to_string(), "$user_name = 1;\n$b = 2;\n");
+        // Trier tout le fichier (la dernière ligne vide reste en place).
+        let mut d = Document::new("b\na\nc\n", Language::Plain);
+        assert!(d.string_op(Op::SortAsc, 0));
+        assert_eq!(d.rope.to_string(), "a\nb\nc\n");
+        // Décrémenter un nombre négatif sous le curseur, pas une soustraction.
+        let mut d = Document::new("x = -3; y = a-3;", Language::Plain);
+        d.set_cursor(5, false);
+        d.string_op(Op::Decrement, 0);
+        assert_eq!(d.rope.to_string(), "x = -4; y = a-3;");
+    }
+
+    #[test]
+    fn reindent_braces() {
+        let src = "<?php\nfunction f($a) {\nif ($a) {\n$s = 'x {';\n/* {\n   } */\nreturn $this\n->foo(1,\n2);\n}\n}\n?>\n<div>\n  <p>{x}</p>\n</div>\n";
+        let mut d = Document::new(src, Language::Php);
+        d.reindent(false).unwrap();
+        assert_eq!(
+            d.rope.to_string(),
+            "<?php\nfunction f($a) {\n    if ($a) {\n        $s = 'x {';\n        /* {\n   } */\n        return $this\n            ->foo(1,\n                2);\n    }\n}\n?>\n<div>\n  <p>{x}</p>\n</div>\n"
+        );
+    }
+
+    #[test]
+    fn expand_join_and_case() {
+        let mut d = Document::new("<?php\nfoo('abc', $x + 1);\n", Language::Php);
+        d.set_cursor(12, false); // dans abc
+        let steps: Vec<String> = (0..4)
+            .map(|_| {
+                d.expand_selection();
+                d.rope.slice(d.primary().start()..d.primary().end()).to_string()
+            })
+            .collect();
+        assert_eq!(steps[0], "abc");
+        assert_eq!(steps[1], "'abc'");
+        assert!(steps[2] == "'abc', $x + 1" || steps[2] == "('abc', $x + 1)", "{steps:?}");
+        let mut d = Document::new("a = [\n    1,\n    2\n];\n", Language::Plain);
+        d.set_cursor(0, false);
+        d.sels = vec![Selection::new(0, d.line_start(3))];
+        d.join_lines();
+        assert_eq!(d.rope.to_string(), "a = [1, 2];\n");
+        let mut d = Document::new("hello World", Language::Plain);
+        d.set_cursor(1, false);
+        d.toggle_case();
+        assert_eq!(d.rope.to_string(), "HELLO World");
+    }
+
+    #[test]
+    fn member_around_the_cursor() {
+        let mut d = doc("<?php\nclass A {\n    /** doc */\n    public function one() {\n        return 1;\n    }\n\n    public function two() {}\n}\n");
+        assert_eq!(d.member_at(4), Some((2, 5)));
+        assert_eq!(d.member_at(2), Some((2, 5)));
+        assert_eq!(d.member_at(6), None);
+        assert_eq!(d.member_at(7), Some((7, 7)));
+        assert_eq!(d.member_at(1), None);
+    }
+
+    #[test]
+    fn highlight_after_incremental_edit() {
+        let mut d = doc("<?php\n$x = 1;\n");
+        d.set_cursor(d.rope.len_chars(), false);
+        d.type_text("// note\n");
+        let hl = d.highlight_lines(0..d.len_lines());
+        assert!(hl[2].iter().any(|(_, _, h)| *h == Highlight::Comment));
+        // La variable entière, `$` compris, d'une seule couleur.
+        assert!(hl[1].contains(&(0, 2, Highlight::PhpVariable)), "{:?}", hl[1]);
+    }
+
+    #[test]
+    fn php_tag_interpolation_and_sql_in_strings() {
+        let d = doc("<?php\n$sql = \"SELECT id FROM clients WHERE name = '$name'\";\n$s = \"bonjour $name\";\n");
+        let hl = d.highlight_lines(0..d.len_lines());
+        assert_eq!(hl[0], vec![(0, 5, Highlight::PhpTag)]);
+        let at = |line: usize, col: usize| hl[line].iter().find(|(a, b, _)| *a <= col && col < *b).map(|s| s.2);
+        // « SELECT » et « FROM » en mots-clés SQL, « clients » reste une chaîne.
+        assert_eq!(at(1, 8), Some(Highlight::SqlKeyword));
+        assert_eq!(at(1, 18), Some(Highlight::SqlKeyword));
+        assert_eq!(at(1, 24), Some(Highlight::SqlString));
+        // Variable interpolée : en entier, dans les deux chaînes.
+        let line2 = "$s = \"bonjour $name\";";
+        let dollar = line2.rfind('$').unwrap();
+        assert_eq!(at(2, dollar), Some(Highlight::PhpVariable));
+        assert_eq!(at(2, dollar + 3), Some(Highlight::PhpVariable));
+        // Une chaîne qui n'est pas une requête : pas de SQL.
+        assert_eq!(at(2, 9), Some(Highlight::String));
+        // Littéral et paramètre dans la requête : leurs propres couleurs.
+        let l1 = "$sql = \"SELECT id FROM clients WHERE name = '$name'\";";
+        assert_eq!(at(1, l1.find("= '").unwrap() + 2), Some(Highlight::SqlLiteral));
+        assert_eq!(at(1, l1.find("$name").unwrap() + 1), Some(Highlight::PhpVariable));
+        // Les requêtes du fichier, et leurs interpolations à masquer.
+        let found = d.sql_strings();
+        assert_eq!(found.len(), 1);
+        let src = d.rope.to_string();
+        assert_eq!(&src[found[0].content.clone()], "SELECT id FROM clients WHERE name = '$name'");
+        assert_eq!(found[0].holes.iter().map(|h| &src[h.clone()]).collect::<Vec<_>>(), vec!["$name"]);
+        assert!(found[0].partial);
+        // Heredoc : COUNT() est une fonction, :id un paramètre.
+        let d = doc("<?php\n$q = <<<SQL\n    SELECT COUNT(*) FROM t\n    WHERE id = :id\nSQL;\n");
+        let hl = d.highlight_lines(0..d.len_lines());
+        let at = |line: usize, col: usize| hl[line].iter().find(|(a, b, _)| *a <= col && col < *b).map(|s| s.2);
+        assert_eq!(at(2, 4), Some(Highlight::SqlKeyword));
+        assert_eq!(at(2, 11), Some(Highlight::SqlFunction));
+        assert_eq!(at(3, 15), Some(Highlight::SqlParam));
+        let found = d.sql_strings();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(d.rope.to_string()[found[0].content.clone()].trim().starts_with("SELECT COUNT(*)"));
+        assert!(!found[0].partial);
+        // Concaténée : partielle.
+        let d = doc("<?php\n$q = \"SELECT * FROM t WHERE \" . $cond;\n$q .= \" AND x = 1\";\n");
+        let found = d.sql_strings();
+        assert!(found.iter().all(|f| f.partial), "{found:?}");
+    }
+}
+
+#[cfg(test)]
+mod reindent_real {
+    /// `TENET_REINDENT=a.php:b.js cargo test -p tenet-core reindent_real -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn reindent_real_files() {
+        let Ok(paths) = std::env::var("TENET_REINDENT") else { return };
+        for p in paths.split(':') {
+            let src = std::fs::read_to_string(p).unwrap();
+            let mut d = super::Document::new(&src, crate::Language::from_path(std::path::Path::new(p)));
+            let n = d.reindent(false);
+            let after = d.rope.to_string();
+            let changed: Vec<(usize, &str, &str)> = src.lines().zip(after.lines()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (a, b))| (i + 1, a, b)).take(6).collect();
+            println!("{p}: {n:?} lignes changées sur {}", src.lines().count());
+            for (i, a, b) in changed {
+                println!("  {i}: {a:?}\n   → {b:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    #[test]
+    fn reload_replaces_only_the_changed_middle() {
+        let mut d = Document::new("un\ndeux\ntrois\n", Language::Plain);
+        let end = d.rope.len_chars();
+        d.set_cursor(end, false);
+        assert!(d.reload_from("un\nDEUX!\ntrois\n"));
+        assert_eq!(d.rope.to_string(), "un\nDEUX!\ntrois\n");
+        assert!(!d.is_dirty());
+        assert!(!d.reload_from("un\nDEUX!\ntrois\n"));
+    }
+}

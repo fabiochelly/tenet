@@ -1,0 +1,245 @@
+//! Réglages : un seul fichier JSON, ~/.config/tenet/settings.json, créé avec les valeurs par
+//! défaut au premier lancement. Une clé absente prend sa valeur par défaut. Le fichier s'ouvre
+//! dans un onglet (Outils › Réglages) et s'applique dès qu'il est enregistré.
+
+use crate::i18n::tr;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Langue de l'interface : « auto » (celle du système), « fr », « en » ou « es ».
+    pub language: String,
+    /// Police de code (famille fontconfig) ; à défaut, la première de MonoLisa, JetBrains Mono…
+    pub code_font: Option<String>,
+    /// Taille de la police de code, en points (Ctrl-molette la change le temps de la session).
+    pub code_font_size: f32,
+    /// Taille de la police de l'interface, en points.
+    pub ui_font_size: f32,
+    /// Hauteur de ligne de l'éditeur, en multiple de la taille de police.
+    pub line_height: f32,
+    /// Fine ligne entre les méthodes, comme IntelliJ.
+    pub method_separators: bool,
+    /// Défilement amorti (molette, touches, sauts) ; le pavé tactile reste direct.
+    pub smooth_scroll: bool,
+    /// Lignes par cran de molette.
+    pub wheel_lines: f32,
+    /// Pavé tactile : multiplicateur de vitesse, et élan au lâcher.
+    pub trackpad_speed: f32,
+    pub trackpad_inertia: bool,
+    /// Aide aux paramètres pendant la saisie d'un appel, et documentation au survol.
+    pub parameter_hints: bool,
+    pub hover_docs: bool,
+    /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre.
+    pub surround_selection: bool,
+    /// Durées de frappe et d'image dans la barre d'état (diagnostic).
+    pub show_frame_time: bool,
+    /// Noms des paramètres devant les valeurs littérales des appels.
+    pub inlay_hints: bool,
+    /// Pastilles sur les occurrences du nom sous le curseur.
+    pub highlight_usages: bool,
+    /// Variables inutilisées et code mort atténués, variables réaffectées soulignées.
+    pub semantic_marks: bool,
+    /// Requêtes SQL écrites sur plusieurs lignes : trait lumineux à leur gauche et étiquette
+    /// « SQL » (avec la base qui les valide).
+    pub sql_marker: bool,
+    /// Inspections de tenet (PHP) : appels, noms inconnus, erreurs fatales, fautes de frappe.
+    pub inspections: bool,
+    /// Inspections désactivées partout, par code (« possibly-null-array-access »…). Pour un
+    /// fichier, une fonction ou une ligne : un commentaire `@noinspection code` (Alt-Entrée).
+    pub disabled_inspections: Vec<String>,
+    /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
+    /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
+    /// lignes au plus, pause de frappe avant la demande.
+    pub ai_completion: bool,
+    pub ai_server: String,
+    pub ai_model: String,
+    pub ai_max_lines: usize,
+    pub ai_delay_ms: u64,
+    /// Modèle « instruct » (.gguf) qui écrit les messages de commit. Vide : le plus petit
+    /// fichier dont le nom contient « instruct » dans ~/.local/share/tenet/models, sinon le
+    /// modèle de l'autocomplétion (plus sommaire).
+    pub commit_model: String,
+    /// Tableurs (.csv, .tsv, .xlsx…) : programme qui les ouvre, dans sa propre fenêtre
+    /// (« csvfab » : cherché dans le PATH puis à côté de tenet). Vide : ouverts comme texte.
+    pub spreadsheet_app: String,
+    /// Met en valeur la méthode où se trouve le curseur.
+    pub highlight_current_method: bool,
+    /// Fond de la méthode mise en valeur : « glass » (carte vitrée), « raised » (carte pleine un rien plus claire), « dark », « tint », « none ».
+    pub method_background: String,
+    /// Cadre arrondi de la méthode mise en valeur : « thin » (trait fin), « dotted », « none ».
+    pub method_border: String,
+    /// Ctrl-Maj-N et Ctrl-Maj-F cherchent aussi dans les fichiers ignorés par git.
+    pub search_ignored: bool,
+    /// Dossiers jamais parcourus par la recherche ni l'index (motifs fd / rg).
+    pub search_exclude: Vec<String>,
+    /// Analyseurs actifs : mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Les erreurs de syntaxe (tous langages)
+    /// sont toujours signalées.
+    pub linters: Vec<String>,
+    /// Serveurs de langage, par famille (« php », « typescript », « python », « rust ») : la
+    /// commande à lancer, ou [] pour n'en utiliser aucun. Absent : le premier trouvé.
+    pub lsp: BTreeMap<String, Vec<String>>,
+    /// Mémoire donnée à PHPStan.
+    pub phpstan_memory: String,
+    /// Chemins des outils, quand ils ne sont ni dans le PATH ni dans les dossiers habituels
+    /// (vendor/bin, node_modules/.bin, Mason, Zed). Ex. : { "phpstan": "/opt/phpstan.phar" }.
+    pub tools: BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "auto".into(),
+            code_font: None,
+            code_font_size: 15.0,
+            ui_font_size: 14.0,
+            line_height: 1.55,
+            method_separators: true,
+            smooth_scroll: true,
+            wheel_lines: 5.0,
+            trackpad_speed: 2.5,
+            trackpad_inertia: true,
+            parameter_hints: true,
+            hover_docs: true,
+            surround_selection: true,
+            show_frame_time: false,
+            inlay_hints: true,
+            highlight_usages: true,
+            semantic_marks: true,
+            sql_marker: true,
+            inspections: true,
+            disabled_inspections: Vec::new(),
+            ai_completion: true,
+            ai_server: String::new(),
+            ai_model: String::new(),
+            commit_model: String::new(),
+            spreadsheet_app: "csvfab".into(),
+            ai_max_lines: 15,
+            ai_delay_ms: 150,
+            highlight_current_method: true,
+            method_background: "glass".into(),
+            method_border: "thin".into(),
+            search_ignored: true,
+            search_exclude: vec![".git".into(), "node_modules".into(), ".venv".into(), "__pycache__".into(), ".idea".into(), "target".into(), ".tenet".into()],
+            linters: vec!["mago".into(), "phpstan".into(), "ruff".into(), "ty".into(), "oxlint".into()],
+            lsp: BTreeMap::new(),
+            phpstan_memory: "2G".into(),
+            tools: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn path() -> Option<PathBuf> {
+    let base = crate::platform::config_dir()?;
+    Some(base.join("tenet").join("settings.json"))
+}
+
+impl Settings {
+    /// Lit le fichier ; s'il n'existe pas, l'écrit avec les valeurs par défaut. Une erreur de
+    /// syntaxe est renvoyée avec les réglages par défaut, pour être affichée.
+    pub fn load() -> (Self, Option<String>) {
+        let Some(path) = path() else {
+            return (Self::default(), None);
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(s) => (s, None),
+                Err(e) => (Self::default(), Some(tr!("Réglages illisibles ({}), valeurs par défaut : {}", path.display(), e))),
+            },
+            Err(_) => {
+                let s = Self::default();
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(&path, serde_json::to_string_pretty(&s).unwrap_or_default() + "\n");
+                (s, None)
+            }
+        }
+    }
+
+    pub fn linter(&self, name: &str) -> bool {
+        self.linters.iter().any(|l| l == name)
+    }
+}
+
+/// État de l'application (pas des réglages) : projets récents, dans ~/.local/state/tenet.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub recent_projects: Vec<PathBuf>,
+    /// Session de chaque projet : retrouvée à la réouverture.
+    pub sessions: std::collections::BTreeMap<PathBuf, ProjectSession>,
+    /// Comparaison : blocs encadrés reliés par un trait (Araxis Merge) au lieu de rubans.
+    pub diff_framed: bool,
+}
+
+/// Ce qu'on retrouve en rouvrant un projet : onglets (curseur, défilement, replis), onglet
+/// actif, dossiers dépliés, panneaux et leurs tailles, fichiers récents.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProjectSession {
+    pub files: Vec<FileSession>,
+    pub active: Option<PathBuf>,
+    pub expanded: Vec<PathBuf>,
+    pub show_tree: bool,
+    pub tree_width: f32,
+    pub show_problems: bool,
+    pub problems_height: f32,
+    pub recent_files: Vec<PathBuf>,
+    /// Signets : fichier, ligne, texte de la ligne (pour la retrouver si elle a bougé).
+    pub bookmarks: Vec<(PathBuf, usize, String)>,
+    /// Dossiers exclus : absents du Ctrl-clic et de la recherche dans le projet.
+    pub excluded: Vec<PathBuf>,
+    /// La base qui valide les requêtes SQL : (connexion biodb, base).
+    #[serde(default)]
+    pub sql_db: Option<(String, String)>,
+}
+
+impl Default for ProjectSession {
+    fn default() -> Self {
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), excluded: Vec::new(), sql_db: None }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FileSession {
+    pub path: PathBuf,
+    pub cursor: usize,
+    pub scroll: f32,
+    /// Premières lignes des régions repliées.
+    pub folds: Vec<usize>,
+}
+
+fn state_path() -> Option<PathBuf> {
+    let base = crate::platform::state_dir()?;
+    Some(base.join("tenet").join("state.json"))
+}
+
+impl State {
+    pub fn load() -> Self {
+        state_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Some(p) = state_path() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, serde_json::to_string_pretty(self).unwrap_or_default());
+        }
+    }
+
+    pub fn touch_project(&mut self, root: &std::path::Path) {
+        self.recent_projects.retain(|p| p != root);
+        self.recent_projects.insert(0, root.to_path_buf());
+        self.recent_projects.truncate(20);
+        // Les sessions des projets oubliés partent avec eux.
+        let keep = self.recent_projects.clone();
+        self.sessions.retain(|p, _| keep.contains(p));
+        self.save();
+    }
+}
