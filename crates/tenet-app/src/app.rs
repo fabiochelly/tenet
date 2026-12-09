@@ -75,6 +75,26 @@ fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
     slot
 }
 
+/// Lit et analyse des fichiers en parallèle (une analyse complète par fichier : des dizaines
+/// de ms pour un gros fichier PHP). Les fichiers illisibles sont absents du résultat.
+fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(paths.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = Mutex::new(HashMap::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some(p) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    if let Ok(d) = Document::open(p) {
+                        out.lock().unwrap().insert(p.clone(), d);
+                    }
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap_or_default()
+}
+
 /// Vérification SQL en cours : (fichier, version, génération du catalogue, résultat).
 type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
@@ -662,6 +682,9 @@ pub struct App {
     started: bool,
     frame_us: u64,
     test_search_done: bool,
+    /// Documents déjà lus et analysés (en parallèle, au rétablissement de la session), que
+    /// `open` prend au lieu de relire le fichier.
+    preloaded: HashMap<PathBuf, Document>,
     ime_composing: bool,
     modifiers: Modifiers,
 }
@@ -755,6 +778,7 @@ impl App {
             started: false,
             frame_us: 0,
             test_search_done: false,
+            preloaded: HashMap::new(),
             ime_composing: false,
             modifiers: Modifiers::NONE,
         };
@@ -802,7 +826,7 @@ impl App {
         self.open_as_text = false;
         let index = match existing {
             Some(i) => i,
-            None => match crate::prof::time("Document::open", || Document::open(&path)) {
+            None => match self.preloaded.remove(&path).map_or_else(|| crate::prof::time("Document::open", || Document::open(&path)), Ok) {
                 Ok(doc) => {
                     let text = doc.rope.to_string();
                     let lang = doc.language;
@@ -1342,6 +1366,10 @@ impl App {
                 self.tree.expanded.insert(d);
             }
         }
+        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre.
+        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| p.is_file()).collect();
+        self.preloaded = crate::prof::time("session : lecture et analyse", || preload(&paths));
+        crate::docpop::warm(self.preloaded.values().map(|d| d.language).collect());
         // Sans analyse : seul l'onglet affiché sera analysé (et les autres en y arrivant).
         self.quiet_open = true;
         for f in &sess.files {
@@ -1362,6 +1390,7 @@ impl App {
             }
         }
         self.quiet_open = false;
+        self.preloaded.clear();
         if let Some(a) = &sess.active
             && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(a)))
         {
