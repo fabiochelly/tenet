@@ -782,6 +782,83 @@ const TABLE: &[(&str, &str, &str)] = &[
         "Ctrl-Shift-N: file   ·   Ctrl-N: symbol   ·   Ctrl-Shift-F: find in project   ·   Ctrl-Shift-O: project   ·   Ctrl-P: commands",
         "Ctrl-Mayús-N: archivo   ·   Ctrl-N: símbolo   ·   Ctrl-Mayús-F: buscar en el proyecto   ·   Ctrl-Mayús-O: proyecto   ·   Ctrl-P: comandos",
     ),
+    // Refactoriser
+    ("Refactoriser", "Refactor", "Refactorizar"),
+    ("Extraire une variable…", "Extract variable…", "Extraer variable…"),
+    ("Extraire une constante…", "Extract constant…", "Extraer constante…"),
+    ("Extraire une méthode…", "Extract method…", "Extraer método…"),
+    ("Intégrer la variable", "Inline variable", "Integrar la variable"),
+    ("Changer la signature…", "Change signature…", "Cambiar la firma…"),
+    ("Déplacer la classe dans son fichier…", "Move class to its own file…", "Mover la clase a su propio archivo…"),
+    ("Le fichier a changé entre-temps : recommencez", "The file changed in the meantime: try again", "El archivo cambió mientras tanto: vuelva a intentarlo"),
+    ("Refactorisations : PHP, JavaScript, TypeScript et Python", "Refactorings: PHP, JavaScript, TypeScript and Python", "Refactorizaciones: PHP, JavaScript, TypeScript y Python"),
+    ("Aucune expression à extraire ici", "No expression to extract here", "No hay ninguna expresión que extraer aquí"),
+    ("Placez le curseur sur un littéral (chaîne, nombre)", "Put the caret on a literal (string, number)", "Coloque el cursor sobre un literal (cadena, número)"),
+    ("Sélectionnez les instructions à extraire", "Select the statements to extract", "Seleccione las instrucciones que extraer"),
+    ("Variable intégrée ({} usage(s))", "Variable inlined ({} usage(s))", "Variable integrada ({} uso(s))"),
+    ("Déplacer une classe : PHP seulement", "Move class: PHP only", "Mover una clase: solo PHP"),
+    ("Placez le curseur dans une classe", "Put the caret inside a class", "Coloque el cursor dentro de una clase"),
+    ("La classe est déjà seule dans son fichier", "The class is already alone in its file", "La clase ya está sola en su archivo"),
+    ("{} déclarations de « {} » : la première est modifiée", "{} declarations of “{}”: the first one is changed", "{} declaraciones de «{}»: se modifica la primera"),
+    ("Placez le curseur dans une fonction ou sur un appel", "Put the caret inside a function or on a call", "Coloque el cursor dentro de una función o sobre una llamada"),
+    ("Un paramètre ajouté sans valeur par défaut demande une valeur pour les appels", "An added parameter without a default value needs a value for the calls", "Un parámetro añadido sin valor por defecto necesita un valor para las llamadas"),
+    ("Signature de « {} » changée : {} appel(s) dans {} fichier(s)", "Signature of “{}” changed: {} call(s) in {} file(s)", "Firma de «{}» cambiada: {} llamada(s) en {} archivo(s)"),
+    (" ; {} appel(s) laissé(s) tels quels (arguments dépliés)", "; {} call(s) left unchanged (unpacked arguments)", "; {} llamada(s) sin cambios (argumentos desempaquetados)"),
+    (" ; fichiers modifiés entre-temps, non changés : {}", "; files modified in the meantime, not changed: {}", "; archivos modificados mientras tanto, sin cambios: {}"),
+    ("Choisissez un autre fichier", "Choose another file", "Elija otro archivo"),
+    ("Impossible d'écrire {}", "Cannot write {}", "No se puede escribir {}"),
+    ("Classe « {} » déplacée dans {} (le fichier d'origine reste à enregistrer)", "Class “{}” moved to {} (the original file still has to be saved)", "Clase «{}» movida a {} (falta guardar el archivo de origen)"),
+    ("Expression à extraire", "Expression to extract", "Expresión que extraer"),
+    ("Nom", "Name", "Nombre"),
+    ("Remplacer les {} occurrences (Alt-A)", "Replace all {} occurrences (Alt-A)", "Reemplazar las {} apariciones (Alt-A)"),
+    ("Entrée : extraire — Échap : annuler", "Enter: extract — Esc: cancel", "Intro: extraer — Esc: cancelar"),
+    ("Recherche des appels de « {} » dans le projet…", "Looking for calls of “{}” in the project…", "Buscando las llamadas de «{}» en el proyecto…"),
+    ("Déplacer la classe « {} » vers le fichier", "Move class “{}” to the file", "Mover la clase «{}» al archivo"),
+    ("Chemin dans le projet", "Path in the project", "Ruta en el proyecto"),
+    ("Le fichier existe : la classe sera ajoutée à la fin", "The file exists: the class will be appended", "El archivo existe: la clase se añadirá al final"),
+    ("Entrée : déplacer — Échap : annuler", "Enter: move — Esc: cancel", "Intro: mover — Esc: cancelar"),
+    ("Recherche des require/include de « {} »…", "Looking for require/include of “{}”…", "Buscando los require/include de «{}»…"),
+    ("Aucun require/include de « {} » : rien à vérifier", "No require/include of “{}”: nothing to check", "Ningún require/include de «{}»: nada que comprobar"),
+    ("{} require/include de « {} » à vérifier (non modifiés) :", "{} require/include of “{}” to check (not changed):", "{} require/include de «{}» que comprobar (sin cambios):"),
+    ("Échap : fermer", "Esc: close", "Esc: cerrar"),
+    ("Changer la signature de « {} »", "Change signature of “{}”", "Cambiar la firma de «{}»"),
+    ("Paramètres (déclaration ; valeur passée aux appels existants pour un paramètre ajouté)", "Parameters (declaration; value passed by existing calls for an added parameter)", "Parámetros (declaración; valor pasado por las llamadas existentes para un parámetro añadido)"),
+    ("valeur aux appels", "value at calls", "valor en las llamadas"),
+    ("Retirer", "Remove", "Quitar"),
+    ("+ Ajouter un paramètre", "+ Add parameter", "+ Añadir parámetro"),
+    ("Ctrl-Entrée : appliquer à la déclaration et aux appels du projet — Échap : annuler", "Ctrl-Enter: apply to the declaration and the calls in the project — Esc: cancel", "Ctrl-Intro: aplicar a la declaración y a las llamadas del proyecto — Esc: cancelar"),
+    // Refactoriser : refus (tenet-core)
+    ("Langage non pris en charge", "Language not supported", "Lenguaje no compatible"),
+    ("Nom invalide", "Invalid name", "Nombre no válido"),
+    ("Sélectionnez une expression", "Select an expression", "Seleccione una expresión"),
+    ("Pas d'instruction où déclarer la variable", "No statement to declare the variable before", "No hay instrucción donde declarar la variable"),
+    ("L'expression est dans une fonction fléchée", "The expression is inside an arrow function", "La expresión está dentro de una función flecha"),
+    ("L'expression est dans une condition de boucle", "The expression is in a loop condition", "La expresión está en una condición de bucle"),
+    ("L'expression est dans un elseif", "The expression is in an elseif", "La expresión está en un elseif"),
+    ("Ajoutez des accolades au if d'abord", "Add braces to the if first", "Añada primero llaves al if"),
+    ("L'expression est dans une compréhension", "The expression is inside a comprehension", "La expresión está dentro de una comprensión"),
+    ("Sélectionnez un littéral (chaîne, nombre)", "Select a literal (string, number)", "Seleccione un literal (cadena, número)"),
+    ("Classe sans corps", "Class without a body", "Clase sin cuerpo"),
+    ("Placez le curseur sur une variable", "Put the caret on a variable", "Coloque el cursor sobre una variable"),
+    ("La variable n'est jamais affectée ici", "The variable is never assigned here", "La variable nunca se asigna aquí"),
+    ("La variable est affectée plusieurs fois", "The variable is assigned more than once", "La variable se asigna varias veces"),
+    ("La variable n'est pas affectée par « = »", "The variable is not assigned with “=”", "La variable no se asigna con «=»"),
+    ("L'affectation n'est pas une instruction", "The assignment is not a statement", "La asignación no es una instrucción"),
+    ("Affectation incomplète", "Incomplete assignment", "Asignación incompleta"),
+    ("La variable n'est pas déclarée avec une valeur", "The variable is not declared with a value", "La variable no se declara con un valor"),
+    ("Plusieurs variables dans la déclaration", "Several variables in the declaration", "Varias variables en la declaración"),
+    ("Affectation en chaîne", "Chained assignment", "Asignación encadenada"),
+    ("La variable est lue avant son affectation", "The variable is read before its assignment", "La variable se lee antes de su asignación"),
+    ("La variable est capturée par une closure", "The variable is captured by a closure", "La variable es capturada por un closure"),
+    ("La variable est utilisée dans une chaîne", "The variable is used inside a string", "La variable se usa dentro de una cadena"),
+    ("Sélectionnez des instructions entières ou une expression", "Select whole statements or an expression", "Seleccione instrucciones completas o una expresión"),
+    ("La sélection contient un return, un break ou un continue", "The selection contains a return, a break or a continue", "La selección contiene un return, un break o un continue"),
+    ("Pas d'endroit où placer la fonction", "No place to put the function", "No hay dónde colocar la función"),
+    ("Les variables rendues sont déclarées pour certaines avant la sélection, pour d'autres dedans", "Some returned variables are declared before the selection, others inside it", "Algunas variables devueltas se declaran antes de la selección y otras dentro"),
+    ("Une variable de l'expression change avant un usage", "A variable of the expression changes before a usage", "Una variable de la expresión cambia antes de un uso"),
+    ("La variable est passée à isset(), unset() ou par référence", "The variable is passed to isset(), unset() or by reference", "La variable se pasa a isset(), unset() o por referencia"),
+    ("L'instruction n'est pas seule sur sa ligne", "The statement is not alone on its line", "La instrucción no está sola en su línea"),
+    ("La variable est modifiée après son affectation", "The variable is modified after its assignment", "La variable se modifica después de su asignación"),
     // Diff
     ("Reprendre ce bloc à droite (annule la modification)", "Take this block to the right (reverts the change)", "Recuperar este bloque a la derecha (deshace el cambio)"),
     ("Aucune différence", "No differences", "Sin diferencias"),
@@ -812,11 +889,14 @@ mod tests {
     fn every_text_is_translated() {
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("app/refactor.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         keys.extend(crate::commands::ENTRIES.iter().map(|e| e.fr.to_string()));
         keys.extend(crate::commands::MENUS.iter().map(|m| m.0.to_string()));
+        // Les refus des refactorisations (tenet-core), affichés par `t`.
+        let refusals = regex::Regex::new(r#""([A-ZÉÈÀ][^"]* [^"]*)""#).unwrap();
+        keys.extend(refusals.captures_iter(include_str!("../../tenet-core/src/refactor.rs")).map(|c| c[1].to_string()));
         let missing: Vec<&String> = keys.iter().filter(|k| !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "sans traduction : {missing:#?}");
         assert_eq!(table().len(), TABLE.len(), "entrée en double dans la table");

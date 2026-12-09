@@ -14,6 +14,7 @@ pub mod outline;
 pub mod phpcheck;
 pub mod selection;
 pub mod intentions;
+pub mod refactor;
 pub mod signature;
 pub mod strmanip;
 pub mod simple;
