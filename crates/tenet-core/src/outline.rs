@@ -106,11 +106,37 @@ fn item(def: Node, name: Node, mut kind: ItemKind, ancestors: &[Node], rope: &Ro
 }
 
 pub fn outline(syntax: &Syntax, rope: &Rope) -> Vec<OutlineItem> {
+    outline_reusing(syntax, rope, &mut None)
+}
+
+/// Ce que le parcours précédent a appris : les sous-arbres (par identifiant de nœud) qui ne
+/// contenaient aucune déclaration, et l'arbre auquel ils appartiennent.
+///
+/// Après une modification, Tree-sitter réutilise tels quels les sous-arbres intacts, avec le
+/// même identifiant : un sous-arbre déjà vu vide l'est encore et n'est pas reparcouru (le
+/// corps des méthodes non touchées). L'ancien arbre est gardé : tant qu'il vit, ses
+/// identifiants (des adresses) ne peuvent pas être repris par de nouveaux nœuds.
+pub struct Reuse {
+    _tree: Tree,
+    empty: std::collections::HashSet<usize>,
+}
+
+/// Taille (en nœuds) à partir de laquelle un sous-arbre vide est retenu.
+const REUSE_MIN_NODES: usize = 48;
+
+/// Comme `outline`, en reprenant le travail du parcours précédent (`reuse`, mis à jour).
+pub fn outline_reusing(syntax: &Syntax, rope: &Rope, reuse: &mut Option<Reuse>) -> Vec<OutlineItem> {
     let (Some(query), Some(tree)) = (&syntax.config.outline, syntax.tree()) else {
+        *reuse = None;
         return Vec::new();
     };
     let mut items = match simple_patterns(syntax.language) {
-        Some(patterns) => outline_walk(tree, patterns, rope),
+        Some(patterns) => {
+            let mut empty = std::collections::HashSet::new();
+            let items = outline_walk(tree, patterns, rope, reuse.as_ref().map(|r| &r.empty), &mut empty);
+            *reuse = Some(Reuse { _tree: tree.clone(), empty });
+            items
+        }
         None => outline_query(query, tree, rope),
     };
     items.sort_by_key(|i| i.line);
@@ -119,10 +145,15 @@ pub fn outline(syntax: &Syntax, rope: &Rope) -> Vec<OutlineItem> {
 }
 
 /// La structure par un parcours de l'arbre (équivalent de la requête pour `patterns`).
-fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope) -> Vec<OutlineItem> {
+/// `skip` : sous-arbres connus pour ne rien contenir (voir `Reuse`) ; `empty` reçoit ceux de
+/// ce parcours.
+fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, skip: Option<&std::collections::HashSet<usize>>, empty: &mut std::collections::HashSet<usize>) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     let mut cursor = tree.walk();
     let mut ancestors: Vec<Node> = Vec::new();
+    // Nombre d'éléments trouvés à l'entrée de chaque ancêtre : sans nouveaux à la sortie, son
+    // sous-arbre est vide.
+    let mut found_before: Vec<usize> = Vec::new();
     // Le motif de chaque genre de nœud (par numéro), trouvé à sa première rencontre : on évite
     // de comparer des chaînes sur chacun des dizaines de milliers de nœuds.
     let mut by_kind: Vec<Option<Option<usize>>> = vec![None; tree.language().node_kind_count() + 1];
@@ -142,8 +173,11 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope) -
         {
             items.push(item(node, name, kind, &ancestors, rope));
         }
-        if cursor.goto_first_child() {
+        if skip.is_some_and(|s| s.contains(&node.id())) {
+            empty.insert(node.id());
+        } else if cursor.goto_first_child() {
             ancestors.push(node);
+            found_before.push(items.len());
             continue;
         }
         loop {
@@ -153,7 +187,12 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope) -
             if !cursor.goto_parent() {
                 return items;
             }
-            ancestors.pop();
+            if let (Some(n), Some(before)) = (ancestors.pop(), found_before.pop())
+                && items.len() == before
+                && n.descendant_count() >= REUSE_MIN_NODES
+            {
+                empty.insert(n.id());
+            }
         }
     }
 }
@@ -204,7 +243,7 @@ mod tests {
             v.dedup_by(|a, b| a.line == b.line && a.name == b.name);
             v.into_iter().map(|i| (i.kind, i.name, i.line, i.top_line, i.end_line, i.depth)).collect::<Vec<_>>()
         };
-        let fast = key(outline_walk(tree, simple_patterns(lang).unwrap(), &rope));
+        let fast = key(outline_walk(tree, simple_patterns(lang).unwrap(), &rope, None, &mut Default::default()));
         let slow = key(outline_query(query, tree, &rope));
         assert_eq!(fast, slow, "{lang:?}");
         fast.len()
