@@ -2,7 +2,9 @@
 //! à la navigation de méthode en méthode et, plus tard, à la vue structure.
 
 use ropey::Rope;
-use tree_sitter::{Node, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, QueryCursor, StreamingIterator, Tree};
+
+use crate::Language;
 
 use crate::syntax::{RopeText, Syntax};
 
@@ -27,9 +29,10 @@ pub struct OutlineItem {
 }
 
 /// Remonte au-dessus des décorateurs (Python) et des commentaires collés à l'élément.
-fn top_of(node: Node) -> usize {
+/// `parent` : celui de `node` (connu du parcours : `Node::parent` repart de la racine).
+fn top_of(node: Node, parent: Option<Node>) -> usize {
     let mut node = node;
-    if let Some(parent) = node.parent()
+    if let Some(parent) = parent
         && parent.kind() == "decorated_definition"
     {
         node = parent;
@@ -53,10 +56,110 @@ fn end_of(node: Node) -> usize {
     if end.column == 0 && end.row > node.start_position().row { end.row - 1 } else { end.row }
 }
 
+/// Les déclarations que cherche la requête de structure d'un langage, quand elle n'a que des
+/// motifs simples `(genre name: (genre_du_nom) @name) @capture` : (genre, genre du nom, sorte).
+/// Un parcours de l'arbre les trouve plusieurs fois plus vite que la requête (la structure
+/// est recalculée à chaque modification).
+fn simple_patterns(lang: Language) -> Option<&'static [(&'static str, &'static str, ItemKind)]> {
+    use ItemKind::*;
+    Some(match lang {
+        Language::Php => &[
+            ("class_declaration", "name", Class),
+            ("interface_declaration", "name", Class),
+            ("trait_declaration", "name", Class),
+            ("enum_declaration", "name", Class),
+            ("method_declaration", "name", Method),
+            ("function_definition", "name", Function),
+        ],
+        Language::Python => &[("class_definition", "identifier", Class), ("function_definition", "identifier", Function)],
+        Language::JavaScript => &[
+            ("class_declaration", "identifier", Class),
+            ("method_definition", "property_identifier", Method),
+            ("function_declaration", "identifier", Function),
+            ("generator_function_declaration", "identifier", Function),
+        ],
+        Language::TypeScript | Language::Tsx => &[
+            ("class_declaration", "type_identifier", Class),
+            ("interface_declaration", "type_identifier", Class),
+            ("method_definition", "property_identifier", Method),
+            ("function_declaration", "identifier", Function),
+        ],
+        _ => return None,
+    })
+}
+
+/// Un élément de la structure : `ancestors`, du plus haut au parent de `def`.
+fn item(def: Node, name: Node, mut kind: ItemKind, ancestors: &[Node], rope: &Rope) -> OutlineItem {
+    // Une fonction Python dans une classe est une méthode.
+    let mut depth = 0;
+    for p in ancestors.iter().rev() {
+        if matches!(p.kind(), "class_definition" | "class_declaration" | "class_body" | "declaration_list") {
+            depth += 1;
+            if kind == ItemKind::Function && p.kind() == "class_definition" {
+                kind = ItemKind::Method;
+            }
+        }
+    }
+    let r = name.byte_range();
+    let text = rope.byte_slice(r.start..r.end.min(rope.len_bytes())).to_string();
+    OutlineItem { kind, name: text, line: name.start_position().row, top_line: top_of(def, ancestors.last().copied()), end_line: end_of(def), depth: depth.min(8) }
+}
+
 pub fn outline(syntax: &Syntax, rope: &Rope) -> Vec<OutlineItem> {
     let (Some(query), Some(tree)) = (&syntax.config.outline, syntax.tree()) else {
         return Vec::new();
     };
+    let mut items = match simple_patterns(syntax.language) {
+        Some(patterns) => outline_walk(tree, patterns, rope),
+        None => outline_query(query, tree, rope),
+    };
+    items.sort_by_key(|i| i.line);
+    items.dedup_by(|a, b| a.line == b.line && a.name == b.name);
+    items
+}
+
+/// La structure par un parcours de l'arbre (équivalent de la requête pour `patterns`).
+fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope) -> Vec<OutlineItem> {
+    let mut items = Vec::new();
+    let mut cursor = tree.walk();
+    let mut ancestors: Vec<Node> = Vec::new();
+    // Le motif de chaque genre de nœud (par numéro), trouvé à sa première rencontre : on évite
+    // de comparer des chaînes sur chacun des dizaines de milliers de nœuds.
+    let mut by_kind: Vec<Option<Option<usize>>> = vec![None; tree.language().node_kind_count() + 1];
+    loop {
+        let node = cursor.node();
+        let find = || patterns.iter().position(|p| p.0 == node.kind());
+        let pattern = if !node.is_named() {
+            None
+        } else {
+            match by_kind.get_mut(node.kind_id() as usize) {
+                Some(slot) => *slot.get_or_insert_with(find),
+                None => find(),
+            }
+        };
+        if let Some(&(_, name_kind, kind)) = pattern.map(|i| &patterns[i])
+            && let Some(name) = node.child_by_field_name("name").filter(|n| n.is_named() && n.kind() == name_kind)
+        {
+            items.push(item(node, name, kind, &ancestors, rope));
+        }
+        if cursor.goto_first_child() {
+            ancestors.push(node);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return items;
+            }
+            ancestors.pop();
+        }
+    }
+}
+
+/// La structure par la requête du langage.
+fn outline_query(query: &tree_sitter::Query, tree: &Tree, rope: &Rope) -> Vec<OutlineItem> {
     let names = query.capture_names();
     let mut items = Vec::new();
     let mut cursor = QueryCursor::new();
@@ -72,26 +175,61 @@ pub fn outline(syntax: &Syntax, rope: &Rope) -> Vec<OutlineItem> {
                 _ => {}
             }
         }
-        let (Some(def), Some(name), Some(mut kind)) = (def, name, kind) else {
+        let (Some(def), Some(name), Some(kind)) = (def, name, kind) else {
             continue;
         };
-        // Une fonction Python dans une classe est une méthode.
-        let mut depth = 0;
+        let mut ancestors = Vec::new();
         let mut up = def.parent();
         while let Some(p) = up {
-            if matches!(p.kind(), "class_definition" | "class_declaration" | "class_body" | "declaration_list") {
-                depth += 1;
-                if kind == ItemKind::Function && p.kind() == "class_definition" {
-                    kind = ItemKind::Method;
-                }
-            }
+            ancestors.push(p);
             up = p.parent();
         }
-        let r = name.byte_range();
-        let text = rope.byte_slice(r.start..r.end.min(rope.len_bytes())).to_string();
-        items.push(OutlineItem { kind, name: text, line: name.start_position().row, top_line: top_of(def), end_line: end_of(def), depth: depth.min(8) });
+        ancestors.reverse();
+        items.push(item(def, name, kind, &ancestors, rope));
     }
-    items.sort_by_key(|i| i.line);
-    items.dedup_by(|a, b| a.line == b.line && a.name == b.name);
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Le parcours donne exactement ce que donne la requête.
+    fn same(lang: Language, src: &str) -> usize {
+        let rope = Rope::from_str(src);
+        let syntax = Syntax::new(lang, &rope).unwrap();
+        let (query, tree) = (syntax.config.outline.as_ref().unwrap(), syntax.tree().unwrap());
+        let key = |mut v: Vec<OutlineItem>| {
+            v.sort_by_key(|i| i.line);
+            v.dedup_by(|a, b| a.line == b.line && a.name == b.name);
+            v.into_iter().map(|i| (i.kind, i.name, i.line, i.top_line, i.end_line, i.depth)).collect::<Vec<_>>()
+        };
+        let fast = key(outline_walk(tree, simple_patterns(lang).unwrap(), &rope));
+        let slow = key(outline_query(query, tree, &rope));
+        assert_eq!(fast, slow, "{lang:?}");
+        fast.len()
+    }
+
+    #[test]
+    fn walk_matches_query() {
+        assert_eq!(same(Language::Php, "<?php\nclass A { function f() {} }\n"), 2);
+        same(Language::Php, "<?php\n/** doc */\nclass A extends B {\n  // c\n  public function f() { function g() {} $x = new class { function h() {} }; }\n}\ninterface I { function i(); }\ntrait T {}\nenum E {}\nfunction top() {}\n");
+        same(Language::Python, "class A:\n    @dec\n    def f(self):\n        def g():\n            pass\n\ndef top():\n    pass\n");
+        same(Language::JavaScript, "class A { m() {} }\nfunction f() { function g() {} }\nfunction* gen() {}\n");
+        same(Language::TypeScript, "interface I { x: number }\nclass A { m(): void {} }\nfunction f(): void {}\n");
+    }
+
+    /// `TENET_OUTLINE=a.php:b.js cargo test -p tenet-core outline_real -- --ignored` : même
+    /// comparaison sur de vrais fichiers.
+    #[test]
+    #[ignore]
+    fn outline_real() {
+        let Ok(paths) = std::env::var("TENET_OUTLINE") else { return };
+        for path in paths.split(':').filter(|p| !p.is_empty()) {
+            let lang = Language::from_path(std::path::Path::new(path));
+            if simple_patterns(lang).is_some() {
+                same(lang, &std::fs::read_to_string(path).unwrap());
+            }
+        }
+    }
 }

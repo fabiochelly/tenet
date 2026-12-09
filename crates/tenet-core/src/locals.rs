@@ -68,29 +68,56 @@ fn each(root: Node, kinds: &[&str], f: &mut dyn FnMut(Node)) {
     }
 }
 
-fn php_use(node: Node) -> Use {
-    let Some(p) = node.parent() else { return Use::Read };
+/// Le parent de `path[i]` : l'ancêtre précédent du chemin, ou (en haut du chemin) celui de
+/// l'arbre. `Node::parent` repart de la racine à chaque appel : coûteux sur un gros fichier,
+/// d'où le chemin des ancêtres tenu pendant le parcours.
+fn up_at<'t>(path: &[Node<'t>], i: usize) -> Option<Node<'t>> {
+    if i > 0 { Some(path[i - 1]) } else { path.first()?.parent() }
+}
+
+/// Ce qu'on fait de la variable `node` ; `path` : ses ancêtres, le dernier est son parent.
+fn php_use<'t>(node: Node<'t>, path: &[Node<'t>]) -> Use {
+    let owned: Vec<Node>;
+    let path = if path.is_empty() {
+        owned = node.parent().into_iter().collect();
+        &owned[..]
+    } else {
+        path
+    };
+    let Some(&p) = path.last() else { return Use::Read };
+    let pi = path.len() - 1;
     match p.kind() {
         "assignment_expression" | "reference_assignment_expression" | "augmented_assignment_expression" if p.child_by_field_name("left") == Some(node) => Use::Write,
         "update_expression" => Use::Write,
         "simple_parameter" | "variadic_parameter" | "property_promotion_parameter" | "catch_clause" => Use::Declare,
-        "pair" if p.parent().is_some_and(|g| g.kind() == "foreach_statement") => Use::Declare,
+        "pair" if up_at(path, pi).is_some_and(|g| g.kind() == "foreach_statement") => Use::Declare,
         "foreach_statement" => {
             // foreach ($liste as $v) : la liste est lue, $v naît.
             if p.named_child(0) == Some(node) { Use::Read } else { Use::Declare }
         }
-        "by_ref" => php_use(p),
+        "by_ref" => php_use(p, &path[..pi]),
         // [$a, $b] = … ; list($a, $b) = …
         "array_element_initializer" | "list_literal" => {
-            let mut up = p;
-            while let Some(q) = up.parent() {
+            // On remonte : dans le chemin (path[i]) tant qu'il y en a, puis par l'arbre.
+            let mut i = pi;
+            let mut above: Option<Node> = None;
+            loop {
+                let q = match above {
+                    Some(a) => a.parent(),
+                    None => up_at(path, i),
+                };
+                let Some(q) = q else { break };
                 if matches!(q.kind(), "assignment_expression") {
                     return if q.child_by_field_name("left").is_some_and(|l| l.byte_range().contains(&node.start_byte())) { Use::Write } else { Use::Read };
                 }
                 if !matches!(q.kind(), "array_element_initializer" | "array_creation_expression" | "list_literal" | "pair") {
                     break;
                 }
-                up = q;
+                if above.is_none() && i > 0 {
+                    i -= 1;
+                } else {
+                    above = Some(q);
+                }
             }
             Use::Read
         }
@@ -101,20 +128,24 @@ fn php_use(node: Node) -> Use {
 fn php_scope(scope: Node, src: &[u8], marks: &mut LocalMarks) {
     let mut vars: HashMap<&str, Vec<(Range<usize>, Use)>> = HashMap::new();
     let mut dynamic = false;
-    let mut stack: Vec<Node> = Vec::new();
+    // Chaque nœud avec sa profondeur : path[..profondeur] sont ses ancêtres (path[0] : la portée).
+    let mut path: Vec<Node> = vec![scope];
+    let mut stack: Vec<(Node, usize)> = Vec::new();
     let mut c = scope.walk();
     for ch in scope.named_children(&mut c) {
-        stack.push(ch);
+        stack.push((ch, 1));
     }
-    while let Some(n) = stack.pop() {
+    while let Some((n, depth)) = stack.pop() {
+        path.truncate(depth);
         match n.kind() {
             // Fonctions imbriquées : leur propre portée (une closure ne voit que son `use`).
             "function_definition" | "method_declaration" | "class_declaration" => continue,
             "anonymous_function" => {
                 let mut c = n.walk();
+                path.push(n);
                 for ch in n.named_children(&mut c) {
                     if ch.kind() == "anonymous_function_use_clause" {
-                        stack.push(ch);
+                        stack.push((ch, depth + 1));
                     }
                 }
                 continue;
@@ -131,11 +162,11 @@ fn php_scope(scope: Node, src: &[u8], marks: &mut LocalMarks) {
             }
             "variable_name" => {
                 let name = text(n, src);
-                if n.parent().is_some_and(|p| p.kind() == "dynamic_variable_name") {
+                if path.last().is_some_and(|p| p.kind() == "dynamic_variable_name") {
                     dynamic = true;
                 }
                 if !SUPERGLOBALS.contains(&name) {
-                    vars.entry(name).or_default().push((n.byte_range(), php_use(n)));
+                    vars.entry(name).or_default().push((n.byte_range(), php_use(n, &path)));
                 }
                 continue;
             }
@@ -149,9 +180,10 @@ fn php_scope(scope: Node, src: &[u8], marks: &mut LocalMarks) {
             "include_expression" | "include_once_expression" | "require_expression" | "require_once_expression" => dynamic = true,
             _ => {}
         }
+        path.push(n);
         let mut c = n.walk();
         for ch in n.named_children(&mut c) {
-            stack.push(ch);
+            stack.push((ch, depth + 1));
         }
     }
     let abstract_or_empty = scope.child_by_field_name("body").is_none();
@@ -214,12 +246,15 @@ fn js_scope(scope: Node, src: &[u8], marks: &mut LocalMarks) {
     }
     // Toutes les occurrences, fonctions imbriquées comprises (les closures lisent).
     let mut uses: HashMap<&str, Vec<(Range<usize>, Use)>> = HashMap::new();
-    let mut stack = vec![scope];
-    while let Some(n) = stack.pop() {
+    // Les ancêtres tenus pendant le parcours (voir up_at).
+    let mut path: Vec<Node> = Vec::new();
+    let mut stack = vec![(scope, 0)];
+    while let Some((n, depth)) = stack.pop() {
+        path.truncate(depth);
         if matches!(n.kind(), "identifier" | "shorthand_property_identifier") {
             let name = text(n, src);
             if declared.contains_key(name) {
-                let p = n.parent();
+                let p = if path.is_empty() { n.parent() } else { path.last().copied() };
                 let u = match p.map(|p| p.kind()) {
                     Some("assignment_expression" | "augmented_assignment_expression") if p.and_then(|p| p.child_by_field_name("left")) == Some(n) => Use::Write,
                     Some("update_expression") => Use::Write,
@@ -229,9 +264,10 @@ fn js_scope(scope: Node, src: &[u8], marks: &mut LocalMarks) {
                 uses.entry(name).or_default().push((n.byte_range(), u));
             }
         }
+        path.push(n);
         let mut c = n.walk();
         for ch in n.named_children(&mut c) {
-            stack.push(ch);
+            stack.push((ch, depth + 1));
         }
     }
     for (name, list) in uses {
