@@ -169,6 +169,17 @@ enum Req {
     Definition { path: PathBuf, pos: usize, word: String },
 }
 
+impl Req {
+    fn name(&self) -> &'static str {
+        match self {
+            Req::Init => "initialize",
+            Req::Completion { .. } => "completion",
+            Req::Hover { .. } => "hover",
+            Req::Definition { .. } => "definition",
+        }
+    }
+}
+
 struct Open {
     /// Version du document envoyée, et la version LSP qui lui correspond.
     sent: u64,
@@ -365,7 +376,10 @@ impl Server {
                 }
                 (Some(method), None) => self.notification(method, &msg["params"], out),
                 (None, Some(id)) => {
-                    if let Some((req, _)) = self.pending.remove(&id) {
+                    if let Some((req, at)) = self.pending.remove(&id) {
+                        if crate::prof::enabled() {
+                            eprintln!("[profil] réponse LSP {} en {:.1} ms", req.name(), at.elapsed().as_secs_f64() * 1000.0);
+                        }
                         self.response(req, msg.get("result").cloned().unwrap_or(Value::Null), out);
                     }
                 }

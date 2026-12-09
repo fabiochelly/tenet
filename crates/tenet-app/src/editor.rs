@@ -21,6 +21,11 @@ use egui::{Color32, CornerRadius, Event, EventFilter, FontFamily, FontId, Galley
 use crate::fonts::CODE_ITALIC;
 use crate::theme;
 
+/// Au-delà de cette taille, les marques sémantiques sont calculées sur un autre fil.
+const ASYNC_MARKS_BYTES: usize = 32 * 1024;
+
+type MarksSlot = Arc<std::sync::Mutex<Option<tenet_core::locals::LocalMarks>>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Info,
@@ -316,6 +321,8 @@ pub struct EditorView {
     inlays: (u64, usize, usize, HashMap<usize, Vec<(usize, String)>>),
     /// Variables inutilisées, réaffectées, code mort, par version.
     marks: (u64, Arc<tenet_core::locals::LocalMarks>),
+    /// Leur calcul en cours sur un autre fil (gros fichiers) : version, résultat.
+    marks_job: Option<(u64, MarksSlot)>,
     /// Ctrl-W : les sélections d'avant chaque extension, pour Ctrl-Maj-W.
     pub sel_stack: Vec<Vec<Selection>>,
     /// Proposition de l'IA en attente (texte fantôme), et ses couleurs (par texte).
@@ -354,6 +361,7 @@ impl Default for EditorView {
             pad_coast: Vec2::ZERO,
             inlays: (u64::MAX, 0, 0, HashMap::new()),
             marks: (u64::MAX, Default::default()),
+            marks_job: None,
             sel_stack: Vec::new(),
             ghost: None,
             ghost_colors: (String::new(), Vec::new()),
@@ -898,6 +906,35 @@ impl EditorView {
         }
     }
 
+    /// Marques sémantiques de la version affichée. Un petit fichier est analysé tout de suite ;
+    /// un gros (des dizaines de ms : tout l'arbre est parcouru) sur un autre fil, les marques
+    /// précédentes restant affichées en attendant : la frappe et l'ouverture n'attendent pas.
+    fn update_marks(&mut self, ctx: &egui::Context, doc: &mut Document) {
+        if doc.rope.len_bytes() < ASYNC_MARKS_BYTES {
+            self.marks = (doc.version(), Arc::new(doc.local_marks().clone()));
+            self.marks_job = None;
+            return;
+        }
+        if let Some((v, slot)) = &self.marks_job {
+            let Some(marks) = slot.lock().unwrap().take() else { return };
+            if *v == doc.version() {
+                self.marks = (*v, Arc::new(marks));
+            }
+            self.marks_job = None;
+            if self.marks.0 == doc.version() {
+                return;
+            }
+        }
+        let slot: MarksSlot = Default::default();
+        let (out, ctx, snap) = (slot.clone(), ctx.clone(), doc.snapshot());
+        std::thread::spawn(move || {
+            let marks = snap.local_marks();
+            *out.lock().unwrap() = Some(marks);
+            ctx.request_repaint();
+        });
+        self.marks_job = Some((doc.version(), slot));
+    }
+
     pub fn show(&mut self, ui: &mut Ui, doc: &mut Document, m: &Metrics, opts: &ViewOptions) {
         let started = Instant::now();
         let full = ui.available_rect_before_wrap();
@@ -1227,6 +1264,10 @@ impl EditorView {
         let last_row = (first_row + (rect.height() / m.line_h).ceil() as usize + 1).min(rows);
         let lines: Vec<usize> = (first_row..last_row).map(|r| doc.row_to_line(r)).collect();
         self.ensure_highlights(doc, &lines);
+        // Marques sémantiques (variables inutilisées…) : voir update_marks.
+        if opts.semantic_marks && self.marks.0 != doc.version() {
+            self.update_marks(ui.ctx(), doc);
+        }
         if opts.separators && self.separators.0 != doc.version() {
             self.separators = (doc.version(), doc.separator_lines().into_iter().collect());
         }
@@ -1323,9 +1364,6 @@ impl EditorView {
         }
 
         // ---- marques sémantiques, indications, occurrences (calculées une fois par image)
-        if opts.semantic_marks && self.marks.0 != doc.version() {
-            self.marks = (doc.version(), Arc::new(doc.local_marks().clone()));
-        }
         let marks = if opts.semantic_marks { Some(self.marks.1.clone()) } else { None };
         match (opts.param_names, lines.first(), lines.last()) {
             (Some(names_of), Some(&fl), Some(&ll)) => {

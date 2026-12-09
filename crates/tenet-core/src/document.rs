@@ -559,22 +559,16 @@ impl Document {
     /// Variables inutilisées, réaffectées, code inatteignable (en caractères), par version.
     pub fn local_marks(&mut self) -> &crate::locals::LocalMarks {
         if self.local_marks.as_ref().is_none_or(|(v, _)| *v != self.version) {
-            let marks = match self.syntax.as_ref().and_then(|s| s.tree()) {
-                Some(tree) => {
-                    let src = self.rope.to_string();
-                    let mut m = crate::locals::analyze(self.language, tree.root_node(), src.as_bytes());
-                    for list in [&mut m.unused, &mut m.reassigned, &mut m.unreachable] {
-                        for r in list.iter_mut() {
-                            *r = self.rope.byte_to_char(r.start)..self.rope.byte_to_char(r.end);
-                        }
-                    }
-                    m
-                }
-                None => Default::default(),
-            };
+            let marks = self.snapshot().local_marks();
             self.local_marks = Some((self.version, marks));
         }
         &self.local_marks.as_ref().unwrap().1
+    }
+
+    /// Le texte et l'arbre de cette version, à analyser sur un autre fil (copie bon marché :
+    /// la corde et l'arbre sont partagés).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot { rope: self.rope.clone(), tree: self.tree(), language: self.language, version: self.version }
     }
 
     /// La classe qui contient une ligne (la plus interne), ou "".
@@ -2004,6 +1998,39 @@ fn dedup_ranges(edits: &mut Vec<(Range<usize>, String)>) {
         out.push((r, s));
     }
     *edits = out;
+}
+
+/// Une version figée d'un document : de quoi faire les analyses lourdes hors du fil de
+/// l'interface (voir `Document::snapshot`).
+#[derive(Clone)]
+pub struct Snapshot {
+    pub rope: Rope,
+    pub tree: Option<tree_sitter::Tree>,
+    pub language: Language,
+    pub version: u64,
+}
+
+impl Snapshot {
+    /// Comme `Document::local_marks` (positions en caractères).
+    pub fn local_marks(&self) -> crate::locals::LocalMarks {
+        let Some(tree) = &self.tree else { return Default::default() };
+        let src = self.rope.to_string();
+        let mut m = crate::locals::analyze(self.language, tree.root_node(), src.as_bytes());
+        for list in [&mut m.unused, &mut m.reassigned, &mut m.unreachable] {
+            for r in list.iter_mut() {
+                *r = self.rope.byte_to_char(r.start)..self.rope.byte_to_char(r.end);
+            }
+        }
+        m
+    }
+
+    /// Comme `Document::sql_strings`.
+    pub fn sql_strings(&self) -> Vec<crate::syntax::SqlString> {
+        match (&self.tree, crate::syntax::config(self.language)) {
+            (Some(tree), Some(config)) => crate::syntax::sql_strings_in(config, tree, &self.rope),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
