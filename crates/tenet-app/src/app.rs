@@ -900,6 +900,37 @@ impl App {
         }
     }
 
+    /// Le menu Alt-Entrée : intentions, refactorisations, et pour le diagnostic de la ligne,
+    /// les façons de l'ignorer. `at` : où l'ouvrir (sinon sous le curseur).
+    fn show_intentions(&mut self, at: Option<egui::Pos2>) {
+        // L'inspection signalée sous le curseur : la plus grave qui a un code.
+        let line = self.editor().map(|t| t.doc.line_of(t.doc.primary().head));
+        let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line)) && !d.breaks_syntax()).collect();
+        here.sort_by_key(|d| std::cmp::Reverse(d.severity));
+        let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
+        if let Some(t) = self.editor() {
+            let mut items = t.doc.intentions();
+            if let Some(d) = here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
+                items.extend(type_intentions(&mut t.doc, d));
+            }
+            items.extend(refactor::intentions(&t.doc));
+            // Chaque code présent sur la ligne (Mago, SQL, Tenet…), du plus grave au moins grave.
+            let mut seen: Vec<String> = Vec::new();
+            for d in &here {
+                if let Some(c) = crate::suppress::code_of(d)
+                    && !seen.iter().any(|s| s == c)
+                    && seen.len() < 3
+                {
+                    seen.push(c.to_string());
+                    items.extend(suppress_intentions(&mut t.doc, c, d.line));
+                }
+            }
+            let version = t.doc.version();
+            let at = at.unwrap_or(t.view.caret_screen);
+            self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code };
+        }
+    }
+
     /// Met des fichiers et dossiers à la corbeille du système ; leurs onglets sont fermés.
     fn delete_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         // Un dossier emporte ce qu'il contient : inutile de traiter ses enfants à part.
@@ -1786,26 +1817,7 @@ impl App {
             }
             Cmd::Reformat => self.reformat(),
             Cmd::StringManipulation => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
-            Cmd::ShowIntentions => {
-                // L'inspection signalée sous le curseur : la plus grave qui a un code.
-                let line = self.editor().map(|t| t.doc.line_of(t.doc.primary().head));
-                let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line)) && !d.breaks_syntax()).collect();
-                here.sort_by_key(|d| std::cmp::Reverse(d.severity));
-                let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
-                if let Some(t) = self.editor() {
-                    let mut items = t.doc.intentions();
-                    if let Some(d) = here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
-                        items.extend(type_intentions(&mut t.doc, d));
-                    }
-                    items.extend(refactor::intentions(&t.doc));
-                    if let (Some(code), Some(line)) = (&code, here.first().map(|d| d.line)) {
-                        items.extend(suppress_intentions(&mut t.doc, code, line));
-                    }
-                    let version = t.doc.version();
-                    let at = t.view.caret_screen;
-                    self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code };
-                }
-            }
+            Cmd::ShowIntentions => self.show_intentions(None),
             Cmd::ToggleNameStyle => self.string_op(tenet_core::strmanip::Op::ToggleStyle),
             Cmd::FindUsages => {
                 if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
@@ -3175,12 +3187,8 @@ impl App {
         };
         self.sql_pending = None;
         self.sql_checked.insert(path.clone(), (version, generation));
-        let entry = self.tool_diags.entry(path).or_default();
-        if diags.is_empty() {
-            entry.remove(crate::sqlcheck::SOURCE);
-        } else {
-            entry.insert(crate::sqlcheck::SOURCE, diags);
-        }
+        // Par put_diags : les commentaires @noinspection s'appliquent aussi au SQL.
+        self.put_diags(path, crate::sqlcheck::SOURCE, diags);
     }
 
     /// Les entrées « serveur » du menu de l'explorateur, si un déploiement du projet couvre
@@ -5928,7 +5936,12 @@ impl eframe::App for App {
             }
         }
         // Diagnostic : TENET_TEST_CMD=git|commit lance une commande au démarrage.
-        if let Some(c) = std::env::var("TENET_TEST_CMD").ok().filter(|_| !self.test_search_done) {
+        // « diagclick » attend que les diagnostics de la ligne soient arrivés.
+        let waiting = std::env::var("TENET_TEST_CMD").is_ok_and(|c| c == "diagclick") && self.active_diagnostics().is_empty();
+        if waiting {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        if let Some(c) = std::env::var("TENET_TEST_CMD").ok().filter(|_| !self.test_search_done && !waiting) {
             let ctx = ui.ctx().clone();
             self.test_search_done = true;
             match c.as_str() {
@@ -5937,6 +5950,12 @@ impl eframe::App for App {
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "about" => self.run(&ctx, Cmd::About),
                 "bookmark" => self.toggle_numbered(3),
+                "diagclick" => {
+                    let line = self.active_diagnostics().first().map_or(0, |d| d.line);
+                    if let Some(t) = self.editor() {
+                        t.view.diag_click = Some((line, pos2(330.0, 300.0)));
+                    }
+                }
                 "delete" => {
                     let a = self.root.join("classes/stocks.php");
                     let b = self.root.join("classes/fpdi");
@@ -6070,6 +6089,7 @@ impl eframe::App for App {
         let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
         let mut git_popup = None;
         let mut usages_wanted: Option<usize> = None;
+        let mut diag_click: Option<(usize, egui::Pos2)> = None;
         let mut git_pending = self.git_pending.take();
         egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: 5, ..Margin::ZERO })).show(ui, |ui| {
             if is_editor && self.find.open {
@@ -6206,6 +6226,9 @@ impl eframe::App for App {
                         usages_wanted = Some(pos);
                     }
                     // Fichier .http : ▶ de la gouttière ou Ctrl-Entrée.
+                    if let Some((line, at)) = t.view.diag_click.take() {
+                        diag_click = Some((line, at));
+                    }
                     if let Some(line) = t.view.http_run.take()
                         && let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root)
                     {
@@ -6268,6 +6291,16 @@ impl eframe::App for App {
                 }
             }
         });
+        if let Some((line, at)) = diag_click {
+            // Le curseur va au début du diagnostic le plus grave de la ligne, puis le menu.
+            let diags = self.active_diagnostics();
+            let d = diags.iter().filter(|d| d.line <= line && line <= d.end_line.max(d.line)).max_by_key(|d| d.severity).cloned();
+            if let (Some(d), Some(t)) = (d, self.editor()) {
+                let p = t.doc.pos(d.line, d.col);
+                t.doc.set_cursor(p, false);
+            }
+            self.show_intentions(Some(at));
+        }
         if let Some(pos) = usages_wanted {
             self.find_usages(&ctx, pos);
         }

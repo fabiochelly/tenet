@@ -42,7 +42,20 @@ fn masked(src: &str, content: &Range<usize>, holes: &[Range<usize>]) -> String {
 /// manque est dans les variables. Seuls les noms écrits en clair y sont vérifiés.
 fn check_text(text: &str, catalog: Option<(&Catalog, &str)>, partial: bool) -> Vec<(Range<usize>, String, bool)> {
     let statements = split::statements(text);
-    let mut out: Vec<(Range<usize>, String, bool)> = if partial { Vec::new() } else { lint::check(text, &statements).into_iter().map(|d| (d.range, d.message, d.error)).collect() };
+    let mut out: Vec<(Range<usize>, String, bool)> = if partial { Vec::new() } else { lint::check(text, &statements)
+            .into_iter()
+            .map(|d| {
+                // Un code par sorte de problème : il sert à l'ignorer (noinspection).
+                let code = if d.message.contains("sans WHERE") {
+                    "sql-no-where"
+                } else if d.message.contains("valeur(s) pour") {
+                    "sql-values-count"
+                } else {
+                    "sql-syntax"
+                };
+                (d.range, format!("{} [{code}]", d.message), d.error)
+            })
+            .collect() };
     if let Some((cat, db)) = catalog {
         for r in &statements {
             out.extend(check_names(&text[r.clone()], cat, db, partial).into_iter().map(|(x, m)| (x.start + r.start..x.end + r.start, m, false)));
@@ -77,7 +90,7 @@ fn check_names(src: &str, cat: &Catalog, db: &str, partial: bool) -> Vec<(Range<
             Some(t) => known.push((r, t)),
             None => {
                 if let Some(t) = toks.iter().find(|t| is_name(t) && eq(&name(t), &r.table)) {
-                    out.push((t.start..t.end, tr!("Table inconnue « {} » dans {}", r.table, r.db.as_deref().unwrap_or(db))));
+                    out.push((t.start..t.end, format!("{} [sql-unknown-table]", tr!("Table inconnue « {} » dans {}", r.table, r.db.as_deref().unwrap_or(db)))));
                 }
             }
         }
@@ -95,7 +108,7 @@ fn check_names(src: &str, cat: &Catalog, db: &str, partial: bool) -> Vec<(Range<
         if let Some(t) = lookup(&name(&toks[i]))
             && !has_column(t, &name(col))
         {
-            out.push((col.start..col.end, tr!("Colonne inconnue « {} » dans « {} »", name(col), t.name)));
+            out.push((col.start..col.end, format!("{} [sql-unknown-column]", tr!("Colonne inconnue « {} » dans « {} »", name(col), t.name))));
         }
     }
     // Colonnes sans préfixe, quand l'instruction ne nomme qu'une table (pas d'ambiguïté) et
@@ -115,7 +128,7 @@ fn check_names(src: &str, cat: &Catalog, db: &str, partial: bool) -> Vec<(Range<
                 continue;
             }
             if !has_column(t, &n) {
-                out.push((tk.start..tk.end, tr!("Colonne inconnue « {} » dans « {} »", n, t.name)));
+                out.push((tk.start..tk.end, format!("{} [sql-unknown-column]", tr!("Colonne inconnue « {} » dans « {} »", n, t.name))));
             }
         }
     }

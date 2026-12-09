@@ -187,4 +187,14 @@ mod tests {
         assert_eq!(filter(Some(text), Language::Php, vec![diag(4, "other")], &[]).len(), 1);
         assert!(filter(None, Language::Php, vec![diag(4, "other")], &["other".into()]).is_empty());
     }
+
+    #[test]
+    fn sql_and_tenet_codes_are_suppressible() {
+        let text = "<?php\n/** @noinspection sql-no-where */\n$sql = \"DELETE FROM t\";\n/** @noinspection unknown-class */\nfoo::bar();\n";
+        let d = |line: usize, code: &str, source: &'static str| Diagnostic { line, col: 0, end_line: line, end_col: 1, severity: Severity::Warning, message: format!("x [{code}]"), source };
+        let list = vec![d(2, "sql-no-where", "SQL"), d(4, "unknown-class", "tenet"), d(4, "unknown-function", "tenet")];
+        let kept = filter(Some(text), Language::Php, list, &[]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(code_of(&kept[0]), Some("unknown-function"));
+    }
 }
