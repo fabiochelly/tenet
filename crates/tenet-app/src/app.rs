@@ -26,6 +26,8 @@ use crate::settings::{Settings, State};
 use crate::theme;
 use crate::widgets;
 
+mod refactor;
+
 struct EditorTab {
     doc: Document,
     view: EditorView,
@@ -454,6 +456,8 @@ enum Overlay {
         items: Vec<(String, String, String)>,
         selected: usize,
     },
+    /// Refactorisations : nom, choix de l'expression, signature, déplacement de classe.
+    Refactor(Box<refactor::Dialog>),
     /// Plusieurs déclarations : choisir.
     Choose {
         title: String,
@@ -1629,6 +1633,7 @@ impl App {
                 let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
                 if let Some(t) = self.editor() {
                     let mut items = t.doc.intentions();
+                    items.extend(refactor::intentions(&t.doc));
                     if let (Some(code), Some(line)) = (&code, here.first().map(|d| d.line)) {
                         items.extend(suppress_intentions(&mut t.doc, code, line));
                     }
@@ -1648,6 +1653,7 @@ impl App {
                     self.start_rename(pos);
                 }
             }
+            Cmd::ExtractVariable | Cmd::ExtractConstant | Cmd::ExtractMethod | Cmd::InlineVariable | Cmd::ChangeSignature | Cmd::MoveClass => self.refactor(ctx, cmd),
             Cmd::NavForward => self.navigate(ctx, false),
             Cmd::RecentFiles => {
                 let items: Vec<PathBuf> = self.recent_files.iter().filter(|p| p.is_file()).cloned().collect();
@@ -2374,7 +2380,7 @@ impl App {
         item(ui, Cmd::FindInProject);
         item(ui, Cmd::ReplaceInProject);
         widgets::sep(ui);
-        for (title, icon) in [("Édition", Icon::Edit), ("Sélection", Icon::Rows), ("Aller à", Icon::Goto), ("Code", Icon::Code), ("Git", Icon::GitBranch), ("Affichage", Icon::Eye), ("Outils", Icon::Sliders)] {
+        for (title, icon) in [("Édition", Icon::Edit), ("Sélection", Icon::Rows), ("Aller à", Icon::Goto), ("Code", Icon::Code), ("Refactoriser", Icon::Edit), ("Git", Icon::GitBranch), ("Affichage", Icon::Eye), ("Outils", Icon::Sliders)] {
             let Some((_, items)) = commands::MENUS.iter().find(|(m, _)| *m == title) else {
                 continue;
             };
@@ -4985,6 +4991,11 @@ impl App {
                     action = Some(Action::Grep(query.clone(), replace.clone()));
                 }
             }
+            Overlay::Refactor(d) => {
+                if let Some(done) = refactor::show(ctx, &root, d) {
+                    action = Some(Action::Refactor(done));
+                }
+            }
             Overlay::Rename { old, new, local } => {
                 let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 let screen = ctx.content_rect();
@@ -5049,6 +5060,7 @@ impl App {
             }
             Action::Grep(q, replace) => self.start_grep(ctx, q, replace, false, None, None),
             Action::Rename(old, new, local) => self.rename(ctx, &old, &new, local),
+            Action::Refactor(done) => self.refactor_done(ctx, done),
             Action::StringOp(op) => self.string_op(op),
             Action::RevertHunk(change, old, version) => {
                 if let Some(t) = self.editor()
@@ -5089,7 +5101,9 @@ impl App {
             }
             Action::StringsMenu => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
             Action::Intention(it, version) => {
-                if let Some(t) = self.editor()
+                if let Some(cmd) = refactor::command_of(&it) {
+                    self.run(ctx, cmd);
+                } else if let Some(t) = self.editor()
                     && t.doc.version() == version
                 {
                     t.doc.apply_intention(&it);
@@ -5156,6 +5170,7 @@ enum Action {
     GotoName(usize, String),
     Grep(String, Option<String>),
     Rename(String, String, Option<(usize, usize)>),
+    Refactor(refactor::Done),
     StringOp(tenet_core::strmanip::Op),
     Intention(tenet_core::intentions::Intention, u64),
     /// Ajoute un code d'inspection au réglage `disabled_inspections`.
