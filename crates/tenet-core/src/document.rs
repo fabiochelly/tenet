@@ -781,8 +781,60 @@ impl Document {
         if self.surround && self.sels.iter().all(|s| !s.is_empty()) && self.surround_selection(text) {
             return;
         }
+        // Ouvrant tapé : le fermant aussi, mais seulement quand c'est sûr (voir auto_close).
+        if let Some(close) = self.auto_close(text) {
+            let edits = self.sels.iter().map(|s| (s.range(), format!("{text}{close}"))).collect();
+            self.apply(edits, Kind::Typing);
+            self.move_sels(Move::Left, false);
+            return;
+        }
         let edits = self.sels.iter().map(|s| (s.range(), text.to_string())).collect();
         self.apply(edits, Kind::Typing);
+    }
+
+    /// Le fermant à ajouter après l'ouvrant `text` (« ( », « [ », « { »), comme IntelliJ, mais
+    /// prudemment : à chaque curseur, rien ne suit sinon des espaces ou une ponctuation de
+    /// fin (`) ] } ; ,`), aucun fermant de ce type n'est déjà sur la suite de la ligne, et on
+    /// n'est ni dans une chaîne ni dans un commentaire.
+    fn auto_close(&self, text: &str) -> Option<char> {
+        let mut it = text.chars();
+        let (Some(open), None) = (it.next(), it.next()) else { return None };
+        let close = match open {
+            '(' => ')',
+            '[' => ']',
+            '{' => '}',
+            _ => return None,
+        };
+        if !self.language.is_code() || self.language.is_markup() || self.sels.iter().any(|s| !s.is_empty()) {
+            return None;
+        }
+        let tree = self.syntax.as_ref().and_then(|s| s.tree());
+        let safe = |p: usize| {
+            let line = self.line_of(p);
+            let end = self.line_start(line) + self.line_text(line).trim_end_matches(['\n', '\r']).chars().count();
+            let rest: String = self.rope.slice(p..end.max(p)).into();
+            if rest.contains(close) {
+                return false;
+            }
+            if !rest.chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ';' | ',')) {
+                return false;
+            }
+            // Dans une chaîne ou un commentaire : on n'ajoute rien.
+            let Some(tree) = tree else { return false };
+            let b = self.rope.char_to_byte(p);
+            let mut node = tree.root_node().descendant_for_byte_range(b.saturating_sub(1), b);
+            while let Some(n) = node {
+                let k = n.kind();
+                // Un commentaire de ligne finit au bout de la ligne : sa fin en fait partie.
+                let inside = n.start_byte() < b && (b < n.end_byte() || k.contains("comment") && b == n.end_byte());
+                if (k.contains("string") || k.contains("comment") || k.contains("heredoc") || k.contains("nowdoc") || k == "template_string") && inside {
+                    return false;
+                }
+                node = n.parent();
+            }
+            true
+        };
+        self.sels.iter().all(|s| safe(s.head)).then_some(close)
     }
 
     /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre au lieu de la
@@ -926,6 +978,12 @@ impl Document {
                     p - 1
                 }
             };
+            // Entre une paire vide « () », « [] », « {} » : les deux partent ensemble.
+            let pair = !word && matches!((self.char_at(p - 1), self.char_at(p)), (Some('('), Some(')')) | (Some('['), Some(']')) | (Some('{'), Some('}')));
+            if pair && start == p - 1 {
+                edits.push((start..p + 1, String::new()));
+                continue;
+            }
             edits.push((start..p, String::new()));
         }
         dedup_ranges(&mut edits);
@@ -2070,6 +2128,43 @@ mod tests {
         d.type_text("\n");
         assert_eq!(d.rope.to_string(), "<?php\nfunction f() {\n    \n}");
         assert_eq!(d.line_col(d.primary().head), (2, 4));
+    }
+
+    #[test]
+    fn auto_closes_brackets_only_when_safe() {
+        let typed = |src: &str, at: usize, c: &str| {
+            let mut d = Document::new(src, Language::Php);
+            d.set_cursor(at, false);
+            d.type_text(c);
+            (d.rope.to_string(), d.primary().head)
+        };
+        // Fin de ligne : la paire, le curseur au milieu.
+        let src = "<?php\n$a = foo\n";
+        let at = src.find("foo").unwrap() + 3;
+        assert_eq!(typed(src, at, "("), ("<?php\n$a = foo()\n".to_string(), at + 1));
+        // Un fermant existe plus loin sur la ligne : rien n'est ajouté.
+        let src = "<?php\nif (foo$x)) {\n";
+        let at = src.find("$x").unwrap();
+        assert_eq!(typed(src, at, "(").0, "<?php\nif (foo($x)) {\n");
+        // Devant un identifiant : rien.
+        let src = "<?php\n$a = $b;\n";
+        let at = src.find("$b").unwrap();
+        assert_eq!(typed(src, at, "[").0, "<?php\n$a = [$b;\n");
+        // Devant « ; » : la paire.
+        let at = src.find(";").unwrap();
+        assert_eq!(typed(src, at, "[").0, "<?php\n$a = $b[];\n");
+        // Dans une chaîne ou un commentaire : rien.
+        let src = "<?php\n$a = 'x ';\n// note \n";
+        let at = src.find("x ").unwrap() + 2;
+        assert_eq!(typed(src, at, "(").0, "<?php\n$a = 'x (';\n// note \n");
+        let at = src.find("note ").unwrap() + 5;
+        assert_eq!(typed(src, at, "{").0, "<?php\n$a = 'x ';\n// note {\n");
+        // Retour arrière entre la paire vide : les deux partent.
+        let mut d = Document::new("<?php\n$a = foo\n", Language::Php);
+        d.set_cursor(15, false);
+        d.type_text("(");
+        d.backspace(false);
+        assert_eq!(d.rope.to_string(), "<?php\n$a = foo\n");
     }
 
     #[test]
