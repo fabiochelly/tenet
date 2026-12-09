@@ -945,6 +945,48 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Important", "Important", "Importante"),
     ("Attention", "Warning", "Advertencia"),
     ("Danger", "Caution", "Precaución"),
+    // Comparaison de dossiers
+    ("Comparer deux dossiers…", "Compare two folders…", "Comparar dos carpetas…"),
+    ("Comparer avec un dossier…", "Compare with a folder…", "Comparar con una carpeta…"),
+    ("Comparer des dossiers", "Compare folders", "Comparar carpetas"),
+    ("Actualiser", "Refresh", "Actualizar"),
+    ("{} à droite seulement", "{} right only", "{} solo a la derecha"),
+    ("{} à gauche seulement", "{} left only", "{} solo a la izquierda"),
+    ("Choisissez les deux dossiers à comparer", "Choose the two folders to compare", "Elija las dos carpetas que comparar"),
+    ("Comparaison des fichiers… {} restant(s)", "Comparing files… {} left", "Comparando archivos… {} restante(s)"),
+    ("Comparer les deux fichiers", "Compare the two files", "Comparar los dos archivos"),
+    ("Copie en cours…", "Copying…", "Copiando…"),
+    ("← Copier à gauche", "← Copy to left", "← Copiar a la izquierda"),
+    ("Copier → droite", "Copy → right", "Copiar → derecha"),
+    ("Copier de droite à gauche", "Copy from right to left", "Copiar de derecha a izquierda"),
+    ("Copier de gauche à droite", "Copy from left to right", "Copiar de izquierda a derecha"),
+    ("Copier la sélection de droite à gauche", "Copy the selection from right to left", "Copiar la selección de derecha a izquierda"),
+    ("Copier la sélection de gauche à droite", "Copy the selection from left to right", "Copiar la selección de izquierda a derecha"),
+    ("{} différent(s)", "{} different", "{} diferente(s)"),
+    ("Dossier de droite", "Right folder", "Carpeta derecha"),
+    ("Dossier de gauche", "Left folder", "Carpeta izquierda"),
+    ("Droite", "Right", "Derecha"),
+    ("Gauche", "Left", "Izquierda"),
+    ("Échanger les deux côtés", "Swap sides", "Intercambiar los lados"),
+    ("{} élément(s) à copier, dont {} fichier(s) remplacé(s) :", "{} item(s) to copy, {} file(s) will be replaced:", "{} elemento(s) que copiar, {} archivo(s) se reemplazarán:"),
+    ("{} éléments comparés en {} ({} lus)", "{} items compared in {} ({} read)", "{} elementos comparados en {} ({} leídos)"),
+    ("{} élément(s) copié(s) ({})", "{} item(s) copied ({})", "{} elemento(s) copiado(s) ({})"),
+    ("{} élément(s) copié(s), {} erreur(s) : {}", "{} item(s) copied, {} error(s): {}", "{} elemento(s) copiado(s), {} error(es): {}"),
+    ("{} élément(s) illisible(s)", "{} unreadable item(s)", "{} elemento(s) ilegible(s)"),
+    ("{} erreur(s)", "{} error(s)", "{} error(es)"),
+    ("… et {} autre(s)", "… and {} more", "… y {} más"),
+    ("Fichiers de même taille et de même date tenus pour identiques, sans les lire", "Files with the same size and date are deemed identical, without reading them", "Los archivos con el mismo tamaño y la misma fecha se consideran idénticos, sin leerlos"),
+    ("{} identique(s)", "{} identical", "{} idéntico(s)"),
+    ("Les deux dossiers sont vides", "Both folders are empty", "Las dos carpetas están vacías"),
+    ("Modifié le", "Modified", "Modificado"),
+    ("Ne rien copier (Échap)", "Don't copy (Esc)", "No copiar (Esc)"),
+    ("{} n'est pas un dossier", "{} is not a folder", "{} no es una carpeta"),
+    ("Parcours des dossiers…", "Reading folders…", "Recorriendo carpetas…"),
+    ("Rapide (taille et date)", "Quick (size and date)", "Rápido (tamaño y fecha)"),
+    ("Respecter .gitignore", "Respect .gitignore", "Respetar .gitignore"),
+    ("Rien à copier : la sélection est identique des deux côtés", "Nothing to copy: the selection is identical on both sides", "Nada que copiar: la selección es idéntica en ambos lados"),
+    ("Seulement les différences", "Differences only", "Solo las diferencias"),
+    ("Taille", "Size", "Tamaño"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -961,7 +1003,7 @@ mod tests {
     fn every_text_is_translated() {
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         keys.extend(crate::commands::ENTRIES.iter().map(|e| e.fr.to_string()));

@@ -99,6 +99,7 @@ enum Tab {
     History(Box<crate::historyview::HistoryTab>),
     Log(Box<crate::logview::LogTab>),
     Merge(Box<crate::mergeview::MergeTab>),
+    Folder(Box<crate::folderview::FolderTab>),
 }
 
 /// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
@@ -354,6 +355,7 @@ impl Tab {
             Tab::History(h) => h.title.clone(),
             Tab::Log(l) => l.title.clone(),
             Tab::Merge(m) => m.title.clone(),
+            Tab::Folder(f) => f.title(),
         }
     }
 }
@@ -1796,6 +1798,7 @@ impl App {
                 let job = search::list_files(ctx, &self.root, &self.settings);
                 self.overlay = Overlay::Files { query: String::new(), job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: true };
             }
+            Cmd::CompareFolders => self.compare_folders(ctx, None),
             Cmd::GotoSymbol => {
                 let query = self.selection_text().unwrap_or_default();
                 self.overlay = Overlay::Symbols { query, selected: 0, cache: (String::from("\u{1}"), Vec::new()) };
@@ -4008,6 +4011,12 @@ impl App {
             self.message = Some((t("Ouvrez d'abord le fichier à comparer").into(), true));
             return;
         };
+        self.compare_pair(left, &right);
+    }
+
+    /// Les deux fichiers dans l'onglet de comparaison : le gauche, à gauche, le droit, à droite.
+    fn compare_pair(&mut self, left: &Path, right: &Path) {
+        let right = right.to_path_buf();
         let text_of = |p: &Path| {
             self.tabs
                 .iter()
@@ -4025,6 +4034,14 @@ impl App {
         tab.left_path = Some(left.to_path_buf());
         let at = (self.active + 1).min(self.tabs.len());
         self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+        self.active = at;
+    }
+
+    /// Un onglet de comparaison de dossiers ; les dossiers manquants sont demandés.
+    fn compare_folders(&mut self, ctx: &egui::Context, left: Option<PathBuf>) {
+        let tab = crate::folderview::FolderTab::new(ctx, left, None);
+        let at = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(at, Tab::Folder(Box::new(tab)));
         self.active = at;
     }
 
@@ -4144,6 +4161,7 @@ impl App {
             let resp = resp.on_hover_text(path.strip_prefix(&self.root).unwrap_or(&path).display().to_string());
             if is_dir {
                 let mut toggle = false;
+                let mut compare = false;
                 let excluded_now = self.excluded.contains(&path);
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
@@ -4153,10 +4171,17 @@ impl App {
                         toggle = true;
                         ui.close();
                     }
+                    if widgets::Item::new(t("Comparer avec un dossier…")).icon(Some(Icon::Compare)).show(ui).clicked() {
+                        compare = true;
+                        ui.close();
+                    }
                     deploy_op = self.deploy_menu(ui, &path, true);
                 });
                 if let Some(op) = deploy_op {
                     self.deploy_request = Some((op, path.clone()));
+                }
+                if compare {
+                    self.compare_folders(&ui.ctx().clone(), Some(path.clone()));
                 }
                 if toggle {
                     if excluded_now {
@@ -4240,6 +4265,7 @@ impl App {
                         Tab::History(_) => Icon::History,
                         Tab::Log(_) => Icon::IjCommit,
                         Tab::Merge(_) => Icon::IjVcsMerge,
+                        Tab::Folder(_) => Icon::IjFolder,
                     };
                     let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), if active { widgets::medium(12.5) } else { FontId::proportional(12.5) }, theme::TEXT);
                     job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -4306,6 +4332,7 @@ impl App {
                         Tab::Diff(d) => d.path.display().to_string(),
                         Tab::History(h) => h.path.display().to_string(),
                         Tab::Merge(m) => m.path.display().to_string(),
+                        Tab::Folder(f) => f.tooltip(),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                     });
                 }
@@ -5180,6 +5207,7 @@ impl App {
                         Tab::History(_) => Icon::History,
                         Tab::Log(_) => Icon::IjCommit,
                         Tab::Merge(_) => Icon::IjVcsMerge,
+                        Tab::Folder(_) => Icon::IjFolder,
                     };
                     all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), ..Default::default() }, Action::Tab(i)));
                 }
@@ -5939,6 +5967,7 @@ impl eframe::App for App {
                 Some(Tab::Search(_)) => self.search_tab_ui(&ctx, ui),
                 Some(Tab::Log(l)) => l.show(ui),
                 Some(Tab::Merge(m)) => m.show(ui, &metrics),
+                Some(Tab::Folder(f)) => f.show(ui),
                 Some(Tab::History(h)) => {
                     // L'entrée « actuelle » suit le tampon de l'éditeur.
                     let path = h.path.clone();
@@ -6004,6 +6033,19 @@ impl eframe::App for App {
                         t.git_changes.0 = u64::MAX;
                     }
                 }
+            }
+        }
+        // Comparaison de dossiers : une paire de fichiers à comparer, ou un fichier à ouvrir.
+        let folder = match self.tabs.get_mut(self.active) {
+            Some(Tab::Folder(f)) => Some((f.open_request.take(), f.open_file.take())),
+            _ => None,
+        };
+        if let Some((pair, file)) = folder {
+            if let Some([left, right]) = pair {
+                self.compare_pair(&left, &right);
+            }
+            if let Some(path) = file {
+                self.open(&ctx, &path, None);
             }
         }
         // Conflits : enregistrer le résultat et `git add`, ou ouvrir le fichier.

@@ -6505,6 +6505,7 @@ name = "tenet-core"
 version = "0.1.0"
 dependencies = [
  "biodb-sql",
+ "ignore",
  "imara-diff",
  "md-5",
  "miniz_oxide 0.8.9",
