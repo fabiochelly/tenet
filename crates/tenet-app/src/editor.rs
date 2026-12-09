@@ -296,6 +296,9 @@ pub struct EditorView {
     pub git_click: Option<(usize, Pos2)>,
     /// Requête HTTP à exécuter (ligne) : clic sur ▶ ou Ctrl-Entrée dans un fichier .http.
     pub http_run: Option<usize>,
+    /// Clic sur la pastille d'un diagnostic dans la marge : (ligne, position à l'écran) pour
+    /// ouvrir le menu Alt-Entrée (ignorer…).
+    pub diag_click: Option<(usize, Pos2)>,
     /// Parenthèse dont l'aide a été fermée par Échap : elle ne revient pas pour cet appel.
     pub param_dismissed: Option<usize>,
     /// Survol : position sous la souris, depuis quand, déjà demandée.
@@ -341,6 +344,7 @@ impl Default for EditorView {
             caret_screen: Pos2::ZERO,
             git_click: None,
             http_run: None,
+            diag_click: None,
             param_dismissed: None,
             hover: None,
             hover_request: None,
@@ -1030,9 +1034,18 @@ impl EditorView {
             self.completion = None;
             let git_hit = git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y);
             let run_hit = run_zone.contains(p).then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1)))).filter(|l| opts.run_lines.contains(l));
+            // La pastille d'un diagnostic : toute la hauteur de la ligne, un peu de marge.
+            let dot_x = rect.left() + blame_w + run_w + m.char_w * 0.7;
+            let diag_hit = ((p.x - dot_x).abs() <= m.char_w.max(6.0))
+                .then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1))))
+                .filter(|&l| opts.diagnostics.iter().any(|d| d.line <= l && l <= d.end_line.max(d.line)));
             if let Some(line) = run_hit {
                 gutter_click = true;
                 self.http_run = Some(line);
+            } else if let Some(line) = diag_hit {
+                gutter_click = true;
+                let row = doc.line_to_row(line);
+                self.diag_click = Some((line, pos2(dot_x - 6.0, rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
             } else if let Some(i) = git_hit {
                 gutter_click = true;
                 // La fenêtre s'ouvre sous le bloc : bord bas de sa dernière ligne.
@@ -1577,7 +1590,14 @@ impl EditorView {
                 }
             }
             if let Some(sev) = worst {
-                painter.circle_filled(pos2(rect.left() + blame_w + run_w + m.char_w * 0.7, y + m.line_h / 2.0), 3.0, sev.color());
+                let c = pos2(rect.left() + blame_w + run_w + m.char_w * 0.7, y + m.line_h / 2.0);
+                // Cliquable : un halo au survol annonce le menu (ignorer…).
+                let hot = hover_p.is_some_and(|p| (p.x - c.x).abs() <= m.char_w.max(6.0) && p.y >= y && p.y < y + m.line_h);
+                if hot {
+                    painter.circle_filled(c, 7.0, crate::widgets::alpha(sev.color(), 0.18));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                painter.circle_filled(c, if hot { 3.6 } else { 3.0 }, sev.color());
             }
             // Curseurs
             if focused || doc.sels.len() > 1 {
