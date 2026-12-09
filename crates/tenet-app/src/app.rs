@@ -1672,6 +1672,9 @@ impl App {
                 let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
                 if let Some(t) = self.editor() {
                     let mut items = t.doc.intentions();
+                    if let Some(d) = here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
+                        items.extend(type_intentions(&mut t.doc, d));
+                    }
                     if let (Some(code), Some(line)) = (&code, here.first().map(|d| d.line)) {
                         items.extend(suppress_intentions(&mut t.doc, code, line));
                     }
@@ -6462,6 +6465,122 @@ fn suppress_intentions(doc: &mut Document, code: &str, line: usize) -> Vec<tenet
     let at = byte(doc, head.min(doc.len_lines().saturating_sub(1)));
     out.push(Intention { title: leak(tr!("Ignorer « {} » pour le fichier", code)), edits: vec![(at..at, crate::suppress::comment(lang, code, ""))], caret: None });
     out
+}
+
+/// Diagnostics de type sur une variable PHP (Mago, PHPStan…) : Alt-Entrée propose de déclarer
+/// son type (`/** @var array $x */` au-dessus de sa dernière affectation) et, si un `if` la
+/// vérifie par une fonction du fichier, de faire de cette fonction une garde de type
+/// (`@psalm-assert-if-true`, lu par Mago, PHPStan et Psalm).
+fn type_intentions(doc: &mut Document, d: &Diagnostic) -> Vec<tenet_core::intentions::Intention> {
+    use tenet_core::intentions::Intention;
+    let mut out = Vec::new();
+    let Some(code) = crate::suppress::code_of(d) else { return out };
+    if doc.language != Language::Php || !(code.contains("mixed") || code.contains("iterator") || code.contains("array-access") || code.contains("possibly")) {
+        return out;
+    }
+    let ty = if code.contains("iterator") || code.contains("array") { "array" } else if code.contains("method") || code.contains("property") { "object" } else { "array" };
+    // Le nom de la variable visée par le diagnostic.
+    let text = doc.line_text(d.line).into_owned();
+    let from: String = text.chars().skip(d.col).collect();
+    let var: String = {
+        let mut it = from.chars();
+        if it.next() != Some('$') {
+            return out;
+        }
+        let name: String = it.take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        if name.is_empty() || name == "this" {
+            return out;
+        }
+        format!("${name}")
+    };
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let indent = |l: &str| l.chars().take_while(|c| *c == ' ' || *c == '\t').collect::<String>();
+    let byte = |doc: &Document, l: usize| doc.rope.char_to_byte(doc.line_start(l));
+    let (top, _) = doc.member_at(d.line).unwrap_or((0, d.line));
+    let assign = regex::Regex::new(&format!(r"^\s*{}\s*(=[^=>]|\?\?=)", regex::escape(&var))).expect("motif");
+    // 1. @var au-dessus de la dernière affectation (sinon de la ligne signalée).
+    let target = (top..=d.line).rev().find(|&l| assign.is_match(&doc.line_text(l))).unwrap_or(d.line);
+    let line_t = doc.line_text(target).into_owned();
+    let ind = indent(&line_t);
+    let at = byte(doc, target);
+    let insert = format!("{ind}/** @var {ty} {var} */\n");
+    let caret = ind.len() + "/** @var ".len();
+    out.push(Intention { title: leak(tr!("Déclarer le type de {} (@var)", var)), edits: vec![(at..at, insert)], caret: Some((0, caret)) });
+    // 2. Garde de type : `if (…fonction($var…))` plus haut dans la fonction.
+    let call = regex::Regex::new(&format!(r"\bif\s*\(\s*!?\s*(?:\$this->|self::|static::)?([A-Za-z_]\w*)\s*\(([^()]*?){}\s*[,)]", regex::escape(&var))).expect("motif");
+    let guard = (top..=d.line).rev().find_map(|l| {
+        let t = doc.line_text(l).into_owned();
+        call.captures(&t).map(|c| (c[1].to_string(), c[2].matches(',').count()))
+    });
+    if let Some((func, k)) = guard {
+        let decl = regex::Regex::new(&format!(r"\bfunction\s+{}\s*\(", regex::escape(&func))).expect("motif");
+        if let Some(fl) = (0..doc.len_lines()).find(|&l| decl.is_match(&doc.line_text(l))) {
+            let sig = doc.line_text(fl).into_owned();
+            let params = sig.split_once('(').map(|(_, r)| r.split(')').next().unwrap_or("").to_string()).unwrap_or_default();
+            let param = params.split(',').nth(k).and_then(|p| p.split_whitespace().find(|w| w.starts_with('$')).map(|w| w.trim_end_matches(|c: char| !(c.is_alphanumeric() || c == '_')).to_string()));
+            if let Some(param) = param {
+                // Un nom comme is_array_of_int dit le type des éléments.
+                let lower = func.to_ascii_lowercase();
+                let gty = if lower.contains("array_of_int") || lower.contains("int_array") || lower.contains("ints") {
+                    "list<int>"
+                } else if lower.contains("array_of_string") || lower.contains("string_array") || lower.contains("strings") {
+                    "list<string>"
+                } else {
+                    ty
+                };
+                let ind = indent(&sig);
+                // Au-dessus des attributs éventuels, dans la doc /** existante sinon.
+                let mut above = fl;
+                while above > 0 && doc.line_text(above - 1).trim_start().starts_with("#[") {
+                    above -= 1;
+                }
+                let tag = format!("@psalm-assert-if-true {gty} {param}");
+                let prev = if above > 0 { doc.line_text(above - 1).trim().to_string() } else { String::new() };
+                let edit = if prev.starts_with("/**") && prev.ends_with("*/") {
+                    // Doc d'une ligne : elle devient une doc de plusieurs lignes.
+                    let inner = prev.trim_start_matches("/**").trim_end_matches("*/").trim().to_string();
+                    let a = byte(doc, above - 1);
+                    let b = byte(doc, above);
+                    let mut s = format!("{ind}/**\n");
+                    if !inner.is_empty() {
+                        s += &format!("{ind} * {inner}\n");
+                    }
+                    s += &format!("{ind} * {tag}\n{ind} */\n");
+                    (a..b, s)
+                } else if prev.ends_with("*/") {
+                    let at = byte(doc, above - 1);
+                    (at..at, format!("{ind} * {tag}\n"))
+                } else {
+                    let at = byte(doc, above);
+                    (at..at, format!("{ind}/** {tag} */\n"))
+                };
+                out.push(Intention { title: leak(tr!("Faire de {}() une garde de type ({} {})", func, gty, param)), edits: vec![edit], caret: None });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod type_tests {
+    use super::*;
+
+    #[test]
+    fn alt_enter_declares_types() {
+        let src = "<?php\nclass A {\n    private function is_array_of_int(mixed $a): bool {\n        return true;\n    }\n    public function f(): bool {\n        $data = $x[$k] ?? false;\n        if ($this->is_array_of_int($data)) {\n            foreach ($data as $id) echo $id;\n        }\n    }\n}\n";
+        let line = 8;
+        let col = src.lines().nth(line).unwrap().find("$data").unwrap();
+        let d = Diagnostic { line, col, end_line: line, end_col: col + 5, severity: Severity::Error, message: "x [invalid-iterator]".into(), source: "Mago" };
+        let mut doc = Document::new(src, Language::Php);
+        let items = type_intentions(&mut doc, &d);
+        assert_eq!(items.len(), 2);
+        let mut a = Document::new(src, Language::Php);
+        a.apply_intention(&items[0]);
+        assert!(a.rope.to_string().contains("        /** @var array $data */\n        $data = $x[$k] ?? false;"));
+        let mut b = Document::new(src, Language::Php);
+        b.apply_intention(&items[1]);
+        assert!(b.rope.to_string().contains("    /** @psalm-assert-if-true list<int> $a */\n    private function is_array_of_int"));
+    }
 }
 
 #[cfg(test)]

@@ -581,6 +581,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("{} ouvert dans {}", "{} opened in {}", "{} abierto en {}"),
     ("Ouvrir dans csvfab", "Open in csvfab", "Abrir en csvfab"),
     ("Ouvrir comme texte", "Open as text", "Abrir como texto"),
+    ("Déclarer le type de {} (@var)", "Declare the type of {} (@var)", "Declarar el tipo de {} (@var)"),
+    ("Faire de {}() une garde de type ({} {})", "Make {}() a type guard ({} {})", "Convertir {}() en guarda de tipo ({} {})"),
     ("aucun usage", "no usages", "ningún uso"),
     ("1 usage", "1 usage", "1 uso"),
     ("{} usages", "{} usages", "{} usos"),
