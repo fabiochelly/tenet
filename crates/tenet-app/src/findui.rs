@@ -1,0 +1,275 @@
+//! Pièces communes à la recherche dans le fichier et dans le projet : le champ de saisie avec
+//! ses options intégrées (casse, mot entier, expression régulière), et l'aide des expressions
+//! régulières, dont chaque ligne s'insère d'un clic.
+
+use egui::{Align2, Color32, FontId, Frame, Id, Margin, Rect, Response, Sense, Stroke, TextEdit, Ui, pos2, vec2};
+
+use crate::i18n::t;
+use crate::icons::{self, Icon};
+use crate::theme;
+use crate::widgets;
+
+/// Les options d'une recherche, qui s'affichent dans le champ.
+pub struct Opts<'a> {
+    pub case: &'a mut bool,
+    pub word: &'a mut bool,
+    pub regex: &'a mut bool,
+}
+
+pub struct Field {
+    pub resp: Response,
+    /// Le bouton « ? » de l'aide des expressions régulières a été cliqué.
+    pub help: bool,
+    /// Une option a changé.
+    pub toggled: bool,
+}
+
+/// Le champ : icône, texte en police de code, options à droite ; bordure d'accent quand il a
+/// le focus, rouge quand le motif est invalide.
+#[allow(clippy::too_many_arguments)]
+pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, width: f32, error: bool, opts: Option<Opts>) -> Field {
+    let h = 32.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    let focused = ui.memory(|m| m.has_focus(id));
+    let border = if error {
+        theme::DANGER
+    } else if focused {
+        theme::ACCENT
+    } else {
+        theme::BORDER_STRONG
+    };
+    ui.painter().rect(rect, 8.0, theme::FIELD, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    if focused && !error {
+        ui.painter().rect_stroke(rect.expand(2.0), 10.0, Stroke::new(2.0, widgets::alpha(theme::ACCENT, 0.18)), egui::StrokeKind::Inside);
+    }
+    icons::paint(ui.painter(), icon, Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(15.0, 15.0)), if text.is_empty() { theme::FAINT } else { theme::MUTED });
+    // Les options, de droite à gauche.
+    let mut help = false;
+    let mut toggled = false;
+    let mut right = rect.right() - 5.0;
+    if let Some(o) = opts {
+        let chip = |ui: &mut Ui, right: &mut f32, label: &str, tip: &str, on: &mut bool, salt: &str| -> bool {
+            let r = Rect::from_min_size(pos2(*right - 26.0, rect.center().y - 11.0), vec2(26.0, 22.0));
+            *right -= 28.0;
+            let resp = ui.interact(r, id.with(salt), Sense::click()).on_hover_text(tip);
+            let hv = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+            if *on {
+                ui.painter().rect(r, 5.0, widgets::alpha(theme::ACCENT, 0.28), Stroke::new(1.0, widgets::alpha(theme::ACCENT, 0.7)), egui::StrokeKind::Inside);
+            } else if hv > 0.0 {
+                ui.painter().rect_filled(r, 5.0, theme::RAISE_2.gamma_multiply(hv));
+            }
+            let color = if *on { theme::TEXT } else { theme::mix(theme::FAINT, theme::TEXT, hv) };
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(12.0), color);
+            if resp.clicked() {
+                *on = !*on;
+                return true;
+            }
+            false
+        };
+        if *o.regex {
+            let r = Rect::from_min_size(pos2(right - 22.0, rect.center().y - 11.0), vec2(22.0, 22.0));
+            right -= 26.0;
+            let resp = ui.interact(r, id.with("help"), Sense::click()).on_hover_text(t("Aide des expressions régulières"));
+            let hv = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+            ui.painter().circle_stroke(r.center(), 7.5, Stroke::new(1.0, theme::mix(theme::FAINT, theme::ACCENT_TEXT, hv)));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, "?", FontId::proportional(11.0), theme::mix(theme::MUTED, theme::ACCENT_TEXT, hv));
+            help = resp.clicked();
+            // Séparation entre l'aide et les options.
+            ui.painter().vline(right + 1.0, (rect.center().y - 8.0)..=(rect.center().y + 8.0), Stroke::new(1.0, theme::BORDER));
+            right -= 4.0;
+        }
+        toggled |= chip(ui, &mut right, ".*", t("Expression régulière (Alt-X)"), o.regex, "re");
+        toggled |= chip(ui, &mut right, "W", t("Mot entier (Alt-O)"), o.word, "word");
+        toggled |= chip(ui, &mut right, "Aa", t("Respecter la casse (Alt-C)"), o.case, "case");
+        // Raccourcis des options, quand le champ a le focus.
+        if focused {
+            let (c, w, r) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::O), i.consume_key(egui::Modifiers::ALT, egui::Key::X)));
+            if c {
+                *o.case = !*o.case;
+            }
+            if w {
+                *o.word = !*o.word;
+            }
+            if r {
+                *o.regex = !*o.regex;
+            }
+            toggled |= c || w || r;
+        }
+    }
+    let inner = Rect::from_min_max(pos2(rect.left() + 32.0, rect.top()), pos2(right - 4.0, rect.bottom()));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let resp = child.add(
+        TextEdit::singleline(text)
+            .id(id)
+            .font(FontId::monospace(13.5))
+            .text_color(theme::TEXT)
+            .frame(Frame::NONE)
+            .margin(Margin::ZERO)
+            .desired_width(inner.width())
+            .hint_text(egui::RichText::new(hint).color(theme::FAINT).size(13.0)),
+    );
+    Field { resp, help, toggled }
+}
+
+/// Une ligne de l'aide : ce qu'on insère, ce que ça veut dire (clé de traduction).
+const FIND_HELP: &[(&str, &str)] = &[
+    (".", "n'importe quel caractère"),
+    ("\\d", "un chiffre"),
+    ("\\w", "une lettre, un chiffre ou _"),
+    ("\\s", "un espace, une tabulation…"),
+    ("\\b", "limite de mot"),
+    ("^", "début de ligne"),
+    ("$", "fin de ligne"),
+    ("[abc]", "un caractère parmi a, b, c"),
+    ("[^abc]", "un caractère sauf a, b, c"),
+    ("a|b", "a ou b"),
+    ("(…)", "groupe, repris par $1, $2…"),
+    ("(?<nom>…)", "groupe nommé, repris par ${nom}"),
+    ("(?:…)", "groupe sans capture"),
+    ("*", "zéro fois ou plus"),
+    ("+", "une fois ou plus"),
+    ("?", "facultatif"),
+    ("{2,5}", "de 2 à 5 fois"),
+    ("*?", "le moins possible"),
+    ("\\.", "un point (caractère spécial échappé)"),
+];
+
+const REPLACE_HELP: &[(&str, &str)] = &[
+    ("$0", "l'occurrence entière"),
+    ("$1", "le groupe 1"),
+    ("${nom}", "le groupe nommé"),
+    ("\\n", "retour à la ligne"),
+    ("\\t", "tabulation"),
+    ("$$", "un $"),
+];
+
+/// L'aide des expressions régulières sous `anchor` : renvoie le texte à insérer, et si elle
+/// doit se fermer (clic ailleurs, Échap).
+pub fn regex_help(ctx: &egui::Context, anchor: egui::Pos2, replace: bool) -> (Option<&'static str>, bool) {
+    let mut insert = None;
+    let screen = ctx.content_rect();
+    let w = 430.0;
+    let pos = pos2(anchor.x.min(screen.right() - w - 8.0).max(screen.left() + 8.0), anchor.y + 4.0);
+    let resp = egui::Area::new(Id::unique("regex-help")).fixed_pos(pos).order(egui::Order::Tooltip).show(ctx, |ui| {
+        Frame::new()
+            .fill(theme::SOLID)
+            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .corner_radius(10)
+            .inner_margin(Margin::same(10))
+            .shadow(egui::Shadow { offset: [0, 12], blur: 30, spread: 0, color: Color32::from_black_alpha(120) })
+            .show(ui, |ui| {
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                let section = |ui: &mut Ui, title: &str, rows: &[(&'static str, &'static str)], insert: &mut Option<&'static str>| {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(title).size(11.5).color(theme::FAINT));
+                    ui.add_space(4.0);
+                    for &(token, what) in rows {
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                        let hv = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                        if hv > 0.0 {
+                            ui.painter().rect_filled(r, 5.0, theme::mix(theme::SOLID, theme::ACCENT, 0.16 * hv));
+                        }
+                        let g = ui.painter().layout_no_wrap(token.to_string(), FontId::monospace(12.5), theme::ACCENT_TEXT);
+                        let chip = Rect::from_min_size(pos2(r.left() + 6.0, r.center().y - 9.0), vec2(g.size().x + 12.0, 18.0));
+                        ui.painter().rect_filled(chip, 4.0, theme::RAISE);
+                        ui.painter().galley(pos2(chip.left() + 6.0, chip.center().y - g.size().y / 2.0), g, theme::ACCENT_TEXT);
+                        ui.painter().text(pos2(r.left() + 120.0, r.center().y), Align2::LEFT_CENTER, t(what), FontId::proportional(12.5), theme::mix(theme::MUTED, theme::TEXT, hv));
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            *insert = Some(token);
+                        }
+                    }
+                };
+                if replace {
+                    section(ui, t("Dans le remplacement"), REPLACE_HELP, &mut insert);
+                    ui.add_space(6.0);
+                }
+                section(ui, t("Dans la recherche"), FIND_HELP, &mut insert);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(t("Un clic insère l'élément à la fin du champ.")).size(11.0).color(theme::FAINT));
+            });
+    });
+    let close = ctx.input(|i| i.key_pressed(egui::Key::Escape)) || ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() && insert.is_none();
+    (insert, close)
+}
+
+/// L'élément d'aide inséré dans le champ : « (…) » devient « () ».
+pub fn insert_token(text: &mut String, token: &str) {
+    text.push_str(&token.replace('…', ""));
+}
+
+/// Le « avant → après » d'un remplacement, en pastilles : barré en rouge, puis vert.
+pub fn replace_preview(ui: &mut Ui, before: &str, after: &str, max_w: f32) {
+    let short = |s: &str| -> String {
+        let s = s.replace('\n', "⏎").replace('\t', "→");
+        if s.chars().count() > 40 { format!("{}…", s.chars().take(40).collect::<String>()) } else { s }
+    };
+    let font = FontId::monospace(12.5);
+    let a = ui.painter().layout_no_wrap(short(before), font.clone(), theme::DANGER);
+    let b = ui.painter().layout_no_wrap(if after.is_empty() { t("(rien)").to_string() } else { short(after) }, font, if after.is_empty() { theme::FAINT } else { theme::SUCCESS });
+    let w = (a.size().x + b.size().x + 52.0).min(max_w);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+    let pt = ui.painter().with_clip_rect(r);
+    let ra = Rect::from_min_size(pos2(r.left(), r.center().y - 10.0), vec2(a.size().x + 12.0, 20.0));
+    pt.rect_filled(ra, 4.0, widgets::alpha(theme::DANGER, 0.14));
+    let ya = ra.center().y;
+    pt.galley(pos2(ra.left() + 6.0, ya - a.size().y / 2.0), a.clone(), theme::DANGER);
+    pt.hline((ra.left() + 5.0)..=(ra.right() - 5.0), ya, Stroke::new(1.0, widgets::alpha(theme::DANGER, 0.8)));
+    pt.text(pos2(ra.right() + 14.0, ya), Align2::CENTER_CENTER, "→", FontId::proportional(13.0), theme::FAINT);
+    let rb = Rect::from_min_size(pos2(ra.right() + 28.0, r.center().y - 10.0), vec2(b.size().x + 12.0, 20.0));
+    pt.rect_filled(rb, 4.0, widgets::alpha(theme::SUCCESS, 0.14));
+    pt.galley(pos2(rb.left() + 6.0, rb.center().y - b.size().y / 2.0), b, theme::SUCCESS);
+}
+
+/// Petit bouton carré de la barre : flèche haut/bas (dessinée) ou icône.
+pub enum Glyph {
+    Up,
+    Down,
+    Icon(Icon),
+}
+
+pub fn tool(ui: &mut Ui, id: Id, glyph: Glyph, tip: &str, enabled: bool) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+    let resp = ui.interact(r, id, if enabled { Sense::click() } else { Sense::hover() }).on_hover_text(tip);
+    let hv = widgets::ease(ui.ctx(), resp.id, resp.hovered() && enabled);
+    if hv > 0.0 {
+        ui.painter().rect_filled(r.shrink(2.0), 6.0, theme::RAISE_2.gamma_multiply(hv));
+    }
+    let color = if enabled { theme::mix(theme::MUTED, theme::TEXT, hv) } else { theme::mix(theme::FAINT, theme::SOLID, 0.4) };
+    let c = r.center();
+    let s = Stroke::new(1.6, color);
+    match glyph {
+        Glyph::Up => {
+            ui.painter().line_segment([pos2(c.x - 4.5, c.y + 2.5), pos2(c.x, c.y - 2.5)], s);
+            ui.painter().line_segment([pos2(c.x, c.y - 2.5), pos2(c.x + 4.5, c.y + 2.5)], s);
+        }
+        Glyph::Down => {
+            ui.painter().line_segment([pos2(c.x - 4.5, c.y - 2.5), pos2(c.x, c.y + 2.5)], s);
+            ui.painter().line_segment([pos2(c.x, c.y + 2.5), pos2(c.x + 4.5, c.y - 2.5)], s);
+        }
+        Glyph::Icon(i) => icons::paint(ui.painter(), i, Rect::from_center_size(c, vec2(14.0, 14.0)), color),
+    }
+    resp.clicked() && enabled
+}
+
+/// Bouton de texte de la barre (« Remplacer », « Tout remplacer ») : discret ou d'accent.
+pub fn text_button(ui: &mut Ui, id: Id, text: &str, tip: &str, primary: bool, enabled: bool) -> bool {
+    let g = ui.painter().layout_no_wrap(text.to_string(), widgets::medium(12.5), theme::TEXT);
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 28.0), Sense::hover());
+    let resp = ui.interact(r, id, if enabled { Sense::click() } else { Sense::hover() }).on_hover_text(tip);
+    let hv = widgets::ease(ui.ctx(), resp.id, resp.hovered() && enabled);
+    let (fill, color) = match (primary, enabled) {
+        (_, false) => (theme::RAISE, theme::FAINT),
+        (true, true) => (theme::mix(theme::ACCENT_FILL, theme::ACCENT, 0.4 * hv), Color32::WHITE),
+        (false, true) => (theme::mix(theme::RAISE, theme::RAISE_2, hv), theme::TEXT),
+    };
+    ui.painter().rect_filled(r, 6.0, fill);
+    if !primary {
+        ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    }
+    ui.painter().galley_with_override_text_color(pos2(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0), g, color);
+    resp.clicked() && enabled
+}
