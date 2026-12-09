@@ -6,6 +6,7 @@ pub mod docs;
 pub mod document;
 pub mod fold;
 pub mod history;
+pub mod http;
 pub mod ignore_rules;
 pub mod index;
 pub mod language;

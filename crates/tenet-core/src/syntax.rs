@@ -339,7 +339,7 @@ pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
         Language::Nginx => try_build(tree_sitter_nginx::LANGUAGE.into(), include_str!("../queries/nginx.scm"), ""),
         Language::Pascal => try_build(tree_sitter_pascal::LANGUAGE.into(), include_str!("../queries/pascal.scm"), ""),
         Language::Lua => try_build(tree_sitter_lua::LANGUAGE.into(), tree_sitter_lua::HIGHLIGHTS_QUERY, ""),
-        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Plain => None,
+        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Plain => None,
     };
     let leaked: Option<&'static LangConfig> = built.map(|c| &*Box::leak(Box::new(c)));
     cache.lock().unwrap().insert(lang, leaked);

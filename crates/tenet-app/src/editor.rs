@@ -94,6 +94,8 @@ pub struct ViewOptions<'a> {
     pub sql_db: Option<(&'a str, SqlState)>,
     /// Lignes marquées d'un signet (F11).
     pub bookmarks: &'a [usize],
+    /// Fichiers .http : lignes des requêtes, marquées ▶ dans la gouttière (clic : `http_run`).
+    pub run_lines: &'a [usize],
     /// Une fenêtre est ouverte par-dessus : l'éditeur ignore le survol et les clics.
     pub blocked: bool,
     /// Lignes modifiées par rapport à git HEAD : barres et triangles dans la gouttière.
@@ -290,6 +292,8 @@ pub struct EditorView {
     pub caret_screen: Pos2,
     /// Clic sur une marque git de la gouttière : (indice du bloc, position à l'écran).
     pub git_click: Option<(usize, Pos2)>,
+    /// Requête HTTP à exécuter (ligne) : clic sur ▶ ou Ctrl-Entrée dans un fichier .http.
+    pub http_run: Option<usize>,
     /// Parenthèse dont l'aide a été fermée par Échap : elle ne revient pas pour cet appel.
     pub param_dismissed: Option<usize>,
     /// Survol : position sous la souris, depuis quand, déjà demandée.
@@ -332,6 +336,7 @@ impl Default for EditorView {
             lsp_wanted: None,
             caret_screen: Pos2::ZERO,
             git_click: None,
+            http_run: None,
             param_dismissed: None,
             hover: None,
             hover_request: None,
@@ -881,7 +886,8 @@ impl EditorView {
         ui.allocate_rect(full, Sense::hover());
         let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
         let blame_w = if opts.blame.is_some() { (16.0 * m.char_w * 0.82).round() + 10.0 } else { 0.0 };
-        let gutter_w = (digits + 4.0) * m.char_w + blame_w;
+        let run_w = if opts.run_lines.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
+        let gutter_w = (digits + 4.0) * m.char_w + blame_w + run_w;
         let content_w = (self.max_width + m.char_w * 8.0).max(0.0);
         let hbar = content_w > full.width() - gutter_w - SCROLLBAR_W;
         let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
@@ -890,6 +896,7 @@ impl EditorView {
         let text_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.top()), rect.max);
         let gutter = Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom()));
         let fold_zone = Rect::from_min_max(pos2(gutter.right() - m.char_w * 1.8, gutter.top()), gutter.max);
+        let run_zone = Rect::from_min_max(pos2(gutter.left() + blame_w, gutter.top()), pos2(gutter.left() + blame_w + run_w, gutter.bottom()));
         self.page_lines = ((rect.height() / m.line_h) as usize).saturating_sub(2).max(1);
         // Une fenêtre (sélecteur, menu…) est ouverte : pas de survol ni de clic dans l'éditeur.
         let hover_p = if opts.blocked { None } else { response.hover_pos() };
@@ -1008,7 +1015,11 @@ impl EditorView {
             }
             self.completion = None;
             let git_hit = git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y);
-            if let Some(i) = git_hit {
+            let run_hit = run_zone.contains(p).then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1)))).filter(|l| opts.run_lines.contains(l));
+            if let Some(line) = run_hit {
+                gutter_click = true;
+                self.http_run = Some(line);
+            } else if let Some(i) = git_hit {
                 gutter_click = true;
                 // La fenêtre s'ouvre sous le bloc : bord bas de sa dernière ligne.
                 let c = &opts.git_changes[i];
@@ -1552,7 +1563,7 @@ impl EditorView {
                 }
             }
             if let Some(sev) = worst {
-                painter.circle_filled(pos2(rect.left() + blame_w + m.char_w * 0.7, y + m.line_h / 2.0), 3.0, sev.color());
+                painter.circle_filled(pos2(rect.left() + blame_w + run_w + m.char_w * 0.7, y + m.line_h / 2.0), 3.0, sev.color());
             }
             // Curseurs
             if focused || doc.sels.len() > 1 {
@@ -1576,6 +1587,18 @@ impl EditorView {
                 let (top, bot, notch) = (cy - 5.5, cy + 5.5, cy + 2.5);
                 painter.add(Shape::convex_polygon(vec![pos2(x - 3.0, top), pos2(x, top), pos2(x, notch), pos2(x - 3.0, bot)], theme::ACCENT, Stroke::NONE));
                 painter.add(Shape::convex_polygon(vec![pos2(x, top), pos2(x + 3.0, top), pos2(x + 3.0, bot), pos2(x, notch)], theme::ACCENT, Stroke::NONE));
+            }
+            // Requête HTTP : triangle vert, plus vif au survol.
+            if opts.run_lines.contains(&line) {
+                let c = pos2(run_zone.center().x, y + m.line_h / 2.0);
+                let hot = hover_p.is_some_and(|p| run_zone.contains(p) && p.y >= y && p.y < y + m.line_h);
+                if hot {
+                    painter.rect_filled(Rect::from_center_size(c, vec2(run_w - 2.0, m.line_h - 2.0)), CornerRadius::same(4), theme::SUCCESS.gamma_multiply(0.18));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let h = (m.line_h * 0.24).min(run_w * 0.3);
+                let color = if hot { theme::mix(theme::SUCCESS, theme::TEXT, 0.25) } else { theme::SUCCESS };
+                painter.add(Shape::convex_polygon(vec![pos2(c.x - h * 0.75, c.y - h), pos2(c.x + h, c.y), pos2(c.x - h * 0.75, c.y + h)], color, Stroke::NONE));
             }
             // git blame : date et auteur, en petit, à gauche de la gouttière.
             if let Some(label) = opts.blame.and_then(|b| b.get(line)).filter(|l| !l.is_empty()) {
@@ -2177,6 +2200,7 @@ impl EditorView {
             Key::PageUp => doc.move_sels(Move::PageUp(page), shift),
             Key::PageDown => doc.move_sels(Move::PageDown(page), shift),
             // Édition
+            Key::Enter if ctrl && doc.language == tenet_core::Language::Http => self.http_run = Some(doc.line_of(doc.primary().head)),
             Key::Enter if shift => {
                 doc.move_sels(Move::End, false);
                 doc.type_text("\n");

@@ -890,6 +890,49 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Syntaxe : « {} » manquant", "Syntax: missing “{}”", "Sintaxis: falta «{}»"),
     ("Erreur de syntaxe", "Syntax error", "Error de sintaxis"),
     ("syntaxe", "syntax", "sintaxis"),
+    // Client HTTP (.http)
+    ("Exécuter la requête HTTP", "Run HTTP request", "Ejecutar la petición HTTP"),
+    ("Ouvrez un fichier .http pour exécuter une requête", "Open a .http file to run a request", "Abra un archivo .http para ejecutar una petición"),
+    ("o", "B", "B"),
+    ("Ko", "KB", "KB"),
+    ("Mo", "MB", "MB"),
+    ("Délai dépassé ({} s)", "Timed out ({} s)", "Tiempo agotado ({} s)"),
+    ("Connexion impossible", "Could not connect", "No se pudo conectar"),
+    ("Trop de redirections", "Too many redirects", "Demasiadas redirecciones"),
+    ("Requête invalide", "Invalid request", "Petición no válida"),
+    ("Échec de la requête", "Request failed", "La petición falló"),
+    ("Fichier du corps illisible : {} ({})", "Cannot read body file: {} ({})", "No se puede leer el archivo del cuerpo: {} ({})"),
+    ("Variables non définies : {}", "Undefined variables: {}", "Variables no definidas: {}"),
+    ("Méthode invalide : {}", "Invalid method: {}", "Método no válido: {}"),
+    ("En-tête invalide : {}", "Invalid header: {}", "Cabecera no válida: {}"),
+    ("Pas de requête HTTP sous le curseur", "No HTTP request under the caret", "No hay ninguna petición HTTP bajo el cursor"),
+    ("Environnement illisible : {}", "Unreadable environment: {}", "Entorno ilegible: {}"),
+    ("Choisissez un environnement dans la barre au-dessus du fichier.", "Pick an environment in the bar above the file.", "Elija un entorno en la barra sobre el archivo."),
+    ("Client HTTP", "HTTP Client", "Cliente HTTP"),
+    ("1 requête", "1 request", "1 petición"),
+    ("{} requêtes", "{} requests", "{} peticiones"),
+    ("Exécuter", "Run", "Ejecutar"),
+    ("Exécuter la requête sous le curseur", "Run the request under the caret", "Ejecutar la petición bajo el cursor"),
+    ("Environnement : {}", "Environment: {}", "Entorno: {}"),
+    ("Sans environnement", "No environment file", "Sin archivo de entornos"),
+    ("Aucun environnement", "No environment", "Ningún entorno"),
+    ("Environnements de {}", "Environments from {}", "Entornos de {}"),
+    ("Aucun fichier http-client.env.json dans ce dossier ni au-dessus", "No http-client.env.json in this folder or above", "Ningún http-client.env.json en esta carpeta ni por encima"),
+    ("Ouvrir http-client.env.json", "Open http-client.env.json", "Abrir http-client.env.json"),
+    ("Ouvrir http-client.private.env.json", "Open http-client.private.env.json", "Abrir http-client.private.env.json"),
+    ("Réponse", "Response", "Respuesta"),
+    ("Afficher la dernière réponse", "Show the last response", "Mostrar la última respuesta"),
+    ("Fermer", "Close", "Cerrar"),
+    ("Réponses précédentes", "Previous responses", "Respuestas anteriores"),
+    ("Envoi… {}", "Sending… {}", "Enviando… {}"),
+    ("Brut", "Raw", "Sin formato"),
+    ("Ouvrir dans un onglet", "Open in a tab", "Abrir en una pestaña"),
+    ("Copier le corps", "Copy body", "Copiar el cuerpo"),
+    ("Réponse copiée", "Response copied", "Respuesta copiada"),
+    ("En-têtes de la réponse ({})", "Response headers ({})", "Cabeceras de la respuesta ({})"),
+    ("Requête envoyée", "Sent request", "Petición enviada"),
+    ("Contenu binaire ({}), non affiché", "Binary content ({}), not shown", "Contenido binario ({}), no se muestra"),
+    ("Corps vide", "Empty body", "Cuerpo vacío"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -906,7 +949,7 @@ mod tests {
     fn every_text_is_translated() {
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         keys.extend(crate::commands::ENTRIES.iter().map(|e| e.fr.to_string()));

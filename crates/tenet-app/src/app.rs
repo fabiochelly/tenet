@@ -597,6 +597,8 @@ pub struct App {
     term_focus_request: bool,
     /// État docker compose du fichier compose affiché.
     docker: Option<crate::docker::Watch>,
+    /// Client HTTP des fichiers .http : environnement, requête en cours, réponses.
+    http: crate::httpview::HttpClient,
     /// Version de settings.json déjà vérifiée.
     settings_checked: u64,
     /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q).
@@ -697,6 +699,7 @@ impl App {
             term_focused: false,
             term_focus_request: false,
             docker: None,
+            http: Default::default(),
             settings_checked: u64::MAX,
             hover_pending: false,
             tool_diags: HashMap::new(),
@@ -1883,6 +1886,18 @@ impl App {
                     self.message = Some((t("Pas encore de constantes déclarées (projet sans PHP, ou index en cours)").into(), false));
                 }
             }
+            Cmd::HttpRun => {
+                if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+                    && t.doc.language == Language::Http
+                {
+                    let line = t.doc.line_of(t.doc.primary().head);
+                    if let Err(e) = self.http.run(ctx, &t.doc, line, &self.root) {
+                        self.message = Some((e, true));
+                    }
+                } else {
+                    self.message = Some((crate::i18n::t("Ouvrez un fichier .http pour exécuter une requête").into(), false));
+                }
+            }
             Cmd::About => self.about.open = true,
             _ => {}
         }
@@ -2704,6 +2719,21 @@ impl App {
             tab.doc.seal_history();
             tab.doc.apply(vec![(range, text)], Kind::Other);
             tab.doc.seal_history();
+        }
+    }
+
+    /// Ce que demande le client HTTP (barre ou panneau de réponse).
+    fn http_action(&mut self, ctx: &egui::Context, action: Option<crate::httpview::Action>) {
+        use crate::httpview::Action;
+        match action {
+            Some(Action::Scratch(text, lang)) => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Editor(Box::new(EditorTab::new(Document::new(&text, lang)))));
+                self.active = at;
+            }
+            Some(Action::Open(p)) => self.open(ctx, &p, None),
+            Some(Action::Message(m, error)) => self.message = Some((m, error)),
+            None => {}
         }
     }
 
@@ -5620,6 +5650,7 @@ impl eframe::App for App {
                 "log" => self.run(&ctx, Cmd::GitLog),
                 "terminal" => self.run(&ctx, Cmd::Terminal),
                 "claude" => self.run(&ctx, Cmd::ClaudeCode),
+                "http" => self.run(&ctx, Cmd::HttpRun),
                 c if c.starts_with("merge=") => self.open_merge(Path::new(&c[6..])),
                 _ => {}
             }
@@ -5728,6 +5759,16 @@ impl eframe::App for App {
             self.save_session();
         }
         let metrics = Metrics::new(ui, self.settings.code_font_size, self.settings.line_height);
+        // Fichier .http : la réponse à droite de l'éditeur.
+        if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+            && t.doc.language == Language::Http
+            && self.http.has_panel()
+        {
+            let font = metrics.font.clone();
+            let width = (ui.available_width() * 0.42).clamp(300.0, 720.0);
+            let action = Panel::right("http-response").frame(Frame::new().fill(theme::FIELD)).resizable(true).default_size(width).size_range(260.0..=1400.0).show(ui, |ui| self.http.panel(ui, &font)).inner;
+            self.http_action(&ctx, action);
+        }
         let diags = self.active_diagnostics();
         let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
         let mut git_popup = None;
@@ -5740,6 +5781,12 @@ impl eframe::App for App {
             if is_editor {
                 self.docker_bar(&ctx, ui);
                 self.settings_bar(&ctx, ui);
+                if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+                    && t.doc.language == Language::Http
+                {
+                    let action = self.http.bar(ui, &t.doc, &self.root);
+                    self.http_action(&ctx, action);
+                }
             }
             let matches = if self.find.open { self.find.cache.as_ref().map(|c| c.2.clone()) } else { None };
             // Noms des paramètres pour les indications : mêmes sources que l'aide aux paramètres,
@@ -5804,6 +5851,10 @@ impl eframe::App for App {
                 _ => Vec::new(),
             };
             let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open;
+            let http_lines = match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
+                _ => Vec::new(),
+            };
             let opts = ViewOptions {
                 blocked,
                 git_changes: &git_changes,
@@ -5827,6 +5878,7 @@ impl eframe::App for App {
                 sql_marker: self.settings.sql_marker,
                 sql_db: self.sql_db.as_ref().map(|d| (d.database.as_str(), d.state())),
                 bookmarks: &bookmark_lines,
+                run_lines: &http_lines,
                 blame: blame_lines.as_deref().map(|v| v.as_slice()),
                 param_names: names_ctx.is_some().then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
                 usage_count: usage_index.is_some().then_some(&usage_of as &dyn Fn(&str) -> u32),
@@ -5854,6 +5906,12 @@ impl eframe::App for App {
                     t.view.show(ui, &mut t.doc, &metrics, &opts);
                     if let Some(pos) = t.view.usages_click.take() {
                         usages_wanted = Some(pos);
+                    }
+                    // Fichier .http : ▶ de la gouttière ou Ctrl-Entrée.
+                    if let Some(line) = t.view.http_run.take()
+                        && let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root)
+                    {
+                        self.message = Some((e, true));
                     }
                     // Diagnostic : TENET_TEST_HUNK=n ouvre le bloc git n une fois.
                     if let Some(n) = std::env::var("TENET_TEST_HUNK").ok().and_then(|v| v.parse::<usize>().ok())

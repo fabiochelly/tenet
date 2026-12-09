@@ -23,6 +23,7 @@ fn rules(lang: Language) -> &'static [Rule] {
     static DOCKER: OnceLock<Vec<Rule>> = OnceLock::new();
     static CONF: OnceLock<Vec<Rule>> = OnceLock::new();
     static MD: OnceLock<Vec<Rule>> = OnceLock::new();
+    static HTTP: OnceLock<Vec<Rule>> = OnceLock::new();
     match lang {
         Language::Dockerfile => DOCKER.get_or_init(|| {
             vec![
@@ -61,6 +62,26 @@ fn rules(lang: Language) -> &'static [Rule] {
                 r(r"^\s*>.*$", 0, Highlight::Comment),
                 r(r"^\s*```.*$", 0, Highlight::Escape),
                 r(r"^\s*#{1,6}\s.*$", 0, Highlight::Keyword),
+            ]
+        }),
+        // Client HTTP : ligne de requête, en-têtes, variables, séparateurs ; le corps (JSON le
+        // plus souvent) garde ses chaînes et ses nombres ; le script de réponse s'efface.
+        Language::Http => HTTP.get_or_init(|| {
+            vec![
+                r(r"\b-?\d+(\.\d+)?\b|\b(true|false|null)\b", 0, Highlight::Number),
+                r(r#""(?:[^"\\]|\\.)*""#, 0, Highlight::String),
+                r(r#""(?:[^"\\]|\\.)*"\s*:"#, 0, Highlight::Property),
+                r(r"^\s*(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\s+(\S+)", 2, Highlight::String),
+                r(r"^\s*(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\b", 1, Highlight::Keyword),
+                r(r"^\s*https?://\S+", 0, Highlight::String),
+                r(r"\s(HTTP/[\d.]+)\s*$", 1, Highlight::Constant),
+                r(r"^([A-Za-z][\w-]*)(:)\s", 1, Highlight::Property),
+                r(r"^\s*<@?\s+\S.*$", 0, Highlight::Attribute),
+                r(r"^\s*@[\w.-]+\s*=", 0, Highlight::Parameter),
+                r(r"\{\{\s*\$?[\w.-]+(\([^)]*\))?\s*\}\}", 0, Highlight::PhpVariable),
+                r(r"^\s*(#|//).*$|^\s*>\s*\{%.*$|^\s*%\}\s*$|^\s*<>.*$", 0, Highlight::Comment),
+                r(r"^\s*(#|//)\s*(@[\w-]+)", 2, Highlight::Decorator),
+                r(r"^\s*###.*$", 0, Highlight::Keyword),
             ]
         }),
         _ => &[],
@@ -114,5 +135,12 @@ mod tests {
         assert_eq!(c[0], (0, 9, Highlight::Property));
         assert_eq!(c.last().unwrap().2, Highlight::Comment);
         assert_eq!(highlight_line(Language::Markdown, "## Titre"), vec![(0, 8, Highlight::Keyword)]);
+        let h = highlight_line(Language::Http, "POST {{host}}/api HTTP/1.1");
+        assert_eq!(h[0], (0, 4, Highlight::Keyword));
+        assert!(h.contains(&(5, 13, Highlight::PhpVariable)));
+        assert_eq!(h.last().unwrap(), &(18, 26, Highlight::Constant));
+        assert_eq!(highlight_line(Language::Http, "Content-Type: x")[0], (0, 12, Highlight::Property));
+        assert_eq!(highlight_line(Language::Http, "### Connexion"), vec![(0, 13, Highlight::Keyword)]);
+        assert_eq!(highlight_line(Language::Http, "# @name login")[1], (2, 7, Highlight::Decorator));
     }
 }
