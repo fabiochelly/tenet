@@ -94,6 +94,8 @@ pub struct ViewOptions<'a> {
     pub sql_db: Option<(&'a str, SqlState)>,
     /// Lignes marquées d'un signet (F11).
     pub bookmarks: &'a [usize],
+    /// Signets numérotés : (ligne, chiffre).
+    pub numbered: &'a [(usize, u8)],
     /// Fichiers .http : lignes des requêtes, marquées ▶ dans la gouttière (clic : `http_run`).
     pub run_lines: &'a [usize],
     /// Une fenêtre est ouverte par-dessus : l'éditeur ignore le survol et les clics.
@@ -1593,7 +1595,12 @@ impl EditorView {
             let num_x = fold_zone.left() - m.char_w * 0.6 - num.size().x;
             painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
             // Signet : un petit ruban devant le numéro.
-            if opts.bookmarks.contains(&line) {
+            if let Some(&(_, digit)) = opts.numbered.iter().find(|b| b.0 == line) {
+                // Signet numéroté : son chiffre dans une pastille.
+                let r = Rect::from_center_size(pos2(num_x - 10.0, y + m.line_h / 2.0), vec2(13.0, 14.0));
+                painter.rect_filled(r, 3.0, theme::ACCENT);
+                painter.text(r.center(), egui::Align2::CENTER_CENTER, digit.to_string(), FontId::monospace(10.5), theme::EDITOR_BG);
+            } else if opts.bookmarks.contains(&line) {
                 let (x, cy) = (num_x - 9.0, y + m.line_h / 2.0);
                 // Ruban à encoche : deux quadrilatères convexes.
                 let (top, bot, notch) = (cy - 5.5, cy + 5.5, cy + 2.5);
@@ -2197,6 +2204,8 @@ impl EditorView {
             Key::ArrowRight if ctrl => doc.move_sels(Move::WordRight, shift),
             Key::ArrowLeft => doc.move_sels(Move::Left, shift),
             Key::ArrowRight => doc.move_sels(Move::Right, shift),
+            Key::ArrowUp if ctrl && shift && !alt => doc.move_lines(false),
+            Key::ArrowDown if ctrl && shift && !alt => doc.move_lines(true),
             Key::ArrowUp if ctrl && !alt => doc.goto_member(false),
             Key::ArrowDown if ctrl && !alt => doc.goto_member(true),
             Key::ArrowUp if alt && shift => doc.move_lines(false),

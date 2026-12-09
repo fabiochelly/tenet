@@ -198,6 +198,8 @@ pub struct ProjectSession {
     pub recent_files: Vec<PathBuf>,
     /// Signets : fichier, ligne, texte de la ligne (pour la retrouver si elle a bougé).
     pub bookmarks: Vec<(PathBuf, usize, String)>,
+    /// Signets numérotés (Ctrl-Maj-1…9) : chiffre, fichier, ligne, texte de la ligne.
+    pub numbered: Vec<(u8, PathBuf, usize, String)>,
     /// Dossiers exclus : absents du Ctrl-clic et de la recherche dans le projet.
     pub excluded: Vec<PathBuf>,
     /// La base qui valide les requêtes SQL : (connexion biodb, base).
@@ -207,7 +209,7 @@ pub struct ProjectSession {
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), excluded: Vec::new(), sql_db: None }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None }
     }
 }
 
