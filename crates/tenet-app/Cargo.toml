@@ -15,6 +15,9 @@ biodb-core = { path = "../biodb-core" }
 biodb-sql = { path = "../biodb-sql" }
 # L'interface de biodb, affichée dans tenet (mode Bases de données).
 biodb-app = { path = "../biodb-app" }
+# Déploiements : SSH (russh, comme biodb) et SFTP.
+russh = "0.66"
+russh-sftp = "4"
 tenet-core = { path = "../tenet-core" }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
 egui = "0.37.0"
@@ -27,7 +30,7 @@ memmap2 = "0.9"
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "io-util"] }
 ttf-parser = "0.25"
 
 [target.'cfg(target_os = "linux")'.dependencies]

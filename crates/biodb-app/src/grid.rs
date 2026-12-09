@@ -730,9 +730,18 @@ pub fn show(ui: &mut Ui, set: &mut ResultSet, state: &mut GridState, font_size: 
     // Column resizing: a drag near a column's right edge.
     let resize_id = egui::Id::unique(("grid-resize", salt));
     let mut resizing: Option<usize> = ui.data(|d| d.get_temp(resize_id));
-    let near_edge = pointer.and_then(|p| (0..ncols).find(|&dc| (p.x - (hx + xs[dc + 1])).abs() <= 4.0 && p.x > header.min.x + num_w));
+    let edge_at = |p: egui::Pos2| (0..ncols).find(|&dc| (p.x - (hx + xs[dc + 1])).abs() <= 5.0 && p.x > header.min.x + num_w);
+    let near_edge = pointer.and_then(edge_at);
     if head_resp.drag_started() {
-        resizing = near_edge;
+        // Là où le bouton a été enfoncé : egui ne déclare le glissement qu'après quelques
+        // pixels, quand le pointeur a déjà quitté le bord.
+        let origin = ui.input(|i| i.pointer.press_origin()).filter(|p| header.contains(*p));
+        resizing = origin.and_then(edge_at).or(near_edge);
+        if let (Some(dc), Some(o), Some(p)) = (resizing, origin, pointer) {
+            // Le déplacement déjà fait avant que le glissement soit reconnu.
+            let c = vis[dc];
+            set.widths[c] = (set.widths[c] + (p.x - o.x) - head_resp.drag_delta().x).max(40.0);
+        }
     }
     if let Some(dc) = resizing.filter(|&dc| dc < ncols) {
         if head_resp.dragged() {

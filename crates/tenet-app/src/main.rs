@@ -34,6 +34,9 @@ mod phpmsg;
 mod inspect;
 mod magod;
 mod suppress;
+mod deploy;
+mod deployview;
+mod aboutview;
 #[allow(dead_code)]
 mod theme;
 mod widgets;

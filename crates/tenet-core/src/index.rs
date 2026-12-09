@@ -44,6 +44,9 @@ pub struct FileIndex {
     pub sigs: Vec<crate::signature::Signature>,
     /// PHP : classes (héritage, méthodes, constantes) et fonctions, pour les inspections.
     pub php: crate::phpcheck::Decls,
+    /// Références à des noms (appels, `->x`, `::x`, `new X`), en minuscules, avec leur nombre :
+    /// les compteurs d'usages au-dessus des méthodes.
+    pub refs: Vec<(Box<str>, u32)>,
 }
 
 pub fn index_text(lang: Language, text: &str) -> FileIndex {
@@ -80,7 +83,51 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         }
     }
     let sigs = crate::signature::signatures(&syntax, &rope, lang);
-    FileIndex { symbols, defines, sigs, php }
+    FileIndex { symbols, defines, sigs, php, refs: references(text) }
+}
+
+/// Les noms référencés dans un texte : suivis de `(`, ou précédés de `->`, `?->`, `::`, `.`
+/// ou `new`, sauf les déclarations (`function x(`, `def x(`). Un balayage d'octets, sans
+/// arbre : quelques ms pour un gros fichier.
+pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !ident(b[i]) || b[i].is_ascii_digit() || (i > 0 && (ident(b[i - 1]) || b[i - 1] == b'$')) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && ident(b[i]) {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if word.len() < 2 {
+            continue;
+        }
+        // Ce qui précède (espaces sautés) et ce qui suit.
+        let mut p = start;
+        while p > 0 && (b[p - 1] == b' ' || b[p - 1] == b'\t') {
+            p -= 1;
+        }
+        let before = &b[..p];
+        let mut n = i;
+        while n < b.len() && (b[n] == b' ' || b[n] == b'\t') {
+            n += 1;
+        }
+        let call = n < b.len() && b[n] == b'(';
+        let member = before.ends_with(b"->") || before.ends_with(b"::") || (before.ends_with(b".") && !before.ends_with(b".."));
+        let new = before.len() >= 3 && before.ends_with(b"new") && (before.len() == 3 || !ident(before[before.len() - 4]));
+        let decl = ["function", "def", "fn", "fun"].iter().any(|k| before.ends_with(k.as_bytes()) && (before.len() == k.len() || !ident(before[before.len() - k.len() - 1])));
+        if (call || member || new) && !decl {
+            *counts.entry(word.to_ascii_lowercase()).or_default() += 1;
+        }
+    }
+    let mut v: Vec<(Box<str>, u32)> = counts.into_iter().map(|(k, n)| (k.into_boxed_str(), n)).collect();
+    v.sort();
+    v
 }
 
 fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
@@ -134,5 +181,20 @@ fn classify(node: Node, src: &[u8]) -> (Option<String>, &'static str) {
         "array_creation_expression" => (None, "array"),
         "parenthesized_expression" => node.named_child(0).map_or((None, "mixed"), |n| classify(n, src)),
         _ => (None, "mixed"),
+    }
+}
+
+#[cfg(test)]
+mod refs_tests {
+    #[test]
+    fn counts_calls_but_not_declarations() {
+        let r = super::references("<?php\nclass A { function load() { $this->load(); self::make(); return new Item(); } }\nload ( ); $x->total; $s = 'a'.trim($b);\n");
+        let get = |k: &str| r.iter().find(|(n, _)| &**n == k).map(|x| x.1).unwrap_or(0);
+        assert_eq!(get("load"), 2);
+        assert_eq!(get("make"), 1);
+        assert_eq!(get("item"), 1);
+        assert_eq!(get("total"), 1);
+        assert_eq!(get("trim"), 1);
+        assert_eq!(get("function"), 0);
     }
 }

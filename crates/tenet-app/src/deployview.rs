@@ -1,0 +1,478 @@
+//! La fenêtre des déploiements : la liste (commune à tous les projets) à gauche, la fiche
+//! choisie à droite (connexion SSH, correspondances, usage par le projet ouvert).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use biodb_core::config::SshAuth;
+use egui::{Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+
+use crate::deploy::{Config, Deployment, Mapping, SshHost};
+use crate::i18n::{t, tr};
+use crate::icons::{self, Icon};
+use crate::{theme, widgets};
+
+/// Ce que la fenêtre demande à l'application.
+pub enum Request {
+    Test(Deployment),
+    /// La configuration a été enregistrée (l'app relit la sienne).
+    Saved,
+}
+
+#[derive(Default)]
+pub struct DeployWindow {
+    pub open: bool,
+    config: Config,
+    selected: usize,
+    /// Secrets saisis, pas encore scellés : identifiant → mot de passe ou phrase de passe.
+    secrets: HashMap<String, String>,
+    hosts: Option<Vec<SshHost>>,
+    /// Résultat du dernier test, par déploiement.
+    pub tests: HashMap<String, Option<Result<String, String>>>,
+    message: Option<(String, bool)>,
+    /// Suppression demandée : un second clic confirme.
+    confirm_delete: bool,
+    dirty: bool,
+}
+
+impl DeployWindow {
+    pub fn open(&mut self, root: &Path) {
+        self.config = Config::load();
+        self.secrets.clear();
+        self.message = None;
+        self.confirm_delete = false;
+        self.dirty = false;
+        self.open = true;
+        // Le premier déploiement du projet, sinon le premier.
+        let ids = self.config.projects.get(root).cloned().unwrap_or_default();
+        self.selected = self.config.deployments.iter().position(|d| ids.contains(&d.id)).unwrap_or(0);
+    }
+
+    /// Scelle les secrets saisis et enregistre.
+    fn save(&mut self) -> Result<(), String> {
+        for (id, plain) in std::mem::take(&mut self.secrets) {
+            let Some(d) = self.config.deployments.iter_mut().find(|d| d.id == id) else { continue };
+            let sealed = if plain.is_empty() { None } else { Some(crate::deploy::seal(&plain)?) };
+            match &mut d.ssh.auth {
+                SshAuth::Password { password } => *password = sealed,
+                SshAuth::Key { passphrase, .. } => *passphrase = sealed,
+                SshAuth::Agent => {}
+            }
+        }
+        self.config.save()?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, root: &Path) -> Vec<Request> {
+        let mut out = Vec::new();
+        if !self.open {
+            return out;
+        }
+        let screen = ctx.content_rect();
+        // Voile derrière la fenêtre.
+        let veil = egui::LayerId::new(egui::Order::Foreground, Id::unique("deploy-veil"));
+        ctx.layer_painter(veil).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+        let size = vec2(980.0f32.min(screen.width() - 40.0), 640.0f32.min(screen.height() - 40.0));
+        let rect = Rect::from_center_size(screen.center(), size);
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(Id::unique("deploy-window")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme::SOLID)
+                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .corner_radius(CornerRadius::same(12))
+                .shadow(egui::Shadow { offset: [0, 18], blur: 48, spread: 0, color: Color32::from_black_alpha(200) })
+                .show(ui, |ui| {
+                    ui.set_min_size(size);
+                    ui.set_max_size(size);
+                    let r = ui.max_rect();
+                    // En-tête.
+                    let head = Rect::from_min_size(r.min, vec2(r.width(), 64.0));
+                    let p = ui.painter();
+                    p.text(pos2(head.left() + 24.0, head.top() + 22.0), Align2::LEFT_CENTER, t("Déploiements"), widgets::semibold(18.0), theme::TEXT);
+                    p.text(pos2(head.left() + 24.0, head.top() + 44.0), Align2::LEFT_CENTER, t("SSH (SFTP) · une liste pour tous les projets · envois à la demande"), FontId::proportional(12.5), theme::MUTED);
+                    let close_r = Rect::from_center_size(pos2(head.right() - 26.0, head.top() + 30.0), vec2(26.0, 26.0));
+                    let cr = ui.interact(close_r, Id::unique("deploy-close"), Sense::click());
+                    if cr.hovered() {
+                        ui.painter().rect_filled(close_r, 6.0, theme::RAISE);
+                    }
+                    widgets::close_cross(ui.painter(), close_r.center(), 5.0, if cr.hovered() { theme::TEXT } else { theme::MUTED });
+                    if cr.clicked() {
+                        close = true;
+                    }
+                    let import_r = Rect::from_min_size(pos2(close_r.left() - 190.0, head.top() + 17.0), vec2(176.0, 28.0));
+                    if button(ui, import_r, "deploy-import", &t("Importer d'IntelliJ"), Some(Icon::Pull), false).clicked() {
+                        match crate::deploy::import_intellij(&mut self.config, root) {
+                            Ok(rep) => {
+                                let mut msg = tr!("{} ajouté(s), {} mis à jour", rep.added.len(), rep.updated.len());
+                                if !rep.incomplete.is_empty() {
+                                    msg.push_str(&tr!(" — chemin distant à compléter : {}", rep.incomplete.join(", ")));
+                                }
+                                self.message = Some((msg, false));
+                                self.dirty = true;
+                            }
+                            Err(e) => self.message = Some((e, true)),
+                        }
+                    }
+                    ui.painter().hline(r.x_range(), head.bottom(), Stroke::new(1.0, theme::BORDER));
+                    // Liste.
+                    let list = Rect::from_min_max(pos2(r.left(), head.bottom()), pos2(r.left() + 280.0, r.bottom() - 56.0));
+                    ui.painter().vline(list.right(), list.y_range(), Stroke::new(1.0, theme::BORDER));
+                    self.list(ui, list, root);
+                    // Fiche.
+                    let form = Rect::from_min_max(pos2(list.right() + 1.0, head.bottom()), pos2(r.right(), r.bottom() - 56.0));
+                    if let Some(req) = self.form(ui, form, root) {
+                        out.push(req);
+                    }
+                    // Pied : message et enregistrement.
+                    let foot = Rect::from_min_max(pos2(r.left(), r.bottom() - 56.0), r.max);
+                    ui.painter().hline(r.x_range(), foot.top(), Stroke::new(1.0, theme::BORDER));
+                    if let Some((m, err)) = &self.message {
+                        let mut job = egui::text::LayoutJob::simple_singleline(m.clone(), FontId::proportional(12.5), if *err { theme::DANGER } else { theme::MUTED });
+                        job.wrap = egui::text::TextWrapping { max_width: foot.width() - 300.0, max_rows: 2, break_anywhere: false, overflow_character: Some('…') };
+                        let g = ui.painter().layout_job(job);
+                        ui.painter().galley(pos2(foot.left() + 24.0, foot.center().y - g.size().y / 2.0), g, theme::MUTED);
+                    }
+                    let save_r = Rect::from_min_size(pos2(foot.right() - 140.0, foot.center().y - 15.0), vec2(120.0, 30.0));
+                    if button(ui, save_r, "deploy-save", &t("Enregistrer"), Some(Icon::Check), true).clicked() || (self.dirty && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S))) {
+                        match self.save() {
+                            Ok(()) => {
+                                self.message = Some((t("Déploiements enregistrés").to_string(), false));
+                                out.push(Request::Saved);
+                            }
+                            Err(e) => self.message = Some((e, true)),
+                        }
+                    }
+                    if self.dirty {
+                        ui.painter().text(pos2(save_r.left() - 12.0, save_r.center().y), Align2::RIGHT_CENTER, t("modifications non enregistrées"), FontId::proportional(12.0), theme::WARNING);
+                    }
+                });
+        });
+        if close {
+            // Fermer enregistre : rien ne se perd.
+            if self.dirty {
+                match self.save() {
+                    Ok(()) => out.push(Request::Saved),
+                    Err(e) => {
+                        self.message = Some((e, true));
+                        return out;
+                    }
+                }
+            }
+            self.open = false;
+        }
+        out
+    }
+
+    fn list(&mut self, ui: &mut Ui, rect: Rect, root: &Path) {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 10.0))));
+        egui::ScrollArea::vertical().id_salt("deploy-list").auto_shrink([false, false]).max_height(rect.height() - 60.0).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            for (i, d) in self.config.deployments.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                let sel = i == self.selected;
+                if sel {
+                    ui.painter().rect_filled(r, 8.0, theme::mix(theme::FIELD, theme::ACCENT, 0.18));
+                } else if h > 0.0 {
+                    ui.painter().rect_filled(r, 8.0, theme::RAISE.gamma_multiply(h));
+                }
+                let used = self.config.uses(root, &d.id);
+                let dot = if used { theme::SUCCESS } else { theme::FAINT };
+                ui.painter().circle_filled(pos2(r.left() + 16.0, r.top() + 18.0), 3.5, dot);
+                let name = if d.name.is_empty() { t("(sans nom)").to_string() } else { d.name.clone() };
+                ui.painter().text(pos2(r.left() + 30.0, r.top() + 18.0), Align2::LEFT_CENTER, name, widgets::medium(13.5), theme::TEXT);
+                let addr = if d.ssh.host.is_empty() { t("hôte à renseigner").to_string() } else { d.address() };
+                ui.painter().text(pos2(r.left() + 30.0, r.top() + 36.0), Align2::LEFT_CENTER, addr, FontId::proportional(12.0), theme::MUTED);
+                if used {
+                    pill(ui.painter(), pos2(r.right() - 10.0, r.top() + 18.0), &t("ce projet"), theme::SUCCESS);
+                }
+                if resp.clicked() {
+                    self.selected = i;
+                    self.confirm_delete = false;
+                }
+            }
+            if self.config.deployments.is_empty() {
+                ui.add_space(16.0);
+                ui.label(egui::RichText::new(t("Aucun déploiement. Créez-en un, ou importez ceux d'IntelliJ.")).color(theme::MUTED).size(12.5));
+            }
+        });
+        let add = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - 44.0), vec2(rect.width() - 20.0, 32.0));
+        if button(ui, add, "deploy-new", &t("Nouveau déploiement"), Some(Icon::Plus), false).clicked() {
+            let mut d = Deployment::new(&t("Nouveau déploiement"));
+            d.mappings.push(Mapping { local: root.to_path_buf(), remote: String::new() });
+            let id = d.id.clone();
+            self.config.deployments.push(d);
+            self.config.set_used(root, &id, true);
+            self.selected = self.config.deployments.len() - 1;
+            self.dirty = true;
+        }
+    }
+
+    fn form(&mut self, ui: &mut Ui, rect: Rect, root: &Path) -> Option<Request> {
+        let mut req = None;
+        let Some(d) = self.config.deployments.get(self.selected).cloned() else {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, t("Choisissez ou créez un déploiement"), FontId::proportional(13.0), theme::FAINT);
+            return None;
+        };
+        let mut d2 = d.clone();
+        let mut used = self.config.uses(root, &d.id);
+        let used_before = used;
+        let mut delete = false;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(24.0, 16.0))));
+        egui::ScrollArea::vertical().id_salt(("deploy-form", d.id.clone())).auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let w = ui.available_width();
+            label(ui, &t("Nom"));
+            field(ui, &mut d2.name, "", w);
+            ui.add_space(10.0);
+            section(ui, &t("Connexion SSH"));
+            // Préremplissage depuis ~/.ssh/config et IntelliJ.
+            let hosts = self.hosts.get_or_insert_with(crate::deploy::system_hosts).clone();
+            if !hosts.is_empty() {
+                egui::ComboBox::from_id_salt(("deploy-hosts", d.id.clone()))
+                    .width(w.min(420.0))
+                    .selected_text(egui::RichText::new(t("Reprendre une connexion du système…")).color(theme::MUTED))
+                    .show_ui(ui, |ui| {
+                        for h in &hosts {
+                            let addr = format!("{}  ·  {}@{}{}", h.alias, h.ssh.user, h.ssh.host, if h.ssh.port == 22 { String::new() } else { format!(":{}", h.ssh.port) });
+                            if ui.selectable_label(false, addr).clicked() {
+                                d2.ssh = h.ssh.clone();
+                                if d2.name.is_empty() || d2.name == t("Nouveau déploiement") {
+                                    d2.name = h.alias.trim_end_matches(" (IntelliJ)").to_string();
+                                }
+                            }
+                        }
+                    });
+            }
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    label(ui, &t("Hôte"));
+                    field(ui, &mut d2.ssh.host, "serveur.exemple.fr", (w - 260.0).max(180.0));
+                });
+                ui.vertical(|ui| {
+                    label(ui, &t("Port"));
+                    let mut port = d2.ssh.port.to_string();
+                    field(ui, &mut port, "22", 70.0);
+                    d2.ssh.port = port.trim().parse().unwrap_or(d2.ssh.port);
+                });
+                ui.vertical(|ui| {
+                    label(ui, &t("Utilisateur"));
+                    field(ui, &mut d2.ssh.user, "www-data", 160.0);
+                });
+            });
+            label(ui, &t("Authentification"));
+            let kind = match d2.ssh.auth {
+                SshAuth::Agent => 0,
+                SshAuth::Key { .. } => 1,
+                SshAuth::Password { .. } => 2,
+            };
+            let mut new_kind = kind;
+            segmented(ui, &[&t("Agent SSH"), &t("Clé privée"), &t("Mot de passe")], &mut new_kind);
+            if new_kind != kind {
+                d2.ssh.auth = match new_kind {
+                    0 => SshAuth::Agent,
+                    1 => SshAuth::Key { path: dirs_ssh_key(), passphrase: None },
+                    _ => SshAuth::Password { password: None },
+                };
+                self.secrets.remove(&d.id);
+            }
+            match &mut d2.ssh.auth {
+                SshAuth::Agent => {
+                    ui.label(egui::RichText::new(t("Les clés chargées dans l'agent SSH (ssh-add) sont essayées.")).color(theme::FAINT).size(12.0));
+                }
+                SshAuth::Key { path, passphrase } => {
+                    label(ui, &t("Fichier de la clé"));
+                    field(ui, path, "~/.ssh/id_ed25519", w);
+                    label(ui, &t("Phrase de passe (si la clé en a une)"));
+                    let had = passphrase.as_ref().is_some_and(|p| !p.is_empty());
+                    secret(ui, self.secrets.entry(d.id.clone()).or_default(), if had { t("inchangée") } else { t("aucune") }, w);
+                }
+                SshAuth::Password { password } => {
+                    label(ui, &t("Mot de passe"));
+                    let had = password.as_ref().is_some_and(|p| !p.is_empty());
+                    secret(ui, self.secrets.entry(d.id.clone()).or_default(), if had { t("inchangé (enregistré, chiffré)") } else { t("à saisir") }, w);
+                }
+            }
+            if self.secrets.get(&d.id).is_some_and(String::is_empty) {
+                self.secrets.remove(&d.id);
+            } else if self.secrets.contains_key(&d.id) {
+                self.dirty = true;
+            }
+            ui.add_space(10.0);
+            section(ui, &t("Correspondances"));
+            ui.label(egui::RichText::new(t("Un fichier ou un dossier local, et son chemin sur le serveur. Le plus précis l'emporte.")).color(theme::FAINT).size(12.0));
+            let mut remove = None;
+            for (i, m) in d2.mappings.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    let half = (w - 70.0) / 2.0;
+                    let mut local = m.local.to_string_lossy().into_owned();
+                    field(ui, &mut local, &root.to_string_lossy(), half);
+                    m.local = PathBuf::from(local.trim());
+                    ui.label(egui::RichText::new("→").color(theme::MUTED).size(14.0));
+                    let incomplete = m.remote.trim().is_empty();
+                    let resp = field(ui, &mut m.remote, "/var/www/site", half);
+                    if incomplete {
+                        ui.painter().rect_stroke(resp.rect.expand(1.0), 6.0, Stroke::new(1.0, theme::WARNING.gamma_multiply(0.7)), egui::StrokeKind::Outside);
+                    }
+                    let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    widgets::close_cross(ui.painter(), xr.center(), 4.0, if xresp.hovered() { theme::DANGER } else { theme::FAINT });
+                    if xresp.clicked() {
+                        remove = Some(i);
+                    }
+                });
+                if !m.local.as_os_str().is_empty() && !m.local.exists() {
+                    ui.label(egui::RichText::new(tr!("introuvable en local : {}", m.local.display())).color(theme::WARNING).size(11.5));
+                }
+            }
+            if let Some(i) = remove {
+                d2.mappings.remove(i);
+            }
+            if ui.add(egui::Button::new(egui::RichText::new(format!("+  {}", t("Ajouter une correspondance"))).color(theme::ACCENT_TEXT)).frame(false)).clicked() {
+                d2.mappings.push(Mapping { local: root.to_path_buf(), remote: String::new() });
+            }
+            ui.add_space(10.0);
+            section(ui, &t("Projet"));
+            let pname = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.checkbox(&mut used, tr!("Utilisé par le projet {}", pname));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(t("Tester la connexion")).color(theme::TEXT)).min_size(vec2(150.0, 28.0)).corner_radius(6.0)).clicked() {
+                    req = Some(());
+                }
+                ui.add_space(8.0);
+                let label = if self.confirm_delete { t("Confirmer la suppression") } else { t("Supprimer") };
+                if ui.add(egui::Button::new(egui::RichText::new(label).color(theme::DANGER)).min_size(vec2(110.0, 28.0)).corner_radius(6.0)).clicked() {
+                    if self.confirm_delete {
+                        delete = true;
+                    }
+                    self.confirm_delete = !self.confirm_delete;
+                }
+            });
+            match self.tests.get(&d.id) {
+                Some(None) => {
+                    ui.label(egui::RichText::new(t("Connexion en cours…")).color(theme::MUTED).size(12.5));
+                }
+                Some(Some(Ok(m))) => {
+                    ui.label(egui::RichText::new(format!("✓ {m}")).color(theme::SUCCESS).size(12.5));
+                }
+                Some(Some(Err(e))) => {
+                    ui.label(egui::RichText::new(format!("✕ {e}")).color(theme::DANGER).size(12.5));
+                }
+                None => {}
+            }
+        });
+        if delete {
+            self.config.remove(&d.id);
+            self.selected = self.selected.min(self.config.deployments.len().saturating_sub(1));
+            self.confirm_delete = false;
+            self.dirty = true;
+            return None;
+        }
+        if d2 != d {
+            self.config.deployments[self.selected] = d2.clone();
+            self.dirty = true;
+        }
+        if used != used_before {
+            self.config.set_used(root, &d.id, used);
+            self.dirty = true;
+        }
+        if req.is_some() {
+            // Les secrets saisis servent au test sans attendre l'enregistrement.
+            let mut test = d2.clone();
+            if let Some(plain) = self.secrets.get(&d.id).filter(|s| !s.is_empty()) {
+                match crate::deploy::seal(plain) {
+                    Ok(s) => match &mut test.ssh.auth {
+                        SshAuth::Password { password } => *password = Some(s),
+                        SshAuth::Key { passphrase, .. } => *passphrase = Some(s),
+                        SshAuth::Agent => {}
+                    },
+                    Err(e) => {
+                        self.message = Some((e, true));
+                        return None;
+                    }
+                }
+            }
+            self.tests.insert(d.id.clone(), None);
+            return Some(Request::Test(test));
+        }
+        None
+    }
+}
+
+/// La première clé privée de ~/.ssh, pour préremplir.
+fn dirs_ssh_key() -> String {
+    for k in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+        if std::env::var_os("HOME").map(PathBuf::from).is_some_and(|h| h.join(".ssh").join(k).is_file()) {
+            return format!("~/.ssh/{k}");
+        }
+    }
+    "~/.ssh/id_ed25519".into()
+}
+
+fn label(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).color(theme::MUTED).size(12.0));
+}
+
+fn section(ui: &mut Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(text.to_uppercase()).color(theme::ACCENT_TEXT).size(11.0).strong());
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::BORDER));
+    ui.add_space(4.0);
+}
+
+fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    ui.add(egui::TextEdit::singleline(text).hint_text(egui::RichText::new(hint).color(theme::FAINT)).desired_width(width).margin(vec2(8.0, 6.0)).font(FontId::proportional(13.5)))
+}
+
+fn secret(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    ui.add(egui::TextEdit::singleline(text).password(true).hint_text(egui::RichText::new(hint).color(theme::FAINT)).desired_width(width).margin(vec2(8.0, 6.0)))
+}
+
+fn segmented(ui: &mut Ui, labels: &[&str], value: &mut usize) {
+    let w = 130.0;
+    let (r, _) = ui.allocate_exact_size(vec2(w * labels.len() as f32, 30.0), Sense::hover());
+    ui.painter().rect_filled(r, 7.0, theme::FIELD);
+    ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+    for (i, l) in labels.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(r.left() + i as f32 * w, r.top()), vec2(w, 30.0)).shrink(3.0);
+        let resp = ui.interact(cell, ui.scope_id().with(("seg", i)), Sense::click());
+        let on = *value == i;
+        if on {
+            ui.painter().rect_filled(cell, 5.0, theme::mix(theme::RAISE_2, theme::ACCENT, 0.25));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(cell, 5.0, theme::RAISE);
+        }
+        ui.painter().text(cell.center(), Align2::CENTER_CENTER, *l, FontId::proportional(12.5), if on { theme::TEXT } else { theme::MUTED });
+        if resp.clicked() {
+            *value = i;
+        }
+    }
+}
+
+fn pill(p: &egui::Painter, right_center: Pos2, text: &str, color: Color32) {
+    let g = p.layout_no_wrap(text.to_string(), FontId::proportional(10.5), color);
+    let r = Rect::from_min_size(pos2(right_center.x - g.size().x - 14.0, right_center.y - 9.0), vec2(g.size().x + 14.0, 18.0));
+    p.rect_filled(r, 9.0, widgets::alpha(color, 0.14));
+    p.galley(pos2(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, color);
+}
+
+fn button(ui: &mut Ui, r: Rect, id: &str, text: &str, icon: Option<Icon>, primary: bool) -> egui::Response {
+    let resp = ui.interact(r, Id::unique(id), Sense::click());
+    let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+    let fill = if primary { theme::mix(theme::ACCENT_FILL, theme::ACCENT, 0.4 * h) } else { theme::mix(theme::RAISE, theme::RAISE_2, h) };
+    ui.painter().rect_filled(r, 7.0, fill);
+    if !primary {
+        ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    }
+    let g = ui.painter().layout_no_wrap(text.to_string(), widgets::medium(13.0), theme::TEXT);
+    let iw = if icon.is_some() { 20.0 } else { 0.0 };
+    let x = r.center().x - (g.size().x + iw) / 2.0;
+    if let Some(i) = icon {
+        icons::paint(ui.painter(), i, Rect::from_center_size(pos2(x + 7.0, r.center().y), vec2(14.0, 14.0)), theme::TEXT);
+    }
+    ui.painter().galley(pos2(x + iw, r.center().y - g.size().y / 2.0), g, theme::TEXT);
+    let _ = Margin::ZERO;
+    resp
+}

@@ -536,7 +536,7 @@ fn visit(cx: &mut Ctx, n: Node) {
                 return;
             }
             let Some((ck, explicit)) = scope_class(cx, scope, n) else { return };
-            if explicit && !cx.class_exists(&ck) {
+            if explicit && !cx.class_exists(&ck) && !reserved(&ck) && !n.has_error() {
                 cx.push(scope.byte_range(), Level::Warning, "unknown-class", vec![text(scope, src).to_string()]);
                 return;
             }
@@ -596,7 +596,7 @@ fn visit(cx: &mut Ctx, n: Node) {
                 return;
             }
             let Some((ck, explicit)) = scope_class(cx, scope, n) else { return };
-            if explicit && !cx.class_exists(&ck) {
+            if explicit && !cx.class_exists(&ck) && !reserved(&ck) && !n.has_error() {
                 cx.push(scope.byte_range(), Level::Warning, "unknown-class", vec![text(scope, src).to_string()]);
                 return;
             }
@@ -617,7 +617,7 @@ fn visit(cx: &mut Ctx, n: Node) {
                 },
                 _ => (key(raw), true),
             };
-            if explicit && !cx.class_exists(&ck) {
+            if explicit && !cx.class_exists(&ck) && !reserved(&ck) && !n.has_error() {
                 cx.push(cls.byte_range(), Level::Warning, "unknown-class", vec![raw.to_string()]);
                 return;
             }
@@ -800,7 +800,7 @@ mod tests {
         }
     }
 
-    fn run(code: &str) -> Vec<(&'static str, String)> {
+    pub(super) fn run(code: &str) -> Vec<(&'static str, String)> {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&crate::syntax::php_language()).unwrap();
         let tree = parser.parse(code, None).unwrap();
@@ -882,5 +882,88 @@ function opt($a = 1, $b) {}
         assert_eq!(c.iter().filter(|c| **c == "duplicate-case").count(), 1, "{c:?}");
         assert_eq!(c.iter().filter(|c| **c == "self-compare").count(), 2, "{c:?}");
         assert_eq!(c.iter().filter(|c| **c == "optional-before-required").count(), 1, "{c:?}");
+    }
+}
+
+/// Mots réservés de PHP : jamais des noms de classe (un arbre en cours de frappe peut en
+/// mettre un à la place d'un nom).
+fn reserved(k: &str) -> bool {
+    matches!(
+        k,
+        "return" | "if" | "else" | "elseif" | "echo" | "print" | "new" | "function" | "fn" | "class" | "foreach" | "for" | "while" | "do" | "switch" | "case" | "default" | "break" | "continue" | "throw" | "try" | "catch" | "finally" | "use" | "namespace" | "global" | "static" | "const" | "public" | "private" | "protected" | "abstract" | "final" | "match" | "yield" | "include" | "require" | "include_once" | "require_once" | "and" | "or" | "xor" | "instanceof" | "clone" | "list" | "array" | "isset" | "unset" | "empty" | "exit" | "die" | "eval" | "goto" | "declare" | "enddeclare" | "endif" | "endfor" | "endforeach" | "endwhile" | "endswitch" | "insteadof" | "interface" | "trait" | "enum" | "extends" | "implements" | "var"
+    )
+}
+
+#[cfg(test)]
+mod keyword_tests {
+    #[test]
+    fn return_is_never_a_class() {
+        for src in [
+            "<?php\nclass A { function f() { $res = db::row($sql);\n return $res && is_array($res) ? $res :['status' => 1, 'name' => ''];\n } }\n",
+            "<?php\nclass A { function f() { $res = db::row($sql);\n return $res && is_array($res) ? $res :['status' => 1, 'name' => '']\n } }\n",
+            "<?php\nclass A { function f() { $res = db::row($sql);\n return $res && is_array($res) ? $res :\n } }\n",
+            "<?php\nclass A { function f() { $res = db::row($sql)\n return $res && is_array($res) ? $res :[];\n } }\n",
+            "<?php\nclass A { function f() { $res = db::\n return $res;\n } }\n",
+        ] {
+            let r = super::tests::run(src);
+            assert!(!r.iter().any(|(_, t)| t.eq_ignore_ascii_case("return")), "{src}\n{r:?}");
+        }
+        // La ligne tapée caractère par caractère, et chaque ligne voisine incomplète.
+        let head = "<?php\nclass A {\n#[ajax]\npublic function get_salesman(array $args): array {\n    if (users::role() > 4 || !users::auth(9)) return ['status' => 0, 'msg' => \"x\"];\n    $cltid = (int)$args['client_id'];\n    $sql = \"SELECT 1\";\n    $res = db::row($sql);\n";
+        let line = "    return $res && is_array($res) ? $res :['status' => 1, 'name' => '', 'email' => ''];";
+        for k in 0..=line.len() {
+            if !line.is_char_boundary(k) {
+                continue;
+            }
+            for tail in ["\n}\n}\n", "\n}\n\n/** x */\npublic static function set_mailopen(int $client_id, bool $state): void {\n}\n}\n"] {
+                let src = format!("{head}{}{tail}", &line[..k]);
+                let r = super::tests::run(&src);
+                assert!(!r.iter().any(|(_, t)| t.eq_ignore_ascii_case("return")), "{}\n{r:?}", &line[..k]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    /// Le texte tapé caractère par caractère dans un Document : l'arbre incrémental doit
+    /// donner les mêmes constats qu'une analyse neuve.
+    #[test]
+    fn incremental_tree_matches_fresh_parse() {
+        let head = "<?php\nclass A {\n#[ajax]\npublic function get_salesman(array $args): array {\n    if (users::role() > 4 || !users::auth(9)) return ['status' => 0, 'msg' => \"x\"];\n    $cltid = (int)$args['client_id'];\n    $sql = \"SELECT 1\";\n    $res = db::row($sql);\n    \n}\n}\n";
+        let line = "return $res && is_array($res) ? $res :['status' => 1, 'name' => '', 'email' => ''];";
+        let mut doc = crate::Document::new(head, crate::Language::Php);
+        let mut at = doc.rope.byte_to_char(head.find("    \n}").unwrap() + 4);
+        for ch in line.chars() {
+            doc.apply(vec![(at..at, ch.to_string())], crate::history::Kind::Typing);
+            at += 1;
+            let text = doc.rope.to_string();
+            let tree = doc.tree().unwrap();
+            let look = |src: &str| {
+                let mut p = tree_sitter::Parser::new();
+                p.set_language(&crate::syntax::php_language()).unwrap();
+                p.parse(src, None).unwrap()
+            };
+            let fresh = look(&text);
+            let decls = declarations(fresh.root_node(), text.as_bytes());
+            struct M(Decls);
+            impl Lookup for M {
+                fn functions(&self, k: &str) -> Vec<&FnInfo> {
+                    self.0.functions.iter().filter(|f| key(&f.name) == k).collect()
+                }
+                fn classes(&self, k: &str) -> Vec<&ClassInfo> {
+                    self.0.classes.iter().filter(|c| key(&c.name) == k).collect()
+                }
+                fn in_vendor(&self, _: &str) -> bool {
+                    false
+                }
+            }
+            let m = M(decls);
+            let a: Vec<String> = check(tree.root_node(), text.as_bytes(), &m).into_iter().map(|f| format!("{}:{}", f.code, &text[f.range])).collect();
+            let b: Vec<String> = check(fresh.root_node(), text.as_bytes(), &m).into_iter().map(|f| format!("{}:{}", f.code, &text[f.range])).collect();
+            assert_eq!(a, b, "après « {} »", &text[text.find("    return").unwrap_or(0)..].lines().next().unwrap_or(""));
+        }
     }
 }

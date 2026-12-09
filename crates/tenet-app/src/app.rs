@@ -371,8 +371,23 @@ struct PickRow {
     indent: usize,
 }
 
+/// Ce qu'on fait avec un déploiement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeployOp {
+    Upload,
+    Download,
+    Compare,
+}
+
 enum Overlay {
     None,
+    /// Le projet a plusieurs déploiements : lequel ?
+    DeployPick {
+        op: DeployOp,
+        paths: Vec<PathBuf>,
+        ids: Vec<String>,
+        selected: usize,
+    },
     /// Ctrl-Maj-N : fichiers du projet (fd), filtrés au fil de la frappe.
     Files {
         query: String,
@@ -550,6 +565,15 @@ pub struct App {
     indexer: Indexer,
     inspector: crate::inspect::Inspector,
     magod: crate::magod::Daemon,
+    /// Déploiements (une liste pour tous les projets), leur fenêtre, et les transferts.
+    deploys: crate::deploy::Config,
+    deploy_win: crate::deployview::DeployWindow,
+    about: crate::aboutview::About,
+    deploy_worker: Option<crate::deploy::Worker>,
+    /// Dernier transfert : (texte, erreur ?).
+    deploy_last: Option<(String, bool)>,
+    /// Demandé depuis le menu de l'explorateur.
+    deploy_request: Option<(DeployOp, PathBuf)>,
     /// Serveurs de langage (LSP).
     lsp: crate::lsp::Lsp,
     /// La base qui valide les requêtes SQL du code (choisie par projet).
@@ -658,6 +682,12 @@ impl App {
             indexer: Indexer::default(),
             inspector: Default::default(),
             magod: Default::default(),
+            deploys: crate::deploy::Config::load(),
+            deploy_win: Default::default(),
+            about: Default::default(),
+            deploy_worker: None,
+            deploy_last: None,
+            deploy_request: None,
             lsp: Default::default(),
             terminals: Vec::new(),
             term_active: 0,
@@ -1418,6 +1448,9 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.deploy_win.open || self.about.open {
+            return;
+        }
         let mut run = Vec::new();
         ctx.input_mut(|i| {
             // Les plus précis d'abord : egui ignore Maj et Alt quand un raccourci ne les nomme
@@ -1792,6 +1825,26 @@ impl App {
                 }
             }
             Cmd::InstallServers => self.start_git(crate::lsp::install(ctx)),
+            Cmd::Deployments => self.deploy_win.open(&self.root),
+            Cmd::DeployUploadChanged => {
+                let files = self.uncommitted_files();
+                if files.is_empty() {
+                    self.message = Some((t("Aucun fichier modifié à envoyer").to_string(), false));
+                } else {
+                    self.deploy(ctx, DeployOp::Upload, files);
+                }
+            }
+            Cmd::DeployUploadFile | Cmd::DeployDownloadFile | Cmd::DeployCompare => {
+                let op = match cmd {
+                    Cmd::DeployUploadFile => DeployOp::Upload,
+                    Cmd::DeployDownloadFile => DeployOp::Download,
+                    _ => DeployOp::Compare,
+                };
+                match self.editor().and_then(|t| t.doc.path.clone()) {
+                    Some(p) => self.deploy(ctx, op, vec![p]),
+                    None => self.message = Some((t("Aucun fichier ouvert").to_string(), true)),
+                }
+            }
             Cmd::Databases => {
                 self.db_mode = !self.db_mode;
                 if self.db_mode && self.biodb.is_none() {
@@ -1830,9 +1883,7 @@ impl App {
                     self.message = Some((t("Pas encore de constantes déclarées (projet sans PHP, ou index en cours)").into(), false));
                 }
             }
-            Cmd::About => {
-                self.message = Some((format!("Tenet {} — Rust, egui, Tree-sitter ; analyse : Mago, PHPStan, ruff, ty, oxlint", env!("CARGO_PKG_VERSION")), false));
-            }
+            Cmd::About => self.about.open = true,
             _ => {}
         }
     }
@@ -2960,12 +3011,148 @@ impl App {
         }
     }
 
+    /// Les entrées « serveur » du menu de l'explorateur, si un déploiement du projet couvre
+    /// ce chemin.
+    fn deploy_menu(&self, ui: &mut Ui, path: &Path, is_dir: bool) -> Option<DeployOp> {
+        let names: Vec<&str> = self.deploys.of_project(&self.root).into_iter().filter(|d| d.covers(path)).map(|d| d.name.as_str()).collect();
+        if names.is_empty() {
+            return None;
+        }
+        widgets::sep(ui);
+        let one = names.len() == 1;
+        let (up, down, cmp) = if one {
+            (tr!("Envoyer sur {}", names[0]), tr!("Récupérer depuis {}", names[0]), tr!("Comparer avec {}", names[0]))
+        } else {
+            (t("Envoyer vers…").to_string(), t("Récupérer depuis…").to_string(), t("Comparer avec…").to_string())
+        };
+        let mut out = None;
+        if widgets::Item::new(&up).icon(Some(Icon::Push)).show(ui).clicked() {
+            out = Some(DeployOp::Upload);
+        }
+        if widgets::Item::new(&down).icon(Some(Icon::Pull)).show(ui).clicked() {
+            out = Some(DeployOp::Download);
+        }
+        if !is_dir && widgets::Item::new(&cmp).icon(Some(Icon::Compare)).show(ui).clicked() {
+            out = Some(DeployOp::Compare);
+        }
+        if out.is_some() {
+            ui.close();
+        }
+        out
+    }
+
+    /// Les fichiers modifiés ou nouveaux selon git (pas les supprimés), dans le projet.
+    fn uncommitted_files(&self) -> Vec<PathBuf> {
+        let status = self.git_status.lock().unwrap();
+        let Some(g) = status.as_ref() else { return Vec::new() };
+        g.files.iter().filter(|(code, _)| !code.contains('D')).map(|(_, rel)| g.top.join(rel)).filter(|p| p.starts_with(&self.root) && p.is_file()).collect()
+    }
+
+    /// Un transfert : avec le déploiement du projet qui couvre ces chemins, ou au choix s'il
+    /// y en a plusieurs.
+    fn deploy(&mut self, ctx: &egui::Context, op: DeployOp, paths: Vec<PathBuf>) {
+        let mine = self.deploys.of_project(&self.root);
+        if mine.is_empty() {
+            self.message = Some((t("Aucun déploiement pour ce projet : choisissez-en un ou créez-le").to_string(), true));
+            self.deploy_win.open(&self.root);
+            return;
+        }
+        let ids: Vec<String> = mine.iter().filter(|d| paths.iter().any(|p| d.covers(p))).map(|d| d.id.clone()).collect();
+        match ids.len() {
+            0 => self.message = Some((t("Hors des correspondances des déploiements du projet").to_string(), true)),
+            1 => {
+                let d = self.deploys.deployments.iter().find(|d| d.id == ids[0]).cloned().expect("déploiement");
+                self.deploy_with(ctx, op, paths, &d);
+            }
+            _ => self.overlay = Overlay::DeployPick { op, paths, ids, selected: 0 },
+        }
+    }
+
+    fn deploy_with(&mut self, ctx: &egui::Context, op: DeployOp, paths: Vec<PathBuf>, d: &crate::deploy::Deployment) {
+        // Ce qui part est ce qui est enregistré : les onglets modifiés le sont d'abord.
+        if op == DeployOp::Upload {
+            let dirty: Vec<usize> = self.tabs.iter().enumerate().filter_map(|(i, t)| match t {
+                Tab::Editor(e) if e.doc.is_dirty() && e.doc.path.as_ref().is_some_and(|p| paths.iter().any(|q| p.starts_with(q))) => Some(i),
+                _ => None,
+            }).collect();
+            for i in dirty {
+                self.save_tab(ctx, i);
+            }
+        }
+        if op == DeployOp::Download && self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.is_dirty() && e.doc.path.as_ref().is_some_and(|p| paths.iter().any(|q| p.starts_with(q))))) {
+            self.message = Some((t("Enregistrez ou annulez d'abord les modifications de ce fichier").to_string(), true));
+            return;
+        }
+        let worker = self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(ctx));
+        let (op, text) = match op {
+            DeployOp::Upload => (crate::deploy::Op::Upload(paths), tr!("Envoi vers {}…", d.name)),
+            DeployOp::Download => (crate::deploy::Op::Download(paths), tr!("Récupération depuis {}…", d.name)),
+            DeployOp::Compare => (crate::deploy::Op::Fetch(paths[0].clone()), tr!("Lecture sur {}…", d.name)),
+        };
+        worker.start(d, op);
+        self.message = Some((text, false));
+    }
+
+    fn poll_deploy(&mut self, ctx: &egui::Context) {
+        let Some(w) = self.deploy_worker.as_mut() else { return };
+        for ev in w.poll() {
+            match ev {
+                crate::deploy::Event::Done { deploy, upload, files, errors, ms } => {
+                    let n = files.len();
+                    let mut text = if upload { tr!("{} fichier(s) envoyé(s) vers {} en {} ms", n, deploy, ms) } else { tr!("{} fichier(s) récupéré(s) depuis {} en {} ms", n, deploy, ms) };
+                    if n == 1 {
+                        let rel = files[0].strip_prefix(&self.root).unwrap_or(&files[0]).display().to_string();
+                        text = if upload { tr!("{} envoyé vers {} ({} ms)", rel, deploy, ms) } else { tr!("{} récupéré depuis {} ({} ms)", rel, deploy, ms) };
+                    }
+                    let err = !errors.is_empty();
+                    if err {
+                        text.push_str(&tr!(" — {} erreur(s) : {}", errors.len(), errors[0]));
+                    }
+                    self.message = Some((text.clone(), err));
+                    self.deploy_last = Some((text, err));
+                    if !upload && n > 0 {
+                        self.refresh_git(ctx);
+                    }
+                }
+                crate::deploy::Event::Fetched { deploy, path, remote, text } => match text {
+                    Ok(remote_text) => {
+                        let current = self.tabs.iter().find_map(|t| match t {
+                            Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e.doc.rope.to_string()),
+                            _ => None,
+                        });
+                        let current = current.or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
+                        if current == remote_text {
+                            self.message = Some((tr!("Identique sur {} ({})", deploy, remote), false));
+                        } else {
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let tab = DiffTab::new(format!("{name} ↔ {deploy}"), path.clone(), format!("{deploy} : {remote}"), &remote_text, t("version locale").to_string(), &current, Language::from_path(&path));
+                            let at = (self.active + 1).min(self.tabs.len());
+                            self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                            self.active = at;
+                            self.message = None;
+                        }
+                    }
+                    Err(e) => self.message = Some((e, true)),
+                },
+                crate::deploy::Event::Tested { id, result } => {
+                    self.deploy_win.tests.insert(id, Some(result));
+                }
+                crate::deploy::Event::Progress { .. } => {}
+            }
+        }
+    }
+
     /// Résultats d'un analyseur pour un fichier : gardés bruts, affichés sans les inspections
     /// désactivées.
     fn put_diags(&mut self, path: PathBuf, source: &'static str, list: Vec<Diagnostic>) {
         let raw = self.raw_diags.entry(path.clone()).or_default();
         if list.is_empty() {
             raw.remove(source);
+            // Plus rien à filtrer : l'affichage se vide aussi.
+            if let Some(m) = self.tool_diags.get_mut(&path) {
+                m.remove(source);
+            }
+            return;
         } else {
             raw.insert(source, list);
         }
@@ -3278,6 +3465,9 @@ impl App {
         });
         if let Some(p) = open {
             self.open(ctx, &p, None);
+        }
+        if let Some((op, p)) = self.deploy_request.take() {
+            self.deploy(ctx, op, vec![p]);
         }
     }
 
@@ -3913,6 +4103,7 @@ impl App {
             if is_dir {
                 let mut toggle = false;
                 let excluded_now = self.excluded.contains(&path);
+                let mut deploy_op = None;
                 resp.context_menu(|ui| {
                     widgets::width(ui, 330.0);
                     let label = if excluded_now { t("Ne plus exclure") } else { t("Exclure de la recherche et du Ctrl-clic") };
@@ -3920,7 +4111,11 @@ impl App {
                         toggle = true;
                         ui.close();
                     }
+                    deploy_op = self.deploy_menu(ui, &path, true);
                 });
+                if let Some(op) = deploy_op {
+                    self.deploy_request = Some((op, path.clone()));
+                }
                 if toggle {
                     if excluded_now {
                         self.excluded.retain(|d| d != &path);
@@ -3930,19 +4125,26 @@ impl App {
                     self.save_session();
                 }
             }
-            if !is_dir && crate::spreadsheet::is_spreadsheet(&path) {
+            let sheet = !is_dir && crate::spreadsheet::is_spreadsheet(&path);
+            let deployable = !is_dir && self.deploys.of_project(&self.root).iter().any(|d| d.covers(&path));
+            if sheet || deployable {
                 let mut pick = None;
+                let mut deploy_op = None;
                 resp.context_menu(|ui| {
-                    widgets::width(ui, 260.0);
-                    if crate::spreadsheet::app(&self.settings.spreadsheet_app).is_some() && widgets::Item::new(t("Ouvrir dans csvfab")).icon(Some(Icon::FileText)).show(ui).clicked() {
+                    widgets::width(ui, 300.0);
+                    if sheet && crate::spreadsheet::app(&self.settings.spreadsheet_app).is_some() && widgets::Item::new(t("Ouvrir dans csvfab")).icon(Some(Icon::FileText)).show(ui).clicked() {
                         pick = Some(false);
                         ui.close();
                     }
-                    if widgets::Item::new(t("Ouvrir comme texte")).icon(Some(Icon::File)).show(ui).clicked() {
+                    if sheet && widgets::Item::new(t("Ouvrir comme texte")).icon(Some(Icon::File)).show(ui).clicked() {
                         pick = Some(true);
                         ui.close();
                     }
+                    deploy_op = self.deploy_menu(ui, &path, false);
                 });
+                if let Some(op) = deploy_op {
+                    self.deploy_request = Some((op, path.clone()));
+                }
                 match pick {
                     Some(true) => {
                         self.open_as_text = true;
@@ -4136,6 +4338,31 @@ impl App {
                 if resp.on_hover_text(if self.db_mode { t("Retour au code (Alt-8)") } else { t("Bases de données (Alt-8)") }).clicked() {
                     let ctx = ui.ctx().clone();
                     self.run(&ctx, Cmd::Databases);
+                }
+                // Déploiements : ouvre la fenêtre ; un point dit comment s'est passé le dernier transfert.
+                if !self.deploys.deployments.is_empty() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+                    let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                    let busy = self.deploy_worker.as_ref().is_some_and(|w| w.busy > 0);
+                    if h > 0.0 {
+                        ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
+                    }
+                    let color = if busy { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+                    icons::paint(ui.painter(), Icon::Push, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
+                    if let Some((_, err)) = &self.deploy_last {
+                        ui.painter().circle_filled(pos2(r.max.x - 4.0, r.min.y + 4.0), 3.0, if *err { theme::DANGER } else { theme::SUCCESS });
+                    }
+                    let names: Vec<String> = self.deploys.of_project(&self.root).iter().map(|d| d.name.clone()).collect();
+                    let mut tip = if names.is_empty() { t("Déploiements — aucun pour ce projet").to_string() } else { tr!("Déploiements du projet : {}", names.join(", ")) };
+                    if let Some((m, _)) = &self.deploy_last {
+                        tip.push_str(&format!("\n{m}"));
+                    }
+                    if resp.on_hover_text(tip).clicked() {
+                        self.deploy_win.open(&self.root);
+                    }
+                    if let Some((_, done, total)) = self.deploy_worker.as_ref().and_then(|w| w.progress.clone()) {
+                        ui.label(RichText::new(format!("{done}/{total}")).size(11.5).color(theme::ACCENT_TEXT));
+                    }
                 }
                 ui.add_space(8.0);
                 let x = ui.cursor().min.x;
@@ -4633,6 +4860,61 @@ impl App {
                 crate::hunkview::HunkAction::Revert => action = Some(Action::RevertHunk(h.change.clone(), h.old.clone(), h.version)),
                 crate::hunkview::HunkAction::Go(i) => action = Some(Action::GitGo(i)),
             },
+            Overlay::DeployPick { op, paths, ids, selected } => {
+                let n = ids.len();
+                let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+                if down {
+                    *selected = (*selected + 1) % n.max(1);
+                }
+                if up {
+                    *selected = (*selected + n.max(1) - 1) % n.max(1);
+                }
+                let mut clicked = None;
+                let screen = ctx.content_rect();
+                let title = match op {
+                    DeployOp::Upload => t("Envoyer vers…"),
+                    DeployOp::Download => t("Récupérer depuis…"),
+                    DeployOp::Compare => t("Comparer avec…"),
+                };
+                let resp = egui::Area::new(egui::Id::unique("deploy-pick")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.18)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().inner_margin(6).show(ui, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("  {title}")).color(theme::MUTED).size(12.5));
+                        ui.add_space(4.0);
+                        for (i, id) in ids.iter().enumerate() {
+                            let Some(d) = self.deploys.deployments.iter().find(|d| &d.id == id) else { continue };
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(420.0), 44.0), Sense::click());
+                            if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
+                                *selected = i;
+                            }
+                            if i == *selected {
+                                ui.painter().rect_filled(r, 7.0, theme::PAIR_FILL);
+                            }
+                            icons::paint(ui.painter(), if *op == DeployOp::Download { Icon::Pull } else { Icon::Push }, Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(15.0, 15.0)), theme::ACCENT_TEXT);
+                            ui.painter().text(pos2(r.left() + 40.0, r.top() + 15.0), egui::Align2::LEFT_CENTER, &d.name, widgets::medium(13.5), theme::TEXT);
+                            let remote = paths.first().and_then(|p| d.remote_of(p)).unwrap_or_default();
+                            ui.painter().text(pos2(r.left() + 40.0, r.top() + 32.0), egui::Align2::LEFT_CENTER, format!("{}  {}", d.address(), remote), FontId::proportional(11.5), theme::MUTED);
+                            if resp.clicked() {
+                                clicked = Some(i);
+                            }
+                        }
+                    });
+                });
+                let outside = ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
+                if let Some(i) = clicked.or(enter.then_some(*selected)) {
+                    let (op, paths, id) = (*op, std::mem::take(paths), ids.get(i).cloned());
+                    self.overlay = Overlay::None;
+                    if let Some(d) = id.and_then(|id| self.deploys.deployments.iter().find(|d| d.id == id).cloned()) {
+                        self.deploy_with(ctx, op, paths, &d);
+                    }
+                    return;
+                } else if outside {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+            }
             Overlay::Intentions { items, version, selected, at, disable } => {
                 let extra = usize::from(disable.is_some());
                 let n = items.len() + extra + 1; // + « Désactiver partout », « Manipulation de texte… »
@@ -5326,6 +5608,8 @@ impl eframe::App for App {
             match c.as_str() {
                 "git" => self.run(&ctx, Cmd::GitOperations),
                 "commit" => self.run(&ctx, Cmd::GitCommit),
+                "deploy" => self.run(&ctx, Cmd::Deployments),
+                "about" => self.run(&ctx, Cmd::About),
                 "log" => self.run(&ctx, Cmd::GitLog),
                 "terminal" => self.run(&ctx, Cmd::Terminal),
                 "claude" => self.run(&ctx, Cmd::ClaudeCode),
@@ -5382,6 +5666,14 @@ impl eframe::App for App {
         }
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
+        self.poll_deploy(&ctx);
+        self.about.show(&ctx);
+        for req in self.deploy_win.show(&ctx, &self.root.clone()) {
+            match req {
+                crate::deployview::Request::Test(d) => self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(&ctx)).start(&d, crate::deploy::Op::Test),
+                crate::deployview::Request::Saved => self.deploys = crate::deploy::Config::load(),
+            }
+        }
 
         Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
         Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(12, 3))).exact_size(24.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
@@ -5500,7 +5792,7 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) => t.git_changes.1.clone(),
                 _ => Vec::new(),
             };
-            let blocked = !matches!(self.overlay, Overlay::None);
+            let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open;
             let opts = ViewOptions {
                 blocked,
                 git_changes: &git_changes,

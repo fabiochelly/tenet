@@ -1542,7 +1542,7 @@ impl EditorView {
                 let c = if folded { theme::ACCENT_TEXT } else { theme::FAINT };
                 painter.text(pos2(fold_zone.center().x, y + m.line_h / 2.0), egui::Align2::CENTER_CENTER, mark, FontId::proportional(m.font.size), c);
             } else if self.return_marks.3.contains(&line) {
-                return_mark(&painter, pos2(fold_zone.center().x, y + m.line_h / 2.0), m.line_h);
+                return_mark(&painter, pos2(fold_zone.center().x - 4.0, y + m.line_h / 2.0), m.line_h);
             }
         }
         if let Some(r) = member_rect {
@@ -2248,7 +2248,7 @@ fn return_lines(doc: &Document, first: usize, last: usize) -> HashSet<usize> {
 /// Marque d'un `return` dans la gouttière : une petite flèche coudée vers la gauche, discrète.
 fn return_mark(painter: &egui::Painter, c: egui::Pos2, line_h: f32) {
     let s = (line_h * 0.17).clamp(2.5, 4.0);
-    let color = theme::FAINT.gamma_multiply(0.9);
+    let color = theme::mix(theme::FAINT, theme::SUCCESS, 0.55).gamma_multiply(0.85);
     let stroke = Stroke::new(1.2, color);
     let (top, mid) = (c.y - s, c.y + s * 0.6);
     let (right, left) = (c.x + s, c.x - s);

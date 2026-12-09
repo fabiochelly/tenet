@@ -37,6 +37,8 @@ pub struct ProjectIndex {
     /// composer.lock en minuscules : les bibliothèques de vendor/ (pas indexé).
     pub vendor: Arc<String>,
     pub ms: u64,
+    /// Nom (minuscules) → nombre de références dans le projet (compteurs d'usages).
+    refs: HashMap<Box<str>, u32>,
 }
 
 impl ProjectIndex {
@@ -70,6 +72,18 @@ impl ProjectIndex {
         }
         self.php_fns = fns;
         self.php_classes = classes;
+        let mut refs: HashMap<Box<str>, u32> = HashMap::new();
+        for f in self.files.values() {
+            for (name, n) in &f.refs {
+                *refs.entry(name.clone()).or_default() += n;
+            }
+        }
+        self.refs = refs;
+    }
+
+    /// Combien de fois le projet appelle ou référence ce nom (casse ignorée).
+    pub fn ref_count(&self, name: &str) -> u32 {
+        self.refs.get(name.to_ascii_lowercase().as_str()).copied().unwrap_or(0)
     }
 
     /// Fonctions PHP du projet de ce nom, sauf celles du fichier `skip` (relatif).

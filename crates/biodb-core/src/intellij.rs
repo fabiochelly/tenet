@@ -267,6 +267,114 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Found> {
     out
 }
 
+/// An IntelliJ deployment (`.idea/deployment.xml` + `webServers.xml`), SFTP only.
+#[derive(Clone, Debug)]
+pub struct FoundDeployment {
+    /// The web server's uuid.
+    pub id: String,
+    pub name: String,
+    pub ssh: Ssh,
+    /// Keyring service of the SSH password (or key passphrase), if any.
+    pub ssh_secret: Option<String>,
+    /// (local absolute path, remote absolute path).
+    pub mappings: Vec<(PathBuf, String)>,
+    /// The project that declares it.
+    pub project: PathBuf,
+}
+
+/// Every SSH connection of the IntelliJ installs (`options/sshConfigs.xml`), newest IDE winning:
+/// (connection, keyring service of its password).
+pub fn ssh_connections() -> Vec<(Ssh, Option<String>)> {
+    let mut ssh = HashMap::new();
+    for dir in ide_dirs().iter().rev() {
+        ssh.extend(ssh_configs(&dir.join("options")));
+    }
+    let mut out: Vec<(Ssh, Option<String>)> = ssh
+        .into_values()
+        .map(|t| (Ssh { host: t.host, port: t.port, user: t.user, auth: t.auth, label: t.label }, t.password_service))
+        .collect();
+    out.sort_by(|a, b| (&a.0.label, &a.0.host).cmp(&(&b.0.label, &b.0.host)));
+    out
+}
+
+/// The SFTP deployments of the projects under `roots` (one level deep) and of `extra` projects.
+pub fn discover_deployments(roots: &[PathBuf], extra: &[PathBuf]) -> Vec<FoundDeployment> {
+    let mut ssh = HashMap::new();
+    let mut global_servers = Vec::new();
+    for dir in ide_dirs().iter().rev() {
+        ssh.extend(ssh_configs(&dir.join("options")));
+    }
+    if let Some(newest) = ide_dirs().first()
+        && let Some(root) = read(&newest.join("options/webServers.xml"))
+    {
+        global_servers = root.all("webServer").into_iter().cloned().collect();
+    }
+    let mut projects: Vec<PathBuf> = extra.iter().filter(|p| p.join(".idea").is_dir()).cloned().collect();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.join(".idea/deployment.xml").is_file()).collect();
+        found.sort();
+        projects.extend(found);
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for project in projects {
+        let Ok(project) = project.canonicalize() else { continue };
+        if !seen.insert(project.clone()) {
+            continue;
+        }
+        let idea = project.join(".idea");
+        let Some(deploy) = read(&idea.join("deployment.xml")) else { continue };
+        let mut servers = global_servers.clone();
+        if let Some(local) = read(&idea.join("webServers.xml")) {
+            servers.extend(local.all("webServer").into_iter().cloned());
+        }
+        for paths in deploy.all("paths") {
+            let Some(name) = paths.attrs.get("name") else { continue };
+            let Some(server) = servers.iter().rev().find(|w| w.attrs.get("name") == Some(name)) else { continue };
+            let Some(ft) = server.child("fileTransfer") else { continue };
+            if ft.attrs.get("accessType").is_some_and(|a| a != "SFTP") {
+                continue;
+            }
+            let root_folder = ft.attrs.get("rootFolder").cloned().unwrap_or_default();
+            let (conn, secret) = match ft.attrs.get("sshConfigId").and_then(|id| ssh.get(id)) {
+                Some(t) => (Ssh { host: t.host.clone(), port: t.port, user: t.user.clone(), auth: t.auth.clone(), label: t.label.clone() }, t.password_service.clone()),
+                None => {
+                    let host = ft.attrs.get("host").cloned().unwrap_or_default();
+                    if host.is_empty() {
+                        continue;
+                    }
+                    let port = ft.attrs.get("port").and_then(|p| p.parse().ok()).unwrap_or(22);
+                    (Ssh { host, port, user: ft.attrs.get("username").cloned().unwrap_or_default(), auth: SshAuth::Agent, label: String::new() }, None)
+                }
+            };
+            let mut mappings = Vec::new();
+            for m in paths.all("mapping") {
+                let (Some(local), Some(remote)) = (m.attrs.get("local"), m.attrs.get("deploy")) else { continue };
+                let local = PathBuf::from(local.replace("$PROJECT_DIR$", &project.to_string_lossy()));
+                // Relatif au dossier racine du serveur (même s'il commence par « / »).
+                let joined = format!("{}/{}", root_folder.trim_end_matches('/'), remote.trim_start_matches('/'));
+                // Vide : correspondance inachevée dans IntelliJ, à compléter.
+                let remote = if remote.trim().is_empty() {
+                    String::new()
+                } else if joined.len() > 1 {
+                    joined.trim_end_matches('/').to_string()
+                } else {
+                    joined
+                };
+                mappings.push((local, remote));
+            }
+            out.push(FoundDeployment { id: server.attrs.get("id").cloned().unwrap_or_else(|| name.clone()), name: name.clone(), ssh: conn, ssh_secret: secret, mappings, project: project.clone() });
+        }
+    }
+    out
+}
+
+/// Keyring passwords of IntelliJ SSH connections, by keyring service.
+pub async fn ssh_passwords(services: &[String]) -> HashMap<String, String> {
+    crate::vault::intellij_credentials(services).await.map(|m| m.into_iter().map(|(k, (_, pw))| (k, pw)).filter(|(_, pw)| !pw.is_empty()).collect()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
