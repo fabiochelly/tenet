@@ -2,6 +2,7 @@
 //! (Tree-sitter incrémental). Aucune dépendance graphique : tout se teste et se mesure sans fenêtre.
 
 pub mod diff;
+pub mod dirscan;
 pub mod docs;
 pub mod document;
 pub mod fold;
