@@ -3417,9 +3417,11 @@ impl App {
             Some((t, l)) => (Some(t), l),
             None => ((any).then(|| std::fs::read_to_string(path).ok()).flatten(), Language::from_path(path)),
         };
+        // Les commentaires du texte, une fois pour tous les analyseurs.
+        let scopes = text.as_deref().map(|t| crate::suppress::scopes(t, lang)).unwrap_or_default();
         for source in sources {
             let list = self.raw_diags.get(path).and_then(|m| m.get(source)).cloned().unwrap_or_default();
-            let kept = crate::suppress::filter(text.as_deref(), lang, list, &self.settings.disabled_inspections);
+            let kept = crate::suppress::filter_with(&scopes, list, &self.settings.disabled_inspections);
             let entry = self.tool_diags.entry(path.to_path_buf()).or_default();
             if kept.is_empty() {
                 entry.remove(source);
