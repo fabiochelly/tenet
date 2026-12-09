@@ -1463,6 +1463,23 @@ impl EditorView {
                 if s.is_empty() || s.end() < line_start || s.start() > line_start + line_len + 1 {
                     continue;
                 }
+                // L'occurrence courante de la recherche : quatre coins dorés, pas de fond bleu.
+                let hit = self.find_matches.binary_search_by(|r| r.start.cmp(&s.start())).ok().filter(|&k| self.find_matches[k].end == s.end());
+                if hit.is_some() {
+                    let a = s.start().max(line_start) - line_start;
+                    let b = s.end().min(line_start + line_len) - line_start;
+                    let r = Rect::from_min_max(pos2(x_of(a), y + 1.0), pos2(x_of(b).max(x_of(a) + 2.0), y + m.line_h - 1.0));
+                    let gold = theme::rgb(0xe0af68);
+                    text_painter.rect_filled(r, CornerRadius::same(3), crate::widgets::alpha(gold, 0.16));
+                    let r = r.expand(1.5);
+                    let l = 5.0;
+                    let st = Stroke::new(1.5, gold);
+                    for (k, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+                        text_painter.line_segment([k, pos2(k.x + dx * l, k.y)], st);
+                        text_painter.line_segment([k, pos2(k.x, k.y + dy * l)], st);
+                    }
+                    continue;
+                }
                 let a = s.start().max(line_start) - line_start;
                 let b = s.end().min(line_start + line_len) - line_start;
                 let mut right = x_of(b);
