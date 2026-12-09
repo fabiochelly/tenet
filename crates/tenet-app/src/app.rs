@@ -91,6 +91,8 @@ struct SearchTab {
     /// La recherche complète (options, filtre de fichiers), et un titre à la place du texte.
     q: crate::search::Query,
     title: Option<String>,
+    /// « Tout remplacer » demandé depuis la fenêtre : dès que la recherche est finie.
+    auto_apply: bool,
     view: crate::searchview::View,
 }
 
@@ -444,10 +446,8 @@ enum Overlay {
         items: Vec<(ItemKind, String, usize, usize)>,
     },
     /// Ctrl-Maj-F / Ctrl-Maj-R : texte à chercher (et à remplacer) dans le projet.
-    Grep {
-        query: String,
-        replace: Option<String>,
-    },
+    /// Rechercher / remplacer dans les fichiers.
+    FindFiles(Box<crate::findfiles::FindFiles>),
     /// Maj-F6 : renommer un symbole (une variable : dans sa fonction ; sinon dans le projet,
     /// avec un aperçu avant de remplacer).
     Rename {
@@ -496,6 +496,8 @@ struct FindBar {
     regex: bool,
     focus: bool,
     error: Option<String>,
+    /// Aide des expressions régulières ouverte : pour le remplacement ?, et où.
+    help: Option<(bool, egui::Pos2)>,
     /// (version du document, clé de recherche, occurrences)
     cache: Option<(u64, String, Arc<Vec<Range<usize>>>)>,
 }
@@ -589,6 +591,8 @@ pub struct App {
     tree_anchor: Option<PathBuf>,
     tree_order: Vec<PathBuf>,
     tree_pending_range: Option<PathBuf>,
+    /// La dernière recherche dans les fichiers (options et filtre reviennent).
+    last_find: Option<crate::search::Query>,
     /// Serveurs de langage (LSP).
     lsp: crate::lsp::Lsp,
     /// La base qui valide les requêtes SQL du code (choisie par projet).
@@ -710,6 +714,7 @@ impl App {
             tree_anchor: None,
             tree_order: Vec::new(),
             tree_pending_range: None,
+            last_find: None,
             lsp: Default::default(),
             terminals: Vec::new(),
             term_active: 0,
@@ -1078,7 +1083,7 @@ impl App {
     /// Ouvre un onglet de résultats pour cette recherche (et ce remplacement).
     fn start_search(&mut self, ctx: &egui::Context, q: crate::search::Query, replace: Option<String>, scope: Option<PathBuf>, title: Option<String>) {
         let job = search::grep_query(ctx, &self.root, &q, replace.as_deref(), scope.as_deref(), &self.settings, &self.excluded);
-        self.tabs.push(Tab::Search(Box::new(SearchTab { query: q.text.clone(), job, selected: 0, replace, replaced: None, q, title, view: Default::default() })));
+        self.tabs.push(Tab::Search(Box::new(SearchTab { query: q.text.clone(), job, selected: 0, replace, replaced: None, q, title, auto_apply: false, view: Default::default() })));
         self.active = self.tabs.len() - 1;
     }
 
@@ -1874,13 +1879,10 @@ impl App {
                 self.find.show_replace = cmd == Cmd::Replace || (was_open && self.find.show_replace);
             }
             Cmd::FindInProject | Cmd::ReplaceInProject => {
-                let query = self.selection_text().unwrap_or_default();
-                // Texte sélectionné : la recherche part aussitôt (le remplacement attend son texte).
-                if cmd == Cmd::FindInProject && !query.trim().is_empty() && !query.contains('\n') {
-                    self.start_grep(ctx, query, None, false, None, None);
-                } else {
-                    self.overlay = Overlay::Grep { query, replace: (cmd == Cmd::ReplaceInProject).then(String::new) };
-                }
+                // Le texte sélectionné (une ligne) pré-remplit la recherche, qui part aussitôt.
+                let query = self.selection_text().filter(|q| !q.contains('\n')).unwrap_or_default();
+                let here = self.editor().and_then(|t| t.doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)));
+                self.overlay = Overlay::FindFiles(Box::new(crate::findfiles::FindFiles::new(query, cmd == Cmd::ReplaceInProject, here, self.last_find.as_ref())));
             }
             Cmd::ToggleTree => self.set_side_view(ctx, SideView::Project),
             Cmd::ShowChanges => self.set_side_view(ctx, SideView::Changes),
@@ -2224,9 +2226,19 @@ impl App {
         }
     }
 
-    /// Texte de remplacement d'une occurrence (avec $1… en mode expression régulière).
-    fn replacement_for(&self, re: &regex::Regex, found: &str) -> String {
-        if self.find.regex { re.replace(found, self.find.replace.as_str()).into_owned() } else { self.find.replace.clone() }
+    /// Le texte qui remplacera l'occurrence `r` (caractères) : $1, ${nom}, \n développés en
+    /// mode expression régulière, sur le texte entier (les ancres ^ $ \b restent justes).
+    fn find_replacement(&self, doc: &Document, r: Range<usize>) -> Option<String> {
+        if !self.find.regex {
+            return Some(self.find.replace.clone());
+        }
+        let re = self.find.regex().ok()?;
+        let text = doc.rope.to_string();
+        let b = doc.rope.char_to_byte(r.start);
+        let caps = re.captures_at(&text, b).filter(|c| c.get(0).is_some_and(|m| m.start() == b))?;
+        let mut out = String::new();
+        caps.expand(&crate::search::unescape(&self.find.replace), &mut out);
+        Some(out)
     }
 
     fn replace_one(&mut self) {
@@ -2238,8 +2250,8 @@ impl App {
         };
         let s = t.doc.primary();
         if matches.iter().any(|r| r.start == s.start() && r.end == s.end()) {
-            let found = t.doc.rope.slice(s.range()).to_string();
-            let with = self.replacement_for(&re, &found);
+            let _ = &re;
+            let Some(with) = self.find_replacement(&t.doc, s.range()) else { return };
             if let Some(t) = self.editor() {
                 t.doc.seal_history();
                 t.doc.apply(vec![(s.start()..s.end(), with)], Kind::Other);
@@ -2256,7 +2268,8 @@ impl App {
         let Some(Tab::Editor(t)) = self.tabs.get(self.active) else {
             return;
         };
-        let edits: Vec<(Range<usize>, String)> = matches.iter().map(|r| (r.clone(), self.replacement_for(&re, &t.doc.rope.slice(r.clone()).to_string()))).collect();
+        let _ = &re;
+        let edits: Vec<(Range<usize>, String)> = matches.iter().filter_map(|r| Some((r.clone(), self.find_replacement(&t.doc, r.clone())?))).collect();
         let n = edits.len();
         if let Some(t) = self.editor() {
             t.doc.seal_history();
@@ -4781,6 +4794,7 @@ impl App {
     }
 
     fn find_bar(&mut self, ui: &mut Ui) {
+        use crate::findui::{self, Glyph};
         let qid = egui::Id::unique("find-query");
         let rid = egui::Id::unique("find-replace");
         let (q_focus, r_focus) = ui.memory(|m| (m.has_focus(qid), m.has_focus(rid)));
@@ -4795,67 +4809,119 @@ impl App {
                 } else {
                     next = enter;
                 }
-                close = i.consume_key(Modifiers::NONE, Key::Escape);
+                close = i.consume_key(Modifiers::NONE, Key::Escape) && self.find.help.is_none();
             });
         }
+        self.refresh_find();
         let count = self.find.cache.as_ref().map_or(0, |c| c.2.len());
-        let current = match (self.tabs.get(self.active), &self.find.cache) {
+        let (current, preview) = match (self.tabs.get(self.active), &self.find.cache) {
             (Some(Tab::Editor(t)), Some(c)) => {
                 let s = t.doc.primary();
-                c.2.iter().position(|r| r.start == s.start() && r.end == s.end())
+                let cur = c.2.iter().position(|r| r.start == s.start() && r.end == s.end());
+                // L'occurrence que « Remplacer » changera : la courante, sinon la suivante.
+                let target = cur.or_else(|| c.2.iter().position(|r| r.start >= s.head)).or((!c.2.is_empty()).then_some(0));
+                let preview = target.and_then(|i| {
+                    let r = c.2[i].clone();
+                    let before = t.doc.rope.slice(r.clone()).to_string();
+                    self.find_replacement(&t.doc, r).map(|after| (before, after))
+                });
+                (cur, preview)
             }
-            _ => None,
+            _ => (None, None),
         };
-        Frame::new().fill(theme::SOLID).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+        let mut help_at = None;
+        let mut toggled = false;
+        let width = ui.available_width();
+        Frame::new().fill(theme::SOLID).inner_margin(Margin { left: 10, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             ui.horizontal(|ui| {
-                let toggle = |ui: &mut Ui, on: &mut bool, label: &str, tip: &str| {
-                    let b = ui.add(egui::Button::new(RichText::new(label).monospace().color(if *on { theme::ACCENT_TEXT } else { theme::MUTED })).selected(*on)).on_hover_text(tip);
-                    if b.clicked() {
-                        *on = !*on;
-                    }
-                };
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.find.query).id(qid).hint_text(t("Rechercher")).desired_width(320.0).font(FontId::monospace(14.0)));
-                if std::mem::take(&mut self.find.focus) && !resp.has_focus() {
-                    resp.request_focus();
+                // Déplier le remplacement, comme VS Code.
+                let chevron = if self.find.show_replace { Icon::ChevronDown } else { Icon::ChevronRight };
+                if findui::tool(ui, egui::Id::unique("find-toggle-replace"), Glyph::Icon(chevron), t("Remplacer (Ctrl-R)"), true) {
+                    self.find.show_replace = !self.find.show_replace;
                 }
-                toggle(ui, &mut self.find.case, "Aa", t("Respecter la casse"));
-                toggle(ui, &mut self.find.word, "W", t("Mot entier"));
-                toggle(ui, &mut self.find.regex, ".*", t("Expression régulière"));
-                let state = match (&self.find.error, current) {
-                    (Some(e), _) => RichText::new(e).color(theme::DANGER),
-                    (None, Some(i)) => RichText::new(format!("{}/{count}", i + 1)).color(theme::MUTED),
-                    (None, None) if self.find.query.is_empty() => RichText::new(""),
-                    (None, None) => RichText::new(tr!("{} résultat(s)", count)).color(if count == 0 { theme::DANGER } else { theme::MUTED }),
+                let field_w = (width * 0.42).clamp(300.0, 560.0);
+                let bad = self.find.error.is_some() || (count == 0 && !self.find.query.is_empty());
+                let f = findui::field(
+                    ui,
+                    qid,
+                    &mut self.find.query,
+                    t("Rechercher"),
+                    Icon::Magnifier,
+                    field_w,
+                    bad,
+                    Some(findui::Opts { case: &mut self.find.case, word: &mut self.find.word, regex: &mut self.find.regex }),
+                );
+                if std::mem::take(&mut self.find.focus) && !f.resp.has_focus() {
+                    f.resp.request_focus();
+                }
+                toggled |= f.toggled;
+                if f.help {
+                    help_at = Some((false, f.resp.rect.left_bottom()));
+                }
+                // Compteur : « 3 sur 17 », « Aucun résultat », ou l'erreur du motif.
+                let (label, color) = match (&self.find.error, current) {
+                    (Some(e), _) => (e.clone(), theme::DANGER),
+                    (None, _) if self.find.query.is_empty() => (String::new(), theme::MUTED),
+                    (None, _) if count == 0 => (t("Aucun résultat").to_string(), theme::DANGER),
+                    (None, Some(i)) => (tr!("{} sur {}", i + 1, count), theme::MUTED),
+                    (None, None) => (tr!("{} résultat(s)", count), theme::MUTED),
                 };
-                ui.label(state.size(12.5));
-                if ui.small_button("↑").on_hover_text(t("Précédent (Maj-Entrée, Maj-F3)")).clicked() {
+                let g = ui.painter().layout_no_wrap(label, FontId::proportional(12.5), color);
+                let (r, _) = ui.allocate_exact_size(vec2(g.size().x.clamp(84.0, 260.0), 28.0), Sense::hover());
+                ui.painter().with_clip_rect(r).galley(pos2(r.left() + 2.0, r.center().y - g.size().y / 2.0), g, color);
+                if findui::tool(ui, egui::Id::unique("find-prev"), Glyph::Up, t("Précédent (Maj-Entrée, Maj-F3)"), count > 0) {
                     prev = true;
                 }
-                if ui.small_button("↓").on_hover_text(t("Suivant (Entrée, F3)")).clicked() {
+                if findui::tool(ui, egui::Id::unique("find-next"), Glyph::Down, t("Suivant (Entrée, F3)"), count > 0) {
                     next = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("✕").on_hover_text(t("Fermer (Échap)")).clicked() {
+                    if findui::tool(ui, egui::Id::unique("find-close"), Glyph::Icon(Icon::Cross), t("Fermer (Échap)"), true) {
                         close = true;
-                    }
-                    if !self.find.show_replace && ui.small_button(t("Remplacer…")).clicked() {
-                        self.find.show_replace = true;
                     }
                 });
             });
             if self.find.show_replace {
                 ui.horizontal(|ui| {
-                    let hint = if self.find.regex { t("Remplacer par ($1, $2…)") } else { t("Remplacer par") };
-                    ui.add(egui::TextEdit::singleline(&mut self.find.replace).id(rid).hint_text(hint).desired_width(320.0).font(FontId::monospace(14.0)));
-                    if ui.button(t("Remplacer")).on_hover_text("Entrée").clicked() {
+                    ui.add_space(34.0);
+                    let field_w = (width * 0.42).clamp(300.0, 560.0);
+                    let hint = if self.find.regex { t("Remplacer par ($1, ${nom}…)") } else { t("Remplacer par") };
+                    findui::field(ui, rid, &mut self.find.replace, hint, Icon::Edit, field_w, false, None);
+                    if findui::text_button(ui, egui::Id::unique("find-rep"), t("Remplacer"), crate::i18n::key("Entrée"), false, count > 0) {
                         rep = true;
                     }
-                    if ui.button(t("Tout remplacer")).on_hover_text("Ctrl-Alt-Entrée").clicked() {
+                    if findui::text_button(ui, egui::Id::unique("find-rep-all"), &tr!("Tout remplacer ({})", count), "Ctrl-Alt-Entrée", true, count > 0) {
                         rep_all = true;
+                    }
+                    if self.find.regex && findui::tool(ui, egui::Id::unique("find-rep-help"), Glyph::Icon(Icon::Help), t("Aide des expressions régulières"), true) {
+                        help_at = Some((true, ui.min_rect().left_bottom()));
+                    }
+                    // Aperçu : l'occurrence visée et ce qu'elle deviendra.
+                    if let Some((before, after)) = &preview {
+                        ui.add_space(6.0);
+                        let w = ui.available_width() - 8.0;
+                        if w > 120.0 {
+                            findui::replace_preview(ui, before, after, w);
+                        }
                     }
                 });
             }
         });
+        if let Some((replace, at)) = help_at {
+            self.find.help = if self.find.help.is_some() { None } else { Some((replace, at)) };
+        }
+        if let Some((replace, at)) = self.find.help {
+            let (insert, close_help) = findui::regex_help(ui.ctx(), at, replace);
+            if let Some(tok) = insert {
+                findui::insert_token(if replace { &mut self.find.replace } else { &mut self.find.query }, tok);
+                ui.memory_mut(|m| m.request_focus(if replace { rid } else { qid }));
+            }
+            if close_help && help_at.is_none() {
+                self.find.help = None;
+            }
+        }
+        let _ = toggled;
         self.refresh_find();
         if next {
             self.find_step(true);
@@ -4872,6 +4938,7 @@ impl App {
         if close {
             self.find.open = false;
             self.find.cache = None;
+            self.find.help = None;
             if let Some(t) = self.editor() {
                 t.view.find_matches = Arc::new(Vec::new());
                 t.view.focus();
@@ -4903,6 +4970,13 @@ impl App {
             crate::searchview::Outcome::Open(p, l, c) => open = Some((p, l, c)),
             crate::searchview::Outcome::Replace => do_replace = true,
             crate::searchview::Outcome::None => {}
+        }
+        if let Some(Tab::Search(tab)) = self.tabs.get_mut(index)
+            && tab.auto_apply
+            && tab.job.shared.lock().unwrap().done
+        {
+            tab.auto_apply = false;
+            do_replace = true;
         }
         if do_replace {
             self.project_replace(ctx, index);
@@ -5081,7 +5155,8 @@ impl App {
         if matches!(self.overlay, Overlay::None) {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        let own_escape = matches!(&self.overlay, Overlay::FindFiles(f) if f.help_open());
+        if !own_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.overlay = Overlay::None;
             if let Some(t) = self.editor() {
                 t.view.focus();
@@ -5583,30 +5658,16 @@ impl App {
                     action = Some(Action::Open(path.clone(), Some(*line), Some(name)));
                 }
             }
-            Overlay::Grep { query, replace } => {
-                let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-                let screen = ctx.content_rect();
-                let width = 640.0_f32.min(screen.width() - 40.0);
-                egui::Area::new(egui::Id::unique("grep")).fixed_pos(pos2(screen.center().x - width / 2.0, screen.top() + 64.0)).order(egui::Order::Foreground).show(ctx, |ui| {
-                    overlay_frame().show(ui, |ui| {
-                        ui.set_width(width);
-                        let title = if replace.is_some() { t("Remplacer dans le projet (texte exact, casse respectée)") } else { t("Rechercher dans le projet (rg)") };
-                        ui.label(RichText::new(title).size(12.0).color(theme::MUTED));
-                        let q = ui.add(egui::TextEdit::singleline(query).hint_text(t("Texte…")).desired_width(f32::INFINITY).font(FontId::monospace(15.0)));
-                        match replace {
-                            Some(r) => {
-                                let rr = ui.add(egui::TextEdit::singleline(r).hint_text(t("Remplacer par…")).desired_width(f32::INFINITY).font(FontId::monospace(15.0)));
-                                if !q.has_focus() && !rr.has_focus() {
-                                    q.request_focus();
-                                }
-                            }
-                            None => keep_focus(&q),
-                        }
-                        ui.label(RichText::new(t("Entrée : chercher — les résultats s'ouvrent dans un onglet")).size(11.5).color(theme::FAINT));
-                    });
-                });
-                if enter && !query.is_empty() {
-                    action = Some(Action::Grep(query.clone(), replace.clone()));
+            Overlay::FindFiles(st) => {
+                let outcome = crate::findfiles::show(ctx, &root, &self.settings, &self.excluded, st);
+                if !matches!(outcome, crate::findfiles::Outcome::None) {
+                    self.last_find = Some(st.q.clone());
+                }
+                match outcome {
+                    crate::findfiles::Outcome::None => {}
+                    crate::findfiles::Outcome::Close => action = Some(Action::Close),
+                    crate::findfiles::Outcome::Open(p, l, c) => action = Some(Action::OpenAt(p, l, c)),
+                    crate::findfiles::Outcome::Tab { q, replace, scope, apply } => action = Some(Action::FindTab(q, replace, scope, apply)),
                 }
             }
             Overlay::Refactor(d) => {
@@ -5676,7 +5737,18 @@ impl App {
                     t.view.focus();
                 }
             }
-            Action::Grep(q, replace) => self.start_grep(ctx, q, replace, false, None, None),
+            Action::Close => {
+                if let Some(t) = self.editor() {
+                    t.view.focus();
+                }
+            }
+            Action::OpenAt(p, l, c) => self.open(ctx, &p, Some((l, c))),
+            Action::FindTab(q, replace, scope, apply) => {
+                self.start_search(ctx, q, replace, scope, None);
+                if let Some(Tab::Search(tab)) = self.tabs.last_mut() {
+                    tab.auto_apply = apply;
+                }
+            }
             Action::Rename(old, new, local) => self.rename(ctx, &old, &new, local),
             Action::Refactor(done) => self.refactor_done(ctx, done),
             Action::StringOp(op) => self.string_op(op),
@@ -5786,7 +5858,9 @@ enum Action {
     SqlDb(String, String),
     Open(PathBuf, Option<usize>, Option<String>),
     GotoName(usize, String),
-    Grep(String, Option<String>),
+    Close,
+    OpenAt(PathBuf, usize, usize),
+    FindTab(crate::search::Query, Option<String>, Option<PathBuf>, bool),
     Rename(String, String, Option<(usize, usize)>),
     Refactor(refactor::Done),
     StringOp(tenet_core::strmanip::Op),
@@ -5967,6 +6041,29 @@ impl eframe::App for App {
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "about" => self.run(&ctx, Cmd::About),
                 "bookmark" => self.toggle_numbered(3),
+                "find" => {
+                    self.find.open = true;
+                    self.find.show_replace = true;
+                    self.find.regex = true;
+                    self.find.query = r"\$(where|inout)\b".into();
+                    self.find.replace = "$${1}_sql".into();
+                    self.find_step(true);
+                }
+                "findfiles" => {
+                    let mut f = crate::findfiles::FindFiles::new("$where".into(), true, None, None);
+                    f.q.mask = "*.php".into();
+                    if let Some(r) = &mut f.replace {
+                        r.push_str("$filter");
+                    }
+                    self.overlay = Overlay::FindFiles(Box::new(f));
+                }
+                "findhelp" => {
+                    self.find.open = true;
+                    self.find.show_replace = true;
+                    self.find.regex = true;
+                    self.find.query = r"\$(where|inout)\b".into();
+                    self.find.help = Some((false, pos2(330.0, 140.0)));
+                }
                 "diagclick" => {
                     let line = self.active_diagnostics().first().map_or(0, |d| d.line);
                     if let Some(t) = self.editor() {

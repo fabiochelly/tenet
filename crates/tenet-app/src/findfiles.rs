@@ -1,0 +1,493 @@
+//! Rechercher / remplacer dans les fichiers (Ctrl-Maj-F, Ctrl-Maj-R) : une fenêtre comme celle
+//! d'IntelliJ, mais vivante. Les résultats arrivent pendant la frappe, groupés par fichier,
+//! colorés comme dans l'éditeur ; dessous, l'aperçu du résultat choisi dans son contexte. En
+//! mode remplacement, chaque occurrence montre ce qu'elle deviendra ($1… développés).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Color32, FontId, Frame, Id, Key, Margin, Modifiers, Rect, Sense, Stroke, Ui, pos2, vec2};
+
+use crate::findui::{self, Glyph};
+use crate::i18n::{t, tr};
+use crate::icons::{self, Icon};
+use crate::search::{self, Hit, Job, Query};
+use crate::searchview::{FileCache, Mark, code_job};
+use crate::settings::Settings;
+use crate::theme;
+use crate::widgets;
+
+/// Où chercher.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scope {
+    Project,
+    /// Un dossier (celui du fichier courant, ou choisi dans l'explorateur).
+    Dir(PathBuf),
+}
+
+pub struct FindFiles {
+    pub q: Query,
+    pub replace: Option<String>,
+    pub scope: Scope,
+    /// Le dossier du fichier courant, proposé comme portée.
+    pub here: Option<PathBuf>,
+    job: Option<Job<Hit>>,
+    /// La recherche en cours (pour ne relancer que si elle change) et la dernière frappe.
+    running: Option<(Query, Option<String>, Scope)>,
+    edited: Instant,
+    /// Résultats triés (copie de ceux du travail, refaite quand il en arrive).
+    rows: Vec<Hit>,
+    seen: (usize, bool),
+    selected: usize,
+    reveal: bool,
+    help: Option<bool>,
+    focus: bool,
+    files: HashMap<PathBuf, Option<FileCache>>,
+}
+
+pub enum Outcome {
+    None,
+    Close,
+    /// Ouvrir ce résultat (chemin absolu, ligne, colonne).
+    Open(PathBuf, usize, usize),
+    /// Tout montrer dans un onglet ; `apply` : remplacer aussitôt.
+    Tab { q: Query, replace: Option<String>, scope: Option<PathBuf>, apply: bool },
+}
+
+const ROW: f32 = 24.0;
+const FILE_ROW: f32 = 28.0;
+
+impl FindFiles {
+    pub fn new(text: String, replace: bool, here: Option<PathBuf>, last: Option<&Query>) -> Self {
+        let mut q = last.cloned().unwrap_or_default();
+        if !text.is_empty() || last.is_none() {
+            q.text = text;
+        }
+        Self {
+            q,
+            replace: replace.then(String::new),
+            scope: Scope::Project,
+            here,
+            job: None,
+            running: None,
+            edited: Instant::now() - Duration::from_secs(1),
+            rows: Vec::new(),
+            seen: (0, false),
+            selected: 0,
+            reveal: false,
+            help: None,
+            focus: true,
+            files: HashMap::new(),
+        }
+    }
+
+    pub fn help_open(&self) -> bool {
+        self.help.is_some()
+    }
+
+    fn scope_path(&self) -> Option<PathBuf> {
+        match &self.scope {
+            Scope::Project => None,
+            Scope::Dir(d) => Some(d.clone()),
+        }
+    }
+
+    /// Relance la recherche quand le texte ou une option a changé (après une courte pause de
+    /// frappe), et reprend les résultats arrivés.
+    fn update(&mut self, ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[PathBuf]) {
+        let want = (self.q.clone(), self.replace.clone(), self.scope.clone());
+        if self.running.as_ref() != Some(&want) {
+            if self.q.text.is_empty() {
+                self.job = None;
+                self.rows.clear();
+                self.running = Some(want);
+                return;
+            }
+            let wait = Duration::from_millis(140).saturating_sub(self.edited.elapsed());
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
+                return;
+            }
+            self.job = Some(search::grep_query(ctx, root, &self.q, self.replace.as_deref(), self.scope_path().as_deref(), settings, excluded));
+            self.running = Some(want);
+            self.seen = (usize::MAX, false);
+            self.selected = 0;
+        }
+        if let Some(job) = &self.job {
+            let s = job.shared.lock().unwrap();
+            if (s.items.len(), s.done) != self.seen {
+                self.seen = (s.items.len(), s.done);
+                self.rows = s.items.clone();
+                drop(s);
+                self.rows.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+                self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+            }
+        }
+    }
+
+    fn file(&mut self, root: &Path, rel: &Path) -> Option<&mut FileCache> {
+        if !self.files.contains_key(rel) {
+            if self.files.len() > 40 {
+                self.files.clear();
+            }
+            self.files.insert(rel.to_path_buf(), FileCache::load(&root.join(rel)));
+        }
+        self.files.get_mut(rel).and_then(|f| f.as_mut())
+    }
+}
+
+/// La fenêtre. `root` : racine du projet.
+pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[PathBuf], st: &mut FindFiles) -> Outcome {
+    st.update(ctx, root, settings, excluded);
+    let qid = Id::unique("ff-query");
+    let rid = Id::unique("ff-replace");
+    let mid = Id::unique("ff-mask");
+    let (up, down, enter, ctrl_enter, esc, pgup, pgdn) = ctx.input_mut(|i| {
+        (
+            i.consume_key(Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(Modifiers::NONE, Key::Enter),
+            i.consume_key(Modifiers::COMMAND, Key::Enter),
+            i.key_pressed(Key::Escape),
+            i.consume_key(Modifiers::NONE, Key::PageUp),
+            i.consume_key(Modifiers::NONE, Key::PageDown),
+        )
+    });
+    let n = st.rows.len();
+    if n > 0 {
+        let step = |d: isize, s: usize| (s as isize + d).clamp(0, n as isize - 1) as usize;
+        if down {
+            st.selected = step(1, st.selected);
+            st.reveal = true;
+        }
+        if up {
+            st.selected = step(-1, st.selected);
+            st.reveal = true;
+        }
+        if pgdn {
+            st.selected = step(10, st.selected);
+            st.reveal = true;
+        }
+        if pgup {
+            st.selected = step(-10, st.selected);
+            st.reveal = true;
+        }
+    }
+    let mut out = Outcome::None;
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 80.0).clamp(560.0, 1040.0);
+    let height = (screen.height() - 120.0).clamp(420.0, 760.0);
+    let files_n = {
+        let mut k = 0;
+        let mut last: Option<&Path> = None;
+        for h in &st.rows {
+            if last != Some(h.path.as_path()) {
+                k += 1;
+                last = Some(&h.path);
+            }
+        }
+        k
+    };
+    let matches: usize = st.rows.iter().map(|h| h.ranges.len()).sum();
+    let (done, error) = st.job.as_ref().map_or((true, None), |j| {
+        let s = j.shared.lock().unwrap();
+        (s.done, s.error.clone())
+    });
+    let pending = st.running.as_ref() != Some(&(st.q.clone(), st.replace.clone(), st.scope.clone()));
+    let mut help_at = None;
+    let resp = egui::Area::new(Id::unique("find-files")).fixed_pos(pos2(screen.center().x - width / 2.0, screen.top() + 48.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+        Frame::new()
+            .fill(theme::SOLID)
+            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .corner_radius(14)
+            .shadow(egui::Shadow { offset: [0, 28], blur: 70, spread: 0, color: Color32::from_black_alpha(150) })
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(width - 28.0);
+                ui.set_height(height - 28.0);
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                let w = ui.available_width();
+                // En-tête : titre, résumé, portée.
+                ui.horizontal(|ui| {
+                    let title = if st.replace.is_some() { t("Remplacer dans les fichiers") } else { t("Rechercher dans les fichiers") };
+                    ui.label(egui::RichText::new(title).font(widgets::medium(15.0)).color(theme::TEXT));
+                    let summary = if let Some(e) = &error {
+                        (e.clone(), theme::DANGER)
+                    } else if st.q.text.is_empty() {
+                        (String::new(), theme::FAINT)
+                    } else if n == 0 && done && !pending {
+                        (t("Aucun résultat").to_string(), theme::DANGER)
+                    } else {
+                        let more = if done && !pending { "" } else { " …" };
+                        (format!("{}{more}", tr!("{} occurrence(s) dans {} fichier(s)", matches, files_n)), theme::MUTED)
+                    };
+                    ui.label(egui::RichText::new(summary.0).size(12.5).color(summary.1));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Portée : segments « Projet » / « Dossier ».
+                        let seg = |ui: &mut Ui, label: String, on: bool, salt: &str| -> bool {
+                            let g = ui.painter().layout_no_wrap(label, FontId::proportional(12.5), theme::TEXT);
+                            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 20.0, 26.0), Sense::click());
+                            let _ = salt;
+                            let hv = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                            if on {
+                                ui.painter().rect_filled(r, 6.0, theme::mix(theme::RAISE_2, theme::ACCENT, 0.25));
+                            } else if hv > 0.0 {
+                                ui.painter().rect_filled(r, 6.0, theme::RAISE.gamma_multiply(hv));
+                            }
+                            ui.painter().galley_with_override_text_color(pos2(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0), g, if on { theme::TEXT } else { theme::MUTED });
+                            resp.clicked()
+                        };
+                        if let Some(here) = st.here.clone() {
+                            let name = here.strip_prefix(root).unwrap_or(&here).display().to_string();
+                            let name = if name.is_empty() { ".".into() } else { name };
+                            let on = st.scope == Scope::Dir(here.clone());
+                            if seg(ui, tr!("Dossier {}", name), on, "dir") {
+                                st.scope = Scope::Dir(here);
+                                st.edited = Instant::now() - Duration::from_secs(1);
+                            }
+                        } else if let Scope::Dir(d) = st.scope.clone() {
+                            let name = d.strip_prefix(root).unwrap_or(&d).display().to_string();
+                            seg(ui, tr!("Dossier {}", name), true, "dir");
+                        }
+                        if seg(ui, t("Projet").to_string(), st.scope == Scope::Project, "proj") {
+                            st.scope = Scope::Project;
+                            st.edited = Instant::now() - Duration::from_secs(1);
+                        }
+                    });
+                });
+                // Champs.
+                let fw = w;
+                let bad = error.is_some() && st.q.regex;
+                let f = findui::field(ui, qid, &mut st.q.text, t("Texte à chercher"), Icon::Magnifier, fw, bad, Some(findui::Opts { case: &mut st.q.case, word: &mut st.q.word, regex: &mut st.q.regex }));
+                if f.resp.changed() || f.toggled {
+                    st.edited = Instant::now();
+                }
+                if f.help {
+                    help_at = Some((false, f.resp.rect.left_bottom()));
+                }
+                if std::mem::take(&mut st.focus) {
+                    f.resp.request_focus();
+                }
+                let regex = st.q.regex;
+                if let Some(r) = &mut st.replace {
+                    let hint = if regex { t("Remplacer par ($1, ${nom}…)") } else { t("Remplacer par") };
+                    let f = findui::field(ui, rid, r, hint, Icon::Edit, fw, false, None);
+                    if f.resp.changed() {
+                        st.edited = Instant::now();
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let mw = (fw * 0.5).max(260.0);
+                    let f = findui::field(ui, mid, &mut st.q.mask, t("Filtre de fichiers : *.php, !vendor/"), Icon::Files, mw, false, None);
+                    if f.resp.changed() {
+                        st.edited = Instant::now();
+                    }
+                    if regex && findui::tool(ui, Id::unique("ff-help"), Glyph::Icon(Icon::Help), t("Aide des expressions régulières"), true) {
+                        help_at = Some((st.replace.is_some(), ui.min_rect().left_bottom()));
+                    }
+                });
+                // Résultats et aperçu.
+                let list_h = ((ui.available_height() - 44.0) * 0.5).max(120.0);
+                let (list, _) = ui.allocate_exact_size(vec2(w, list_h), Sense::hover());
+                ui.painter().rect(list, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink(4.0)));
+                if let Some(o) = results(&mut child, root, st) {
+                    out = o;
+                }
+                let prev_h = ui.available_height() - 40.0;
+                let (prev, _) = ui.allocate_exact_size(vec2(w, prev_h.max(60.0)), Sense::hover());
+                preview(ui, root, st, prev);
+                // Pied : touches, bouton.
+                ui.horizontal(|ui| {
+                    // Les touches utiles, en pastilles.
+                    for (keys, what) in [("↑↓".to_string(), t("choisir")), (crate::i18n::key("Entrée").to_string(), t("ouvrir")), (format!("Ctrl-{}", crate::i18n::key("Entrée")), t("tout dans un onglet")), (crate::i18n::key("Échap").to_string(), t("fermer"))] {
+                        let g = ui.painter().layout_no_wrap(keys.to_string(), FontId::proportional(11.0), theme::MUTED);
+                        let (cap, _) = ui.allocate_exact_size(vec2(g.size().x + 12.0, 20.0), Sense::hover());
+                        ui.painter().rect(cap, 4.0, theme::RAISE, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+                        ui.painter().galley(pos2(cap.center().x - g.size().x / 2.0, cap.center().y - g.size().y / 2.0), g, theme::MUTED);
+                        ui.label(egui::RichText::new(what).size(12.0).color(theme::FAINT));
+                        ui.add_space(8.0);
+                    }
+                    ui.allocate_exact_size(vec2(10.0, 32.0), Sense::hover());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if st.replace.is_some() {
+                            let label = tr!("Tout remplacer ({})", matches);
+                            if findui::text_button(ui, Id::unique("ff-replace-all"), &label, t("Remplace dans tous les fichiers trouvés (Ctrl-Z dans les onglets ouverts, historique local pour les autres)"), true, matches > 0 && done && !pending) {
+                                out = Outcome::Tab { q: st.q.clone(), replace: st.replace.clone(), scope: st.scope_path(), apply: true };
+                            }
+                        }
+                        if findui::text_button(ui, Id::unique("ff-tab"), t("Ouvrir dans un onglet"), "Ctrl-Entrée", st.replace.is_none(), n > 0) {
+                            out = Outcome::Tab { q: st.q.clone(), replace: st.replace.clone(), scope: st.scope_path(), apply: false };
+                        }
+                    });
+                });
+            });
+    });
+    if let Some((replace, at)) = help_at {
+        st.help = if st.help.is_some() { None } else { Some(replace) };
+        if st.help.is_some() {
+            ctx.data_mut(|d| d.insert_temp(Id::unique("ff-help-at"), at));
+        }
+    }
+    let mut help_open = false;
+    if let Some(replace) = st.help {
+        help_open = true;
+        let at = ctx.data(|d| d.get_temp::<egui::Pos2>(Id::unique("ff-help-at"))).unwrap_or(screen.center());
+        let (insert, close) = findui::regex_help(ctx, at, replace);
+        if let Some(tok) = insert {
+            let target = if replace { st.replace.as_mut().unwrap_or(&mut st.q.text) } else { &mut st.q.text };
+            findui::insert_token(target, tok);
+            st.edited = Instant::now();
+            ctx.memory_mut(|m| m.request_focus(if replace { rid } else { qid }));
+        }
+        if close && help_at.is_none() {
+            st.help = None;
+        }
+    }
+    if !matches!(out, Outcome::None) {
+        return out;
+    }
+    if esc && !help_open {
+        return Outcome::Close;
+    }
+    if ctrl_enter && n > 0 {
+        return Outcome::Tab { q: st.q.clone(), replace: st.replace.clone(), scope: st.scope_path(), apply: false };
+    }
+    let in_mask = ctx.memory(|m| m.has_focus(mid));
+    if enter && !in_mask && let Some(h) = st.rows.get(st.selected) {
+        return Outcome::Open(root.join(&h.path), h.line, h.col);
+    }
+    let outside = ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() && !help_open;
+    if outside { Outcome::Close } else { Outcome::None }
+}
+
+/// La liste : un en-tête par fichier, puis ses lignes. Double-clic : ouvrir.
+fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
+    let mut out = None;
+    if st.rows.is_empty() {
+        let r = ui.max_rect();
+        let msg = if st.q.text.is_empty() { t("Tapez le texte à chercher") } else { "" };
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::FAINT);
+        return None;
+    }
+    // Lignes à afficher : (en-tête de fichier ?, indice du résultat).
+    let mut rows: Vec<(bool, usize)> = Vec::with_capacity(st.rows.len() + 64);
+    for (i, h) in st.rows.iter().enumerate() {
+        if i == 0 || st.rows[i - 1].path != h.path {
+            rows.push((true, i));
+        }
+        rows.push((false, i));
+    }
+    let heights: Vec<f32> = rows.iter().map(|r| if r.0 { FILE_ROW } else { ROW }).collect();
+    let tops: Vec<f32> = heights.iter().scan(0.0, |acc, h| {
+        let t = *acc;
+        *acc += h;
+        Some(t)
+    }).collect();
+    let total: f32 = heights.iter().sum();
+    let sel_row = rows.iter().position(|r| !r.0 && r.1 == st.selected).unwrap_or(0);
+    let mut area = egui::ScrollArea::vertical().id_salt("ff-results").auto_shrink([false, false]);
+    if std::mem::take(&mut st.reveal) {
+        let view_h = ui.available_height();
+        let y = tops[sel_row];
+        let off = ui.ctx().data(|d| d.get_temp::<f32>(Id::unique("ff-offset"))).unwrap_or(0.0);
+        if y < off {
+            area = area.vertical_scroll_offset((y - FILE_ROW).max(0.0));
+        } else if y + ROW > off + view_h {
+            area = area.vertical_scroll_offset(y + ROW - view_h);
+        }
+    }
+    let o = area.show_viewport(ui, |ui, vp| {
+        ui.set_height(total);
+        let w = ui.available_width();
+        let origin = ui.min_rect().top();
+        let first = tops.partition_point(|&t| t + 30.0 < vp.min.y);
+        for k in first..rows.len() {
+            if tops[k] > vp.max.y {
+                break;
+            }
+            let (is_file, i) = rows[k];
+            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + tops[k]), vec2(w, heights[k]));
+            let hit = st.rows[i].clone();
+            if is_file {
+                let name = hit.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let dir = hit.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                icons::paint_color(ui.painter(), icons::file_icon(&name), Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 8.0), vec2(16.0, 16.0)));
+                let g = ui.painter().layout_no_wrap(name, widgets::medium(12.5), theme::TEXT);
+                let x = r.left() + 30.0;
+                let gw = g.size().x;
+                ui.painter().galley(pos2(x, r.center().y - g.size().y / 2.0), g, theme::TEXT);
+                ui.painter().text(pos2(x + gw + 8.0, r.center().y), Align2::LEFT_CENTER, dir, FontId::proportional(11.5), theme::FAINT);
+                let count: usize = st.rows.iter().skip(i).take_while(|h| h.path == hit.path).map(|h| h.ranges.len()).sum();
+                ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(11.5), theme::MUTED);
+                continue;
+            }
+            let resp = ui.interact(r, Id::unique(("ff-row", i)), Sense::click());
+            let sel = i == st.selected;
+            if sel {
+                ui.painter().rect_filled(r.shrink2(vec2(2.0, 0.0)), 5.0, theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.22));
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r.shrink2(vec2(2.0, 0.0)), 5.0, theme::RAISE.gamma_multiply(0.6));
+            }
+            ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::RIGHT_CENTER, (hit.line + 1).to_string(), FontId::monospace(11.0), if sel { theme::ACCENT_TEXT } else { theme::FAINT });
+            let spans = st.file(root, &hit.path).map(|f| f.spans(hit.line).to_vec()).unwrap_or_default();
+            let indent = hit.text.chars().take_while(|c| c.is_whitespace()).count();
+            let mark = if st.replace.is_some() { Mark::Replace("") } else { Mark::Find };
+            let avail = r.width() - 72.0;
+            let col0 = hit.ranges.first().map_or(0, |r| r.0);
+            let fits = (avail / 7.5) as usize;
+            let (from, cut) = if col0 > indent + fits * 2 / 3 { (col0.saturating_sub(16), true) } else { (indent, false) };
+            let mut job = code_job(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut);
+            job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let g = ui.painter().layout_job(job);
+            ui.painter().with_clip_rect(r).galley(pos2(r.left() + 66.0, r.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
+            if resp.clicked() {
+                st.selected = i;
+            }
+            if resp.double_clicked() {
+                out = Some(Outcome::Open(root.join(&hit.path), hit.line, hit.col));
+            }
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(Id::unique("ff-offset"), o.state.clamped_offset().y));
+    out
+}
+
+/// L'aperçu du résultat choisi : quelques lignes autour, colorées, l'occurrence marquée.
+fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
+    ui.painter().rect(rect, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+    let Some(hit) = st.rows.get(st.selected).cloned() else { return };
+    let replace = st.replace.is_some();
+    let same: Vec<Hit> = st.rows.iter().filter(|h| h.path == hit.path).cloned().collect();
+    let Some(file) = st.file(root, &hit.path) else { return };
+    let line_h = 19.0;
+    let n = ((rect.height() - 34.0) / line_h).floor().max(1.0) as usize;
+    let first = hit.line.saturating_sub(n / 2);
+    let last = (first + n).min(file.lines.len());
+    // Titre : chemin et ligne.
+    let pt = ui.painter().with_clip_rect(rect);
+    pt.text(pos2(rect.left() + 12.0, rect.top() + 15.0), Align2::LEFT_CENTER, format!("{}:{}", hit.path.display(), hit.line + 1), FontId::proportional(11.5), theme::MUTED);
+    pt.hline((rect.left() + 1.0)..=(rect.right() - 1.0), rect.top() + 29.5, Stroke::new(1.0, theme::BORDER));
+    let common = (first..last).map(|l| file.lines[l].chars().take_while(|c| c.is_whitespace()).count()).filter(|&c| c > 0).min().unwrap_or(0);
+    for (k, l) in (first..last).enumerate() {
+        let y = rect.top() + 34.0 + k as f32 * line_h;
+        let row = Rect::from_min_size(pos2(rect.left() + 1.0, y), vec2(rect.width() - 2.0, line_h));
+        if l == hit.line {
+            pt.rect_filled(row, 0.0, theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.12));
+            pt.rect_filled(Rect::from_min_size(row.min, vec2(2.5, line_h)), 0.0, theme::ACCENT);
+        }
+        pt.text(pos2(rect.left() + 46.0, row.center().y), Align2::RIGHT_CENTER, (l + 1).to_string(), FontId::monospace(11.0), if l == hit.line { theme::ACCENT_TEXT } else { theme::FAINT });
+        let text = file.lines[l].clone();
+        let spans = file.spans(l).to_vec();
+        let h = same.iter().find(|h| h.line == l);
+        let ranges = h.map(|h| h.ranges.clone()).unwrap_or_default();
+        let repl = h.map(|h| h.repl.clone()).unwrap_or_default();
+        let mark = if replace { Mark::Replace("") } else { Mark::Find };
+        let from = common.min(text.chars().count());
+        let mut job = code_job(&text, &spans, &ranges, &repl, from, mark, false);
+        job.wrap = egui::text::TextWrapping { max_width: rect.width() - 70.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let g = pt.layout_job(job);
+        pt.galley(pos2(rect.left() + 58.0, row.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
+    }
+}

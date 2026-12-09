@@ -17,14 +17,14 @@ use crate::widgets;
 type Spans = Vec<(usize, usize, Highlight)>;
 
 /// Un fichier lu pour l'affichage : ses lignes et leur coloration (calculée à la demande).
-struct FileCache {
-    lines: Vec<String>,
+pub(crate) struct FileCache {
+    pub(crate) lines: Vec<String>,
     doc: Option<Document>,
     spans: HashMap<usize, Spans>,
 }
 
 impl FileCache {
-    fn load(path: &Path) -> Option<Self> {
+    pub(crate) fn load(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         if meta.len() > 8 << 20 {
             return None;
@@ -39,7 +39,7 @@ impl FileCache {
         Self { lines, doc, spans: HashMap::new() }
     }
 
-    fn spans(&mut self, line: usize) -> &[(usize, usize, Highlight)] {
+    pub(crate) fn spans(&mut self, line: usize) -> &[(usize, usize, Highlight)] {
         if !self.spans.contains_key(&line)
             && let Some(doc) = &self.doc
         {
@@ -89,7 +89,7 @@ impl View {
     /// Les occurrences d'un résultat, décalées si le remplacement est fait.
     fn ranges(&self, hit: &Hit) -> Vec<(usize, usize)> {
         match &self.applied {
-            Some((done, n)) if done.get(&hit.path) == Some(&true) => shifted(&hit.ranges, *n),
+            Some((done, n)) if done.get(&hit.path) == Some(&true) => shifted_hit(hit, *n),
             _ => hit.ranges.clone(),
         }
     }
@@ -142,7 +142,7 @@ fn match_bg() -> Color32 {
 
 /// Mise en page d'une ligne de code : couleurs de syntaxe, occurrences surlignées (barrées
 /// avec leur remplaçant en mode remplacement), à partir de la colonne `from`.
-fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], from: usize, mark: Mark, cut: bool) -> LayoutJob {
+pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], repl: &[String], from: usize, mark: Mark, cut: bool) -> LayoutJob {
     let replace = if let Mark::Replace(w) = mark { Some(w) } else { None };
     let font = FontId::monospace(CODE);
     let mut job = LayoutJob::default();
@@ -194,7 +194,7 @@ fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, u
                     expand_bg: 1.5,
                     ..Default::default()
                 };
-                job.append(with, 0.0, g);
+                job.append(repl.get(k).map_or(with, String::as_str), 0.0, g);
             }
         } else {
             job.append(&text, 0.0, f);
@@ -202,6 +202,25 @@ fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, u
         i = j;
     }
     job
+}
+
+/// Les occurrences d'un résultat une fois remplacées : chacune par son propre texte (regex
+/// avec $1…), sinon par `n` caractères.
+fn shifted_hit(hit: &Hit, n: usize) -> Vec<(usize, usize)> {
+    if hit.repl.len() != hit.ranges.len() {
+        return shifted(&hit.ranges, n);
+    }
+    let mut delta: isize = 0;
+    hit.ranges
+        .iter()
+        .zip(&hit.repl)
+        .map(|(&(a, b), r)| {
+            let len = r.chars().count();
+            let s = (a as isize + delta) as usize;
+            delta += len as isize - (b - a) as isize;
+            (s, s + len)
+        })
+        .collect()
 }
 
 /// Position des textes insérés une fois chaque occurrence remplacée par `n` caractères.
@@ -218,7 +237,7 @@ fn shifted(ranges: &[(usize, usize)], n: usize) -> Vec<(usize, usize)> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mark<'a> {
+pub(crate) enum Mark<'a> {
     Find,
     Replace(&'a str),
     Done,
@@ -512,7 +531,7 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
                         (_, Some(w)) => Mark::Replace(w),
                         _ => Mark::Find,
                     };
-                    let mut job = code_job(&line, &spans, &ranges, from, mark, cut);
+                    let mut job = code_job(&line, &spans, &ranges, &hit.repl, from, mark, cut);
                     job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                     let g = pt.layout_job(job);
                     pt.with_clip_rect(r).galley(pos2(x, cy - g.size().y / 2.0), g, theme::CODE_TEXT);
@@ -619,13 +638,15 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
         pt.text(pos2(code.min.x + gutter, row.center().y), egui::Align2::RIGHT_CENTER, (l + 1).to_string(), FontId::monospace(11.5), if l == sel_line { theme::ACCENT_TEXT } else { theme::FAINT });
         let text = file.lines[l].clone();
         let spans = file.spans(l).to_vec();
-        let ranges = hit_at(items, sel, &path, l).map(|i| ranges_for(applied, &items[i])).unwrap_or_default();
+        let at = hit_at(items, sel, &path, l);
+        let ranges = at.map(|i| ranges_for(applied, &items[i])).unwrap_or_default();
+        let repl: &[String] = at.map_or(&[], |i| items[i].repl.as_slice());
         let mark = match (applied_here, head.replace) {
             (Some(true), _) => Mark::Done,
             (_, Some(w)) => Mark::Replace(w),
             _ => Mark::Find,
         };
-        let mut job = code_job(&text, &spans, &ranges, from.min(text.chars().count()), mark, from > common);
+        let mut job = code_job(&text, &spans, &ranges, repl, from.min(text.chars().count()), mark, from > common);
         job.wrap = egui::text::TextWrapping { max_width: code.max.x - x0 - 8.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = pt.layout_job(job);
         pt.galley(pos2(x0, row.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
@@ -646,7 +667,7 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
 
 fn ranges_for(applied: Option<&(HashMap<PathBuf, bool>, usize)>, hit: &Hit) -> Vec<(usize, usize)> {
     match applied {
-        Some((m, n)) if m.get(&hit.path) == Some(&true) => shifted(&hit.ranges, *n),
+        Some((m, n)) if m.get(&hit.path) == Some(&true) => shifted_hit(hit, *n),
         _ => hit.ranges.clone(),
     }
 }
@@ -676,12 +697,12 @@ mod tests {
 
     #[test]
     fn job_marks_matches_and_replacement() {
-        let job = code_job("  $a = foo($a);", &[], &[(2, 4), (11, 13)], 2, Mark::Find, true);
+        let job = code_job("  $a = foo($a);", &[], &[(2, 4), (11, 13)], &[], 2, Mark::Find, true);
         let text: String = job.text.clone();
         assert_eq!(text, "… $a = foo($a);");
         let bg: Vec<&str> = job.sections.iter().filter(|s| s.format.background != Color32::TRANSPARENT).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect();
         assert_eq!(bg, ["$a", "$a"]);
-        let job = code_job("x = 1", &[], &[(0, 1)], 0, Mark::Replace("y"), false);
+        let job = code_job("x = 1", &[], &[(0, 1)], &[], 0, Mark::Replace("y"), false);
         assert_eq!(job.text, "xy = 1");
         assert_eq!(shifted(&[(0, 2), (5, 7)], 4), [(0, 4), (7, 11)]);
     }

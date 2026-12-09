@@ -228,10 +228,6 @@ pub struct Query {
 }
 
 impl Query {
-    pub fn plain(text: &str) -> Self {
-        Self { text: text.to_string(), ..Default::default() }
-    }
-
     /// Le motif du moteur `regex` (le même que celui du fichier courant).
     pub fn pattern(&self) -> String {
         let mut pat = if self.regex { self.text.clone() } else { regex::escape(&self.text) };
