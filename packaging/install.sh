@@ -22,6 +22,7 @@ fi
 
 mkdir -p "$bin" "$data/applications" "$data/icons/hicolor/scalable/apps"
 install -m 755 "$here/tenet" "$bin/tenet"
+install -m 755 "$here/tenet-mago" "$bin/tenet-mago"
 install -m 644 "$here/tenet.desktop" "$data/applications/tenet.desktop"
 install -m 644 "$here/tenet.svg" "$data/icons/hicolor/scalable/apps/tenet.svg"
 command -v update-desktop-database >/dev/null && update-desktop-database "$data/applications" 2>/dev/null || true

@@ -1,0 +1,9 @@
+[package]
+name = "biodb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQL text without a server: lexer, statements, lint, completion and the schema catalog. Shared by biodb and Tenet."
+
+[dependencies]
+sqlparser = { version = "0.64.0", default-features = false }

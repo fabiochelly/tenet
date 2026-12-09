@@ -19,6 +19,7 @@ sha256sums=('SKIP')
 package() {
     cd "tenet-$pkgver-x86_64-linux"
     install -Dm755 tenet "$pkgdir/usr/bin/tenet"
+    install -Dm755 tenet-mago "$pkgdir/usr/bin/tenet-mago"
     install -Dm644 tenet.desktop "$pkgdir/usr/share/applications/tenet.desktop"
     install -Dm644 tenet.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/tenet.svg"
 }

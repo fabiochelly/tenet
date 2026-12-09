@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 # Le SQL de biodb (lexer, lint, catalogue) : une seule source pour les deux outils.
-biodb-sql = { path = "../../../biodb/crates/biodb-sql" }
+biodb-sql = { path = "../biodb-sql" }
 imara-diff = "0.2.0"
 md-5 = "0.10"
 miniz_oxide = "0.8"

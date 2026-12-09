@@ -10,11 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 alacritty_terminal = "0.25"
-# Les connexions, le trousseau et le catalogue de biodb : les requêtes du code validées par la base.
-biodb-core = { path = "../../../biodb/crates/biodb-core" }
-biodb-sql = { path = "../../../biodb/crates/biodb-sql" }
+# Les connexions, le trousseau et le catalogue (module biodb, dans ce dépôt) : les requêtes du code validées par la base.
+biodb-core = { path = "../biodb-core" }
+biodb-sql = { path = "../biodb-sql" }
 # L'interface de biodb, affichée dans tenet (mode Bases de données).
-biodb-app = { path = "../../../biodb/crates/biodb-app" }
+biodb-app = { path = "../biodb-app" }
 tenet-core = { path = "../tenet-core" }
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
 egui = "0.37.0"
