@@ -304,6 +304,8 @@ pub struct EditorView {
     /// Proposition de l'IA en attente (texte fantôme), et ses couleurs (par texte).
     pub ghost: Option<Ghost>,
     ghost_colors: (String, Vec<Vec<(String, Color32)>>),
+    /// Aperçu Markdown de l'onglet (mode, mise en page, images).
+    pub md: crate::mdview::Preview,
 }
 
 /// Une proposition de l'IA, à insérer à `pos` ; valable tant que le document est à `version`.
@@ -336,6 +338,7 @@ impl Default for EditorView {
             sel_stack: Vec::new(),
             ghost: None,
             ghost_colors: (String::new(), Vec::new()),
+            md: Default::default(),
             max_width: 0.0,
             highlights: (u64::MAX, HashMap::new()),
             separators: (u64::MAX, HashSet::new()),

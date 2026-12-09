@@ -127,3 +127,23 @@ pub fn open_terminal(dir: &std::path::Path) -> std::io::Result<()> {
         std::process::Command::new("cmd").args(["/c", "start", "cmd"]).current_dir(dir).spawn().map(|_| ())
     }
 }
+
+/// Ouvre une adresse web (http, https, mailto) dans le navigateur du système.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    let mut child = cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
+    // Attendu dans un fil : pas de processus zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}

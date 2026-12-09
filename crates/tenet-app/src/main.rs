@@ -33,6 +33,7 @@ mod spreadsheet;
 mod phpmsg;
 mod inspect;
 mod magod;
+mod mdview;
 mod suppress;
 #[allow(dead_code)]
 mod theme;
