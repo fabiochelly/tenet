@@ -221,7 +221,8 @@ fn stream(addr: SocketAddr, prefix: &str, suffix: &str, n_predict: usize, on_pie
         "temperature": 0.0,
         "top_k": 40,
         "top_p": 0.99,
-        "samplers": ["top_k", "top_p", "infill"],
+        // Pas de « samplers » : llama-server (build 12359) a planté en décodant cette liste, et à
+        // température nulle la chaîne par défaut donne le même résultat.
         "stream": true,
         "cache_prompt": true,
         "t_max_predict_ms": 4000,
