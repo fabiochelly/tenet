@@ -6094,7 +6094,8 @@ impl eframe::App for App {
                 "bookmark" => self.toggle_numbered(3),
                 "select" => {
                     if let Some(t) = self.editor() {
-                        let (a, b) = (t.doc.pos(58, 21), t.doc.pos(61, 30));
+                        let v: Vec<usize> = std::env::var("TENET_TEST_SEL").unwrap_or("58,21,61,30".into()).split(',').filter_map(|x| x.parse().ok()).collect();
+                        let (a, b) = (t.doc.pos(v[0], v[1]), t.doc.pos(v[2], v[3]));
                         t.doc.sels = vec![Selection::new(a, b)];
                         t.doc.primary = 0;
                     }

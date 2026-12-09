@@ -120,11 +120,16 @@ pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, wid
     if text.is_empty() {
         ui.painter().with_clip_rect(inner).text(pos2(inner.left() + 1.0, inner.center().y), Align2::LEFT_CENTER, hint, FontId::proportional(13.0), theme::FAINT);
     }
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // Le texte saisi centré sur la hauteur du champ : une bande de la hauteur d'une ligne de la
+    // police, au milieu (la mise en page « centrée » d'egui le laissait trop haut).
+    let font = FontId::monospace(13.5);
+    let row_h = ui.fonts_mut(|f| f.row_height(&font));
+    let band = Rect::from_min_size(pos2(inner.left(), (inner.center().y - row_h / 2.0 + 1.0).round()), vec2(inner.width(), row_h));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(band).layout(egui::Layout::left_to_right(egui::Align::Min)));
     let resp = child.add(
         TextEdit::singleline(text)
             .id(id)
-            .font(FontId::monospace(13.5))
+            .font(font)
             .text_color(theme::TEXT)
             .frame(Frame::NONE)
             .margin(Margin::ZERO)
