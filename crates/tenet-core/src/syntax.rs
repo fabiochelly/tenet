@@ -308,14 +308,25 @@ fn try_build(language: tree_sitter::Language, highlights: &str, outline: &str) -
     Some(LangConfig { language, highlights: hq, capture_map, outline })
 }
 
+/// Compile d'avance la grammaire et les requêtes d'un langage (plus de 100 ms pour PHP), par
+/// exemple sur un autre fil au démarrage.
+pub fn warm(lang: Language) {
+    config(lang);
+}
+
 pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
     use std::collections::HashMap as Map;
     use std::sync::Mutex;
-    static CACHE: OnceLock<Mutex<Map<Language, Option<&'static LangConfig>>>> = OnceLock::new();
+    type Cell = &'static OnceLock<Option<&'static LangConfig>>;
+    static CACHE: OnceLock<Mutex<Map<Language, Cell>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Map::new()));
-    if let Some(c) = cache.lock().unwrap().get(&lang) {
-        return *c;
-    }
+    // Une cellule par langage : une seule compilation, même demandée par plusieurs fils à la
+    // fois (les autres attendent), sans bloquer les autres langages.
+    let cell: Cell = *cache.lock().unwrap().entry(lang).or_insert_with(|| Box::leak(Box::new(OnceLock::new())));
+    *cell.get_or_init(|| build_config(lang))
+}
+
+fn build_config(lang: Language) -> Option<&'static LangConfig> {
     let js_ts = |ts: &str| format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, ts);
     let built = match lang {
         Language::Php => try_build(tree_sitter_php::LANGUAGE_PHP.into(), &format!("{}\n{}", php_highlights(), PHP_EXTRA), PHP_OUTLINE),
@@ -341,9 +352,7 @@ pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
         Language::Lua => try_build(tree_sitter_lua::LANGUAGE.into(), tree_sitter_lua::HIGHLIGHTS_QUERY, ""),
         Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Plain => None,
     };
-    let leaked: Option<&'static LangConfig> = built.map(|c| &*Box::leak(Box::new(c)));
-    cache.lock().unwrap().insert(lang, leaked);
-    leaked
+    built.map(|c| &*Box::leak(Box::new(c)))
 }
 
 /// La grammaire Tree-sitter d'un langage.

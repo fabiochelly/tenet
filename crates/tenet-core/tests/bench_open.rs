@@ -23,6 +23,11 @@ fn bench_open() {
     time("Document::open (1re, requêtes compilées)", 1, || Document::open(&path).unwrap());
     let mut doc = time("Document::open", 5, || Document::open(&path).unwrap());
     eprintln!("  ({} lignes)", doc.len_lines());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tenet_core::syntax::ts_language(doc.language).unwrap()).unwrap();
+    time("analyse seule (texte contigu)", 5, || parser.parse(&text, None).is_some());
+    time("Rope::from_str", 5, || ropey::Rope::from_str(&text).len_bytes());
     time("rope.to_string", 20, || doc.rope.to_string());
     time("outline (froid)", 1, || doc.outline().len());
     time("outline (cache)", 100, || doc.outline().len());
@@ -48,4 +53,20 @@ fn bench_open() {
     time("local_marks après frappe", 1, || doc.local_marks().unused.len());
     time("separator_lines après frappe", 1, || doc.separator_lines().len());
     time("find_all $this", 5, || doc.find_all(&re, usize::MAX).len());
+}
+
+/// Ouverture de plusieurs fichiers (rétablissement de la session) : l'un après l'autre, puis en
+/// parallèle. TENET_BENCH_FILES=a.php:b.php:…
+#[test]
+#[ignore]
+fn bench_open_many() {
+    let Ok(paths) = std::env::var("TENET_BENCH_FILES") else { return };
+    let paths: Vec<std::path::PathBuf> = paths.split(':').filter(|p| !p.is_empty()).map(Into::into).collect();
+    tenet_core::syntax::warm(tenet_core::Language::from_path(&paths[0]));
+    for _ in 0..2 {
+        time("l'un après l'autre", 1, || paths.iter().filter_map(|p| Document::open(p).ok()).count());
+        time("en parallèle", 1, || {
+            std::thread::scope(|s| paths.iter().map(|p| s.spawn(move || Document::open(p).ok())).collect::<Vec<_>>().into_iter().filter_map(|h| h.join().ok().flatten()).count())
+        });
+    }
 }
