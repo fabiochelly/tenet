@@ -274,6 +274,8 @@ pub struct EditorView {
     want_focus: bool,
     /// Occurrences de la recherche en cours (positions en caractères, triées).
     pub find_matches: Arc<Vec<Range<usize>>>,
+    /// Remplacement en vue : l'occurrence visée et son nouveau texte, montré dessous.
+    pub replace_preview: Option<(Range<usize>, String)>,
     /// Temps passé dans l'éditeur à la dernière image (saisie + coloration + mise en page), en µs.
     pub frame_us: u64,
     pub page_lines: usize,
@@ -373,6 +375,7 @@ impl Default for EditorView {
             reveal_cursor: true,
             want_focus: true,
             find_matches: Arc::new(Vec::new()),
+            replace_preview: None,
             frame_us: 0,
             page_lines: 30,
             completion: None,
@@ -1365,6 +1368,7 @@ impl EditorView {
             Vec::new()
         };
         let mut sel_rects: Vec<(usize, Rect)> = Vec::new();
+        let mut preview_at: Option<egui::Pos2> = None;
         for (i, &line) in lines.iter().enumerate() {
             let row_i = first_row + i;
             let y = rect.top() + row_i as f32 * m.line_h - self.scroll.y + ghost_shift(line);
@@ -1475,15 +1479,22 @@ impl EditorView {
                     let b = s.end().min(line_start + line_len) - line_start;
                     let r = Rect::from_min_max(pos2(x_of(a), y + 1.0), pos2(x_of(b).max(x_of(a) + 2.0), y + m.line_h - 1.0));
                     let gold = theme::NEON;
+                    if self.replace_preview.as_ref().is_some_and(|(pr, _)| pr.start == s.start() && pr.end == s.end()) {
+                        preview_at = Some(pos2(r.left(), y + m.line_h));
+                    }
                     // Une flèche néon dans la gouttière, pour repérer la ligne au premier coup d'œil.
                     if s.start() >= line_start {
                         let cy = y + m.line_h / 2.0;
-                        let tip = text_rect.left() - 3.0;
+                        let tip = text_rect.left() - 2.0;
                         let h = (m.line_h * 0.30).max(4.0);
-                        let pts = vec![pos2(tip, cy), pos2(tip - h * 1.3, cy - h), pos2(tip - h * 1.3, cy + h)];
                         let gp = ui.painter();
-                        gp.add(Shape::convex_polygon(pts.iter().map(|p| *p + vec2(0.0, 0.0)).collect(), crate::widgets::alpha(theme::NEON, 0.25), Stroke::new(3.0, crate::widgets::alpha(theme::NEON, 0.18))));
-                        gp.add(Shape::convex_polygon(pts, theme::NEON, Stroke::NONE));
+                        // Une vraie flèche : la hampe et deux traits de pointe, avec un léger halo.
+                        let shaft = [pos2(tip - h * 2.1, cy), pos2(tip, cy)];
+                        let head = vec![pos2(tip - h, cy - h), pos2(tip, cy), pos2(tip - h, cy + h)];
+                        for (w, c) in [(4.0, crate::widgets::alpha(theme::NEON, 0.18)), (1.6, theme::NEON)] {
+                            gp.line_segment(shaft, Stroke::new(w, c));
+                            gp.add(Shape::line(head.clone(), Stroke::new(w, c)));
+                        }
                     }
                     text_painter.rect_filled(r, CornerRadius::same(3), theme::mix(theme::EDITOR_BG, theme::NEON, 0.38));
                     let r = r.expand(1.5);
@@ -1735,6 +1746,20 @@ impl EditorView {
             } else if self.return_marks.3.contains(&line) {
                 return_mark(&painter, pos2(fold_zone.center().x - 4.0, y + m.line_h / 2.0), m.line_h);
             }
+        }
+        // Le remplacement en vue, dans une étiquette verte sous l'occurrence, au-dessus du code.
+        if let (Some(at), Some((_, after))) = (preview_at, &self.replace_preview) {
+            let green = theme::rgb(0x9ece6a);
+            let shown = if after.is_empty() { "∅".to_string() } else { after.replace('\n', "⏎").replace('\t', "→") };
+            let g = ui.painter().layout_no_wrap(shown, m.font.clone(), green);
+            let chip = Rect::from_min_size(pos2(at.x - 5.0, at.y + 3.0), vec2(g.size().x + 10.0, m.line_h - 2.0));
+            let p = ui.painter_at(text_rect);
+            p.rect(chip.translate(vec2(0.0, 2.0)), 5.0, Color32::from_black_alpha(90), Stroke::NONE, StrokeKind::Inside);
+            p.rect(chip, 5.0, theme::mix(theme::EDITOR_BG, green, 0.16), Stroke::new(1.0, crate::widgets::alpha(green, 0.7)), StrokeKind::Inside);
+            // Petite pointe vers l'occurrence.
+            let tip = pos2(chip.left() + 10.0, chip.top());
+            p.add(Shape::convex_polygon(vec![pos2(tip.x - 4.0, tip.y + 0.5), pos2(tip.x, tip.y - 4.0), pos2(tip.x + 4.0, tip.y + 0.5)], theme::mix(theme::EDITOR_BG, green, 0.16), Stroke::NONE));
+            p.galley(pos2(chip.left() + 5.0, chip.center().y - g.size().y / 2.0), g, green);
         }
         // Contour des sélections : une seule forme par sélection, coins arrondis.
         let sel_style = SelStyle::of(opts.selection_style);

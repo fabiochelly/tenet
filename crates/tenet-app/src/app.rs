@@ -4831,12 +4831,18 @@ impl App {
                 let preview = target.and_then(|i| {
                     let r = c.2[i].clone();
                     let before = t.doc.rope.slice(r.clone()).to_string();
-                    self.find_replacement(&t.doc, r).map(|after| (before, after))
+                    self.find_replacement(&t.doc, r.clone()).map(|after| (before, after, r))
                 });
                 (cur, preview)
             }
             _ => (None, None),
         };
+        // Sous l'occurrence visée, dans l'éditeur : ce qu'elle deviendra.
+        let show_replace = self.find.show_replace;
+        if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
+            t.view.replace_preview = preview.as_ref().filter(|_| show_replace).map(|(_, after, r)| (r.clone(), after.clone()));
+        }
+        let preview = preview.map(|(b, a, _)| (b, a));
         let mut help_at = None;
         let mut toggled = false;
         // Une barre pleine largeur en haut de l'éditeur. Tout est placé à pas fixes : les deux
@@ -4992,6 +4998,7 @@ impl App {
             self.find.help = None;
             if let Some(t) = self.editor() {
                 t.view.find_matches = Arc::new(Vec::new());
+                t.view.replace_preview = None;
                 t.view.focus();
             }
         }
@@ -6105,7 +6112,7 @@ impl eframe::App for App {
                     self.find.show_replace = true;
                     self.find.regex = true;
                     self.find.query = r"\$(where|inout)\b".into();
-                    self.find.replace = "$${1}_sql".into();
+                    self.find.replace = "$$sql_$1".into();
                     self.find_step(true);
                 }
                 "findfiles" => {
