@@ -2368,6 +2368,7 @@ fn usage_mark(p: &egui::Painter, style: &str, r: Rect, write: bool, origin: bool
         let c = match hue {
             "pink" => theme::rgb(0xdd2266),
             "gold" => theme::rgb(0xe0af68),
+            "white" => theme::rgb(0xe6e9f5),
             _ => theme::rgb(0x7aa2f7),
         };
         let s = Stroke::new(1.0, c);

@@ -53,7 +53,8 @@ pub struct Settings {
     pub disabled_inspections: Vec<String>,
     /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
     pub usage_counts: bool,
-    /// Occurrences du nom sous le curseur : « fill », « frame », « underline », « halo », « brackets ».
+    /// Occurrences du nom sous le curseur : « forme-couleur » (forme : brackets, frame ; couleur :
+    /// white, pink, gold, blue), ou « fill », « underline », « halo ».
     pub usage_style: String,
     /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
@@ -117,7 +118,7 @@ impl Default for Settings {
             inspections: true,
             disabled_inspections: Vec::new(),
             usage_counts: true,
-            usage_style: "fill".into(),
+            usage_style: "brackets-white".into(),
             ai_completion: true,
             ai_server: String::new(),
             ai_model: String::new(),
