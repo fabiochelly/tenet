@@ -383,6 +383,8 @@ enum DeployOp {
 
 enum Overlay {
     None,
+    /// Mettre à la corbeille ces fichiers et dossiers de l'explorateur ?
+    DeleteFiles { paths: Vec<PathBuf> },
     /// Le projet a plusieurs déploiements : lequel ?
     DeployPick {
         op: DeployOp,
@@ -576,6 +578,12 @@ pub struct App {
     deploy_last: Option<(String, bool)>,
     /// Demandé depuis le menu de l'explorateur.
     deploy_request: Option<(DeployOp, PathBuf)>,
+    /// Explorateur : éléments sélectionnés (Ctrl-clic, Maj-clic), point de départ d'une plage,
+    /// ordre des lignes affichées (pour Maj-clic).
+    tree_sel: Vec<PathBuf>,
+    tree_anchor: Option<PathBuf>,
+    tree_order: Vec<PathBuf>,
+    tree_pending_range: Option<PathBuf>,
     /// Serveurs de langage (LSP).
     lsp: crate::lsp::Lsp,
     /// La base qui valide les requêtes SQL du code (choisie par projet).
@@ -692,6 +700,10 @@ impl App {
             deploy_worker: None,
             deploy_last: None,
             deploy_request: None,
+            tree_sel: Vec::new(),
+            tree_anchor: None,
+            tree_order: Vec::new(),
+            tree_pending_range: None,
             lsp: Default::default(),
             terminals: Vec::new(),
             term_active: 0,
@@ -880,6 +892,49 @@ impl App {
         if let Some(t) = self.editor() {
             t.view.focus();
         }
+    }
+
+    /// Met des fichiers et dossiers à la corbeille du système ; leurs onglets sont fermés.
+    fn delete_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        // Un dossier emporte ce qu'il contient : inutile de traiter ses enfants à part.
+        let roots: Vec<PathBuf> = paths.iter().filter(|p| !paths.iter().any(|q| q != *p && p.starts_with(q))).cloned().collect();
+        let mut done = 0;
+        let mut errors = Vec::new();
+        for p in &roots {
+            if *p == self.root {
+                errors.push(t("la racine du projet").to_string());
+                continue;
+            }
+            match trash::delete(p) {
+                Ok(()) => done += 1,
+                Err(e) => errors.push(format!("{} ({e})", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+            }
+        }
+        let gone = |p: &Path| roots.iter().any(|r| p.starts_with(r)) && !p.exists();
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if matches!(&self.tabs[i], Tab::Editor(e) if e.doc.path.as_deref().is_some_and(gone)) {
+                self.tabs.remove(i);
+                if self.active > i || self.active >= self.tabs.len() {
+                    self.active = self.active.saturating_sub(1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        for r in &roots {
+            if let Some(parent) = r.parent() {
+                self.tree.children.remove(parent);
+            }
+            self.tree.expanded.retain(|e| !e.starts_with(r) || e.exists());
+        }
+        self.tree_sel.clear();
+        self.message = Some(if errors.is_empty() {
+            (if done > 1 { tr!("{} éléments mis à la corbeille", done) } else { t("Mis à la corbeille").to_string() }, false)
+        } else {
+            (tr!("Corbeille impossible : {}", errors.join(", ")), true)
+        });
+        ctx.request_repaint();
     }
 
     fn reload_settings(&mut self, ctx: &egui::Context) {
@@ -3506,11 +3561,31 @@ impl App {
             }
             _ => {}
         }
-        egui::ScrollArea::vertical().id_salt("side-project").auto_shrink([false, false]).show(ui, |ui| {
+        self.tree_order.clear();
+        let area = egui::ScrollArea::vertical().id_salt("side-project").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             self.tree_rows(ui, &root, 0, active.as_deref(), &mut open);
             ui.add_space(12.0);
         });
+        if let Some(to) = self.tree_pending_range.take() {
+            let find = |p: &PathBuf| self.tree_order.iter().position(|q| q == p);
+            let anchor = self.tree_anchor.clone().or_else(|| active.clone());
+            match (anchor.as_ref().and_then(find), find(&to)) {
+                (Some(a), Some(b)) => self.tree_sel = self.tree_order[a.min(b)..=a.max(b)].to_vec(),
+                _ => {
+                    self.tree_sel = vec![to.clone()];
+                    self.tree_anchor = Some(to);
+                }
+            }
+        }
+        // Suppr avec le pointeur sur l'explorateur : la sélection à la corbeille.
+        let over = ui.rect_contains_pointer(area.inner_rect);
+        if over && !self.tree_sel.is_empty() && matches!(self.overlay, Overlay::None) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+            self.overlay = Overlay::DeleteFiles { paths: self.tree_sel.clone() };
+        }
+        if over && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.tree_sel.clear();
+        }
         if let Some(p) = open {
             self.open(ctx, &p, None);
         }
@@ -4097,12 +4172,16 @@ impl App {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let expanded = is_dir && self.tree.expanded.contains(&path);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+            self.tree_order.push(path.clone());
+            let selected = self.tree_sel.contains(&path);
             if ui.is_rect_visible(rect) {
                 let painter = ui.painter();
                 let is_active = active == Some(path.as_path());
                 let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
                 let fill_r = rect.shrink2(vec2(4.0, 0.0));
-                if is_active {
+                if selected && self.tree_sel.len() > 1 {
+                    painter.rect(fill_r, 6.0, theme::mix(theme::FIELD, theme::ACCENT, 0.28), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+                } else if is_active {
                     painter.rect_filled(fill_r, 6.0, theme::mix(theme::FIELD, theme::ACCENT, 0.2));
                 } else if h > 0.0 {
                     painter.rect_filled(fill_r, 6.0, theme::RAISE.gamma_multiply(h));
@@ -4149,7 +4228,26 @@ impl App {
                     painter.text(pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, t("exclu"), FontId::proportional(11.0), theme::FAINT);
                 }
             }
-            if resp.clicked() {
+            let mods = ui.input(|i| i.modifiers);
+            if resp.clicked() && (mods.command || mods.shift) {
+                // Sélection multiple : Ctrl-clic ajoute ou retire, Maj-clic prend la plage.
+                if mods.shift {
+                    // Résolue après le parcours : l'ancre peut être plus bas.
+                    self.tree_pending_range = Some(path.clone());
+                } else if let Some(i) = self.tree_sel.iter().position(|p| *p == path) {
+                    self.tree_sel.remove(i);
+                } else {
+                    if self.tree_sel.is_empty()
+                        && let Some(a) = active
+                    {
+                        self.tree_sel.push(a.to_path_buf());
+                    }
+                    self.tree_sel.push(path.clone());
+                    self.tree_anchor = Some(path.clone());
+                }
+            } else if resp.clicked() {
+                self.tree_sel = vec![path.clone()];
+                self.tree_anchor = Some(path.clone());
                 if is_dir {
                     if expanded {
                         self.tree.expanded.remove(&path);
@@ -4162,6 +4260,13 @@ impl App {
                 }
             }
             let resp = resp.on_hover_text(path.strip_prefix(&self.root).unwrap_or(&path).display().to_string());
+            if resp.secondary_clicked() && !self.tree_sel.contains(&path) {
+                self.tree_sel = vec![path.clone()];
+                self.tree_anchor = Some(path.clone());
+            }
+            // Ce que vise « Supprimer » : la sélection si la ligne en fait partie.
+            let targets = if self.tree_sel.len() > 1 && self.tree_sel.contains(&path) { self.tree_sel.clone() } else { vec![path.clone()] };
+            let mut delete = false;
             if is_dir {
                 let mut toggle = false;
                 let mut compare = false;
@@ -4179,6 +4284,11 @@ impl App {
                         ui.close();
                     }
                     deploy_op = self.deploy_menu(ui, &path, true);
+                    ui.separator();
+                    if delete_item(ui, targets.len()) {
+                        delete = true;
+                        ui.close();
+                    }
                 });
                 if let Some(op) = deploy_op {
                     self.deploy_request = Some((op, path.clone()));
@@ -4197,7 +4307,7 @@ impl App {
             }
             let sheet = !is_dir && crate::spreadsheet::is_spreadsheet(&path);
             let deployable = !is_dir && self.deploys.of_project(&self.root).iter().any(|d| d.covers(&path));
-            if sheet || deployable {
+            if !is_dir {
                 let mut pick = None;
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
@@ -4211,6 +4321,13 @@ impl App {
                         ui.close();
                     }
                     deploy_op = self.deploy_menu(ui, &path, false);
+                    if sheet || deployable {
+                        ui.separator();
+                    }
+                    if delete_item(ui, targets.len()) {
+                        delete = true;
+                        ui.close();
+                    }
                 });
                 if let Some(op) = deploy_op {
                     self.deploy_request = Some((op, path.clone()));
@@ -4223,6 +4340,9 @@ impl App {
                     Some(false) => *open = Some(path.clone()),
                     None => {}
                 }
+            }
+            if delete {
+                self.overlay = Overlay::DeleteFiles { paths: targets };
             }
             if expanded {
                 self.tree_rows(ui, &path, depth + 1, active, open);
@@ -4932,6 +5052,61 @@ impl App {
                 crate::hunkview::HunkAction::Revert => action = Some(Action::RevertHunk(h.change.clone(), h.old.clone(), h.version)),
                 crate::hunkview::HunkAction::Go(i) => action = Some(Action::GitGo(i)),
             },
+            Overlay::DeleteFiles { paths } => {
+                let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+                let mut go = enter;
+                let mut cancel = esc;
+                let screen = ctx.content_rect();
+                let root = self.root.clone();
+                let resp = egui::Area::new(egui::Id::unique("delete-files")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.2)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().inner_margin(16).show(ui, |ui| {
+                        ui.set_width(440.0);
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                            icons::paint(ui.painter(), Icon::Trash, r, theme::DANGER);
+                            let title = if paths.len() > 1 { tr!("Mettre {} éléments à la corbeille ?", paths.len()) } else { t("Mettre à la corbeille ?").to_string() };
+                            ui.label(RichText::new(title).font(widgets::medium(15.0)).color(theme::TEXT));
+                        });
+                        ui.add_space(4.0);
+                        for p in paths.iter().take(8) {
+                            let rel = p.strip_prefix(&root).unwrap_or(p).display().to_string();
+                            let dir = if p.is_dir() { "/" } else { "" };
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                icons::paint_color(ui.painter(), if p.is_dir() { Icon::IjFolder } else { icons::file_icon(&name) }, r);
+                                ui.label(RichText::new(format!("{rel}{dir}")).size(13.0).color(theme::TEXT));
+                            });
+                        }
+                        if paths.len() > 8 {
+                            ui.label(RichText::new(tr!("… et {} autre(s)", paths.len() - 8)).size(12.0).color(theme::MUTED));
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(t("Les onglets de ces fichiers seront fermés. La corbeille du système permet de les restaurer.")).size(12.0).color(theme::MUTED));
+                        ui.add_space(8.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::action_button(ui, t("Mettre à la corbeille"), true).clicked() {
+                                go = true;
+                            }
+                            if widgets::action_button(ui, t("Ne rien supprimer"), false).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+                let outside = ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
+                if go {
+                    let paths = std::mem::take(paths);
+                    self.overlay = Overlay::None;
+                    self.delete_files(ctx, paths);
+                    return;
+                } else if cancel || outside {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+            }
             Overlay::DeployPick { op, paths, ids, selected } => {
                 let n = ids.len();
                 let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
@@ -5683,6 +5858,13 @@ impl eframe::App for App {
                 "commit" => self.run(&ctx, Cmd::GitCommit),
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "about" => self.run(&ctx, Cmd::About),
+                "delete" => {
+                    let a = self.root.join("classes/stocks.php");
+                    let b = self.root.join("classes/fpdi");
+                    self.tree_sel = vec![a.clone(), b.clone()];
+                    self.tree.expanded.insert(self.root.join("classes"));
+                    self.overlay = Overlay::DeleteFiles { paths: vec![a, b] };
+                }
                 "log" => self.run(&ctx, Cmd::GitLog),
                 "terminal" => self.run(&ctx, Cmd::Terminal),
                 "claude" => self.run(&ctx, Cmd::ClaudeCode),
@@ -6465,6 +6647,12 @@ fn suppress_intentions(doc: &mut Document, code: &str, line: usize) -> Vec<tenet
     let at = byte(doc, head.min(doc.len_lines().saturating_sub(1)));
     out.push(Intention { title: leak(tr!("Ignorer « {} » pour le fichier", code)), edits: vec![(at..at, crate::suppress::comment(lang, code, ""))], caret: None });
     out
+}
+
+/// L'entrée « Supprimer » du menu de l'explorateur (un élément ou toute la sélection).
+fn delete_item(ui: &mut Ui, n: usize) -> bool {
+    let label = if n > 1 { tr!("Supprimer {} éléments", n) } else { t("Supprimer").to_string() };
+    widgets::Item::new(&label).icon(Some(Icon::Trash)).keys("Delete").show(ui).clicked()
 }
 
 /// Diagnostics de type sur une variable PHP (Mago, PHPStan…) : Alt-Entrée propose de déclarer

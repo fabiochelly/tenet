@@ -271,3 +271,24 @@ pub fn close_cross(pt: &egui::Painter, c: egui::Pos2, half: f32, color: egui::Co
         pt.circle_filled(c + b, w / 2.0, color);
     }
 }
+
+/// Bouton de dialogue à sa taille : « danger » en rouge (suppression), sinon discret.
+pub fn action_button(ui: &mut Ui, text: &str, danger: bool) -> Response {
+    let g = ui.painter().layout_no_wrap(text.to_string(), medium(13.0), theme::TEXT);
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 28.0, 32.0), egui::Sense::click());
+    let h = ease(ui.ctx(), resp.id, resp.hovered());
+    let (fill, color) = if danger {
+        (theme::mix(theme::mix(theme::RAISE, theme::DANGER, 0.55), theme::DANGER, 0.3 * h), Color32::WHITE)
+    } else {
+        (theme::mix(theme::RAISE, theme::RAISE_2, h), theme::TEXT)
+    };
+    ui.painter().rect_filled(r, 7.0, fill);
+    if !danger {
+        ui.painter().rect_stroke(r, 7.0, egui::Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    }
+    ui.painter().galley_with_override_text_color(egui::pos2(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0), g, color);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
