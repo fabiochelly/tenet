@@ -1463,6 +1463,11 @@ impl EditorView {
                 if s.is_empty() || s.end() < line_start || s.start() > line_start + line_len + 1 {
                     continue;
                 }
+                // Rien à montrer sur la ligne où la sélection ne prend que le saut de ligne final
+                // (elle commence en fin de ligne) ni sur celle où elle s'arrête en colonne 0.
+                if s.start() >= line_start + line_len || s.end() <= line_start {
+                    continue;
+                }
                 // L'occurrence courante de la recherche : quatre coins bleu néon sur un fond plus vif.
                 let hit = self.find_matches.binary_search_by(|r| r.start.cmp(&s.start())).ok().filter(|&k| self.find_matches[k].end == s.end());
                 if hit.is_some() {
@@ -1470,6 +1475,16 @@ impl EditorView {
                     let b = s.end().min(line_start + line_len) - line_start;
                     let r = Rect::from_min_max(pos2(x_of(a), y + 1.0), pos2(x_of(b).max(x_of(a) + 2.0), y + m.line_h - 1.0));
                     let gold = theme::NEON;
+                    // Une flèche néon dans la gouttière, pour repérer la ligne au premier coup d'œil.
+                    if s.start() >= line_start {
+                        let cy = y + m.line_h / 2.0;
+                        let tip = text_rect.left() - 3.0;
+                        let h = (m.line_h * 0.30).max(4.0);
+                        let pts = vec![pos2(tip, cy), pos2(tip - h * 1.3, cy - h), pos2(tip - h * 1.3, cy + h)];
+                        let gp = ui.painter();
+                        gp.add(Shape::convex_polygon(pts.iter().map(|p| *p + vec2(0.0, 0.0)).collect(), crate::widgets::alpha(theme::NEON, 0.25), Stroke::new(3.0, crate::widgets::alpha(theme::NEON, 0.18))));
+                        gp.add(Shape::convex_polygon(pts, theme::NEON, Stroke::NONE));
+                    }
                     text_painter.rect_filled(r, CornerRadius::same(3), theme::mix(theme::EDITOR_BG, theme::NEON, 0.38));
                     let r = r.expand(1.5);
                     let l = 5.0;
@@ -1518,7 +1533,7 @@ impl EditorView {
                         // Coins arrondis seulement à l'extérieur de la forme (lignes voisines).
                         let prev = sel_rects.iter().rev().find(|(k, _)| *k == si).map(|(_, p)| *p).filter(|p| (p.bottom() - r.top()).abs() < 0.5 && p.left() < r.right() && p.right() > r.left());
                         let starts_here = s.start() >= line_start;
-                        let ends_here = s.end() <= line_start + line_len;
+                        let ends_here = s.end() <= line_start + line_len + 1;
                         let next_line_len = if ends_here { 0 } else { doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count() };
                         let next_right = (x_of(0) + (next_line_len as f32 + 0.6) * m.char_w).max(r.left() + bridge);
                         let detached = next_right <= r.left() + 0.5;
