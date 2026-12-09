@@ -250,10 +250,12 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
     ctx.set_fonts(definitions);
 }
 
+#[allow(dead_code)]
 const STYLE_WORDS: &[&str] = &["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
 
 /// True when the Latin letters, digits and punctuation of a font all share one advance:
 /// a font's own claim of being monospace is not trusted.
+#[allow(dead_code)]
 fn is_fixed_width(data: &[u8], index: u32) -> bool {
     let Ok(face) = ttf_parser::Face::parse(data, index) else {
         return false;
@@ -266,6 +268,7 @@ fn is_fixed_width(data: &[u8], index: u32) -> bool {
 }
 
 /// The installed monospace families, verified on their glyphs. Slow: not on the interface thread.
+#[allow(dead_code)]
 pub fn list_monospace() -> Vec<String> {
     let faces = catalogue();
     let looks_mono = |face: &Face| {

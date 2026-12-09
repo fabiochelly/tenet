@@ -77,6 +77,13 @@ pub enum Cmd {
     RecentFiles,
     FindUsages,
     Rename,
+    // Refactoriser
+    ExtractVariable,
+    ExtractConstant,
+    ExtractMethod,
+    InlineVariable,
+    ChangeSignature,
+    MoveClass,
     StringManipulation,
     ShowIntentions,
     ToggleNameStyle,
@@ -132,6 +139,7 @@ pub struct Entry {
 const C: Modifiers = Modifiers::COMMAND;
 const CS: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 const CA: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
+const CAS: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers::COMMAND };
 const S: Modifiers = Modifiers::SHIFT;
 const A: Modifiers = Modifiers::ALT;
 const N: Modifiers = Modifiers::NONE;
@@ -212,6 +220,12 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::Reformat, "Reformater le code", "Ctrl-Alt-L", Some((CA, Key::L))),
     e(Cmd::FindUsages, "Rechercher les usages", "Alt-F7", Some((A, Key::F7))),
     e(Cmd::Rename, "Renommer…", "Maj-F6", Some((S, Key::F6))),
+    e(Cmd::ExtractVariable, "Extraire une variable…", "Ctrl-Alt-V", Some((CA, Key::V))),
+    e(Cmd::ExtractConstant, "Extraire une constante…", "Ctrl-Alt-C", Some((CA, Key::C))),
+    e(Cmd::ExtractMethod, "Extraire une méthode…", "Ctrl-Alt-M", Some((CA, Key::M))),
+    e(Cmd::InlineVariable, "Intégrer la variable", "Ctrl-Alt-Maj-N", Some((CAS, Key::N))),
+    e(Cmd::ChangeSignature, "Changer la signature…", "Ctrl-F6", Some((C, Key::F6))),
+    e(Cmd::MoveClass, "Déplacer la classe dans son fichier…", "F6", Some((N, Key::F6))),
     e(Cmd::RecentFiles, "Fichiers récents…", "Ctrl-E", Some((C, Key::E))),
     e(Cmd::NavBack, "Retour", "Alt-← · Ctrl-Alt-←", Some((CA, Key::ArrowLeft))),
     e(Cmd::NavForward, "Avancer", "Alt-→ · Ctrl-Alt-→", Some((CA, Key::ArrowRight))),
@@ -361,7 +375,11 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
             Some(Cmd::PrevTab),
         ],
     ),
-    ("Code", &[Some(Cmd::Complete), None, Some(Cmd::Rename), Some(Cmd::Reformat), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None, Some(Cmd::Analyze), Some(Cmd::CompareWith), Some(Cmd::CompareFolders)]),
+    ("Code", &[Some(Cmd::Complete), None, Some(Cmd::Rename), Some(Cmd::Reformat), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None, Some(Cmd::Analyze), Some(Cmd::CompareWith)]),
+    (
+        "Refactoriser",
+        &[Some(Cmd::Rename), Some(Cmd::ChangeSignature), None, Some(Cmd::ExtractVariable), Some(Cmd::ExtractConstant), Some(Cmd::ExtractMethod), Some(Cmd::InlineVariable), None, Some(Cmd::MoveClass)],
+    ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::Deployments)]),
     ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
@@ -419,6 +437,8 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::ExternalTerminal => I::Open,
         Cmd::Reformat => I::Rows,
         Cmd::Rename => I::Edit,
+        Cmd::ExtractVariable | Cmd::ExtractConstant | Cmd::ExtractMethod | Cmd::InlineVariable | Cmd::ChangeSignature => I::Code,
+        Cmd::MoveClass => I::FilePlus,
         Cmd::NavBack => I::Undo,
         Cmd::NavForward => I::Redo,
         Cmd::ParameterInfo => I::Code,
@@ -490,6 +510,12 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::RecentFiles => "recent files récents historique",
         Cmd::FindUsages => "usages references find usages références utilisations",
         Cmd::Rename => "rename refactor renommer",
+        Cmd::ExtractVariable => "refactor extract variable introduce extraire introduire",
+        Cmd::ExtractConstant => "refactor extract constant introduce extraire const define",
+        Cmd::ExtractMethod => "refactor extract method function extraire fonction",
+        Cmd::InlineVariable => "refactor inline variable intégrer remplacer",
+        Cmd::ChangeSignature => "refactor change signature parameters paramètres arguments",
+        Cmd::MoveClass => "refactor move class déplacer classe fichier",
         Cmd::ToggleBookmark => "bookmark signet marque",
         Cmd::StringManipulation => "string manipulation case camel snake kebab escape encode base64 url html sort lines duplicate align increment hash md5 sha",
         Cmd::ShowIntentions => "intention quick fix alt enter action bulb replace quotes",
