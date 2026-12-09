@@ -915,7 +915,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Impossible d'écrire {}", "Cannot write {}", "No se puede escribir {}"),
     ("Classe « {} » déplacée dans {} (le fichier d'origine reste à enregistrer)", "Class “{}” moved to {} (the original file still has to be saved)", "Clase «{}» movida a {} (falta guardar el archivo de origen)"),
     ("Expression à extraire", "Expression to extract", "Expresión que extraer"),
-    ("Nom", "Name", "Nombre"),
     ("Remplacer les {} occurrences (Alt-A)", "Replace all {} occurrences (Alt-A)", "Reemplazar las {} apariciones (Alt-A)"),
     ("Entrée : extraire — Échap : annuler", "Enter: extract — Esc: cancel", "Intro: extraer — Esc: cancelar"),
     ("Recherche des appels de « {} » dans le projet…", "Looking for calls of “{}” in the project…", "Buscando las llamadas de «{}» en el proyecto…"),
