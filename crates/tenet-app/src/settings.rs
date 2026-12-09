@@ -122,7 +122,7 @@ impl Default for Settings {
             disabled_inspections: Vec::new(),
             usage_counts: true,
             usage_style: "brackets-white".into(),
-            selection_style: "classic".into(),
+            selection_style: "outline".into(),
             ai_completion: true,
             ai_server: String::new(),
             ai_model: String::new(),
