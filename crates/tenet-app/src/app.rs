@@ -4839,130 +4839,116 @@ impl App {
         };
         let mut help_at = None;
         let mut toggled = false;
-        // Une carte flottante en haut à droite de l'éditeur, au-dessus du code.
-        let area = ui.max_rect();
-        let card_w = (area.width() - 36.0).min(760.0);
-        let inner_w = card_w - 24.0;
-        let tools_w = 3.0 * 34.0;
-        let counter_w = 92.0;
-        let field_w = (inner_w - 34.0 - counter_w - tools_w).max(160.0);
-        let rep_label = tr!("Tout remplacer ({})", count);
-        let buttons_w = {
-            let f = FontId::proportional(13.0);
-            let w = |s: &str| ui.painter().layout_no_wrap(s.to_string(), f.clone(), theme::TEXT).size().x + 28.0;
-            w(t("Remplacer")) + w(&rep_label) + 12.0
-        };
-        let mut field_x = 0.0;
-        // Les deux champs ont la même largeur : leurs bords tombent l'un sous l'autre.
-        let rep_field_w = (inner_w - 34.0 - buttons_w - (if self.find.regex { 34.0 } else { 0.0 })).max(160.0);
-        let field_w = field_w.min(rep_field_w);
-        let rep_field_w = field_w;
-        let shown = egui::Area::new(egui::Id::unique("find-card"))
-            .order(egui::Order::Middle)
-            .fixed_pos(pos2((area.center().x - card_w / 2.0).round(), area.top() + 8.0))
-            .show(ui.ctx(), |ui| {
-                Frame::new()
-                    .fill(theme::SOLID)
-                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
-                    .corner_radius(12)
-                    .shadow(egui::Shadow { offset: [0, 12], blur: 36, spread: 0, color: Color32::from_black_alpha(130) })
-                    .inner_margin(Margin { left: 12, right: 12, top: 11, bottom: 10 })
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
-                        ui.horizontal(|ui| {
-                            // Déplier le remplacement, comme VS Code.
-                            let chevron = if self.find.show_replace { Icon::ChevronDown } else { Icon::ChevronRight };
-                            if findui::tool(ui, egui::Id::unique("find-toggle-replace"), Glyph::Icon(chevron), t("Remplacer (Ctrl-R)"), true) {
-                                self.find.show_replace = !self.find.show_replace;
-                            }
-                            let bad = self.find.error.is_some() || (count == 0 && !self.find.query.is_empty());
-                            field_x = ui.cursor().left();
-                            let f = findui::field(
-                                ui,
-                                qid,
-                                &mut self.find.query,
-                                t("Rechercher"),
-                                Icon::Magnifier,
-                                field_w,
-                                bad,
-                                Some(findui::Opts { case: &mut self.find.case, word: &mut self.find.word, regex: &mut self.find.regex }),
-                            );
-                            if std::mem::take(&mut self.find.focus) && !f.resp.has_focus() {
-                                f.resp.request_focus();
-                            }
-                            toggled |= f.toggled;
-                            if f.help {
-                                help_at = Some((false, f.resp.rect.left_bottom()));
-                            }
-                            // Compteur en pastille : « 3 / 17 », « 0 », ou l'erreur du motif.
-                            let (label, tint, tip) = match (&self.find.error, current) {
-                                (Some(e), _) => ("!".to_string(), theme::DANGER, e.clone()),
-                                (None, _) if self.find.query.is_empty() => (String::new(), theme::FAINT, String::new()),
-                                (None, _) if count == 0 => (t("Aucun résultat").to_string(), theme::DANGER, String::new()),
-                                (None, Some(i)) => (format!("{} / {}", i + 1, count), findui::FIND_TINT, tr!("{} sur {}", i + 1, count)),
-                                (None, None) => (count.to_string(), findui::FIND_TINT, tr!("{} résultat(s)", count)),
-                            };
-                            let (r, resp) = ui.allocate_exact_size(vec2(counter_w, 32.0), Sense::hover());
-                            if !label.is_empty() {
-                                let g = ui.painter().layout_no_wrap(label, widgets::medium(12.5), theme::mix(tint, theme::TEXT, 0.35));
-                                let pill = Rect::from_center_size(r.center(), vec2((g.size().x + 20.0).min(counter_w), 24.0));
-                                ui.painter().rect(pill, 12.0, widgets::alpha(tint, 0.16), Stroke::new(1.0, widgets::alpha(tint, 0.45)), egui::StrokeKind::Inside);
-                                ui.painter().with_clip_rect(pill).galley(pos2(pill.center().x - g.size().x / 2.0, pill.center().y - g.size().y / 2.0), g, tint);
-                                if !tip.is_empty() {
-                                    resp.on_hover_text(tip);
-                                }
-                            }
-                            if findui::tool(ui, egui::Id::unique("find-prev"), Glyph::Up, t("Précédent (Maj-Entrée, Maj-F3)"), count > 0) {
-                                prev = true;
-                            }
-                            if findui::tool(ui, egui::Id::unique("find-next"), Glyph::Down, t("Suivant (Entrée, F3)"), count > 0) {
-                                next = true;
-                            }
-                            if findui::tool(ui, egui::Id::unique("find-close"), Glyph::Icon(Icon::Cross), t("Fermer (Échap)"), true) {
-                                close = true;
-                            }
-                        });
-                        if self.find.show_replace {
-                            ui.horizontal(|ui| {
-                                ui.add_space(field_x - ui.cursor().left() - ui.spacing().item_spacing.x);
-                                let hint = if self.find.regex { t("Remplacer par ($1, ${nom}…)") } else { t("Remplacer par") };
-                                findui::field(ui, rid, &mut self.find.replace, hint, Icon::Edit, rep_field_w, false, None);
-                                if self.find.regex && findui::tool(ui, egui::Id::unique("find-rep-help"), Glyph::Icon(Icon::Help), t("Aide des expressions régulières"), true) {
-                                    help_at = Some((true, ui.min_rect().left_bottom()));
-                                }
-                                if findui::text_button(ui, egui::Id::unique("find-rep"), t("Remplacer"), crate::i18n::key("Entrée"), false, count > 0) {
-                                    rep = true;
-                                }
-                                if findui::text_button(ui, egui::Id::unique("find-rep-all"), &rep_label, "Ctrl-Alt-Entrée", true, count > 0) {
-                                    rep_all = true;
-                                }
-                            });
-                            // Aperçu : l'occurrence visée et ce qu'elle deviendra.
-                            if let Some((before, after)) = &preview {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(field_x - ui.cursor().left() + 4.0 - ui.spacing().item_spacing.x);
-                                    ui.label(egui::RichText::new(t("Prochain remplacement :")).size(12.0).color(theme::FAINT));
-                                    let w = ui.available_width() - 4.0;
-                                    if w > 120.0 {
-                                        findui::replace_preview(ui, before, after, w);
-                                    }
-                                });
-                            }
-                        }
-                    });
+        // Une barre pleine largeur en haut de l'éditeur. Tout est placé à pas fixes : les deux
+        // champs l'un sous l'autre, le compteur dans une place réservée.
+        let width = ui.available_width();
+        let field_w = (width * 0.42).clamp(300.0, 560.0);
+        let chevron_w = 28.0;
+        let gap = 8.0;
+        let counter_w = 96.0;
+        let shown = Frame::new().fill(theme::SOLID).inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 8 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+            ui.horizontal(|ui| {
+                // Déplier le remplacement, comme VS Code.
+                let chevron = if self.find.show_replace { Icon::ChevronDown } else { Icon::ChevronRight };
+                let left = ui.cursor().left();
+                if findui::tool(ui, egui::Id::unique("find-toggle-replace"), Glyph::Icon(chevron), t("Remplacer (Ctrl-R)"), true) {
+                    self.find.show_replace = !self.find.show_replace;
+                }
+                ui.add_space(left + chevron_w + gap - ui.cursor().left());
+                let bad = self.find.error.is_some() || (count == 0 && !self.find.query.is_empty());
+                let f = findui::field(
+                    ui,
+                    qid,
+                    &mut self.find.query,
+                    t("Rechercher"),
+                    Icon::Magnifier,
+                    field_w,
+                    bad,
+                    Some(findui::Opts { case: &mut self.find.case, word: &mut self.find.word, regex: &mut self.find.regex }),
+                );
+                if std::mem::take(&mut self.find.focus) && !f.resp.has_focus() {
+                    f.resp.request_focus();
+                }
+                toggled |= f.toggled;
+                if f.help {
+                    help_at = Some((false, f.resp.rect.left_bottom()));
+                }
+                ui.add_space(gap);
+                // Compteur en pastille, dans une place réservée : « 3 / 17 », « 0 », l'erreur.
+                let (label, tint, tip) = match (&self.find.error, current) {
+                    (Some(e), _) => ("!".to_string(), theme::DANGER, e.clone()),
+                    (None, _) if self.find.query.is_empty() => (String::new(), theme::FAINT, String::new()),
+                    (None, _) if count == 0 => (t("Aucun résultat").to_string(), theme::DANGER, String::new()),
+                    (None, Some(i)) => (format!("{} / {}", i + 1, count), findui::FIND_TINT, tr!("{} sur {}", i + 1, count)),
+                    (None, None) => (count.to_string(), findui::FIND_TINT, tr!("{} résultat(s)", count)),
+                };
+                let (r, resp) = ui.allocate_exact_size(vec2(counter_w, 32.0), Sense::hover());
+                if !label.is_empty() {
+                    let g = ui.painter().layout_no_wrap(label, widgets::medium(12.5), tint);
+                    let pill = Rect::from_min_size(pos2(r.left(), r.center().y - 12.0), vec2((g.size().x + 20.0).min(counter_w), 24.0));
+                    ui.painter().rect(pill, 12.0, widgets::alpha(tint, 0.16), Stroke::new(1.0, widgets::alpha(tint, 0.45)), egui::StrokeKind::Inside);
+                    ui.painter().with_clip_rect(pill).galley(pos2(pill.center().x - g.size().x / 2.0, pill.center().y - g.size().y / 2.0), g, tint);
+                    if !tip.is_empty() {
+                        resp.on_hover_text(tip);
+                    }
+                }
+                if findui::tool(ui, egui::Id::unique("find-prev"), Glyph::Up, t("Précédent (Maj-Entrée, Maj-F3)"), count > 0) {
+                    prev = true;
+                }
+                ui.add_space(4.0);
+                if findui::tool(ui, egui::Id::unique("find-next"), Glyph::Down, t("Suivant (Entrée, F3)"), count > 0) {
+                    next = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if findui::tool(ui, egui::Id::unique("find-close"), Glyph::Icon(Icon::Cross), t("Fermer (Échap)"), true) {
+                        close = true;
+                    }
+                });
             });
-        // Un filet de couleur en haut de la carte : bleu de la recherche, vert du remplacement.
+            if self.find.show_replace {
+                ui.horizontal(|ui| {
+                    let left = ui.cursor().left();
+                    ui.add_space(chevron_w + gap);
+                    let _ = left;
+                    let hint = if self.find.regex { t("Remplacer par ($1, ${nom}…)") } else { t("Remplacer par") };
+                    findui::field(ui, rid, &mut self.find.replace, hint, Icon::Edit, field_w, false, None);
+                    ui.add_space(gap);
+                    if findui::text_button(ui, egui::Id::unique("find-rep"), t("Remplacer"), crate::i18n::key("Entrée"), false, count > 0) {
+                        rep = true;
+                    }
+                    ui.add_space(6.0);
+                    if findui::text_button(ui, egui::Id::unique("find-rep-all"), &tr!("Tout remplacer ({})", count), "Ctrl-Alt-Entrée", true, count > 0) {
+                        rep_all = true;
+                    }
+                    if self.find.regex {
+                        ui.add_space(6.0);
+                        if findui::tool(ui, egui::Id::unique("find-rep-help"), Glyph::Icon(Icon::Help), t("Aide des expressions régulières"), true) {
+                            help_at = Some((true, ui.min_rect().left_bottom()));
+                        }
+                    }
+                    // Aperçu : l'occurrence visée et ce qu'elle deviendra.
+                    if let Some((before, after)) = &preview {
+                        ui.add_space(14.0);
+                        let w = ui.available_width() - 8.0;
+                        if w > 120.0 {
+                            findui::replace_preview(ui, before, after, w);
+                        }
+                    }
+                });
+            }
+        });
+        // Un filet de couleur sous la barre : bleu de la recherche, vert du remplacement.
         let card = shown.response.rect;
-        let top = Rect::from_min_size(pos2(card.left() + 14.0, card.top()), vec2(card.width() - 28.0, 2.0));
+        let top = Rect::from_min_size(pos2(card.left(), card.bottom() - 1.0), vec2(card.width(), 1.5));
         let tints = if self.find.show_replace { [findui::FIND_TINT, findui::REPLACE_TINT] } else { [findui::FIND_TINT, findui::MASK_TINT] };
         let mut mesh = egui::Mesh::default();
         let n = 24;
         for k in 0..=n {
             let f = k as f32 / n as f32;
             let x = top.left() + top.width() * f;
-            // Fondu aux deux bouts.
-            let a = (f * (1.0 - f) * 4.0).min(1.0);
+            // Fondu vers la droite.
+            let a = (1.0 - f * 0.85).clamp(0.0, 1.0) * 0.8;
             let c = widgets::alpha(theme::mix(tints[0], tints[1], f), a);
             mesh.colored_vertex(pos2(x, top.top()), c);
             mesh.colored_vertex(pos2(x, top.bottom()), c);
@@ -4972,7 +4958,7 @@ impl App {
                 mesh.add_triangle(i - 1, i + 1, i);
             }
         }
-        ui.ctx().layer_painter(shown.response.layer_id).add(egui::Shape::mesh(mesh));
+        ui.painter().add(egui::Shape::mesh(mesh));
         if let Some((replace, at)) = help_at {
             self.find.help = if self.find.help.is_some() { None } else { Some((replace, at)) };
         }

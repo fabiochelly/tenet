@@ -95,8 +95,11 @@ pub fn selection() -> Color32 {
     mix(BG, ACCENT, 0.32)
 }
 
+/// Le bleu néon de la recherche : fond des occurrences, coins de l'occurrence courante.
+pub const NEON: Color32 = Color32::from_rgb(0x1f, 0xc8, 0xff);
+
 pub fn find_match() -> Color32 {
-    mix(BG, WARNING, 0.22)
+    mix(BG, NEON, 0.24)
 }
 
 pub fn mix(base: Color32, over: Color32, amount: f32) -> Color32 {
