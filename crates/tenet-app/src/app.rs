@@ -6794,6 +6794,20 @@ fn type_intentions(doc: &mut Document, d: &Diagnostic) -> Vec<tenet_core::intent
         }
         format!("${name}")
     };
+    // `$data['queries']['x']` : « array » ne dit rien du contenu d'une clé (mixed). La forme
+    // décrit les clés lues : array{queries: array{x: array, ...}, ...}.
+    let keys: Vec<String> = {
+        static KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]"#).unwrap());
+        let mut rest = &from[var.len()..];
+        let mut out = Vec::new();
+        while let Some(c) = KEY.captures(rest) {
+            out.push(c[1].to_string());
+            rest = &rest[c[0].len()..];
+        }
+        out
+    };
+    let ty: String = keys.iter().rev().fold(ty.to_string(), |inner, k| format!("array{{{k}: {inner}, ...}}"));
+    let ty = ty.as_str();
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let indent = |l: &str| l.chars().take_while(|c| *c == ' ' || *c == '\t').collect::<String>();
     let byte = |doc: &Document, l: usize| doc.rope.char_to_byte(doc.line_start(l));
@@ -6826,8 +6840,10 @@ fn type_intentions(doc: &mut Document, d: &Diagnostic) -> Vec<tenet_core::intent
                     "list<int>"
                 } else if lower.contains("array_of_string") || lower.contains("string_array") || lower.contains("strings") {
                     "list<string>"
-                } else {
+                } else if keys.is_empty() {
                     ty
+                } else {
+                    "array"
                 };
                 let ind = indent(&sig);
                 // Au-dessus des attributs éventuels, dans la doc /** existante sinon.
@@ -6881,6 +6897,19 @@ mod type_tests {
         let mut b = Document::new(src, Language::Php);
         b.apply_intention(&items[1]);
         assert!(b.rope.to_string().contains("    /** @psalm-assert-if-true list<int> $a */\n    private function is_array_of_int"));
+    }
+
+    #[test]
+    fn array_key_gets_a_shape() {
+        let src = "<?php\nfunction f($x) {\n    $data = $x;\n    foreach ($data['queries'] as $sql) echo $sql;\n}\n";
+        let line = 3;
+        let col = src.lines().nth(line).unwrap().find("$data").unwrap();
+        let d = Diagnostic { line, col, end_line: line, end_col: col + 16, severity: Severity::Warning, message: "x [invalid-iterator]".into(), source: "Mago" };
+        let mut doc = Document::new(src, Language::Php);
+        let items = type_intentions(&mut doc, &d);
+        let mut a = Document::new(src, Language::Php);
+        a.apply_intention(&items[0]);
+        assert!(a.rope.to_string().contains("    /** @var array{queries: array, ...} $data */\n    $data = $x;"), "{}", a.rope);
     }
 }
 
