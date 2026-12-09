@@ -27,38 +27,56 @@ pub struct Field {
 /// Le champ : icône, texte en police de code, options à droite ; bordure d'accent quand il a
 /// le focus, rouge quand le motif est invalide.
 #[allow(clippy::too_many_arguments)]
+/// Les teintes des champs : recherche (bleu), remplacement (vert), filtre (violet).
+pub const FIND_TINT: Color32 = Color32::from_rgb(0x7a, 0xa2, 0xf7);
+pub const REPLACE_TINT: Color32 = Color32::from_rgb(0x9e, 0xce, 0x6a);
+pub const MASK_TINT: Color32 = Color32::from_rgb(0xbb, 0x9a, 0xf7);
+const CASE_TINT: Color32 = Color32::from_rgb(0xff, 0x9e, 0x64);
+const WORD_TINT: Color32 = Color32::from_rgb(0x7d, 0xcf, 0xff);
+const REGEX_TINT: Color32 = Color32::from_rgb(0xbb, 0x9a, 0xf7);
+
 pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, width: f32, error: bool, opts: Option<Opts>) -> Field {
+    let tint = match icon {
+        Icon::Edit => REPLACE_TINT,
+        Icon::Files => MASK_TINT,
+        _ => FIND_TINT,
+    };
     let h = 32.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let focused = ui.memory(|m| m.has_focus(id));
     let border = if error {
         theme::DANGER
     } else if focused {
-        theme::ACCENT
+        widgets::alpha(tint, 0.85)
     } else {
         theme::BORDER_STRONG
     };
-    ui.painter().rect(rect, 8.0, theme::FIELD, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let fill = if focused { theme::mix(theme::FIELD, tint, 0.05) } else { theme::FIELD };
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
     if focused && !error {
-        ui.painter().rect_stroke(rect.expand(2.0), 10.0, Stroke::new(2.0, widgets::alpha(theme::ACCENT, 0.18)), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect.expand(2.0), 10.0, Stroke::new(2.0, widgets::alpha(tint, 0.20)), egui::StrokeKind::Inside);
     }
-    icons::paint(ui.painter(), icon, Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(15.0, 15.0)), if text.is_empty() { theme::FAINT } else { theme::MUTED });
+    // L'icône dans une pastille de la teinte du champ.
+    let badge = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(22.0, 22.0));
+    let on = focused || !text.is_empty();
+    ui.painter().rect_filled(badge, 6.0, widgets::alpha(if error { theme::DANGER } else { tint }, if on { 0.22 } else { 0.10 }));
+    icons::paint(ui.painter(), icon, badge.shrink(4.0), if error { theme::DANGER } else if on { tint } else { theme::mix(theme::FAINT, tint, 0.5) });
     // Les options, de droite à gauche.
     let mut help = false;
     let mut toggled = false;
     let mut right = rect.right() - 5.0;
     if let Some(o) = opts {
-        let chip = |ui: &mut Ui, right: &mut f32, label: &str, tip: &str, on: &mut bool, salt: &str| -> bool {
+        let chip = |ui: &mut Ui, right: &mut f32, label: &str, tip: &str, on: &mut bool, salt: &str, tint: Color32| -> bool {
             let r = Rect::from_min_size(pos2(*right - 26.0, rect.center().y - 11.0), vec2(26.0, 22.0));
             *right -= 28.0;
             let resp = ui.interact(r, id.with(salt), Sense::click()).on_hover_text(tip);
             let hv = widgets::ease(ui.ctx(), resp.id, resp.hovered());
             if *on {
-                ui.painter().rect(r, 5.0, widgets::alpha(theme::ACCENT, 0.28), Stroke::new(1.0, widgets::alpha(theme::ACCENT, 0.7)), egui::StrokeKind::Inside);
+                ui.painter().rect(r, 5.0, widgets::alpha(tint, 0.20), Stroke::new(1.0, widgets::alpha(tint, 0.75)), egui::StrokeKind::Inside);
             } else if hv > 0.0 {
                 ui.painter().rect_filled(r, 5.0, theme::RAISE_2.gamma_multiply(hv));
             }
-            let color = if *on { theme::TEXT } else { theme::mix(theme::FAINT, theme::TEXT, hv) };
+            let color = if *on { tint } else { theme::mix(theme::FAINT, theme::TEXT, hv) };
             ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(12.0), color);
             if resp.clicked() {
                 *on = !*on;
@@ -78,9 +96,9 @@ pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, wid
             ui.painter().vline(right + 1.0, (rect.center().y - 8.0)..=(rect.center().y + 8.0), Stroke::new(1.0, theme::BORDER));
             right -= 4.0;
         }
-        toggled |= chip(ui, &mut right, ".*", t("Expression régulière (Alt-X)"), o.regex, "re");
-        toggled |= chip(ui, &mut right, "W", t("Mot entier (Alt-O)"), o.word, "word");
-        toggled |= chip(ui, &mut right, "Aa", t("Respecter la casse (Alt-C)"), o.case, "case");
+        toggled |= chip(ui, &mut right, ".*", t("Expression régulière (Alt-X)"), o.regex, "re", REGEX_TINT);
+        toggled |= chip(ui, &mut right, "W", t("Mot entier (Alt-O)"), o.word, "word", WORD_TINT);
+        toggled |= chip(ui, &mut right, "Aa", t("Respecter la casse (Alt-C)"), o.case, "case", CASE_TINT);
         // Raccourcis des options, quand le champ a le focus.
         if focused {
             let (c, w, r) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::O), i.consume_key(egui::Modifiers::ALT, egui::Key::X)));
@@ -96,7 +114,12 @@ pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, wid
             toggled |= c || w || r;
         }
     }
-    let inner = Rect::from_min_max(pos2(rect.left() + 32.0, rect.top()), pos2(right - 4.0, rect.bottom()));
+    let inner = Rect::from_min_max(pos2(rect.left() + 36.0, rect.top()), pos2(right - 4.0, rect.bottom()));
+    // Le texte d'aide, dessiné ici pour être centré (celui de TextEdit suit la ligne de base
+    // de la police à chasse fixe et paraît trop haut).
+    if text.is_empty() {
+        ui.painter().with_clip_rect(inner).text(pos2(inner.left() + 1.0, inner.center().y), Align2::LEFT_CENTER, hint, FontId::proportional(13.0), theme::FAINT);
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let resp = child.add(
         TextEdit::singleline(text)
@@ -105,8 +128,7 @@ pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, wid
             .text_color(theme::TEXT)
             .frame(Frame::NONE)
             .margin(Margin::ZERO)
-            .desired_width(inner.width())
-            .hint_text(egui::RichText::new(hint).color(theme::FAINT).size(13.0)),
+            .desired_width(inner.width()),
     );
     Field { resp, help, toggled }
 }

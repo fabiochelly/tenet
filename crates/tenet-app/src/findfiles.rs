@@ -211,6 +211,10 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                 // En-tête : titre, résumé, portée.
                 ui.horizontal(|ui| {
                     let title = if st.replace.is_some() { t("Remplacer dans les fichiers") } else { t("Rechercher dans les fichiers") };
+                    let (icon, tint) = if st.replace.is_some() { (Icon::Edit, findui::REPLACE_TINT) } else { (Icon::Magnifier, findui::FIND_TINT) };
+                    let (b, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                    ui.painter().rect(b, 8.0, widgets::alpha(tint, 0.18), Stroke::new(1.0, widgets::alpha(tint, 0.45)), egui::StrokeKind::Inside);
+                    icons::paint(ui.painter(), icon, b.shrink(6.0), tint);
                     ui.label(egui::RichText::new(title).font(widgets::medium(15.0)).color(theme::TEXT));
                     let summary = if let Some(e) = &error {
                         (e.clone(), theme::DANGER)
@@ -222,7 +226,13 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                         let more = if done && !pending { "" } else { " …" };
                         (format!("{}{more}", tr!("{} occurrence(s) dans {} fichier(s)", matches, files_n)), theme::MUTED)
                     };
-                    ui.label(egui::RichText::new(summary.0).size(12.5).color(summary.1));
+                    if !summary.0.is_empty() {
+                        let tint = if summary.1 == theme::MUTED { findui::FIND_TINT } else { summary.1 };
+                        let g = ui.painter().layout_no_wrap(summary.0, FontId::proportional(12.0), tint);
+                        let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 20.0, 24.0), Sense::hover());
+                        ui.painter().rect(r, 12.0, widgets::alpha(tint, 0.14), Stroke::new(1.0, widgets::alpha(tint, 0.40)), egui::StrokeKind::Inside);
+                        ui.painter().galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, tint);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Portée : segments « Projet » / « Dossier ».
                         let seg = |ui: &mut Ui, label: String, on: bool, salt: &str| -> bool {
@@ -420,13 +430,17 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
                 ui.painter().galley(pos2(x, r.center().y - g.size().y / 2.0), g, theme::TEXT);
                 ui.painter().text(pos2(x + gw + 8.0, r.center().y), Align2::LEFT_CENTER, dir, FontId::proportional(11.5), theme::FAINT);
                 let count: usize = st.rows.iter().skip(i).take_while(|h| h.path == hit.path).map(|h| h.ranges.len()).sum();
-                ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(11.5), theme::MUTED);
+                let g = ui.painter().layout_no_wrap(count.to_string(), FontId::proportional(11.0), findui::FIND_TINT);
+                let pill = Rect::from_min_max(pos2(r.right() - 14.0 - g.size().x - 12.0, r.center().y - 9.0), pos2(r.right() - 10.0, r.center().y + 9.0));
+                ui.painter().rect_filled(pill, 9.0, widgets::alpha(findui::FIND_TINT, 0.16));
+                ui.painter().galley(pos2(pill.center().x - g.size().x / 2.0, pill.center().y - g.size().y / 2.0), g, findui::FIND_TINT);
                 continue;
             }
             let resp = ui.interact(r, Id::unique(("ff-row", i)), Sense::click());
             let sel = i == st.selected;
             if sel {
-                ui.painter().rect_filled(r.shrink2(vec2(2.0, 0.0)), 5.0, theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.22));
+                ui.painter().rect_filled(r.shrink2(vec2(2.0, 0.0)), 5.0, theme::mix(theme::EDITOR_BG, findui::FIND_TINT, 0.18));
+                ui.painter().rect_filled(Rect::from_min_size(pos2(r.left() + 2.0, r.top() + 4.0), vec2(3.0, r.height() - 8.0)), 1.5, findui::FIND_TINT);
             } else if resp.hovered() {
                 ui.painter().rect_filled(r.shrink2(vec2(2.0, 0.0)), 5.0, theme::RAISE.gamma_multiply(0.6));
             }

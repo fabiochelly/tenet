@@ -86,6 +86,8 @@ pub struct ViewOptions<'a> {
     pub usages: bool,
     /// Leur style : « fill » (pastilles), « frame », « underline », « halo », « brackets ».
     pub usage_style: &'a str,
+    /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »…
+    pub selection_style: &'a str,
     /// Variables inutilisées et code mort atténués, variables réaffectées soulignées.
     pub semantic_marks: bool,
     /// Requêtes SQL sur plusieurs lignes : trait lumineux à gauche et étiquette.
@@ -917,7 +919,7 @@ impl EditorView {
         let run_zone = Rect::from_min_max(pos2(gutter.left() + blame_w, gutter.top()), pos2(gutter.left() + blame_w + run_w, gutter.bottom()));
         self.page_lines = ((rect.height() / m.line_h) as usize).saturating_sub(2).max(1);
         // Une fenêtre (sélecteur, menu…) est ouverte : pas de survol ni de clic dans l'éditeur.
-        let hover_p = if opts.blocked { None } else { response.hover_pos() };
+        let hover_p = if opts.blocked { None } else { response.hover_pos().filter(|p| ui.ctx().layer_id_at(*p).is_none_or(|l| l == ui.layer_id())) };
         if opts.blocked && self.doc_popup.as_ref().is_some_and(|d| d.hover) {
             self.doc_popup = None;
         }
@@ -1027,7 +1029,11 @@ impl EditorView {
         // ---- souris dans le texte et la marge
         let (pressed, modifiers, pointer) = ui.input(|i| (i.pointer.primary_pressed() && !opts.blocked, i.modifiers, i.pointer.interact_pos()));
         let mut gutter_click = false;
-        if pressed && let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+        // Un clic sur une fenêtre posée au-dessus de l'éditeur (barre de recherche, popup…)
+        // n'est pas pour lui.
+        let layer = ui.layer_id();
+        let on_top = |p: &egui::Pos2| ui.ctx().layer_id_at(*p).is_none_or(|l| l == layer);
+        if pressed && let Some(p) = pointer.filter(|p| rect.contains(*p) && on_top(p)) {
             if !ui.memory(|mem| mem.has_focus(id)) {
                 ui.memory_mut(|mem| mem.request_focus(id));
             }
@@ -1358,6 +1364,7 @@ impl EditorView {
         } else {
             Vec::new()
         };
+        let mut sel_rects: Vec<(usize, Rect)> = Vec::new();
         for (i, &line) in lines.iter().enumerate() {
             let row_i = first_row + i;
             let y = rect.top() + row_i as f32 * m.line_h - self.scroll.y + ghost_shift(line);
@@ -1452,7 +1459,7 @@ impl EditorView {
                 text_painter.rect_filled(rr, CornerRadius::same(3), theme::find_match());
             }
             // Sélections
-            for s in &doc.sels {
+            for (si, s) in doc.sels.iter().enumerate() {
                 if s.is_empty() || s.end() < line_start || s.start() > line_start + line_len + 1 {
                     continue;
                 }
@@ -1464,7 +1471,27 @@ impl EditorView {
                 }
                 if right > x_of(a) {
                     let r = Rect::from_min_max(pos2(x_of(a), y), pos2(right, y + m.line_h));
-                    text_painter.rect_filled(r, CornerRadius::same(3), theme::selection());
+                    let sel_style = SelStyle::of(opts.selection_style);
+                    if sel_style.classic {
+                        text_painter.rect_filled(r, CornerRadius::same(3), theme::selection());
+                    } else {
+                        // Coins arrondis seulement à l'extérieur de la forme (lignes voisines).
+                        let prev = sel_rects.iter().rev().find(|(k, _)| *k == si).map(|(_, p)| *p).filter(|p| (p.bottom() - r.top()).abs() < 0.5 && p.left() < r.right() && p.right() > r.left());
+                        let starts_here = s.start() >= line_start;
+                        let ends_here = s.end() <= line_start + line_len;
+                        let next_line_len = if ends_here { 0 } else { doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count() };
+                        let next_right = x_of(0) + (next_line_len as f32 + 0.6) * m.char_w;
+                        let detached = next_right <= r.left() + 0.5;
+                        let rad = 4u8;
+                        let tl = prev.is_none_or(|p| p.left() > r.left() + 0.5);
+                        let tr = prev.is_none_or(|p| p.right() < r.right() - 0.5);
+                        let bl = ends_here || detached || x_of(0) > r.left() + 0.5;
+                        let br = ends_here || detached || next_right < r.right() - 0.5;
+                        let _ = starts_here;
+                        let cr = CornerRadius { nw: if tl { rad } else { 0 }, ne: if tr { rad } else { 0 }, sw: if bl { rad } else { 0 }, se: if br { rad } else { 0 } };
+                        text_painter.rect_filled(r, cr, sel_style.fill);
+                    }
+                    sel_rects.push((si, r));
                 }
             }
             // Guides d'indentation
@@ -1652,6 +1679,33 @@ impl EditorView {
                 painter.text(pos2(fold_zone.center().x, y + m.line_h / 2.0), egui::Align2::CENTER_CENTER, mark, FontId::proportional(m.font.size), c);
             } else if self.return_marks.3.contains(&line) {
                 return_mark(&painter, pos2(fold_zone.center().x - 4.0, y + m.line_h / 2.0), m.line_h);
+            }
+        }
+        // Contour des sélections : une seule forme par sélection, coins arrondis.
+        let sel_style = SelStyle::of(opts.selection_style);
+        if !sel_style.classic && sel_style.stroke.a() > 0 {
+            let sel_painter = ui.painter_at(text_rect);
+            let mut k = 0;
+            while k < sel_rects.len() {
+                let si = sel_rects[k].0;
+                let group: Vec<Rect> = sel_rects.iter().filter(|(x, _)| *x == si).map(|(_, r)| *r).collect();
+                k += group.len().max(1);
+                // Des lignes qui ne se touchent pas (une ligne vide sous une sélection commencée
+                // plus loin) font des formes séparées.
+                let mut runs: Vec<Vec<Rect>> = Vec::new();
+                for r in group {
+                    match runs.last_mut() {
+                        Some(run) if run.last().is_some_and(|p| (p.bottom() - r.top()).abs() < 0.5 && p.left() < r.right() && p.right() > r.left()) => run.push(r),
+                        _ => runs.push(vec![r]),
+                    }
+                }
+                for run in runs {
+                    let pts = selection_outline(&run);
+                    if sel_style.glow {
+                        sel_painter.add(Shape::closed_line(pts.clone(), Stroke::new(4.0, crate::widgets::alpha(sel_style.stroke, 0.12))));
+                    }
+                    sel_painter.add(Shape::closed_line(pts, Stroke::new(1.0, sel_style.stroke)));
+                }
             }
         }
         if let Some(r) = member_rect {
@@ -2467,4 +2521,63 @@ fn usage_mark(p: &egui::Painter, style: &str, r: Rect, write: bool, origin: bool
             p.rect_filled(r, CornerRadius::same(4), fill);
         }
     }
+}
+
+/// L'apparence des sélections (réglage « selection_style ») : fond, contour, halo.
+struct SelStyle {
+    classic: bool,
+    fill: Color32,
+    stroke: Color32,
+    glow: bool,
+}
+
+impl SelStyle {
+    fn of(name: &str) -> Self {
+        let tint = |c: Color32, fill: f32, stroke: f32, glow: bool| SelStyle { classic: false, fill: theme::mix(theme::EDITOR_BG, c, fill), stroke: crate::widgets::alpha(c, stroke), glow };
+        match name {
+            "soft" => tint(theme::rgb(0x7aa2f7), 0.20, 0.0, false),
+            "outline" => tint(theme::rgb(0x7aa2f7), 0.17, 0.65, false),
+            "glow" => tint(theme::rgb(0x7aa2f7), 0.19, 0.80, true),
+            "violet" => tint(theme::rgb(0xbb9af7), 0.18, 0.60, false),
+            "cyan" => tint(theme::rgb(0x7dcfff), 0.14, 0.55, false),
+            "graphite" => tint(theme::rgb(0xc0caf5), 0.11, 0.35, false),
+            _ => SelStyle { classic: true, fill: theme::selection(), stroke: Color32::TRANSPARENT, glow: false },
+        }
+    }
+}
+
+/// Le contour d'une sélection sur plusieurs lignes (rectangles empilés) : un polygone qui
+/// descend par la droite et remonte par la gauche, aux angles arrondis.
+fn selection_outline(rects: &[Rect]) -> Vec<egui::Pos2> {
+    let mut pts = Vec::new();
+    for r in rects {
+        pts.push(pos2(r.right(), r.top()));
+        pts.push(pos2(r.right(), r.bottom()));
+    }
+    for r in rects.iter().rev() {
+        pts.push(pos2(r.left(), r.bottom()));
+        pts.push(pos2(r.left(), r.top()));
+    }
+    // Points en double (bords alignés) retirés, puis arrondi de chaque angle.
+    pts.dedup_by(|a, b| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5);
+    let n = pts.len();
+    let mut out = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let (a, p, b) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+        let (da, db) = (a - p, b - p);
+        // Point aligné : rien à arrondir.
+        if (da.x * db.y - da.y * db.x).abs() < 0.01 {
+            out.push(p);
+            continue;
+        }
+        let r = 4.0f32.min(da.length() / 2.0).min(db.length() / 2.0);
+        let p1 = p + da.normalized() * r;
+        let p2 = p + db.normalized() * r;
+        for k in 0..=4 {
+            let t = k as f32 / 4.0;
+            let q = p1.lerp(p, t).lerp(p.lerp(p2, t), t);
+            out.push(q);
+        }
+    }
+    out
 }
