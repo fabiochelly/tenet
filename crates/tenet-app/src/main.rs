@@ -13,6 +13,7 @@ mod editor;
 mod fonts;
 mod git;
 mod history;
+mod httpview;
 mod historyview;
 mod hunkview;
 mod logview;

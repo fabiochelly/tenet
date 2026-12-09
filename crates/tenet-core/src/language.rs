@@ -27,6 +27,8 @@ pub enum Language {
     Dockerfile,
     Conf,
     Markdown,
+    /// Requêtes du client HTTP (`.http`, `.rest`, format d'IntelliJ).
+    Http,
     Plain,
 }
 
@@ -77,6 +79,7 @@ impl Language {
             "lua" | "luau" => Self::Lua,
             "conf" | "template" => Self::Conf,
             "md" | "markdown" => Self::Markdown,
+            "http" | "rest" => Self::Http,
             _ => Self::Plain,
         }
     }
@@ -105,6 +108,7 @@ impl Language {
             Self::Dockerfile => "Dockerfile",
             Self::Conf => "Conf",
             Self::Markdown => "Markdown",
+            Self::Http => "HTTP",
             Self::Plain => "Text",
         }
     }
@@ -113,7 +117,7 @@ impl Language {
     pub fn line_comment(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Php | Self::JavaScript | Self::TypeScript | Self::Tsx | Self::Rust | Self::Pascal => Some(("//", "")),
-            Self::Python | Self::Bash | Self::Yaml | Self::Toml | Self::Nginx | Self::Dockerfile | Self::Conf | Self::Properties => Some(("#", "")),
+            Self::Python | Self::Bash | Self::Yaml | Self::Toml | Self::Nginx | Self::Dockerfile | Self::Conf | Self::Properties | Self::Http => Some(("#", "")),
             Self::Ini => Some((";", "")),
             Self::Sql | Self::Lua => Some(("--", "")),
             Self::Css => Some(("/*", "*/")),
@@ -130,7 +134,7 @@ impl Language {
 
     /// Un langage de programmation, où les guillemets encadrés s'échappent.
     pub fn is_code(self) -> bool {
-        !matches!(self, Self::Plain | Self::Markdown | Self::Html | Self::Ini | Self::Properties | Self::Conf | Self::Dockerfile | Self::Yaml | Self::Toml)
+        !matches!(self, Self::Plain | Self::Markdown | Self::Html | Self::Ini | Self::Properties | Self::Conf | Self::Dockerfile | Self::Yaml | Self::Toml | Self::Http)
     }
 
     pub fn opens_block(self, trimmed_line: &str) -> bool {

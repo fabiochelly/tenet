@@ -107,6 +107,7 @@ pub enum Cmd {
     Databases,
     Settings,
     PhpstanBootstrap,
+    HttpRun,
     // Aide
     About,
 }
@@ -231,6 +232,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::SqlDatabase, "Base SQL du projet (validation des requêtes)…", "", None),
     e(Cmd::Settings, "Réglages (settings.json)", "Ctrl-Alt-S", Some((CA, Key::S))),
     e(Cmd::PhpstanBootstrap, "Constantes déclarées pour PHPStan", "", None),
+    // Traité par l'éditeur (fichiers .http seulement) : Ctrl-Entrée reste libre ailleurs.
+    e(Cmd::HttpRun, "Exécuter la requête HTTP", "Ctrl-Entrée", None),
     e(Cmd::About, "À propos de tenet", "", None),
 ];
 
@@ -344,7 +347,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ),
     ("Code", &[Some(Cmd::Complete), None, Some(Cmd::Rename), Some(Cmd::Reformat), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None, Some(Cmd::Analyze), Some(Cmd::CompareWith)]),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
-    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
+    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Palette), Some(Cmd::About)]),
 ];
 
@@ -419,6 +422,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::Databases => I::Database,
         Cmd::Settings => I::Settings,
         Cmd::PhpstanBootstrap => I::Link,
+        Cmd::HttpRun => I::Goto,
         Cmd::About => I::Info,
     })
 }
@@ -471,6 +475,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::Reformat => "format reformat indent indentation formater",
         Cmd::NavBack => "back navigate previous location retour",
         Cmd::NavForward => "forward navigate next location",
+        Cmd::HttpRun => "http client rest api request requête curl run exécuter envoyer send",
         Cmd::ParameterInfo => "parameters paramètres signature arguments hint",
         _ => "",
     }
