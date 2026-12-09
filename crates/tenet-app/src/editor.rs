@@ -1486,9 +1486,32 @@ impl EditorView {
                 if s.end() > line_start + line_len {
                     right += m.char_w * 0.6; // le saut de ligne est sélectionné
                 }
+                let sel_style = SelStyle::of(opts.selection_style);
+                // Une ligne courte (vide) sous une ligne dont la sélection commence plus loin :
+                // élargie jusqu'à la toucher, pour que la sélection reste d'un seul tenant.
+                let bridge = 2.0 * m.char_w;
+                if !sel_style.classic
+                    && let Some((_, p)) = sel_rects.iter().rev().find(|(k, p)| *k == si && (p.bottom() - y).abs() < 0.5)
+                    && right < p.left() + bridge
+                {
+                    right = p.left() + bridge;
+                }
+                // Une ligne vide au milieu de la sélection : aussi large que la plus courte de
+                // ses voisines, sans encoche dans le contour.
+                let blank = doc.line_text(line).trim().is_empty();
+                if !sel_style.classic
+                    && blank
+                    && s.start() < line_start
+                    && s.end() > line_start + line_len
+                    && let Some((_, p)) = sel_rects.iter().rev().find(|(k, p)| *k == si && (p.bottom() - y).abs() < 0.5)
+                {
+                    let next = doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count();
+                    let next_end = if s.end() <= doc.line_start(line + 1) + next { s.end() - doc.line_start(line + 1) } else { next };
+                    let next_right = x_of(0) + next_end as f32 * m.char_w;
+                    right = right.max(p.right().min(next_right));
+                }
                 if right > x_of(a) {
                     let r = Rect::from_min_max(pos2(x_of(a), y), pos2(right, y + m.line_h));
-                    let sel_style = SelStyle::of(opts.selection_style);
                     if sel_style.classic {
                         text_painter.rect_filled(r, CornerRadius::same(3), theme::selection());
                     } else {
@@ -1497,7 +1520,7 @@ impl EditorView {
                         let starts_here = s.start() >= line_start;
                         let ends_here = s.end() <= line_start + line_len;
                         let next_line_len = if ends_here { 0 } else { doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count() };
-                        let next_right = x_of(0) + (next_line_len as f32 + 0.6) * m.char_w;
+                        let next_right = (x_of(0) + (next_line_len as f32 + 0.6) * m.char_w).max(r.left() + bridge);
                         let detached = next_right <= r.left() + 0.5;
                         let rad = 4u8;
                         let tl = prev.is_none_or(|p| p.left() > r.left() + 0.5);
