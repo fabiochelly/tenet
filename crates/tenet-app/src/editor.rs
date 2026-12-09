@@ -276,6 +276,8 @@ pub struct EditorView {
     pub find_matches: Arc<Vec<Range<usize>>>,
     /// Remplacement en vue : l'occurrence visée et son nouveau texte, montré dessous.
     pub replace_preview: Option<(Range<usize>, String)>,
+    /// La bulle d'un diagnostic était affichée à l'image précédente.
+    diag_card_shown: bool,
     /// Temps passé dans l'éditeur à la dernière image (saisie + coloration + mise en page), en µs.
     pub frame_us: u64,
     pub page_lines: usize,
@@ -376,6 +378,7 @@ impl Default for EditorView {
             want_focus: true,
             find_matches: Arc::new(Vec::new()),
             replace_preview: None,
+            diag_card_shown: false,
             frame_us: 0,
             page_lines: 30,
             completion: None,
@@ -951,8 +954,13 @@ impl EditorView {
                             self.doc_popup = None;
                         }
                     }
+                    // Une bulle de diagnostic est ouverte : la documentation ne vient pas la recouvrir.
+                    if self.diag_card_shown && self.doc_popup.as_ref().is_some_and(|d| d.hover) {
+                        self.doc_popup = None;
+                    }
                     if let Some((h, since, asked)) = &mut self.hover
                         && !*asked
+                        && !self.diag_card_shown
                     {
                         let wait = Duration::from_millis(450);
                         if since.elapsed() >= wait {
@@ -1843,6 +1851,7 @@ impl EditorView {
         }
 
         // Bulle du diagnostic survolé
+        self.diag_card_shown = hover_pos.is_some() && !hovered_diag.is_empty();
         if let Some(p) = hover_pos
             && !hovered_diag.is_empty()
         {

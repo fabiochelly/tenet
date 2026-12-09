@@ -195,6 +195,7 @@ struct Server {
     triggers: Vec<String>,
     progress: BTreeMap<String, String>,
     dead: bool,
+    root: PathBuf,
 }
 
 impl Server {
@@ -252,7 +253,7 @@ impl Server {
             }
         })?;
         let source: &'static str = Box::leak(name.to_string().into_boxed_str());
-        let mut s = Self { name: name.into(), source, child, tx, rx, next: 1, pending: HashMap::new(), ready: false, utf32: false, queue: Vec::new(), open: HashMap::new(), triggers: Vec::new(), progress: BTreeMap::new(), dead: false };
+        let mut s = Self { name: name.into(), source, child, tx, rx, next: 1, pending: HashMap::new(), ready: false, utf32: false, queue: Vec::new(), open: HashMap::new(), triggers: Vec::new(), progress: BTreeMap::new(), dead: false, root: root.to_path_buf() };
         let root_uri = uri(root);
         let storage = servers_dir().join("storage");
         let params = json!({
@@ -355,8 +356,23 @@ impl Server {
                 (Some(method), Some(_)) => {
                     let result = match method {
                         "workspace/configuration" => {
-                            let n = msg.pointer("/params/items").and_then(Value::as_array).map_or(0, Vec::len);
-                            Value::Array(vec![Value::Null; n])
+                            // Pyright demande la section « python » de chaque dossier : on lui donne
+                            // l'interpréteur du venv le plus proche (uv, python -m venv).
+                            let items = msg.pointer("/params/items").and_then(Value::as_array).cloned().unwrap_or_default();
+                            Value::Array(
+                                items
+                                    .iter()
+                                    .map(|it| {
+                                        let section = it["section"].as_str().unwrap_or("");
+                                        let scope = it["scopeUri"].as_str().and_then(path_of).unwrap_or_else(|| self.root.clone());
+                                        let probe = if scope.is_dir() { scope.join("x.py") } else { scope };
+                                        match (section, crate::lint::python_env(&probe, &self.root)) {
+                                            ("python", Some((_, venv))) => json!({ "pythonPath": crate::lint::venv_python(&venv).to_string_lossy() }),
+                                            _ => Value::Null,
+                                        }
+                                    })
+                                    .collect(),
+                            )
                         }
                         "workspace/workspaceFolders" => Value::Null,
                         _ => Value::Null,

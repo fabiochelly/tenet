@@ -246,6 +246,32 @@ fn mago_config(root: &Path) -> PathBuf {
     path
 }
 
+/// L'environnement Python d'un fichier : le `.venv` (ou `venv`) le plus proche en remontant
+/// vers la racine du projet, sinon celui de `VIRTUAL_ENV`. Rend (dossier du projet, venv).
+pub fn python_env(file: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        for name in [".venv", "venv"] {
+            let v = d.join(name);
+            if v.join("pyvenv.cfg").is_file() {
+                return Some((d.to_path_buf(), v));
+            }
+        }
+        if d == root || !d.starts_with(root) {
+            break;
+        }
+        dir = d.parent();
+    }
+    let v = PathBuf::from(std::env::var_os("VIRTUAL_ENV")?);
+    v.join("pyvenv.cfg").is_file().then(|| (root.to_path_buf(), v))
+}
+
+/// L'interpréteur d'un venv.
+pub fn venv_python(venv: &Path) -> PathBuf {
+    let unix = venv.join("bin/python");
+    if unix.exists() { unix } else { venv.join("Scripts/python.exe") }
+}
+
 fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: Option<&str>, memory: &str) -> Result<Vec<Diagnostic>, String> {
     let mut cmd = Command::new(exe);
     cmd.current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -270,11 +296,20 @@ fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: Option<&str>
             cmd.args(["--colors", "never", "analyze", "--reporting-format", "json", "--stdin-input"]).arg(path.strip_prefix(root).unwrap_or(path));
         }
         "basedpyright" => {
+            // Le venv du script (uv, python -m venv) : sinon, tous ses imports sont « introuvables ».
+            if let Some((project, venv)) = python_env(path, root) {
+                cmd.current_dir(project).arg("--pythonpath").arg(venv_python(&venv));
+            }
             cmd.arg("--outputjson").arg(path);
         }
         "ty" => {
+            cmd.arg("check");
+            // Le venv du script (uv, python -m venv) : sinon, tous ses imports sont « introuvables ».
+            if let Some((project, venv)) = python_env(path, root) {
+                cmd.current_dir(&project).arg("--project").arg(&project).arg("--python").arg(&venv);
+            }
             // Variables et attributs peut-être absents : désactivés par défaut, des bugs fréquents.
-            cmd.args(["check", "--output-format", "gitlab", "--no-progress", "--error", "possibly-unresolved-reference", "--warn", "possibly-missing-attribute", "--warn", "possibly-missing-import"]).arg(path);
+            cmd.args(["--output-format", "gitlab", "--no-progress", "--error", "possibly-unresolved-reference", "--warn", "possibly-missing-attribute", "--warn", "possibly-missing-import"]).arg(path);
         }
         "oxlint" => {
             cmd.args(["--format", "json"]).arg(path);
