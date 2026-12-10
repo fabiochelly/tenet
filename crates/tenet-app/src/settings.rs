@@ -54,8 +54,13 @@ pub struct Settings {
     /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
     pub usage_counts: bool,
     /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
-    /// en PHP, Python, JavaScript et TypeScript.
+    /// en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.
     pub breadcrumbs: bool,
+    /// Look des onglets : « pill » (boutons), « underline » (trait dégradé sous l'actif),
+    /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté, carte en
+    /// relief), « glass » (verre teinté lumineux), « minimal » (texte seul). Survoler une valeur
+    /// au-dessus de settings.json montre un aperçu.
+    pub tab_style: String,
     /// Occurrences du nom sous le curseur : « forme-couleur » (forme : brackets, frame ; couleur :
     /// white, pink, gold, blue), ou « fill », « underline », « halo ».
     pub usage_style: String,
@@ -125,7 +130,8 @@ impl Default for Settings {
             inspections: true,
             disabled_inspections: Vec::new(),
             usage_counts: true,
-            breadcrumbs: true,
+            breadcrumbs: false,
+            tab_style: "pill".into(),
             usage_style: "brackets-white".into(),
             selection_style: "outline".into(),
             syntax_theme: "graphite".into(),

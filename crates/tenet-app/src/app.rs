@@ -652,6 +652,8 @@ impl Tree {
 use crate::platform::{DialogKind, DialogSlot};
 
 pub struct App {
+    /// Look des onglets survolé dans la barre de settings.json (aperçu).
+    tab_style_preview: Option<String>,
     root: PathBuf,
     settings: Settings,
     state: State,
@@ -892,6 +894,7 @@ impl App {
             commit_msg: String::new(),
             commit_gen: None,
             commit_amend: false,
+            tab_style_preview: None,
             commit_box_h: 210.0,
             commit_below_h: 70.0,
             commit_excluded: HashSet::new(),
@@ -3192,6 +3195,7 @@ impl App {
         let mut edit: Option<(std::ops::Range<usize>, String)> = None;
         let mut rx = bar.max.x - 10.0;
         let mut hovered_palette: Option<String> = None;
+        let mut hovered_tab_style: Option<String> = None;
 
         // « Ajouter une clé » : celles qui manquent au fichier.
         let missing: Vec<&help::KeyDoc> = help::keys().iter().filter(|k| !present.contains(&k.key)).collect();
@@ -3261,6 +3265,9 @@ impl App {
                     if resp.hovered() && k.key == "syntax_theme" {
                         hovered_palette = Some(c.trim_matches('"').to_string());
                     }
+                    if resp.hovered() && k.key == "tab_style" {
+                        hovered_tab_style = Some(c.trim_matches('"').to_string());
+                    }
                     if resp.clicked()
                         && !on
                         && let Some((a, b)) = help::value_span(&line_text)
@@ -3288,6 +3295,12 @@ impl App {
         }
         // Couleurs du code : la palette survolée s'applique tout de suite (aperçu), sinon celle du
         // fichier ; un exemple de code la montre tant que le curseur est sur la clé.
+        // Look des onglets : la valeur survolée s'applique tout de suite (les onglets sont
+        // dessinés avant cette barre : une image de plus).
+        if self.tab_style_preview != hovered_tab_style {
+            self.tab_style_preview = hovered_tab_style;
+            ctx.request_repaint();
+        }
         let want = hovered_palette.clone().unwrap_or_else(|| self.settings.syntax_theme.clone());
         if theme::palette().name != want {
             theme::set_palette(&want);
@@ -4938,11 +4951,21 @@ impl App {
         let mut close = None;
         let mut focus_tab = None;
         let bar = ui.max_rect();
+        let style = TabStyle::parse(self.tab_style_preview.as_deref().unwrap_or(&self.settings.tab_style));
         let cy = bar.center().y.round();
         egui::ScrollArea::horizontal().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = match style {
+                    TabStyle::Chrome => 0.0,
+                    TabStyle::Segmented => 2.0,
+                    TabStyle::Minimal => 4.0,
+                    _ => 3.0,
+                };
+                ui.add_space(if style == TabStyle::Segmented { 10.0 } else { 6.0 });
+                // Contrôle segmenté : le rail derrière les onglets, posé une fois leur largeur connue.
+                let track = ui.painter().add(egui::Shape::Noop);
+                let mut span: Option<Rect> = None;
+                let mut prev_active = true;
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let active = i == self.active;
                     let dirty = match tab {
@@ -4974,20 +4997,26 @@ impl App {
                     job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                     let g = ui.painter().layout_job(job);
                     let w = 10.0 + 14.0 + 8.0 + g.size().x + 8.0 + 16.0 + 8.0;
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
-                    let r = Rect::from_min_size(pos2(r.min.x, cy - 14.0), r.size());
+                    let tab_h = if style == TabStyle::Segmented { 26.0 } else { 28.0 };
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click());
+                    let r = match style {
+                        // Du haut de la barre jusqu'à l'éditeur : l'onglet actif s'y fond.
+                        TabStyle::Chrome => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
+                        _ => Rect::from_min_size(pos2(r.min.x, cy - tab_h / 2.0), r.size()),
+                    };
+                    span = Some(span.map_or(r, |s| s.union(r)));
+                    let cy = r.center().y.round();
                     let h = widgets::ease(ctx, resp.id, resp.hovered() && !active);
                     let pt = ui.painter();
-                    if active {
-                        pt.rect(r, 7.0, theme::RAISE_2, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
-                    } else if h > 0.0 {
-                        pt.rect_filled(r, 7.0, theme::RAISE.gamma_multiply(h));
-                    }
+                    paint_tab(pt, style, r, bar, active, h, prev_active);
+                    prev_active = active;
                     let mut x = r.min.x + 10.0;
                     icons::paint(pt, icon, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT });
                     x += 22.0;
                     let name_c = if active {
                         theme::TEXT
+                    } else if style == TabStyle::Minimal {
+                        theme::mix(theme::FAINT, theme::TEXT, h)
                     } else {
                         theme::mix(theme::MUTED, theme::TEXT, h)
                     };
@@ -5001,6 +5030,10 @@ impl App {
                     let broken = matches!(tab, Tab::Editor(t) if !t.syntax.1.is_empty());
                     if broken {
                         crate::editor::wavy(pt, x, x + name_w, name_bottom + 1.0, theme::DANGER.gamma_multiply(0.8));
+                    } else if active && style == TabStyle::Minimal {
+                        // Texte seul : un trait court sous le nom de l'actif.
+                        let lx = x + name_w / 2.0;
+                        pt.line_segment([pos2(lx - 8.0, name_bottom + 4.0), pos2(lx + 8.0, name_bottom + 4.0)], Stroke::new(2.0, theme::ACCENT_TEXT));
                     }
                     // Croix (au survol ou onglet actif), sinon le point des modifications.
                     let xr = Rect::from_center_size(pos2(r.max.x - 16.0, cy), vec2(18.0, 18.0));
@@ -5039,6 +5072,12 @@ impl App {
                         Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                     });
+                }
+                if style == TabStyle::Segmented
+                    && let Some(s) = span
+                {
+                    let rail = s.expand2(vec2(3.0, 3.0));
+                    ui.painter().set(track, egui::epaint::RectShape::new(rail, 10.0, theme::BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside));
                 }
             });
         });
@@ -7956,4 +7995,93 @@ fn dedupe_db_row(list: &mut Vec<Diagnostic>) {
     list.retain(|d| {
         !(d.source == "Mago" && lines.contains(&d.line) && crate::suppress::code_of(d).is_some_and(|c| matches!(c, "possibly-null-array-access" | "possibly-false-array-access" | "possibly-undefined-string-array-index" | "possibly-undefined-int-array-index")))
     });
+}
+
+/// Les looks des onglets (réglage `tab_style`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabStyle {
+    Pill,
+    Underline,
+    Chrome,
+    Segmented,
+    Glass,
+    Minimal,
+}
+
+impl TabStyle {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "underline" => Self::Underline,
+            "chrome" => Self::Chrome,
+            "segmented" => Self::Segmented,
+            "glass" => Self::Glass,
+            "minimal" => Self::Minimal,
+            _ => Self::Pill,
+        }
+    }
+}
+
+/// Le fond d'un onglet selon le look : `h` le survol (0 à 1), `prev_active` l'onglet d'avant.
+fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bool, h: f32, prev_active: bool) {
+    const PINK: Color32 = Color32::from_rgb(0xf2, 0x7a, 0xb8);
+    match style {
+        TabStyle::Pill => {
+            if active {
+                pt.rect(r, 7.0, theme::RAISE_2, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+            } else if h > 0.0 {
+                pt.rect_filled(r, 7.0, theme::RAISE.gamma_multiply(h));
+            }
+        }
+        TabStyle::Underline => {
+            if active {
+                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.55));
+                let line = Rect::from_min_max(pos2(r.min.x + 6.0, bar.bottom() - 2.0), pos2(r.max.x - 6.0, bar.bottom()));
+                widgets::gradient_rule(pt, line, theme::ACCENT, PINK);
+            } else if h > 0.0 {
+                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.6 * h));
+            }
+        }
+        TabStyle::Chrome => {
+            let top = egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 };
+            if active {
+                // Contour en haut et sur les côtés (le bas, sous la barre, est coupé : l'onglet se
+                // fond dans l'éditeur), liseré d'accent en haut.
+                let open = r.with_max_y(r.max.y + 3.0);
+                pt.rect(open, top, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+                widgets::gradient_rule(pt, Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y), pos2(r.max.x - 8.0, r.min.y + 2.0)), theme::ACCENT, PINK);
+            } else {
+                if h > 0.0 {
+                    pt.rect_filled(r.shrink2(vec2(2.0, 0.0)).with_max_y(r.max.y - 4.0), 7.0, theme::RAISE.gamma_multiply(h));
+                }
+                if !prev_active && h == 0.0 {
+                    let x = r.min.x.round() + 0.5;
+                    pt.vline(x, (r.center().y - 7.0)..=(r.center().y + 7.0), Stroke::new(1.0, theme::BORDER_STRONG));
+                }
+            }
+        }
+        TabStyle::Segmented => {
+            if active {
+                let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(110) };
+                pt.add(shadow.as_shape(r, 7.0));
+                pt.rect(r, 7.0, theme::RAISE_2, Stroke::new(1.0, Color32::from_white_alpha(14)), egui::StrokeKind::Inside);
+            } else if h > 0.0 {
+                pt.rect_filled(r, 7.0, theme::RAISE.gamma_multiply(0.7 * h));
+            }
+        }
+        TabStyle::Glass => {
+            if active {
+                // Halo, verre teinté d'accent, reflet en haut.
+                pt.rect_stroke(r.expand(1.5), 9.0, Stroke::new(3.0, theme::ACCENT.gamma_multiply(0.14)), egui::StrokeKind::Outside);
+                pt.rect(r, 8.0, theme::mix(theme::RAISE, theme::ACCENT, 0.16), Stroke::new(1.0, theme::ACCENT_TEXT.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+                pt.hline((r.min.x + 9.0)..=(r.max.x - 9.0), r.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(22)));
+            } else if h > 0.0 {
+                pt.rect(r, 8.0, theme::mix(theme::FIELD, theme::ACCENT, 0.07 * h), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.18 * h)), egui::StrokeKind::Inside);
+            }
+        }
+        TabStyle::Minimal => {
+            if !active && h > 0.0 {
+                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.45 * h));
+            }
+        }
+    }
 }
