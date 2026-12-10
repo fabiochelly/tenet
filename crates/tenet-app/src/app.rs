@@ -1815,13 +1815,14 @@ impl App {
             if ver != version || pos != head {
                 ai.cancel();
                 t.ai_req = None;
-            } else if let Some((text, true)) = ai.answer(id) {
-                // La proposition s'affiche d'un coup, une fois complète (pas au fil de l'écriture).
+            } else if let Some((text, done)) = ai.answer(id) {
                 let clean = clean_proposal(&t.doc, pos, &text);
                 if !clean.is_empty() && !t.view.completion_open() {
                     t.view.ghost = Some(crate::editor::Ghost { pos, text: clean, version });
                 }
-                t.ai_req = None;
+                if done {
+                    t.ai_req = None;
+                }
             }
         }
         // Une frappe au clavier qui modifie le texte (pas un déplacement, un collage, une
