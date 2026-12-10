@@ -215,7 +215,7 @@ fn largest_instruct(setting: &str) -> Option<PathBuf> {
 
 /// Envoie une demande ; `Err` si aucun modèle instruct n'est installé.
 pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: String, max_tokens: usize) -> Result<Job, String> {
-    if let Some(cfg) = crate::gemini::active() {
+    if let Some(cfg) = crate::gemini::active(crate::gemini::Use::Doc) {
         return Ok(ask_gemini(ctx, cfg, system, user, max_tokens));
     }
     let model = largest_instruct(model_setting).ok_or_else(|| {
