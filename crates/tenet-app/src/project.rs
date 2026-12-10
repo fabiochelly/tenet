@@ -46,6 +46,11 @@ pub struct ProjectIndex {
     refs: HashMap<Box<str>, u32>,
     /// Classes, interfaces et traits du projet, reliés (marques d'héritage, hiérarchies).
     pub hierarchy: Arc<tenet_core::hierarchy::Hierarchy>,
+    /// Types PHP : nom court (minuscules) → (fichier, rang) des classes et des fonctions, et
+    /// variables globales affectées par `new X` au niveau d'un fichier.
+    types_classes: HashMap<String, Vec<(PathBuf, u32)>>,
+    types_fns: HashMap<String, Vec<(PathBuf, u32)>>,
+    types_globals: HashMap<String, String>,
     /// Date et taille de chaque fichier au moment de son analyse (cache sur disque).
     stamps: HashMap<PathBuf, Stamp>,
 }
@@ -110,11 +115,35 @@ impl ProjectIndex {
         self.refs = refs;
         let types = self.files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
         self.hierarchy = Arc::new(tenet_core::hierarchy::Hierarchy::build(types));
+        let (mut tc, mut tf, mut tg): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, String>) = Default::default();
+        for (path, f) in &self.files {
+            for (i, c) in f.phpt.classes.iter().enumerate() {
+                tc.entry(tenet_core::phptypes::key(&c.fqn)).or_default().push((path.clone(), i as u32));
+            }
+            for (i, x) in f.phpt.functions.iter().enumerate() {
+                tf.entry(tenet_core::phptypes::key(&x.fqn)).or_default().push((path.clone(), i as u32));
+            }
+            for (name, class) in &f.phpt.globals {
+                tg.entry(name.clone()).or_insert_with(|| class.clone());
+            }
+        }
+        // Ordre stable d'un démarrage à l'autre (plusieurs déclarations : la première par chemin).
+        for v in tc.values_mut().chain(tf.values_mut()) {
+            v.sort();
+        }
+        self.types_classes = tc;
+        self.types_fns = tf;
+        self.types_globals = tg;
     }
 
     /// Type de retour d'une fonction libre du projet (pour l'inférence de types).
     pub fn function_ret(&self, name: &str) -> Option<String> {
         self.signatures(name).into_iter().find(|(_, s)| s.container.is_empty() && !s.ret.is_empty()).map(|(_, s)| s.ret.clone())
+    }
+
+    /// Les classes PHP du projet (nom complet, chemin relatif), pour les imports.
+    pub fn php_type_classes(&self) -> impl Iterator<Item = (&PathBuf, &tenet_core::phptypes::Class)> {
+        self.files.iter().flat_map(|(p, f)| f.phpt.classes.iter().map(move |c| (p, c)))
     }
 
     /// Combien de fois le projet appelle ou référence ce nom (casse ignorée).
@@ -146,6 +175,19 @@ impl ProjectIndex {
     pub fn lookup(&self, name: &str) -> Vec<&SymbolRef> {
         let name = name.trim_start_matches('$');
         self.symbols.iter().filter(|s| s.name.eq_ignore_ascii_case(name)).collect()
+    }
+}
+
+/// L'index sert de base de classes à l'inférence de types PHP.
+impl tenet_core::phptypes::Classes for ProjectIndex {
+    fn classes(&self, key: &str) -> Vec<&tenet_core::phptypes::Class> {
+        self.types_classes.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get(p)?.phpt.classes.get(*i as usize)).collect()
+    }
+    fn functions(&self, key: &str) -> Vec<&tenet_core::phptypes::Function> {
+        self.types_fns.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get(p)?.phpt.functions.get(*i as usize)).collect()
+    }
+    fn global(&self, name: &str) -> Option<String> {
+        self.types_globals.get(name).cloned()
     }
 }
 

@@ -19,7 +19,7 @@ use crate::index::FileIndex;
 
 /// Version du format. À augmenter quand `FileIndex` (ou ce qu'il contient) change de forme ou
 /// de sens ; l'identité du programme couvre déjà les recompilations.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 const MAGIC: &[u8; 8] = b"TENETIDX";
 

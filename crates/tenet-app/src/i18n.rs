@@ -55,7 +55,7 @@ fn system() -> String {
 
 fn table() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
     static T: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
-    T.get_or_init(|| TABLE.iter().map(|&(fr, en, es)| (fr, (en, es))).collect())
+    T.get_or_init(|| TABLE.iter().chain(crate::i18n_code::TABLE).map(|&(fr, en, es)| (fr, (en, es))).collect())
 }
 
 /// Un texte de l'interface dans la langue choisie.
@@ -2507,7 +2507,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("aiask.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("aiask.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("smart.rs"), include_str!("snippets.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.
@@ -2566,9 +2566,15 @@ mod tests {
         // Les refus des refactorisations (tenet-core), affichés par `t`.
         let refusals = regex::Regex::new(r#""([A-ZÉÈÀ][^"]* [^"]*)""#).unwrap();
         keys.extend(refusals.captures_iter(include_str!("../../tenet-core/src/refactor.rs")).map(|c| c[1].to_string()));
+        // Génération, imports, postfixes (tenet-core) : titres et refus affichés par `t`.
+        for kind in [tenet_core::generate::Kind::PhpConstructor, tenet_core::generate::Kind::PhpGetters, tenet_core::generate::Kind::PhpSetters, tenet_core::generate::Kind::PhpAccessors, tenet_core::generate::Kind::PhpImplement, tenet_core::generate::Kind::PhpOverride, tenet_core::generate::Kind::PhpToString, tenet_core::generate::Kind::PhpDoc, tenet_core::generate::Kind::PyInit, tenet_core::generate::Kind::PyRepr, tenet_core::generate::Kind::PyDataclass] {
+            keys.push(kind.title().to_string());
+        }
+        keys.extend(refusals.captures_iter(include_str!("../../tenet-core/src/imports.rs")).map(|c| c[1].to_string()).filter(|k| k.contains(" : ") || k.starts_with("Langage")));
+        keys.extend(["Propriétés promues (PHP 8)".to_string(), "Setters chaînables (return $this)".to_string()]);
         let missing: Vec<&String> = keys.iter().filter(|k| !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "sans traduction : {missing:#?}");
-        assert_eq!(table().len(), TABLE.len(), "entrée en double dans la table");
+        assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len(), "entrée en double dans la table");
     }
 
     #[test]
