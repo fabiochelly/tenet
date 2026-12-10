@@ -46,6 +46,8 @@ struct EditorTab {
     lint_due: Option<Instant>,
     /// Signatures du fichier (pour l'aide aux paramètres), par version.
     sigs: (u64, std::sync::Arc<Vec<tenet_core::signature::Signature>>),
+    /// Heure du dernier calcul de `sigs` (les indications le limitent pendant la frappe).
+    sigs_at: Instant,
     /// (version, curseur) de la dernière recherche d'appel.
     param_key: (u64, usize),
     /// IA : dernière version vue, demande programmée (échéance, version, curseur), demande
@@ -166,7 +168,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
     }
 }
 
@@ -1782,8 +1784,22 @@ impl App {
         let v = t.doc.version();
         if t.sigs.0 != v {
             t.sigs = (v, std::sync::Arc::new(t.doc.signatures()));
+            t.sigs_at = Instant::now();
         }
         t.sigs.1.clone()
+    }
+
+    /// Les signatures pour les indications de paramètres, à chaque image : pendant la frappe,
+    /// recalculées au plus toutes les 300 ms (un parcours de tout le fichier à chaque lettre
+    /// sinon), et à jour 300 ms après la dernière.
+    fn tab_sigs_relaxed(t: &mut EditorTab, ctx: &egui::Context) -> std::sync::Arc<Vec<tenet_core::signature::Signature>> {
+        const EVERY: Duration = Duration::from_millis(300);
+        let age = t.sigs_at.elapsed();
+        if t.sigs.0 != t.doc.version() && t.sigs.0 != u64::MAX && age < EVERY {
+            ctx.request_repaint_after(EVERY - age);
+            return t.sigs.1.clone();
+        }
+        Self::tab_sigs(t)
     }
 
     fn rel_path(root: &Path, t: &EditorTab) -> String {
@@ -7592,7 +7608,7 @@ impl eframe::App for App {
             // Noms des paramètres pour les indications : mêmes sources que l'aide aux paramètres,
             // et rien quand plusieurs signatures possibles ne s'accordent pas.
             let names_ctx = match self.tabs.get_mut(self.active) {
-                Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs(t), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
+                Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs_relaxed(t, &ctx), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
                 _ => None,
             };
             crate::prof::mark(&mut prof, "signatures");
