@@ -4364,26 +4364,27 @@ impl App {
 
     /// Tête d'une vue : titre en capitales espacées, et ses boutons à droite.
     fn side_head(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str)]) -> Option<usize> {
-        let lit: Vec<(Icon, &str, bool)> = buttons.iter().map(|(i, t)| (*i, *t, false)).collect();
+        let lit: Vec<(Icon, &str, Option<Color32>)> = buttons.iter().map(|(i, t)| (*i, *t, None)).collect();
         Self::side_head_lit(ctx, ui, title, &lit)
     }
 
-    /// Comme `side_head`, avec des boutons à bascule allumés (couleur d'accent) quand actifs.
-    fn side_head_lit(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str, bool)]) -> Option<usize> {
+    /// En-tête de panneau ; un bouton « allumé » (Some(couleur)) a seulement son icône colorée.
+    fn side_head_lit(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str, Option<Color32>)]) -> Option<usize> {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let mut job = egui::text::LayoutJob::simple_singleline(title.to_uppercase(), widgets::semibold(11.0), theme::FAINT);
         job.sections.iter_mut().for_each(|s| s.format.extra_letter_spacing = 0.6);
         let g = ui.painter().layout_job(job);
         ui.painter().galley(pos2(head.min.x + 10.0, widgets::snap(ctx, head.center().y - g.size().y / 2.0)), g, theme::FAINT);
         let mut hit = None;
-        for (k, (icon, tip, on)) in buttons.iter().enumerate() {
+        for (k, (icon, tip, lit)) in buttons.iter().enumerate() {
             let r = Rect::from_center_size(pos2(head.max.x - 16.0 - 28.0 * k as f32, head.center().y), vec2(24.0, 24.0));
-            if *on {
-                ui.painter().rect_filled(r, 7.0, theme::mix(theme::FIELD, theme::ACCENT, 0.22));
-            }
-            let resp = if *on {
+            let resp = if let Some(c) = lit {
                 let resp = ui.interact(r, egui::Id::unique(("side-head", title, k)), Sense::click());
-                icons::paint(ui.painter(), *icon, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), theme::ACCENT_TEXT);
+                let h = widgets::ease(ctx, resp.id, resp.hovered());
+                if h > 0.0 {
+                    ui.painter().rect_filled(r, 7.0, theme::RAISE_2.gamma_multiply(h));
+                }
+                icons::paint(ui.painter(), *icon, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), *c);
                 resp
             } else {
                 widgets::icon_button(ui, r, egui::Id::unique(("side-head", title, k)), *icon, 14.0, false)
@@ -4405,7 +4406,7 @@ impl App {
         let mut open = None;
         let shown = !self.hide_excluded;
         let tip = if shown { t("Masquer les dossiers exclus") } else { t("Afficher les dossiers exclus") };
-        match Self::side_head_lit(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers"), false), (Icon::IjCollapseAll, t("Tout replier"), false), (Icon::Eye, tip, shown)]) {
+        match Self::side_head_lit(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers"), None), (Icon::IjCollapseAll, t("Tout replier"), None), (Icon::FolderX, tip, shown.then_some(theme::NEON))]) {
             Some(0) => self.tree.children.clear(),
             Some(1) => {
                 self.tree.expanded.clear();
@@ -5585,12 +5586,9 @@ impl App {
                     } else if h > 0.0 {
                         ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
                     }
-                    // Modifications en cours : l'icône git s'allume (couleur d'accent, halo doux).
+                    // Modifications en cours : seule l'icône git s'allume, en orange.
                     let lit = view == SideView::Changes && dirty;
-                    if lit && !on {
-                        ui.painter().circle_filled(r.center(), 9.0, crate::widgets::alpha(theme::ACCENT, 0.16));
-                    }
-                    let color = if on || lit { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+                    let color = if lit { theme::ORANGE } else if on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
                     icons::paint(ui.painter(), icon, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), color);
                     if resp.on_hover_text(tip).clicked() {
                         if self.db_mode {
