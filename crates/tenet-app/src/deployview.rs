@@ -230,6 +230,7 @@ impl DeployWindow {
             let hosts = self.hosts.get_or_insert_with(crate::deploy::system_hosts).clone();
             if !hosts.is_empty() {
                 egui::ComboBox::from_id_salt(("deploy-hosts", d.id.clone()))
+                    .icon(widgets::combo_chevron)
                     .width(w.min(420.0))
                     .selected_text(egui::RichText::new(t("Reprendre une connexion du système…")).color(theme::MUTED))
                     .show_ui(ui, |ui| {
