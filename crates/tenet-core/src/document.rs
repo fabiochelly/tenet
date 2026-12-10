@@ -79,6 +79,9 @@ pub struct Document {
     /// Plages suivies à travers les modifications (champs d'un modèle de code) : un texte
     /// tapé au bord d'une plage l'agrandit.
     pub tracked: Vec<Range<usize>>,
+    /// Retour à la ligne automatique : rangées de chaque ligne pour la largeur affichée
+    /// (None : lignes non coupées, rien n'est calculé).
+    wrap: Option<crate::wrap::WrapCache>,
 }
 
 impl Document {
@@ -102,6 +105,7 @@ impl Document {
             last_edit_us: 0,
             surround: true,
             tracked: Vec::new(),
+            wrap: None,
         }
     }
 
@@ -442,6 +446,136 @@ impl Document {
         self.row_to_line(row.clamp(0, self.visible_lines().saturating_sub(1) as isize) as usize)
     }
 
+    // ---------------------------------------------------------------- retour à la ligne
+
+    /// Retour à la ligne automatique à `width` colonnes, ou aucun. Le calcul complet ne se
+    /// fait qu'au changement de largeur ; un document sans retour à la ligne ne coûte rien.
+    pub fn set_wrap(&mut self, width: Option<usize>) {
+        match width {
+            None => self.wrap = None,
+            Some(w) => {
+                let w = w.max(crate::wrap::MIN_WIDTH);
+                if self.wrap.as_ref().is_none_or(|c| c.width() != w) {
+                    self.wrap = Some(crate::wrap::WrapCache::new(&self.rope, w));
+                }
+            }
+        }
+    }
+
+    pub fn wrap_width(&self) -> Option<usize> {
+        self.wrap.as_ref().map(|w| w.width())
+    }
+
+    /// Rangées affichées par une ligne (1 sans retour à la ligne).
+    pub fn line_rows(&self, line: usize) -> usize {
+        self.wrap.as_ref().map_or(1, |w| w.rows(line))
+    }
+
+    /// Les coupures d'une ligne (aucune sans retour à la ligne).
+    pub fn wrap_breaks(&self, line: usize) -> crate::wrap::Breaks {
+        match &self.wrap {
+            Some(w) if w.rows(line) > 1 => crate::wrap::breaks(&self.line_text(line), w.width()),
+            _ => crate::wrap::Breaks::default(),
+        }
+    }
+
+    /// Rangées cachées par un repli (a, b).
+    fn folded_rows(w: &crate::wrap::WrapCache, a: usize, b: usize) -> usize {
+        w.before(b + 1) - w.before(a + 1)
+    }
+
+    /// Première rangée affichée d'une ligne (repliages et retours à la ligne compris) ; une
+    /// ligne cachée donne celle de son en-tête.
+    pub fn line_to_vrow(&self, line: usize) -> usize {
+        let Some(w) = &self.wrap else { return self.line_to_row(line) };
+        let mut hidden = 0;
+        for &(a, b) in &self.folds {
+            if b < line {
+                hidden += Self::folded_rows(w, a, b);
+            } else if a < line {
+                return w.before(a) - hidden;
+            } else {
+                break;
+            }
+        }
+        w.before(line) - hidden
+    }
+
+    /// La ligne affichée à la rangée `vrow`, et la rangée dans cette ligne.
+    pub fn vrow_to_line(&self, vrow: usize) -> (usize, usize) {
+        let Some(w) = &self.wrap else { return (self.row_to_line(vrow), 0) };
+        let mut hidden = 0;
+        for &(a, b) in &self.folds {
+            if vrow + hidden < w.before(a + 1) {
+                break;
+            }
+            hidden += Self::folded_rows(w, a, b);
+        }
+        w.line_at(vrow + hidden)
+    }
+
+    /// Nombre de rangées affichées.
+    pub fn visible_vrows(&self) -> usize {
+        let Some(w) = &self.wrap else { return self.visible_lines() };
+        w.total() - self.folds.iter().map(|&(a, b)| Self::folded_rows(w, a, b)).sum::<usize>()
+    }
+
+    /// Ligne et rangée affichée (dans la ligne) d'une position.
+    pub fn vrow_of(&self, pos: usize) -> (usize, usize) {
+        let (line, col) = self.line_col(pos);
+        if self.line_rows(line) == 1 {
+            return (line, 0);
+        }
+        (line, self.wrap_breaks(line).row_of(col))
+    }
+
+    /// Colonne à l'écran (retrait compris) d'une position dans sa rangée.
+    pub fn screen_col(&self, pos: usize) -> usize {
+        let (line, col) = self.line_col(pos);
+        if self.line_rows(line) == 1 {
+            return self.visual_col(line, col);
+        }
+        let b = self.wrap_breaks(line);
+        let k = b.row_of(col);
+        self.visual_col(line, col) - self.visual_col(line, b.row_start(k)) + b.indent_of(k)
+    }
+
+    /// La position de la rangée `k` de `line` la plus proche de la colonne d'écran `goal`.
+    fn pos_in_row(&self, line: usize, k: usize, goal: usize) -> usize {
+        let len = self.line_len(line);
+        let b = self.wrap_breaks(line);
+        let k = k.min(b.rows() - 1);
+        let (rs, re) = (b.row_start(k), b.row_end(k, len));
+        let want = self.visual_col(line, rs) + goal.saturating_sub(b.indent_of(k));
+        let last = if k + 1 < b.rows() { re.saturating_sub(1).max(rs) } else { len };
+        self.line_start(line) + self.col_from_visual(line, want).clamp(rs, last)
+    }
+
+    /// Déplacement vertical par rangées affichées (retour à la ligne actif).
+    fn vertical_wrapped(&self, s: Selection, delta: isize) -> (usize, Option<usize>) {
+        let (line, k) = self.vrow_of(s.head);
+        let goal = s.goal.unwrap_or_else(|| self.screen_col(s.head));
+        let target = (self.line_to_vrow(line) + k) as isize + delta;
+        if target < 0 {
+            return (0, Some(goal));
+        }
+        if target as usize >= self.visible_vrows() {
+            return (self.rope.len_chars(), Some(goal));
+        }
+        let (tl, tk) = self.vrow_to_line(target as usize);
+        (self.pos_in_row(tl, tk, goal), Some(goal))
+    }
+
+    /// Début et fin de la rangée affichée d'une position (fin : avant la coupure).
+    fn row_bounds(&self, pos: usize) -> (usize, usize) {
+        let (line, col) = self.line_col(pos);
+        let len = self.line_len(line);
+        let b = self.wrap_breaks(line);
+        let k = b.row_of(col);
+        let end = if k + 1 < b.rows() { b.row_end(k, len) - 1 } else { len };
+        (self.line_start(line) + b.row_start(k), self.line_start(line) + end)
+    }
+
     /// Déplie les régions où un curseur se retrouve caché (recherche, aller à, annulation…).
     pub fn reveal_cursors(&mut self) {
         if self.folds.is_empty() {
@@ -664,9 +798,13 @@ impl Document {
             let start_position = self.point_at_char(start);
             let old_end_position = self.point_at_char(end);
             let old: String = self.rope.slice(start..end).into();
+            let lines_before = self.wrap.is_some().then(|| (self.line_of(start), self.line_of(end)));
             self.rope.remove(start..end);
             self.rope.insert(start, text);
             let new_end = start + text.chars().count();
+            if let (Some(w), Some((a, b))) = (&mut self.wrap, lines_before) {
+                w.replace_lines(a, b, self.rope.char_to_line(new_end));
+            }
             self.map_tracked(start, end, new_end);
             let edit = InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + text.len(), start_position, old_end_position, new_end_position: self.point_at_char(new_end) };
             if let Some(s) = &mut self.syntax {
@@ -688,6 +826,9 @@ impl Document {
             s.goal = None;
         }
         self.primary = selection::normalize(&mut self.sels, self.primary);
+        if let Some(w) = &mut self.wrap {
+            w.refresh(&self.rope);
+        }
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
         }
@@ -712,14 +853,21 @@ impl Document {
                 let (la, lb) = (self.line_of(start), self.line_of(end));
                 self.shift_folds(&[(la, lb, insert.matches('\n').count() as isize - (lb - la) as isize)]);
             }
+            let lines_before = self.wrap.is_some().then(|| (self.line_of(start), self.line_of(end)));
             self.rope.remove(start..end);
             self.rope.insert(start, insert);
             self.map_tracked(start, end, start + insert.chars().count());
+            if let (Some(w), Some((a, b))) = (&mut self.wrap, lines_before) {
+                w.replace_lines(a, b, self.rope.char_to_line(start + insert.chars().count()));
+            }
             let edit =
                 InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + insert.len(), start_position, old_end_position, new_end_position: self.point_at_char(start + insert.chars().count()) };
             if let Some(s) = &mut self.syntax {
                 s.edit(&edit);
             }
+        }
+        if let Some(w) = &mut self.wrap {
+            w.refresh(&self.rope);
         }
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
@@ -1110,10 +1258,17 @@ impl Document {
             Move::Right if !extend && !s.is_empty() => (s.end(), None),
             Move::Left => (p.saturating_sub(if p >= 2 && self.char_at(p - 1) == Some('\n') && self.char_at(p - 2) == Some('\r') { 2 } else { 1 }), None),
             Move::Right => ((p + if self.char_at(p) == Some('\r') && self.char_at(p + 1) == Some('\n') { 2 } else { 1 }).min(len), None),
+            Move::Up if self.wrap.is_some() => self.vertical_wrapped(s, -1),
+            Move::Down if self.wrap.is_some() => self.vertical_wrapped(s, 1),
+            Move::PageUp(n) if self.wrap.is_some() => self.vertical_wrapped(s, -(n as isize)),
+            Move::PageDown(n) if self.wrap.is_some() => self.vertical_wrapped(s, n as isize),
             Move::Up => vertical(self, -1),
             Move::Down => vertical(self, 1),
             Move::PageUp(n) => vertical(self, -(n as isize)),
             Move::PageDown(n) => vertical(self, n as isize),
+            // Rangée coupée : d'abord le début (la fin) de la rangée affichée, puis de la ligne.
+            Move::Home if self.wrap.is_some() && self.row_bounds(p).0 != self.line_start(self.line_of(p)) && self.row_bounds(p).0 != p => (self.row_bounds(p).0, None),
+            Move::End if self.wrap.is_some() && self.row_bounds(p).1 != p => (self.row_bounds(p).1, None),
             Move::WordLeft => (self.word_boundary_left(p), None),
             Move::WordRight => (self.word_boundary_right(p), None),
             Move::Home => {
@@ -1199,6 +1354,36 @@ impl Document {
         self.sels.push(Selection { anchor: pos, head: pos, goal: Some(goal) });
         self.primary = self.sels.len() - 1;
         self.primary = selection::normalize(&mut self.sels, self.primary);
+    }
+
+    /// Sélection en colonne (rectangle) : de (ligne, colonne visuelle) d'ancrage jusqu'à
+    /// (ligne, colonne visuelle) de la tête, une sélection par ligne affichée. Une ligne trop
+    /// courte a son curseur en fin de ligne (pas d'espace virtuel, comme IntelliJ). La sélection
+    /// principale est celle de la ligne de la tête.
+    pub fn select_column(&mut self, anchor: (usize, usize), head: (usize, usize)) {
+        let last = self.len_lines().saturating_sub(1);
+        let (al, hl) = (anchor.0.min(last), head.0.min(last));
+        let (from, to) = (al.min(hl), al.max(hl));
+        let mut sels = Vec::with_capacity(to - from + 1);
+        let mut primary = 0;
+        for line in from..=to {
+            if self.is_hidden(line) {
+                continue;
+            }
+            let start = self.line_start(line);
+            let a = start + self.col_from_visual(line, anchor.1);
+            let h = start + self.col_from_visual(line, head.1);
+            if line == hl {
+                primary = sels.len();
+            }
+            sels.push(Selection { anchor: a, head: h, goal: Some(head.1) });
+        }
+        if sels.is_empty() {
+            return;
+        }
+        self.sels = sels;
+        self.primary = selection::normalize(&mut self.sels, primary);
+        self.history.seal();
     }
 
     fn selected_text(&self, s: Selection) -> String {
@@ -1910,7 +2095,9 @@ impl Document {
             }
             return (out, true);
         }
-        let parts: Vec<String> = self.sels.iter().filter(|s| !s.is_empty()).map(|s| self.selected_text(*s)).collect();
+        // Plusieurs sélections (en colonne…) : une ligne chacune, vides comprises, pour que le
+        // collage redonne une ligne par curseur.
+        let parts: Vec<String> = self.sels.iter().map(|s| self.selected_text(*s)).collect();
         (parts.join("\n"), false)
     }
 
@@ -2107,6 +2294,103 @@ mod tests {
 
     fn doc(text: &str) -> Document {
         Document::new(text, Language::Php)
+    }
+
+    #[test]
+    fn wrapped_rows_follow_edits_and_folds() {
+        // Ligne 1 : 19 caractères coupés en 2 rangées à 12 colonnes.
+        let mut d = Document::new("a\naaaa bbbb cccc dddd\nb\nc\n", Language::Plain);
+        assert_eq!(d.visible_vrows(), d.visible_lines());
+        d.set_wrap(Some(12));
+        assert_eq!(d.line_rows(1), 2);
+        assert_eq!(d.visible_vrows(), 6);
+        assert_eq!(d.line_to_vrow(2), 3);
+        assert_eq!(d.vrow_to_line(2), (1, 1));
+        assert_eq!(d.vrow_to_line(3), (2, 0));
+        // Une saisie qui allonge la ligne 0 n'invalide qu'elle.
+        d.set_cursor(1, false);
+        d.type_text(" xxxx yyyy zzzz");
+        assert_eq!(d.line_rows(0), 2);
+        assert_eq!(d.visible_vrows(), 7);
+        // Annuler retire les rangées.
+        d.undo();
+        assert_eq!(d.line_rows(0), 1);
+        assert_eq!(d.visible_vrows(), 6);
+        // Un repli cache les rangées de ses lignes.
+        d.folds = vec![(0, 1)];
+        assert_eq!(d.visible_vrows(), 4);
+        assert_eq!(d.line_to_vrow(2), 1);
+        assert_eq!(d.line_to_vrow(1), 0);
+        assert_eq!(d.vrow_to_line(1), (2, 0));
+        d.folds.clear();
+        d.set_wrap(None);
+        assert_eq!(d.line_rows(1), 1);
+        assert_eq!(d.vrow_to_line(2), (2, 0));
+    }
+
+    #[test]
+    fn moves_by_visual_rows_when_wrapped() {
+        let mut d = Document::new("aaaa bbbb cccc dddd\nxy\n", Language::Plain);
+        d.set_wrap(Some(12));
+        // Colonne 2 de la rangée 0 → rangée 1 (retrait 2) : colonne d'écran 2 = début de « cccc ».
+        d.set_cursor(2, false);
+        d.move_sels(Move::Down, false);
+        assert_eq!(d.primary().head, 10);
+        d.move_sels(Move::Down, false);
+        assert_eq!(d.line_col(d.primary().head).0, 1);
+        d.move_sels(Move::Up, false);
+        d.move_sels(Move::Up, false);
+        assert_eq!(d.primary().head, 2);
+        // Fin : d'abord la fin de la rangée affichée (avant la coupure), puis de la ligne.
+        d.move_sels(Move::End, false);
+        assert_eq!(d.primary().head, 9);
+        d.move_sels(Move::End, false);
+        assert_eq!(d.primary().head, 19);
+        d.set_cursor(13, false);
+        d.move_sels(Move::Home, false);
+        assert_eq!(d.primary().head, 10);
+        d.move_sels(Move::Home, false);
+        assert_eq!(d.primary().head, 0);
+        d.set_cursor(13, false);
+        d.move_sels(Move::End, false);
+        assert_eq!(d.primary().head, 19);
+        // Sans retour à la ligne : par lignes, comme avant.
+        d.set_wrap(None);
+        d.set_cursor(2, false);
+        d.move_sels(Move::Down, false);
+        assert_eq!(d.line_col(d.primary().head), (1, 2));
+    }
+
+    #[test]
+    fn column_selection_clamps_short_lines() {
+        let mut d = doc("abcdef\nab\n\tcdef\nabcdef");
+        // Colonnes visuelles 1 à 4 sur les lignes 0 à 3.
+        d.select_column((0, 1), (3, 4));
+        assert_eq!(d.sels.len(), 4);
+        let texts: Vec<String> = d.sels.iter().map(|s| d.rope.slice(s.range()).to_string()).collect();
+        // Ligne courte : de la colonne 1 à sa fin ; la tabulation (colonnes 0 à 3) est prise.
+        assert_eq!(texts, vec!["bcd", "b", "\t", "bcd"]);
+        assert_eq!(d.line_of(d.primary().head), 3);
+        // Copier donne une ligne par sélection ; coller la redistribue.
+        let (copied, whole) = d.copy();
+        assert!(!whole);
+        assert_eq!(copied, "bcd\nb\n\t\nbcd");
+        d.type_text("X");
+        assert_eq!(d.rope.to_string(), "aXef\naX\nXcdef\naXef");
+        d.undo();
+        d.select_column((0, 1), (3, 4));
+        d.paste("1\n2\n3\n4\n");
+        assert_eq!(d.rope.to_string(), "a1ef\na2\n3cdef\na4ef");
+        // Tout au-delà des lignes courtes : un curseur en fin de chacune.
+        let mut d = doc("abcdef\nab\nabcdef");
+        d.select_column((0, 4), (2, 4));
+        assert_eq!(d.sels.iter().map(|s| s.head).collect::<Vec<_>>(), vec![4, 9, 14]);
+        d.backspace(false);
+        assert_eq!(d.rope.to_string(), "abcef\na\nabcef");
+        // Vers le haut : la principale reste sur la ligne de la tête.
+        let mut d = doc("abc\nabc\nabc");
+        d.select_column((2, 0), (0, 2));
+        assert_eq!(d.line_of(d.primary().head), 0);
     }
 
     #[test]
