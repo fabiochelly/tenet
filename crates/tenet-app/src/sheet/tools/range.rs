@@ -5,6 +5,7 @@
 
 use super::edit_kit as form;
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::tr;
 use crate::sheet::grid::{fmt_int, Action, Cell};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
@@ -43,25 +44,25 @@ fn number(t: &Tab, id: tenet_grid_engine::RowId) -> String {
 
 /// Ctrl+B: row `row` becomes the start row; on the start row already, the mark goes.
 pub fn toggle_mark(t: &mut Tab, row: usize) -> Result<String, String> {
-    if row >= t.shown() { return Err("No row there to mark.".into()); }
+    if row >= t.shown() { return Err(crate::i18n::t("Aucune ligne à marquer ici.").into()); }
     let id = t.shown_id(row);
     if t.grid.mark == Some(id) {
         t.grid.mark = None;
-        return Ok("Start row removed.".into());
+        return Ok(crate::i18n::t("Ligne de départ retirée.").into());
     }
     t.grid.mark = Some(id);
-    Ok(format!("Start row: {}. Move to the last row (arrows, Ctrl+F, Ctrl+G), then Ctrl+Shift+B selects the range; Ctrl+Shift+Delete deletes it.", number(t, id)))
+    Ok(tr!("Ligne de départ : {}. Allez à la dernière ligne (flèches, Ctrl-F, Ctrl-G), puis Ctrl-Maj-B sélectionne la plage ; Ctrl-Maj-Suppr la supprime.", number(t, id)))
 }
 
 /// Where the start row is shown, or why it is not.
 fn mark_pos(t: &mut Tab) -> Result<usize, String> {
-    let Some(id) = t.grid.mark else { return Err("No start row: Ctrl+B on the first row of the range.".into()) };
+    let Some(id) = t.grid.mark else { return Err(crate::i18n::t("Pas de ligne de départ : Ctrl-B sur la première ligne de la plage.").into()) };
     match t.position_of(id) {
         Some(p) => Ok(p),
-        None if t.narrowed() => Err(format!("The start row ({}) is hidden by the filters.", number(t, id))),
+        None if t.narrowed() => Err(tr!("La ligne de départ ({}) est masquée par les filtres.", number(t, id))),
         None => {
             t.grid.mark = None;
-            Err("The start row was deleted: mark another with Ctrl+B.".into())
+            Err(crate::i18n::t("La ligne de départ a été supprimée : marquez-en une autre avec Ctrl-B.").into())
         }
     }
 }
@@ -74,8 +75,12 @@ pub fn select_to_mark(t: &mut Tab, row: usize) -> Result<String, String> {
     t.grid.anchor = Some(Cell { row: from, col: 0 });
     t.grid.cursor = Some(Cell { row, col: ncols.saturating_sub(1) });
     let n = from.abs_diff(row) + 1;
-    let hidden = if t.filtered() { " (in the order shown: the rows the filters hide stay)" } else { "" };
-    Ok(format!("{} row{} selected{hidden}.", fmt_int(n), if n == 1 { "" } else { "s" }))
+    Ok(match (n == 1, t.filtered()) {
+        (true, false) => tr!("{} ligne sélectionnée.", fmt_int(n)),
+        (false, false) => tr!("{} lignes sélectionnées.", fmt_int(n)),
+        (true, true) => tr!("{} ligne sélectionnée (dans l'ordre affiché : les lignes que les filtres masquent restent).", fmt_int(n)),
+        (false, true) => tr!("{} lignes sélectionnées (dans l'ordre affiché : les lignes que les filtres masquent restent).", fmt_int(n)),
+    })
 }
 
 /// The start row scrolled into view, the cursor left where it is.
@@ -88,7 +93,7 @@ pub fn show_mark(t: &mut Tab) -> Result<(), String> {
 
 /// The selected rows, whole, deleted (several: asked first; Ctrl+Z brings them back).
 pub fn delete_selected(cx: &mut Cx) {
-    let Some((r, _)) = cx.tab.grid.range() else { return cx.toast("Select the rows to delete first.") };
+    let Some((r, _)) = cx.tab.grid.range() else { return cx.toast(crate::i18n::t("Sélectionnez d'abord les lignes à supprimer.")) };
     let n = cx.tab.shown();
     let ids: Vec<_> = r.filter(|&p| p < n).map(|p| cx.tab.shown_id(p)).collect();
     if !ids.is_empty() { cx.out.push(Cmd::Act(Action::DeleteRows(ids))); }
@@ -98,7 +103,7 @@ pub fn delete_selected(cx: &mut Cx) {
 /// from it to the cursor.
 pub fn status(t: &Tab) -> Option<String> {
     let id = t.grid.mark?;
-    let mut s = format!("Start row {}", number(t, id));
+    let mut s = tr!("Ligne de départ {}", number(t, id));
     // Found once per view and version (a filtered view of millions is looked through).
     let key = (id, t.view.as_ref().map_or(0, |v| std::sync::Arc::as_ptr(v) as usize), t.table.as_ref().map_or(0, |t| t.version()), t.shown());
     let pos = match t.grid.mark_at.get() {
@@ -106,9 +111,9 @@ pub fn status(t: &Tab) -> Option<String> {
         _ => { let p = t.position_of(id); t.grid.mark_at.set(Some((key, p))); p }
     };
     match pos {
-        None => s.push_str(" (hidden)"),
+        None => s.push_str(&format!(" ({})", crate::i18n::t("masquée"))),
         Some(p) => if let Some(c) = t.grid.cursor.filter(|c| c.row != p) {
-            s.push_str(&format!(" · {} rows to here", fmt_int(p.abs_diff(c.row) + 1)));
+            s.push_str(&format!(" · {}", tr!("{} lignes jusqu'ici", fmt_int(p.abs_diff(c.row) + 1))));
         },
     }
     Some(s)
@@ -153,7 +158,7 @@ impl Tool for SelectBlock {
         let Some(r) = job.poll() else {
             if job.elapsed() > Duration::from_millis(300) {
                 cx.ctx.request_repaint_after(Duration::from_millis(100));
-                if form::message(cx.ctx, cx.p, cx.m, "select-block", "Finding the block…", "Cancel", None, false).is_some() {
+                if form::message(cx.ctx, cx.p, cx.m, "select-block", crate::i18n::t("Recherche du bloc…"), crate::i18n::t("Interrompre"), None, false).is_some() {
                     job.cancel();
                     return false;
                 }
@@ -162,11 +167,11 @@ impl Tool for SelectBlock {
         };
         let t = &mut *cx.tab;
         if view_key(t) != self.key {
-            cx.toast("The rows changed meanwhile: try again.");
+            cx.toast(crate::i18n::t("Les lignes ont changé entre-temps : réessayez."));
             return false;
         }
         match r {
-            None => cx.toast("A blank line: put the cursor on a line of the block."),
+            None => cx.toast(crate::i18n::t("Une ligne vide : placez le curseur sur une ligne du bloc.")),
             Some((start, end)) => {
                 let ncols = t.st().map_or(1, |st| st.ncols);
                 t.grid.anchor = Some(Cell { row: start, col: 0 });
@@ -175,7 +180,7 @@ impl Tool for SelectBlock {
                 t.grid.set_top(start.saturating_sub(2));
                 let n = end - start + 1;
                 let (first, last) = (number(t, t.shown_id(start)), number(t, t.shown_id(end)));
-                cx.toast(format!("Lines {first} to {last} selected ({} line{}). Ctrl+Shift+Delete deletes them.", fmt_int(n), if n == 1 { "" } else { "s" }));
+                cx.toast(if n == 1 { tr!("Lignes {} à {} sélectionnées ({} ligne). Ctrl-Maj-Suppr les supprime.", first, last, fmt_int(n)) } else { tr!("Lignes {} à {} sélectionnées ({} lignes). Ctrl-Maj-Suppr les supprime.", first, last, fmt_int(n)) });
             }
         }
         false
@@ -191,16 +196,16 @@ pub fn menu_items(ui: &mut eframe::egui::Ui, t: &mut Tab, pos: usize, p: &crate:
     let id = t.shown_id(pos);
     sep(ui, p);
     let on = t.grid.mark == Some(id);
-    if Item::new(if on { "Remove the start row" } else { "Mark as the start row" }).icon(Icon::Goto).keys("Ctrl+B").show(ui, p).clicked() {
+    if Item::new(if on { crate::i18n::t("Retirer la ligne de départ") } else { crate::i18n::t("Marquer comme ligne de départ") }).icon(Icon::Goto).keys("Ctrl+B").show(ui, p).clicked() {
         t.grid.notice = Some(toggle_mark(t, pos).unwrap_or_else(|e| e));
         ui.close();
     }
     if t.grid.mark.is_some() && !on {
-        if Item::new("Select from the start row to here").icon(Icon::Rows).keys("Ctrl+Shift+B").show(ui, p).clicked() {
+        if Item::new(crate::i18n::t("Sélectionner de la ligne de départ jusqu'ici")).icon(Icon::Rows).keys("Ctrl+Shift+B").show(ui, p).clicked() {
             t.grid.notice = Some(select_to_mark(t, pos).unwrap_or_else(|e| e));
             ui.close();
         }
-        if Item::new("Delete from the start row to here").icon(Icon::Trash).danger().show(ui, p).clicked() {
+        if Item::new(crate::i18n::t("Supprimer de la ligne de départ jusqu'ici")).icon(Icon::Trash).danger().show(ui, p).clicked() {
             match select_to_mark(t, pos) {
                 Ok(_) => if let Some((r, _)) = t.grid.range() { actions.push(Action::DeleteRows(r.map(|q| t.shown_id(q)).collect())) },
                 Err(e) => t.grid.notice = Some(e),
@@ -208,7 +213,7 @@ pub fn menu_items(ui: &mut eframe::egui::Ui, t: &mut Tab, pos: usize, p: &crate:
             ui.close();
         }
     }
-    if Item::new("Select block").icon(Icon::Rows).keys("Ctrl+Shift+A").show(ui, p).clicked() {
+    if Item::new(crate::i18n::t("Sélectionner le bloc")).icon(Icon::Rows).keys("Ctrl+Shift+A").show(ui, p).clicked() {
         actions.push(Action::Tool(Box::new(SelectBlock::at(pos))));
         ui.close();
     }

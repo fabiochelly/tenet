@@ -5,6 +5,7 @@
 //! (item spacing 0): each part adds the CSS margins it has.
 
 use super::Cx;
+use crate::i18n::t;
 use crate::sheet::grid::semibold;
 use crate::sheet::theme::{alpha, Palette};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
@@ -21,11 +22,6 @@ pub fn medium(size: f32) -> FontId {
 /// Numbers as the app shows them: `1 000 000`.
 pub fn n(k: usize) -> String {
     crate::sheet::grid::fmt_int(k)
-}
-
-/// `3 rows`, `1 row`.
-pub fn plural(k: usize, w: &str) -> String {
-    format!("{} {w}{}", n(k), if k == 1 { "" } else { "s" })
 }
 
 // --- Rich text: a stat line's bold numbers and warnings --------------------
@@ -234,7 +230,7 @@ impl Alert {
 
     /// True once dismissed.
     pub fn show(&self, cx: &mut Cx, id: &str) -> bool {
-        ask(cx, id, &Ask { main: &self.main, sub: &self.sub, choices: &[], cancel: None, ok: "OK", danger: false }).is_some()
+        ask(cx, id, &Ask { main: &self.main, sub: &self.sub, choices: &[], cancel: None, ok: t("OK"), danger: false }).is_some()
     }
 }
 
@@ -453,7 +449,7 @@ impl PvCell {
 }
 
 pub fn value_part(v: &str, sty: Sty, max: usize) -> (String, Sty) {
-    if v.is_empty() { return ("empty".into(), Sty::Empty); }
+    if v.is_empty() { return (t("vide").into(), Sty::Empty); }
     let one: String = v.chars().map(|c| if c == '\n' || c == '\r' { '↵' } else { c }).collect();
     if one.chars().count() > max { (one.chars().take(max).collect::<String>() + "…", sty) } else { (one, sty) }
 }
@@ -627,7 +623,7 @@ pub fn pick_save(ctx: &egui::Context, name: &str, dir: Option<std::path::PathBuf
 /// The system's dialog to pick files to open.
 pub fn pick_files(ctx: &egui::Context, dir: Option<std::path::PathBuf>) -> crate::sheet::job::Job<Vec<std::path::PathBuf>> {
     crate::sheet::job::Job::spawn(ctx, move |_, _| {
-        let mut d = rfd::FileDialog::new().add_filter("CSV and text", &["csv", "tsv", "txt", "tab", "psv", "dat", "log", "z64"]).add_filter("All files", &["*"]);
+        let mut d = rfd::FileDialog::new().add_filter(t("CSV et texte"), &["csv", "tsv", "txt", "tab", "psv", "dat", "log", "z64"]).add_filter(t("Tous les fichiers"), &["*"]);
         if let Some(dir) = dir { d = d.set_directory(dir); }
         d.pick_files().unwrap_or_default()
     })

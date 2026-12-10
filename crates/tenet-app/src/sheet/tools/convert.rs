@@ -5,6 +5,7 @@
 
 use super::edit_kit::{self as form, Btn, Live, Snap, Td, Th};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
 use tenet_grid_engine::edit::convert_values::{self as cv, convert_done, convert_note, Convert, Converter, DateOut, NumOut, PhoneOut};
@@ -16,11 +17,11 @@ pub fn commands() -> Vec<Command> {
     vec![Command { name: "Convert formats…", group: "Columns", keys: None, enabled: has_table, run: |cx| cx.out.push(Cmd::Tool(Box::new(ConvertTool::new(cx.tab, None)))) }]
 }
 
-const DORDER: [&str; 2] = ["day first — 15/06/2024", "month first — 06/15/2024"];
+const DORDER: [&str; 2] = ["jour d'abord — 15/06/2024", "mois d'abord — 06/15/2024"];
 const DOUT: [(&str, DateOut); 5] = [("2024-06-15 (ISO)", DateOut::Iso), ("15/06/2024", DateOut::Dmy), ("06/15/2024", DateOut::Mdy), ("15.06.2024", DateOut::DmyDot), ("15-06-2024", DateOut::DmyDash)];
-const NDEC: [&str; 2] = ["comma — 1 234,50", "point — 1,234.50"];
+const NDEC: [&str; 2] = ["virgule — 1 234,50", "point — 1,234.50"];
 const NOUT: [(&str, NumOut); 4] = [("1234.5", NumOut::Point), ("1234,5", NumOut::Comma), ("1 234,5", NumOut::Fr), ("1,234.5", NumOut::En)];
-const NFIX: [&str; 6] = ["as they are", "0", "1", "2", "3", "4"];
+const NFIX: [&str; 6] = ["telles quelles", "0", "1", "2", "3", "4"];
 const POUT: [(&str, PhoneOut); 3] = [("+33612345678 (E.164)", PhoneOut::E164), ("+33 6 12 34 56 78", PhoneOut::Intl), ("06 12 34 56 78", PhoneOut::Nat)];
 
 pub struct ConvertTool {
@@ -124,8 +125,8 @@ impl Tool for ConvertTool {
             self.unrec = None;
             if let Some(ids) = r {
                 let n = ids.len();
-                cx.tab.restrict_to(format!("\"{title}\" not recognised"), ids, cx.ctx);
-                cx.toast(format!("{} rows whose \"{title}\" was not recognised — clear the chip to see every row.", form::n(n)));
+                cx.tab.restrict_to(tr!("« {} » non reconnu", title), ids, cx.ctx);
+                cx.toast(tr!("{} lignes dont « {} » n'a pas été reconnu — retirez la pastille pour revoir toutes les lignes.", form::n(n), title));
             }
             return false;
         }
@@ -134,62 +135,62 @@ impl Tool for ConvertTool {
         let fresh = self.scan.fresh(&key).is_some();
         let (mut go, mut cancel, mut show_bad) = (false, false, false);
         let mut col = self.col;
-        let open = form::modal(cx.ctx, p, m, "convert", 560.0, "Convert formats", |ui| {
-            form::label(ui, p, "Column", 0.0);
+        let open = form::modal(cx.ctx, p, m, "convert", 560.0, t("Convertir les formats"), |ui| {
+            form::label(ui, p, t("Colonne"), 0.0);
             form::select(ui, p, m, Id::unique("cv-col"), &mut col, &heads, f32::INFINITY);
-            form::label(ui, p, "Its values are", 12.0);
+            form::label(ui, p, t("Ses valeurs sont"), 12.0);
             form::opts(ui, 0.0, |ui| {
-                for (k, t) in ["Dates", "Numbers", "Phone numbers"].iter().enumerate() {
-                    if form::radio(ui, p, self.kind == k, t) {
+                for (k, l) in [t("Dates"), t("Nombres"), t("Numéros de téléphone")].iter().enumerate() {
+                    if form::radio(ui, p, self.kind == k, l) {
                         self.kind = k;
                     }
                 }
             });
             ui.add_space(12.0);
-            let labels: &[&str] = match self.kind { 0 => &["Read as", "Write as"], 1 => &["Decimal separator", "Write as", "Decimals"], _ => &["Country code", "Write as"] };
+            let labels: Vec<&str> = match self.kind { 0 => vec![t("Lire comme"), t("Écrire comme")], 1 => vec![t("Séparateur décimal"), t("Écrire comme"), t("Décimales")], _ => vec![t("Indicatif du pays"), t("Écrire comme")] };
             let lw = labels.iter().map(|l| ui.painter().layout_no_wrap(l.to_string(), form::ui_font(13.0), p.txt_hi).size().x).fold(0.0, f32::max).ceil();
-            let opts = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let opts = |a: &[&'static str]| a.iter().map(|&s| t(s).to_string()).collect::<Vec<_>>();
             match self.kind {
                 0 => {
-                    grid_row(ui, p, lw, "Read as", |ui| { form::select(ui, p, m, Id::unique("cv-dorder"), &mut self.dorder, &opts(&DORDER), f32::INFINITY); });
+                    grid_row(ui, p, lw, t("Lire comme"), |ui| { form::select(ui, p, m, Id::unique("cv-dorder"), &mut self.dorder, &opts(&DORDER), f32::INFINITY); });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.add_space(lw + 12.0);
                         ui.label(eframe::egui::RichText::new(&self.dnote).font(form::ui_font(12.0)).color(p.txt_mut));
                     });
                     ui.add_space(8.0);
-                    grid_row(ui, p, lw, "Write as", |ui| { form::select(ui, p, m, Id::unique("cv-dout"), &mut self.dout, &DOUT.map(|x| x.0.to_string()), f32::INFINITY); });
+                    grid_row(ui, p, lw, t("Écrire comme"), |ui| { form::select(ui, p, m, Id::unique("cv-dout"), &mut self.dout, &DOUT.map(|x| x.0.to_string()), f32::INFINITY); });
                 }
                 1 => {
-                    grid_row(ui, p, lw, "Decimal separator", |ui| { form::select(ui, p, m, Id::unique("cv-ndec"), &mut self.ndec, &opts(&NDEC), f32::INFINITY); });
+                    grid_row(ui, p, lw, t("Séparateur décimal"), |ui| { form::select(ui, p, m, Id::unique("cv-ndec"), &mut self.ndec, &opts(&NDEC), f32::INFINITY); });
                     ui.add_space(8.0);
-                    grid_row(ui, p, lw, "Write as", |ui| { form::select(ui, p, m, Id::unique("cv-nout"), &mut self.nout, &NOUT.map(|x| x.0.to_string()), f32::INFINITY); });
+                    grid_row(ui, p, lw, t("Écrire comme"), |ui| { form::select(ui, p, m, Id::unique("cv-nout"), &mut self.nout, &NOUT.map(|x| x.0.to_string()), f32::INFINITY); });
                     ui.add_space(8.0);
-                    grid_row(ui, p, lw, "Decimals", |ui| { form::select(ui, p, m, Id::unique("cv-nfix"), &mut self.nfix, &opts(&NFIX), f32::INFINITY); });
+                    grid_row(ui, p, lw, t("Décimales"), |ui| { form::select(ui, p, m, Id::unique("cv-nfix"), &mut self.nfix, &opts(&NFIX), f32::INFINITY); });
                 }
                 _ => {
-                    grid_row(ui, p, lw, "Country code", |ui| { form::field(ui, p, Id::unique("cv-cc"), &mut self.cc, "", f32::INFINITY, false).on_hover_text("For numbers starting with 0"); });
+                    grid_row(ui, p, lw, t("Indicatif du pays"), |ui| { form::field(ui, p, Id::unique("cv-cc"), &mut self.cc, "", f32::INFINITY, false).on_hover_text(t("Pour les numéros commençant par 0")); });
                     ui.add_space(8.0);
-                    grid_row(ui, p, lw, "Write as", |ui| { form::select(ui, p, m, Id::unique("cv-pout"), &mut self.pout, &POUT.map(|x| x.0.to_string()), f32::INFINITY); });
+                    grid_row(ui, p, lw, t("Écrire comme"), |ui| { form::select(ui, p, m, Id::unique("cv-pout"), &mut self.pout, &POUT.map(|x| x.0.to_string()), f32::INFINITY); });
                 }
             }
             ui.add_space(10.0);
             let s = self.scan.val.as_ref();
-            form::stat(ui, p, &s.map_or_else(|| "Counting…".into(), |s| convert_note(s, shown, filtered)), p.txt_hi);
+            form::stat(ui, p, &s.map_or_else(|| t("Décompte…").into(), |s| convert_note(s, shown, filtered)), p.txt_hi);
             let rows: Vec<Vec<Td>> = match s {
                 Some(s) if s.changed > 0 => s.examples.iter().map(|e| vec![Td::Src(e.old.clone()), Td::Text(e.new.clone())]).collect(),
                 _ => vec![vec![Td::Empty(cv::NOTHING_TO_CONVERT.into())]],
             };
-            let head = if s.is_some_and(|s| s.changed > 0) { vec![Th::Text(title.clone()), Th::New("converted".into())] } else { vec![] };
+            let head = if s.is_some_and(|s| s.changed > 0) { vec![Th::Text(title.clone()), Th::New(t("converti").into())] } else { vec![] };
             form::table(ui, p, Id::unique("cv-pv"), &head, &rows, &mut []);
             ui.add_space(16.0);
             let busy = self.apply.is_some() || self.unrec.is_some();
             form::actions(ui, |ui| {
-                go = form::button(ui, p, Btn::Prim, "Convert", fresh && s.is_some_and(|s| s.changed > 0) && !busy).clicked();
+                go = form::button(ui, p, Btn::Prim, t("Convertir"), fresh && s.is_some_and(|s| s.changed > 0) && !busy).clicked();
                 if s.is_some_and(|s| s.bad > 0) {
-                    show_bad = form::button(ui, p, Btn::Outline, "Show unrecognised", fresh && !busy).clicked();
+                    show_bad = form::button(ui, p, Btn::Outline, t("Afficher les valeurs non reconnues"), fresh && !busy).clicked();
                 }
-                cancel = form::button(ui, p, Btn::Outline, "Cancel", true).clicked();
+                cancel = form::button(ui, p, Btn::Outline, t("Ne rien changer"), true).clicked();
             });
         });
         self.col = col;

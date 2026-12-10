@@ -338,8 +338,3 @@ pub fn boxed<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn n(x: usize) -> String {
     crate::sheet::grid::fmt_int(x)
 }
-
-/// "1 row" / "3 rows".
-pub fn plural(x: usize, one: &str, many: &str) -> String {
-    format!("{} {}", n(x), if x == 1 { one } else { many })
-}

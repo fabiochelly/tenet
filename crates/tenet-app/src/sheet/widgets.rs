@@ -8,6 +8,7 @@
 //! animation (which asks for frames until it settles) or a pop-in timed from
 //! the moment its area appeared. An idle window draws nothing.
 
+use crate::i18n::t;
 use crate::sheet::grid::semibold;
 use crate::sheet::icons::{self, Icon};
 use crate::sheet::theme::{alpha, Palette};
@@ -365,7 +366,7 @@ pub fn enc_list(ui: &mut Ui, p: &Palette, current: Option<tenet_grid_engine::Enc
     let mut q = if fresh { String::new() } else { ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default() };
     ui.add_space(2.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let field = text_field(ui, p, id.with("field"), r, &mut q, "Search: 1251, japanese, polish…", FontId::proportional(12.5), 8.0, false);
+    let field = text_field(ui, p, id.with("field"), r, &mut q, t("Chercher : 1251, japanese, polish…"), FontId::proportional(12.5), 8.0, false);
     if fresh { field.request_focus(); }
     ui.data_mut(|d| d.insert_temp(id, q.clone()));
     ui.add_space(4.0);
@@ -385,7 +386,7 @@ pub fn enc_list(ui: &mut Ui, p: &Palette, current: Option<tenet_grid_engine::Enc
                 if it.clicked() { pick = Some(e); }
             }
         }
-        if shown == 0 { ui.label(egui::RichText::new("No encoding found").color(p.txt_mut).size(12.0)); }
+        if shown == 0 { ui.label(egui::RichText::new(t("Aucun encodage trouvé")).color(p.txt_mut).size(12.0)); }
     });
     pick
 }

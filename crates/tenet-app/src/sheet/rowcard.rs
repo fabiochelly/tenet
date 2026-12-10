@@ -5,6 +5,7 @@
 //! what it replaces. The card follows the cursor; a field left (Enter, Tab, a click
 //! elsewhere) writes its cell as an inline edit, one undo step.
 
+use crate::i18n::{t, tr};
 use crate::sheet::grid::{self, mono_bold, semibold, Action, Cell};
 use crate::sheet::icons::{self, Icon};
 use crate::sheet::tab::Tab;
@@ -156,19 +157,22 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
     // ---- head: the title, then ▲ ▼, Copy, Raw, Why?, ×
     let (hr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
     let mut x = hr.max.x;
+    // The words' buttons as wide as their word in the interface's language.
+    let word_w = |s: &str, min: f32| (ui.painter().layout_no_wrap(s.to_string(), widgets::medium(12.0), Color32::WHITE).size().x + 16.0).max(min);
+    let (why_w, raw_w) = (word_w(t("Pourquoi ?"), 46.0), word_w(t("Brut"), 42.0));
     let mut place = |bw: f32, gap: f32| { let r = Rect::from_min_max(pos2(x - bw, hr.min.y + 1.0), pos2(x, hr.max.y - 1.0)); x -= bw + gap; r };
     let base_row = id.is_some_and(|i| (i as usize) < st.base.n);
     let close_r = place(24.0, 8.0);
-    let why_r = place(46.0, 5.0);
-    let raw_r = place(42.0, 10.0);
+    let why_r = place(why_w, 5.0);
+    let raw_r = place(raw_w, 10.0);
     let copy_r = place(28.0, 5.0);
     let next_r = place(28.0, 4.0);
     let prev_r = place(28.0, 0.0);
-    if icon_btn(ui, p, close_r, "rc-close", Icon::Cross, false, true, "Close (Ctrl+I)").clicked() { card.open = false; }
-    if text_btn(ui, p, why_r, "rc-why", "Why?", false, base_row, "Why does this row look wrong? Its bytes, examined").clicked() {
+    if icon_btn(ui, p, close_r, "rc-close", Icon::Cross, false, true, t("Fermer (Ctrl+I)")).clicked() { card.open = false; }
+    if text_btn(ui, p, why_r, "rc-why", t("Pourquoi ?"), false, base_row, t("Pourquoi cette ligne semble-t-elle fausse ? Ses octets, examinés")).clicked() {
         if let Some(i) = id { actions.push(Action::Diagnose(i)); }
     }
-    if text_btn(ui, p, raw_r, "rc-raw", "Raw", card.raw, cur.is_some(), "The record as written in the file, delimiters, quotes and invisible characters shown").clicked() { card.raw = !card.raw; }
+    if text_btn(ui, p, raw_r, "rc-raw", t("Brut"), card.raw, cur.is_some(), t("L'enregistrement tel qu'écrit dans le fichier, séparateurs, guillemets et caractères invisibles montrés")).clicked() { card.raw = !card.raw; }
     let heads = st.headers();
     let n = heads.len();
     let mut vals = Vec::new();
@@ -177,17 +181,17 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
     if let Some((wid, wc, v)) = &written {
         if id == Some(*wid) && *wc < n { vals[*wc] = v.clone(); }
     }
-    if icon_btn(ui, p, copy_r, "rc-copy", Icon::Copy, false, cur.is_some(), "Copy the row: one \"name: value\" line per field").clicked() {
+    if icon_btn(ui, p, copy_r, "rc-copy", Icon::Copy, false, cur.is_some(), t("Copier la ligne : une ligne « nom : valeur » par champ")).clicked() {
         let text: Vec<String> = (0..n).map(|c| format!("{}: {}", heads[c], vals[c])).collect();
         ctx.copy_text(text.join("\n"));
-        out.push(Cmd::Toast(format!("Row copied: {} fields", grid::fmt_int(n))));
+        out.push(Cmd::Toast(tr!("Ligne copiée : {} champs", grid::fmt_int(n))));
     }
-    if icon_btn(ui, p, next_r, "rc-next", Icon::ChevronDownBold, false, cur.is_some_and(|c| c.row + 1 < rows), "Next row (Alt+↓)").clicked() { go(tab, 1); }
-    if icon_btn(ui, p, prev_r, "rc-prev", Icon::ChevronUpBold, false, cur.is_some_and(|c| c.row > 0), "Previous row (Alt+↑)").clicked() { go(tab, -1); }
+    if icon_btn(ui, p, next_r, "rc-next", Icon::ChevronDownBold, false, cur.is_some_and(|c| c.row + 1 < rows), t("Ligne suivante (Alt+↓)")).clicked() { go(tab, 1); }
+    if icon_btn(ui, p, prev_r, "rc-prev", Icon::ChevronUpBold, false, cur.is_some_and(|c| c.row > 0), t("Ligne précédente (Alt+↑)")).clicked() { go(tab, -1); }
     let title = match (cur, id) {
-        (Some(_), Some(i)) if (i as usize) < st.base.n => format!("Row {}", grid::fmt_int((i as usize + 1).saturating_sub(st.header as usize))),
-        (Some(_), Some(_)) => "New row".to_string(),
-        _ => "Row card".to_string(),
+        (Some(_), Some(i)) if (i as usize) < st.base.n => tr!("Ligne {}", grid::fmt_int((i as usize + 1).saturating_sub(st.header as usize))),
+        (Some(_), Some(_)) => t("Nouvelle ligne").to_string(),
+        _ => t("Fiche de la ligne").to_string(),
     };
     let tg = ui.painter().layout(title, semibold(14.5), p.txt_hi, f32::INFINITY);
     let tg = if tg.size().x > x - hr.min.x - 6.0 {
@@ -212,21 +216,22 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
     let dim = TextFormat { font_id: f.clone(), color: p.txt_dim, ..Default::default() };
     let warn = TextFormat { font_id: f.clone(), color: p.warn, ..Default::default() };
     let sep = |job: &mut LayoutJob| job.append("  ·  ", 0.0, TextFormat { font_id: f.clone(), color: p.txt_faint, ..Default::default() });
-    sub.append(&format!("{} of {} shown", grid::fmt_int(c.row + 1), grid::fmt_int(rows)), 0.0, dim.clone());
+    sub.append(&tr!("{} sur {} affichées", grid::fmt_int(c.row + 1), grid::fmt_int(rows)), 0.0, dim.clone());
     sep(&mut sub);
     if base_row {
-        let what = if st.base.dialect.lines { "line" } else { "record" };
-        sub.append(&format!("{what} {} in the file", grid::fmt_int(id as usize + 1)), 0.0, dim.clone());
+        let at = grid::fmt_int(id as usize + 1);
+        let what = if st.base.dialect.lines { tr!("ligne {} du fichier", at) } else { tr!("enregistrement {} du fichier", at) };
+        sub.append(&what, 0.0, dim.clone());
     } else {
-        sub.append("new row, not in the file yet", 0.0, warn.clone());
+        sub.append(t("nouvelle ligne, pas encore dans le fichier"), 0.0, warn.clone());
     }
     if let Some(k) = fields_in_file.filter(|&k| k != n) {
         sep(&mut sub);
-        sub.append(&format!("{} fields for {} columns", grid::fmt_int(k), grid::fmt_int(n)), 0.0, warn.clone());
+        sub.append(&tr!("{} champs pour {} colonnes", grid::fmt_int(k), grid::fmt_int(n)), 0.0, warn.clone());
     }
     if edited {
         sep(&mut sub);
-        sub.append("edited", 0.0, TextFormat { font_id: f.clone(), color: p.accent_2, ..Default::default() });
+        sub.append(t("modifiée"), 0.0, TextFormat { font_id: f.clone(), color: p.accent_2, ..Default::default() });
     }
     // Problems in the line's bytes: counted here, explained by "Why?" (as the web's link).
     let version = tab.table.as_ref().map_or(0, |t| t.version());
@@ -240,7 +245,7 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
     };
     if probs > 0 {
         sep(&mut sub);
-        sub.append(&format!("{} problem{} — why?", grid::fmt_int(probs), if probs > 1 { "s" } else { "" }), 0.0, TextFormat { underline: Stroke::new(1.0, alpha(p.warn, 0.5)), ..warn.clone() });
+        sub.append(&if probs > 1 { tr!("{} problèmes — pourquoi ?", grid::fmt_int(probs)) } else { tr!("{} problème — pourquoi ?", grid::fmt_int(probs)) }, 0.0, TextFormat { underline: Stroke::new(1.0, alpha(p.warn, 0.5)), ..warn.clone() });
     }
     sub.wrap.max_width = w;
     ui.add_space(4.0);
@@ -275,21 +280,21 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
     let (row_r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
     let eye_r = Rect::from_min_max(pos2(row_r.max.x - 30.0, row_r.min.y), row_r.max);
     let sr = Rect::from_min_max(row_r.min, pos2(eye_r.min.x - 6.0, row_r.max.y));
-    let tip = if card.skip_empty { "Show the empty fields again".to_string() } else { format!("Hide the empty fields ({})", grid::fmt_int(empties)) };
+    let tip = if card.skip_empty { t("Réafficher les champs vides").to_string() } else { tr!("Masquer les champs vides ({})", grid::fmt_int(empties)) };
     if icon_btn(ui, p, eye_r, "rc-empty", if card.skip_empty { Icon::EyeOff } else { Icon::Eye }, card.skip_empty, true, &tip).clicked() { card.skip_empty = !card.skip_empty; }
     let sid = Id::unique("row-card-search");
     let sfocus = ctx.memory(|mem| mem.has_focus(sid));
     widgets::field_frame(ui, p, sid, sr, sfocus, false, 6.0);
     icons::paint(ui.painter(), Icon::Magnifier, Rect::from_center_size(pos2(sr.min.x + 15.0, sr.center().y), vec2(14.0, 14.0)), p.txt_dim);
     let filtered = !q.is_empty() || card.skip_empty;
-    let count = filtered.then(|| ui.painter().layout_no_wrap(format!("{} of {}", grid::fmt_int(shown.len()), grid::fmt_int(n)), ui_font(11.5), p.txt_dim));
+    let count = filtered.then(|| ui.painter().layout_no_wrap(tr!("{} sur {}", grid::fmt_int(shown.len()), grid::fmt_int(n)), ui_font(11.5), p.txt_dim));
     let mut right = sr.max.x - 10.0;
     if !card.query.is_empty() {
         let xr = Rect::from_center_size(pos2(sr.max.x - 15.0, sr.center().y), vec2(20.0, 20.0));
         let xresp = ui.interact(xr, Id::unique("rc-search-clear"), Sense::click());
         if xresp.hovered() { ui.painter().rect_filled(xr, 4.0, p.surf_2); }
         icons::paint(ui.painter(), Icon::Cross, Rect::from_center_size(xr.center(), vec2(12.0, 12.0)), if xresp.hovered() { p.txt_hi } else { p.txt_dim });
-        if xresp.on_hover_text("Clear the search").clicked() { card.query.clear(); }
+        if xresp.on_hover_text(t("Effacer la recherche")).clicked() { card.query.clear(); }
         right = xr.min.x - 4.0;
     }
     if let Some(g) = count {
@@ -301,7 +306,7 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
         .id(sid)
         .font(ui_font(13.0))
         .text_color(p.txt_hi)
-        .hint_text(egui::RichText::new("Find a field…").font(ui_font(13.0)).color(p.txt_sub))
+        .hint_text(egui::RichText::new(t("Chercher un champ…")).font(ui_font(13.0)).color(p.txt_sub))
         .frame(egui::Frame::NONE);
     let sresp = widgets::centered_edit(ui, Rect::from_min_max(pos2(sr.min.x + 29.0, sr.min.y), pos2(right, sr.max.y)), te);
     if std::mem::take(&mut card.focus_search) { sresp.request_focus(); }
@@ -314,7 +319,7 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
     // ---- the fields, in their own scroll
     if shown.is_empty() {
         ui.add_space(14.0);
-        let msg = if q.is_empty() { "Every field of this row is empty.".to_string() } else { format!("No field matches \u{201c}{}\u{201d}.", card.query.trim()) };
+        let msg = if q.is_empty() { t("Tous les champs de cette ligne sont vides.").to_string() } else { tr!("Aucun champ ne correspond à « {} ».", card.query.trim()) };
         let g = ui.painter().layout(msg, ui_font(12.5), p.txt_dim, w);
         let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
         ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, r.min.y), g, p.txt_dim);
@@ -385,7 +390,7 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
                     .desired_width(vw - 18.0)
                     .font(FontId::monospace(12.5))
                     .text_color(vcol)
-                    .hint_text(egui::RichText::new("empty").font(ui_font(12.0)).color(alpha(p.txt_faint, 0.7)))
+                    .hint_text(egui::RichText::new(t("vide")).font(ui_font(12.0)).color(alpha(p.txt_faint, 0.7)))
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
                     .show(&mut child);
@@ -467,18 +472,18 @@ fn body(card: &mut Card, ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics, o
                     pt.hline(top.x..=top.x + fw, pt.round_to_pixel_center(top.y + fh - 0.5), Stroke::new(1.0, alpha(p.brd, 0.6)));
                 }
                 if lresp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
-                let mut tip = format!("{} · column {} · {kind_name}", heads[k], k + 1);
-                if is_hidden { tip.push_str(" · hidden in the grid"); }
-                if cell_edited { tip.push_str(" · edited"); }
+                let mut tip = tr!("{} · colonne {} · {}", heads[k], k + 1, kind_name);
+                if is_hidden { tip.push_str(" · "); tip.push_str(t("masquée dans la grille")); }
+                if cell_edited { tip.push_str(" · "); tip.push_str(t("modifiée")); }
                 let lresp = lresp.on_hover_text(tip);
                 if lresp.clicked() { show_in_grid(tab, c.row, k); }
                 egui::Popup::context_menu(&lresp).frame(crate::sheet::theme::menu_frame(p, m)).show(|ui| {
                     widgets::width(ui, 220.0);
-                    if Item::new("Show in the grid").icon(Icon::Goto).show(ui, p).clicked() { show_in_grid(tab, c.row, k); ui.close(); }
-                    if Item::new("Copy the value").icon(Icon::Copy).show(ui, p).clicked() { ctx.copy_text(vals[k].clone()); ui.close(); }
-                    if Item::new("Copy the name").icon(Icon::Copy).show(ui, p).clicked() { ctx.copy_text(heads[k].clone()); ui.close(); }
+                    if Item::new(t("Montrer dans la grille")).icon(Icon::Goto).show(ui, p).clicked() { show_in_grid(tab, c.row, k); ui.close(); }
+                    if Item::new(t("Copier la valeur")).icon(Icon::Copy).show(ui, p).clicked() { ctx.copy_text(vals[k].clone()); ui.close(); }
+                    if Item::new(t("Copier le nom")).icon(Icon::Copy).show(ui, p).clicked() { ctx.copy_text(heads[k].clone()); ui.close(); }
                     widgets::sep(ui, p);
-                    let label = if is_hidden { "Show the column" } else { "Hide the column" };
+                    let label = if is_hidden { t("Afficher la colonne") } else { t("Masquer la colonne") };
                     if Item::new(label).icon(if is_hidden { Icon::Eye } else { Icon::EyeOff }).show(ui, p).clicked() {
                         if is_hidden { tab.grid.hidden.remove(&k); } else if tab.grid.hidden.len() + 1 < n { tab.grid.hidden.insert(k); }
                         ui.close();
@@ -519,15 +524,15 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, p: &Palette, w: f32, rows: usize) {
         let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
         ui.painter().galley(pos2(r.center().x, r.min.y), g, col);
     };
-    line(ui, "No row selected", semibold(15.0), p.txt_hi);
+    line(ui, t("Aucune ligne sélectionnée"), semibold(15.0), p.txt_hi);
     ui.add_space(6.0);
-    line(ui, "Click a cell or a row number in the grid: its fields show here, one per column, to read and edit.", ui_font(12.5), p.txt_dim);
+    line(ui, t("Cliquez une cellule ou un numéro de ligne dans la grille : ses champs s'affichent ici, un par colonne, à lire et à modifier."), ui_font(12.5), p.txt_dim);
     if rows > 0 {
         ui.add_space(18.0);
         let bw = 150.0;
         let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
         let br = Rect::from_center_size(r.center(), vec2(bw, 30.0));
-        if text_btn(ui, p, br, "rc-first", "Show the first row", false, true, "").clicked() {
+        if text_btn(ui, p, br, "rc-first", t("Afficher la première ligne"), false, true, "").clicked() {
             let col = (0..tab.kinds.len().max(1)).find(|c| !tab.grid.hidden.contains(c)).unwrap_or(0);
             let to = Cell { row: 0, col };
             tab.grid.anchor = Some(to);
@@ -536,7 +541,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, p: &Palette, w: f32, rows: usize) {
         }
     }
     ui.add_space(18.0);
-    line(ui, "Alt+↑ / Alt+↓ step through the rows · Ctrl+I closes the card", ui_font(11.5), p.txt_faint);
+    line(ui, t("Alt+↑ / Alt+↓ parcourent les lignes · Ctrl+I ferme la fiche"), ui_font(11.5), p.txt_faint);
 }
 
 /// The fields in one record's text: its delimiters outside quotes, plus one.
@@ -547,22 +552,22 @@ fn count_fields(text: &str, delim: char) -> usize {
 
 fn invisible_name(cp: u32) -> Option<&'static str> {
     Some(match cp {
-        0xA0 => "no-break space",
-        0x202F => "narrow no-break space",
-        0x2007 => "figure space",
-        0x2009 => "thin space",
-        0x200B => "zero-width space",
-        0x200C => "zero-width non-joiner",
-        0x200D => "zero-width joiner",
-        0x200E => "left-to-right mark",
-        0x200F => "right-to-left mark",
-        0x202A..=0x202E => "direction formatting",
-        0x2060..=0x2064 => "invisible format character",
-        0x061C => "arabic letter mark",
-        0xFEFF => "byte order mark",
-        0xAD => "soft hyphen",
-        0x7F => "delete character",
-        c if c < 32 && c != 9 && c != 10 && c != 13 => "control character",
+        0xA0 => t("espace insécable"),
+        0x202F => t("espace fine insécable"),
+        0x2007 => t("espace tabulaire"),
+        0x2009 => t("espace fine"),
+        0x200B => t("espace sans chasse"),
+        0x200C => t("antiliant sans chasse"),
+        0x200D => t("liant sans chasse"),
+        0x200E => t("marque gauche-à-droite"),
+        0x200F => t("marque droite-à-gauche"),
+        0x202A..=0x202E => t("formatage de direction"),
+        0x2060..=0x2064 => t("caractère de formatage invisible"),
+        0x061C => t("marque de lettre arabe"),
+        0xFEFF => t("indicateur d'ordre des octets"),
+        0xAD => t("trait d'union conditionnel"),
+        0x7F => t("caractère de suppression"),
+        c if c < 32 && c != 9 && c != 10 && c != 13 => t("caractère de contrôle"),
         _ => return None,
     })
 }
@@ -575,17 +580,17 @@ fn raw_box(ui: &mut Ui, p: &Palette, st: &tenet_grid_engine::State, id: RowId, t
     frame.show(ui, |ui| {
         ui.set_width(w - 18.0);
         let Some(text) = text else {
-            ui.label(egui::RichText::new("This row was created here: it has no line in the file yet.").font(ui_font(12.0)).color(p.txt_dim));
+            ui.label(egui::RichText::new(t("Cette ligne a été créée ici : elle n'a pas encore de ligne dans le fichier.")).font(ui_font(12.0)).color(p.txt_dim));
             return;
         };
         let b = &st.base;
         let (s, e) = (b.starts.get(id as usize), b.starts.get(id as usize + 1));
         let delim = b.dialect.delim as char;
-        let mut meta = format!("bytes {}–{} ({}) · {} fields", grid::fmt_int(s), grid::fmt_int(e), grid::fmt_int(e - s), grid::fmt_int(count_fields(text, delim)));
-        if b.enc != tenet_grid_engine::enc::Enc::Utf8 { meta.push_str(&format!(" · read as {}", b.enc.label())); }
+        let mut meta = tr!("octets {}–{} ({}) · {} champs", grid::fmt_int(s), grid::fmt_int(e), grid::fmt_int(e - s), grid::fmt_int(count_fields(text, delim)));
+        if b.enc != tenet_grid_engine::enc::Enc::Utf8 { meta.push_str(" · "); meta.push_str(&tr!("lu en {}", b.enc.label())); }
         let mut mj = LayoutJob::default();
         mj.append(&meta, 0.0, TextFormat { font_id: ui_font(11.5), color: p.txt_dim, ..Default::default() });
-        if edited { mj.append("  ·  as read from disk: this row was edited since", 0.0, TextFormat { font_id: ui_font(11.5), color: p.warn, ..Default::default() }); }
+        if edited { mj.append(&format!("  ·  {}", t("tel que lu sur le disque : cette ligne a été modifiée depuis")), 0.0, TextFormat { font_id: ui_font(11.5), color: p.warn, ..Default::default() }); }
         mj.wrap.max_width = w - 22.0;
         ui.label(mj);
         ui.add_space(6.0);

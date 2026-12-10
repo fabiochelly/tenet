@@ -2,6 +2,7 @@
 //! by polling, progress and cancellation shared through atomics. The window
 //! is repainted while the job runs and when it ends, so nobody waits.
 
+use crate::i18n::{t, tr};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -67,7 +68,7 @@ pub fn take_failures() -> Vec<String> {
 /// Runs `f`, a panic in it caught: Err(its message), also kept for the app to tell.
 pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
-        let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown error".into());
+        let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| t("erreur inconnue").into());
         if let Ok(mut v) = FAILURES.lock() { v.push(msg.clone()); }
         msg
     })
@@ -84,7 +85,7 @@ impl<T: Send + Failed + 'static> Job<T> {
             // SAFETY: on Linux, setpriority(PRIO_PROCESS, 0, …) sets the calling thread's nice value.
             #[cfg(target_os = "linux")]
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 4) };
-            let r = guarded(|| f(&c, &p)).unwrap_or_else(|m| T::failed(&format!("internal error: {m}")));
+            let r = guarded(|| f(&c, &p)).unwrap_or_else(|m| T::failed(&tr!("erreur interne : {}", m)));
             let _ = tx.send(r);
             ctx.request_repaint();
         };

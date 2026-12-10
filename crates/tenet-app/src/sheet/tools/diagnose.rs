@@ -8,6 +8,7 @@
 
 use super::analysis_kit::{self as kit, Btn};
 use super::{Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::grid::semibold;
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
@@ -96,14 +97,14 @@ impl Tool for Diagnose {
                 ui.set_width(w - 26.0);
                 // Head: what this is, the row, ×.
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Why does this row look wrong?").font(semibold(14.0)).color(p.txt_hi));
+                    ui.label(RichText::new(t("Pourquoi cette ligne semble-t-elle fausse ?")).font(semibold(14.0)).color(p.txt_hi));
                     ui.add_space(8.0);
-                    if let Some(n) = self.number { ui.label(RichText::new(format!("row {}", kit::n(n))).font(kit::ui(12.0)).color(p.txt_dim)); }
+                    if let Some(n) = self.number { ui.label(RichText::new(tr!("ligne n° {}", kit::n(n))).font(kit::ui(12.0)).color(p.txt_dim)); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
                         if resp.hovered() { ui.painter().rect_filled(r, 5.0, p.surf_2); }
                         crate::sheet::icons::cross(ui.painter(), Rect::from_center_size(r.center(), vec2(10.0, 10.0)), 1.6, if resp.hovered() { p.txt_hi } else { p.txt_dim });
-                        if resp.on_hover_text("Close").clicked() { open = false; }
+                        if resp.on_hover_text(t("Fermer")).clicked() { open = false; }
                     });
                 });
                 ui.add_space(6.0);
@@ -111,7 +112,7 @@ impl Tool for Diagnose {
                 egui::ScrollArea::vertical().max_height(maxh).auto_shrink([false, true]).show(ui, |ui| {
                     ui.set_width(w - 26.0 - 6.0);
                     match &self.d {
-                        None => kit::progress(ui, p, None, "Reading the row's bytes…"),
+                        None => kit::progress(ui, p, None, t("Lecture des octets de la ligne…")),
                         Some(d) => apply = body(ui, p, d, &headers),
                     }
                 });
@@ -137,8 +138,8 @@ fn repair(cx: &mut Cx, d: &Diagnosis) {
         if let Some(n) = next { t.delete_rows(&std::iter::once(n).collect()); }
     });
     cx.tab.after_edit(true, cx.ctx);
-    let what = match r.kind { RepairKind::Join => "joined", RepairKind::Pad => "padded", RepairKind::Trim => "trimmed", RepairKind::Merge => "realigned", RepairKind::Reencode => "read as UTF-8" };
-    cx.toast(format!("Row {what}: {} — not written yet, use Save.", r.label.to_lowercase()));
+    let what = match r.kind { RepairKind::Join => crate::i18n::t("jointe"), RepairKind::Pad => crate::i18n::t("complétée"), RepairKind::Trim => crate::i18n::t("raccourcie"), RepairKind::Merge => crate::i18n::t("réalignée"), RepairKind::Reencode => crate::i18n::t("lue en UTF-8") };
+    cx.toast(tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", tr!("Ligne {} : {}", what, r.label.to_lowercase())));
 }
 
 /// The diagnosis (`#rc-diag`, ui 12): the shape, the cause, the findings, the repair. True: Apply clicked.
@@ -148,7 +149,6 @@ fn body(ui: &mut Ui, p: &Palette, d: &Diagnosis, headers: &[String]) -> bool {
         return false;
     }
     // .dg-shape: expected, observed, where in the file.
-    let pl = |n: usize| if n > 1 { "s" } else { "" };
     ui.add_space(6.0);
     let job = |ui: &Ui, parts: &[(&str, Color32, bool)]| {
         let mut j = egui::text::LayoutJob::default();
@@ -159,29 +159,29 @@ fn body(ui: &mut Ui, p: &Palette, d: &Diagnosis, headers: &[String]) -> bool {
         j
     };
     let exp = kit::n(d.expected);
-    let dom = format!(" (header; most rows: {})", kit::n(d.dominant));
-    let mut parts: Vec<(&str, Color32, bool)> = vec![("Expected ", p.txt, false), (&exp, p.txt_strong, true)];
-    let fields = format!(" field{}", pl(d.expected));
-    parts.push((&fields, p.txt, false));
+    let dom = tr!(" (en-tête ; la plupart des lignes : {})", kit::n(d.dominant));
+    let mut parts: Vec<(&str, Color32, bool)> = vec![(t("Attendu : "), p.txt, false), (&exp, p.txt_strong, true)];
+    let fields = if d.expected > 1 { t(" champs") } else { t(" champ") };
+    parts.push((fields, p.txt, false));
     if d.dominant != d.expected { parts.push((&dom, p.txt_dim, false)); }
     let obs = kit::n(d.observed);
     let diff = format!(" ({}{})", if d.observed > d.expected { "+" } else { "−" }, kit::n(d.observed.abs_diff(d.expected)));
-    parts.extend([("      Observed ", p.txt, false), (&obs, if d.observed != d.expected { p.danger_txt } else { p.txt_strong }, true)]);
+    parts.extend([(t("      Observé : "), p.txt, false), (&obs, if d.observed != d.expected { p.danger_txt } else { p.txt_strong }, true)]);
     if d.observed != d.expected { parts.push((&diff, p.txt_dim, false)); }
     let g = ui.painter().layout_job(job(ui, &parts));
     put(ui, g);
-    let place = format!("line {} · bytes {}–{} · {}{}", d.line.map_or("—".into(), kit::n), kit::n(d.bytes.0 as usize), kit::n(d.bytes.1 as usize), d.encoding, if d.edited { " · edited since read" } else { "" });
+    let place = tr!("ligne {} · octets {}–{} · {}{}", d.line.map_or("—".into(), kit::n), kit::n(d.bytes.0 as usize), kit::n(d.bytes.1 as usize), d.encoding, if d.edited { t(" · modifiée depuis la lecture") } else { "" });
     ui.add_space(4.0);
     text(ui, &place, p.txt_dim, p.txt_dim, 12.0);
     ui.add_space(6.0);
     if d.findings.is_empty() {
-        text(ui, "Nothing wrong found in this line’s bytes.", p.txt_dim, p.txt_dim, 12.0);
+        text(ui, t("Rien d'anormal dans les octets de cette ligne."), p.txt_dim, p.txt_dim, 12.0);
         return false;
     }
     if let Some(c) = &d.cause {
         egui::Frame::new().fill(p.surf_2).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            text(ui, &format!("Probable cause: **{c}**"), p.txt, p.txt_strong, 12.0);
+            text(ui, &tr!("Cause probable : **{}**", c), p.txt, p.txt_strong, 12.0);
         });
         ui.add_space(6.0);
     }
@@ -189,7 +189,7 @@ fn body(ui: &mut Ui, p: &Palette, d: &Diagnosis, headers: &[String]) -> bool {
     let mut apply = false;
     if let Some(r) = &d.repair {
         boxed(ui, p, p.ok, |ui| {
-            text(ui, "**Suggested repair**", p.txt_strong, p.txt_strong, 12.0);
+            text(ui, t("**Réparation proposée**"), p.txt_strong, p.txt_strong, 12.0);
             ui.add_space(2.0);
             text(ui, &r.label, p.txt_mut, p.txt_mut, 12.0);
             ui.add_space(5.0);
@@ -203,10 +203,10 @@ fn body(ui: &mut Ui, p: &Palette, d: &Diagnosis, headers: &[String]) -> bool {
                 j.append(&shown(v), if k > 0 { 3.0 } else { 0.0 }, f(p.txt));
             }
             let g = ui.painter().layout_job(j);
-            put(ui, g).on_hover_text(r.fields.iter().enumerate().map(|(c, v)| format!("{}: {v}", headers.get(c).cloned().unwrap_or_else(|| format!("field {}", c + 1)))).collect::<Vec<_>>().join("\n"));
+            put(ui, g).on_hover_text(r.fields.iter().enumerate().map(|(c, v)| tr!("{} : {}", headers.get(c).cloned().unwrap_or_else(|| tr!("champ {}", c + 1)), v)).collect::<Vec<_>>().join("\n"));
             ui.add_space(7.0);
-            let resp = kit::button_sized(ui, p, "Apply", Btn::Outline, true, 22.0, 10.0, 12.0);
-            if resp.on_hover_text("An ordinary edit: Undo takes it back").clicked() { apply = true; }
+            let resp = kit::button_sized(ui, p, t("Appliquer"), Btn::Outline, true, 22.0, 10.0, 12.0);
+            if resp.on_hover_text(t("Une modification ordinaire : Annuler la défait")).clicked() { apply = true; }
         });
     }
     apply

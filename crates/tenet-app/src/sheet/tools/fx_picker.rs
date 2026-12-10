@@ -11,6 +11,7 @@
 //! while it is open (Escape must not close the computed column below).
 
 use super::{Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::icons::{self, Icon};
 use crate::sheet::tab::Tab;
 use crate::sheet::theme::{alpha, Metrics, Palette};
@@ -144,7 +145,7 @@ impl Picker {
                 .text_color(p.txt_hi)
                 .frame(egui::Frame::NONE)
                 .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
-                .hint_text(egui::RichText::new("Search a function, a column, an operator…").font(ui_font(15.0)).color(p.txt_dim));
+                .hint_text(egui::RichText::new(t("Chercher une fonction, une colonne, un opérateur…")).font(ui_font(15.0)).color(p.txt_dim));
             let resp = crate::sheet::widgets::centered_edit(ui, field, te);
             if !resp.has_focus() {
                 resp.request_focus();
@@ -179,9 +180,9 @@ impl Picker {
             let foot = Rect::from_min_max(pos2(r.min.x, r.max.y - 33.0), r.max);
             ui.painter().hline(r.x_range(), foot.min.y + 0.5, Stroke::new(1.0, p.brd));
             let mut x = foot.min.x + 16.0;
-            for (keys, what) in [(&["↑", "↓"][..], "choose"), (&["Tab"][..], "next family"), (&["Enter"][..], "insert"), (&["Esc"][..], "close")] {
+            for (keys, what) in [(&["↑", "↓"][..], t("choisir")), (&["Tab"][..], t("famille suivante")), (&["Entrée"][..], t("insérer")), (&["Échap"][..], t("fermer"))] {
                 for k in keys {
-                    x = kbd(ui, p, pos2(x, foot.center().y + 0.5), k) + 3.0;
+                    x = kbd(ui, p, pos2(x, foot.center().y + 0.5), crate::i18n::key(k)) + 3.0;
                 }
                 let g = ui.painter().layout_no_wrap(what.to_string(), ui_font(11.5), p.txt_dim);
                 let gw = g.size().x;
@@ -221,7 +222,7 @@ impl Picker {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 if self.items.is_empty() {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "Nothing matches.", ui_font(13.0), p.txt_dim);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, t("Rien ne correspond."), ui_font(13.0), p.txt_dim);
                 }
                 for (i, x) in self.items.iter().enumerate() {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
@@ -301,7 +302,7 @@ impl Picker {
                 if let Some(alt) = &d.alt {
                     ui.add_space(4.0);
                     let mut job = LayoutJob::default();
-                    job.append("also ", 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_dim));
+                    job.append(t("aussi "), 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_dim));
                     job.append(alt, 0.0, egui::TextFormat::simple(mono(12.0), p.txt_dim));
                     job.wrap.max_width = w;
                     ui.label(job);
@@ -330,7 +331,7 @@ impl Picker {
                 }
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if button(ui, p, "Insert", true, true).clicked() {
+                    if button(ui, p, t("Insérer"), true, true).clicked() {
                         out = Some(Out::Insert(Pick::Entry(entry.clone())));
                     }
                 });
@@ -362,7 +363,7 @@ fn example_box(ui: &mut Ui, p: &Palette, w: f32, src: &str, note: &str, res: Opt
         ui.painter().galley(pos2(x, (cy - g.size().y / 2.0).round()), g, p.txt_dim);
         x += gw + 6.0;
         let (text, font, c) = match res {
-            Ok(v) if v.is_empty() => ("empty".to_string(), FontId::new(12.0, FontFamily::Proportional), p.txt_dim),
+            Ok(v) if v.is_empty() => (t("vide").to_string(), FontId::new(12.0, FontFamily::Proportional), p.txt_dim),
             Ok(v) => (v.clone(), mono(12.0), p.ok_txt),
             Err(e) => (e.clone(), mono(12.0), p.danger_txt),
         };
@@ -501,8 +502,8 @@ pub fn arg_column(tab: &Tab, e: &Entry) -> Option<String> {
 
 /// What a formula gives on a row: its value, or why not.
 pub fn try_formula(tab: &Tab, id: RowId, src: &str) -> Result<String, String> {
-    let st = tab.st().ok_or_else(|| "no file".to_string())?;
-    let mut e = formula::compile(src, &st.headers()).map_err(|e| if e.msg.is_empty() { "empty".into() } else { e.msg })?;
+    let st = tab.st().ok_or_else(|| t("pas de fichier").to_string())?;
+    let mut e = formula::compile(src, &st.headers()).map_err(|e| if e.msg.is_empty() { t("vide").into() } else { e.msg })?;
     e.set_decimal_comma(formula::decimal_comma(st));
     e.eval_row(st, id)
 }
@@ -512,7 +513,8 @@ fn detail(tab: &Tab, entry: &Entry, row: Option<(RowId, bool)>, key: (String, Op
     let res = |src: &str| row.map(|(id, _)| try_formula(tab, id, src));
     let row_note = row.map(|(id, sel)| {
         let rec = tab.st().map_or(id as usize, |st| (id as usize + 1).saturating_sub(st.header as usize));
-        format!("Results on row {}{}. Click an example to insert it.", crate::sheet::grid::fmt_int(rec), if sel { ", the one selected" } else { ", the first shown — select a cell to try another" })
+        let rec = crate::sheet::grid::fmt_int(rec);
+        if sel { tr!("Résultats sur la ligne {}, celle sélectionnée. Cliquez sur un exemple pour l'insérer.", rec) } else { tr!("Résultats sur la ligne {}, la première affichée — sélectionnez une cellule pour en essayer une autre. Cliquez sur un exemple pour l'insérer.", rec) }
     });
     match entry {
         Entry::Column(c) => {
@@ -530,13 +532,13 @@ fn detail(tab: &Tab, entry: &Entry, row: Option<(RowId, bool)>, key: (String, Op
                 kind: Some(kind),
                 fam: "Columns".into(),
                 desc: vec![
-                    ("A column: in a formula, ".into(), false),
+                    (t("Une colonne : dans une formule, ").into(), false),
                     (s.clone(), true),
-                    (" is the row's cell as text. Read it with ".into(), false),
+                    (t(" est la cellule de la ligne, en texte. Lisez-la avec ").into(), false),
                     ("num()".into(), true),
-                    (" or ".into(), false),
+                    (t(" ou ").into(), false),
                     ("date()".into(), true),
-                    (" to compute, or use its string methods: ".into(), false),
+                    (t(" pour calculer, ou utilisez ses méthodes de texte : ").into(), false),
                     (format!("{s}.startsWith(\"A\")"), true),
                     (".".into(), false),
                 ],
@@ -547,7 +549,7 @@ fn detail(tab: &Tab, entry: &Entry, row: Option<(RowId, bool)>, key: (String, Op
         Entry::Doc(d) => {
             let ms = if d.fam != "Columns" { doc::method_sig(d) } else { None };
             let head = match &ms {
-                Some(ms) => format!("{}{ms}", arg_column(tab, entry).unwrap_or_else(|| "{Column}".into())),
+                Some(ms) => format!("{}{ms}", arg_column(tab, entry).unwrap_or_else(|| t("{Colonne}").into())),
                 None => d.sig.trim().to_string(),
             };
             Detail {

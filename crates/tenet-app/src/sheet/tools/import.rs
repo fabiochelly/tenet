@@ -8,6 +8,7 @@
 
 use super::form::{self, Alert, Answer, Ask};
 use super::{Cmd, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use tenet_grid_engine::convert::{self, Format, Imported, Sheet};
 use eframe::egui::{self, pos2, vec2, Rect, Sense, Stroke, StrokeKind};
@@ -74,7 +75,7 @@ impl Import {
     /// Sheets listed: pick one when several hold data, else go on.
     fn listed(&mut self, sheets: Vec<Sheet>, cx: &mut Cx) {
         if matches!(self.format, Format::Sqlite | Format::Zip) && sheets.is_empty() {
-            self.stage = Stage::Failed(Alert::new(format!("\"{}\" has no table.", self.name)));
+            self.stage = Stage::Failed(Alert::new(tr!("« {} » ne contient aucune table.", self.name)));
             return;
         }
         let offered = convert::offered(&sheets);
@@ -124,11 +125,11 @@ impl Tool for Import {
         match &mut self.stage {
             Stage::AskJson => {
                 let a = Ask {
-                    main: &format!("Open \"{name}\" as a table or as text?"),
-                    sub: "Flatten to CSV turns its records into rows and columns, written to a CSV beside it. Raw text opens the file itself, one line per row, every space kept.",
-                    choices: &["Raw text"],
-                    cancel: Some("Cancel"),
-                    ok: "Flatten to CSV",
+                    main: &tr!("Ouvrir « {} » comme un tableau ou comme du texte ?", name),
+                    sub: t("Aplatir en CSV transforme ses enregistrements en lignes et colonnes, écrites dans un CSV à côté. Texte brut ouvre le fichier lui-même, une ligne par ligne du tableau, chaque espace gardé."),
+                    choices: &[t("Texte brut")],
+                    cancel: Some(t("Ne pas ouvrir")),
+                    ok: t("Aplatir en CSV"),
                     danger: false,
                 };
                 match form::ask(cx, "import-json", &a) {
@@ -157,7 +158,7 @@ impl Tool for Import {
                 if let Some(r) = job.poll() {
                     match r {
                         Ok(s) => self.listed(s, cx),
-                        Err(e) => self.stage = Stage::Failed(Alert::new(format!("Could not read \"{name}\".\n\n{e}"))),
+                        Err(e) => self.stage = Stage::Failed(Alert::new(tr!("Impossible de lire « {} ».\n\n{}", name, e))),
                     }
                 }
             }
@@ -170,13 +171,13 @@ impl Tool for Import {
                 let csv = file_name(dest);
                 let a = Ask {
                     main: &match &self.elsewhere {
-                        None => format!("\"{csv}\" already exists beside {name}."),
-                        Some(_) => format!("\"{csv}\" already exists in {}.", dest.parent().map_or(String::new(), |d| d.display().to_string())),
+                        None => tr!("« {} » existe déjà à côté de {}.", csv, name),
+                        Some(_) => tr!("« {} » existe déjà dans {}.", csv, dest.parent().map_or(String::new(), |d| d.display().to_string())),
                     },
-                    sub: &format!("Open it as it is, or convert {name} again and overwrite it (a .bak copy is kept)?"),
-                    choices: &["Open the existing CSV"],
-                    cancel: Some("Cancel"),
-                    ok: "Convert again",
+                    sub: &tr!("L'ouvrir tel quel, ou convertir {} à nouveau et l'écraser (une copie .bak est gardée) ?", name),
+                    choices: &[t("Ouvrir le CSV existant")],
+                    cancel: Some(t("Ne pas ouvrir")),
+                    ok: t("Convertir à nouveau"),
                     danger: true,
                 };
                 match form::ask(cx, "import-exists", &a) {
@@ -198,21 +199,21 @@ impl Tool for Import {
                         Ok(j) => {
                             let mut note = convert::import_note(&name, &file_name(dest), self.format, &j);
                             if let Some(ro) = &self.elsewhere {
-                                note += &format!(" Its folder ({}) cannot be written: the CSV is in {}.", ro.display(), dest.parent().map_or(String::new(), |d| d.display().to_string()));
+                                note += &tr!(" Son dossier ({}) n'est pas accessible en écriture : le CSV est dans {}.", ro.display(), dest.parent().map_or(String::new(), |d| d.display().to_string()));
                             }
                             cx.toast(note);
                             cx.out.push(Cmd::Open(dest.clone()));
                             return false;
                         }
                         Err(e) if e == convert::CANCELLED => return false,
-                        Err(e) => self.stage = Stage::Failed(Alert::new(format!("Could not convert \"{name}\".\n\n{e}"))),
+                        Err(e) => self.stage = Stage::Failed(Alert::new(tr!("Impossible de convertir « {} ».\n\n{}", name, e))),
                     }
                 } else {
                     // Said only when the conversion takes a while.
                     if job.elapsed().as_millis() > 400 {
                         let done = job.progress.load(Ordering::Relaxed);
-                        let what = match self.format { Format::Json => "records read", Format::Packed | Format::Zip => "MB unpacked", _ => "rows read" };
-                        let a = Ask { main: &format!("Converting {name}…"), sub: &format!("{} {what}.", form::n(done)), choices: &[], cancel: None, ok: "Cancel", danger: false };
+                        let what = match self.format { Format::Json => tr!("{} enregistrements lus.", form::n(done)), Format::Packed | Format::Zip => tr!("{} Mo décompressés.", form::n(done)), _ => tr!("{} lignes lues.", form::n(done)) };
+                        let a = Ask { main: &tr!("Conversion de {}…", name), sub: &what, choices: &[], cancel: None, ok: t("Interrompre"), danger: false };
                         if form::ask(cx, "import-busy", &a).is_some() { job.cancel(); }
                     }
                     cx.ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -231,19 +232,33 @@ impl Tool for Import {
 /// size when the file gives it; ↑ ↓ and Enter, a click, a double-click.
 /// Some(Some(name)): picked; Some(None): cancelled; None: still open.
 fn pick(cx: &mut Cx, file: &str, f: Format, sheets: &[Sheet], act: &mut usize) -> Option<Option<String>> {
-    let noun = f.noun();
     let list: Vec<&Sheet> = convert::offered(sheets);
     let empty = sheets.iter().filter(|s| !s.filled).count();
     let hidden = sheets.iter().filter(|s| s.filled && s.hidden).count();
-    let pl = |k: usize, w: &str| format!("{k} {w}{noun}{}", if k > 1 { "s" } else { "" });
-    let left: Vec<String> = [(empty, "empty "), (hidden, "hidden ")].iter().filter(|x| x.0 > 0).map(|&(k, w)| pl(k, w)).collect();
-    let sub = if f == Format::Zip { "Pick the one to open: it is written beside the zip.".to_string() } else { format!("Pick the one to open: it becomes a CSV of its own, named after the {noun}.{}", if left.is_empty() { String::new() } else { format!(" Not listed: {}.", left.join(" and ")) }) };
-    let main = if f == Format::Zip { format!("\"{file}\" holds {} tables", list.len()) } else { format!("\"{file}\" has {} {noun}s with data", list.len()) };
+    // (one empty, several empty, one hidden, several hidden), by what a sheet is called here.
+    let words = match f {
+        Format::Sqlite => ["{} table vide", "{} tables vides", "{} table masquée", "{} tables masquées"],
+        Format::Zip => ["{} fichier vide", "{} fichiers vides", "{} fichier masqué", "{} fichiers masqués"],
+        _ => ["{} feuille vide", "{} feuilles vides", "{} feuille masquée", "{} feuilles masquées"],
+    };
+    let pl = |k: usize, at: usize| crate::i18n::fill(t(words[at + (k > 1) as usize]), &[&form::n(k) as &dyn std::fmt::Display]);
+    let left: Vec<String> = [(empty, 0), (hidden, 2)].iter().filter(|x| x.0 > 0).map(|&(k, at)| pl(k, at)).collect();
+    let not_listed = if left.is_empty() { String::new() } else { tr!(" Non listées : {}.", left.join(t(" et "))) };
+    let sub = match f {
+        Format::Zip => t("Choisissez celui à ouvrir : il est écrit à côté du zip.").to_string(),
+        Format::Sqlite => tr!("Choisissez celle à ouvrir : elle devient un CSV à part, nommé d'après la table.{}", not_listed),
+        _ => tr!("Choisissez celle à ouvrir : elle devient un CSV à part, nommé d'après la feuille.{}", not_listed),
+    };
+    let main = match f {
+        Format::Zip => tr!("« {} » contient {} tables", file, list.len()),
+        Format::Sqlite => tr!("« {} » a {} tables avec des données", file, list.len()),
+        _ => tr!("« {} » a {} feuilles avec des données", file, list.len()),
+    };
     let (up, down) = cx.ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)));
     if up { *act = (*act + list.len() - 1) % list.len(); }
     if down { *act = (*act + 1) % list.len(); }
     let mut dbl = None;
-    let a = Ask { main: &main, sub: &sub, choices: &[], cancel: Some("Cancel"), ok: "Open", danger: false };
+    let a = Ask { main: &main, sub: &sub, choices: &[], cancel: Some(t("Ne pas ouvrir")), ok: t("Ouvrir"), danger: false };
     let r = form::ask_with(cx, "import-pick", &a, 480.0, |ui, p| {
         ui.add_space(14.0);
         let h = (list.len() as f32 * 31.0 + 10.0).min(320.0);
@@ -260,12 +275,17 @@ fn pick(cx: &mut Cx, file: &str, f: Format, sheets: &[Sheet], act: &mut usize) -
                 if on { pt.rect_filled(r, 6.0, crate::sheet::theme::alpha(p.accent, 0.16)); } else if resp.hovered() { pt.rect_filled(r, 6.0, crate::sheet::theme::alpha(p.gray, 0.14)); }
                 if on && (up || down) { resp.scroll_to_me(None); }
                 let y = r.center().y;
-                let dim = s.dim.map(|(rows, cols)| format!("{}{} row{} × {} col{}", if s.approx { "≈ " } else { "" }, form::n(rows as usize), if rows == 1 { "" } else { "s" }, form::n(cols as usize), if cols == 1 { "" } else { "s" })).unwrap_or_default();
+                let dim = s.dim.map(|(rows, cols)| {
+                    let (rows, cols) = (rows as usize, cols as usize);
+                    let rows = if rows == 1 { tr!("{} ligne", form::n(rows)) } else { tr!("{} lignes", form::n(rows)) };
+                    let cols = if cols == 1 { tr!("{} colonne", form::n(cols)) } else { tr!("{} colonnes", form::n(cols)) };
+                    format!("{}{rows} × {cols}", if s.approx { "≈ " } else { "" })
+                }).unwrap_or_default();
                 let dg = pt.layout_no_wrap(dim, form::ui_font(12.0), p.txt_dim);
                 let mut right = r.max.x - 10.0 - dg.size().x;
                 pt.galley(pos2(right, (y - dg.size().y / 2.0).round()), dg, p.txt_dim);
                 if s.view {
-                    let vg = pt.layout_no_wrap("view".into(), form::ui_font(11.0), p.txt_mut);
+                    let vg = pt.layout_no_wrap(t("vue").into(), form::ui_font(11.0), p.txt_mut);
                     let vr = Rect::from_min_size(pos2(right - 12.0 - 10.0 - vg.size().x - 12.0, y - 8.0), vec2(vg.size().x + 12.0, 16.0));
                     pt.rect_stroke(vr, 4.0, Stroke::new(1.0, p.brd_2), StrokeKind::Inside);
                     pt.galley(pos2(vr.min.x + 6.0, (y - vg.size().y / 2.0).round()), vg, p.txt_mut);

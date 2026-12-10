@@ -8,6 +8,7 @@
 
 use super::form::{self, b, muted, warn, Alert, Btn, PvCell, PvRow, Sty};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use tenet_grid_engine::combine::{self, OutCol, Source};
 use tenet_grid_engine::save::Switch;
@@ -53,10 +54,10 @@ struct Combine {
 
 fn delim_name(d: u8) -> String {
     match d {
-        b'\t' => "tab".into(),
-        b';' => "semicolon".into(),
-        b',' => "comma".into(),
-        b'|' => "pipe".into(),
+        b'\t' => t("tabulation").into(),
+        b';' => t("point-virgule").into(),
+        b',' => t("virgule").into(),
+        b'|' => t("barre verticale").into(),
         d => format!("“{}”", d as char),
     }
 }
@@ -97,9 +98,9 @@ impl Combine {
             if let Read::Reading(j) = &mut e.read {
                 if let Some(r) = j.poll() {
                     e.read = match r {
-                        Ok(s) if !combine::combinable(&s.st) => Read::Err("raw text: no columns to match".into()),
+                        Ok(s) if !combine::combinable(&s.st) => Read::Err(t("texte brut : pas de colonnes à faire correspondre").into()),
                         Ok(s) => Read::Ok(s),
-                        Err(_) => Read::Err("cannot be read".into()),
+                        Err(_) => Read::Err(t("illisible").into()),
                     };
                 }
             }
@@ -128,8 +129,8 @@ impl Combine {
         let mut cancel = false;
         let mut add = false;
         let ctx = cx.ctx.clone();
-        let (_, close) = form::modal(cx, "combine", 640.0, "Combine files", |ui, _| {
-            form::label(ui, &p, "This tab, the other open tabs and the files added, one after the other in one new file. Columns are matched by their title, in any order; a file without a column leaves it empty. Each file keeps its own delimiter and encoding until then.", 0.0);
+        let (_, close) = form::modal(cx, "combine", 640.0, t("Combiner des fichiers"), |ui, _| {
+            form::label(ui, &p, t("Cet onglet, les autres onglets ouverts et les fichiers ajoutés, l'un après l'autre dans un nouveau fichier. Les colonnes sont associées par leur titre, dans n'importe quel ordre ; un fichier sans une colonne la laisse vide. Chaque fichier garde jusque-là son propre séparateur et son encodage."), 0.0);
             // The files: a tick, the name, what it gives.
             ui.add_space(5.0);
             egui::Frame::new().stroke(egui::Stroke::new(1.0, p.brd)).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
@@ -142,14 +143,20 @@ impl Combine {
                         let label = e.name.clone();
                         // Each can be left out, this tab too (as the web's); the first ticked leads.
                         form::check(ui, &p, &mut e.on, &label);
-                        if Some(k) == lead { form::text(ui, "(first: its layout leads)", 12.0, p.txt_faint); }
+                        if Some(k) == lead { form::text(ui, t("(premier : sa disposition l'emporte)"), 12.0, p.txt_faint); }
                         if e.on {
                             let what = match &e.read {
-                                Read::Reading(_) => muted("reading…"),
+                                Read::Reading(_) => muted(t("lecture…")),
                                 Read::Err(m) => warn(m),
                                 Read::Ok(s) => {
                                     let n = s.len();
-                                    format!("{} row{}{} · {} columns · {} · {}", form::n(n), if n == 1 { "" } else { "s" }, if s.rows.is_some() { " shown (filtered)" } else { "" }, form::n(s.st.ncols), delim_name(s.st.base.dialect.delim), s.st.base.enc.label())
+                                    let rows = match (n == 1, s.rows.is_some()) {
+                                        (true, false) => tr!("{} ligne", form::n(n)),
+                                        (false, false) => tr!("{} lignes", form::n(n)),
+                                        (true, true) => tr!("{} ligne affichée (filtrée)", form::n(n)),
+                                        (false, true) => tr!("{} lignes affichées (filtrées)", form::n(n)),
+                                    };
+                                    tr!("{} · {} colonnes · {} · {}", rows, form::n(s.st.ncols), delim_name(s.st.base.dialect.delim), s.st.base.enc.label())
                                 }
                             };
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -161,24 +168,24 @@ impl Combine {
                 }
             });
             ui.add_space(8.0);
-            if form::row_buttons(ui, &p, &[Btn::outline("Add files…")], |_| {}).is_some() { add = true; }
+            if form::row_buttons(ui, &p, &[Btn::outline(t("Ajouter des fichiers…"))], |_| {}).is_some() { add = true; }
             form::opts(ui, |ui| {
-                if form::radio(ui, &p, self.loose, "Titles matched ignoring case, accents and punctuation") { self.loose = true; }
-                if form::radio(ui, &p, !self.loose, "Titles matched exactly") { self.loose = false; }
+                if form::radio(ui, &p, self.loose, t("Titres associés sans tenir compte de la casse, des accents ni de la ponctuation")) { self.loose = true; }
+                if form::radio(ui, &p, !self.loose, t("Titres associés à l'identique")) { self.loose = false; }
             });
             form::opts(ui, |ui| {
-                form::check(ui, &p, &mut self.common, "Only the columns every file has");
-                form::check(ui, &p, &mut self.source_col, "Add a column with each row's file name");
+                form::check(ui, &p, &mut self.common, t("Seulement les colonnes présentes dans tous les fichiers"));
+                form::check(ui, &p, &mut self.source_col, t("Ajouter une colonne avec le nom du fichier de chaque ligne"));
             });
             if sources.len() < 2 {
-                form::stat(ui, &p, "Add at least one file to combine with this tab (Add files…): its columns are matched with this tab's by their title.");
+                form::stat(ui, &p, t("Ajoutez au moins un fichier à combiner avec cet onglet (Ajouter des fichiers…) : ses colonnes sont associées à celles de cet onglet par leur titre."));
             } else {
                 let f = combine::format(&sources);
                 let rows: usize = sources.iter().map(|s| s.len()).sum();
-                form::stat(ui, &p, &format!(
-                    "{} rows from {} files → {} columns, written as {} · {}{}",
+                form::stat(ui, &p, &tr!(
+                    "{} lignes de {} fichiers → {} colonnes, écrites en {} · {}{}",
                     b(form::n(rows)), form::n(sources.len()), b(form::n(cols.len() + self.source_col as usize)), delim_name(f.delim), f.enc.label(),
-                    if !sources[0].st.header { format!(" · {}", muted("no title line in the first file: columns matched by position")) } else { String::new() }
+                    if !sources[0].st.header { format!(" · {}", muted(t("pas de ligne de titres dans le premier fichier : colonnes associées par position"))) } else { String::new() }
                 ));
                 let heads: Vec<Vec<String>> = sources.iter().map(|s| s.st.headers()).collect();
                 let mut rows: Vec<PvRow> = cols.iter().map(|o| {
@@ -188,17 +195,17 @@ impl Combine {
                     let mut c1 = PvCell::txt(&o.name);
                     if !names.is_empty() { c1 = c1.and(format!(" = {}", names.join(", ")), Sty::Faint); }
                     let c2 = if miss.is_empty() {
-                        PvCell::txt(format!("all {}", form::n(sources.len())))
+                        PvCell::txt(tr!("les {}", form::n(sources.len())))
                     } else {
-                        PvCell::new(format!("{} of {}", form::n(sources.len() - miss.len()), form::n(sources.len())), Sty::Warn).and(format!(" — empty for {}", miss.join(", ")), Sty::Faint)
+                        PvCell::new(tr!("{} sur {}", form::n(sources.len() - miss.len()), form::n(sources.len())), Sty::Warn).and(tr!(" — vide pour {}", miss.join(", ")), Sty::Faint)
                     };
                     PvRow::new(vec![c1, c2])
                 }).collect();
-                if self.source_col { rows.push(PvRow::new(vec![PvCell::new("source file", Sty::Empty), PvCell::new("the name of the file each row comes from", Sty::Faint)])); }
-                form::pv(ui, &p, "cb-pv", &[PvCell::txt("Column"), PvCell::txt("Found in")], &rows, 220.0, 320.0);
+                if self.source_col { rows.push(PvRow::new(vec![PvCell::new(t("fichier source"), Sty::Empty), PvCell::new(t("le nom du fichier d'où vient chaque ligne"), Sty::Faint)])); }
+                form::pv(ui, &p, "cb-pv", &[PvCell::txt(t("Colonne")), PvCell::txt(t("Présente dans"))], &rows, 220.0, 320.0);
             }
             ui.add_space(16.0);
-            match form::actions(ui, &p, &[Btn::outline("Cancel"), Btn::primary("Write the combined file").enabled(sources.len() >= 2 && !cols.is_empty())]) {
+            match form::actions(ui, &p, &[Btn::outline(t("Ne rien changer")), Btn::primary(t("Écrire le fichier combiné")).enabled(sources.len() >= 2 && !cols.is_empty())]) {
                 Some(0) => cancel = true,
                 Some(_) => go = true,
                 None => {}
@@ -212,7 +219,7 @@ impl Combine {
             match &cx.tab.path {
                 Some(path) => match combine::dest_path(path) {
                     Some(d) => self.write(d, cx),
-                    None => self.stage = Stage::Failed(Alert::new("No free file name found beside the first file.")),
+                    None => self.stage = Stage::Failed(Alert::new(t("Aucun nom de fichier libre trouvé à côté du premier fichier."))),
                 },
                 None => {
                     let name = &cx.tab.name;
@@ -236,16 +243,16 @@ impl Tool for Combine {
             },
             Stage::Writing(mut j, dest, total, n) => match j.poll() {
                 Some(Ok(sw)) => {
-                    cx.toast(format!("{} | {} rows of {} files combined into {}.", cx.tab.name, form::n(total), form::n(n), form::file_name(&dest)));
+                    cx.toast(tr!("{} | {} lignes de {} fichiers combinées dans {}.", cx.tab.name, form::n(total), form::n(n), form::file_name(&dest)));
                     if let Some(sw) = sw { cx.toast(format!("{} | {}", form::file_name(&dest), sw.says())); }
                     cx.out.push(Cmd::Open(dest));
                     return false;
                 }
                 Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => return false,
-                Some(Err(e)) => self.stage = Stage::Failed(Alert::new(format!("Could not write the combined file:\n{e}\n\nThe files combined are untouched."))),
+                Some(Err(e)) => self.stage = Stage::Failed(Alert::new(tr!("Impossible d'écrire le fichier combiné :\n{}\n\nLes fichiers combinés ne sont pas modifiés.", e))),
                 None => {
                     let done = j.progress.load(Ordering::Relaxed);
-                    let a = form::Ask { main: &format!("Combining {} files…", form::n(n)), sub: &format!("{} %", (done as f32 / total.max(1) as f32 * 100.0).min(100.0) as u32), choices: &[], cancel: None, ok: "Stop", danger: false };
+                    let a = form::Ask { main: &tr!("Combinaison de {} fichiers…", form::n(n)), sub: &format!("{} %", (done as f32 / total.max(1) as f32 * 100.0).min(100.0) as u32), choices: &[], cancel: None, ok: t("Arrêter"), danger: false };
                     if j.elapsed().as_millis() > 300 && form::ask(cx, "cb-busy", &a).is_some() { j.cancel(); }
                     cx.ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     self.stage = Stage::Writing(j, dest, total, n);

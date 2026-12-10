@@ -6,6 +6,7 @@
 
 use super::form::{self, b, Btn};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use tenet_grid_engine::anonymize::{self, Anonymized, Mode};
 use tenet_grid_engine::{RowId, State};
@@ -66,12 +67,12 @@ impl Tool for Anon {
                     let names: Vec<String> = self.modes.iter().enumerate().filter(|(_, m)| **m != Mode::Keep).map(|(c, _)| self.st.headers()[c].clone()).collect();
                     let name = cx.tab.name.clone();
                     if a.changes.is_empty() {
-                        cx.toast(format!("{name} | Nothing to anonymise in these columns."));
+                        cx.toast(tr!("{} | Rien à anonymiser dans ces colonnes.", name));
                     } else {
                         let cells = a.changes.len();
                         cx.tab.apply_changes(&a.changes, cx.ctx);
-                        let kept = if a.kept > 0 { format!(" · {} values not recognised and kept", form::n(a.kept)) } else { String::new() };
-                        cx.toast(format!("{name} | {} cells anonymised in {}{kept} — not written yet, use Save (or Save as… to keep the original).", form::n(cells), names.join(", ")));
+                        let kept = if a.kept > 0 { tr!(" · {} valeurs non reconnues et gardées", form::n(a.kept)) } else { String::new() };
+                        cx.toast(tr!("{} | {} cellules anonymisées dans {}{} — pas encore écrit dans le fichier, utilisez Enregistrer (ou Enregistrer sous… pour garder l'original).", name, form::n(cells), names.join(", "), kept));
                     }
                     return false;
                 }
@@ -80,7 +81,7 @@ impl Tool for Anon {
                     let done = job.progress.load(Ordering::Relaxed);
                     cx.ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     if job.elapsed().as_millis() < 300 { return true; }
-                    let a = form::Ask { main: "Anonymising…", sub: &format!("{} %", (done as f32 / (*k).max(1) as f32 * 100.0).min(100.0) as u32), choices: &[], cancel: None, ok: "Stop", danger: false };
+                    let a = form::Ask { main: t("Anonymisation…"), sub: &format!("{} %", (done as f32 / (*k).max(1) as f32 * 100.0).min(100.0) as u32), choices: &[], cancel: None, ok: t("Arrêter"), danger: false };
                     if form::ask(cx, "an-busy", &a).is_some() { job.cancel(); }
                     cx.ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return true;
@@ -97,8 +98,8 @@ impl Tool for Anon {
         let mut cancel = false;
         let mut reguess = false;
         let guessing = self.guessing.is_some();
-        let (_, close) = form::modal_tall(cx, "anon", 820.0_f32.min(screen.width() - 40.0) - 42.0, screen.height() * 0.94 - 42.0, "Anonymise", |ui, _| {
-            form::label(ui, &p, "A treatment per column, guessed from its title and values — change it where the guess is wrong. The same value always gives the same replacement, so duplicates stay duplicates and files still join.", 0.0);
+        let (_, close) = form::modal_tall(cx, "anon", 820.0_f32.min(screen.width() - 40.0) - 42.0, screen.height() * 0.94 - 42.0, t("Anonymiser"), |ui, _| {
+            form::label(ui, &p, t("Un traitement par colonne, deviné d'après son titre et ses valeurs — changez-le là où la supposition est fausse. Une même valeur donne toujours le même remplacement : les doublons restent des doublons et les fichiers se joignent encore."), 0.0);
             // The list takes the room left by the parts under it.
             let list_h = (ui.available_height() - 10.0 - 8.0 - 30.0 - 10.0 - 40.0 - 16.0 - 30.0).max(160.0);
             ui.add_space(5.0);
@@ -134,13 +135,13 @@ impl Tool for Anon {
                         let fi = |c| egui::text::TextFormat { font_id: form::ui_font(12.0), color: c, italics: true, ..Default::default() };
                         match &self.first[c] {
                             None if guessing => job.append("…", 0.0, f(p.txt_faint)),
-                            None => job.append("empty column", 0.0, fi(p.txt_faint)),
+                            None => job.append(t("colonne vide"), 0.0, fi(p.txt_faint)),
                             Some(v) => {
                                 job.append(&cut(v), 0.0, f(p.txt_mut));
                                 job.append(" → ", 0.0, f(p.txt));
                                 match self.modes[c].apply(v) {
-                                    None => job.append("not recognised, kept", 0.0, fi(p.txt_faint)),
-                                    Some(nv) if nv.is_empty() => job.append("empty", 0.0, fi(p.txt_faint)),
+                                    None => job.append(t("non reconnue, gardée"), 0.0, fi(p.txt_faint)),
+                                    Some(nv) if nv.is_empty() => job.append(t("vide"), 0.0, fi(p.txt_faint)),
                                     Some(nv) => job.append(&cut(&nv), 0.0, f(p.txt)),
                                 }
                             }
@@ -154,9 +155,9 @@ impl Tool for Anon {
             });
             ui.add_space(8.0);
             let mut shown = self.shown_only;
-            let hit = form::row_buttons(ui, &p, &[Btn::outline("Guess again"), Btn::outline("Keep all")], |ui| {
+            let hit = form::row_buttons(ui, &p, &[Btn::outline(t("Deviner à nouveau")), Btn::outline(t("Tout garder"))], |ui| {
                 let en = filtered || shown;
-                form::check_enabled(ui, &p, &mut shown, "Only the rows shown", en);
+                form::check_enabled(ui, &p, &mut shown, t("Seulement les lignes affichées"), en);
             });
             self.shown_only = shown;
             match hit {
@@ -166,15 +167,17 @@ impl Tool for Anon {
             }
             let n = self.modes.iter().filter(|m| **m != Mode::Keep).count();
             form::stat(ui, &p, &if guessing {
-                "Guessing what each column holds…".to_string()
+                t("Recherche de ce que contient chaque colonne…").to_string()
+            } else if n == 1 {
+                tr!("{} colonne sur {} lignes. Les cellules vides restent vides ; une valeur que le traitement ne reconnaît pas est gardée.", b(form::n(n)), b(form::n(total)))
             } else if n > 0 {
-                format!("{} column{} over {} rows. Empty cells stay empty; a value the treatment does not recognise is kept.", b(form::n(n)), if n == 1 { "" } else { "s" }, b(form::n(total)))
+                tr!("{} colonnes sur {} lignes. Les cellules vides restent vides ; une valeur que le traitement ne reconnaît pas est gardée.", b(form::n(n)), b(form::n(total)))
             } else {
-                "No column selected: pick a treatment for the columns that identify people.".to_string()
+                t("Aucune colonne choisie : choisissez un traitement pour les colonnes qui identifient des personnes.").to_string()
             });
             let rest = ui.available_height() - 30.0;
             ui.add_space(rest.max(16.0));
-            match form::actions(ui, &p, &[Btn::outline("Cancel"), Btn::primary("Anonymise").enabled(n > 0)]) {
+            match form::actions(ui, &p, &[Btn::outline(t("Ne rien changer")), Btn::primary(t("Anonymiser")).enabled(n > 0)]) {
                 Some(0) => cancel = true,
                 Some(_) => go = true,
                 None => {}

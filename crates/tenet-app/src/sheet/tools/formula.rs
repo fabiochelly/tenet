@@ -6,6 +6,7 @@
 
 use super::fx_picker::{self, button, byte_to_char, char_to_byte, marked, mono, mono_bold, ui_font, Out, Picker};
 use super::{Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::icons::{self, Icon};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
@@ -105,7 +106,7 @@ impl Ac {
             _ => marked(&s.label, &s.hits, mono(12.5), mono_bold(12.5), p.txt_hi, p.accent_2),
         };
         let kind = |s: &doc::Suggestion| match &s.kind {
-            doc::SuggestKind::Column => "column".to_string(),
+            doc::SuggestKind::Column => t("colonne").to_string(),
             doc::SuggestKind::Function(sig) => sig.clone(),
         };
         let frame = egui::Frame::new()
@@ -417,19 +418,19 @@ impl Formula {
                 });
                 super::edit_kit::remap_columns(tab, old_n, |c| Some(super::edit_kit::after_insert(at, 1, c)), cx.ctx);
                 if let Some(x) = tab.grid.widths.get_mut(at) { *x = w; }
-                let e = if errors > 0 { format!(", {} rows with an error left empty", fmt(errors)) } else { String::new() };
-                cx.toast(format!("Column \"{name}\" computed{e}"));
+                let e = if errors > 0 { tr!(", {} lignes en erreur laissées vides", fmt(errors)) } else { String::new() };
+                cx.toast(tr!("Colonne « {} » calculée{}", name, e));
             }
             Dest::Set(c) => {
                 if ch.is_empty() {
-                    cx.toast("Nothing changed.");
+                    cx.toast(crate::i18n::t("Rien n'a changé."));
                     return;
                 }
                 let name = t.st.headers().get(c).cloned().unwrap_or_default();
                 let n = ch.cells();
                 tab.apply_patch(ch, cx.ctx);
-                let e = if errors > 0 { format!(", {} errors left empty", fmt(errors)) } else { String::new() };
-                cx.toast(format!("{} cells computed in {name}{e}", fmt(n)));
+                let e = if errors > 0 { tr!(", {} erreurs laissées vides", fmt(errors)) } else { String::new() };
+                cx.toast(tr!("{} cellules calculées dans {}{}", fmt(n), name, e));
             }
         }
     }
@@ -491,7 +492,7 @@ impl Tool for Formula {
         let modal = crate::sheet::widgets::modal(cx.ctx, Id::unique("modal-formula"), p, frame, |ui| {
             ui.set_width(560.0);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let g = ui.painter().layout_no_wrap("Computed column".into(), crate::sheet::grid::semibold(16.0), p.txt_hi);
+            let g = ui.painter().layout_no_wrap(t("Colonne calculée").into(), crate::sheet::grid::semibold(16.0), p.txt_hi);
             let (tr, _) = ui.allocate_exact_size(vec2(560.0, 19.0), Sense::hover());
             ui.painter().galley(pos2(tr.min.x, (tr.center().y - g.size().y / 2.0).round()), g, p.txt_hi);
             ui.add_space(14.0);
@@ -499,9 +500,9 @@ impl Tool for Formula {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Max), |ui| {
                     let mut job = LayoutJob::default();
-                    job.append("Formula — ", 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_mut));
-                    job.append("{Column}", 0.0, egui::TextFormat::simple(mono(12.0), p.txt_mut));
-                    job.append(" is the row's cell, the rest is JavaScript", 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_mut));
+                    job.append(t("Formule — "), 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_mut));
+                    job.append(t("{Colonne}"), 0.0, egui::TextFormat::simple(mono(12.0), p.txt_mut));
+                    job.append(t(" est la cellule de la ligne, le reste est du JavaScript"), 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_mut));
                     ui.add_space(0.0);
                     ui.allocate_ui_with_layout(vec2(ui.available_width() - 120.0, 35.0), egui::Layout::left_to_right(egui::Align::Max), |ui| {
                         ui.add_space(0.0);
@@ -568,7 +569,7 @@ impl Tool for Formula {
                 .min_size(vec2(w, box_r.height()))
                 .lock_focus(true)
                 .event_filter(if self.ac.is_open() { LIST_KEYS } else { egui::EventFilter { escape: false, ..LIST_KEYS } })
-                .hint_text(egui::RichText::new("e.g.  {firstName} + \" \" + {lastName}").font(mono(13.0)).color(p.txt_sub))
+                .hint_text(egui::RichText::new(t("ex.  {prénom} + \" \" + {nom}")).font(mono(13.0)).color(p.txt_sub))
                 .layouter(&mut layouter)
                 .show(ui);
             if self.first {
@@ -612,9 +613,9 @@ impl Tool for Formula {
             });
             ui.add_space(1.0);
             let mut job = LayoutJob::default();
-            job.append("Numbers are written with a decimal comma in a ", 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_dim));
+            job.append(t("Les nombres sont écrits avec une virgule décimale dans un fichier à "), 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_dim));
             job.append(";", 0.0, egui::TextFormat::simple(mono(12.0), p.txt_dim));
-            job.append(" file, dates as yyyy-mm-dd.", 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_dim));
+            job.append(t(" et les dates en aaaa-mm-jj."), 0.0, egui::TextFormat::simple(ui_font(12.0), p.txt_dim));
             job.wrap.max_width = w;
             ui.label(job);
             // Name, Write to.
@@ -624,7 +625,7 @@ impl Tool for Formula {
                 ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
                 ui.vertical(|ui| {
                     ui.set_width(half);
-                    field_label(ui, p, "Name");
+                    field_label(ui, p, t("Nom"));
                     let r = Rect::from_min_size(ui.cursor().min, vec2(half, m.input_h));
                     let set = matches!(self.dest, Dest::Set(_));
                     ui.allocate_rect(r, Sense::hover());
@@ -637,10 +638,10 @@ impl Tool for Formula {
                 });
                 ui.vertical(|ui| {
                     ui.set_width(half);
-                    field_label(ui, p, "Write to");
+                    field_label(ui, p, t("Écrire dans"));
                     let headers = &headers;
                     let label = match self.dest {
-                        Dest::New(c) => format!("after {}", headers.get(c).map_or("", |s| s.as_str())),
+                        Dest::New(c) => tr!("après {}", headers.get(c).map_or("", |s| s.as_str())),
                         Dest::Set(c) => headers.get(c).cloned().unwrap_or_default(),
                     };
                     let (r, resp) = ui.allocate_exact_size(vec2(half, m.input_h), Sense::click());
@@ -653,14 +654,14 @@ impl Tool for Formula {
                     egui::Popup::menu(&resp).frame(crate::sheet::theme::menu_frame(p, m)).show(|ui| {
                         crate::sheet::widgets::width(ui, half.max(240.0));
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                            crate::sheet::widgets::head(ui, p, "New column");
+                            crate::sheet::widgets::head(ui, p, t("Nouvelle colonne"));
                             for (i, h) in headers.iter().enumerate() {
-                                if crate::sheet::widgets::Item::new(&format!("after {h}")).checked(self.dest == Dest::New(i)).show(ui, p).clicked() {
+                                if crate::sheet::widgets::Item::new(&tr!("après {}", h)).checked(self.dest == Dest::New(i)).show(ui, p).clicked() {
                                     self.dest = Dest::New(i);
                                 }
                             }
                             crate::sheet::widgets::sep(ui, p);
-                            crate::sheet::widgets::head(ui, p, "Replace the values of (rows shown)");
+                            crate::sheet::widgets::head(ui, p, t("Remplacer les valeurs de (lignes affichées)"));
                             for (i, h) in headers.iter().enumerate() {
                                 if crate::sheet::widgets::Item::new(h).checked(self.dest == Dest::Set(i)).show(ui, p).clicked() {
                                     self.dest = Dest::Set(i);
@@ -682,10 +683,10 @@ impl Tool for Formula {
             ui.add_space(16.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                if button(ui, p, "Apply", true, self.can_apply(tab)).clicked() {
+                if button(ui, p, t("Appliquer"), true, self.can_apply(tab)).clicked() {
                     apply = true;
                 }
-                if button(ui, p, "Cancel", false, true).clicked() {
+                if button(ui, p, t("Ne rien changer"), false, true).clicked() {
                     self.open = false;
                 }
             });
@@ -735,7 +736,7 @@ fn field_label(ui: &mut Ui, p: &Palette, t: &str) {
 /// The Functions button (`.fx-btn.fx-big`): ƒx 20 × 17 and "Functions", ui 600 12.5 in the accent.
 fn functions_button(ui: &mut Ui, p: &Palette) -> egui::Response {
     let f = crate::sheet::grid::semibold(12.5);
-    let g = ui.painter().layout_no_wrap("Functions".into(), f, p.accent_2);
+    let g = ui.painter().layout_no_wrap(t("Fonctions").into(), f, p.accent_2);
     let (r, resp) = ui.allocate_exact_size(vec2(10.0 + 20.0 + 7.0 + g.size().x + 12.0, 30.0), Sense::click());
     let hot = resp.hovered();
     ui.painter().rect(r, 6.0, alpha(p.accent, if hot { 0.22 } else { 0.12 }), Stroke::new(1.0, if hot { p.accent } else { alpha(p.accent, 0.55) }), StrokeKind::Inside);
@@ -763,27 +764,27 @@ fn stats_line(ui: &mut Ui, p: &Palette, f: &Formula, tab: &Tab, w: f32) {
     let mut job = LayoutJob::default();
     let err = f.compiled.as_ref().filter(|c| c.0 == f.src).and_then(|c| c.1.as_ref().err());
     if f.applying.is_some() {
-        job.append("Computing…", 0.0, norm(""));
+        job.append(t("Calcul…"), 0.0, norm(""));
     } else if f.src.trim().is_empty() {
-        job.append("Type a formula, or pick an example below.", 0.0, norm(""));
+        job.append(t("Tapez une formule, ou choisissez un exemple ci-dessous."), 0.0, norm(""));
     } else if let Some(e) = err {
         job.append(&e.msg, 0.0, warn.clone());
     } else if let Some(s) = f.stats.as_ref().filter(|s| s.key.1 == f.dest) {
         match f.dest {
             Dest::New(_) => {
                 job.append(&fmt(s.n.out), 0.0, bold.clone());
-                job.append(&format!(" of {} rows get a value", fmt(s.rows)), 0.0, norm(""));
+                job.append(&tr!(" sur {} lignes reçoivent une valeur", fmt(s.rows)), 0.0, norm(""));
             }
             Dest::Set(_) => {
                 job.append(&fmt(s.n.out), 0.0, bold.clone());
-                job.append(&format!(" cells will change in the {} {}rows", fmt(s.rows), if tab.filtered() { "filtered " } else { "" }), 0.0, norm(""));
+                job.append(&if tab.filtered() { tr!(" cellules vont changer dans les {} lignes filtrées", fmt(s.rows)) } else { tr!(" cellules vont changer dans les {} lignes", fmt(s.rows)) }, 0.0, norm(""));
             }
         }
         if s.n.errors > 0 {
-            job.append(&format!("\n{} rows raise an error (their cell stays empty): {}", fmt(s.n.errors), s.n.first_error.clone().unwrap_or_default()), 0.0, warn);
+            job.append(&tr!("\n{} lignes provoquent une erreur (leur cellule reste vide) : {}", fmt(s.n.errors), s.n.first_error.clone().unwrap_or_default()), 0.0, warn);
         }
     } else {
-        job.append("Counting…", 0.0, norm(""));
+        job.append(t("Comptage…"), 0.0, norm(""));
     }
     job.wrap.max_width = w;
     ui.label(job);
@@ -804,7 +805,7 @@ fn preview_table(ui: &mut Ui, p: &Palette, pv: &Preview, headers: &[String], nam
     }).collect();
     let mut last = ui.painter().layout_no_wrap(name.to_string(), hf.clone(), p.prim).size().x + 8.0;
     for (_, v) in &pv.rows {
-        let s = match v { Ok(s) if !s.is_empty() => cell(s), _ => "empty".into() };
+        let s = match v { Ok(s) if !s.is_empty() => cell(s), _ => t("vide").into() };
         last = last.max(ui.painter().layout_no_wrap(s, f.clone(), p.txt).size().x + 16.0);
     }
     widths.push(last.min(220.0));
@@ -841,7 +842,7 @@ fn preview_table(ui: &mut Ui, p: &Palette, pv: &Preview, headers: &[String], nam
         let mut cells: Vec<_> = vals.iter().map(|s| (cell(s), f.clone(), p.txt_mut, false)).collect();
         cells.push(match v {
             Ok(s) if !s.is_empty() => (cell(s), f.clone(), p.txt, false),
-            _ => ("empty".into(), f.clone(), p.txt_faint, true),
+            _ => (t("vide").into(), f.clone(), p.txt_faint, true),
         });
         row(cells, y, false);
         y += rh;

@@ -17,6 +17,7 @@
 //! would be lost.
 
 use super::form::{self, Alert, Answer, Ask, Btn};
+use crate::i18n::{t, tr};
 use super::{has_table, Cmd, Command, Cx, Tool};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
@@ -104,21 +105,21 @@ impl Fmt {
     /// What the file is, in the note and the messages.
     fn noun(self) -> &'static str {
         match self {
-            Fmt::Xlsx => "workbook",
-            Fmt::Sqlite => "database",
-            Fmt::Parquet => "Parquet file",
-            Fmt::Delim(b'\t') => "TSV file",
-            Fmt::Delim(_) => "delimited file",
-            Fmt::Json => "JSON file",
-            Fmt::JsonLines => "JSON Lines file",
-            Fmt::Html => "HTML table",
-            Fmt::Markdown => "Markdown table",
-            _ => "file",
+            Fmt::Xlsx => t("classeur"),
+            Fmt::Sqlite => t("base de données"),
+            Fmt::Parquet => t("fichier Parquet"),
+            Fmt::Delim(b'\t') => t("fichier TSV"),
+            Fmt::Delim(_) => t("fichier délimité"),
+            Fmt::Json => t("fichier JSON"),
+            Fmt::JsonLines => t("fichier JSON Lines"),
+            Fmt::Html => t("tableau HTML"),
+            Fmt::Markdown => t("tableau Markdown"),
+            _ => t("fichier"),
         }
     }
 }
 
-const DELIMS: [(u8, &str, &str); 4] = [(b';', "CSV — semicolon", ";"), (b',', "CSV — comma", ","), (b'\t', "CSV — tab", "\\t"), (b'|', "CSV — pipe", "|")];
+const DELIMS: [(u8, &str, &str); 4] = [(b';', "CSV — point-virgule", ";"), (b',', "CSV — virgule", ","), (b'\t', "CSV — tabulation", "\\t"), (b'|', "CSV — barre verticale", "|")];
 
 fn enc_name(e: Enc) -> &'static str {
     e.label()
@@ -205,9 +206,14 @@ impl Lossy {
 
     /// The question's first line: how many, in how many cells, naming the first few.
     pub fn say(&self, enc: Enc) -> String {
-        let named = self.first.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-        let more = if self.chars > self.first.len() { ", and others" } else { "" };
-        format!("{} cannot write {} in {}: {named}{more}.", enc.label(), form::plural(self.chars, "character"), form::plural(self.cells, "cell"))
+        let named = self.first.iter().map(|c| tr!("« {} »", c)).collect::<Vec<_>>().join(", ");
+        let chars = if self.chars == 1 { tr!("{} caractère", form::n(self.chars)) } else { tr!("{} caractères", form::n(self.chars)) };
+        let cells = if self.cells == 1 { tr!("{} cellule", form::n(self.cells)) } else { tr!("{} cellules", form::n(self.cells)) };
+        if self.chars > self.first.len() {
+            tr!("{} ne peut pas écrire {} dans {} : {}, et d'autres.", enc.label(), chars, cells, named)
+        } else {
+            tr!("{} ne peut pas écrire {} dans {} : {}.", enc.label(), chars, cells, named)
+        }
     }
 }
 
@@ -263,7 +269,7 @@ fn enc_select(ui: &mut egui::Ui, p: &crate::sheet::theme::Palette, enc: Enc, cur
     let id = resp.id.with("menu");
     let open = egui::Popup::is_id_open(ui.ctx(), id);
     crate::sheet::widgets::field_frame(ui, p, resp.id, r, open, false, 6.0);
-    let text = if enc == current { format!("{} (current)", enc.label()) } else { enc.label().to_string() };
+    let text = if enc == current { tr!("{} (actuel)", enc.label()) } else { enc.label().to_string() };
     ui.painter().text(egui::pos2(r.min.x + 12.0, r.center().y), egui::Align2::LEFT_CENTER, text, form::ui_font(14.0), p.txt_hi);
     let chev = egui::Rect::from_center_size(egui::pos2(r.max.x - 20.0, r.center().y), egui::vec2(16.0, 12.0));
     crate::sheet::icons::paint(ui.painter(), crate::sheet::icons::Icon::SelectChevron, chev, p.txt_dim);
@@ -356,31 +362,35 @@ impl SaveAs {
     /// The note under the choices (updateSaveNote).
     fn note(&self, tab: &Tab, st: &State) -> String {
         let name = self.name.trim();
-        let where_ = if tab.path.is_some() { "beside the source" } else { "where you choose" };
+        let where_ = if tab.path.is_some() { t("à côté de la source") } else { t("là où vous le choisissez") };
         let hides = !tab.grid.hidden.is_empty();
+        let left_out = if hides { format!(" {}", t("Les colonnes masquées sont laissées de côté.")) } else { String::new() };
         if Self::exports(self.fmt) {
             let what = self.fmt.noun();
-            let rows = if self.subset(tab) { format!("the {} rows shown as a {what}", form::n(tab.shown())) } else { format!("the {what}") };
-            return format!("Writes {rows} {where_}. {} is left as it is{}.{}", tab.name, if tab.dirty() { " and keeps its pending edits" } else { "" }, if hides { " Hidden columns are left out." } else { "" });
+            let rows = if self.subset(tab) { tr!("les {} lignes affichées en {}", form::n(tab.shown()), what) } else { tr!("toutes les lignes en {}", what) };
+            let main = if tab.dirty() { tr!("Écrit {} {}. {} reste tel quel et garde ses modifications en attente.", rows, where_, tab.name) } else { tr!("Écrit {} {}. {} reste tel quel.", rows, where_, tab.name) };
+            return format!("{main}{left_out}");
         }
         if self.subset(tab) {
-            return format!("Writes the {} rows shown to a new file {where_} and opens it. {} is left as it is.{}", form::n(tab.shown()), tab.name, if hides { " Hidden columns are left out." } else { "" });
+            return format!("{}{left_out}", tr!("Écrit les {} lignes affichées dans un nouveau fichier {} et l'ouvre. {} reste tel quel.", form::n(tab.shown()), where_, tab.name));
         }
-        let kept = if hides { " Hidden columns are kept." } else { "" };
+        let kept = if hides { format!(" {}", t("Les colonnes masquées sont gardées.")) } else { String::new() };
         let cur = Self::cur_fmt(st);
         let mut changes = Vec::new();
         if self.fmt != cur {
-            changes.push(if self.fmt == Fmt::Text { "as text" } else if cur == Fmt::Text { "as a one-column CSV" } else { "re-delimited" }.to_string());
+            changes.push(if self.fmt == Fmt::Text { t("en texte") } else if cur == Fmt::Text { t("en CSV d'une colonne") } else { t("avec un autre séparateur") }.to_string());
         }
-        if self.enc != st.base.enc { changes.push(format!("re-encoded as {}", enc_name(self.enc))); }
+        if self.enc != st.base.enc { changes.push(tr!("réencodé en {}", enc_name(self.enc))); }
         if name == tab.name {
             if tab.path.is_none() {
-                "This tab is a read-only copy: change the name to write a new file.".into()
+                t("Cet onglet est une copie en lecture seule : changez le nom pour écrire un nouveau fichier.").into()
+            } else if changes.is_empty() {
+                format!("{}{kept}", tr!("Remplace {} — une copie .bak horodatée est gardée.", tab.name))
             } else {
-                format!("Overwrites {}{} — a timestamped .bak copy is kept.{}", tab.name, if changes.is_empty() { String::new() } else { format!(", {}", changes.join(", ")) }, kept)
+                format!("{}{kept}", tr!("Remplace {}, {} — une copie .bak horodatée est gardée.", tab.name, changes.join(", ")))
             }
         } else {
-            format!("Writes a new file {where_} and switches this tab to it. {} stays as it was last saved.{kept}", tab.name)
+            format!("{}{kept}", tr!("Écrit un nouveau fichier {} et fait passer cet onglet dessus. {} reste tel qu'à son dernier enregistrement.", where_, tab.name))
         }
     }
 
@@ -392,7 +402,7 @@ impl SaveAs {
     fn submit(&mut self, cx: &mut Cx) {
         let mut name = self.name.trim().to_string();
         if name.is_empty() || name.contains(['/', '\\']) {
-            self.stage = Stage::Failed(Alert::new("Enter a file name, without any folder."));
+            self.stage = Stage::Failed(Alert::new(t("Saisissez un nom de fichier, sans dossier.")));
             return;
         }
         let tab = &*cx.tab;
@@ -411,14 +421,14 @@ impl SaveAs {
         }
         // A copy never replaces the file the tab stands on.
         if Self::exports(self.fmt) && self.fmt.delimited() && name == tab.name {
-            self.stage = Stage::Failed(Alert::new("A copy needs another file name."));
+            self.stage = Stage::Failed(Alert::new(t("Une copie demande un autre nom de fichier.")));
             return;
         }
         let rows = self.subset(tab).then(|| tab.shown_ids());
         let csv = matches!(self.fmt, Fmt::Csv(_) | Fmt::Text);
         let in_place = csv && rows.is_none() && name == tab.name && tab.path.is_some();
         if in_place && self.fmt == Self::cur_fmt(st) && self.enc == st.base.enc && self.bom == st.base.bom && !tab.dirty() {
-            cx.toast(format!("{} | Nothing to save.", tab.name));
+            cx.toast(tr!("{} | Rien à enregistrer.", tab.name));
             self.stage = Stage::Failed(Alert::new(""));
             return;
         }
@@ -436,7 +446,7 @@ impl SaveAs {
     fn planned(&mut self, mut plan: Plan, cx: &mut Cx) {
         // Over a file another tab holds: refused, as Save as (that tab would no longer match it).
         if let Some(o) = crate::sheet::app::open_elsewhere(&plan.dest, cx.tab.uid).filter(|_| !plan.in_place) {
-            self.stage = Stage::Failed(Alert::new(&format!("{o} is open in another tab — close it first.")));
+            self.stage = Stage::Failed(Alert::new(tr!("{} est ouvert dans un autre onglet — fermez-le d'abord.", o)));
             return;
         }
         plan.exists = !plan.in_place && plan.dest.exists();
@@ -466,7 +476,7 @@ impl SaveAs {
         // Only an export leaves columns out: a save-as is what the tab goes on from.
         let st = if Self::exports(plan.fmt) || plan.rows.is_some() {
             let Some(st) = tab.export_st() else {
-                self.stage = Stage::Failed(Alert::new("Every column is hidden: nothing to write."));
+                self.stage = Stage::Failed(Alert::new(t("Toutes les colonnes sont masquées : rien à écrire.")));
                 return;
             };
             st
@@ -526,17 +536,17 @@ impl SaveAs {
                 let what = plan.fmt.noun();
                 let mut what = what.to_string();
                 if let Some(c) = what.get_mut(0..1) { c.make_ascii_uppercase(); }
-                let limits = if j.truncated_rows || j.truncated_cols { " · truncated to Excel's limits" } else { "" };
+                let limits = if j.truncated_rows || j.truncated_cols { format!(" · {}", t("tronqué aux limites d'Excel")) } else { String::new() };
                 // A cell holds 32 767 characters at most in a workbook: the rest is not written.
                 let cut = match j.truncated_cells {
                     0 => String::new(),
-                    1 => " · 1 cell cut to 32 767 characters (Excel's limit)".into(),
-                    k => format!(" · {} cells cut to 32 767 characters (Excel's limit)", form::n(k as usize)),
+                    1 => format!(" · {}", t("1 cellule coupée à 32 767 caractères (limite d'Excel)")),
+                    k => format!(" · {}", tr!("{} cellules coupées à 32 767 caractères (limite d'Excel)", form::n(k as usize))),
                 };
-                cx.out.push(Cmd::Toast(format!("{} | {what} written: {file} — {} rows{limits}{cut}.", tab.name, form::n(j.rows as usize))));
+                cx.out.push(Cmd::Toast(tr!("{} | {} : {} écrit — {} lignes{}{}.", tab.name, what, file, form::n(j.rows as usize), limits, cut)));
             }
             Done::Csv(..) if plan.rows.is_some() => {
-                cx.out.push(Cmd::Toast(format!("{} | {} rows exported to {file}.", tab.name, form::n(total))));
+                cx.out.push(Cmd::Toast(tr!("{} | {} lignes exportées vers {}.", tab.name, form::n(total), file)));
                 cx.out.push(Cmd::Open(plan.dest.clone()));
             }
             Done::Csv(stamp, sample, renumber) => {
@@ -560,9 +570,9 @@ impl SaveAs {
                 if !tab.dirty() || !plan.in_place { tab.renumber = renumber; tab.reload(cx.ctx); }
                 let rows = form::n(total);
                 cx.out.push(Cmd::Toast(if plan.in_place {
-                    format!("{file} | Saved in place — {rows} rows written.")
+                    tr!("{} | Enregistré à sa place — {} lignes écrites.", file, rows)
                 } else {
-                    format!("{file} | Saved as a new file — {rows} rows written, {from} left as it was.")
+                    tr!("{} | Enregistré dans un nouveau fichier — {} lignes écrites, {} laissé tel quel.", file, rows, from)
                 }));
             }
         }
@@ -579,8 +589,8 @@ impl SaveAs {
         let mut cancel = false;
         let p = cx.p.clone();
         let id = egui::Id::unique(("save-name", self.uid));
-        let (_, close) = form::modal(cx, "save", 380.0, "Save", |ui, _cx| {
-            form::label(ui, &p, "File name", 0.0);
+        let (_, close) = form::modal(cx, "save", 380.0, t("Enregistrer"), |ui, _cx| {
+            form::label(ui, &p, t("Nom du fichier"), 0.0);
             let resp = form::field(ui, &p, id, &mut self.name, ui.available_width(), true, "");
             if self.focus {
                 self.focus = false;
@@ -593,23 +603,23 @@ impl SaveAs {
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { submit = true; }
             ui.add_space(14.0);
-            form::label(ui, &p, "Format", 0.0);
+            form::label(ui, &p, t("Format"), 0.0);
             let mut pick = None;
             let mut choices: Vec<(Fmt, String, &str)> = Vec::new();
-            if cur == Fmt::Text { choices.push((Fmt::Text, "Text file — lines as they are (current)".into(), "¶")); }
+            if cur == Fmt::Text { choices.push((Fmt::Text, t("Fichier texte — lignes telles quelles (actuel)").into(), "¶")); }
             for (d, l, k) in DELIMS {
-                choices.push((Fmt::Csv(d), if Fmt::Csv(d) == cur { format!("{l} (current)") } else { l.to_string() }, k));
+                choices.push((Fmt::Csv(d), if Fmt::Csv(d) == cur { tr!("{} (actuel)", t(l)) } else { t(l).to_string() }, k));
             }
             for (f, l, k) in &choices {
                 if form::radio_key(ui, &p, self.fmt == *f, l, k) { pick = Some(*f); }
                 ui.add_space(6.0);
             }
-            form::label(ui, &p, "Or a copy, without hidden columns", 8.0);
+            form::label(ui, &p, t("Ou une copie, sans les colonnes masquées"), 8.0);
             const COPIES: [(Fmt, &str, &str); 8] = [
                 (Fmt::Xlsx, "Excel", ".xlsx"), (Fmt::Json, "JSON", ".json"),
                 (Fmt::Sqlite, "SQLite", ".sqlite"), (Fmt::JsonLines, "JSON Lines", ".jsonl"),
-                (Fmt::Parquet, "Parquet", ".parquet"), (Fmt::Html, "HTML table", ".html"),
-                (Fmt::Delim(b'\t'), "TSV", ".tsv"), (Fmt::Markdown, "Markdown table", ".md"),
+                (Fmt::Parquet, "Parquet", ".parquet"), (Fmt::Html, "Tableau HTML", ".html"),
+                (Fmt::Delim(b'\t'), "TSV", ".tsv"), (Fmt::Markdown, "Tableau Markdown", ".md"),
             ];
             let half = (ui.available_width() - 16.0) / 2.0;
             for pair in COPIES.chunks(2) {
@@ -618,7 +628,7 @@ impl SaveAs {
                     for (f, l, k) in pair {
                         ui.allocate_ui(egui::vec2(half, 20.0), |ui| {
                             ui.set_width(half);
-                            if form::radio_key(ui, &p, self.fmt == *f, l, k) { pick = Some(*f); }
+                            if form::radio_key(ui, &p, self.fmt == *f, t(*l), k) { pick = Some(*f); }
                         });
                     }
                 });
@@ -629,7 +639,7 @@ impl SaveAs {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 ui.allocate_ui(egui::vec2(half, 20.0), |ui| {
                     ui.set_width(half);
-                    if form::radio(ui, &p, other, "Other delimiter") { pick = Some(Fmt::Delim(custom_delim(&self.custom).unwrap_or(b'~'))); }
+                    if form::radio(ui, &p, other, t("Autre séparateur")) { pick = Some(Fmt::Delim(custom_delim(&self.custom).unwrap_or(b'~'))); }
                 });
                 if other {
                     let was = self.custom.clone();
@@ -654,7 +664,7 @@ impl SaveAs {
                 self.fmt = f;
             }
             if self.fmt.delimited() {
-                form::label(ui, &p, "Encoding", 6.0);
+                form::label(ui, &p, t("Encodage"), 6.0);
                 if let Some(e) = enc_select(ui, &p, self.enc, st.base.enc) {
                     self.enc = e;
                     // Written as read: the BOM if the file had one; UTF-16 and UTF-32 always with one.
@@ -663,12 +673,12 @@ impl SaveAs {
                 ui.add_space(6.0);
                 if self.enc == Enc::Utf8 {
                     ui.add_space(4.0);
-                    form::check(ui, &p, &mut self.bom, "With a BOM — Excel then reads the accents right");
+                    form::check(ui, &p, &mut self.bom, t("Avec un BOM — Excel lit alors bien les accents"));
                     ui.add_space(6.0);
                 }
                 // The name says it: what ends in .z64 is written compressed.
                 let mut packed = z64file::strip(self.name.trim()).is_some();
-                if form::check(ui, &p, &mut packed, "Compressed as z64 — opens here just the same") {
+                if form::check(ui, &p, &mut packed, t("Compressé en z64 — s'ouvre ici tout pareil")) {
                     self.name = z64_name(self.name.trim(), packed);
                 }
                 ui.add_space(6.0);
@@ -676,7 +686,7 @@ impl SaveAs {
             if filtered {
                 ui.add_space(6.0);
                 let mut only = self.only();
-                if form::check(ui, &p, &mut only, &format!("Only the rows shown ({} of {})", form::n(shown), form::n(st.len()))) { self.only_shown = Some(only); }
+                if form::check(ui, &p, &mut only, &tr!("Seulement les lignes affichées ({} sur {})", form::n(shown), form::n(st.len()))) { self.only_shown = Some(only); }
                 ui.add_space(6.0);
             }
             ui.add_space(4.0);
@@ -686,7 +696,7 @@ impl SaveAs {
             ui.painter().galley(r.min, g, p.txt_mut);
             ui.add_space(16.0);
             let blocked = self.subset_same_name(&tab_name);
-            match form::actions(ui, &p, &[Btn::outline("Cancel"), Btn::primary("Save").enabled(!blocked)]) {
+            match form::actions(ui, &p, &[Btn::outline(t("Ne rien changer")), Btn::primary(t("Enregistrer")).enabled(!blocked)]) {
                 Some(0) => cancel = true,
                 Some(_) => submit = true,
                 None => {}
@@ -714,11 +724,11 @@ impl Tool for SaveAs {
             },
             Stage::ConfirmOverwrite(plan) => {
                 let a = Ask {
-                    main: &format!("\"{}\" already exists. Overwrite it?", form::file_name(&plan.dest)),
-                    sub: if plan.fmt.delimited() { "A timestamped .bak copy of it is kept." } else { "" },
+                    main: &tr!("« {} » existe déjà. L'écraser ?", form::file_name(&plan.dest)),
+                    sub: if plan.fmt.delimited() { t("Une copie .bak horodatée en est gardée.") } else { "" },
                     choices: &[],
-                    cancel: Some("Cancel"),
-                    ok: "Overwrite",
+                    cancel: Some(t("Ne rien changer")),
+                    ok: t("Écraser"),
                     danger: true,
                 };
                 match form::ask(cx, "save-exists", &a) {
@@ -736,10 +746,10 @@ impl Tool for SaveAs {
             Stage::ConfirmLossy(l, plan) => {
                 let a = Ask {
                     main: &l.say(plan.enc),
-                    sub: "UTF-8 holds them all. Replaced, each is written as \"?\" and is lost.",
-                    choices: &["Save as UTF-8"],
-                    cancel: Some("Cancel"),
-                    ok: "Replace with \"?\"",
+                    sub: t("L'UTF-8 les contient tous. Remplacé, chacun est écrit « ? » et perdu."),
+                    choices: &[t("Enregistrer en UTF-8")],
+                    cancel: Some(t("Ne rien changer")),
+                    ok: t("Remplacer par « ? »"),
                     danger: true,
                 };
                 match form::ask(cx, "save-lossy", &a) {
@@ -757,9 +767,9 @@ impl Tool for SaveAs {
                 Some(Err((true, _))) => self.stage = Stage::Changed(plan),
                 Some(Err((_, e))) if e == convert::CANCELLED => {}
                 Some(Err((_, e))) => {
-                    let what = if Self::exports(plan.fmt) && !plan.fmt.delimited() { format!("Could not build the {}:", plan.fmt.noun()) } else { format!("Could not write \"{}\":", plan.dest.display()) };
+                    let what = if Self::exports(plan.fmt) && !plan.fmt.delimited() { tr!("Impossible de produire le fichier ({}) :", plan.fmt.noun()) } else { tr!("Impossible d'écrire « {} » :", plan.dest.display()) };
                     // Written beside, then renamed: a failed save leaves the file as it was.
-                    let safe = if plan.in_place { "\n\nThe original file is untouched." } else { "" };
+                    let safe = if plan.in_place { format!("\n\n{}", t("Le fichier d'origine est intact.")) } else { String::new() };
                     self.stage = Stage::Failed(Alert::new(format!("{what}\n\n{e}{safe}")));
                 }
                 None => {
@@ -767,9 +777,9 @@ impl Tool for SaveAs {
                     if job.elapsed().as_millis() > 300 && !self.quiet {
                         let book = Self::exports(plan.fmt) && !plan.fmt.delimited();
                         let k = job.progress.load(Ordering::Relaxed);
-                        let sub = if book { format!("{} %", (k as f32 / (2 * total.max(1)) as f32 * 100.0).min(100.0) as u32) } else { format!("{} rows.", form::n(total)) };
+                        let sub = if book { format!("{} %", (k as f32 / (2 * total.max(1)) as f32 * 100.0).min(100.0) as u32) } else { tr!("{} lignes.", form::n(total)) };
                         // A workbook can be stopped; a CSV save is atomic and short: only hidden.
-                        let a = Ask { main: &format!("Writing {}…", form::file_name(&plan.dest)), sub: &sub, choices: &[], cancel: None, ok: if book { "Stop" } else { "Hide" }, danger: false };
+                        let a = Ask { main: &tr!("Écriture de {}…", form::file_name(&plan.dest)), sub: &sub, choices: &[], cancel: None, ok: if book { t("Arrêter") } else { t("Masquer") }, danger: false };
                         if form::ask(cx, "save-busy", &a).is_some() {
                             if book { job.cancel(); } else { self.quiet = true; }
                         }
@@ -780,11 +790,11 @@ impl Tool for SaveAs {
             },
             Stage::Changed(plan) => {
                 let a = Ask {
-                    main: "The file changed on disk",
-                    sub: "Another program changed this file since it was opened. Overwrite it anyway?",
+                    main: t("Le fichier a changé sur le disque"),
+                    sub: t("Un autre programme a modifié ce fichier depuis son ouverture. L'écraser quand même ?"),
                     choices: &[],
-                    cancel: Some("Cancel"),
-                    ok: "Overwrite",
+                    cancel: Some(t("Ne rien changer")),
+                    ok: t("Écraser"),
                     danger: true,
                 };
                 match form::ask(cx, "save-changed", &a) {
@@ -825,7 +835,7 @@ struct Extract {
 impl Extract {
     fn write(&mut self, dest: PathBuf, rows: Arc<Vec<RowId>>, cx: &mut Cx) {
         let Some(st) = cx.tab.export_st() else {
-            self.stage = XStage::Failed(Alert::new("Every column is hidden: nothing to write."));
+            self.stage = XStage::Failed(Alert::new(t("Toutes les colonnes sont masquées : rien à écrire.")));
             return;
         };
         let n = rows.len();
@@ -846,7 +856,7 @@ impl Tool for Extract {
                 if cx.tab.table.is_none() { return false; }
                 let rows = cx.tab.shown_ids();
                 if rows.is_empty() {
-                    self.stage = XStage::Failed(Alert::new("No row to copy."));
+                    self.stage = XStage::Failed(Alert::new(t("Aucune ligne à copier.")));
                     return true;
                 }
                 match cx.tab.path.clone() {
@@ -856,7 +866,7 @@ impl Tool for Extract {
                         let dest = (0..1000).find_map(|_| { name = next_name(&name); let d = path.with_file_name(&name); (!d.exists()).then_some(d) });
                         match dest {
                             Some(d) => self.write(d, rows, cx),
-                            None => self.stage = XStage::Failed(Alert::new("No free file name found beside the source.")),
+                            None => self.stage = XStage::Failed(Alert::new(t("Aucun nom de fichier libre trouvé à côté de la source."))),
                         }
                     }
                     None => self.stage = XStage::Picking(form::pick_save(cx.ctx, &next_name(&cx.tab.name), None), rows),
@@ -869,12 +879,12 @@ impl Tool for Extract {
             },
             XStage::Writing(mut job, dest, n) => match job.poll() {
                 Some(Ok(sw)) => {
-                    cx.toast(format!("{} | {} rows exported to {}.", cx.tab.name, form::n(n), form::file_name(&dest)));
+                    cx.toast(tr!("{} | {} lignes exportées vers {}.", cx.tab.name, form::n(n), form::file_name(&dest)));
                     if let Some(sw) = sw { cx.toast(format!("{} | {}", form::file_name(&dest), sw.says())); }
                     cx.out.push(Cmd::Open(dest));
                     return false;
                 }
-                Some(Err(e)) => self.stage = XStage::Failed(Alert::new(format!("Could not write {}.\n\n{e}", form::file_name(&dest)))),
+                Some(Err(e)) => self.stage = XStage::Failed(Alert::new(tr!("Impossible d'écrire {}.\n\n{}", form::file_name(&dest), e))),
                 None => self.stage = XStage::Writing(job, dest, n),
             },
             XStage::Failed(a) => {
@@ -907,10 +917,10 @@ impl Tool for Discard {
             self.summary = Some(r.unwrap_or_default().split(' ').map(|w| w.parse::<usize>().map_or_else(|_| w.to_string(), form::n)).collect::<Vec<_>>().join(" "));
         }
         let sub = match &self.summary {
-            Some(s) if !s.is_empty() => format!("{s} in {}.", cx.tab.name),
-            _ => format!("The edits of {} are dropped and the file is read again.", cx.tab.name),
+            Some(s) if !s.is_empty() => tr!("{} dans {}.", s, cx.tab.name),
+            _ => tr!("Les modifications de {} sont abandonnées et le fichier est relu.", cx.tab.name),
         };
-        let a = Ask { main: "Discard the edits?", sub: &sub, choices: &[], cancel: Some("Cancel"), ok: "Discard", danger: false };
+        let a = Ask { main: t("Abandonner les modifications ?"), sub: &sub, choices: &[], cancel: Some(t("Ne rien changer")), ok: t("Abandonner"), danger: false };
         match form::ask(cx, "discard", &a) {
             Some(Answer::Ok) => {
                 let tab = &mut *cx.tab;
@@ -956,6 +966,6 @@ mod tests {
         let t = tenet_grid_engine::Table::new(Arc::new(tenet_grid_engine::Base::from_bytes("a,b\n한글,東\n한,x\n".as_bytes().to_vec(), Default::default())), None);
         let l = unencodable(&t.st, Enc::ShiftJis, None, &no).unwrap();
         assert_eq!((l.cells, l.chars, &l.first), (2, 3, &vec!['한', '글']));
-        assert_eq!(l.say(Enc::ShiftJis), "Shift_JIS cannot write 3 characters in 2 cells: \"한\", \"글\", and others.");
+        assert_eq!(l.say(Enc::ShiftJis), "Shift_JIS ne peut pas écrire 3 caractères dans 2 cellules : « 한 », « 글 », et d'autres.");
     }
 }

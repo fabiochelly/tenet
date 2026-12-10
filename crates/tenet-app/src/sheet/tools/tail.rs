@@ -9,6 +9,7 @@
 //! `state(uid)` tells the status bar what to show, `toggle` turns it on or off.
 
 use super::{Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
 use tenet_grid_engine::tail::{self, Follower, Tail};
@@ -64,19 +65,19 @@ pub fn commands() -> Vec<Command> {
 pub fn toggle(cx: &mut Cx) -> Option<Box<dyn Tool>> {
     let uid = cx.tab.uid;
     if with(|m| m.remove(&uid)).is_some() {
-        cx.toast(format!("{} | No longer following the file.", cx.tab.name));
+        cx.toast(tr!("{} | Le fichier n'est plus suivi.", cx.tab.name));
         return None;
     }
     let st = cx.tab.st()?;
     if let Some(why) = tail::cannot_follow(&st.base) {
-        let more = if !st.base.dialect.lines { "\n\nRead the file as Raw text first (the delimiter menu of the status bar)." } else { "" };
-        cx.toast(format!("{why}{}", more.replace("\n\n", " ")));
+        let more = if !st.base.dialect.lines { t(" Lisez d'abord le fichier en texte brut (le menu du séparateur dans la barre d'état).") } else { "" };
+        cx.toast(format!("{why}{more}"));
         return None;
     }
     static TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let token = TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     with(|m| m.insert(uid, (Follow::On, token)));
-    cx.toast(format!("{} | Following the end of the file: new lines appear as they are written.", cx.tab.name));
+    cx.toast(tr!("{} | Suivi de la fin du fichier : les nouvelles lignes apparaissent à mesure qu'elles sont écrites.", cx.tab.name));
     // Starting at the end.
     cx.tab.grid.scroll = f64::MAX / 4.0;
     Some(Box::new(Tailer { uid, token, follower: Arc::new(Mutex::new(Follower::new())), job: None, next: Instant::now() }))
@@ -120,7 +121,7 @@ impl Tool for Tailer {
                     }
                 }
                 Err(e) => {
-                    if state(self.uid) != Some(Follow::Error) { cx.toast(format!("{} | Follow: {e}", cx.tab.name)); }
+                    if state(self.uid) != Some(Follow::Error) { cx.toast(tr!("{} | Suivi : {}", cx.tab.name, e)); }
                     set(Follow::Error);
                 }
             }

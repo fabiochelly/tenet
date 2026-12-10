@@ -5,6 +5,7 @@
 
 use super::edit_kit::{self as form, Btn, Live, Snap, Td, Th};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
 use tenet_grid_engine::edit::lookup::{self as lk, Index, LookupPlan, Match, Shown, Stats};
@@ -91,7 +92,7 @@ struct Src {
     st: State,
 }
 
-const MODES: [(Match, &str); 3] = [(Match::Exact, "Exact keys"), (Match::Loose, "Ignoring case and surrounding spaces"), (Match::Slug, "Slugified")];
+const MODES: [(Match, &str); 3] = [(Match::Exact, "Clés exactes"), (Match::Loose, "Sans tenir compte de la casse ni des espaces autour"), (Match::Slug, "Simplifiées (slug)")];
 
 pub struct LookupTool {
     key: usize,
@@ -131,8 +132,8 @@ impl LookupTool {
     /// The system's file dialog, then the file read — off the UI thread.
     fn pick(&mut self, ctx: &eframe::egui::Context) {
         self.picking = Some(Job::spawn(ctx, |_, _| {
-            let path = rfd::FileDialog::new().add_filter("CSV and text", &["csv", "tsv", "txt", "tab", "psv", "dat", "z64"]).add_filter("All files", &["*"]).pick_file()?;
-            Some(tenet_grid_engine::combine::Source::open(&path).map(|s| (s.name, s.st)).map_err(|e| format!("Cannot read {}: {e}", path.display())))
+            let path = rfd::FileDialog::new().add_filter(t("CSV et texte"), &["csv", "tsv", "txt", "tab", "psv", "dat", "z64"]).add_filter(t("Tous les fichiers"), &["*"]).pick_file()?;
+            Some(tenet_grid_engine::combine::Source::open(&path).map(|s| (s.name, s.st)).map_err(|e| tr!("Impossible de lire {} : {}", path.display(), e)))
         }));
     }
 
@@ -184,7 +185,7 @@ impl Tool for LookupTool {
                 return true;
             }
             // No other tab: say so, and offer a file instead.
-            return match form::message(cx.ctx, p, m, "lookup-none", self.error.as_deref().unwrap_or(lk::NO_OTHER_FILE), "Choose a file…", Some("Cancel"), false) {
+            return match form::message(cx.ctx, p, m, "lookup-none", self.error.as_deref().unwrap_or(lk::NO_OTHER_FILE), t("Choisir un fichier…"), Some(t("Ne rien changer")), false) {
                 Some(0) => {
                     self.error = None;
                     self.pick(cx.ctx);
@@ -226,45 +227,45 @@ impl Tool for LookupTool {
         let (mut go, mut cancel, mut choose) = (false, false, false);
         let mut src_pick = si;
         let mut opts_src: Vec<String> = srcs.iter().map(|s| s.name.clone()).collect();
-        opts_src.push("Choose a file…".into());
-        let open = form::modal(cx.ctx, p, m, "lookup", 560.0, "Look up values in another tab", |ui| {
+        opts_src.push(t("Choisir un fichier…").into());
+        let open = form::modal(cx.ctx, p, m, "lookup", 560.0, t("Chercher des valeurs dans un autre onglet"), |ui| {
             let w = ui.available_width();
             let cw = ((w - 20.0) / 3.0).floor();
             ui.allocate_ui_with_layout(vec2(w, 48.0), Layout::left_to_right(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.vertical(|ui| {
                     ui.set_width(cw);
-                    form::label(ui, p, "Key in this tab", 0.0);
+                    form::label(ui, p, t("Clé dans cet onglet"), 0.0);
                     if form::select(ui, p, m, Id::unique("lk-key"), &mut self.key, &heads, cw) {
                         self.user_key = true;
                     }
                 });
                 ui.vertical(|ui| {
                     ui.set_width(cw);
-                    form::label(ui, p, "Look up in the tab", 0.0);
+                    form::label(ui, p, t("Chercher dans l'onglet"), 0.0);
                     form::select(ui, p, m, Id::unique("lk-src"), &mut src_pick, &opts_src, cw);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(cw);
-                    form::label(ui, p, "…on its column", 0.0);
+                    form::label(ui, p, t("…sur sa colonne"), 0.0);
                     form::select(ui, p, m, Id::unique("lk-skey"), &mut self.skey, &src_heads, cw);
                 });
             });
             form::opts(ui, 10.0, |ui| {
                 for (mode, label) in MODES {
-                    if form::radio(ui, p, self.mode == mode, label) {
+                    if form::radio(ui, p, self.mode == mode, t(label)) {
                         self.mode = mode;
                     }
                 }
             });
-            form::label(ui, p, "Columns to bring over — added right after the key, in the order ticked", 12.0);
+            form::label(ui, p, t("Colonnes à rapporter — ajoutées juste après la clé, dans l'ordre coché"), 12.0);
             let items: Vec<(usize, String)> = src_heads.iter().cloned().enumerate().filter(|(c, _)| *c != self.skey).collect();
             form::ordered_list(ui, p, Id::unique("lk-cols"), &items, &mut self.cols);
             ui.add_space(10.0);
             let note = match (&self.error, stats) {
                 (Some(e), _) => e.clone(),
                 (None, Some(s)) => lk::stats_note(&s, &src.name, idx.as_ref().map_or(0, |i| i.dups)),
-                (None, None) => format!("Reading {}…", src.name),
+                (None, None) => tr!("Lecture de {}…", src.name),
             };
             form::stat(ui, p, &note, p.txt_hi);
             match &idx {
@@ -283,8 +284,8 @@ impl Tool for LookupTool {
             ui.add_space(16.0);
             form::actions(ui, |ui| {
                 let can = !self.cols.is_empty() && stats.is_some_and(|s| s.hit > 0) && self.apply.is_none();
-                go = form::button(ui, p, Btn::Prim, "Add the columns", can).clicked();
-                cancel = form::button(ui, p, Btn::Outline, "Cancel", true).clicked();
+                go = form::button(ui, p, Btn::Prim, t("Ajouter les colonnes"), can).clicked();
+                cancel = form::button(ui, p, Btn::Outline, t("Ne rien changer"), true).clicked();
             });
         });
         if src_pick != si {

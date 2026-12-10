@@ -11,6 +11,7 @@
 //! (totals, fills, strip marks) is a `Job`, and until it
 //! ends the previous picture stays — never a frame drawn differently and back.
 
+use crate::i18n::{t, tr};
 use crate::sheet::colpanel;
 use crate::fonts;
 use crate::sheet::icons::{self, Icon};
@@ -545,7 +546,8 @@ fn peek_text(v: &str) -> String {
         chars += 1;
     }
     if cut {
-        out.push_str(&format!("…\n{} chars · F2: all", fmt_int(v.chars().count())));
+        out.push_str("…\n");
+        out.push_str(&tr!("{} caractères · F2 : tout", fmt_int(v.chars().count())));
     }
     out
 }
@@ -649,26 +651,26 @@ pub fn move_column(tab: &mut Tab, from: usize, to: usize, ctx: &egui::Context) {
     let new = |c: usize| order.iter().position(|&x| x == c);
     crate::sheet::tools::edit_kit::remap_columns(tab, n, new, ctx);
     let name = tab.heads().get(to).cloned().unwrap_or_default();
-    tab.grid.notice = Some(format!("Column \"{name}\" moved — not written yet, use Save."));
+    tab.grid.notice = Some(tr!("Colonne « {} » déplacée — pas encore écrite, utilisez Enregistrer.", name));
 }
 
 /// Freezes every column up to `col` — or none, when they already are. Refused when they
 /// would take most of the grid: nothing would be left to scroll.
 pub fn freeze_to(tab: &mut Tab, col: usize) {
     let g = &mut tab.grid;
-    if g.frozen == col + 1 { g.frozen = 0; g.notice = Some("Columns unfrozen.".into()); return; }
+    if g.frozen == col + 1 { g.frozen = 0; g.notice = Some(t("Colonnes libérées.").into()); return; }
     // "The first column": the first shown (a hidden column 0 is not the one in view).
     let ncols = g.widths.len();
     let col = if col == 0 { (0..ncols).find(|c| !g.hidden.contains(c)).unwrap_or(0) } else { col };
     let w: f32 = (0..=col).map(|c| g.w(c)).sum();
     if g.view_w > 0.0 && w > g.view_w * 0.8 {
-        g.notice = Some("Not frozen: those columns would fill most of the window. Narrow them, or freeze fewer.".into());
+        g.notice = Some(t("Non figées : ces colonnes rempliraient presque toute la fenêtre. Rétrécissez-les, ou figez-en moins.").into());
         return;
     }
     g.frozen = col + 1;
     g.xoff = 0.0;
     let name = tab.heads().get(col).cloned().unwrap_or_default();
-    tab.grid.notice = Some(if col == 0 || tab.grid.frozen == 1 { format!("Column \"{name}\" frozen: it stays in view when scrolling sideways.") } else { format!("Columns frozen up to \"{name}\": they stay in view when scrolling sideways.") });
+    tab.grid.notice = Some(if col == 0 || tab.grid.frozen == 1 { tr!("Colonne « {} » figée : elle reste visible au défilement horizontal.", name) } else { tr!("Colonnes figées jusqu'à « {} » : elles restent visibles au défilement horizontal.", name) });
 }
 
 /// The kind badge's width before a title (an 18 px capsule round a 12 px glyph, at most 26).
@@ -685,7 +687,7 @@ pub fn fit_column(tab: &mut Tab, st: &State, ctx: &egui::Context, c: usize, m: &
     let Some(&from) = tab.grid.widths.get(c) else { return };
     let to = fit_width(ctx, st, tab, c, m);
     tab.grid.width_to = Some((c, from, to, Instant::now()));
-    tab.grid.notice = Some(format!("Column \"{}\" fitted to its content.", tab.heads().get(c).map_or("", |s| s.as_str())));
+    tab.grid.notice = Some(tr!("Colonne « {} » ajustée à son contenu.", tab.heads().get(c).map_or("", |s| s.as_str())));
     ctx.request_repaint();
 }
 
@@ -1426,7 +1428,7 @@ fn poll_jobs(tab: &mut Tab, actions: &mut Vec<Action>) {
             g.select(Cell { row, col }, false);
             g.set_top(row.saturating_sub(g.page / 2));
         } else {
-            g.notice = Some("No row shown holds that value.".into());
+            g.notice = Some(t("Aucune ligne affichée ne contient cette valeur.").into());
         }
     }
     if let Some((j, pasted)) = &mut g.patch_job {
@@ -1625,7 +1627,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
                         let s = s.trim();
                         if is_link(s) {
                             let url = if s.contains('@') && !s.contains("://") { format!("mailto:{s}") } else { s.to_string() };
-                            tab.grid.notice = Some(format!("Opened {url}"));
+                            tab.grid.notice = Some(tr!("Ouvert : {}", url));
                             ctx.open_url(egui::OpenUrl::new_tab(url));
                         }
                     }
@@ -2064,7 +2066,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
         }
     }
     if rows == 0 {
-        let msg = if st.is_empty() { "Empty file" } else { "No row matches the filters" };
+        let msg = if st.is_empty() { t("Fichier vide") } else { t("Aucune ligne ne correspond aux filtres") };
         pb.text(body.center_top() + vec2(0.0, 40.0), Align2::CENTER_CENTER, msg, FontId::proportional(14.0), p.txt_mut);
     }
     // Gutter rule, on every band.
@@ -2327,7 +2329,7 @@ fn dup_hover(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, bo
             if let Some((tr, _)) = cell_rect(target, &tab.grid) {
                 painter.with_clip_rect(body).rect_stroke(tr, 0.0, Stroke::new(2.0, alpha(p.accent, 0.7)), StrokeKind::Inside);
             }
-            tip(&ctx, p, m, br, if dir < 0 { "Copy up" } else { "Copy down" });
+            tip(&ctx, p, m, br, if dir < 0 { t("Copier vers le haut") } else { t("Copier vers le bas") });
         }
         icons::paint(&fg, if dir < 0 { Icon::ChevronUpBold } else { Icon::ChevronDownBold }, Rect::from_center_size(br.center(), vec2(14.0, 14.0)), p.txt_hi);
         if r.clicked() {
@@ -2388,34 +2390,34 @@ fn row_menu(ui: &mut Ui, tab: &mut Tab, st: &State, ncols: usize, p: &Palette, m
         width(ui, 230.0);
         if pos >= tab.shown() || tab.shown_id(pos) != id { ui.close(); return; }
         let rec = (id as usize + 1).saturating_sub(st.header as usize);
-        head(ui, p, &format!("Row {}", fmt_int(rec)));
-        if Item::new("Insert a row above").icon(Icon::RowAbove).show(ui, p).clicked() { actions.push(Action::InsertRows { before: pos, count: 1 }); ui.close(); }
-        if Item::new("Insert a row below").icon(Icon::RowBelow).show(ui, p).clicked() { actions.push(Action::InsertRows { before: pos + 1, count: 1 }); ui.close(); }
-        if Item::new("Duplicate below").icon(Icon::Copy).show(ui, p).clicked() { duplicate_row(tab, pos, &ctx); ui.close(); }
+        head(ui, p, &tr!("Ligne {}", fmt_int(rec)));
+        if Item::new(t("Insérer une ligne au-dessus")).icon(Icon::RowAbove).show(ui, p).clicked() { actions.push(Action::InsertRows { before: pos, count: 1 }); ui.close(); }
+        if Item::new(t("Insérer une ligne au-dessous")).icon(Icon::RowBelow).show(ui, p).clicked() { actions.push(Action::InsertRows { before: pos + 1, count: 1 }); ui.close(); }
+        if Item::new(t("Dupliquer au-dessous")).icon(Icon::Copy).show(ui, p).clicked() { duplicate_row(tab, pos, &ctx); ui.close(); }
         sep(ui, p);
-        if Item::new("Row card — every field as a form").icon(Icon::Card).show(ui, p).clicked() {
+        if Item::new(t("Fiche de la ligne — chaque champ dans un formulaire")).icon(Icon::Card).show(ui, p).clicked() {
             tab.grid.select(Cell { row: pos, col: tab.grid.cursor.map_or(0, |c| c.col) }, false);
             actions.push(Action::RowCard);
             ui.close();
         }
-        if Item::new("Raw line — as it sits in the file").icon(Icon::FileText).show(ui, p).clicked() {
+        if Item::new(t("Ligne brute — telle qu'elle est dans le fichier")).icon(Icon::FileText).show(ui, p).clicked() {
             tab.grid.select(Cell { row: pos, col: tab.grid.cursor.map_or(0, |c| c.col) }, false);
             actions.push(Action::RowCardRaw);
             ui.close();
         }
-        if Item::new("Why does this row look wrong?").icon(Icon::Code).show(ui, p).clicked() { actions.push(Action::Diagnose(id)); ui.close(); }
+        if Item::new(t("Pourquoi cette ligne semble-t-elle fausse ?")).icon(Icon::Code).show(ui, p).clicked() { actions.push(Action::Diagnose(id)); ui.close(); }
         crate::sheet::tools::range::menu_items(ui, tab, pos, p, actions);
         sep(ui, p);
         let many = tab.grid.range().filter(|(r, _)| r.contains(&pos) && r.end() > r.start()).map(|(r, _)| r);
         match many {
             Some(r) => {
-                if Item::new(&format!("Delete the {} selected rows", fmt_int(r.end() - r.start() + 1))).icon(Icon::Trash).danger().show(ui, p).clicked() {
+                if Item::new(&tr!("Supprimer les {} lignes sélectionnées", fmt_int(r.end() - r.start() + 1))).icon(Icon::Trash).danger().show(ui, p).clicked() {
                     actions.push(Action::DeleteRows(r.map(|q| tab.shown_id(q)).collect()));
                     ui.close();
                 }
             }
             None => {
-                if Item::new("Delete the row").icon(Icon::Trash).danger().show(ui, p).clicked() { actions.push(Action::DeleteRows(vec![id])); ui.close(); }
+                if Item::new(t("Supprimer la ligne")).icon(Icon::Trash).danger().show(ui, p).clicked() { actions.push(Action::DeleteRows(vec![id])); ui.close(); }
             }
         }
         let _ = ncols;
@@ -2452,7 +2454,7 @@ pub fn duplicate_row(tab: &mut Tab, pos: usize, ctx: &egui::Context) {
     }
     tab.after_edit(false, ctx);
     // Said, with Undo (as the web's "Row duplicated").
-    tab.grid.notice = Some(format!("Row {} duplicated — not written yet, use Save.", fmt_int(fpos + 1)));
+    tab.grid.notice = Some(tr!("Ligne {} dupliquée — pas encore écrite, utilisez Enregistrer.", fmt_int(fpos + 1)));
 }
 
 /// The group at the top of the view, floating 4 px under the header over the sort column.
@@ -2466,7 +2468,7 @@ fn group_tag(tab: &Tab, st: &State, painter: &egui::Painter, body: Rect, vis: &[
     let top = (tab.grid.top + (tab.grid.off > 0.0) as usize).min(tab.shown().saturating_sub(1));
     let v = st.cell(tab.shown_id(top), gc);
     let v = v.trim();
-    let text = if v.is_empty() { "(empty)".to_string() } else { display(v).into_owned() };
+    let text = if v.is_empty() { t("(vide)").to_string() } else { display(v).into_owned() };
     let mut job = LayoutJob::simple_singleline(text, semibold(12.0), p.txt_strong);
     job.wrap = TextWrapping { max_width: right - left - 18.0 - 2.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let g = painter.layout_job(job);
@@ -2649,7 +2651,7 @@ fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, band:
         painter.galley(pos2(((br.center().x - g.size().x / 2.0) * 2.0).round() / 2.0, ((br.center().y - g.size().y / 2.0) * 2.0).round() / 2.0), g, p.on_prim);
     }
     if sresp.hovered() && !open {
-        tip(&ctx, p, m, sr, &if nh > 0 { format!("Columns: show, hide, reorder — {nh} hidden") } else { "Columns: show, hide, reorder".to_string() });
+        tip(&ctx, p, m, sr, &if nh > 0 { tr!("Colonnes : afficher, masquer, réordonner — {} masquées", nh) } else { t("Colonnes : afficher, masquer, réordonner").to_string() });
     }
     let shown = egui::Popup::menu(&sresp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -2662,7 +2664,7 @@ fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, band:
         let ir = Rect::from_min_max(pos2(gx, r.min.y), pos2(gx + gw, r.max.y));
         let b = ui.interact(ir, ui.scope_id().with("g-filters"), Sense::click());
         icons::funnel(painter, Rect::from_center_size(ir.center(), vec2(13.0, 13.0)), true, if b.hovered() { p.txt_mut } else { p.txt_faint });
-        if b.hovered() { tip(&ctx, p, m, ir, "Hide the filter row (its filters are cleared)"); }
+        if b.hovered() { tip(&ctx, p, m, ir, t("Masquer la ligne des filtres (ses filtres sont effacés)")); }
         if b.clicked() { actions.push(Action::ToggleFilters); }
     }
     for yy in [Some(band.head.max.y), band.filt.map(|r| r.max.y)].into_iter().flatten() {
@@ -2677,15 +2679,15 @@ pub(crate) fn kind_style(tab: &Tab, c: usize, p: &Palette) -> (Option<&'static s
     let rich = tab.rich.get(c).and_then(|r| r.as_ref());
     let (glyph, base, col, name) = match (kind, rich) {
         (Kind::Text, Some(r)) => match r {
-            Rich::Url => (Some("↗"), p.accent, p.accent_2, "links"),
-            Rich::Email => (Some("@"), p.accent, p.accent_2, "e-mails"),
-            Rich::Bool { .. } => (Some("✓"), p.accent, p.accent_2, "yes / no"),
-            Rich::Color => (Some("◐"), p.accent, p.accent_2, "colours"),
+            Rich::Url => (Some("↗"), p.accent, p.accent_2, t("liens")),
+            Rich::Email => (Some("@"), p.accent, p.accent_2, t("e-mails")),
+            Rich::Bool { .. } => (Some("✓"), p.accent, p.accent_2, t("oui / non")),
+            Rich::Color => (Some("◐"), p.accent, p.accent_2, t("couleurs")),
             Rich::Json => (Some("{}"), p.accent, p.accent_2, "JSON"),
         },
-        (Kind::Number, _) => (Some("#"), p.cyan, p.cyan_txt, "numbers"),
-        (Kind::Date, _) => (None, p.violet, p.violet_txt, "dates"),
-        (Kind::Text, None) => (Some("Aa"), p.gray, p.txt_dim, "text"),
+        (Kind::Number, _) => (Some("#"), p.cyan, p.cyan_txt, t("nombres")),
+        (Kind::Date, _) => (None, p.violet, p.violet_txt, t("dates")),
+        (Kind::Text, None) => (Some("Aa"), p.gray, p.txt_dim, t("texte")),
     };
     if tab.sort.iter().any(|k| k.col == c) { (glyph, p.prim, p.prim, name) } else { (glyph, base, col, name) }
 }
@@ -2740,7 +2742,7 @@ fn header_col(ui: &mut Ui, tab: &mut Tab, st: &State, heads: &[String], painter:
         tab.grid.cursor = Some(Cell { row: tab.shown() - 1, col: c });
     }
     let on_badge = bresp.hovered();
-    if on_badge { tip(&ctx, p, m, br, &format!("Column {c} · {title} · {kind_name}")); }
+    if on_badge { tip(&ctx, p, m, br, &tr!("Colonne {} · {} · {}", c, title, kind_name)); }
     // Not sorted on, the title hovered (not its badge, ▾ or edge): the arrow a click would
     // bring, in grey, where the sort arrow goes (its room taken from the title as for one).
     let renaming = tab.grid.renaming.as_ref().is_some_and(|r| r.0 == c);
@@ -2889,7 +2891,7 @@ fn header_col(ui: &mut Ui, tab: &mut Tab, st: &State, heads: &[String], painter:
             if inner.width() > 4.0 {
                 let te = egui::TextEdit::singleline(&mut tab.col_filters[c])
                     .id(fid)
-                    .hint_text(egui::RichText::new("Filter").font(FontId::proportional(12.0)).color(p.txt_faint))
+                    .hint_text(egui::RichText::new(t("Filtrer")).font(FontId::proportional(12.0)).color(p.txt_faint))
                     .font(FontId::proportional(12.0))
                     .text_color(p.txt_hi)
                     .frame(egui::Frame::NONE);
@@ -2981,9 +2983,9 @@ fn strips(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, full:
             // Its number in the file, as the gutter shows it (a row added here has none).
             let id = (pos < tab.shown()).then(|| tab.shown_id(pos));
             let mut text = match id {
-                Some(id) if (id as usize) < st.base.n => format!("Row {}", fmt_int((id as usize + 1).saturating_sub(st.header as usize))),
-                Some(_) => "A new row".to_string(),
-                None => format!("Row {}", fmt_int(pos + 1)),
+                Some(id) if (id as usize) < st.base.n => tr!("Ligne {}", fmt_int((id as usize + 1).saturating_sub(st.header as usize))),
+                Some(_) => t("Une nouvelle ligne").to_string(),
+                None => tr!("Ligne {}", fmt_int(pos + 1)),
             };
             if let Some(k) = tab.sort.first().filter(|k| k.col < st.ncols && rows > 0) {
                 let v = st.cell(tab.shown_id(pos), k.col);
@@ -3096,7 +3098,7 @@ fn strips(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, full:
     if let Some((qx, c)) = tip_at {
         let (glyph, _, kc, _) = kind_style(tab, c, p);
         let title = heads.get(c).cloned().unwrap_or_default();
-        let gl = painter.layout_no_wrap(format!("Column {c} · {}", title.chars().take(60).collect::<String>()), FontId::proportional(12.0), p.txt_hi);
+        let gl = painter.layout_no_wrap(tr!("Colonne {} · {}", c, title.chars().take(60).collect::<String>()), FontId::proportional(12.0), p.txt_hi);
         let gg = glyph.map(|g| painter.layout_no_wrap(g.into(), mono_bold(10.0), kc));
         let lead = gg.as_ref().map_or(11.0, |g| g.size().x) + 7.0;
         let size = vec2(lead + gl.size().x + 18.0, gl.size().y + 8.0);
@@ -3186,7 +3188,7 @@ fn strips(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, full:
         let row = ((fy as f64 * rows as f64) as usize).min(rows.saturating_sub(1)) + 1;
         let col = slot_at(lane.min.x + fx * lane.width()).unwrap_or(0);
         let ncols = st.ncols;
-        tip(&ctx, p, m, corner, &format!("Row {} of {} · column {} of {}\nHold, then slide onto the map · double-click: back to the start", fmt_int(row.min(rows.max(1))), fmt_int(rows), col, fmt_int(ncols)));
+        tip(&ctx, p, m, corner, &tr!("Ligne {} sur {} · colonne {} sur {}\nMaintenir, puis glisser sur la carte · double-clic : retour au début", fmt_int(row.min(rows.max(1))), fmt_int(rows), col, fmt_int(ncols)));
     }
 }
 
@@ -3245,7 +3247,7 @@ fn magnifier(ctx: &egui::Context, tab: &Tab, corner: Rect, heads: &[String], wid
     let row = ((fy0.max(0.0) as f64 * rows as f64) as usize + 1).min(rows.max(1));
     let col = widths.iter().scan(0.0f32, |acc, &(c, w)| { let a = *acc; *acc += w; Some((c, a, *acc)) }).find(|&(_, a, b)| { let x = fx0 * all_w; x >= a && x < b }).map_or(0, |x| x.0);
     // Above the map, cut to its width: the row (semibold 11 `txt_hi`), the column (11 `txt_mut`).
-    let lines = [(format!("Row {}", fmt_int(row)), semibold(11.0), p.txt_hi), (heads.get(col).cloned().unwrap_or_default(), FontId::proportional(11.0), p.txt_mut)];
+    let lines = [(tr!("Ligne {}", fmt_int(row)), semibold(11.0), p.txt_hi), (heads.get(col).cloned().unwrap_or_default(), FontId::proportional(11.0), p.txt_mut)];
     for (i, (text, font, color)) in lines.into_iter().enumerate() {
         let mut job = LayoutJob::simple_singleline(text, font, color);
         job.wrap = TextWrapping { max_width: map.width(), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -3399,7 +3401,7 @@ fn keys(ui: &mut Ui, tab: &mut Tab, st: &State, rows: usize, ncols: usize, page:
     if fill_down {
         // Ctrl+D: the filled cells at the top of each column seed a series through the rest.
         if tab.grid.block().is_none_or(|b| b.r1 == b.r0) {
-            tab.grid.notice = Some("Fill series down: select the cells first — the values at the top of the selection, then the empty cells below them.".into());
+            tab.grid.notice = Some(t("Prolonger la série vers le bas : sélectionnez d'abord les cellules — les valeurs en haut de la sélection, puis les cellules vides en dessous.").into());
         }
         if let Some(sel) = tab.grid.block().filter(|b| b.r1 > b.r0) {
             let (st2, view, vis) = (st.clone(), tab.view.clone(), (0..ncols).filter(|c| !tab.grid.hidden.contains(c)).collect::<Vec<_>>());
@@ -3436,21 +3438,21 @@ fn cell_menu(ui: &mut Ui, tab: &mut Tab, st: &State, c: Cell, heads: &[String], 
     let short: String = if value.chars().count() > 28 { value.chars().take(27).collect::<String>() + "…" } else { value.clone() };
     let col = heads.get(c.col).map_or("", |s| s.as_str());
     let rec = (id as usize + 1).saturating_sub(st.header as usize);
-    head(ui, p, &format!("{col} · row {}", fmt_int(rec)));
+    head(ui, p, &tr!("{} · ligne {}", col, fmt_int(rec)));
     let many = tab.grid.range().is_some_and(|(r, cs)| r.start() != r.end() || cs.start() != cs.end());
-    if Item::new(if many { "Copy the selection" } else { "Copy" }).icon(Icon::Copy).keys("Ctrl+C").show(ui, p).clicked() { actions.push(Action::Copy); ui.close(); }
-    if Item::new("Paste").icon(Icon::Paste).keys("Ctrl+V").show(ui, p).clicked() { actions.push(Action::RequestPaste); ui.close(); }
-    if Item::new("Copy the whole row").icon(Icon::Copy).show(ui, p).clicked() {
+    if Item::new(if many { t("Copier la sélection") } else { t("Copier") }).icon(Icon::Copy).keys("Ctrl+C").show(ui, p).clicked() { actions.push(Action::Copy); ui.close(); }
+    if Item::new(t("Coller")).icon(Icon::Paste).keys("Ctrl+V").show(ui, p).clicked() { actions.push(Action::RequestPaste); ui.close(); }
+    if Item::new(t("Copier toute la ligne")).icon(Icon::Copy).show(ui, p).clicked() {
         // The columns shown, in their order (as the web's): hidden ones stay out.
         let cols = tab.grid.shown_cols(st.ncols);
         let tsv: Vec<String> = cols.iter().map(|&c| st.cell(id, c)).map(|v| if v.contains(['\t', '\n', '"']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v }).collect();
         ctx.copy_text(tsv.join("\t"));
-        tab.grid.notice = Some(format!("Row {} copied.", fmt_int(rec)));
+        tab.grid.notice = Some(tr!("Ligne {} copiée.", fmt_int(rec)));
         ui.close();
     }
     sep(ui, p);
     let blank = value.trim().is_empty();
-    let (keep, hide) = if blank { ("Only the rows where it is empty".to_string(), "Hide the rows where it is empty".to_string()) } else { (format!("Only the rows with “{short}”"), format!("Hide the rows with “{short}”")) };
+    let (keep, hide) = if blank { (t("Seulement les lignes où elle est vide").to_string(), t("Masquer les lignes où elle est vide").to_string()) } else { (tr!("Seulement les lignes avec « {} »", short), tr!("Masquer les lignes avec « {} »", short)) };
     if Item::new(&keep).icon(Icon::Keep).show(ui, p).clicked() {
         actions.push(Action::FilterValue { col: c.col, value: value.clone(), keep: true });
         ui.close();
@@ -3460,13 +3462,13 @@ fn cell_menu(ui: &mut Ui, tab: &mut Tab, st: &State, c: Cell, heads: &[String], 
         ui.close();
     }
     sep(ui, p);
-    if Item::new("Fill by example").icon(Icon::Sparkles).keys("Ctrl+E").show(ui, p).clicked() { actions.push(Action::RunCommand("Fill by example")); ui.close(); }
-    if Item::new("Row card").icon(Icon::Card).keys("Ctrl+I").show(ui, p).clicked() { actions.push(Action::RowCard); ui.close(); }
-    if Item::new("Why does this row look wrong?").icon(Icon::Code).show(ui, p).clicked() { actions.push(Action::Diagnose(id)); ui.close(); }
-    if Item::new("Insert a row below").icon(Icon::RowBelow).show(ui, p).clicked() { actions.push(Action::InsertRows { before: c.row + 1, count: 1 }); ui.close(); }
+    if Item::new(t("Remplir d'après un exemple")).icon(Icon::Sparkles).keys("Ctrl+E").show(ui, p).clicked() { actions.push(Action::RunCommand("Fill by example")); ui.close(); }
+    if Item::new(t("Fiche de la ligne")).icon(Icon::Card).keys("Ctrl+I").show(ui, p).clicked() { actions.push(Action::RowCard); ui.close(); }
+    if Item::new(t("Pourquoi cette ligne semble-t-elle fausse ?")).icon(Icon::Code).show(ui, p).clicked() { actions.push(Action::Diagnose(id)); ui.close(); }
+    if Item::new(t("Insérer une ligne au-dessous")).icon(Icon::RowBelow).show(ui, p).clicked() { actions.push(Action::InsertRows { before: c.row + 1, count: 1 }); ui.close(); }
     crate::sheet::tools::range::menu_items(ui, tab, c.row, p, actions);
     let n = tab.grid.range().map_or(1, |(r, _)| r.end() - r.start() + 1);
-    let label = if n > 1 { format!("Delete {} rows", fmt_int(n)) } else { "Delete the row".into() };
+    let label = if n > 1 { tr!("Supprimer {} lignes", fmt_int(n)) } else { t("Supprimer la ligne").into() };
     if Item::new(&label).icon(Icon::Trash).danger().show(ui, p).clicked() {
         let ids = tab.grid.range().map(|(r, _)| r.map(|pos| tab.shown_id(pos)).collect()).unwrap_or_default();
         actions.push(Action::DeleteRows(ids));
@@ -3483,7 +3485,7 @@ mod tests {
         let lines: Vec<&str> = long.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].chars().count(), 141);
-        assert!(lines[1].ends_with("chars · F2: all"), "{long}");
+        assert!(lines[1].ends_with("caractères · F2 : tout"), "{long}");
         let many: String = (0..20).map(|i| format!("line {i}\n")).collect();
         assert_eq!(super::peek_text(&many).lines().count(), super::PEEK_LINES);
         assert_eq!(super::peek_text("short"), "short");

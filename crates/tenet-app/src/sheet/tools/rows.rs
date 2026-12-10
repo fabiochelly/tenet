@@ -3,6 +3,7 @@
 
 use super::edit_kit::{self as form, Snap};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::grid::Cell;
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
@@ -56,7 +57,7 @@ pub fn commands() -> Vec<Command> {
             keys: None,
             enabled: has_table,
             run: |cx| {
-                if let Some(st) = cx.tab.st().cloned() { cx.tab.grid.reset_widths(&st, cx.ctx, cx.m); cx.toast("Column widths reset."); }
+                if let Some(st) = cx.tab.st().cloned() { cx.tab.grid.reset_widths(&st, cx.ctx, cx.m); cx.toast(t("Largeur des colonnes rétablie.")); }
             },
         },
     ]
@@ -71,7 +72,7 @@ pub fn commands() -> Vec<Command> {
 /// patch there): the UI thread never walks a whole column.
 fn fill_blanks(cx: &mut Cx) {
     let Some((rows, cols)) = cx.tab.grid.range() else {
-        cx.out.push(Cmd::Toast("Select the column to fill first: one cell selects its whole column, a range limits the fill to its rows.".into()));
+        cx.out.push(Cmd::Toast(t("Sélectionnez d'abord la colonne à remplir : une cellule sélectionne toute sa colonne, une plage limite le remplissage à ses lignes.").into()));
         return;
     };
     let Some(st) = cx.tab.st().cloned() else { return };
@@ -99,7 +100,7 @@ impl Tool for FillBlanks {
         match r {
             Some(Ok((k, patch))) if k > 0 && cx.tab.table.as_ref().map(|t| t.version()) == self.version => {
                 cx.tab.apply_patch(patch, cx.ctx);
-                cx.toast(format!("Filled {} empty cell{} from above", crate::sheet::grid::fmt_int(k), if k > 1 { "s" } else { "" }));
+                cx.toast(if k > 1 { tr!("{} cellules vides remplies avec celle du dessus", crate::sheet::grid::fmt_int(k)) } else { tr!("{} cellule vide remplie avec celle du dessus", crate::sheet::grid::fmt_int(k)) });
             }
             Some(Ok(_)) => cx.toast(tenet_grid_engine::edit::series::NO_BLANK_TO_FILL),
             Some(Err(e)) => cx.toast(e),
@@ -139,8 +140,8 @@ impl Tool for DeleteHidden {
         let (p, m) = (cx.p, cx.m);
         match &self.found {
             None => true,
-            Some(Err(msg)) => form::message(cx.ctx, p, m, "hidden", msg, "OK", None, false).is_none(),
-            Some(Ok(set)) => match form::message(cx.ctx, p, m, "hidden", &hidden_confirm(set.len(), shown), "Delete rows", Some("Cancel"), true) {
+            Some(Err(msg)) => form::message(cx.ctx, p, m, "hidden", msg, t("OK"), None, false).is_none(),
+            Some(Ok(set)) => match form::message(cx.ctx, p, m, "hidden", &hidden_confirm(set.len(), shown), t("Supprimer les lignes"), Some(t("Ne rien changer")), true) {
                 None => true,
                 Some(1) => false,
                 Some(_) => {
@@ -194,13 +195,13 @@ impl Tool for WriteSort {
         let Some(r) = job.poll() else { return true };
         let Some(ids) = r else { return false };
         if *v != version {
-            cx.toast("The table changed while sorting: the order was not written.");
+            cx.toast(t("Le tableau a changé pendant le tri : l'ordre n'a pas été écrit."));
             return false;
         }
         let heads = cx.tab.st().map(|st| st.headers()).unwrap_or_default();
         let by: Vec<String> = cx.tab.sort.iter().map(|k| {
             let h = heads.get(k.col).cloned().unwrap_or_default();
-            if k.desc { format!("\"{h}\" (descending)") } else { format!("\"{h}\"") }
+            if k.desc { tr!("« {} » (décroissant)", h) } else { tr!("« {} »", h) }
         }).collect();
         let tab = &mut *cx.tab;
         let moved = tab.table.as_mut().is_some_and(|t| {
@@ -211,9 +212,9 @@ impl Tool for WriteSort {
         tab.after_edit(true, cx.ctx);
         let name = tab.name.clone();
         cx.toast(if moved {
-            format!("{name} | rows sorted by {} — not written yet, use Save.", by.join(", then "))
+            format!("{name} | {}", tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", tr!("lignes triées par {}", by.join(t(", puis ")))))
         } else {
-            format!("{name} | the rows already were in this order.")
+            tr!("{} | les lignes étaient déjà dans cet ordre.", name)
         });
         false
     }
@@ -247,9 +248,9 @@ pub fn paste(tab: &mut Tab, text: &str, ctx: &egui::Context) -> Option<String> {
             let a = crate::sheet::grid::fill_selection(tab, v.clone(), true, ctx)?;
             let crate::sheet::grid::Action::Patch { patch, .. } = a else { return None };
             let n = patch.cells();
-            if n == 0 { return Some("Nothing changed.".into()); }
+            if n == 0 { return Some(t("Rien n'a changé.").into()); }
             tab.apply_patch(patch, ctx);
-            return Some(tenet_grid_engine::edit::not_saved(&format!("{} cells pasted", tenet_grid_engine::edit::fmt_int(n))));
+            return Some(tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", tr!("{} cellules collées", tenet_grid_engine::edit::fmt_int(n))));
         }
     }
     let st = tab.st()?.clone();
