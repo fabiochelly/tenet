@@ -114,7 +114,34 @@ pub struct ViewOptions<'a> {
     /// Noms des paramètres devant les valeurs littérales : l'application les trouve.
     pub param_names: Option<&'a dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>>,
     /// Compteurs d'usages en fin de ligne des déclarations : références au nom dans le projet.
-    pub usage_count: Option<&'a dyn Fn(&str) -> u32>,
+    /// (ligne, nom) → nombre d'usages.
+    pub usage_count: Option<&'a dyn Fn(usize, &str) -> u32>,
+    /// Marques d'héritage de la gouttière (méthodes redéfinies, classes héritées).
+    pub inherit: &'a [GutterMark],
+}
+
+/// Une marque d'héritage : en haut (redéfinit / implémente un parent) et en bas (redéfinie /
+/// implémentée plus bas). Le booléen : implémentation (vert) plutôt que redéfinition (bleu) ;
+/// le texte : la bulle d'aide.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GutterMark {
+    pub line: usize,
+    pub up: Option<(bool, String)>,
+    pub down: Option<(bool, String)>,
+}
+
+/// Une flèche d'héritage dans la gouttière, façon IntelliJ : pastille teintée, flèche pleine.
+fn inherit_icon(p: &egui::Painter, c: Pos2, up: bool, implement: bool, hot: bool, h: f32) {
+    let color = if implement { theme::SUCCESS } else { theme::ACCENT_TEXT };
+    let r = (h * 0.30).clamp(5.0, 8.0);
+    p.circle_filled(c, r, crate::widgets::alpha(color, if hot { 0.34 } else { 0.16 }));
+    let s = if up { -1.0 } else { 1.0 };
+    let (w, len) = (r * 0.62, r * 1.25);
+    let tip = pos2(c.x, c.y + s * len * 0.5);
+    let base = c.y + s * (len * 0.5 - w);
+    p.add(Shape::convex_polygon(vec![tip, pos2(c.x + w, base), pos2(c.x - w, base)], color, Stroke::NONE));
+    let stem_end = c.y - s * len * 0.5;
+    p.line_segment([pos2(c.x, base), pos2(c.x, stem_end)], Stroke::new((r * 0.36).max(1.4), color));
 }
 
 /// Une occurrence du nom sous le curseur, sur une ligne : colonnes, et si on y écrit.
@@ -270,6 +297,8 @@ pub struct EditorView {
     decls: (u64, HashMap<usize, (String, usize)>),
     /// Clic sur un compteur d'usages : la position du nom, pour rechercher ses usages.
     pub usages_click: Option<usize>,
+    /// Clic sur une marque d'héritage : (ligne, marque du haut ?, position à l'écran).
+    pub inherit_click: Option<(usize, bool, Pos2)>,
     drag_anchor: Option<usize>,
     thumb_grab: Option<f32>,
     hthumb_grab: Option<f32>,
@@ -381,6 +410,7 @@ impl Default for EditorView {
             return_marks: (u64::MAX, 0, 0, HashSet::new()),
             decls: (u64::MAX, HashMap::new()),
             usages_click: None,
+            inherit_click: None,
             drag_anchor: None,
             thumb_grab: None,
             hthumb_grab: None,
@@ -981,7 +1011,8 @@ impl EditorView {
         let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
         let blame_w = if opts.blame.is_some() { (16.0 * m.char_w * 0.82).round() + 10.0 } else { 0.0 };
         let run_w = if opts.run_lines.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
-        let gutter_w = (digits + 4.0) * m.char_w + blame_w + run_w;
+        let mark_w = if opts.inherit.is_empty() { 0.0 } else { (m.char_w * 2.6).round().max(22.0) };
+        let gutter_w = (digits + 4.0) * m.char_w + blame_w + run_w + mark_w;
         let content_w = (self.max_width + m.char_w * 8.0).max(0.0);
         let hbar = content_w > full.width() - gutter_w - SCROLLBAR_W;
         let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
@@ -991,6 +1022,8 @@ impl EditorView {
         let gutter = Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom()));
         let fold_zone = Rect::from_min_max(pos2(gutter.right() - m.char_w * 1.8, gutter.top()), gutter.max);
         let run_zone = Rect::from_min_max(pos2(gutter.left() + blame_w, gutter.top()), pos2(gutter.left() + blame_w + run_w, gutter.bottom()));
+        // Marques d'héritage : entre les numéros de ligne et la barre git.
+        let mark_zone = Rect::from_min_max(pos2(fold_zone.left() - 5.0 - mark_w, gutter.top()), pos2(fold_zone.left() - 5.0, gutter.bottom()));
         self.page_lines = ((rect.height() / m.line_h) as usize).saturating_sub(2).max(1);
         // Une fenêtre (sélecteur, menu…) est ouverte : pas de survol ni de clic dans l'éditeur.
         let hover_p = if opts.blocked { None } else { response.hover_pos().filter(|p| ui.ctx().layer_id_at(*p).is_none_or(|l| l == ui.layer_id())) };
@@ -1124,7 +1157,15 @@ impl EditorView {
             let diag_hit = ((p.x - dot_x).abs() <= m.char_w.max(6.0))
                 .then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1))))
                 .filter(|&l| opts.diagnostics.iter().any(|d| d.line <= l && l <= d.end_line.max(d.line)));
-            if let Some(line) = run_hit {
+            let mark_hit = (mark_w > 0.0 && mark_zone.contains(p))
+                .then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1))))
+                .and_then(|l| opts.inherit.iter().find(|g| g.line == l))
+                .map(|g| (g.line, g.up.is_some() && (g.down.is_none() || p.x < mark_zone.center().x)));
+            if let Some((line, up)) = mark_hit {
+                gutter_click = true;
+                let row = doc.line_to_row(line);
+                self.inherit_click = Some((line, up, pos2(p.x - 8.0, rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
+            } else if let Some(line) = run_hit {
                 gutter_click = true;
                 self.http_run = Some(line);
             } else if let Some(line) = diag_hit {
@@ -1689,7 +1730,7 @@ impl EditorView {
             }
             // Compteur d'usages après une déclaration, comme les « code vision » d'IntelliJ.
             if let (Some(count), Some((name, col))) = (opts.usage_count, self.decls.1.get(&line)) {
-                let n = count(name);
+                let n = count(line, name);
                 let label = match n {
                     0 => crate::i18n::t("aucun usage").to_string(),
                     1 => crate::i18n::t("1 usage").to_string(),
@@ -1793,7 +1834,7 @@ impl EditorView {
             // Numéro de ligne et marque de repliage
             let color = if cursor_lines.contains(&line) { theme::LINE_NUMBER_ACTIVE } else { theme::LINE_NUMBER };
             let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
-            let num_x = fold_zone.left() - m.char_w * 0.6 - num.size().x;
+            let num_x = if mark_w > 0.0 { mark_zone.left() } else { fold_zone.left() } - m.char_w * 0.6 - num.size().x;
             painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
             // Signet : un petit ruban devant le numéro.
             if let Some(&(_, digit)) = opts.numbered.iter().find(|b| b.0 == line) {
@@ -1807,6 +1848,26 @@ impl EditorView {
                 let (top, bot, notch) = (cy - 5.5, cy + 5.5, cy + 2.5);
                 painter.add(Shape::convex_polygon(vec![pos2(x - 3.0, top), pos2(x, top), pos2(x, notch), pos2(x - 3.0, bot)], theme::ACCENT, Stroke::NONE));
                 painter.add(Shape::convex_polygon(vec![pos2(x, top), pos2(x + 3.0, top), pos2(x + 3.0, bot), pos2(x, notch)], theme::ACCENT, Stroke::NONE));
+            }
+            // Héritage : ↑ redéfinit / implémente, ↓ redéfinie / implémentée ailleurs.
+            if mark_w > 0.0
+                && let Some(g) = opts.inherit.iter().find(|g| g.line == line)
+            {
+                let cy = y + m.line_h / 2.0;
+                let both = g.up.is_some() && g.down.is_some();
+                let slots = [(true, &g.up), (false, &g.down)];
+                for (k, (up, mark)) in slots.iter().enumerate() {
+                    let Some((implement, tip)) = mark else { continue };
+                    let cx = if both { mark_zone.left() + mark_w * (0.27 + 0.46 * k as f32) } else { mark_zone.center().x };
+                    let half = if both { mark_w * 0.25 } else { mark_w * 0.5 };
+                    let zone = Rect::from_min_max(pos2(cx - half, y), pos2(cx + half, y + m.line_h));
+                    let hot = hover_p.is_some_and(|p| zone.contains(p));
+                    inherit_icon(&painter, pos2(cx, cy), *up, *implement, hot, m.line_h);
+                    if hot {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        let _ = ui.interact(zone, ui.scope_id().with(("inherit", line, *up)), Sense::hover()).on_hover_text(tip.as_str());
+                    }
+                }
             }
             // Requête HTTP : triangle vert, plus vif au survol.
             if opts.run_lines.contains(&line) {

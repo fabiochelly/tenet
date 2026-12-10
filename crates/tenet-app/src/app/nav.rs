@@ -1,0 +1,510 @@
+//! Navigation dans le code, à la manière d'IntelliJ : marques d'héritage de la gouttière,
+//! aller à l'implémentation (Ctrl-Alt-B), à la méthode parente (Ctrl-Alt-U), à la
+//! déclaration du type (Ctrl-Maj-B), et la petite liste des cibles quand il y en a plusieurs.
+//! La logique (hiérarchie, inférence de types) est dans `tenet_core::hierarchy` et
+//! `tenet_core::typeinfer`.
+
+use super::*;
+use tenet_core::hierarchy::{Family, Hierarchy, Item, Mark, MethodTarget, ProjectTypes, TypeKind};
+use tenet_core::typeinfer::{Infer, Sym};
+
+/// Ce que la navigation garde par onglet.
+#[derive(Default)]
+pub(super) struct TabNav {
+    /// Marques d'héritage : (version du document, index du projet, marques de la gouttière).
+    pub inherit: (u64, usize, Arc<Vec<crate::editor::GutterMark>>),
+    /// Les mêmes, telles que la hiérarchie les donne (cibles des clics).
+    pub marks: Arc<Vec<Mark>>,
+    /// Durée du dernier calcul des marques, en µs.
+    pub us: u64,
+    /// Nombres d'usages précis du fichier : (index du projet, fichier, (classe, nom) → nombre).
+    pub counts: (usize, Option<PathBuf>, Arc<HashMap<(Option<String>, String), u32>>),
+    /// Le calcul en cours : (index du projet, résultat).
+    pub counts_job: Option<(usize, Arc<Mutex<Option<HashMap<(Option<String>, String), u32>>>>)>,
+    /// Les mêmes par ligne, pour la version du document : (version, index, ligne → nombre).
+    pub chips: (u64, usize, Arc<HashMap<usize, u32>>),
+}
+
+/// Une cible de navigation (méthode, classe), dans la liste de choix.
+#[derive(Clone, Debug)]
+pub(super) struct Target {
+    pub label: String,
+    pub detail: String,
+    pub path: PathBuf,
+    pub line: usize,
+    /// Le nom à viser sur la ligne.
+    pub name: String,
+    pub icon: Icon,
+}
+
+pub(super) enum TargetsOutcome {
+    None,
+    Close,
+    Open(usize),
+}
+
+/// Les déclarations d'une structure de fichier, avec leur classe contenante.
+pub(super) fn outline_items(outline: &[tenet_core::outline::OutlineItem]) -> Vec<(bool, String, usize, Option<String>)> {
+    let mut out = Vec::with_capacity(outline.len());
+    let mut classes: Vec<(String, usize)> = Vec::new();
+    for it in outline {
+        while classes.last().is_some_and(|(_, d)| *d >= it.depth) {
+            classes.pop();
+        }
+        let container = classes.last().map(|(n, _)| n.clone());
+        match it.kind {
+            ItemKind::Class => {
+                out.push((true, it.name.clone(), it.line, None));
+                classes.push((it.name.clone(), it.depth));
+            }
+            ItemKind::Method => out.push((false, it.name.clone(), it.line, container)),
+            ItemKind::Function => {}
+        }
+    }
+    out
+}
+
+fn type_icon(h: &Hierarchy, id: usize) -> Icon {
+    let d = &h.types[id].decl;
+    match d.kind {
+        TypeKind::Interface => Icon::IjInterface,
+        TypeKind::Enum => Icon::IjEnum,
+        _ if d.is_abstract => Icon::IjClassAbstract,
+        _ => Icon::IjClass,
+    }
+}
+
+impl App {
+    /// Recalcule les marques d'héritage de l'onglet actif quand le document ou l'index change.
+    pub(super) fn update_inherit(&mut self) {
+        let Some(index) = self.indexer.current() else { return };
+        let ptr = Arc::as_ptr(&index) as usize;
+        let root = self.root.clone();
+        let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
+        if t.nav.inherit.0 == t.doc.version() && t.nav.inherit.1 == ptr {
+            return;
+        }
+        let started = Instant::now();
+        let version = t.doc.version();
+        let Some(family) = Family::of(t.doc.language) else {
+            t.nav.inherit = (version, ptr, Default::default());
+            return;
+        };
+        let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
+        let items = outline_items(t.doc.outline());
+        let list: Vec<Item> = items.iter().map(|(is_class, name, line, container)| Item { is_class: *is_class, name, line: *line, container: container.as_deref() }).collect();
+        let h = &index.hierarchy;
+        let marks = h.marks(family, rel.as_deref(), &list);
+        let gutter: Vec<crate::editor::GutterMark> = marks
+            .iter()
+            .map(|mk| {
+                let up = mk.up.map(|implement| {
+                    let types = mk.up_types.join(", ");
+                    (implement, if implement { tr!("Implémente la méthode de {}", types) } else { tr!("Redéfinit la méthode de {}", types) })
+                });
+                let down = mk.down.map(|implement| {
+                    let tip = match &mk.member {
+                        Some(_) if implement => tr!("Implémentée dans {} classe(s)", mk.down_n),
+                        Some(_) => tr!("Redéfinie dans {} classe(s)", mk.down_n),
+                        None => match h.find_one(family, &mk.class, rel.as_deref()).map(|id| h.types[id].decl.kind) {
+                            Some(TypeKind::Interface) => tr!("Implémentée par {} classe(s)", mk.down_n),
+                            Some(TypeKind::Trait) => tr!("Utilisé par {} classe(s)", mk.down_n),
+                            _ => tr!("Héritée par {} classe(s)", mk.down_n),
+                        },
+                    };
+                    (implement, tip)
+                });
+                crate::editor::GutterMark { line: mk.line, up, down }
+            })
+            .collect();
+        t.nav.inherit = (version, ptr, Arc::new(gutter));
+        t.nav.marks = Arc::new(marks);
+        t.nav.us = started.elapsed().as_micros() as u64;
+        if std::env::var_os("TENET_NAV_DEBUG").is_some() {
+            eprintln!("marques d'héritage : {} en {} µs", t.nav.marks.len(), t.nav.us);
+        }
+    }
+
+    fn method_target(&self, h: &Hierarchy, m: MethodTarget) -> Target {
+        let t = &h.types[m.type_id];
+        let d = h.method_decl(m);
+        Target {
+            label: format!("{}::{}", t.decl.name, d.name),
+            detail: format!("{}:{}", t.path.display(), d.line + 1),
+            path: self.root.join(&t.path),
+            line: d.line,
+            name: d.name.clone(),
+            icon: if h.is_abstract(m) { Icon::IjInterface } else { type_icon(h, m.type_id) },
+        }
+    }
+
+    fn type_target(&self, h: &Hierarchy, id: usize) -> Target {
+        let t = &h.types[id];
+        Target { label: t.decl.name.clone(), detail: format!("{}:{}", t.path.display(), t.decl.line + 1), path: self.root.join(&t.path), line: t.decl.line, name: t.decl.name.clone(), icon: type_icon(h, id) }
+    }
+
+    /// Ouvre la cible, ou propose la liste (sous `at`, sinon sous le curseur).
+    pub(super) fn show_targets(&mut self, ctx: &egui::Context, title: String, mut items: Vec<Target>, at: Option<egui::Pos2>, none: &str) {
+        items.dedup_by(|a, b| a.path == b.path && a.line == b.line);
+        match items.len() {
+            0 => self.message = Some((none.to_string(), false)),
+            1 => {
+                let it = items.remove(0);
+                self.open_at_name(ctx, &it.path, it.line, &it.name);
+            }
+            _ => {
+                let at = at.or_else(|| self.editor().map(|t| t.view.caret_screen)).unwrap_or(pos2(200.0, 200.0));
+                self.overlay = Overlay::Targets { title, items, selected: 0, at };
+            }
+        }
+    }
+
+    /// Clic sur une marque d'héritage de la gouttière.
+    pub(super) fn inherit_click(&mut self, ctx: &egui::Context, line: usize, up: bool, at: egui::Pos2) {
+        let Some(index) = self.indexer.current() else { return };
+        let root = self.root.clone();
+        let Some(tab) = self.editor() else { return };
+        let Some(family) = Family::of(tab.doc.language) else { return };
+        let Some(mark) = tab.nav.marks.iter().find(|m| m.line == line).cloned() else { return };
+        let rel = tab.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
+        let h = &index.hierarchy;
+        let Some(id) = h.find_one(family, &mark.class, rel.as_deref()) else { return };
+        let (title, items) = match (&mark.member, up) {
+            (Some(m), true) => (tr!("Méthodes parentes de {}", m), h.super_methods(id, m).into_iter().map(|x| self.method_target(h, x)).collect()),
+            (Some(m), false) => (tr!("Implémentations de {}", m), h.sub_methods(id, m).into_iter().map(|x| self.method_target(h, x)).collect()),
+            (None, true) => (tr!("Parents de {}", mark.class), h.supers(id).into_iter().map(|x| self.type_target(h, x.0)).collect()),
+            (None, false) => (tr!("Descendants de {}", mark.class), h.descendants(id).into_iter().map(|x| self.type_target(h, x)).collect()),
+        };
+        self.show_targets(ctx, title, items, Some(at), t("Aucune cible"));
+    }
+
+    /// Le symbole sous le curseur de l'onglet actif, vu par l'inférence de types : `f` reçoit
+    /// l'inférence, la racine de l'arbre et l'octet du curseur.
+    pub(super) fn with_infer<R>(&mut self, pos: Option<usize>, f: impl FnOnce(&Infer, tenet_core::tree_sitter::Node, usize, &Hierarchy, Family, Option<&Path>) -> Option<R>) -> Option<R> {
+        let index = self.indexer.current()?;
+        let root = self.root.clone();
+        let t = self.editor()?;
+        let family = Family::of(t.doc.language)?;
+        let tree = t.doc.tree()?;
+        let src = t.doc.rope.to_string();
+        let byte = t.doc.rope.char_to_byte(pos.unwrap_or(t.doc.primary().head).min(t.doc.rope.len_chars()));
+        let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
+        let fns = |n: &str| index.function_ret(n);
+        let types = ProjectTypes { h: &index.hierarchy, family, fn_ret: &fns };
+        let inf = Infer::new(t.doc.language, src.as_bytes(), &types);
+        f(&inf, tree.root_node(), byte, &index.hierarchy, family, rel.as_deref())
+    }
+
+    /// La méthode de la classe qui contient le curseur (ou celle sous le curseur).
+    fn enclosing_method(&mut self) -> Option<(String, String)> {
+        let t = self.editor()?;
+        let line = t.doc.line_of(t.doc.primary().head);
+        let (a, b) = t.doc.member_at(line)?;
+        let items = outline_items(t.doc.outline());
+        items.into_iter().rev().find(|(is_class, _, l, c)| !is_class && *l >= a && *l <= b && c.is_some()).map(|(_, n, _, c)| (c.unwrap_or_default(), n))
+    }
+
+    /// Ctrl-Alt-B : les implémentations de la méthode ou de la classe sous le curseur.
+    pub(super) fn goto_implementation(&mut self, ctx: &egui::Context) {
+        let found = self.with_infer(None, |inf, root, byte, h, family, rel| {
+            let sym = inf.symbol_at(root, byte)?;
+            Some(match sym {
+                Sym::Member { name, class, decl, .. } => {
+                    let mut out: Vec<MethodTarget> = Vec::new();
+                    match class.as_deref().and_then(|c| h.find_one(family, c, rel)) {
+                        Some(id) => {
+                            // Sur un appel : la méthode appelée elle-même, si elle a un corps.
+                            if !decl && let Some(m) = h.resolve_method(id, &name).filter(|m| !h.is_abstract(*m)) {
+                                out.push(m);
+                            }
+                            out.extend(h.sub_methods(id, &name).into_iter().filter(|m| !h.is_abstract(*m)));
+                        }
+                        // Receveur inconnu : toutes les méthodes de ce nom.
+                        None => {
+                            for (id, t) in h.types.iter().enumerate() {
+                                if t.family == family
+                                    && let Some(m) = h.resolve_method(id, &name).filter(|m| m.type_id == id && !h.is_abstract(*m))
+                                {
+                                    out.push(m);
+                                }
+                            }
+                        }
+                    }
+                    (tr!("Implémentations de {}", name), out.into_iter().map(|m| (true, m.type_id, Some(m))).collect::<Vec<_>>())
+                }
+                Sym::Class { name, .. } => {
+                    let id = h.find_one(family, &name, rel)?;
+                    (tr!("Implémentations de {}", name), h.descendants(id).into_iter().filter(|&d| h.types[d].decl.kind != TypeKind::Interface).map(|d| (false, d, None)).collect())
+                }
+                _ => return None,
+            })
+        });
+        let Some((title, list)) = found else {
+            self.message = Some((t("Ni méthode ni classe sous le curseur").into(), false));
+            return;
+        };
+        let Some(index) = self.indexer.current() else { return };
+        let h = &index.hierarchy;
+        let items = list.into_iter().map(|(_, id, m)| m.map_or_else(|| self.type_target(h, id), |m| self.method_target(h, m))).collect();
+        self.show_targets(ctx, title, items, None, t("Aucune implémentation trouvée"));
+    }
+
+    /// Ctrl-Alt-U : la méthode parente (redéfinie ou implémentée), ou les parents de la classe.
+    pub(super) fn goto_super(&mut self, ctx: &egui::Context) {
+        let enclosing = self.enclosing_method();
+        let found = self.with_infer(None, |inf, root, byte, h, family, rel| {
+            let (class, member) = match inf.symbol_at(root, byte) {
+                Some(Sym::Member { name, class: Some(c), decl: true, .. }) => (c, Some(name)),
+                Some(Sym::Class { name, decl: true }) => (name, None),
+                _ => match &enclosing {
+                    Some((c, m)) => (c.clone(), Some(m.clone())),
+                    None => (inf.enclosing_class(tenet_core::typeinfer::node_at(root, inf.src, byte)?)?, None),
+                },
+            };
+            let id = h.find_one(family, &class, rel)?;
+            Some(match member {
+                Some(m) => (tr!("Méthodes parentes de {}", m), h.super_methods(id, &m).into_iter().map(|x| (x.type_id, Some(x))).collect::<Vec<_>>()),
+                None => (tr!("Parents de {}", class), h.supers(id).into_iter().map(|x| (x.0, None)).collect()),
+            })
+        });
+        let Some((title, list)) = found else {
+            self.message = Some((t("Aucune méthode parente").into(), false));
+            return;
+        };
+        let Some(index) = self.indexer.current() else { return };
+        let h = &index.hierarchy;
+        let items = list.into_iter().map(|(id, m)| m.map_or_else(|| self.type_target(h, id), |m| self.method_target(h, m))).collect();
+        self.show_targets(ctx, title, items, None, t("Aucune méthode parente"));
+    }
+
+    /// Ctrl-Maj-B : la déclaration du type de l'expression sous le curseur.
+    pub(super) fn goto_type_declaration(&mut self, ctx: &egui::Context) {
+        let found = self.with_infer(None, |inf, root, byte, h, family, rel| {
+            let ty: String = inf.type_at(root, byte)?;
+            let ids: Vec<usize> = h.find(family, &ty).to_vec();
+            Some((ty, ids, rel.map(Path::to_path_buf)))
+        });
+        let Some((ty, ids, _)) = found else {
+            self.message = Some((t("Type inconnu à cet endroit").into(), false));
+            return;
+        };
+        if ids.is_empty() {
+            // Une classe hors de la hiérarchie (fonction, constante…) : l'index par nom.
+            let current = self.editor().and_then(|t| t.doc.path.clone());
+            self.goto_index(ctx, &ty, current, usize::MAX);
+            return;
+        }
+        let Some(index) = self.indexer.current() else { return };
+        let items = ids.into_iter().map(|id| self.type_target(&index.hierarchy, id)).collect();
+        self.show_targets(ctx, tr!("Déclarations de « {} »", ty), items, None, t("Aucune déclaration"));
+    }
+
+    /// Ctrl-B sur `$x->m()` dont le receveur est typé : la méthode que l'appel atteint.
+    pub(super) fn typed_declaration(&mut self) -> Option<Target> {
+        let found = self.with_infer(None, |inf, root, byte, h, family, rel| match inf.symbol_at(root, byte)? {
+            Sym::Member { name, class: Some(c), decl: false, .. } => {
+                let id = h.find_one(family, &c, rel)?;
+                let r: Result<MethodTarget, (usize, String)> = h.resolve_method(id, &name).ok_or((id, name));
+                Some(r)
+            }
+            _ => None,
+        })?;
+        let index = self.indexer.current()?;
+        let h = &index.hierarchy;
+        match found {
+            Ok(m) => Some(self.method_target(h, m)),
+            // Pas une méthode : une propriété déclarée dans la classe ou un ancêtre.
+            Err((id, name)) => {
+                let owner = std::iter::once(id).chain(h.ancestors(id)).find(|&t| h.types[t].prop(&name).is_some())?;
+                let t = &h.types[owner];
+                let path = self.root.join(&t.path);
+                let line = std::fs::read_to_string(&path).ok().and_then(|text| text.lines().position(|l| l.contains(&format!("${name}")) || l.contains(&format!(" {name}:")) || l.contains(&format!("self.{name}"))))?;
+                Some(Target { label: name.clone(), detail: String::new(), path, line, name, icon: Icon::IjProperty })
+            }
+        }
+    }
+}
+
+/// La liste des cibles, sous l'endroit cliqué : flèches, Entrée, clic ; un clic ailleurs ferme.
+pub(super) fn targets_ui(ctx: &egui::Context, title: &str, items: &[Target], selected: &mut usize, at: egui::Pos2) -> TargetsOutcome {
+    const ROW: f32 = 28.0;
+    let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+    let n = items.len();
+    if down {
+        *selected = (*selected + 1).min(n.saturating_sub(1));
+    }
+    if up {
+        *selected = selected.saturating_sub(1);
+    }
+    let screen = ctx.content_rect();
+    let width = 460.0f32.min(screen.width() - 20.0);
+    let shown = n.min(14);
+    let height = 34.0 + shown as f32 * ROW + 12.0;
+    let x = at.x.min(screen.right() - width - 10.0).max(screen.left() + 10.0);
+    let y = if at.y + height > screen.bottom() - 10.0 { (at.y - height - 24.0).max(screen.top() + 10.0) } else { at.y };
+    let mut out = TargetsOutcome::None;
+    let resp = egui::Area::new(egui::Id::unique("nav-targets")).fixed_pos(pos2(x, y)).order(egui::Order::Foreground).show(ctx, |ui| {
+        overlay_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+            ui.set_width(width - 12.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let (head, _) = ui.allocate_exact_size(vec2(width - 12.0, 30.0), Sense::hover());
+            ui.painter().text(pos2(head.min.x + 8.0, head.center().y), egui::Align2::LEFT_CENTER, title, widgets::semibold(12.5), theme::MUTED);
+            ui.painter().text(pos2(head.max.x - 8.0, head.center().y), egui::Align2::RIGHT_CENTER, tr!("{} cibles", n), FontId::proportional(11.5), theme::FAINT);
+            egui::ScrollArea::vertical().max_height(shown as f32 * ROW + 4.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, it) in items.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(width - 12.0, ROW), Sense::click());
+                    if i == *selected && (up || down) {
+                        ui.scroll_to_rect(r, None);
+                    }
+                    let sel = i == *selected;
+                    let h = widgets::ease(ctx, resp.id, resp.hovered() && !sel);
+                    let pt = ui.painter();
+                    if sel {
+                        pt.rect_filled(r, 6.0, theme::mix(theme::SOLID, theme::ACCENT, 0.2));
+                    } else if h > 0.0 {
+                        pt.rect_filled(r, 6.0, theme::RAISE_2.gamma_multiply(0.7 * h));
+                    }
+                    icons::paint_color(pt, it.icon, Rect::from_center_size(pos2(r.min.x + 16.0, r.center().y), vec2(16.0, 16.0)));
+                    let mut job = egui::text::LayoutJob::simple_singleline(it.label.clone(), FontId::proportional(13.0), if sel { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.7) });
+                    job.append(&format!("   {}", it.detail), 0.0, egui::text::TextFormat::simple(FontId::proportional(11.5), theme::FAINT));
+                    job.wrap = egui::text::TextWrapping { max_width: r.width() - 40.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                    let g = pt.layout_job(job);
+                    pt.galley(pos2(r.min.x + 32.0, widgets::snap(ctx, r.center().y - g.size().y / 2.0)), g, theme::TEXT);
+                    if resp.clicked() {
+                        out = TargetsOutcome::Open(i);
+                    }
+                }
+            });
+        });
+    });
+    if enter && n > 0 {
+        out = TargetsOutcome::Open(*selected);
+    }
+    let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !resp.response.rect.contains(p)));
+    if outside && matches!(out, TargetsOutcome::None) {
+        out = TargetsOutcome::Close;
+    }
+    out
+}
+
+impl App {
+    /// La cible d'une recherche d'usages à la position `pos` (caractères) : None pour une
+    /// variable, ou sans index (recherche de texte à la place).
+    pub(super) fn usage_target(&mut self, pos: usize) -> Option<(crate::usagesearch::Target, String)> {
+        use tenet_core::usages::{MemberFilter, Want};
+        self.with_infer(Some(pos), |inf, root, byte, h, family, rel| {
+            let sym = inf.symbol_at(root, byte)?;
+            Some(match sym {
+                Sym::Member { name, class, .. } => {
+                    let id = class.as_deref().and_then(|c| h.find_one(family, c, rel));
+                    let decl = id.and_then(|id| h.resolve_method(id, &name));
+                    // Le type qui déclare vraiment la méthode (ancêtre éventuel).
+                    let owner = decl.map(|d| h.types[d.type_id].decl.name.clone()).or(class.clone());
+                    let label = match &owner {
+                        Some(c) => format!("{c}::{name}"),
+                        None => name.clone(),
+                    };
+                    let filter = (decl.is_some() || class.is_some()).then(|| MemberFilter::new(h, family, &name, decl, owner.as_deref()));
+                    (crate::usagesearch::Target { want: Want::Member { name, decl, class: owner }, family, filter }, label)
+                }
+                Sym::Class { name, .. } => (crate::usagesearch::Target { want: Want::Class { name: name.clone() }, family, filter: None }, name),
+                Sym::Function { name, .. } => (crate::usagesearch::Target { want: Want::Function { name: name.clone() }, family, filter: None }, format!("{name}()")),
+                Sym::Variable { .. } => return None,
+            })
+        })
+    }
+
+    /// Ouvre un onglet de résultats pour les usages de `target`.
+    pub(super) fn start_usages(&mut self, ctx: &egui::Context, target: crate::usagesearch::Target, label: String) {
+        let Some(index) = self.indexer.current() else { return };
+        let (cache, root) = (self.ref_cache.clone(), self.root.clone());
+        let dirty: HashMap<PathBuf, String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                Tab::Editor(e) if e.doc.is_dirty() => Some((e.doc.path.as_ref()?.strip_prefix(&root).ok()?.to_path_buf(), e.doc.rope.to_string())),
+                _ => None,
+            })
+            .collect();
+        let name = target.name().to_string();
+        let job = crate::search::job_all(ctx, move |cancel| crate::usagesearch::search(index, cache, root, target, dirty, cancel));
+        let q = crate::search::Query { text: name, case: true, word: true, ..Default::default() };
+        let title = tr!("Usages de « {} »", label);
+        self.tabs.push(Tab::Search(Box::new(SearchTab { query: label, job, selected: 0, replace: None, replaced: None, q, title: Some(title), auto_apply: false, view: Default::default() })));
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Compteurs d'usages précis des déclarations de l'onglet actif : calculés en arrière-plan
+    /// à chaque nouvelle version de l'index, puis rangés par ligne à chaque modification.
+    pub(super) fn update_usage_counts(&mut self, ctx: &egui::Context) {
+        use tenet_core::usages::{MemberFilter, Want};
+        let Some(index) = self.indexer.current() else { return };
+        let ptr = Arc::as_ptr(&index) as usize;
+        let (root, cache) = (self.root.clone(), self.ref_cache.clone());
+        let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
+        let Some(family) = Family::of(t.doc.language) else { return };
+        let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
+        // Résultat arrivé ?
+        let arrived = t.nav.counts_job.as_ref().and_then(|(p, slot)| slot.lock().unwrap().take().map(|done| (*p, done)));
+        if let Some((p, done)) = arrived {
+            t.nav.counts = (p, rel.clone(), Arc::new(done));
+            t.nav.counts_job = None;
+        }
+        let fresh = t.nav.counts.0 == ptr && t.nav.counts.1 == rel;
+        let running = t.nav.counts_job.as_ref().is_some_and(|(p, _)| *p == ptr);
+        if !fresh && !running && rel.is_some() {
+            let items = outline_items(t.doc.outline());
+            let h = &index.hierarchy;
+            let mut decls = Vec::new();
+            for (is_class, name, _, container) in &items {
+                let target = if *is_class {
+                    crate::usagesearch::Target { want: Want::Class { name: name.clone() }, family, filter: None }
+                } else if let Some(c) = container {
+                    let id = h.find_one(family, c, rel.as_deref());
+                    let decl = id.and_then(|id| h.resolve_method(id, name));
+                    let filter = Some(MemberFilter::new(h, family, name, decl, Some(c)));
+                    crate::usagesearch::Target { want: Want::Member { name: name.clone(), decl, class: Some(c.clone()) }, family, filter }
+                } else {
+                    continue;
+                };
+                decls.push(crate::usagesearch::Counted { key: (container.clone(), name.clone()), target });
+            }
+            // Fonctions libres : celles de la structure qui ne sont ni classes ni méthodes.
+            for it in t.doc.outline().iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0) {
+                decls.push(crate::usagesearch::Counted { key: (None, it.name.clone()), target: crate::usagesearch::Target { want: Want::Function { name: it.name.clone() }, family, filter: None } });
+            }
+            let slot: Arc<Mutex<Option<HashMap<(Option<String>, String), u32>>>> = Default::default();
+            let (out, ctx2, index2) = (slot.clone(), ctx.clone(), index.clone());
+            std::thread::Builder::new()
+                .name("tenet-usages".into())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let n = decls.len();
+                    let counts = crate::usagesearch::count(index2, cache, root, decls, &std::sync::atomic::AtomicBool::new(false));
+                    if std::env::var_os("TENET_NAV_DEBUG").is_some() {
+                        eprintln!("compteurs d'usages : {} déclarations en {} ms", n, started.elapsed().as_millis());
+                    }
+                    *out.lock().unwrap() = Some(counts);
+                    ctx2.request_repaint();
+                })
+                .ok();
+            t.nav.counts_job = Some((ptr, slot));
+        }
+        // Par ligne, pour la version affichée.
+        let counts_ptr = Arc::as_ptr(&t.nav.counts.2) as usize;
+        if t.nav.counts.0 == ptr && (t.nav.chips.0 != t.doc.version() || t.nav.chips.1 != counts_ptr) {
+            let mut by_line = HashMap::new();
+            for (_, name, line, container) in outline_items(t.doc.outline()) {
+                if let Some(&n) = t.nav.counts.2.get(&(container, name)) {
+                    by_line.insert(line, n);
+                }
+            }
+            for it in t.doc.outline().iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0) {
+                if let Some(&n) = t.nav.counts.2.get(&(None, it.name.clone())) {
+                    by_line.insert(it.line, n);
+                }
+            }
+            t.nav.chips = (t.doc.version(), counts_ptr, Arc::new(by_line));
+        }
+    }
+}
