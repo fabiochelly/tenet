@@ -2365,11 +2365,11 @@ impl App {
             }
             Cmd::Palette => self.overlay = Overlay::Palette { query: String::new(), selected: 0 },
             Cmd::GotoFile => {
-                let job = search::list_files(ctx, &self.root, &self.settings);
+                let job = search::list_files(ctx, &self.root, &self.settings, &self.excluded);
                 self.overlay = Overlay::Files { query: String::new(), job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: false };
             }
             Cmd::CompareWith => {
-                let job = search::list_files(ctx, &self.root, &self.settings);
+                let job = search::list_files(ctx, &self.root, &self.settings, &self.excluded);
                 self.overlay = Overlay::Files { query: String::new(), job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: true };
             }
             Cmd::CompareFolders => self.compare_folders(ctx, None),
