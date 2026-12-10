@@ -1,8 +1,8 @@
-//! Les requêtes SQL écrites dans le code, vérifiées avec le moteur de biodb : erreurs visibles
+//! Les requêtes SQL écrites dans le code, vérifiées avec le moteur du module base de données : erreurs visibles
 //! sans serveur (parenthèses, chaînes, INSERT bancal, UPDATE sans WHERE), puis tables et
 //! colonnes inconnues d'après le catalogue de la base choisie pour le projet.
 //!
-//! Le catalogue vient des connexions de biodb (`~/.config/biodb/biodb.json`, mots de passe
+//! Le catalogue vient des connexions du module base de données (`~/.config/tenet/db/connections.json`, mots de passe
 //! scellés par le trousseau) : chargé une fois en arrière-plan (tunnel SSH compris), gardé en
 //! cache sur disque pour être là dès l'ouverture suivante, sans attendre le réseau.
 
@@ -10,10 +10,10 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use biodb_sql::catalog::{Catalog, Column, Table};
-use biodb_sql::sql::complete::table_refs;
-use biodb_sql::sql::lexer::{Kind, Token, significant, unquote};
-use biodb_sql::sql::{lint, split};
+use tenet_sql::catalog::{Catalog, Column, Table};
+use tenet_sql::sql::complete::table_refs;
+use tenet_sql::sql::lexer::{Kind, Token, significant, unquote};
+use tenet_sql::sql::{lint, split};
 #[cfg(test)]
 use tenet_core::document::Document;
 use tenet_core::document::Snapshot;
@@ -83,7 +83,7 @@ fn check_names(src: &str, cat: &Catalog, db: &str, partial: bool) -> Vec<(Range<
     let is_name = |t: &Token| matches!(t.kind, Kind::Ident | Kind::QuotedIdent);
     let dot = |i: usize| toks.get(i).is_some_and(|t| t.text(src) == ".");
     // Tables
-    let mut known: Vec<(&biodb_sql::sql::complete::TableRef, &Table)> = Vec::new();
+    let mut known: Vec<(&tenet_sql::sql::complete::TableRef, &Table)> = Vec::new();
     for r in &refs {
         if r.table.starts_with('?') || r.db.as_deref().is_some_and(|d| !cat.loaded(d)) {
             continue;
@@ -173,7 +173,7 @@ fn check_found(doc: &Snapshot, found: Vec<tenet_core::syntax::SqlString>, catalo
 
 /// Une base au choix : (identifiant de connexion, nom de la connexion, base).
 pub fn choices() -> Vec<(String, String, String)> {
-    let Ok(cfg) = biodb_core::config::Config::load(&biodb_core::config::default_path()) else { return Vec::new() };
+    let Ok(cfg) = tenet_db::config::Config::load(&tenet_db::config::default_path()) else { return Vec::new() };
     let mut out = Vec::new();
     for c in cfg.connections.iter().filter(|c| !c.is_sqlite()) {
         let mut dbs: Vec<String> = c.schemas.clone();
@@ -239,19 +239,19 @@ fn catalog_of(db: &str, tables: Vec<Table>) -> Catalog {
 }
 
 async fn fetch(conn_id: &str, db: &str) -> Result<Vec<Table>, String> {
-    use biodb_core::config::SshAuth;
-    let cfg = biodb_core::config::Config::load(&biodb_core::config::default_path())?;
-    let conn = cfg.connection(conn_id).ok_or_else(|| crate::i18n::t("connexion introuvable dans biodb").to_string())?.clone();
+    use tenet_db::config::SshAuth;
+    let cfg = tenet_db::config::Config::load(&tenet_db::config::default_path())?;
+    let conn = cfg.connection(conn_id).ok_or_else(|| crate::i18n::t("connexion introuvable").to_string())?.clone();
     let sealed = conn.password.as_ref().is_some_and(|s| !s.is_empty()) || matches!(conn.ssh.as_ref().map(|s| &s.auth), Some(SshAuth::Password { password: Some(_) } | SshAuth::Key { passphrase: Some(_), .. }));
-    let vault = if sealed { Some(biodb_core::vault::Vault::open().await?) } else { None };
-    let unseal = |s: &Option<biodb_core::config::Sealed>| s.as_ref().filter(|s| !s.is_empty()).and_then(|s| vault.as_ref()?.unseal(s).ok());
+    let vault = if sealed { Some(tenet_db::vault::Vault::open().await?) } else { None };
+    let unseal = |s: &Option<tenet_db::config::Sealed>| s.as_ref().filter(|s| !s.is_empty()).and_then(|s| vault.as_ref()?.unseal(s).ok());
     let password = unseal(&conn.password);
     let secrets = match conn.ssh.as_ref().map(|s| &s.auth) {
-        Some(SshAuth::Password { password }) => biodb_core::ssh::SshSecrets { password: unseal(password), passphrase: None },
-        Some(SshAuth::Key { passphrase, .. }) => biodb_core::ssh::SshSecrets { password: None, passphrase: unseal(passphrase) },
-        _ => biodb_core::ssh::SshSecrets::default(),
+        Some(SshAuth::Password { password }) => tenet_db::ssh::SshSecrets { password: unseal(password), passphrase: None },
+        Some(SshAuth::Key { passphrase, .. }) => tenet_db::ssh::SshSecrets { password: None, passphrase: unseal(passphrase) },
+        _ => tenet_db::ssh::SshSecrets::default(),
     };
-    let server = biodb_core::db::Server::connect(&conn, password, secrets).await?;
+    let server = tenet_db::db::Server::connect(&conn, password, secrets).await?;
     server.tables(db).await
 }
 

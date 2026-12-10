@@ -1,9 +1,8 @@
-//! Polices, trouvées par fontconfig (repris de biodb) : l'interface en Inter, le code dans une
+//! Polices, trouvées par fontconfig (repris du module base de données) : l'interface en Inter, le code dans une
 //! police à chasse fixe, plus son italique (commentaires). Les graisses sont de vraies variantes.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -12,14 +11,18 @@ use egui::{FontData, FontDefinitions, FontFamily};
 
 /// First found wins, as in csvfab.
 const CODE_STACK: &[&str] =
-    &["MonoLisa", "MonolisaNerd", "MonoLisa Nerd Font", "MonoLisaCode locked", "Cascadia Code", "Monaco", "JetBrains Mono", "JetBrainsMono Nerd Font", "Cascadia Mono", "Consolas", "DejaVu Sans Mono"];
-const UI_STACK: &[&str] = &["Inter", "Roboto", "Noto Sans", "Liberation Sans", "DejaVu Sans"];
+    &["MonoLisa", "MonolisaNerd", "MonoLisa Nerd Font", "MonoLisaCode locked", "Cascadia Code", "Monaco", "JetBrains Mono", "JetBrainsMono Nerd Font", "Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono"];
+/// Inter d'abord (téléchargeable par la fenêtre des outils), puis les polices des systèmes :
+/// Segoe UI (Windows), Helvetica Neue (macOS).
+const UI_STACK: &[&str] = &["Inter", "Roboto", "Noto Sans", "Segoe UI", "Helvetica Neue", "Liberation Sans", "DejaVu Sans"];
 
 pub const UI_MEDIUM: &str = "ui-medium";
 pub const UI_SEMIBOLD: &str = "ui-semibold";
 pub const UI_BOLD: &str = "ui-bold";
 /// Italique de la police de code (commentaires), ou la police de code elle-même à défaut.
 pub const CODE_ITALIC: &str = "code-italic";
+/// Gras de la police de code (la grille de données : totaux, repères), ou la police de code.
+pub const MONO_BOLD: &str = "mono-bold";
 
 const FONTCONFIG_REGULAR: f32 = 80.0;
 const FONTCONFIG_MEDIUM: f32 = 100.0;
@@ -62,26 +65,19 @@ fn parse_face(line: &str) -> Option<Face> {
     Some(Face { family, path, index, weight, italic: slant.trim() != "0", declared_mono: spacing.trim() == "100" })
 }
 
+/// Linux : les polices de fontconfig, plus celles que Tenet a téléchargées.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn catalogue() -> Vec<Face> {
-    let output = Command::new("fc-list").args(["--format", "%{family[0]}\t%{file}\t%{index}\t%{weight}\t%{slant}\t%{spacing}\n"]).output();
-    let Ok(output) = output else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout).lines().filter_map(parse_face).collect()
+    let output = std::process::Command::new("fc-list").args(["--format", "%{family[0]}\t%{file}\t%{index}\t%{weight}\t%{slant}\t%{spacing}\n"]).output();
+    let mut faces: Vec<Face> = output.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(parse_face).collect()).unwrap_or_default();
+    faces.extend(scan_dirs(vec![crate::tools::fonts_dir()]));
+    faces
 }
 
-/// Windows et macOS : pas de fontconfig ; on lit les polices des dossiers du système.
+/// Windows et macOS : pas de fontconfig ; on lit les polices des dossiers du système (et
+/// celles que Tenet a téléchargées).
 #[cfg(any(windows, target_os = "macos"))]
 fn catalogue() -> Vec<Face> {
-    // Graisse CSS (100–900) vers l'échelle de fontconfig, sur laquelle travaille le reste.
-    fn fc_weight(css: f32) -> f32 {
-        const P: [(f32, f32); 9] = [(100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0)];
-        let css = css.clamp(100.0, 900.0);
-        let i = P.iter().position(|p| p.0 >= css).unwrap_or(8).max(1);
-        let ((a, fa), (b, fb)) = (P[i - 1], P[i]);
-        fa + (fb - fa) * (css - a) / (b - a).max(1.0)
-    }
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
@@ -92,6 +88,20 @@ fn catalogue() -> Vec<Face> {
     {
         dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(PathBuf::from));
         dirs.extend(crate::platform::home().map(|h| h.join("Library/Fonts")));
+    }
+    dirs.push(crate::tools::fonts_dir());
+    scan_dirs(dirs)
+}
+
+/// Les polices de ces dossiers (et sous-dossiers), lues avec ttf-parser.
+fn scan_dirs(dirs: Vec<PathBuf>) -> Vec<Face> {
+    // Graisse CSS (100–900) vers l'échelle de fontconfig, sur laquelle travaille le reste.
+    fn fc_weight(css: f32) -> f32 {
+        const P: [(f32, f32); 9] = [(100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0)];
+        let css = css.clamp(100.0, 900.0);
+        let i = P.iter().position(|p| p.0 >= css).unwrap_or(8).max(1);
+        let ((a, fa), (b, fb)) = (P[i - 1], P[i]);
+        fa + (fb - fa) * (css - a) / (b - a).max(1.0)
     }
     let mut faces = Vec::new();
     let mut stack = dirs;
@@ -195,6 +205,29 @@ fn font_data(face: &Face, weight: f32, files: &mut BTreeMap<PathBuf, Blob>) -> O
     Some(data)
 }
 
+/// The installed families (lowercase), as seen by the last [`install`].
+static FAMILIES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Is this family installed (system or downloaded by Tenet)?
+pub fn has_family(family: &str) -> bool {
+    FAMILIES.lock().ok().and_then(|f| f.as_ref().map(|s| s.contains(&family.to_lowercase()))).unwrap_or(false)
+}
+
+/// La police d'emoji en couleur trouvée dans le catalogue (None : pas encore lu, ou absente).
+static COLOR_EMOJI: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+/// La police d'emoji en couleur du catalogue lu par [`install`] : `Some(None)` si le catalogue
+/// n'en a pas, `None` s'il n'est pas encore lu.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+pub fn color_emoji_file() -> Option<Option<PathBuf>> {
+    COLOR_EMOJI.lock().ok()?.clone()
+}
+
+fn is_color_emoji(path: &std::path::Path) -> bool {
+    let l = path.to_string_lossy().to_ascii_lowercase();
+    l.contains("coloremoji") || l.contains("color emoji")
+}
+
 /// The catalogue asked for by [`prefetch`], when it was.
 static PREFETCHED: Mutex<Option<JoinHandle<Vec<Face>>>> = Mutex::new(None);
 
@@ -211,6 +244,12 @@ pub fn prefetch() {
 pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
     let prefetched = PREFETCHED.lock().ok().and_then(|mut slot| slot.take()).and_then(|thread| thread.join().ok());
     let faces = prefetched.unwrap_or_else(catalogue);
+    if let Ok(mut f) = FAMILIES.lock() {
+        *f = Some(faces.iter().map(|face| face.family.to_lowercase()).collect());
+    }
+    if let Ok(mut e) = COLOR_EMOJI.lock() {
+        *e = Some(faces.iter().find(|f| is_color_emoji(&f.path)).map(|f| f.path.clone()));
+    }
     let mut definitions = FontDefinitions::default();
     let mut files = BTreeMap::new();
     let code_base = definitions.families[&FontFamily::Monospace].clone();
@@ -229,6 +268,8 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
     let has_code = add("code", code, FONTCONFIG_REGULAR);
     let code_italic = code.and_then(|face| best_slant(&faces, &face.family, FONTCONFIG_REGULAR, true));
     let has_code_italic = add("code-italic-face", code_italic, FONTCONFIG_REGULAR);
+    let code_bold = code.and_then(|face| best(&faces, &face.family, FONTCONFIG_BOLD));
+    let has_code_bold = add("code-bold-face", code_bold, FONTCONFIG_BOLD);
     let ui_face = |weight| ui_family.and_then(|family| best(&faces, family, weight));
     let has_ui = add("ui", ui_face(FONTCONFIG_REGULAR), FONTCONFIG_REGULAR);
     let has_medium = add("ui-medium-face", ui_face(FONTCONFIG_MEDIUM), FONTCONFIG_MEDIUM);
@@ -240,6 +281,7 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
         (FontFamily::Monospace, chain(&[(has_code, "code"), (has_ui, "ui")], &code_base)),
         (FontFamily::Proportional, chain(&[(has_ui, "ui"), (has_code, "code")], &ui_base)),
         (FontFamily::Name(CODE_ITALIC.into()), chain(&[(has_code_italic, "code-italic-face"), (has_code, "code")], &code_base)),
+        (FontFamily::Name(MONO_BOLD.into()), chain(&[(has_code_bold, "code-bold-face"), (has_code, "code")], &code_base)),
         (FontFamily::Name(UI_MEDIUM.into()), chain(&[(has_medium, "ui-medium-face"), (has_ui, "ui")], &ui_base)),
         (FontFamily::Name(UI_SEMIBOLD.into()), chain(&[(has_semibold, "ui-semibold-face"), (has_ui, "ui")], &ui_base)),
         (FontFamily::Name(UI_BOLD.into()), chain(&[(has_bold, "ui-bold-face"), (has_semibold, "ui-semibold-face"), (has_ui, "ui")], &ui_base)),
@@ -248,7 +290,17 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
     // familles ; sans elle, ces caractères s'affichent en rectangles barrés. La police Noto
     // Emoji (monochrome) qu'il embarque est remise en dernier recours partout.
     definitions.font_data.insert("emoji".to_owned(), Arc::new(FontData::from_static(epaint_default_fonts::NOTO_EMOJI_REGULAR)));
+    // macOS : les touches ⌘ ⌥ ⇧ des raccourcis (absentes des polices embarquées) viennent
+    // d'Apple Symbols, police du système.
+    let symbols = cfg!(target_os = "macos")
+        && blob(std::path::Path::new("/System/Library/Fonts/Apple Symbols.ttf")).is_some_and(|b| {
+            definitions.font_data.insert("symbols".to_owned(), Arc::new(FontData::from_blob(b, 0)));
+            true
+        });
     for (family, mut list) in families {
+        if symbols {
+            list.push("symbols".to_owned());
+        }
         list.push("emoji".to_owned());
         definitions.families.insert(family, list);
     }
@@ -321,6 +373,17 @@ mod tests {
         assert_eq!(best(&faces, "Inter", 100.0), Some(&faces[2]));
         assert_eq!(best(&faces, "Inter", 180.0), Some(&faces[0]));
         assert_eq!(best(&faces, "Other", 80.0), None);
+    }
+
+    /// macOS : les touches ⌘ ⌥ ⇧ ont un glyphe (Apple Symbols, ajoutée en recours).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_key_symbols_have_glyphs() {
+        let data = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf").unwrap();
+        let face = ttf_parser::Face::parse(&data, 0).unwrap();
+        for c in ['⌘', '⌥', '⇧'] {
+            assert!(face.glyph_index(c).is_some(), "{c}");
+        }
     }
 
     #[test]

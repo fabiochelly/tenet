@@ -1,25 +1,17 @@
 [Desktop Entry]
 Type=Application
-Version=1.5
-Name=tenet
+Name=Tenet
 GenericName=Code Editor
 GenericName[fr]=Éditeur de code
 GenericName[es]=Editor de código
-Comment=Fast IDE for PHP, JavaScript, Python, SQL and more
-Comment[fr]=IDE rapide pour PHP, JavaScript, Python, SQL et plus
-Comment[es]=IDE rápido para PHP, JavaScript, Python, SQL y más
-Exec=tenet %F
+Comment=The fast code editor, written in Rust
+Comment[fr]=L'éditeur de code rapide, écrit en Rust
+Comment[es]=El editor de código rápido, escrito en Rust
+Exec=tenet %f
 Icon=tenet
 Terminal=false
 StartupNotify=true
 StartupWMClass=tenet
-Categories=Development;IDE;TextEditor;
-Keywords=code;editor;ide;php;javascript;python;sql;git;
-MimeType=text/plain;inode/directory;application/x-php;text/x-php;text/x-python;application/javascript;text/javascript;application/typescript;application/json;text/x-sql;text/css;text/html;text/markdown;application/x-yaml;application/toml;text/x-rust;application/x-shellscript;
-Actions=new-window;
-
-[Desktop Action new-window]
-Name=New Window
-Name[fr]=Nouvelle fenêtre
-Name[es]=Nueva ventana
-Exec=tenet
+Categories=Development;TextEditor;IDE;
+Keywords=code;editor;php;python;rust;sql;ide;
+MimeType=text/plain;text/x-php;application/x-php;text/x-python;text/x-rust;text/javascript;application/json;text/markdown;text/x-sql;

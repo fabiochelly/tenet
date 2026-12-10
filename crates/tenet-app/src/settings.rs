@@ -62,7 +62,11 @@ pub struct Settings {
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
     pub selection_style: String,
-    /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
+    /// Couleurs du code : « graphite », « tokyo », « darcula », « vscode », « catppuccin », « rosepine »,
+    /// « kanagawa », « neon », « onedark », « dracula », « alabaster ». Survoler une valeur au-dessus de settings.json
+    /// montre un aperçu.
+    pub syntax_theme: String,
+    /// Autocomplétion par un modèle local (llama.cpp), jamais dans settings.json : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
     /// lignes au plus, pause de frappe avant la demande.
     pub ai_completion: bool,
@@ -74,9 +78,6 @@ pub struct Settings {
     /// fichier dont le nom contient « instruct » dans ~/.local/share/tenet/models, sinon le
     /// modèle de l'autocomplétion (plus sommaire).
     pub commit_model: String,
-    /// Tableurs (.csv, .tsv, .xlsx…) : programme qui les ouvre, dans sa propre fenêtre
-    /// (« csvfab » : cherché dans le PATH puis à côté de tenet). Vide : ouverts comme texte.
-    pub spreadsheet_app: String,
     /// Met en valeur la méthode où se trouve le curseur.
     pub highlight_current_method: bool,
     /// Fond de la méthode mise en valeur : « glass » (carte vitrée), « raised » (carte pleine un rien plus claire), « dark », « tint », « none ».
@@ -127,11 +128,11 @@ impl Default for Settings {
             breadcrumbs: true,
             usage_style: "brackets-white".into(),
             selection_style: "outline".into(),
+            syntax_theme: "graphite".into(),
             ai_completion: true,
             ai_server: String::new(),
             ai_model: String::new(),
             commit_model: String::new(),
-            spreadsheet_app: "csvfab".into(),
             ai_max_lines: 15,
             ai_delay_ms: 150,
             highlight_current_method: true,
@@ -210,14 +211,17 @@ pub struct ProjectSession {
     pub numbered: Vec<(u8, PathBuf, usize, String)>,
     /// Dossiers exclus : absents du Ctrl-clic et de la recherche dans le projet.
     pub excluded: Vec<PathBuf>,
-    /// La base qui valide les requêtes SQL : (connexion biodb, base).
+    /// La base qui valide les requêtes SQL : (connexion le module base de données, base).
     #[serde(default)]
     pub sql_db: Option<(String, String)>,
+    /// Le projet a du PHP (vu par l'index) : Mago se lance au démarrage suivant sans attendre
+    /// l'index ni un onglet PHP.
+    pub php: bool,
 }
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None, php: false }
     }
 }
 

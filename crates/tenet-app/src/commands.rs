@@ -1,5 +1,5 @@
 //! Les commandes de tenet : une seule table, d'où viennent les menus, la palette (Ctrl-P) et
-//! les raccourcis de l'application. Les raccourcis d'édition (Ctrl-D, F4…) sont traités par
+//! les raccourcis de l'application. Les raccourcis d'édition (Ctrl-Maj-D, F4…) sont traités par
 //! l'éditeur lui-même ; la table ne fait que les afficher.
 
 use egui::{Key, Modifiers};
@@ -91,6 +91,9 @@ pub enum Cmd {
     MoveClass,
     StringManipulation,
     ShowIntentions,
+    AiExplain,
+    AiFixSelection,
+    AiSecurity,
     ToggleNameStyle,
     ToggleBookmark,
     ShowBookmarks,
@@ -119,6 +122,7 @@ pub enum Cmd {
     // Outils
     Reindex,
     InstallServers,
+    Tools,
     SqlDatabase,
     Databases,
     // Déploiement
@@ -127,6 +131,7 @@ pub enum Cmd {
     DeployUploadFile,
     DeployDownloadFile,
     DeployCompare,
+    DeployMenu,
     Settings,
     PhpstanBootstrap,
     HttpRun,
@@ -182,7 +187,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ShrinkSelection, "Réduire la sélection", "Ctrl-Maj-W", Some((CS, Key::W))),
     e(Cmd::JoinLines, "Joindre les lignes", "Ctrl-Maj-J", Some((CS, Key::J))),
     e(Cmd::ToggleCase, "Majuscules / minuscules", "Ctrl-Maj-U", Some((CS, Key::U))),
-    e(Cmd::Duplicate, "Dupliquer la ligne ou la sélection", "Ctrl-D", None),
+    e(Cmd::Duplicate, "Dupliquer la ligne ou la sélection", "Ctrl-Maj-D", Some((CS, Key::D))),
     e(Cmd::DeleteLine, "Supprimer la ligne", "Ctrl-Y", None),
     e(Cmd::ToggleComment, "Commenter / décommenter", "Ctrl-/", None),
     e(Cmd::Find, "Rechercher…", "Ctrl-F", Some((C, Key::F))),
@@ -220,6 +225,9 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::NextProblem, "Problème suivant", "F2", Some((N, Key::F2))),
     e(Cmd::PrevProblem, "Problème précédent", "Maj-F2", Some((S, Key::F2))),
     e(Cmd::ShowIntentions, "Actions contextuelles…", "Alt-Entrée", Some((A, Key::Enter))),
+    e(Cmd::AiExplain, "IA : expliquer ce code", "", None),
+    e(Cmd::AiFixSelection, "IA : corriger la sélection", "", None),
+    e(Cmd::AiSecurity, "IA : chercher des failles de sécurité", "", None),
     e(Cmd::StringManipulation, "Manipulation de texte…", "Alt-M", Some((A, Key::M))),
     e(Cmd::ToggleNameStyle, "Changer de style de nommage", "Alt-Maj-M", Some((Modifiers { shift: true, ..Modifiers::ALT }, Key::M))),
     e(Cmd::ToggleBookmark, "Signet", "F11", Some((N, Key::F11))),
@@ -266,14 +274,16 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::RecentLocations, "Emplacements récents", "Ctrl-Maj-E", Some((CS, Key::E))),
     e(Cmd::Reindex, "Réindexer le projet", "", None),
     e(Cmd::InstallServers, "Installer les serveurs de langage (LSP)", "", None),
-    e(Cmd::Databases, "Bases de données (biodb)", "Alt-8", Some((A, Key::Num8))),
+    e(Cmd::Tools, "Outils externes (télécharger ruff, llama-server…)", "", None),
+    e(Cmd::Databases, "Bases de données", "Alt-8", Some((A, Key::Num8))),
+    e(Cmd::DeployMenu, "Menu de déploiement (puis Ctrl-U envoyer, Ctrl-D comparer)", "Ctrl-D", Some((C, Key::D))),
     e(Cmd::Deployments, "Déploiements…", "", None),
     e(Cmd::DeployUploadChanged, "Envoyer les fichiers non commités", "", None),
     e(Cmd::DeployUploadFile, "Envoyer le fichier sur le serveur", "Ctrl-Alt-Maj-X", Some((Modifiers { shift: true, ..CA }, Key::X))),
     e(Cmd::DeployDownloadFile, "Récupérer le fichier du serveur", "", None),
     e(Cmd::DeployCompare, "Comparer avec la version du serveur", "", None),
     e(Cmd::SqlDatabase, "Base SQL du projet (validation des requêtes)…", "", None),
-    e(Cmd::Settings, "Réglages (settings.json)", "Ctrl-Alt-S", Some((CA, Key::S))),
+    e(Cmd::Settings, "Réglages (settings.json)", "F1", Some((Modifiers::NONE, Key::F1))),
     e(Cmd::PhpstanBootstrap, "Constantes déclarées pour PHPStan", "", None),
     // Traité par l'éditeur (fichiers .http seulement) : Ctrl-Entrée reste libre ailleurs.
     e(Cmd::HttpRun, "Exécuter la requête HTTP", "Ctrl-Entrée", None),
@@ -396,14 +406,14 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
             Some(Cmd::PrevTab),
         ],
     ),
-    ("Code", &[Some(Cmd::Complete), None, Some(Cmd::Rename), Some(Cmd::Reformat), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None, Some(Cmd::Analyze), Some(Cmd::CompareWith)]),
+    ("Code", &[Some(Cmd::Complete), None, Some(Cmd::Rename), Some(Cmd::Reformat), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None, Some(Cmd::Analyze), Some(Cmd::CompareWith), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)]),
     (
         "Refactoriser",
         &[Some(Cmd::Rename), Some(Cmd::ChangeSignature), None, Some(Cmd::ExtractVariable), Some(Cmd::ExtractConstant), Some(Cmd::ExtractMethod), Some(Cmd::InlineVariable), None, Some(Cmd::MoveClass)],
     ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
-    ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::Deployments)]),
-    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
+    ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
+    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Palette), Some(Cmd::About)]),
 ];
 
@@ -459,7 +469,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::ToggleBlame => I::GitBranch,
         Cmd::LocalHistory => I::History,
         Cmd::Terminal => I::Terminal,
-        Cmd::ClaudeCode => I::Sparkle,
+        Cmd::ClaudeCode | Cmd::AiExplain | Cmd::AiFixSelection | Cmd::AiSecurity => I::Sparkle,
         Cmd::ExternalTerminal => I::Open,
         Cmd::Reformat => I::Rows,
         Cmd::Rename => I::Edit,
@@ -484,10 +494,10 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::ShowTodo => I::Check,
         Cmd::RecentLocations => I::History,
         Cmd::Reindex => I::Revert,
-        Cmd::InstallServers => I::Pull,
+        Cmd::InstallServers | Cmd::Tools => I::Pull,
         Cmd::SqlDatabase => I::IjSql,
         Cmd::Databases => I::Database,
-        Cmd::Deployments | Cmd::DeployUploadChanged | Cmd::DeployUploadFile => I::Push,
+        Cmd::Deployments | Cmd::DeployMenu | Cmd::DeployUploadChanged | Cmd::DeployUploadFile => I::Push,
         Cmd::DeployDownloadFile => I::Pull,
         Cmd::DeployCompare => I::Compare,
         Cmd::Settings => I::Settings,
@@ -506,14 +516,16 @@ pub fn group(cmd: Cmd) -> &'static str {
 pub fn keywords(cmd: Cmd) -> &'static str {
     match cmd {
         Cmd::DiffHead => "diff git head compare différences",
-        Cmd::InstallServers => "lsp language server intelephense typescript pyright npm installer serveur",
+        Cmd::InstallServers => "lsp language server intelephense typescript pyright basedpyright npm node installer serveur",
+        Cmd::Tools => "outils tools dépendances dependencies télécharger download installer install llama llama-server modèle model gguf ruff ty oxlint node npm police font emoji git",
+        Cmd::DeployMenu => "deploy deployment déploiement menu envoyer comparer upload compare serveur",
         Cmd::Deployments => "deploy deployment déploiement ssh sftp serveur server upload download",
         Cmd::DeployUploadChanged => "deploy upload envoyer non commités modifiés changed sftp serveur",
         Cmd::DeployUploadFile => "deploy upload envoyer fichier sftp serveur",
         Cmd::DeployDownloadFile => "deploy download récupérer télécharger fichier sftp serveur",
         Cmd::DeployCompare => "deploy compare comparer serveur distant remote diff",
-        Cmd::Databases => "biodb database base donnees mysql sql requete table grid",
-        Cmd::SqlDatabase => "sql database base mysql schema biodb requete query validation",
+        Cmd::Databases => "database base donnees mysql sql requete table grid",
+        Cmd::SqlDatabase => "sql database base mysql schema requete query validation",
         Cmd::GitCommit => "git commit valider message",
         Cmd::CompareWith => "diff compare comparer fichier deux fichiers",
         Cmd::CompareFolders => "diff compare comparer dossiers répertoires folders directories araxis sync synchroniser",
@@ -569,4 +581,22 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::MarkdownPreview => "markdown md preview aperçu readme rendu",
         _ => "",
     }
+}
+
+/// La couleur d'un groupe de commandes, dans la palette (Ctrl-Maj-A) : une par menu.
+pub fn tint(cmd: Cmd) -> egui::Color32 {
+    use crate::theme::rgb;
+    let name = MENUS.iter().find(|(_, items)| items.contains(&Some(cmd))).map_or("", |(t, _)| *t);
+    rgb(match name {
+        "Fichier" => 0x7aa2f7,
+        "Édition" => 0x9ece6a,
+        "Sélection" => 0x73daca,
+        "Affichage" => 0xbb9af7,
+        "Aller à" => 0x2ac3de,
+        "Code" | "Refactoriser" => 0xe0af68,
+        "Git" => 0xff9e64,
+        "Déploiement" => 0xf7768e,
+        "Outils" => 0x7dcfff,
+        _ => 0x9aa5ce,
+    })
 }
