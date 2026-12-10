@@ -56,7 +56,8 @@ pub struct Settings {
     /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
     /// en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.
     pub breadcrumbs: bool,
-    /// Look des onglets : « pill » (boutons), « underline » (trait dégradé sous l'actif),
+    /// Look des onglets : « pill » (boutons), « underline » (trait dégradé sous l'actif), « neon »
+    /// (sans fond, ligne néon bleue sous l'actif),
     /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté, carte en
     /// relief), « glass » (verre teinté lumineux), « minimal » (texte seul). Survoler une valeur
     /// au-dessus de settings.json montre un aperçu.
