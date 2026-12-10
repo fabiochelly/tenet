@@ -379,6 +379,10 @@ pub struct EditorView {
     /// Prendre le focus à la prochaine image (fichier ouvert, superposition fermée). Une seule
     /// fois : redemander le focus à chaque image réinitialise la méthode de saisie.
     want_focus: bool,
+    /// Version du document après la dernière frappe au clavier qui l'a modifié (caractère,
+    /// Retour arrière, Suppr, Entrée, Tab sans Ctrl ni Alt) : l'autocomplétion par l'IA ne part
+    /// qu'après une telle frappe, jamais après un collage, une commande ou une génération.
+    pub typed_version: Option<u64>,
     /// Occurrences de la recherche en cours (positions en caractères, triées).
     pub find_matches: Arc<Vec<Range<usize>>>,
     /// Remplacement en vue : l'occurrence visée et son nouveau texte, montré dessous.
@@ -499,6 +503,7 @@ impl Default for EditorView {
             hthumb_grab: None,
             reveal_cursor: true,
             want_focus: true,
+            typed_version: None,
             find_matches: Arc::new(Vec::new()),
             replace_preview: None,
             diag_card_shown: false,
@@ -1373,7 +1378,18 @@ impl EditorView {
                     self.reveal_cursor = true;
                     continue;
                 }
+                let before = doc.version();
                 let (reveal, word) = self.handle_event(ui, doc, event);
+                let keyed = match event {
+                    Event::Text(_) | Event::Ime(egui::ImeEvent::Commit(_)) => true,
+                    Event::Key { key, pressed: true, modifiers, .. } => {
+                        !modifiers.ctrl && !modifiers.alt && !modifiers.command && matches!(key, egui::Key::Backspace | egui::Key::Delete | egui::Key::Enter | egui::Key::Tab)
+                    }
+                    _ => false,
+                };
+                if keyed && doc.version() != before {
+                    self.typed_version = Some(doc.version());
+                }
                 self.reveal_cursor |= reveal;
                 typed |= word;
                 // Guillemet après `[`, parenthèse, virgule, `/` : l'analyse a peut-être quelque
