@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use biodb_sql::sql::lexer::{Kind, significant};
+use tenet_sql::sql::lexer::{Kind, significant};
 use tree_sitter::Node;
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {

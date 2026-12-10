@@ -1,0 +1,53 @@
+# Vérifie à chaque envoi et chaque pull request que Tenet se construit sous Linux, macOS
+# (Apple Silicon et Intel) et Windows ; les tests tournent sous Linux (référence) et,
+# à titre d'information, sur les deux autres.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, tests: full }
+          - { name: macos-aarch64, os: macos-14, target: aarch64-apple-darwin, tests: info }
+          - { name: macos-x86_64, os: macos-14, target: x86_64-apple-darwin, tests: none }
+          - { name: windows-x86_64, os: windows-2022, target: x86_64-pc-windows-msvc, tests: info }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Dépendances système (Wayland, X11, OpenGL)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Construction
+        run: cargo build --profile fast --workspace --target ${{ matrix.target }}
+      - name: Tests
+        if: matrix.tests == 'full'
+        run: cargo test --profile fast --workspace --target ${{ matrix.target }}
+      - name: Tests (information)
+        if: matrix.tests == 'info'
+        continue-on-error: true
+        run: cargo test --profile fast --workspace --target ${{ matrix.target }}
+      - name: Le binaire démarre (--version)
+        if: matrix.tests != 'none'
+        shell: bash
+        run: target/${{ matrix.target }}/fast/tenet --version

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use biodb_core::config::SshAuth;
+use tenet_db::config::SshAuth;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::deploy::{Config, Deployment, Mapping, SshHost};
@@ -70,13 +70,12 @@ impl DeployWindow {
             return out;
         }
         let screen = ctx.content_rect();
-        // Voile derrière la fenêtre.
-        let veil = egui::LayerId::new(egui::Order::Foreground, Id::unique("deploy-veil"));
-        ctx.layer_painter(veil).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
         let size = vec2(980.0f32.min(screen.width() - 40.0), 640.0f32.min(screen.height() - 40.0));
         let rect = Rect::from_center_size(screen.center(), size);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Area::new(Id::unique("deploy-window")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            // Voile derrière la fenêtre, dans son calque : toujours dessous, jamais par-dessus.
+            ui.ctx().layer_painter(ui.layer_id()).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
             egui::Frame::new()
                 .fill(theme::SOLID)
                 .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
@@ -231,6 +230,7 @@ impl DeployWindow {
             let hosts = self.hosts.get_or_insert_with(crate::deploy::system_hosts).clone();
             if !hosts.is_empty() {
                 egui::ComboBox::from_id_salt(("deploy-hosts", d.id.clone()))
+                    .icon(widgets::combo_chevron)
                     .width(w.min(420.0))
                     .selected_text(egui::RichText::new(t("Reprendre une connexion du système…")).color(theme::MUTED))
                     .show_ui(ui, |ui| {
@@ -403,7 +403,7 @@ impl DeployWindow {
 /// La première clé privée de ~/.ssh, pour préremplir.
 fn dirs_ssh_key() -> String {
     for k in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-        if std::env::var_os("HOME").map(PathBuf::from).is_some_and(|h| h.join(".ssh").join(k).is_file()) {
+        if crate::platform::home().is_some_and(|h| h.join(".ssh").join(k).is_file()) {
             return format!("~/.ssh/{k}");
         }
     }

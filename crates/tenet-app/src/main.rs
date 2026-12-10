@@ -1,9 +1,13 @@
 //! tenet : un IDE pour PHP, Python, HTML, JS et CSS, rapide et à la main de Fabio.
+// Windows : une application graphique, sans fenêtre de console (sauf en debug).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod emoji;
 mod findfiles;
 mod findui;
 mod ai;
+mod aiask;
+mod aiview;
 mod app;
 mod commands;
 mod commitgen;
@@ -38,7 +42,7 @@ mod settings_help;
 mod smart;
 mod snippets;
 mod sqlcheck;
-mod spreadsheet;
+mod sheet;
 mod phpmsg;
 mod inspect;
 mod magod;
@@ -49,11 +53,13 @@ mod deployview;
 mod aboutview;
 #[allow(dead_code)]
 mod theme;
+mod tools;
+mod toolsview;
 mod widgets;
 
 use std::path::PathBuf;
 
-/// Garde les tampons d'une image dans le tas (repris de biodb) : sans cela, glibc mappe et
+/// Garde les tampons d'une image dans le tas (repris du module base de données) : sans cela, glibc mappe et
 /// démappe les gros blocs de sommets à chaque image.
 fn tune_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -66,20 +72,29 @@ fn tune_allocator() {
 
 fn main() -> eframe::Result {
     tune_allocator();
+    prof::startup("main");
+    prof::startup_logger();
     if std::env::args().any(|a| a == "--version") {
         println!("tenet {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    platform::complete_path();
     fonts::prefetch();
-    // tenet [dossier | fichier] : un fichier ouvre son dossier comme projet.
-    let arg = std::env::args().nth(1).map(PathBuf::from);
+    // tenet [dossier | fichier] : un fichier ouvre son dossier comme projet. (macOS ajoute
+    // « -psn_… » quand le Finder lance l'application : ignoré.)
+    let arg = std::env::args().nth(1).filter(|a| !a.starts_with("-psn_")).map(PathBuf::from);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // Sans argument, lancé depuis le dossier personnel (menu, raccourci) : le dernier projet.
-    let launcher = arg.is_none() && (Some(&cwd) == platform::home().as_ref() || cwd == std::path::Path::new("/"));
-    let last = if launcher { settings::State::load().recent_projects.into_iter().find(|p| p.is_dir()) } else { None };
+    // Sans argument, lancé depuis le dossier personnel (menu, raccourci), la racine (Finder,
+    // Dock) ou le dossier du programme (menu Démarrer) : le dernier projet.
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let launcher = arg.is_none() && (Some(&cwd) == platform::home().as_ref() || cwd.parent().is_none() || Some(&cwd) == exe_dir.as_ref() || std::env::var_os("WINDIR").is_some_and(|w| cwd.starts_with(w)));
+    let state = settings::State::load();
+    let last = if launcher { state.recent_projects.iter().find(|p| p.is_dir()).cloned() } else { None };
     let target = arg.map(|p| if p.is_absolute() { p } else { cwd.join(p) }).or(last).unwrap_or(cwd.clone());
-    let target = target.canonicalize().unwrap_or(target);
+    let target = platform::canonical(&target);
+    prof::startup("cible résolue");
     let (settings, mut message) = settings::Settings::load();
+    prof::startup("réglages lus");
     i18n::set(&settings.language);
     // Un fichier ouvre son projet : le dossier git qui le contient, sinon son dossier.
     let (root, open) = if target.is_file() {
@@ -92,19 +107,42 @@ fn main() -> eframe::Result {
         message = Some(format!("{} : introuvable", target.display()));
         (cwd, None)
     };
+    // Tout de suite, avant la fenêtre : les fichiers de la session et l'index, sur d'autres fils.
+    let early = app::Early::start(&root, open.as_deref(), &state, &settings);
+    prof::startup("préparation anticipée lancée");
     let title = format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let app_id = std::env::var("TENET_APP_ID").unwrap_or_else(|_| "tenet".into());
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]).with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).unwrap_or_default())),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]);
+    // Sous Wayland, l'icône de la fenêtre est ignorée (elle vient du fichier .desktop, par
+    // l'app_id) : inutile de décoder le PNG. X11, Windows et macOS la gardent.
+    if !wayland() {
+        viewport = viewport.with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).unwrap_or_default()));
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    prof::startup("avant run_native");
     eframe::run_native(
         "tenet",
         options,
         Box::new(move |cc| {
+            prof::startup("fenêtre et contexte GL prêts (créateur appelé)");
             fonts::install(&cc.egui_ctx, settings.code_font.as_deref());
+            theme::set_palette(&settings.syntax_theme);
+            // Essais : TENET_SYNTAX=<palette> l'emporte au lancement.
+            if let Ok(p) = std::env::var("TENET_SYNTAX") {
+                theme::set_palette(&p);
+            }
+            prof::startup("polices installées");
             theme::apply_style(&cc.egui_ctx, settings.ui_font_size, settings.code_font_size);
-            Ok(Box::new(app::App::new(&cc.egui_ctx, root, open, settings, message)))
+            prof::startup("style appliqué");
+            let app = app::App::new(&cc.egui_ctx, root, open, settings, state, early, message);
+            prof::startup("App::new terminé");
+            Ok(Box::new(app))
         }),
     )
+}
+
+/// La fenêtre sera-t-elle une fenêtre Wayland ? Même choix que winit : Wayland dès que
+/// WAYLAND_DISPLAY ou WAYLAND_SOCKET est défini (non vide), sinon X11.
+fn wayland() -> bool {
+    cfg!(all(unix, not(target_os = "macos"))) && ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
 }

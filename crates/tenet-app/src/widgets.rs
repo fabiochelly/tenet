@@ -292,3 +292,28 @@ pub fn action_button(ui: &mut Ui, text: &str, danger: bool) -> Response {
     }
     resp
 }
+
+/// Un filet en dégradé de `a` vers `b`, qui s'efface vers la droite.
+pub fn gradient_rule(painter: &egui::Painter, r: egui::Rect, a: Color32, b: Color32) {
+    let mut mesh = egui::Mesh::default();
+    let n = 24;
+    for k in 0..=n {
+        let f = k as f32 / n as f32;
+        let x = r.left() + r.width() * f;
+        let al = (1.0 - f * 0.85).clamp(0.0, 1.0) * 0.8;
+        let c = alpha(crate::theme::mix(a, b, f), al);
+        mesh.colored_vertex(egui::pos2(x, r.top()), c);
+        mesh.colored_vertex(egui::pos2(x, r.bottom()), c);
+        if k > 0 {
+            let i = (2 * k) as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// La flèche des listes déroulantes : un chevron, jamais le triangle plein d'egui.
+pub fn combo_chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
+    crate::icons::paint(ui.painter(), crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)), visuals.fg_stroke.color);
+}

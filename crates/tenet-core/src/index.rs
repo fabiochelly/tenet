@@ -8,7 +8,7 @@ use crate::Language;
 use crate::outline::{ItemKind, outline};
 use crate::syntax::Syntax;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub kind: SymbolKind,
@@ -18,7 +18,7 @@ pub struct Symbol {
     pub container: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SymbolKind {
     Class,
     Method,
@@ -26,7 +26,8 @@ pub enum SymbolKind {
     Constant,
 }
 
-#[derive(Clone, Debug)]
+/// `Deserialize` : dans `index_cache` (`guess` est un `&'static str`).
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Define {
     pub name: String,
     /// Valeur telle qu'écrite, si c'est un littéral (chaîne, nombre, booléen, null).
@@ -36,7 +37,7 @@ pub struct Define {
     pub line: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileIndex {
     pub symbols: Vec<Symbol>,
     pub defines: Vec<Define>,

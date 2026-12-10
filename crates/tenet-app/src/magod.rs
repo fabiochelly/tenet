@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
@@ -58,7 +58,7 @@ impl Drop for Daemon {
 
 /// Codes que Mago classe en erreur et qui le sont sûrement à l'exécution. Le reste (types déduits,
 /// valeurs peut-être nulles…) n'est qu'un avertissement.
-const SURE_ERRORS: &[&str] = &[
+pub const SURE_ERRORS: &[&str] = &[
     "syntax",
     "parse",
     "non-existent-function",
@@ -77,11 +77,12 @@ const SURE_ERRORS: &[&str] = &[
 ];
 
 fn binary() -> Option<PathBuf> {
-    let here = std::env::current_exe().ok()?.parent()?.join("tenet-mago");
+    // À côté de tenet (tenet-mago.exe sous Windows ; dans Tenet.app/Contents/MacOS sous macOS).
+    let here = std::env::current_exe().ok()?.parent()?.join(format!("tenet-mago{}", std::env::consts::EXE_SUFFIX));
     if here.is_file() {
         return Some(here);
     }
-    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("tenet-mago")).find(|p| p.is_file()))
+    std::env::var_os("PATH").and_then(|p| crate::platform::find_in(std::env::split_paths(&p), "tenet-mago"))
 }
 
 /// Exclusions et version de PHP du projet, lues dans `mago.toml` et `phpstan.neon` (copies générées,
@@ -138,26 +139,41 @@ fn project_args(root: &Path) -> Vec<String> {
 }
 
 fn diagnostics(issues: &[Value]) -> Vec<Diagnostic> {
-    issues
+    let mut out: Vec<Diagnostic> = issues
         .iter()
-        .map(|d| {
+        .filter_map(|d| {
             let n = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
             let code = d.get("code").and_then(Value::as_str).unwrap_or("");
-            let severity = match d.get("level").and_then(Value::as_str) {
-                Some("error") if SURE_ERRORS.contains(&code) => Severity::Error,
-                Some("error" | "warning") => Severity::Warning,
-                _ => Severity::Info,
-            };
-            let mut message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
-            for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
-                message = format!("{message}\n→ {n}");
-            }
-            if let Some(h) = d.get("help").and_then(Value::as_str) {
-                message = format!("{message}\n→ {h}");
-            }
-            Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL }
+            let (severity, message) = message(d, code, SURE_ERRORS.contains(&code))?;
+            Some(Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL })
         })
-        .collect()
+        .collect();
+    crate::phpmsg::mago_dedupe(&mut out);
+    out
+}
+
+/// Gravité et texte d'un constat de Mago (`None` : bruit écarté). La phrase claire remplace le
+/// message anglais et ses notes, gardé en dernière note.
+pub fn message(d: &Value, code: &str, sure_error: bool) -> Option<(Severity, String)> {
+    let original = d.get("message").and_then(Value::as_str).unwrap_or("");
+    let crate::phpmsg::MagoVerdict::Keep { clear, info } = crate::phpmsg::mago(code, original) else { return None };
+    let severity = match d.get("level").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+        _ if info => Severity::Info,
+        Some("error") if sure_error => Severity::Error,
+        Some("error" | "warning") => Severity::Warning,
+        _ => Severity::Info,
+    };
+    if let Some(c) = clear {
+        return Some((severity, format!("{c} [{code}]\n→ Mago : {original}")));
+    }
+    let mut message = format!("{original} [{code}]");
+    for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
+        message = format!("{message}\n→ {n}");
+    }
+    if let Some(h) = d.get("help").and_then(Value::as_str) {
+        message = format!("{message}\n→ {h}");
+    }
+    Some((severity, message))
 }
 
 fn hash(text: &str) -> u64 {
@@ -178,13 +194,15 @@ impl Daemon {
             self.failed = true;
             return;
         };
-        let mut cmd = Command::new(bin);
+        let mut cmd = crate::platform::command(bin);
         cmd.arg(root).args(["--ignore", &crate::lint::MAGO_IGNORED.join(",")]).args(project_args(root));
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        crate::platform::tie_to_parent(&mut cmd);
         let Ok(mut child) = cmd.spawn() else {
             self.failed = true;
             return;
         };
+        crate::platform::adopt(&child);
         let stdout = child.stdout.take().unwrap();
         self.stdin = child.stdin.take().map(|mut stdin| {
             let (tx, rx) = channel::<Value>();
@@ -211,6 +229,7 @@ impl Daemon {
                     eprintln!("magod ← {} {}", v.get("path").and_then(Value::as_str).map_or_else(|| line.chars().take(80).collect(), String::from), codes.join(" "));
                 }
                 let event = if let Some(n) = v.get("ready").and_then(Value::as_u64) {
+                    crate::prof::startup("mago résident : prêt");
                     Event::Ready(n as usize, v.get("ms").and_then(Value::as_u64).unwrap_or(0))
                 } else if let Some(p) = v.get("path").and_then(Value::as_str) {
                     Event::File(PathBuf::from(p), diagnostics(v.get("issues").and_then(Value::as_array).map_or(&[][..], Vec::as_slice)))

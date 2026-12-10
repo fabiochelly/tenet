@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -113,7 +113,7 @@ pub struct Ai {
 }
 
 pub fn default_model() -> PathBuf {
-    crate::platform::home().unwrap_or_default().join(".local/share/tenet/models/qwen2.5-coder-1.5b-q8_0.gguf")
+    crate::tools::models_dir().join("qwen2.5-coder-1.5b-q8_0.gguf")
 }
 
 impl Ai {
@@ -153,12 +153,15 @@ impl Ai {
             return;
         }
         if !self.model.exists() {
+            if self.model == default_model() {
+                crate::tools::want("model-fim", crate::i18n::t("Autocomplétion par l'IA locale"));
+            }
             self.problem = Some(format!("{} : {}", crate::i18n::t("Modèle introuvable"), self.model.display()));
             self.failed = true;
             return;
         }
         let port = self.addr.rsplit(':').next().unwrap_or("8012").to_string();
-        let mut cmd = Command::new("llama-server");
+        let mut cmd = crate::platform::command("llama-server");
         cmd.args(["-m", &self.model.to_string_lossy(), "--host", "127.0.0.1", "--port", &port])
             // Tout sur le GPU ; l'attention « flash » n'existe pas partout en Vulkan (sinon
             // elle repasse sur le processeur, plus lente). Lot logique large : le préfixe
@@ -183,23 +186,18 @@ impl Ai {
             }
         }
         trace(&format!("lancement de llama-server ({}, port {port})", self.model.display()));
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            // Le serveur s'arrête avec tenet, même après un plantage.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    Ok(())
-                });
-            }
-        }
+        // Le serveur s'arrête avec tenet, même après un plantage.
+        crate::platform::tie_to_parent(&mut cmd);
         match cmd.spawn() {
             Ok(child) => {
+                crate::platform::adopt(&child);
                 trace(&format!("llama-server démarré, pid {}", child.id()));
                 self.server = Some(child);
             }
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    crate::tools::want("llama", crate::i18n::t("Autocomplétion par l'IA locale"));
+                }
                 self.problem = Some(format!("llama-server : {e}"));
                 self.failed = true;
             }
@@ -439,23 +437,20 @@ pub fn healthy(addr: SocketAddr) -> bool {
 /// Un serveur llama.cpp lancé pour `model` sur un port libre, arrêté avec tenet.
 pub fn spawn_server(model: &std::path::Path, ctx_size: usize) -> Result<(Child, SocketAddr), String> {
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
-    let mut cmd = Command::new("llama-server");
+    let mut cmd = crate::platform::command("llama-server");
     cmd.args(["-m", &model.to_string_lossy(), "--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["-ngl", "99", "-fa", "off", "-c", &ctx_size.to_string(), "--no-webui"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
+    crate::platform::tie_to_parent(&mut cmd);
+    let child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            crate::tools::want("llama", crate::i18n::t("Messages de commit écrits par l'IA locale"));
         }
-    }
-    let child = cmd.spawn().map_err(|e| format!("llama-server : {e}"))?;
+        format!("llama-server : {e}")
+    })?;
+    crate::platform::adopt(&child);
     Ok((child, SocketAddr::from(([127, 0, 0, 1], port))))
 }
 
