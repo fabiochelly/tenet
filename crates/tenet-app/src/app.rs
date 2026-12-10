@@ -752,6 +752,8 @@ pub struct App {
     numbered: Vec<(u8, PathBuf, usize, String)>,
     /// Dossiers exclus du projet (chemins absolus).
     excluded: Vec<PathBuf>,
+    /// Explorateur : dossiers exclus (de la recherche et du Ctrl-clic) masqués.
+    hide_excluded: bool,
     indexer: Indexer,
     /// Complétion qui connaît le code (fil à part).
     smart: crate::smart::Smart,
@@ -904,6 +906,7 @@ impl App {
             bookmarks: Vec::new(),
             numbered: Vec::new(),
             excluded: Vec::new(),
+            hide_excluded: false,
             sql_db: None,
             db_ui: None,
             db_mode: false,
@@ -1604,6 +1607,7 @@ impl App {
             bookmarks: self.bookmarks.clone(),
             numbered: self.numbered.clone(),
             excluded: self.excluded.clone(),
+            hide_excluded: self.hide_excluded,
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
             php: match self.indexer.current() {
                 Some(i) => i.has_php(),
@@ -1631,6 +1635,7 @@ impl App {
         self.recent_files = sess.recent_files.into_iter().filter(|p| p.is_file()).collect();
         self.bookmarks = sess.bookmarks.into_iter().filter(|b| b.0.is_file()).collect();
         self.numbered = sess.numbered.into_iter().filter(|b| b.1.is_file()).collect();
+        self.hide_excluded = sess.hide_excluded;
         self.excluded = sess.excluded.into_iter().filter(|d| d.starts_with(&self.root) && d.is_dir()).collect();
         self.sql_db = sess.sql_db.map(|(c, d)| crate::sqlcheck::SqlDb::open(ctx, &c, &d));
         for d in sess.expanded {
@@ -4358,15 +4363,31 @@ impl App {
 
     /// Tête d'une vue : titre en capitales espacées, et ses boutons à droite.
     fn side_head(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str)]) -> Option<usize> {
+        let lit: Vec<(Icon, &str, bool)> = buttons.iter().map(|(i, t)| (*i, *t, false)).collect();
+        Self::side_head_lit(ctx, ui, title, &lit)
+    }
+
+    /// Comme `side_head`, avec des boutons à bascule allumés (couleur d'accent) quand actifs.
+    fn side_head_lit(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str, bool)]) -> Option<usize> {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let mut job = egui::text::LayoutJob::simple_singleline(title.to_uppercase(), widgets::semibold(11.0), theme::FAINT);
         job.sections.iter_mut().for_each(|s| s.format.extra_letter_spacing = 0.6);
         let g = ui.painter().layout_job(job);
         ui.painter().galley(pos2(head.min.x + 10.0, widgets::snap(ctx, head.center().y - g.size().y / 2.0)), g, theme::FAINT);
         let mut hit = None;
-        for (k, (icon, tip)) in buttons.iter().enumerate() {
+        for (k, (icon, tip, on)) in buttons.iter().enumerate() {
             let r = Rect::from_center_size(pos2(head.max.x - 16.0 - 28.0 * k as f32, head.center().y), vec2(24.0, 24.0));
-            if widgets::icon_button(ui, r, egui::Id::unique(("side-head", title, k)), *icon, 14.0, false).on_hover_text(*tip).clicked() {
+            if *on {
+                ui.painter().rect_filled(r, 7.0, theme::mix(theme::FIELD, theme::ACCENT, 0.22));
+            }
+            let resp = if *on {
+                let resp = ui.interact(r, egui::Id::unique(("side-head", title, k)), Sense::click());
+                icons::paint(ui.painter(), *icon, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), theme::ACCENT_TEXT);
+                resp
+            } else {
+                widgets::icon_button(ui, r, egui::Id::unique(("side-head", title, k)), *icon, 14.0, false)
+            };
+            if resp.on_hover_text(*tip).clicked() {
                 hit = Some(k);
             }
         }
@@ -4381,11 +4402,17 @@ impl App {
             _ => None,
         });
         let mut open = None;
-        match Self::side_head(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers")), (Icon::IjCollapseAll, t("Tout replier"))]) {
+        let shown = !self.hide_excluded;
+        let tip = if shown { t("Masquer les dossiers exclus") } else { t("Afficher les dossiers exclus") };
+        match Self::side_head_lit(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers"), false), (Icon::IjCollapseAll, t("Tout replier"), false), (Icon::Eye, tip, shown)]) {
             Some(0) => self.tree.children.clear(),
             Some(1) => {
                 self.tree.expanded.clear();
                 self.tree.expanded.insert(root.clone());
+            }
+            Some(2) => {
+                self.hide_excluded = !self.hide_excluded;
+                self.save_session();
             }
             _ => {}
         }
@@ -5045,7 +5072,10 @@ impl App {
     fn tree_rows(&mut self, ui: &mut Ui, dir: &Path, depth: usize, active: Option<&Path>, open: &mut Option<PathBuf>) {
         const ROW: f32 = 26.0;
         const INDENT: f32 = 16.0;
-        let entries = self.tree.children(dir).to_vec();
+        let mut entries = self.tree.children(dir).to_vec();
+        if self.hide_excluded {
+            entries.retain(|(p, _)| !self.excluded.contains(p));
+        }
         let top = ui.cursor().min.y;
         for (path, is_dir) in entries {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
