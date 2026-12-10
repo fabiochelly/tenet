@@ -94,6 +94,14 @@ impl<T> Drop for Batch<T> {
     }
 }
 
+/// Une tâche dont tous les résultats arrivent d'un coup, à la fin (usages triés par groupe).
+pub fn job_all<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce(&AtomicBool) -> Vec<T> + Send + 'static) -> Job<T> {
+    job(ctx, usize::MAX, move |out| {
+        let mut items = work(&out.cancel);
+        out.flush(&mut items);
+    })
+}
+
 fn job<T: Send + 'static>(ctx: &egui::Context, limit: usize, work: impl FnOnce(Arc<Out<T>>) + Send + 'static) -> Job<T> {
     let shared = Arc::new(Mutex::new(Shared { items: Vec::new(), done: false, error: None, took: None }));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -214,6 +222,9 @@ pub struct Hit {
     pub ranges: Vec<(usize, usize)>,
     /// En mode remplacement : le texte qui remplacera chaque occurrence ($1… développés).
     pub repl: Vec<String>,
+    /// Usages : le groupe (« Appels », « Instanciations »…), en français ; None pour une
+    /// recherche de texte.
+    pub group: Option<&'static str>,
 }
 
 /// Une recherche : texte, options (casse, mot entier, expression régulière) et filtre de
@@ -373,7 +384,7 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
                         }
                         let col = ranges.first().map_or(0, |r| r.0);
                         let text: String = line.chars().take(400).collect();
-                        hits.push(Hit { path: rel.clone(), line: lnum.saturating_sub(1) as usize, col, text, ranges, repl });
+                        hits.push(Hit { path: rel.clone(), line: lnum.saturating_sub(1) as usize, col, text, ranges, repl, group: None });
                         Ok(hits.len() < 2000)
                     }),
                 );

@@ -39,6 +39,8 @@ pub struct ProjectIndex {
     pub ms: u64,
     /// Nom (minuscules) → nombre de références dans le projet (compteurs d'usages).
     refs: HashMap<Box<str>, u32>,
+    /// Classes, interfaces et traits du projet, reliés (marques d'héritage, hiérarchies).
+    pub hierarchy: Arc<tenet_core::hierarchy::Hierarchy>,
 }
 
 impl ProjectIndex {
@@ -79,6 +81,13 @@ impl ProjectIndex {
             }
         }
         self.refs = refs;
+        let types = self.files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
+        self.hierarchy = Arc::new(tenet_core::hierarchy::Hierarchy::build(types));
+    }
+
+    /// Type de retour d'une fonction libre du projet (pour l'inférence de types).
+    pub fn function_ret(&self, name: &str) -> Option<String> {
+        self.signatures(name).into_iter().find(|(_, s)| s.container.is_empty() && !s.ret.is_empty()).map(|(_, s)| s.ret.clone())
     }
 
     /// Combien de fois le projet appelle ou référence ce nom (casse ignorée).
@@ -113,7 +122,7 @@ impl ProjectIndex {
     }
 }
 
-const INDEXED: &[&str] = &["php", "phtml", "inc", "py", "pyi", "js", "mjs", "cjs", "jsx"];
+const INDEXED: &[&str] = &["php", "phtml", "inc", "py", "pyi", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts"];
 
 #[derive(Default)]
 pub struct Indexer {

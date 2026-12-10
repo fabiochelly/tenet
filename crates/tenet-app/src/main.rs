@@ -31,6 +31,7 @@ mod platform;
 mod prof;
 mod project;
 mod search;
+mod usagesearch;
 mod searchview;
 mod settings;
 mod settings_help;

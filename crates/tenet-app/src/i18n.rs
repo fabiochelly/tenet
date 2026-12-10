@@ -1128,6 +1128,73 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Rien à copier : la sélection est identique des deux côtés", "Nothing to copy: the selection is identical on both sides", "Nada que copiar: la selección es idéntica en ambos lados"),
     ("Seulement les différences", "Differences only", "Solo las diferencias"),
     ("Taille", "Size", "Tamaño"),
+    // Navigation : héritage, implémentations, types.
+    ("Implémentation(s)", "Implementation(s)", "Implementación(es)"),
+    ("Méthode parente", "Super method", "Método padre"),
+    ("Déclaration du type", "Type declaration", "Declaración del tipo"),
+    ("Implémente la méthode de {}", "Implements the method of {}", "Implementa el método de {}"),
+    ("Redéfinit la méthode de {}", "Overrides the method of {}", "Redefine el método de {}"),
+    ("Implémentée dans {} classe(s)", "Implemented in {} class(es)", "Implementado en {} clase(s)"),
+    ("Redéfinie dans {} classe(s)", "Overridden in {} class(es)", "Redefinido en {} clase(s)"),
+    ("Implémentée par {} classe(s)", "Implemented by {} class(es)", "Implementada por {} clase(s)"),
+    ("Utilisé par {} classe(s)", "Used by {} class(es)", "Usado por {} clase(s)"),
+    ("Héritée par {} classe(s)", "Subclassed by {} class(es)", "Heredada por {} clase(s)"),
+    ("Méthodes parentes de {}", "Super methods of {}", "Métodos padre de {}"),
+    ("Implémentations de {}", "Implementations of {}", "Implementaciones de {}"),
+    ("Parents de {}", "Supertypes of {}", "Supertipos de {}"),
+    ("Descendants de {}", "Subtypes of {}", "Subtipos de {}"),
+    ("Aucune cible", "No target", "Ningún destino"),
+    ("Ni méthode ni classe sous le curseur", "No method or class at the caret", "Ningún método ni clase bajo el cursor"),
+    ("Aucune implémentation trouvée", "No implementation found", "No se encontró ninguna implementación"),
+    ("Aucune méthode parente", "No super method", "Ningún método padre"),
+    ("Type inconnu à cet endroit", "Unknown type here", "Tipo desconocido aquí"),
+    ("Aucune déclaration", "No declaration", "Ninguna declaración"),
+    ("{} cibles", "{} targets", "{} destinos"),
+    // Usages groupés par genre.
+    ("Receveur de type inconnu (peut-être)", "Receiver of unknown type (maybe)", "Receptor de tipo desconocido (quizás)"),
+    ("Appels", "Calls", "Llamadas"),
+    ("Instanciations", "Instantiations", "Instanciaciones"),
+    ("Héritage", "Inheritance", "Herencia"),
+    ("Implémentation d'interface", "Interface implementation", "Implementación de interfaz"),
+    ("Imports", "Imports", "Importaciones"),
+    ("Types (paramètres, propriétés, instanceof)", "Types (parameters, properties, instanceof)", "Tipos (parámetros, propiedades, instanceof)"),
+    ("Accès statiques", "Static access", "Accesos estáticos"),
+    ("Lectures", "Reads", "Lecturas"),
+    ("Écritures", "Writes", "Escrituras"),
+    ("Déclarations", "Declarations", "Declaraciones"),
+    // Hiérarchies des types et des appels.
+    ("Hiérarchie des types", "Type hierarchy", "Jerarquía de tipos"),
+    ("Hiérarchie des appels", "Call hierarchy", "Jerarquía de llamadas"),
+    ("Hiérarchie des types et des appels (Ctrl-H, Ctrl-Alt-H)", "Type and call hierarchy (Ctrl-H, Ctrl-Alt-H)", "Jerarquía de tipos y de llamadas (Ctrl-H, Ctrl-Alt-H)"),
+    ("hors du projet", "outside the project", "fuera del proyecto"),
+    ("receveur inconnu", "unknown receiver", "receptor desconocido"),
+    ("Aucune classe sous le curseur", "No class at the caret", "Ninguna clase bajo el cursor"),
+    ("Parents", "Supertypes", "Supertipos"),
+    ("Hiérarchie de {}", "Hierarchy of {}", "Jerarquía de {}"),
+    ("Aucune fonction sous le curseur", "No function at the caret", "Ninguna función bajo el cursor"),
+    ("Appels de {}", "Calls of {}", "Llamadas de {}"),
+    ("Hiérarchie", "Hierarchy", "Jerarquía"),
+    ("Appelés", "Callees", "Llamados"),
+    ("Appelants", "Callers", "Llamantes"),
+    ("Ctrl-H : hiérarchie des types · Ctrl-Alt-H : des appels", "Ctrl-H: type hierarchy · Ctrl-Alt-H: call hierarchy", "Ctrl-H: jerarquía de tipos · Ctrl-Alt-H: de llamadas"),
+    ("Appelants (qui appelle)", "Callers (who calls it)", "Llamantes (quién la llama)"),
+    ("Appelés (ce qu'elle appelle)", "Callees (what it calls)", "Llamados (lo que llama)"),
+    ("Double-clic : ouvrir", "Double-click: open", "Doble clic: abrir"),
+    ("(aucun)", "(none)", "(ninguno)"),
+    // Vue TODO.
+    ("TODO et FIXME du projet", "Project TODOs and FIXMEs", "TODO y FIXME del proyecto"),
+    ("TODO…", "TODO…", "TODO…"),
+    ("TODO ({})", "TODO ({})", "TODO ({})"),
+    ("Relire le projet", "Rescan the project", "Releer el proyecto"),
+    ("Recherche des TODO…", "Searching for TODOs…", "Buscando los TODO…"),
+    ("Aucun TODO ni FIXME dans le projet", "No TODO or FIXME in the project", "Ningún TODO ni FIXME en el proyecto"),
+    // Emplacements récents, fil d'Ariane.
+    ("Emplacements récents", "Recent locations", "Ubicaciones recientes"),
+    ("Modifications récentes", "Recent changes", "Cambios recientes"),
+    ("{} · Ctrl-Maj-E : {}", "{} · Ctrl-Shift-E: {}", "{} · Ctrl-Mayús-E: {}"),
+    ("tous les emplacements", "all locations", "todas las ubicaciones"),
+    ("modifications seulement", "changes only", "solo cambios"),
+    ("Filtrer…", "Filter…", "Filtrar…"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -1144,7 +1211,7 @@ mod tests {
     fn every_text_is_translated() {
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         keys.extend(crate::commands::ENTRIES.iter().map(|e| e.fr.to_string()));

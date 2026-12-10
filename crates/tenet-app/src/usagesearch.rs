@@ -1,0 +1,213 @@
+//! Recherche des usages par l'arbre de syntaxe (Alt-F7, Ctrl-clic sur une déclaration, compteurs
+//! d'usages) : les fichiers qui citent le nom sont analysés sur tous les cœurs, leurs
+//! références classées (`tenet_core::usages`) et filtrées par le type du receveur. Les
+//! références de chaque fichier sont gardées pour la version courante de l'index.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tenet_core::Language;
+use tenet_core::hierarchy::{Family, ProjectTypes};
+use tenet_core::usages::{FileRefs, Match, MemberFilter, RefSite, UsageKind, Want, file_refs, site_matches};
+
+use crate::project::ProjectIndex;
+use crate::search::Hit;
+
+/// Références par fichier (chemin relatif), pour une version de l'index (son adresse).
+#[derive(Clone, Default)]
+pub struct RefCache(Arc<Mutex<(usize, HashMap<PathBuf, Arc<FileRefs>>)>>);
+
+/// Le texte d'un fichier et ses références.
+pub struct Parsed {
+    pub text: Arc<str>,
+    pub refs: Arc<FileRefs>,
+}
+
+impl RefCache {
+    /// Les références d'un fichier ; `text` : le contenu d'un onglet modifié (pas gardé).
+    pub fn get(&self, index: &Arc<ProjectIndex>, root: &Path, rel: &Path, text: Option<&str>) -> Option<Parsed> {
+        let version = Arc::as_ptr(index) as usize;
+        let lang = Language::from_path(rel);
+        let family = Family::of(lang)?;
+        let owned: Arc<str> = match text {
+            Some(t) => t.into(),
+            None => std::fs::read_to_string(root.join(rel)).ok()?.into(),
+        };
+        if text.is_none() {
+            let g = self.0.lock().unwrap();
+            if g.0 == version
+                && let Some(r) = g.1.get(rel)
+            {
+                return Some(Parsed { text: owned, refs: r.clone() });
+            }
+        }
+        let rope = tenet_core::Rope::from_str(&owned);
+        let syntax = tenet_core::syntax::Syntax::new(lang, &rope)?;
+        let tree = syntax.tree()?;
+        let fns = |n: &str| index.function_ret(n);
+        let types = ProjectTypes { h: &index.hierarchy, family, fn_ret: &fns };
+        let refs = Arc::new(file_refs(lang, tree.root_node(), owned.as_bytes(), &types));
+        if text.is_none() {
+            let mut g = self.0.lock().unwrap();
+            if g.0 != version {
+                *g = (version, HashMap::new());
+            }
+            g.1.insert(rel.to_path_buf(), refs.clone());
+        }
+        Some(Parsed { text: owned, refs })
+    }
+}
+
+/// Le libellé (français, traduit à l'affichage) du groupe d'un usage.
+pub fn group_label(kind: UsageKind, m: Match) -> &'static str {
+    if m == Match::Maybe {
+        return "Receveur de type inconnu (peut-être)";
+    }
+    match kind {
+        UsageKind::Call => "Appels",
+        UsageKind::New => "Instanciations",
+        UsageKind::Extends => "Héritage",
+        UsageKind::Implements => "Implémentation d'interface",
+        UsageKind::Import => "Imports",
+        UsageKind::TypeRef => "Types (paramètres, propriétés, instanceof)",
+        UsageKind::StaticRef => "Accès statiques",
+        UsageKind::Read => "Lectures",
+        UsageKind::Write => "Écritures",
+        UsageKind::Declaration => "Déclarations",
+    }
+}
+
+/// Le nom cherché figure-t-il dans le texte (sans casse pour PHP) ?
+fn mentions(text: &str, name: &str, family: Family) -> bool {
+    if family == Family::Php {
+        let lower = name.to_ascii_lowercase();
+        text.as_bytes().windows(lower.len().max(1)).any(|w| w.eq_ignore_ascii_case(lower.as_bytes()))
+    } else {
+        text.contains(name)
+    }
+}
+
+/// Les fichiers du projet de cette famille de langages, et leur texte (onglets modifiés
+/// compris : `dirty`, chemins relatifs).
+pub(crate) fn candidates(index: &ProjectIndex, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
+    let mut out = Vec::new();
+    for rel in index.files.keys() {
+        if Family::of(Language::from_path(rel)) != Some(family) {
+            continue;
+        }
+        let text = match dirty.get(rel) {
+            Some(t) => t.clone(),
+            None => match std::fs::read_to_string(root.join(rel)) {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+        };
+        if names.iter().any(|n| mentions(&text, n, family)) {
+            out.push((rel.clone(), dirty.contains_key(rel).then_some(text)));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Analyse les fichiers sur plusieurs fils ; `each` reçoit chaque fichier analysé.
+pub(crate) fn for_each_parsed(index: &Arc<ProjectIndex>, cache: &RefCache, root: &Path, files: &[(PathBuf, Option<String>)], cancel: &AtomicBool, each: &(dyn Fn(&Path, &Parsed) + Sync)) {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(files.len().max(1));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some((rel, text)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Some(p) = cache.get(index, root, rel, text.as_deref()) {
+                        each(rel, &p);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Ce qu'une recherche d'usages vise, avec le filtre des receveurs.
+pub struct Target {
+    pub want: Want,
+    pub family: Family,
+    pub filter: Option<MemberFilter>,
+}
+
+impl Target {
+    pub fn name(&self) -> &str {
+        match &self.want {
+            Want::Member { name, .. } | Want::Class { name } | Want::Function { name } => tenet_core::hierarchy::short_name(name),
+        }
+    }
+
+    pub fn matches(&self, s: &RefSite) -> Option<Match> {
+        site_matches(s, &self.want, self.family, self.filter.as_ref())
+    }
+}
+
+/// Les usages, en lignes de résultats triées par groupe, fichier et ligne.
+pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: Target, dirty: HashMap<PathBuf, String>, cancel: &AtomicBool) -> Vec<Hit> {
+    let name = target.name().to_string();
+    let files = candidates(&index, &root, target.family, &[&name], &dirty);
+    let found: Mutex<Vec<(usize, Hit)>> = Mutex::new(Vec::new());
+    for_each_parsed(&index, &cache, &root, &files, cancel, &|rel, p| {
+        let mut local: Vec<(usize, Hit)> = Vec::new();
+        let starts: Vec<usize> = std::iter::once(0).chain(p.text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        for s in &p.refs.sites {
+            let Some(m) = target.matches(s) else { continue };
+            let label = group_label(s.kind, m);
+            let order = if m == Match::Maybe { 100 } else { s.kind as usize };
+            let line = s.line as usize;
+            let ls = starts.get(line).copied().unwrap_or(0);
+            let le = starts.get(line + 1).map_or(p.text.len(), |e| e - 1);
+            let line_text = p.text.get(ls..le).unwrap_or("").trim_end_matches('\r');
+            let col = p.text.get(ls..s.start as usize).map_or(0, |x| x.chars().count());
+            let len = p.text.get(s.start as usize..s.end as usize).map_or(1, |x| x.chars().count());
+            match local.last_mut() {
+                Some((o, h)) if *o == order && h.line == line => h.ranges.push((col, col + len)),
+                _ => local.push((order, Hit { path: rel.to_path_buf(), line, col, text: line_text.to_string(), ranges: vec![(col, col + len)], repl: Vec::new(), group: Some(label) })),
+            }
+        }
+        found.lock().unwrap().extend(local);
+    });
+    let mut v = found.into_inner().unwrap();
+    v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.path.cmp(&b.1.path)).then(a.1.line.cmp(&b.1.line)));
+    v.into_iter().map(|(_, h)| h).collect()
+}
+
+/// Une déclaration dont on veut compter les usages : (classe, nom) pour une méthode, (None,
+/// nom) pour une classe ou une fonction, avec sa cible.
+pub struct Counted {
+    pub key: (Option<String>, String),
+    pub target: Target,
+}
+
+/// Le nombre d'usages de chaque déclaration, en un passage sur les fichiers qui les citent.
+pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Vec<Counted>, cancel: &AtomicBool) -> HashMap<(Option<String>, String), u32> {
+    let Some(family) = decls.first().map(|d| d.target.family) else { return HashMap::new() };
+    let names: Vec<String> = decls.iter().map(|d| d.target.name().to_string()).collect();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, n) in names.iter().enumerate() {
+        by_name.entry(tenet_core::hierarchy::key(family, n)).or_default().push(i);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let files = candidates(&index, &root, family, &refs, &HashMap::new());
+    let totals: Vec<AtomicUsize> = (0..decls.len()).map(|_| AtomicUsize::new(0)).collect();
+    for_each_parsed(&index, &cache, &root, &files, cancel, &|_, p| {
+        for s in &p.refs.sites {
+            let Some(list) = by_name.get(&tenet_core::hierarchy::key(family, &s.name)) else { continue };
+            for &i in list {
+                if decls[i].target.matches(s).is_some() {
+                    totals[i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    decls.into_iter().zip(totals).map(|(d, n)| (d.key, n.load(Ordering::Relaxed) as u32)).collect()
+}

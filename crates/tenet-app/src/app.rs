@@ -26,7 +26,11 @@ use crate::settings::{Settings, State};
 use crate::theme;
 use crate::widgets;
 
+mod hier;
+mod nav;
+mod places;
 mod refactor;
+mod todo;
 
 struct EditorTab {
     doc: Document,
@@ -56,6 +60,8 @@ struct EditorTab {
     git_changes: (u64, Vec<tenet_core::diff::LineChange>, Option<Instant>),
     /// Date et taille du fichier sur le disque à la dernière vérification (rechargement).
     disk: Option<(std::time::SystemTime, u64)>,
+    /// Navigation : marques d'héritage de la gouttière, compteurs d'usages.
+    nav: nav::TabNav,
 }
 
 type GitBase = Arc<Mutex<Option<Option<Arc<Vec<String>>>>>>;
@@ -104,7 +110,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default() }
     }
 }
 
@@ -140,6 +146,10 @@ enum SideView {
     Changes,
     Structure,
     Problems,
+    /// Hiérarchie des types (Ctrl-H) ou des appels (Ctrl-Alt-H).
+    Hierarchy,
+    /// Les TODO et FIXME du projet.
+    Todo,
 }
 
 /// L'état git du projet : dépôt, et fichiers modifiés (code porcelain, chemin relatif au dépôt).
@@ -504,6 +514,20 @@ enum Overlay {
     },
     /// Refactorisations : nom, choix de l'expression, signature, déplacement de classe.
     Refactor(Box<refactor::Dialog>),
+    /// Emplacements récents (Ctrl-Maj-E) ; une deuxième fois : modifications seulement.
+    RecentLocs {
+        query: String,
+        selected: usize,
+        edited_only: bool,
+        items: Vec<places::LocView>,
+    },
+    /// Cibles de navigation (implémentations, méthodes parentes…), en liste sous le clic.
+    Targets {
+        title: String,
+        items: Vec<nav::Target>,
+        selected: usize,
+        at: egui::Pos2,
+    },
     /// Plusieurs déclarations : choisir.
     Choose {
         title: String,
@@ -594,6 +618,10 @@ pub struct App {
     /// Navigation (Ctrl-Alt-← / →) : emplacements (fichier, position) ; dernier vu, et si le
     /// déplacement en cours vient de la navigation elle-même.
     nav_back: Vec<(PathBuf, usize)>,
+    /// Emplacements récents (Ctrl-Maj-E), le plus récent d'abord.
+    recent_locs: Vec<places::Loc>,
+    /// Dernière version vue du document actif, pour noter les modifications.
+    loc_edit: Option<(PathBuf, u64)>,
     nav_fwd: Vec<(PathBuf, usize)>,
     nav_last: Option<(PathBuf, usize, usize)>,
     nav_moving: bool,
@@ -697,6 +725,12 @@ pub struct App {
     preloaded: HashMap<PathBuf, Document>,
     ime_composing: bool,
     modifiers: Modifiers,
+    /// Références des fichiers (usages, compteurs), pour la version courante de l'index.
+    ref_cache: crate::usagesearch::RefCache,
+    /// Le panneau « Hiérarchie » (types ou appels).
+    hier: Option<hier::HierView>,
+    /// La vue « TODO ».
+    todo: todo::TodoState,
 }
 
 impl App {
@@ -724,6 +758,8 @@ impl App {
             session_check: Instant::now(),
             recent_files: Vec::new(),
             nav_back: Vec::new(),
+            recent_locs: Vec::new(),
+            loc_edit: None,
             nav_fwd: Vec::new(),
             nav_last: None,
             nav_moving: false,
@@ -792,6 +828,9 @@ impl App {
             preloaded: HashMap::new(),
             ime_composing: false,
             modifiers: Modifiers::NONE,
+            ref_cache: Default::default(),
+            hier: None,
+            todo: Default::default(),
         };
         app.tree.expanded.insert(root.clone());
         app.state.touch_project(&root);
@@ -1142,6 +1181,11 @@ impl App {
 
     /// Alt-F7 : les usages du nom (mot entier) ; une variable PHP, dans son fichier seulement.
     fn find_usages(&mut self, ctx: &egui::Context, pos: usize) {
+        // Classe, méthode, fonction : par l'arbre de syntaxe, groupés et filtrés par type.
+        if let Some((target, label)) = self.usage_target(pos) {
+            self.start_usages(ctx, target, label);
+            return;
+        }
         let Some(word) = self.word_at(pos) else {
             self.message = Some((t("Aucun symbole sous le curseur").into(), false));
             return;
@@ -1434,7 +1478,9 @@ impl App {
         if let (Some((lp, lpos, lline)), Some((p, _, line))) = (&self.nav_last, &cur) {
             let jump = lp != p || lline.abs_diff(*line) > 12;
             if jump && !self.nav_moving {
-                self.nav_back.push((lp.clone(), *lpos));
+                let (lp, lpos, lline) = (lp.clone(), *lpos, *lline);
+                self.note_location(&lp, lline, lpos, false);
+                self.nav_back.push((lp, lpos));
                 if self.nav_back.len() > 100 {
                     self.nav_back.remove(0);
                 }
@@ -1695,7 +1741,19 @@ impl App {
                     }
                 }
             }
-            // Alt-← / Alt-→ aussi, comme dans un navigateur (le raccourci de la table est Ctrl-Alt).
+            // Alt-← / Alt-→ aussi, comme dans un navigateur (le raccourci de la table est Ctrl-Alt) ;
+            // et les boutons « précédent » et « suivant » de la souris.
+            if !db_mode {
+                for ev in &i.events {
+                    if let egui::Event::PointerButton { button, pressed: true, .. } = ev {
+                        match button {
+                            egui::PointerButton::Extra1 => run.push(Cmd::NavBack),
+                            egui::PointerButton::Extra2 => run.push(Cmd::NavForward),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if !term_focused && !db_mode {
                 if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
                     run.push(Cmd::NavBack);
@@ -1886,6 +1944,13 @@ impl App {
                     self.find_usages(ctx, pos);
                 }
             }
+            Cmd::GotoImplementation => self.goto_implementation(ctx),
+            Cmd::GotoSuper => self.goto_super(ctx),
+            Cmd::GotoTypeDeclaration => self.goto_type_declaration(ctx),
+            Cmd::TypeHierarchy => self.open_type_hierarchy(),
+            Cmd::CallHierarchy => self.open_call_hierarchy(ctx, true),
+            Cmd::ShowTodo => self.set_side_view(ctx, SideView::Todo),
+            Cmd::RecentLocations => self.open_recent_locations(),
             Cmd::Rename => {
                 if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
                     self.start_rename(pos);
@@ -2174,6 +2239,12 @@ impl App {
             return;
         }
         let current = t.doc.path.clone();
+        // Un appel sur un receveur dont on connaît le type : la méthode qu'il atteint, sans
+        // attendre le serveur de langage.
+        if let Some(target) = self.typed_declaration() {
+            self.open_at_name(ctx, &target.path, target.line, &target.name);
+            return;
+        }
         // Le serveur de langage d'abord (réponse dans Event::Definition) ; l'index en secours.
         if let Some(path) = current.clone()
             && let Some(Tab::Editor(t)) = self.tabs.get(self.active)
@@ -2782,6 +2853,8 @@ impl App {
             SideView::Changes => self.changes_view(ctx, &mut child),
             SideView::Structure => self.structure_view(ctx, &mut child),
             SideView::Problems => self.problems_view(ctx, &mut child),
+            SideView::Hierarchy => self.hierarchy_view(ctx, &mut child),
+            SideView::Todo => self.todo_view(ctx, &mut child),
         }
     }
 
@@ -4708,6 +4781,8 @@ impl App {
                     (SideView::Changes, Icon::IjChanges, t("Fichiers modifiés, git (Alt-0)")),
                     (SideView::Structure, Icon::IjStructure, t("Structure du fichier (Alt-7)")),
                     (SideView::Problems, Icon::IjProblems, t("Problèmes du projet")),
+                    (SideView::Hierarchy, Icon::IjClassAbstract, t("Hiérarchie des types et des appels (Ctrl-H, Ctrl-Alt-H)")),
+                    (SideView::Todo, Icon::Check, t("TODO et FIXME du projet")),
                 ];
                 let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| !g.files.is_empty());
                 for (view, icon, tip) in views {
@@ -5344,6 +5419,7 @@ impl App {
         let mut action: Option<Action> = None;
         let index = self.indexer.current();
         let root = self.root.clone();
+        let mono = FontId::monospace((self.settings.code_font_size - 1.5).max(10.0));
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Files { query, job, selected, cache, compare } => {
@@ -5826,6 +5902,18 @@ impl App {
                     action = Some(Action::SqlDb(id, db));
                 }
             }
+            Overlay::RecentLocs { query, selected, edited_only, items } => match places::recent_ui(ctx, query, selected, *edited_only, items, &mono) {
+                places::LocOutcome::None => {}
+                places::LocOutcome::Open(path, pos) => action = Some(Action::OpenPos(path, pos)),
+            },
+            Overlay::Targets { title, items, selected, at } => match nav::targets_ui(ctx, title, items, selected, *at) {
+                nav::TargetsOutcome::None => {}
+                nav::TargetsOutcome::Close => action = Some(Action::Close),
+                nav::TargetsOutcome::Open(i) => {
+                    let it = &items[i];
+                    action = Some(Action::Open(it.path.clone(), Some(it.line), Some(it.name.clone())));
+                }
+            },
             Overlay::Choose { title, items, selected } => {
                 let rows: Vec<PickRow> =
                     items.iter().map(|(label, detail, _, _)| PickRow { main: label.clone(), detail: detail.clone(), badge: None, right: String::new(), indent: 0, ..Default::default() }).collect();
@@ -5921,6 +6009,15 @@ impl App {
                 }
             }
             Action::OpenAt(p, l, c) => self.open(ctx, &p, Some((l, c))),
+            Action::OpenPos(p, pos) => {
+                self.open(ctx, &p, None);
+                if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
+                    t.doc.set_cursor(pos.min(t.doc.rope.len_chars()), false);
+                    t.doc.reveal_cursors();
+                    t.view.reveal();
+                    t.view.focus();
+                }
+            }
             Action::FindTab(q, replace, scope, apply) => {
                 self.start_search(ctx, q, replace, scope, None);
                 if let Some(Tab::Search(tab)) = self.tabs.last_mut() {
@@ -6038,6 +6135,8 @@ enum Action {
     GotoName(usize, String),
     Close,
     OpenAt(PathBuf, usize, usize),
+    /// Ouvre un fichier, curseur à cette position (caractères).
+    OpenPos(PathBuf, usize),
     FindTab(crate::search::Query, Option<String>, Option<PathBuf>, bool),
     Rename(String, String, Option<(usize, usize)>),
     Refactor(refactor::Done),
@@ -6395,6 +6494,7 @@ impl eframe::App for App {
         let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
         let mut git_popup = None;
         let mut usages_wanted: Option<usize> = None;
+        let mut inherit_wanted: Option<(usize, bool, egui::Pos2)> = None;
         let mut diag_click: Option<(usize, egui::Pos2)> = None;
         let mut git_pending = self.git_pending.take();
         egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: 5, ..Margin::ZERO })).show(ui, |ui| {
@@ -6402,6 +6502,7 @@ impl eframe::App for App {
                 self.find_bar(ui);
             }
             if is_editor {
+                self.breadcrumbs(ui);
                 self.docker_bar(&ctx, ui);
                 self.settings_bar(&ctx, ui);
                 if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
@@ -6421,7 +6522,12 @@ impl eframe::App for App {
             let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
-            let usage_of = |name: &str| usage_index.as_ref().map_or(0, |i| i.ref_count(name));
+            self.update_usage_counts(&ctx);
+            let chips = match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) => t.nav.chips.2.clone(),
+                _ => Default::default(),
+            };
+            let usage_of = |line: usize, name: &str| chips.get(&line).copied().unwrap_or_else(|| usage_index.as_ref().map_or(0, |i| i.ref_count(name)));
             let names_of = |call: &tenet_core::signature::CallArgs| -> Option<Vec<String>> {
                 let (sigs, lang, path, index) = names_ctx.as_ref()?;
                 let entries = crate::docpop::resolve(*lang, &call.name, &call.receiver, sigs, path, index.as_deref());
@@ -6475,6 +6581,12 @@ impl eframe::App for App {
                 _ => Vec::new(),
             };
             let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open;
+            self.update_inherit();
+            self.track_edits();
+            let inherit_marks = match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) => t.nav.inherit.2.clone(),
+                _ => Default::default(),
+            };
             let http_lines = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
                 _ => Vec::new(),
@@ -6507,7 +6619,8 @@ impl eframe::App for App {
                 run_lines: &http_lines,
                 blame: blame_lines.as_deref().map(|v| v.as_slice()),
                 param_names: names_ctx.is_some().then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
-                usage_count: usage_index.is_some().then_some(&usage_of as &dyn Fn(&str) -> u32),
+                usage_count: usage_index.is_some().then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
+                inherit: &inherit_marks,
             };
             match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
@@ -6534,6 +6647,9 @@ impl eframe::App for App {
                     crate::prof::mark(&mut prof, "éditeur");
                     if let Some(pos) = t.view.usages_click.take() {
                         usages_wanted = Some(pos);
+                    }
+                    if let Some(click) = t.view.inherit_click.take() {
+                        inherit_wanted = Some(click);
                     }
                     // Fichier .http : ▶ de la gouttière ou Ctrl-Entrée.
                     if let Some((line, at)) = t.view.diag_click.take() {
@@ -6613,6 +6729,9 @@ impl eframe::App for App {
                 t.doc.set_cursor(p, false);
             }
             self.show_intentions(Some(at));
+        }
+        if let Some((line, up, at)) = inherit_wanted {
+            self.inherit_click(&ctx, line, up, at);
         }
         if let Some(pos) = usages_wanted {
             self.find_usages(&ctx, pos);

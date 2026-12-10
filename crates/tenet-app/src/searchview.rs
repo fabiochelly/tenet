@@ -128,10 +128,13 @@ pub enum Outcome {
 }
 
 enum Row {
+    /// Groupe d'usages (appels, instanciations…) : libellé et nombre.
+    Group { first: usize, count: usize },
     File { first: usize, count: usize },
     Hit(usize),
 }
 
+const GROUP_H: f32 = 30.0;
 const FILE_H: f32 = 34.0;
 const HIT_H: f32 = 24.0;
 const CODE: f32 = 12.5;
@@ -345,7 +348,11 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
     let mut i = 0;
     while i < items.len() {
         let first = i;
-        while i < items.len() && items[i].path == items[first].path {
+        if items[first].group.is_some() && (first == 0 || items[first - 1].group != items[first].group) {
+            let count = items[first..].iter().take_while(|h| h.group == items[first].group).count();
+            rows.push(Row::Group { first, count });
+        }
+        while i < items.len() && items[i].path == items[first].path && items[i].group == items[first].group {
             i += 1;
         }
         rows.push(Row::File { first, count: i - first });
@@ -414,7 +421,11 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
     let mut y = 6.0;
     for r in &rows {
         ys.push(y);
-        y += if matches!(r, Row::File { .. }) { FILE_H } else { HIT_H };
+        y += match r {
+            Row::Group { .. } => GROUP_H,
+            Row::File { .. } => FILE_H,
+            Row::Hit(_) => HIT_H,
+        };
     }
     let total = y + 10.0;
     let mut scroll = egui::ScrollArea::vertical().id_salt("search-list").auto_shrink([false, false]);
@@ -445,6 +456,18 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
                 break;
             }
             match rows[k] {
+                Row::Group { first, count } => {
+                    let r = Rect::from_min_size(origin + vec2(6.0, top + 8.0), vec2(w - 12.0, GROUP_H - 8.0));
+                    let pt = ui.painter();
+                    let label = crate::i18n::t(items[first].group.unwrap_or("")).to_uppercase();
+                    let mut job = LayoutJob::simple_singleline(label, widgets::semibold(11.0), theme::ACCENT_TEXT);
+                    job.sections.iter_mut().for_each(|s| s.format.extra_letter_spacing = 0.6);
+                    job.append(&format!("   {count}"), 0.0, TextFormat::simple(widgets::semibold(11.0), theme::FAINT));
+                    let g = pt.layout_job(job);
+                    let gw = g.size().x;
+                    pt.galley(pos2(r.min.x + 8.0, r.center().y - g.size().y / 2.0), g, theme::TEXT);
+                    pt.hline(r.min.x + 8.0 + gw + 10.0..=r.max.x - 8.0, pt.round_to_pixel_center(r.center().y), Stroke::new(1.0, theme::BORDER));
+                }
                 Row::File { first, count } => {
                     let hit = &items[first];
                     let r = Rect::from_min_size(origin + vec2(6.0, top + 6.0), vec2(w - 12.0, FILE_H - 8.0));

@@ -53,6 +53,9 @@ pub struct Settings {
     pub disabled_inspections: Vec<String>,
     /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
     pub usage_counts: bool,
+    /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
+    /// en PHP, Python, JavaScript et TypeScript.
+    pub breadcrumbs: bool,
     /// Occurrences du nom sous le curseur : « forme-couleur » (forme : brackets, frame ; couleur :
     /// white, pink, gold, blue), ou « fill », « underline », « halo ».
     pub usage_style: String,
@@ -121,6 +124,7 @@ impl Default for Settings {
             inspections: true,
             disabled_inspections: Vec::new(),
             usage_counts: true,
+            breadcrumbs: true,
             usage_style: "brackets-white".into(),
             selection_style: "outline".into(),
             ai_completion: true,
