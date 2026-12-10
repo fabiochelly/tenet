@@ -211,3 +211,71 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
     });
     decls.into_iter().zip(totals).map(|(d, n)| (d.key, n.load(Ordering::Relaxed) as u32)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mesure sur un vrai projet : `TENET_MEASURE_ROOT=… cargo test measure_usages -- --ignored
+    /// --nocapture`. Compare aux lignes que `rg -w` trouve (référence textuelle).
+    #[test]
+    #[ignore]
+    fn measure_usages() {
+        let Ok(root) = std::env::var("TENET_MEASURE_ROOT") else { return };
+        let root = PathBuf::from(root);
+        let t = std::time::Instant::now();
+        let index = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        println!("index : {} fichiers en {} ms", index.files.len(), t.elapsed().as_millis());
+        let h = index.hierarchy.clone();
+        let fam = Family::Php;
+        let member = |class: &str, name: &str| {
+            let id = h.find_one(fam, class, None);
+            let decl = id.and_then(|id| h.resolve_method(id, name));
+            Target { want: Want::Member { name: name.into(), decl, class: Some(class.into()) }, family: fam, filter: Some(MemberFilter::new(&h, fam, name, decl, Some(class))) }
+        };
+        let targets = vec![
+            ("form::save", member("form", "save")),
+            ("clients::load", member("clients", "load")),
+            ("db::query", member("db", "query")),
+            ("form::where", member("form", "where")),
+            ("classe clients", Target { want: Want::Class { name: "clients".into() }, family: fam, filter: None }),
+            ("fonction duration", Target { want: Want::Function { name: "duration".into() }, family: fam, filter: None }),
+        ];
+        let cache = RefCache::default();
+        for pass in ["froid", "chaud"] {
+            for (label, target) in &targets {
+                let target = Target { want: target.want.clone(), family: target.family, filter: target.filter.clone() };
+                let name = target.name().to_string();
+                let t = std::time::Instant::now();
+                let hits = search(index.clone(), cache.clone(), root.clone(), target, HashMap::new(), &AtomicBool::new(false));
+                let ms = t.elapsed().as_millis();
+                if pass == "chaud" {
+                    println!("{label} (cache chaud) : {ms} ms");
+                    continue;
+                }
+                let mut groups: Vec<(&str, usize)> = Vec::new();
+                for h in &hits {
+                    let g = h.group.unwrap_or("?");
+                    match groups.iter_mut().find(|x| x.0 == g) {
+                        Some(x) => x.1 += 1,
+                        None => groups.push((g, 1)),
+                    }
+                }
+                let out = std::process::Command::new("rg").args(["-n", "-w", "--no-heading", "-t", "php", &name]).current_dir(&root).output().unwrap();
+                let rg: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+                let ours: std::collections::HashSet<String> = hits.iter().map(|h| format!("{}:{}:", h.path.display(), h.line + 1)).collect();
+                let missed: Vec<&String> = rg.iter().filter(|l| !ours.iter().any(|o| l.starts_with(o.as_str()))).collect();
+                println!("\n== {label} : {} lignes en {ms} ms ; rg -w : {} lignes ; écartées : {}", hits.len(), rg.len(), missed.len());
+                for (g, n) in &groups {
+                    println!("   {g} : {n}");
+                }
+                for l in missed.iter().take(14) {
+                    println!("   écartée : {}", l.chars().take(140).collect::<String>());
+                }
+                for h in hits.iter().filter(|h| h.group == Some(group_label(UsageKind::Call, Match::Maybe))).take(5) {
+                    println!("   peut-être : {}:{} {}", h.path.display(), h.line + 1, h.text.trim().chars().take(100).collect::<String>());
+                }
+            }
+        }
+    }
+}

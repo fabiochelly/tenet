@@ -12,7 +12,10 @@ pub struct Todo {
 }
 
 const KINDS: &[&str] = &["TODO", "FIXME", "XXX", "HACK", "BUG"];
-const MARKERS: &[&str] = &["//", "#", "/*", "<!--", "--", ";", "*", "\"\"\"", "'''"];
+/// Marques de commentaire valables n'importe où sur la ligne…
+const MARKERS: &[&str] = &["//", "#", "/*", "<!--", "\"\"\"", "'''"];
+/// … et celles qui ne comptent qu'en début de ligne (suite de bloc, SQL, INI).
+const LEADING: &[&str] = &["*", "--", ";"];
 
 fn word_at(line: &str, i: usize) -> Option<&'static str> {
     let b = line.as_bytes();
@@ -42,13 +45,16 @@ pub fn todos(text: &str) -> Vec<Todo> {
         let from = if in_block {
             Some(0)
         } else {
-            MARKERS.iter().filter_map(|m| line.find(m).filter(|&i| !inside_string(line, i))).min()
+            let lead = line.len() - line.trim_start().len();
+            let leading = LEADING.iter().any(|m| line[lead..].starts_with(m)).then_some(lead);
+            MARKERS.iter().filter_map(|m| line.find(m).filter(|&i| !inside_string(line, i))).chain(leading).min()
         };
         if let Some(from) = from {
             let mut i = from;
             while i < line.len() {
                 if line.is_char_boundary(i)
                     && let Some(k) = word_at(line, i)
+                    && (in_block || !inside_string(line, i))
                 {
                     let rest = line[i + k.len()..].trim_start_matches(|c: char| c == ':' || c == '(' || c.is_whitespace());
                     let rest = rest.trim_end().trim_end_matches("*/").trim_end_matches("-->").trim_end();
@@ -80,10 +86,10 @@ mod tests {
 
     #[test]
     fn finds_todos_in_comments_only() {
-        let src = "<?php\n// TODO: vérifier le total\n$x = 'TODO pas un commentaire';\n/*\n * FIXME (fabio) arrondi\n */\n# XXX à revoir\nfunction todoList() {} // HACK\n$a = \"// TODO dans une chaîne\";\n";
+        let src = "<?php\n// TODO: vérifier le total\n$x = 'TODO pas un commentaire';\n/*\n * FIXME (fabio) arrondi\n */\n# XXX à revoir\nfunction todoList() {} // HACK\n$a = \"// TODO dans une chaîne\";\nfor ($i = 1; $i < 2; $i++) $v = 'XXX';\n-- TODO requête lente\n";
         let t = todos(src);
         let got: Vec<(usize, &str, &str)> = t.iter().map(|x| (x.line, x.kind, x.text.as_str())).collect();
-        assert_eq!(got, vec![(1, "TODO", "vérifier le total"), (4, "FIXME", "fabio) arrondi"), (6, "XXX", "à revoir"), (7, "HACK", "")]);
+        assert_eq!(got, vec![(1, "TODO", "vérifier le total"), (4, "FIXME", "fabio) arrondi"), (6, "XXX", "à revoir"), (7, "HACK", ""), (10, "TODO", "requête lente")]);
         assert_eq!(t[0].col, 3);
     }
 }

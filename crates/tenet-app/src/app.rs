@@ -527,6 +527,8 @@ enum Overlay {
         items: Vec<nav::Target>,
         selected: usize,
         at: egui::Pos2,
+        /// L'image où elle s'est ouverte.
+        since: u64,
     },
     /// Plusieurs déclarations : choisir.
     Choose {
@@ -5906,7 +5908,7 @@ impl App {
                 places::LocOutcome::None => {}
                 places::LocOutcome::Open(path, pos) => action = Some(Action::OpenPos(path, pos)),
             },
-            Overlay::Targets { title, items, selected, at } => match nav::targets_ui(ctx, title, items, selected, *at) {
+            Overlay::Targets { title, items, selected, at, since } => match nav::targets_ui(ctx, title, items, selected, *at, *since) {
                 nav::TargetsOutcome::None => {}
                 nav::TargetsOutcome::Close => action = Some(Action::Close),
                 nav::TargetsOutcome::Open(i) => {
@@ -6971,11 +6973,22 @@ impl eframe::App for App {
                 } else if let Some(text) = steps[i].strip_prefix("t:") {
                     raw.events.push(egui::Event::Text(text.to_string()));
                 } else if let Some(name) = steps[i].strip_prefix("k:") {
-                    // k:Escape, k:ctrl+F… : une touche, pressée puis relâchée.
-                    let (mods, name) = match name.strip_prefix("ctrl+") {
-                        Some(n) => (egui::Modifiers::COMMAND, n),
-                        None => (egui::Modifiers::NONE, name),
-                    };
+                    // k:Escape, k:ctrl+F, k:ctrl+alt+B, k:shift+F3… : une touche, pressée puis relâchée.
+                    let (mut mods, mut name) = (egui::Modifiers::NONE, name);
+                    loop {
+                        if let Some(n) = name.strip_prefix("ctrl+") {
+                            mods = mods | egui::Modifiers::COMMAND;
+                            name = n;
+                        } else if let Some(n) = name.strip_prefix("alt+") {
+                            mods = mods | egui::Modifiers::ALT;
+                            name = n;
+                        } else if let Some(n) = name.strip_prefix("shift+") {
+                            mods = mods | egui::Modifiers::SHIFT;
+                            name = n;
+                        } else {
+                            break;
+                        }
+                    }
                     if let Some(key) = egui::Key::from_name(name) {
                         for pressed in [true, false] {
                             raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
@@ -6989,6 +7002,11 @@ impl eframe::App for App {
                         let button = if k == 'r' { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
                         raw.events.push(egui::Event::PointerButton { pos: p, button, pressed: true, modifiers: Default::default() });
                         RELEASE.store(true, Ordering::Relaxed);
+                    } else if k == 'b' {
+                        // b:x,y : bouton « précédent » de la souris (Extra1).
+                        for pressed in [true, false] {
+                            raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Extra1, pressed, modifiers: Default::default() });
+                        }
                     }
                 }
             }

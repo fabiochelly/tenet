@@ -146,30 +146,7 @@ impl Indexer {
         std::thread::Builder::new()
             .name("tenet-index".into())
             .spawn(move || {
-                let started = Instant::now();
-                let files = list_code_files(&root, &settings);
-                let next = AtomicUsize::new(0);
-                let results = Mutex::new(Vec::with_capacity(files.len()));
-                let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
-                std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        s.spawn(|| {
-                            let mut local = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(rel) = files.get(i) else { break };
-                                if let Some(idx) = index_file(&root.join(rel)) {
-                                    local.push((rel.clone(), idx));
-                                }
-                            }
-                            results.lock().unwrap().extend(local);
-                        });
-                    }
-                });
-                let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
-                let mut index = ProjectIndex { files: results.into_inner().unwrap().into_iter().collect(), vendor, ..Default::default() };
-                index.rebuild();
-                index.ms = started.elapsed().as_millis() as u64;
+                let index = build(&root, &settings);
                 write_phpstan_bootstrap(&root, &index);
                 *slot.lock().unwrap() = Some(Arc::new(index));
                 *busy.lock().unwrap() = false;
@@ -177,7 +154,38 @@ impl Indexer {
             })
             .ok();
     }
+}
 
+/// Indexe tout le projet (sur les cœurs disponibles).
+pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
+    let started = Instant::now();
+    let files = list_code_files(root, settings);
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(files.len()));
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(rel) = files.get(i) else { break };
+                    if let Some(idx) = index_file(&root.join(rel)) {
+                        local.push((rel.clone(), idx));
+                    }
+                }
+                results.lock().unwrap().extend(local);
+            });
+        }
+    });
+    let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
+    let mut index = ProjectIndex { files: results.into_inner().unwrap().into_iter().collect(), vendor, ..Default::default() };
+    index.rebuild();
+    index.ms = started.elapsed().as_millis() as u64;
+    index
+}
+
+impl Indexer {
     /// Réindexe un fichier enregistré.
     pub fn update_file(&self, root: &Path, path: &Path) {
         let Ok(rel) = path.strip_prefix(root) else {

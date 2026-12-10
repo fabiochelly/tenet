@@ -286,6 +286,7 @@ pub enum Match {
 /// Pour une méthode visée : les noms (clés) des types dont le receveur atteint cette
 /// déclaration, et si le nom est porté par d'autres méthodes du projet (sinon un receveur
 /// inconnu est presque sûrement le bon).
+#[derive(Clone, Debug)]
 pub struct MemberFilter {
     accept: std::collections::HashSet<String>,
     ambiguous: bool,
