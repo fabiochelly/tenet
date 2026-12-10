@@ -17,10 +17,19 @@ pub struct Config {
     pub model: String,
 }
 
-static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+/// Les deux usages : textes courants (PHPDoc, corriger, expliquer…) et messages de commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Doc,
+    Commit,
+}
+
+static CONFIG: Mutex<[Option<Config>; 2]> = Mutex::new([None, None]);
 
 /// Modèle par défaut : rapide et peu coûteux, largement suffisant pour ces textes courts.
 pub const DEFAULT_MODEL: &str = "gemini-3.1-flash-lite";
+/// Pour les messages de commit, plus rares : un modèle qui comprend mieux l'intention.
+pub const DEFAULT_COMMIT_MODEL: &str = "gemini-3.8-flash";
 
 /// Un modèle proposé : identifiant, prix en dollars par million de jetons (entrée, sortie,
 /// réflexion comprise, accès payant), accès gratuit, remarque.
@@ -62,19 +71,18 @@ pub fn price_info(id: &str) -> Option<String> {
     Some(s)
 }
 
-/// Applique les réglages : Gemini si `text_ai` vaut « gemini ».
+/// Applique les réglages : Gemini pour chaque usage où il est choisi (`doc_ai`, `commit_ai`).
 pub fn configure(s: &crate::settings::Settings) {
-    let cfg = s.text_ai.trim().eq_ignore_ascii_case("gemini").then(|| {
-        let key = if s.gemini_key.trim().is_empty() { std::env::var("GEMINI_API_KEY").unwrap_or_default() } else { s.gemini_key.trim().to_string() };
-        let model = if s.gemini_model.trim().is_empty() { DEFAULT_MODEL.to_string() } else { s.gemini_model.trim().to_string() };
-        Config { key, model }
-    });
-    *CONFIG.lock().unwrap() = cfg;
+    let key = if s.gemini_key.trim().is_empty() { std::env::var("GEMINI_API_KEY").unwrap_or_default() } else { s.gemini_key.trim().to_string() };
+    let pick = |choice: &str, model: &str, default: &str| {
+        choice.trim().eq_ignore_ascii_case("gemini").then(|| Config { key: key.clone(), model: if model.trim().is_empty() { default.to_string() } else { model.trim().to_string() } })
+    };
+    *CONFIG.lock().unwrap() = [pick(&s.doc_ai, &s.gemini_model, DEFAULT_MODEL), pick(&s.commit_ai, &s.gemini_commit_model, DEFAULT_COMMIT_MODEL)];
 }
 
-/// Gemini est choisi pour la génération de texte.
-pub fn active() -> Option<Config> {
-    CONFIG.lock().unwrap().clone()
+/// Gemini est choisi pour cet usage.
+pub fn active(u: Use) -> Option<Config> {
+    CONFIG.lock().unwrap()[u as usize].clone()
 }
 
 /// Le corps de la demande. Les modèles 2.5 « flash » réfléchissent par défaut, et cette

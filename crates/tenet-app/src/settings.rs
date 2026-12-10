@@ -86,17 +86,26 @@ pub struct Settings {
     /// fichier dont le nom contient « instruct » dans ~/.local/share/tenet/models, sinon le
     /// modèle de l'autocomplétion (plus sommaire).
     pub commit_model: String,
-    /// Qui rédige les textes (PHPDoc, message de commit, corriger, expliquer, failles) :
+    /// Qui rédige les textes courants, fréquents (PHPDoc, corriger, expliquer, failles) :
     /// « local » (le modèle instruct ci-dessus, rien ne sort de la machine) ou « gemini »
     /// (Google : seul le code concerné par la demande est envoyé). L'autocomplétion reste locale.
-    pub text_ai: String,
+    pub doc_ai: String,
+    /// Qui rédige les messages de commit, plus rares mais qui demandent un meilleur texte :
+    /// « local » ou « gemini » (avec gemini_commit_model).
+    pub commit_ai: String,
     /// Clé de l'API Gemini (aistudio.google.com). Vide : la variable d'environnement GEMINI_API_KEY.
     pub gemini_key: String,
-    /// Modèle Gemini (tout identifiant accepté ; tarif affiché au survol). Vide : gemini-3.1-flash-lite.
+    /// Modèle Gemini des textes courants (tout identifiant accepté ; tarif affiché au survol).
+    /// Vide : gemini-3.1-flash-lite.
     /// Proposés : « gemini-3.1-flash-lite » « gemini-3.5-flash-lite » « gemini-2.5-flash-lite »
     /// « gemini-3-flash-preview » « gemini-3.6-flash » « gemini-3.8-flash » « gemini-4-hydrogen »
     /// « gemini-4-neon » « gemini-4-carbon » « gemini-3.1-pro-preview ».
     pub gemini_model: String,
+    /// Modèle Gemini des messages de commit (tout identifiant accepté ; tarif affiché au survol).
+    /// Vide : gemini-3.8-flash. Proposés : « gemini-3.8-flash » « gemini-3.6-flash »
+    /// « gemini-3.5-flash-lite » « gemini-3.1-flash-lite » « gemini-4-hydrogen » « gemini-4-neon »
+    /// « gemini-4-carbon » « gemini-3.1-pro-preview ».
+    pub gemini_commit_model: String,
     /// Met en valeur la méthode où se trouve le curseur.
     pub highlight_current_method: bool,
     /// Fond de la méthode mise en valeur : « glass » (carte vitrée), « raised » (carte pleine un rien plus claire), « dark », « tint », « none ».
@@ -153,9 +162,11 @@ impl Default for Settings {
             ai_server: String::new(),
             ai_model: String::new(),
             commit_model: String::new(),
-            text_ai: "local".into(),
+            doc_ai: "local".into(),
+            commit_ai: "local".into(),
             gemini_key: String::new(),
             gemini_model: String::new(),
+            gemini_commit_model: String::new(),
             ai_max_lines: 15,
             ai_delay_ms: 150,
             highlight_current_method: true,

@@ -3351,7 +3351,7 @@ impl App {
                     if resp.hovered() && k.key == "syntax_theme" {
                         hovered_palette = Some(c.trim_matches('"').to_string());
                     }
-                    if resp.hovered() && k.key == "gemini_model" {
+                    if resp.hovered() && k.key.starts_with("gemini_") && k.key.ends_with("model") {
                         hovered_gemini = Some(c.trim_matches('"').to_string());
                     }
                     if resp.hovered() && k.key == "tab_style" {
@@ -3380,7 +3380,7 @@ impl App {
                         for c in &hidden {
                             let v = c.trim_matches('"');
                             let resp = widgets::Item::new(v).show(ui);
-                            if resp.hovered() && key_name == "gemini_model" {
+                            if resp.hovered() && key_name.starts_with("gemini_") && key_name.ends_with("model") {
                                 hovered_gemini = Some(v.to_string());
                             }
                             if resp.clicked() {
@@ -3393,8 +3393,9 @@ impl App {
                     });
                 }
                 // Modèle Gemini : le tarif du modèle survolé, sinon de celui choisi.
-                let price = (k.key == "gemini_model")
-                    .then(|| hovered_gemini.clone().or_else(|| current.as_ref().map(|c| c.trim_matches('"').to_string())).filter(|m| !m.is_empty()).unwrap_or_else(|| crate::gemini::DEFAULT_MODEL.to_string()))
+                let default_model = if k.key == "gemini_commit_model" { crate::gemini::DEFAULT_COMMIT_MODEL } else { crate::gemini::DEFAULT_MODEL };
+                let price = (k.key == "gemini_model" || k.key == "gemini_commit_model")
+                    .then(|| hovered_gemini.clone().or_else(|| current.as_ref().map(|c| c.trim_matches('"').to_string())).filter(|m| !m.is_empty()).unwrap_or_else(|| default_model.to_string()))
                     .and_then(|m| crate::gemini::price_info(&m));
                 let (line2, color2) = match price {
                     Some(p) => (p, theme::ACCENT_TEXT),
@@ -4329,7 +4330,7 @@ impl App {
     /// Le modèle des messages de commit suit le panneau des modifications : chargé à son
     /// ouverture, arrêté à sa fermeture.
     fn keep_commit_model(&mut self) {
-        let open = self.show_tree && self.side_view == SideView::Changes && !self.db_mode && crate::gemini::active().is_none();
+        let open = self.show_tree && self.side_view == SideView::Changes && !self.db_mode && crate::gemini::active(crate::gemini::Use::Commit).is_none();
         if !open {
             self.commit_warm = None;
             self.commit_warm_failed = false;

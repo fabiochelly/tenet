@@ -297,7 +297,7 @@ pub fn start(ctx: &egui::Context, top: &Path, files: Vec<(String, PathBuf)>, com
 fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, warm: Option<SocketAddr>, base_model: &Path, ai_addr: &str, cancel: &AtomicBool, phase: &dyn Fn(&str), piece: &dyn Fn(&str)) -> Result<(), String> {
     let recent: Vec<String> = git(top, &["log", "--format=%s", "-8"]).lines().map(|l| l.chars().take(160).collect()).collect();
     let cancelled = || cancel.load(Ordering::SeqCst);
-    if let Some(cfg) = crate::gemini::active() {
+    if let Some(cfg) = crate::gemini::active(crate::gemini::Use::Commit) {
         let facts = summary(top, files, 12_000);
         if facts.trim().is_empty() {
             return Err(t("aucune modification dans les fichiers cochés").into());
