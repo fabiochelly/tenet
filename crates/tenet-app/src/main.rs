@@ -50,7 +50,7 @@ mod widgets;
 
 use std::path::PathBuf;
 
-/// Garde les tampons d'une image dans le tas (repris de biodb) : sans cela, glibc mappe et
+/// Garde les tampons d'une image dans le tas (repris du module base de données) : sans cela, glibc mappe et
 /// démappe les gros blocs de sommets à chaque image.
 fn tune_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

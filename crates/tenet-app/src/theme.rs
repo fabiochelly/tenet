@@ -42,7 +42,7 @@ pub const PAIR_STROKE: Color32 = rgb(0x5a63a8);
 pub const SEPARATOR: Color32 = rgb(0x282b34);
 /// Méthode du curseur (réglage « method_background ») : « glass », une carte vitrée au-dessus
 /// du code ; « raised », une carte pleine un rien plus claire ; « dark », « tint », « none ».
-/// Fond de l'éditeur 14161d (entre Graphite et le Tokyo Night de biodb), ligne du curseur 07080a.
+/// Fond de l'éditeur 14161d (entre Graphite et le Tokyo Night du module base de données), ligne du curseur 07080a.
 pub fn member_bg(style: &str) -> Option<crate::editor::MemberBg> {
     use crate::editor::MemberBg::{Glass, Solid};
     match style {

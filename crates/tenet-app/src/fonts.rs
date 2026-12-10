@@ -1,4 +1,4 @@
-//! Polices, trouvées par fontconfig (repris de biodb) : l'interface en Inter, le code dans une
+//! Polices, trouvées par fontconfig (repris du module base de données) : l'interface en Inter, le code dans une
 //! police à chasse fixe, plus son italique (commentaires). Les graisses sont de vraies variantes.
 
 use std::collections::{BTreeMap, HashSet};

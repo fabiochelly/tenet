@@ -626,8 +626,8 @@ pub struct App {
     lsp: crate::lsp::Lsp,
     /// La base qui valide les requêtes SQL du code (choisie par projet).
     sql_db: Option<crate::sqlcheck::SqlDb>,
-    /// biodb dans la fenêtre : créé au premier affichage (connexions, trousseau), puis gardé.
-    biodb: Option<Box<biodb_app::app::App>>,
+    /// le module base de données dans la fenêtre : créé au premier affichage (connexions, trousseau), puis gardé.
+    db_ui: Option<Box<tenet_dbui::app::App>>,
     /// Le mode Bases de données occupe la place de l'explorateur et de l'éditeur.
     db_mode: bool,
     /// Fichiers déjà vérifiés : (version du document, génération du catalogue).
@@ -731,7 +731,7 @@ impl App {
             numbered: Vec::new(),
             excluded: Vec::new(),
             sql_db: None,
-            biodb: None,
+            db_ui: None,
             db_mode: false,
             sql_checked: HashMap::new(),
             sql_pending: None,
@@ -1677,7 +1677,7 @@ impl App {
             let mut entries: Vec<&commands::Entry> = commands::ENTRIES.iter().collect();
             entries.sort_by_key(|e| e.key.map_or(0, |(m, _)| -(m.shift as i32 + m.alt as i32)));
             let term_focused = self.term_focused;
-            // Bases de données : biodb garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
+            // Bases de données : le module base de données garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
             // commandes de la fenêtre restent à tenet.
             let db_mode = self.db_mode;
             for e in entries {
@@ -2058,8 +2058,8 @@ impl App {
             }
             Cmd::Databases => {
                 self.db_mode = !self.db_mode;
-                if self.db_mode && self.biodb.is_none() {
-                    self.biodb = Some(Box::new(biodb_app::app::App::embedded(ctx)));
+                if self.db_mode && self.db_ui.is_none() {
+                    self.db_ui = Some(Box::new(tenet_dbui::app::App::embedded(ctx)));
                 }
                 if !self.db_mode
                     && let Some(t) = self.editor()
@@ -2071,7 +2071,7 @@ impl App {
                 let mut items: Vec<(String, String, String)> = vec![(String::new(), t("Aucune : seulement les erreurs visibles sans serveur").to_string(), String::new())];
                 items.extend(crate::sqlcheck::choices());
                 if items.len() == 1 {
-                    self.message = Some((t("Aucune connexion MySQL dans biodb (~/.config/biodb/biodb.json)").into(), true));
+                    self.message = Some((t("Aucune connexion MySQL enregistrée (~/.config/tenet/db/connections.json)").into(), true));
                 } else {
                     let selected = self.sql_db.as_ref().and_then(|d| items.iter().position(|i| i.0 == d.conn_id && i.2 == d.database)).unwrap_or(0);
                     self.overlay = Overlay::SqlDb { items, selected };
@@ -4737,7 +4737,7 @@ impl App {
                     }
                 }
             }
-            // Bases de données (biodb) : l'icône bascule entre le code et les bases.
+            // Bases de données (le module base de données) : l'icône bascule entre le code et les bases.
             {
                 let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
                 let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
@@ -5824,7 +5824,7 @@ impl App {
                     .map(|(id, name, db)| if id.is_empty() { PickRow { main: name.clone(), ..Default::default() } } else { PickRow { main: db.clone(), detail: name.clone(), ..Default::default() } })
                     .collect();
                 let mut q = String::new();
-                if let Some((i, _)) = Self::picker(ctx, t("Base qui valide les requêtes SQL du projet"), "", &mut q, &rows, selected, t("Tables et colonnes inconnues signalées dans le code ; connexions de biodb"), 620.0) {
+                if let Some((i, _)) = Self::picker(ctx, t("Base qui valide les requêtes SQL du projet"), "", &mut q, &rows, selected, t("Tables et colonnes inconnues signalées dans le code ; connexions enregistrées"), 620.0) {
                     let (id, _, db) = items[i].clone();
                     action = Some(Action::SqlDb(id, db));
                 }
@@ -6078,7 +6078,7 @@ fn symbol_icon(kind: SymbolKind) -> Icon {
     }
 }
 
-/// Faux pour la pré-édition vide d'une méthode de saisie qui ne compose rien (repris de biodb).
+/// Faux pour la pré-édition vide d'une méthode de saisie qui ne compose rien (repris du module base de données).
 /// Le compositeur en renvoie une à chaque zone de curseur qu'egui lui signale, et egui la
 /// resignale à chaque événement : une image sans fin à la fréquence de l'écran tant qu'un champ
 /// texte a le focus, et des caractères déplacés dans ce champ. Une pré-édition vide ne compte
@@ -6355,7 +6355,7 @@ impl eframe::App for App {
             self.term_focused = false;
         }
         if self.db_mode
-            && let Some(db) = self.biodb.as_mut()
+            && let Some(db) = self.db_ui.as_mut()
         {
             egui::CentralPanel::default().frame(Frame::new().fill(theme::BG)).show(ui, |ui| db.show(ui));
             self.track_locations();
@@ -6891,7 +6891,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_session();
-        if let Some(db) = &self.biodb {
+        if let Some(db) = &self.db_ui {
             db.save_state();
         }
         // Comme IntelliJ : rien n'est perdu en quittant, les fichiers modifiés sont enregistrés.
