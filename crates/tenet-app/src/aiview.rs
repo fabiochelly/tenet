@@ -132,7 +132,11 @@ impl Panel {
                                 (p, j.started.elapsed().as_secs())
                             };
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(format!("{phase}  {secs} s")).size(13.0).color(theme::MUTED));
+                                // Qui rédige : son logo et son nom.
+                                let (icon, who) = crate::textai::writer(crate::textai::Use::Doc);
+                                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                                crate::icons::paint_color(ui.painter(), icon, r);
+                                ui.label(egui::RichText::new(format!("{who} · {phase}  {secs} s")).size(13.0).color(theme::MUTED));
                                 ui.add_space(12.0);
                                 if widgets::action_button(ui, t("Annuler"), false).clicked()
                                     && let Some(j) = &self.job

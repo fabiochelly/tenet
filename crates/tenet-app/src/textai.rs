@@ -39,6 +39,15 @@ pub fn active(u: Use) -> Option<Remote> {
     CONFIG.lock().unwrap()[u as usize].clone()
 }
 
+/// Qui rédige pour cet usage : son icône (en couleurs) et son nom.
+pub fn writer(u: Use) -> (crate::icons::Icon, &'static str) {
+    match active(u) {
+        Some(Remote::Gemini(_)) => (crate::icons::Icon::AiGemini, "Gemini"),
+        Some(Remote::Claude(_)) => (crate::icons::Icon::AiClaude, "Claude"),
+        None => (crate::icons::Icon::AiTenet, "Tenet"),
+    }
+}
+
 impl Remote {
     /// « Gemini… », « Claude… » : l'étape affichée pendant l'attente.
     pub fn phase(&self) -> &'static str {
