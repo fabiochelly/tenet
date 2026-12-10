@@ -6651,7 +6651,12 @@ impl eframe::App for App {
                     }
                     let index = self.indexer.current();
                     Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
-                    if self.settings.ai_completion {
+                    // Pas dans settings.json : les propositions gênent la saisie des clés.
+                    let in_settings = t.doc.path.is_some() && t.doc.path.as_deref() == crate::settings::path().as_deref();
+                    if in_settings {
+                        t.view.ghost = None;
+                    }
+                    if self.settings.ai_completion && !in_settings {
                         let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings.ai_server, &self.settings.ai_model));
                         Self::update_ai(&ctx, ai, t, &self.settings);
                         if let Some(p) = ai.problem.take() {
