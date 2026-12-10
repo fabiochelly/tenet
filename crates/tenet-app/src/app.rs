@@ -2931,7 +2931,6 @@ impl App {
         }
         let names = self.indexer.current().map(|i| i.names.clone());
         let now = Instant::now();
-        let (root, settings) = (self.root.clone(), self.settings.clone());
         let mut lint = Vec::new();
         let mut live_settings = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -2984,13 +2983,16 @@ impl App {
         if let Some(text) = live_settings {
             self.apply_settings_text(ctx, &text);
         }
+        // Copiés seulement quand une analyse part (pas à chaque image).
+        let (root, settings) = if lint.is_empty() { (PathBuf::new(), None) } else { (self.root.clone(), Some(self.settings.clone())) };
         for (p, lang, text) in lint {
+            let Some(settings) = settings.as_ref() else { break };
             if lang == Language::Php {
                 self.magod.text(&p, &text);
             }
             // Un commentaire @noinspection ajouté ou retiré.
             self.refilter(&p, None);
-            self.linter.request(ctx, &root, &p, lang, &text, Trigger::Edit, &settings);
+            self.linter.request(ctx, &root, &p, lang, &text, Trigger::Edit, settings);
         }
     }
 
