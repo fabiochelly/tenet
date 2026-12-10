@@ -308,14 +308,25 @@ fn try_build(language: tree_sitter::Language, highlights: &str, outline: &str) -
     Some(LangConfig { language, highlights: hq, capture_map, outline })
 }
 
+/// Compile d'avance la grammaire et les requêtes d'un langage (plus de 100 ms pour PHP), par
+/// exemple sur un autre fil au démarrage.
+pub fn warm(lang: Language) {
+    config(lang);
+}
+
 pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
     use std::collections::HashMap as Map;
     use std::sync::Mutex;
-    static CACHE: OnceLock<Mutex<Map<Language, Option<&'static LangConfig>>>> = OnceLock::new();
+    type Cell = &'static OnceLock<Option<&'static LangConfig>>;
+    static CACHE: OnceLock<Mutex<Map<Language, Cell>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Map::new()));
-    if let Some(c) = cache.lock().unwrap().get(&lang) {
-        return *c;
-    }
+    // Une cellule par langage : une seule compilation, même demandée par plusieurs fils à la
+    // fois (les autres attendent), sans bloquer les autres langages.
+    let cell: Cell = *cache.lock().unwrap().entry(lang).or_insert_with(|| Box::leak(Box::new(OnceLock::new())));
+    *cell.get_or_init(|| build_config(lang))
+}
+
+fn build_config(lang: Language) -> Option<&'static LangConfig> {
     let js_ts = |ts: &str| format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, ts);
     let built = match lang {
         Language::Php => try_build(tree_sitter_php::LANGUAGE_PHP.into(), &format!("{}\n{}", php_highlights(), PHP_EXTRA), PHP_OUTLINE),
@@ -341,9 +352,7 @@ pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
         Language::Lua => try_build(tree_sitter_lua::LANGUAGE.into(), tree_sitter_lua::HIGHLIGHTS_QUERY, ""),
         Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Plain => None,
     };
-    let leaked: Option<&'static LangConfig> = built.map(|c| &*Box::leak(Box::new(c)));
-    cache.lock().unwrap().insert(lang, leaked);
-    leaked
+    built.map(|c| &*Box::leak(Box::new(c)))
 }
 
 /// La grammaire Tree-sitter d'un langage.
@@ -372,10 +381,60 @@ impl<'a> TextProvider<&'a [u8]> for RopeText<'a> {
     }
 }
 
+/// Les requêtes SQL des chaînes de l'arbre (voir `Syntax::sql_strings`).
+pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> Vec<SqlString> {
+    let mut cursor = QueryCursor::new();
+    let mut out: Vec<SqlString> = Vec::new();
+    let mut last_end = 0;
+    let mut captures = cursor.captures(&config.highlights, tree.root_node(), RopeText(rope));
+    while let Some((m, index)) = captures.next() {
+        let cap = m.captures()[*index];
+        let r = cap.node.byte_range();
+        if config.capture_map[cap.index as usize] != Some(Highlight::String) || r.len() >= 64 * 1024 || (r.start < last_end && !out.is_empty()) {
+            continue;
+        }
+        last_end = r.end;
+        let text = rope.byte_slice(r.clone()).to_string();
+        if !sql_start().is_match(&text) {
+            continue;
+        }
+        let (ca, cb) = string_content(&text);
+        // Les enfants nommés qui ne sont pas du texte : interpolations.
+        let mut holes = Vec::new();
+        let mut walk = cap.node.walk();
+        for child in cap.node.named_children(&mut walk) {
+            let kind = child.kind();
+            let text_like = |k: &str| k.contains("content") || k.contains("escape") || k == "string_value" || k.ends_with("_start") || k.ends_with("_end");
+            if kind.ends_with("_body") {
+                let mut w2 = child.walk();
+                for c in child.named_children(&mut w2) {
+                    if !text_like(c.kind()) {
+                        holes.push(c.byte_range());
+                    }
+                }
+            } else if !text_like(kind) {
+                holes.push(child.byte_range());
+            }
+        }
+        // Requête incomplète : interpolée, concaténée (`"… WHERE " . $cond`, `$sql .= …`),
+        // ou modèle de sprintf : ce qui manque est ailleurs.
+        let parent = cap.node.parent().map_or("", |p| p.kind());
+        let partial = !holes.is_empty()
+            || parent.contains("binary")
+            || parent.contains("augmented")
+            || parent.contains("concatenated")
+            || parent.contains("compound")
+            || ["%s", "%d", "%1$"].iter().any(|m| text.contains(m));
+        out.push(SqlString { content: r.start + ca..r.start + cb, holes, partial });
+    }
+    out
+}
+
 pub struct Syntax {
     parser: Parser,
     tree: Option<Tree>,
     pub(crate) config: &'static LangConfig,
+    pub(crate) language: Language,
 }
 
 impl Syntax {
@@ -383,7 +442,7 @@ impl Syntax {
         let config = config(lang)?;
         let mut parser = Parser::new();
         parser.set_language(&config.language).ok()?;
-        let mut syntax = Self { parser, tree: None, config };
+        let mut syntax = Self { parser, tree: None, config, language: lang };
         syntax.reparse(rope);
         Some(syntax)
     }
@@ -416,51 +475,7 @@ impl Syntax {
     /// (variables interpolées, `{$x}`), à masquer avant analyse.
     pub fn sql_strings(&self, rope: &Rope) -> Vec<SqlString> {
         let Some(tree) = &self.tree else { return Vec::new() };
-        let mut cursor = QueryCursor::new();
-        let mut out: Vec<SqlString> = Vec::new();
-        let mut last_end = 0;
-        let mut captures = cursor.captures(&self.config.highlights, tree.root_node(), RopeText(rope));
-        while let Some((m, index)) = captures.next() {
-            let cap = m.captures()[*index];
-            let r = cap.node.byte_range();
-            if self.config.capture_map[cap.index as usize] != Some(Highlight::String) || r.len() >= 64 * 1024 || (r.start < last_end && !out.is_empty()) {
-                continue;
-            }
-            last_end = r.end;
-            let text = rope.byte_slice(r.clone()).to_string();
-            if !sql_start().is_match(&text) {
-                continue;
-            }
-            let (ca, cb) = string_content(&text);
-            // Les enfants nommés qui ne sont pas du texte : interpolations.
-            let mut holes = Vec::new();
-            let mut walk = cap.node.walk();
-            for child in cap.node.named_children(&mut walk) {
-                let kind = child.kind();
-                let text_like = |k: &str| k.contains("content") || k.contains("escape") || k == "string_value" || k.ends_with("_start") || k.ends_with("_end");
-                if kind.ends_with("_body") {
-                    let mut w2 = child.walk();
-                    for c in child.named_children(&mut w2) {
-                        if !text_like(c.kind()) {
-                            holes.push(c.byte_range());
-                        }
-                    }
-                } else if !text_like(kind) {
-                    holes.push(child.byte_range());
-                }
-            }
-            // Requête incomplète : interpolée, concaténée (`"… WHERE " . $cond`, `$sql .= …`),
-            // ou modèle de sprintf : ce qui manque est ailleurs.
-            let parent = cap.node.parent().map_or("", |p| p.kind());
-            let partial = !holes.is_empty()
-                || parent.contains("binary")
-                || parent.contains("augmented")
-                || parent.contains("concatenated")
-                || parent.contains("compound")
-                || ["%s", "%d", "%1$"].iter().any(|m| text.contains(m));
-            out.push(SqlString { content: r.start + ca..r.start + cb, holes, partial });
-        }
-        out
+        sql_strings_in(self.config, tree, rope)
     }
 
     /// Coloration des lignes `lines` : pour chaque ligne, des tranches (début, fin en caractères

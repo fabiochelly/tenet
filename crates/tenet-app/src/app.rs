@@ -75,6 +75,33 @@ fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
     slot
 }
 
+/// Lit et analyse des fichiers en parallèle (une analyse complète par fichier : des dizaines
+/// de ms pour un gros fichier PHP), structure comprise. Les fichiers illisibles sont absents
+/// du résultat.
+fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(paths.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = Mutex::new(HashMap::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some(p) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    if let Ok(mut d) = Document::open(p) {
+                        // La structure aussi (séparateurs, méthode du curseur…) : le premier
+                        // affichage de l'onglet n'aura pas à la calculer.
+                        d.outline();
+                        out.lock().unwrap().insert(p.clone(), d);
+                    }
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap_or_default()
+}
+
+/// Vérification SQL en cours : (fichier, version, génération du catalogue, résultat).
+type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
+
 impl EditorTab {
     fn new(doc: Document) -> Self {
         Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None }
@@ -607,6 +634,8 @@ pub struct App {
     sql_checked: HashMap<PathBuf, (u64, u64)>,
     /// Vérification en attente : (fichier, version, depuis).
     sql_pending: Option<(PathBuf, u64, Instant)>,
+    /// Vérification en cours sur un autre fil : (fichier, version, génération, résultat).
+    sql_job: Option<SqlJob>,
     /// Terminaux intégrés, celui affiché, et le panneau.
     terminals: Vec<crate::terminal::Terminal>,
     term_active: usize,
@@ -663,6 +692,9 @@ pub struct App {
     started: bool,
     frame_us: u64,
     test_search_done: bool,
+    /// Documents déjà lus et analysés (en parallèle, au rétablissement de la session), que
+    /// `open` prend au lieu de relire le fichier.
+    preloaded: HashMap<PathBuf, Document>,
     ime_composing: bool,
     modifiers: Modifiers,
 }
@@ -703,6 +735,7 @@ impl App {
             db_mode: false,
             sql_checked: HashMap::new(),
             sql_pending: None,
+            sql_job: None,
             indexer: Indexer::default(),
             inspector: Default::default(),
             magod: Default::default(),
@@ -756,6 +789,7 @@ impl App {
             started: false,
             frame_us: 0,
             test_search_done: false,
+            preloaded: HashMap::new(),
             ime_composing: false,
             modifiers: Modifiers::NONE,
         };
@@ -773,6 +807,14 @@ impl App {
     // ------------------------------------------------------------------ fichiers et projets
 
     fn open(&mut self, ctx: &egui::Context, path: &Path, at: Option<(usize, usize)>) {
+        let started = crate::prof::enabled().then(Instant::now);
+        self.open_inner(ctx, path, at);
+        if let Some(t) = started {
+            crate::prof::log(&format!("ouverture de {} : {:.2} ms", path.display(), t.elapsed().as_secs_f64() * 1000.0));
+        }
+    }
+
+    fn open_inner(&mut self, ctx: &egui::Context, path: &Path, at: Option<(usize, usize)>) {
         // Un fichier ouvert (Ctrl-P, recherche…) ramène au code.
         self.db_mode = false;
         let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
@@ -795,7 +837,7 @@ impl App {
         self.open_as_text = false;
         let index = match existing {
             Some(i) => i,
-            None => match Document::open(&path) {
+            None => match self.preloaded.remove(&path).map_or_else(|| crate::prof::time("Document::open", || Document::open(&path)), Ok) {
                 Ok(doc) => {
                     let text = doc.rope.to_string();
                     let lang = doc.language;
@@ -1052,6 +1094,7 @@ impl App {
         self.excluded.clear();
         self.sql_db = None;
         self.sql_checked.clear();
+        self.sql_job = None;
         self.nav_back.clear();
         self.nav_fwd.clear();
         self.nav_last = None;
@@ -1341,6 +1384,10 @@ impl App {
                 self.tree.expanded.insert(d);
             }
         }
+        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre.
+        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| p.is_file()).collect();
+        self.preloaded = crate::prof::time("session : lecture et analyse", || preload(&paths));
+        crate::docpop::warm(self.preloaded.values().map(|d| d.language).collect());
         // Sans analyse : seul l'onglet affiché sera analysé (et les autres en y arrivant).
         self.quiet_open = true;
         for f in &sess.files {
@@ -1361,6 +1408,7 @@ impl App {
             }
         }
         self.quiet_open = false;
+        self.preloaded.clear();
         if let Some(a) = &sess.active
             && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(a)))
         {
@@ -2077,6 +2125,10 @@ impl App {
     // ------------------------------------------------------------------ navigation
 
     fn goto_declaration(&mut self, ctx: &egui::Context, pos: usize) {
+        crate::prof::time("Ctrl-clic (partie synchrone)", || self.goto_declaration_inner(ctx, pos));
+    }
+
+    fn goto_declaration_inner(&mut self, ctx: &egui::Context, pos: usize) {
         let Some(t) = self.editor() else { return };
         let w = t.doc.word_at(pos);
         let word: String = t.doc.rope.slice(w.clone()).to_string();
@@ -2134,11 +2186,25 @@ impl App {
 
     /// Aller à la déclaration par l'index du projet.
     fn goto_index(&mut self, ctx: &egui::Context, word: &str, current: Option<PathBuf>, here: usize) {
-        let root = self.root.clone();
-        let Some(index) = self.indexer.current() else {
+        let Some(found) = self.index_candidates(word, current, here) else {
             self.message = Some((crate::i18n::t("Index du projet en cours de construction…").into(), false));
             return;
         };
+        match found.len() {
+            0 => self.message = Some((tr!("Aucune déclaration trouvée pour « {} »", word), false)),
+            1 => {
+                let (_, _, path, line) = found.into_iter().next().unwrap();
+                self.open_at_name(ctx, &path, line, word);
+            }
+            _ => self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items: found, selected: 0 },
+        }
+    }
+
+    /// Les déclarations de `word` selon l'index (libellé, emplacement, fichier, ligne), hors
+    /// celle de la ligne `here` de `current` ; None tant que l'index n'est pas prêt.
+    fn index_candidates(&self, word: &str, current: Option<PathBuf>, here: usize) -> Option<Vec<(String, String, PathBuf, usize)>> {
+        let root = self.root.clone();
+        let index = self.indexer.current()?;
         let excluded = &self.excluded;
         let mut found: Vec<(String, String, PathBuf, usize)> = index
             .lookup(word)
@@ -2156,13 +2222,38 @@ impl App {
         if found.iter().any(|f| !excluded.iter().any(|d| f.2.starts_with(d))) {
             found.retain(|f| !excluded.iter().any(|d| f.2.starts_with(d)));
         }
-        match found.len() {
-            0 => self.message = Some((tr!("Aucune déclaration trouvée pour « {} »", word), false)),
-            1 => {
-                let (_, _, path, line) = found.into_iter().next().unwrap();
-                self.open_at_name(ctx, &path, line, word);
-            }
-            _ => self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items: found, selected: 0 },
+        Some(found)
+    }
+
+    /// Ctrl-clic en attente du serveur de langage (occupé : indexation, gros projet) : passé
+    /// un court délai, une déclaration unique dans l'index est prise sans attendre (la réponse
+    /// tardive du serveur est ignorée). Sinon on attend la réponse ou le délai de 2,5 s.
+    /// Sans événement d'entrée, une image est demandée à chaque échéance.
+    fn race_definition(&mut self, ctx: &egui::Context) {
+        const RACE: Duration = Duration::from_millis(500);
+        const GIVE_UP: Duration = Duration::from_millis(2600);
+        let Some((age, path, pos, word)) = self.lsp.definition_pending() else { return };
+        if age < RACE {
+            ctx.request_repaint_after(RACE - age);
+            return;
+        }
+        if age < GIVE_UP {
+            ctx.request_repaint_after(GIVE_UP - age);
+        }
+        let here = self
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e.doc.line_of(pos.min(e.doc.rope.len_chars()))),
+                _ => None,
+            })
+            .unwrap_or(usize::MAX);
+        if let Some(found) = self.index_candidates(&word, Some(path), here)
+            && found.len() == 1
+        {
+            self.lsp.cancel_definitions();
+            let (_, _, path, line) = found.into_iter().next().unwrap();
+            self.open_at_name(ctx, &path, line, &word);
         }
     }
 
@@ -2170,6 +2261,16 @@ impl App {
     fn open_at_name(&mut self, ctx: &egui::Context, path: &Path, line: usize, name: &str) {
         let col = std::fs::read_to_string(path).ok().and_then(|t| t.lines().nth(line).and_then(|l| l.find(name).map(|b| l[..b].chars().count()))).unwrap_or(0);
         self.open(ctx, path, Some((line, col)));
+    }
+
+    /// Ce que montre l'image : onglet actif, nombre d'onglets, version et curseur de l'éditeur,
+    /// fenêtre ouverte, message. Comparé avant/après les traitements de fin d'image.
+    fn view_key(&self) -> (usize, usize, u64, usize, std::mem::Discriminant<Overlay>, Option<(String, bool)>) {
+        let (version, head) = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => (t.doc.version(), t.doc.primary().head),
+            _ => (0, 0),
+        };
+        (self.active, self.tabs.len(), version, head, std::mem::discriminant(&self.overlay), self.message.clone())
     }
 
     fn active_diagnostics(&self) -> Vec<Diagnostic> {
@@ -3191,6 +3292,16 @@ impl App {
     /// Les requêtes SQL du fichier actif, vérifiées 350 ms après la dernière frappe (et dès
     /// qu'un nouveau schéma arrive).
     fn poll_sql(&mut self, ctx: &egui::Context) {
+        // Une vérification à la fois, sur un autre fil (la recherche des chaînes SQL parcourt
+        // tout l'arbre : des dizaines de ms sur un gros fichier).
+        if let Some((path, version, generation, slot)) = &self.sql_job {
+            let Some(diags) = slot.lock().unwrap().take() else { return };
+            let (path, done) = (path.clone(), (*version, *generation));
+            self.sql_job = None;
+            self.sql_checked.insert(path.clone(), done);
+            // Par put_diags : les commentaires @noinspection s'appliquent aussi au SQL.
+            self.put_diags(path, crate::sqlcheck::SOURCE, diags);
+        }
         let generation = self.sql_db.as_ref().map_or(0, |d| d.generation());
         let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return };
         let Some(path) = t.doc.path.clone() else { return };
@@ -3213,14 +3324,9 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(360));
             return;
         }
-        let diags = match &self.sql_db {
-            Some(db) => db.with_catalog(|c| crate::sqlcheck::diagnostics(&t.doc, c)),
-            None => crate::sqlcheck::diagnostics(&t.doc, None),
-        };
+        let slot = crate::sqlcheck::SqlDb::check_in_background(self.sql_db.as_ref(), ctx, t.doc.snapshot());
         self.sql_pending = None;
-        self.sql_checked.insert(path.clone(), (version, generation));
-        // Par put_diags : les commentaires @noinspection s'appliquent aussi au SQL.
-        self.put_diags(path, crate::sqlcheck::SOURCE, diags);
+        self.sql_job = Some((path, version, generation, slot));
     }
 
     /// Les entrées « serveur » du menu de l'explorateur, si un déploiement du projet couvre
@@ -3386,9 +3492,11 @@ impl App {
             Some((t, l)) => (Some(t), l),
             None => ((any).then(|| std::fs::read_to_string(path).ok()).flatten(), Language::from_path(path)),
         };
+        // Les commentaires du texte, une fois pour tous les analyseurs.
+        let scopes = text.as_deref().map(|t| crate::suppress::scopes(t, lang)).unwrap_or_default();
         for source in sources {
             let list = self.raw_diags.get(path).and_then(|m| m.get(source)).cloned().unwrap_or_default();
-            let kept = crate::suppress::filter(text.as_deref(), lang, list, &self.settings.disabled_inspections);
+            let kept = crate::suppress::filter_with(&scopes, list, &self.settings.disabled_inspections);
             let entry = self.tool_diags.entry(path.to_path_buf()).or_default();
             if kept.is_empty() {
                 entry.remove(source);
@@ -3567,6 +3675,7 @@ impl App {
                 }
             }
         }
+        self.race_definition(ctx);
     }
 
     /// Les fichiers ouverts qui ont changé sur le disque (git, autre éditeur, Claude Code…)
@@ -6196,6 +6305,7 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         let started = Instant::now();
+        let mut prof = crate::prof::Frame::new();
         // Molette dans les listes (explorateur, modifications, recherche…) : autant de lignes
         // par cran que dans l'éditeur (egui n'avance que de 40 points par défaut).
         {
@@ -6206,6 +6316,7 @@ impl eframe::App for App {
             }
         }
         self.background(&ctx);
+        crate::prof::mark(&mut prof, "fond");
         if let Some(p) = self.pending_project.take() {
             self.switch_project(&ctx, p);
         }
@@ -6220,6 +6331,7 @@ impl eframe::App for App {
             }
         }
 
+        crate::prof::mark(&mut prof, "raccourcis+fenêtres");
         Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
         Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(12, 3))).exact_size(24.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
         if self.show_problems {
@@ -6247,6 +6359,7 @@ impl eframe::App for App {
             self.frame_us = started.elapsed().as_micros() as u64;
             return;
         }
+        crate::prof::mark(&mut prof, "barres+panneaux");
         if self.show_tree {
             let width = self.tree_width;
             let r = Panel::left("tree")
@@ -6260,6 +6373,7 @@ impl eframe::App for App {
         }
         Panel::top("tabs").frame(Frame::new().fill(theme::FIELD)).exact_size(40.0).show_separator_line(false).show(ui, |ui| self.tabs_ui(&ctx, ui));
 
+        crate::prof::mark(&mut prof, "explorateur+onglets");
         self.track_locations();
         if self.session_check.elapsed() > Duration::from_secs(15) {
             self.session_check = Instant::now();
@@ -6276,6 +6390,7 @@ impl eframe::App for App {
             let action = Panel::right("http-response").frame(Frame::new().fill(theme::FIELD)).resizable(true).default_size(width).size_range(260.0..=1400.0).show(ui, |ui| self.http.panel(ui, &font)).inner;
             self.http_action(&ctx, action);
         }
+        crate::prof::mark(&mut prof, "session");
         let diags = self.active_diagnostics();
         let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
         let mut git_popup = None;
@@ -6414,7 +6529,9 @@ impl eframe::App for App {
                         }
                     }
                     t.view.find_matches = matches.unwrap_or_default();
+                    crate::prof::mark(&mut prof, "avant l'éditeur");
                     crate::mdview::show(ui, &mut t.view, &mut t.doc, &metrics, &opts);
+                    crate::prof::mark(&mut prof, "éditeur");
                     if let Some(pos) = t.view.usages_click.take() {
                         usages_wanted = Some(pos);
                     }
@@ -6484,6 +6601,9 @@ impl eframe::App for App {
                 }
             }
         });
+        // Ce qui change après le dessin (réponse du serveur de langage, travail de fond…) n'est
+        // visible qu'à l'image suivante : voir la fin de la fonction.
+        let drawn = self.view_key();
         if let Some((line, at)) = diag_click {
             // Le curseur va au début du diagnostic le plus grave de la ligne, puis le menu.
             let diags = self.active_diagnostics();
@@ -6500,9 +6620,12 @@ impl eframe::App for App {
         if let Some(o) = git_popup {
             self.overlay = o;
         }
+        crate::prof::mark(&mut prof, "zone centrale");
         self.poll_git_job(&ctx);
         self.sync_disk();
+        crate::prof::mark(&mut prof, "git+disque");
         self.poll_lsp(&ctx);
+        crate::prof::mark(&mut prof, "lsp");
         self.poll_sql(&ctx);
         self.poll_inspect(&ctx);
         // git status régulier (toutes les 5 s) : explorateur à jour, et si HEAD a changé
@@ -6654,9 +6777,11 @@ impl eframe::App for App {
             Some(Tab::History(h)) => (None, std::mem::take(&mut h.zoom_request)),
             _ => (None, 0),
         };
+        crate::prof::mark(&mut prof, "reste");
         if let Some(pos) = goto {
             self.goto_declaration(&ctx, pos);
         }
+        crate::prof::mark(&mut prof, "déclaration");
         // Lien de l'aperçu Markdown vers un fichier du projet.
         if let Some((path, line)) = crate::mdview::take_open_request(&ctx) {
             self.open(&ctx, &path, line.map(|l| (l, 0)));
@@ -6664,7 +6789,16 @@ impl eframe::App for App {
         if zoom != 0 {
             self.zoom(&ctx, zoom as f32);
         }
+        // Onglet, curseur, fenêtre ou message changés après le dessin : une image de plus,
+        // sinon (sans événement d'entrée, ex. réponse du serveur de langage au Ctrl-clic) le
+        // résultat n'apparaîtrait qu'au prochain mouvement de la souris.
+        if self.view_key() != drawn {
+            ctx.request_repaint();
+        }
         self.frame_us = started.elapsed().as_micros() as u64;
+        if let Some(p) = prof {
+            p.finish("image");
+        }
         if std::env::var_os("TENET_FRAME_LOG").is_some() {
             eprintln!("image {:.3} ms", self.frame_us as f64 / 1000.0);
         }

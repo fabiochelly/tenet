@@ -27,6 +27,7 @@ mod i18n;
 mod icons;
 mod lint;
 mod platform;
+mod prof;
 mod project;
 mod search;
 mod searchview;

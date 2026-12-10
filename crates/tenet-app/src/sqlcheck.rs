@@ -14,7 +14,9 @@ use biodb_sql::catalog::{Catalog, Column, Table};
 use biodb_sql::sql::complete::table_refs;
 use biodb_sql::sql::lexer::{Kind, Token, significant, unquote};
 use biodb_sql::sql::{lint, split};
+#[cfg(test)]
 use tenet_core::document::Document;
+use tenet_core::document::Snapshot;
 
 use crate::editor::{Diagnostic, Severity, SqlState};
 use crate::i18n::tr;
@@ -136,8 +138,15 @@ fn check_names(src: &str, cat: &Catalog, db: &str, partial: bool) -> Vec<(Range<
 }
 
 /// Les diagnostics SQL d'un document.
+#[cfg(test)]
 pub fn diagnostics(doc: &Document, catalog: Option<(&Catalog, &str)>) -> Vec<Diagnostic> {
-    let found = doc.sql_strings();
+    let snap = doc.snapshot();
+    check_found(&snap, snap.sql_strings(), catalog)
+}
+
+/// Les diagnostics des chaînes SQL trouvées dans une version figée d'un document (calculés
+/// hors du fil de l'interface : voir `SqlDb::check_in_background`).
+fn check_found(doc: &Snapshot, found: Vec<tenet_core::syntax::SqlString>, catalog: Option<(&Catalog, &str)>) -> Vec<Diagnostic> {
     if found.is_empty() {
         return Vec::new();
     }
@@ -298,12 +307,29 @@ impl SqlDb {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub fn with_catalog<R>(&self, f: impl FnOnce(Option<(&Catalog, &str)>) -> R) -> R {
-        let s = self.shared.lock();
-        match s.as_ref().ok().and_then(|s| s.1.as_ref()) {
-            Some(c) => f(Some((c, &self.database))),
-            None => f(None),
-        }
+    /// Les diagnostics d'une version figée, calculés sur un autre fil (avec le catalogue de
+    /// la base s'il y en a une) ; `ctx` est redessiné quand ils sont prêts.
+    pub fn check_in_background(db: Option<&SqlDb>, ctx: &egui::Context, doc: Snapshot) -> Arc<Mutex<Option<Vec<Diagnostic>>>> {
+        let slot: Arc<Mutex<Option<Vec<Diagnostic>>>> = Default::default();
+        let (out, ctx) = (slot.clone(), ctx.clone());
+        let db = db.map(|d| (d.shared.clone(), d.database.clone()));
+        std::thread::spawn(move || {
+            // Le parcours de l'arbre d'abord, sans tenir le verrou du catalogue.
+            let found = doc.sql_strings();
+            let diags = match &db {
+                Some((shared, database)) => {
+                    let s = shared.lock();
+                    match s.as_ref().ok().and_then(|s| s.1.as_ref()) {
+                        Some(c) => check_found(&doc, found, Some((c, database))),
+                        None => check_found(&doc, found, None),
+                    }
+                }
+                None => check_found(&doc, found, None),
+            };
+            *out.lock().unwrap() = Some(diags);
+            ctx.request_repaint();
+        });
+        slot
     }
 
     pub fn tables(&self) -> usize {

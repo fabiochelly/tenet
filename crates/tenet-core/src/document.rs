@@ -68,6 +68,8 @@ pub struct Document {
     version: u64,
     saved_version: u64,
     outline: Option<(u64, Vec<OutlineItem>)>,
+    /// Ce que le dernier calcul de la structure a appris (voir outline::Reuse).
+    outline_reuse: Option<outline::Reuse>,
     /// Régions repliées (ligne d'ouverture, dernière ligne cachée), triées, disjointes.
     pub folds: Vec<(usize, usize)>,
     /// Durée de la dernière modification (texte + analyse incrémentale), en microsecondes.
@@ -92,6 +94,7 @@ impl Document {
             version: 0,
             saved_version: 0,
             outline: None,
+            outline_reuse: None,
             folds: Vec::new(),
             last_edit_us: 0,
             surround: true,
@@ -517,7 +520,7 @@ impl Document {
     pub fn outline(&mut self) -> &[OutlineItem] {
         let stale = self.outline.as_ref().is_none_or(|(v, _)| *v != self.version);
         if stale {
-            let items = self.syntax.as_ref().map(|s| outline::outline(s, &self.rope)).unwrap_or_default();
+            let items = self.syntax.as_ref().map(|s| outline::outline_reusing(s, &self.rope, &mut self.outline_reuse)).unwrap_or_default();
             self.outline = Some((self.version, items));
         }
         &self.outline.as_ref().unwrap().1
@@ -559,22 +562,16 @@ impl Document {
     /// Variables inutilisées, réaffectées, code inatteignable (en caractères), par version.
     pub fn local_marks(&mut self) -> &crate::locals::LocalMarks {
         if self.local_marks.as_ref().is_none_or(|(v, _)| *v != self.version) {
-            let marks = match self.syntax.as_ref().and_then(|s| s.tree()) {
-                Some(tree) => {
-                    let src = self.rope.to_string();
-                    let mut m = crate::locals::analyze(self.language, tree.root_node(), src.as_bytes());
-                    for list in [&mut m.unused, &mut m.reassigned, &mut m.unreachable] {
-                        for r in list.iter_mut() {
-                            *r = self.rope.byte_to_char(r.start)..self.rope.byte_to_char(r.end);
-                        }
-                    }
-                    m
-                }
-                None => Default::default(),
-            };
+            let marks = self.snapshot().local_marks();
             self.local_marks = Some((self.version, marks));
         }
         &self.local_marks.as_ref().unwrap().1
+    }
+
+    /// Le texte et l'arbre de cette version, à analyser sur un autre fil (copie bon marché :
+    /// la corde et l'arbre sont partagés).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot { rope: self.rope.clone(), tree: self.tree(), language: self.language, version: self.version }
     }
 
     /// La classe qui contient une ligne (la plus interne), ou "".
@@ -2006,6 +2003,39 @@ fn dedup_ranges(edits: &mut Vec<(Range<usize>, String)>) {
     *edits = out;
 }
 
+/// Une version figée d'un document : de quoi faire les analyses lourdes hors du fil de
+/// l'interface (voir `Document::snapshot`).
+#[derive(Clone)]
+pub struct Snapshot {
+    pub rope: Rope,
+    pub tree: Option<tree_sitter::Tree>,
+    pub language: Language,
+    pub version: u64,
+}
+
+impl Snapshot {
+    /// Comme `Document::local_marks` (positions en caractères).
+    pub fn local_marks(&self) -> crate::locals::LocalMarks {
+        let Some(tree) = &self.tree else { return Default::default() };
+        let src = self.rope.to_string();
+        let mut m = crate::locals::analyze(self.language, tree.root_node(), src.as_bytes());
+        for list in [&mut m.unused, &mut m.reassigned, &mut m.unreachable] {
+            for r in list.iter_mut() {
+                *r = self.rope.byte_to_char(r.start)..self.rope.byte_to_char(r.end);
+            }
+        }
+        m
+    }
+
+    /// Comme `Document::sql_strings`.
+    pub fn sql_strings(&self) -> Vec<crate::syntax::SqlString> {
+        match (&self.tree, crate::syntax::config(self.language)) {
+            (Some(tree), Some(config)) => crate::syntax::sql_strings_in(config, tree, &self.rope),
+            _ => Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2223,6 +2253,67 @@ mod tests {
         assert_eq!(names, vec!["A", "one", "two", "three"]);
         // Pas de séparateur au-dessus de one (première du bloc) ; au-dessus du doc de two.
         assert_eq!(d.separator_lines(), vec![4, 7]);
+    }
+
+    /// La structure recalculée en reprenant le parcours précédent est celle d'un calcul neuf,
+    /// modification après modification (ajouts, suppressions, méthodes créées ou cassées).
+    fn incremental_outline_matches(src: &str, lang: Language, steps: usize) {
+        let key = |d: &mut Document| d.outline().iter().map(|i| (i.kind, i.name.clone(), i.line, i.top_line, i.end_line, i.depth)).collect::<Vec<_>>();
+        let mut d = Document::new(src, lang);
+        key(&mut d);
+        let inserts = ["x", "\n", "}", "{", "function f() {}\n", "/** c */\n", "class K { function m() {} }\n", "  ", "'", "/*", "*/", "def g():\n    pass\n"];
+        // Pseudo-hasard reproductible.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        for _ in 0..steps {
+            let len = d.rope.len_chars();
+            let at = next(len + 1);
+            if next(3) == 0 && len > 0 {
+                let end = (at + 1 + next(40)).min(len);
+                d.apply(vec![(at.min(end)..end, String::new())], Kind::Other);
+            } else {
+                let text = inserts[next(inserts.len())];
+                d.apply(vec![(at..at, text.to_string())], Kind::Other);
+            }
+            let fresh = key(&mut Document::new(&d.rope.to_string(), lang));
+            assert_eq!(key(&mut d), fresh, "après modification :\n{}", d.rope);
+        }
+    }
+
+    #[test]
+    fn incremental_outline() {
+        let mut php = String::from("<?php\n");
+        for c in 0..3 {
+            php.push_str(&format!("/** doc */\nclass C{c} {{\n"));
+            for m in 0..6 {
+                php.push_str(&format!("    // m\n    public function m{m}($a) {{\n        if ($a) {{ foreach ($a as $x) {{ echo $x . 'abc'; $y = [1, 2, 3]; }} }}\n        return function () {{ return 1; }};\n    }}\n\n"));
+            }
+            php.push_str("}\n");
+        }
+        incremental_outline_matches(&php, Language::Php, 300);
+        let mut py = String::new();
+        for c in 0..3 {
+            py.push_str(&format!("class C{c}:\n"));
+            for m in 0..5 {
+                py.push_str(&format!("    @dec\n    def m{m}(self, a):\n        for x in a:\n            print(x, [1, 2, 3])\n        return a\n\n"));
+            }
+        }
+        incremental_outline_matches(&py, Language::Python, 200);
+    }
+
+    /// Même vérification sur un vrai fichier : TENET_OUTLINE_FILE=a.php cargo test -p
+    /// tenet-core incremental_outline_real -- --ignored
+    #[test]
+    #[ignore]
+    fn incremental_outline_real() {
+        let Ok(path) = std::env::var("TENET_OUTLINE_FILE") else { return };
+        let text = std::fs::read_to_string(&path).unwrap();
+        incremental_outline_matches(&text, Language::from_path(std::path::Path::new(&path)), 150);
     }
 
     #[test]
