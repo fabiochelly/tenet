@@ -427,3 +427,23 @@ pub fn glow_up(painter: &egui::Painter, r: egui::Rect, color: Color32) {
     }
     painter.add(mesh);
 }
+
+/// Un halo en demi-ellipse posé sur `base` (centre du bas) : nul aux extrémités, haut de
+/// `height` au centre, la couleur pleine en bas, transparente en haut.
+pub fn glow_ellipse(painter: &egui::Painter, base: egui::Pos2, half: f32, height: f32, color: Color32) {
+    const N: u32 = 24;
+    let mut mesh = egui::Mesh::default();
+    for k in 0..=N {
+        let t = k as f32 / N as f32 * 2.0 - 1.0;
+        let x = base.x + t * half;
+        let h = height * (1.0 - t * t).max(0.0).sqrt();
+        mesh.colored_vertex(egui::pos2(x, base.y - h), Color32::TRANSPARENT);
+        mesh.colored_vertex(egui::pos2(x, base.y), color);
+    }
+    for k in 0..N {
+        let (a, b) = (2 * k, 2 * k + 2);
+        mesh.add_triangle(a, a + 1, b);
+        mesh.add_triangle(b, a + 1, b + 1);
+    }
+    painter.add(mesh);
+}

@@ -5283,7 +5283,7 @@ impl App {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = match style {
                     TabStyle::Chrome => 0.0,
-                    TabStyle::Glass | TabStyle::GlassSmoke | TabStyle::GlassFrost | TabStyle::GlassCrystal | TabStyle::GlassIce | TabStyle::GlassObsidian | TabStyle::Prism | TabStyle::Lift | TabStyle::Inset => 5.0,
+                    TabStyle::GlassSmoke | TabStyle::GlassCrystal | TabStyle::GlassIce | TabStyle::GlassObsidian | TabStyle::Prism | TabStyle::Inset => 5.0,
                     TabStyle::Segmented => 2.0,
                     TabStyle::Minimal => 4.0,
                     _ => 3.0,
@@ -5326,7 +5326,7 @@ impl App {
                     let tab_h = match style {
                         TabStyle::Segmented => 30.0,
                         TabStyle::Prism | TabStyle::Beam | TabStyle::Minimal | TabStyle::Inset => 32.0,
-                        TabStyle::Glass | TabStyle::GlassSmoke | TabStyle::GlassFrost | TabStyle::GlassCrystal | TabStyle::GlassIce | TabStyle::GlassObsidian => 32.0,
+                        TabStyle::GlassSmoke | TabStyle::GlassCrystal | TabStyle::GlassIce | TabStyle::GlassObsidian => 32.0,
                         _ => 28.0,
                     };
                     let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click());
@@ -5381,7 +5381,7 @@ impl App {
                         // Un mini trait aux bouts arrondis, centré sous le nom, sur une lueur douce.
                         let a = if active { 1.0 } else { 0.35 * h };
                         // Un trait court qui s'estompe à gauche et à droite.
-                        let half = if active { 16.0 } else { 9.0 };
+                        let half = if active { 24.0 } else { 12.0 };
                         let (lx, y) = (x + name_w / 2.0, (name_bottom + 4.0).min(r.max.y - 4.0));
                         let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 2.0));
                         let c = theme::ACCENT_TEXT.gamma_multiply(a);
@@ -8584,15 +8584,10 @@ enum TabStyle {
     Neon,
     Chrome,
     Segmented,
-    Spotlight,
-    Hud,
-    Glass,
     Minimal,
     Beam,
     Prism,
-    Lift,
     GlassSmoke,
-    GlassFrost,
     GlassCrystal,
     GlassIce,
     GlassObsidian,
@@ -8606,13 +8601,9 @@ impl TabStyle {
         match s.trim().to_ascii_lowercase().as_str() {
             "neon" => Self::Neon,
             "chrome" => Self::Chrome,
-            "spotlight" => Self::Spotlight,
-            "hud" => Self::Hud,
             "beam" => Self::Beam,
             "prism" => Self::Prism,
-            "lift" => Self::Lift,
             "glass-smoke" => Self::GlassSmoke,
-            "glass-frost" => Self::GlassFrost,
             "glass-crystal" => Self::GlassCrystal,
             "glass-ice" => Self::GlassIce,
             "glass-obsidian" => Self::GlassObsidian,
@@ -8620,7 +8611,6 @@ impl TabStyle {
             "inset" => Self::Inset,
             "ember" => Self::Ember,
             "segmented" => Self::Segmented,
-            "glass" => Self::Glass,
             "minimal" => Self::Minimal,
             _ => Self::Pill,
         }
@@ -8656,12 +8646,8 @@ impl GlassLook {
         let pink = Color32::from_rgb(0xf2, 0x7a, 0xb8);
         match style {
             // Verre teinté d'accent, sombre, reflet en biais.
-            // Verre à peine suggéré : un voile, et la lumière rose au pied, sans arête.
-            TabStyle::Glass => GlassLook { top: Color32::from_white_alpha(6), bottom: Color32::from_white_alpha(2), rim: 0, rim_dark: 0, sheen: 0, chroma: false, frost: false, foot: Some(pink), edges: false, spec: true, base: 0 },
             // Verre fumé neutre.
             TabStyle::GlassSmoke => GlassLook { top: Color32::from_black_alpha(70), bottom: Color32::from_black_alpha(120), rim: 24, rim_dark: 0, sheen: 0, chroma: false, frost: false, foot: None, edges: true, spec: false, base: 44 },
-            // Verre dépoli : voile laiteux, grain.
-            TabStyle::GlassFrost => GlassLook { top: Color32::from_white_alpha(20), bottom: Color32::from_white_alpha(8), rim: 36, rim_dark: 40, sheen: 0, chroma: false, frost: true, foot: None, edges: true, spec: true, base: 0 },
             // Cristal : presque transparent, bords irisés, reflet vif.
             TabStyle::GlassCrystal => GlassLook { top: Color32::from_white_alpha(7), bottom: Color32::from_white_alpha(2), rim: 60, rim_dark: 50, sheen: 0, chroma: true, frost: false, foot: Some(pink), edges: true, spec: true, base: 0 },
             // Glace : teinte cyan froide.
@@ -8755,7 +8741,7 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
             if a > 0.0 {
                 // Centrée sur l'onglet, symétrique, discrète.
                 let (cx, half) = (r.center().x, r.width() * 0.32);
-                widgets::glow_up(pt, Rect::from_min_max(pos2(cx - half, bar.bottom() - 9.0), pos2(cx + half, bar.bottom())), theme::NEON.gamma_multiply(0.03 * a));
+                widgets::glow_ellipse(pt, pos2(cx, bar.bottom()), half, 16.0, theme::NEON.gamma_multiply(0.14 * a));
                 let line = Rect::from_min_max(pos2(cx - r.width() * 0.42, bar.bottom() - 1.5), pos2(cx + r.width() * 0.42, bar.bottom()));
                 widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::mix(theme::NEON, theme::ACCENT_TEXT, 0.5).gamma_multiply(a), theme::NEON.gamma_multiply(a), theme::mix(theme::NEON, theme::ACCENT_TEXT, 0.5).gamma_multiply(a), Color32::TRANSPARENT]);
             }
@@ -8778,31 +8764,6 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 }
             }
         }
-        TabStyle::Spotlight => {
-            // Une lumière d'accent qui monte du bas de l'onglet, et un trait qui s'estompe aux bouts.
-            let a = if active { 1.0 } else { 0.4 * h };
-            if a > 0.0 {
-                widgets::gradient_vbar(pt, r.with_min_y(r.min.y + 2.0).with_max_y(bar.bottom()), Color32::TRANSPARENT, theme::ACCENT.gamma_multiply(0.32 * a));
-                let line = Rect::from_min_max(pos2(r.min.x, bar.bottom() - 1.5), pos2(r.max.x, bar.bottom()));
-                widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::ACCENT_TEXT.gamma_multiply(a), theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), Color32::TRANSPARENT]);
-            }
-        }
-        TabStyle::Hud => {
-            // Interface de pilotage : coins en équerre néon autour de l'actif.
-            let a = if active { 1.0 } else { 0.45 * h };
-            if a > 0.0 {
-                let b = r.shrink(1.0);
-                if active {
-                    pt.rect_filled(b, 2.0, theme::NEON.gamma_multiply(0.07));
-                }
-                let c = Stroke::new(1.5, theme::NEON.gamma_multiply(a));
-                let k = 7.0;
-                for (p, dx, dy) in [(b.left_top(), 1.0, 1.0), (b.right_top(), -1.0, 1.0), (b.left_bottom(), 1.0, -1.0), (b.right_bottom(), -1.0, -1.0)] {
-                    pt.line_segment([p, p + vec2(k * dx, 0.0)], c);
-                    pt.line_segment([p, p + vec2(0.0, k * dy)], c);
-                }
-            }
-        }
         TabStyle::Segmented => {
             if active {
                 let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(110) };
@@ -8812,7 +8773,7 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 pt.rect_filled(r, 7.0, theme::RAISE.gamma_multiply(0.7 * h));
             }
         }
-        TabStyle::Glass | TabStyle::GlassSmoke | TabStyle::GlassFrost | TabStyle::GlassCrystal | TabStyle::GlassIce | TabStyle::GlassObsidian => {
+        TabStyle::GlassSmoke | TabStyle::GlassCrystal | TabStyle::GlassIce | TabStyle::GlassObsidian => {
             let a = if active { 1.0 } else { 0.5 * h };
             if a > 0.0 {
                 paint_glass(pt, r, a, active, &GlassLook::of(style));
@@ -8913,26 +8874,9 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
             if a > 0.0 {
                 // Centrée sur l'onglet, symétrique, discrète.
                 let (cx, half) = (r.center().x, r.width() * 0.32);
-                widgets::glow_up(pt, Rect::from_min_max(pos2(cx - half, bar.bottom() - 9.0), pos2(cx + half, bar.bottom())), theme::ORANGE.gamma_multiply(0.04 * a));
+                widgets::glow_ellipse(pt, pos2(cx, bar.bottom()), half, 16.0, theme::ORANGE.gamma_multiply(0.14 * a));
                 let line = Rect::from_min_max(pos2(cx - r.width() * 0.42, bar.bottom() - 1.5), pos2(cx + r.width() * 0.42, bar.bottom()));
                 widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::mix(theme::ORANGE, Color32::from_rgb(0xff, 0x5a, 0x4a), 0.5).gamma_multiply(a), theme::ORANGE.gamma_multiply(a), theme::mix(theme::ORANGE, Color32::from_rgb(0xff, 0x5a, 0x4a), 0.5).gamma_multiply(a), Color32::TRANSPARENT]);
-            }
-        }
-        TabStyle::Lift => {
-            // Une surface qui se soulève : ombre douce, dégradé clair en haut, liseré de lumière.
-            if active {
-                pt.add(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(150) }.as_shape(r, 8.0));
-                widgets::rounded_vgradient(pt, r, 8.0, theme::mix(theme::RAISE_2, Color32::WHITE, 0.05), theme::RAISE);
-                widgets::gradient_ring(pt, r, 8.0, 1.0, |p, b| {
-                    let t = ((p.y - b.min.y) / b.height()).clamp(0.0, 1.0);
-                    Color32::from_white_alpha((34.0 * (1.0 - t) + 6.0) as u8)
-                });
-                // Un court trait d'accent au pied, dans la surface.
-                let foot = Rect::from_center_size(pos2(r.center().x, r.max.y - 2.5), vec2(18.0, 2.0));
-                pt.rect_filled(foot.expand2(vec2(2.0, 1.5)), 3.0, theme::ACCENT.gamma_multiply(0.18));
-                pt.rect_filled(foot, 1.0, theme::ACCENT_TEXT);
-            } else if h > 0.0 {
-                pt.rect_filled(r, 8.0, theme::RAISE.gamma_multiply(0.5 * h));
             }
         }
     }
