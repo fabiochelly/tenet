@@ -1806,11 +1806,12 @@ impl App {
                 }
             }
         }
-        // Une édition (pas un simple déplacement) programme une demande.
+        // Une frappe au clavier qui modifie le texte (pas un déplacement, un collage, une
+        // commande ni une génération) programme une demande.
         if version != t.ai_seen {
             t.ai_seen = version;
             t.ai_due = None;
-            if t.view.ghost.is_none() && eligible(&t.doc) {
+            if t.view.ghost.is_none() && t.view.typed_version == Some(version) && eligible(&t.doc) {
                 let delay = Duration::from_millis(settings.ai_delay_ms.clamp(0, 2000));
                 t.ai_due = Some((Instant::now() + delay, version, head));
                 ctx.request_repaint_after(delay);
