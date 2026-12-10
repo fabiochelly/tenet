@@ -319,12 +319,23 @@ impl ChangeTree {
             }
             let closed = app.changes_collapsed.contains(&path);
             let files = node.all();
+            let all_untracked = files.iter().all(|(c, _)| c.trim() == "??");
             let state = check_state(app, &files);
             let resp = App::side_row(ctx, ui, indent(depth), Some(if closed { Icon::IjFolder } else { Icon::IjFolderOpen }), &label, &files.len().to_string(), None, false);
             if check_box(ui, &resp, depth as f32 * 14.0, state) {
                 ev.check.push((files, state != Some(true)));
             } else if resp.clicked() {
                 ev.toggle = Some(path.clone());
+            }
+            // Un dossier fait seulement de fichiers non suivis : on peut l'ignorer d'un coup.
+            if all_untracked {
+                let abs = top.join(&path);
+                resp.context_menu(|ui| {
+                    if widgets::Item::new(t("Ajouter au .gitignore")).icon(Some(Icon::EyeOff)).show(ui).clicked() {
+                        ev.ignore = Some((abs.clone(), true));
+                        ui.close();
+                    }
+                });
             }
             if !closed {
                 node.show(app, ctx, ui, top, path, depth + 1, active, ev);
@@ -355,6 +366,10 @@ impl ChangeTree {
                     ev.open = Some(path.clone());
                     ui.close();
                 }
+                if untracked && ui.button(t("Ajouter au .gitignore")).clicked() {
+                    ev.ignore = Some((path.clone(), false));
+                    ui.close();
+                }
                 if !untracked {
                     ui.separator();
                     if ui.button(t("Annuler les modifications (revenir à HEAD)")).clicked() {
@@ -377,6 +392,8 @@ struct ChangeEvents {
     check: Vec<(Vec<(String, PathBuf)>, bool)>,
     rollback: Option<Vec<PathBuf>>,
     merge: Option<PathBuf>,
+    /// À ajouter au .gitignore : chemin et « c'est un dossier ».
+    ignore: Option<(PathBuf, bool)>,
 }
 
 /// État git d'un fichier en conflit (UU, AA, DD, AU…).
@@ -797,6 +814,8 @@ pub struct App {
     git_pending: Option<usize>,
     /// Vue « Modifications » : dossiers et groupes repliés.
     changes_collapsed: HashSet<PathBuf>,
+    /// Essais : TENET_TEST_IGNORE déjà appliqué.
+    test_ignored: bool,
     /// Opération git en cours (commit, push…), une à la fois.
     git_job: Option<crate::git::Job>,
     /// Zone de validation : message, « modifier le dernier commit », fichiers décochés (suivis)
@@ -921,6 +940,7 @@ impl App {
             git_marks: (usize::MAX, HashMap::new()),
             git_pending: None,
             changes_collapsed: HashSet::new(),
+            test_ignored: false,
             git_job: None,
             commit_msg: String::new(),
             commit_warm: None,
@@ -3152,6 +3172,33 @@ impl App {
         }
     }
 
+    /// Ajoute le fichier ou le dossier au .gitignore du dépôt (« /chemin », « /dossier/ »),
+    /// puis relit l'état git.
+    fn add_to_gitignore(&mut self, ctx: &egui::Context, path: &Path, dir: bool) {
+        let top = self.git_top();
+        let Ok(rel) = path.strip_prefix(&top) else { return };
+        let pattern = format!("/{}{}", rel.to_string_lossy().replace('\\', "/"), if dir { "/" } else { "" });
+        let file = top.join(".gitignore");
+        let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+        if text.lines().any(|l| l.trim() == pattern) {
+            self.message = Some((tr!("« {} » est déjà dans le .gitignore", pattern), false));
+            return;
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&pattern);
+        text.push('\n');
+        match std::fs::write(&file, text) {
+            Ok(()) => {
+                self.message = Some((tr!("« {} » ajouté au .gitignore", pattern), false));
+                // Un .gitignore ouvert dans un onglet se recharge (sans perte : il n'était pas modifié).
+                self.refresh_git(ctx);
+            }
+            Err(e) => self.message = Some((tr!(".gitignore : {}", e), true)),
+        }
+    }
+
     fn refresh_git(&mut self, ctx: &egui::Context) {
         self.git_status = git_status(ctx, &self.root, &self.git_status);
     }
@@ -4444,6 +4491,9 @@ impl App {
         if let Some(p) = ev.merge {
             self.open_merge(&p);
         }
+        if let Some((p, dir)) = ev.ignore {
+            self.add_to_gitignore(ctx, &p, dir);
+        }
         if let Some(files) = ev.rollback {
             // Les onglets ouverts ont des modifications non enregistrées ? On les enregistre
             // d'abord, puis git les remet comme dans HEAD ; le rechargement suit.
@@ -5008,6 +5058,7 @@ impl App {
             // Ce que vise « Supprimer » : la sélection si la ligne en fait partie.
             let targets = if self.tree_sel.len() > 1 && self.tree_sel.contains(&path) { self.tree_sel.clone() } else { vec![path.clone()] };
             let mut delete = false;
+            let mut ignore = false;
             if is_dir {
                 let mut toggle = false;
                 let mut compare = false;
@@ -5022,6 +5073,10 @@ impl App {
                     }
                     if widgets::Item::new(t("Comparer avec un dossier…")).icon(Some(Icon::Compare)).show(ui).clicked() {
                         compare = true;
+                        ui.close();
+                    }
+                    if widgets::Item::new(t("Ajouter au .gitignore")).icon(Some(Icon::EyeOff)).show(ui).clicked() {
+                        ignore = true;
                         ui.close();
                     }
                     deploy_op = self.deploy_menu(ui, &path, true);
@@ -5047,7 +5102,6 @@ impl App {
                 }
             }
             let sheet = !is_dir && crate::sheet::is_table(&path);
-            let deployable = !is_dir && self.deploys.of_project(&self.root).iter().any(|d| d.covers(&path));
             if !is_dir {
                 let mut pick = None;
                 let mut deploy_op = None;
@@ -5057,10 +5111,12 @@ impl App {
                         pick = Some(true);
                         ui.close();
                     }
-                    deploy_op = self.deploy_menu(ui, &path, false);
-                    if sheet || deployable {
-                        ui.separator();
+                    if widgets::Item::new(t("Ajouter au .gitignore")).icon(Some(Icon::EyeOff)).show(ui).clicked() {
+                        ignore = true;
+                        ui.close();
                     }
+                    deploy_op = self.deploy_menu(ui, &path, false);
+                    ui.separator();
                     if delete_item(ui, targets.len()) {
                         delete = true;
                         ui.close();
@@ -5080,6 +5136,9 @@ impl App {
             }
             if delete {
                 self.overlay = Overlay::DeleteFiles { paths: targets };
+            }
+            if ignore {
+                self.add_to_gitignore(&ui.ctx().clone(), &path, is_dir);
             }
             if expanded {
                 self.tree_rows(ui, &path, depth + 1, active, open);
@@ -5358,6 +5417,16 @@ impl App {
     // ------------------------------------------------------------------ panneaux
 
     fn status_ui(&mut self, ui: &mut Ui) {
+        // Essais : TENET_TEST_IGNORE=chemin l'ajoute au .gitignore (une fois).
+        if let Some(p) = std::env::var_os("TENET_TEST_IGNORE")
+            && self.git_status.lock().unwrap().is_some()
+            && !self.test_ignored
+        {
+            self.test_ignored = true;
+            let p = PathBuf::from(p);
+            let dir = p.is_dir();
+            self.add_to_gitignore(&ui.ctx().clone(), &p, dir);
+        }
         // Essais : TENET_TEST_MESSAGE=texte reste affiché dans la barre.
         if let Ok(m) = std::env::var("TENET_TEST_MESSAGE") {
             self.message = Some((m, false));
