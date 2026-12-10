@@ -1,7 +1,8 @@
 //! Recherche des usages par l'arbre de syntaxe (Alt-F7, Ctrl-clic sur une déclaration, compteurs
 //! d'usages) : les fichiers qui citent le nom sont analysés sur tous les cœurs, leurs
 //! références classées (`tenet_core::usages`) et filtrées par le type du receveur. Les
-//! références de chaque fichier sont gardées pour la version courante de l'index.
+//! références de chaque fichier sont gardées d'une version de l'index à l'autre tant que le
+//! fichier et les types du projet n'ont pas changé.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,9 +16,79 @@ use tenet_core::usages::{FileRefs, Match, MemberFilter, RefSite, UsageKind, Want
 use crate::project::ProjectIndex;
 use crate::search::Hit;
 
-/// Références par fichier (chemin relatif), pour une version de l'index (son adresse).
+/// Références par fichier (chemin relatif), valables pour une version de l'index.
 #[derive(Clone, Default)]
-pub struct RefCache(Arc<Mutex<(usize, HashMap<PathBuf, Arc<FileRefs>>)>>);
+pub struct RefCache(Arc<Mutex<Refs>>);
+
+#[derive(Default)]
+struct Refs {
+    /// La version de l'index (référence faible : son adresse ne peut pas resservir), et
+    /// l'analyse de chaque fichier à cette version (partagée avec l'index).
+    index: std::sync::Weak<ProjectIndex>,
+    files: HashMap<PathBuf, Arc<tenet_core::index::FileIndex>>,
+    refs: HashMap<PathBuf, Arc<FileRefs>>,
+}
+
+/// Ce que les références des autres fichiers lisent d'un fichier : ses types (parents, méthodes
+/// et leur type de retour, propriétés) et le type de retour de ses fonctions, sans les numéros
+/// de ligne, qu'une ligne ajoutée plus haut décale.
+fn types_unchanged(a: &tenet_core::index::FileIndex, b: &tenet_core::index::FileIndex) -> bool {
+    fn shape(f: &tenet_core::index::FileIndex) -> (Vec<tenet_core::hierarchy::TypeDecl>, Vec<(&str, &str, &str)>) {
+        let mut types = f.types.clone();
+        for t in &mut types {
+            t.line = 0;
+            for m in &mut t.methods {
+                m.line = 0;
+            }
+        }
+        let sigs: Vec<(&str, &str, &str)> = f.sigs.iter().map(|s| (s.container.as_str(), s.name.as_str(), s.ret.as_str())).collect();
+        (types, sigs)
+    }
+    (a.types == b.types && a.sigs == b.sigs) || shape(a) == shape(b)
+}
+
+impl Refs {
+    /// Passe à la version `index` : garde les références des fichiers inchangés si aucun type
+    /// du projet n'a changé (un enregistrement ordinaire), sinon repart de zéro.
+    fn follow(&mut self, index: &Arc<ProjectIndex>) {
+        if std::ptr::eq(self.index.as_ptr(), Arc::as_ptr(index)) {
+            return;
+        }
+        let empty = |f: &tenet_core::index::FileIndex| f.types.is_empty() && f.sigs.is_empty();
+        let mut keep = !self.refs.is_empty();
+        let mut stale = Vec::new();
+        for (p, f) in &index.files {
+            if !keep {
+                break;
+            }
+            match self.files.get(p) {
+                Some(old) if Arc::ptr_eq(old, f) => {}
+                Some(old) => {
+                    keep = types_unchanged(old, f);
+                    stale.push(p.clone());
+                }
+                None => keep = empty(f),
+            }
+        }
+        if keep {
+            for (p, old) in &self.files {
+                if !index.files.contains_key(p) {
+                    keep &= empty(old);
+                    stale.push(p.clone());
+                }
+            }
+        }
+        if keep {
+            for p in stale {
+                self.refs.remove(&p);
+            }
+        } else {
+            self.refs.clear();
+        }
+        self.index = Arc::downgrade(index);
+        self.files = index.files.clone();
+    }
+}
 
 /// Le texte d'un fichier et ses références.
 pub struct Parsed {
@@ -28,7 +99,6 @@ pub struct Parsed {
 impl RefCache {
     /// Les références d'un fichier ; `text` : le contenu d'un onglet modifié (pas gardé).
     pub fn get(&self, index: &Arc<ProjectIndex>, root: &Path, rel: &Path, text: Option<&str>) -> Option<Parsed> {
-        let version = Arc::as_ptr(index) as usize;
         let lang = Language::from_path(rel);
         let family = Family::of(lang)?;
         let owned: Arc<str> = match text {
@@ -36,10 +106,9 @@ impl RefCache {
             None => std::fs::read_to_string(root.join(rel)).ok()?.into(),
         };
         if text.is_none() {
-            let g = self.0.lock().unwrap();
-            if g.0 == version
-                && let Some(r) = g.1.get(rel)
-            {
+            let mut g = self.0.lock().unwrap();
+            g.follow(index);
+            if let Some(r) = g.refs.get(rel) {
                 return Some(Parsed { text: owned, refs: r.clone() });
             }
         }
@@ -51,10 +120,11 @@ impl RefCache {
         let refs = Arc::new(file_refs(lang, tree.root_node(), owned.as_bytes(), &types));
         if text.is_none() {
             let mut g = self.0.lock().unwrap();
-            if g.0 != version {
-                *g = (version, HashMap::new());
+            // Une version plus récente de l'index a pu arriver pendant l'analyse : ces
+            // références ne valent alors plus rien.
+            if std::ptr::eq(g.index.as_ptr(), Arc::as_ptr(index)) {
+                g.refs.insert(rel.to_path_buf(), refs.clone());
             }
-            g.1.insert(rel.to_path_buf(), refs.clone());
         }
         Some(Parsed { text: owned, refs })
     }
@@ -215,6 +285,48 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Après un enregistrement qui ne change aucun type, seules les références du fichier
+    /// enregistré sont oubliées ; un type changé (ou ajouté) les oublie toutes.
+    #[test]
+    fn refs_follow_new_index_versions() {
+        use tenet_core::hierarchy::{MethodDecl, TypeDecl};
+        use tenet_core::index::FileIndex;
+        let typed = |line: usize, method: &str| FileIndex { types: vec![TypeDecl { name: "A".into(), line, methods: vec![MethodDecl { name: method.into(), line: line + 1, ..Default::default() }], ..Default::default() }], ..Default::default() };
+        let version = |files: &[(&str, &Arc<FileIndex>)]| {
+            let mut ix = ProjectIndex::default();
+            ix.files = files.iter().map(|(p, f)| (PathBuf::from(p), Arc::clone(f))).collect();
+            Arc::new(ix)
+        };
+        let (a, b, c) = (Arc::new(typed(1, "m")), Arc::new(FileIndex::default()), Arc::new(FileIndex::default()));
+        let cache = RefCache::default();
+        let fill = |ix: &Arc<ProjectIndex>| {
+            let mut g = cache.0.lock().unwrap();
+            g.follow(ix);
+            for p in ix.files.keys() {
+                g.refs.insert(p.clone(), Arc::new(FileRefs::default()));
+            }
+        };
+        let kept = |ix: &Arc<ProjectIndex>| {
+            let mut g = cache.0.lock().unwrap();
+            g.follow(ix);
+            let mut v: Vec<String> = g.refs.keys().map(|p| p.display().to_string()).collect();
+            v.sort();
+            v
+        };
+        let v1 = version(&[("a.php", &a), ("b.php", &b), ("c.php", &c)]);
+        fill(&v1);
+        // b.php enregistré (sans types), a.php décalé d'une ligne : mêmes types.
+        let v2 = version(&[("a.php", &Arc::new(typed(2, "m"))), ("b.php", &Arc::new(FileIndex::default())), ("c.php", &c)]);
+        assert_eq!(kept(&v2), ["c.php"]);
+        fill(&v2);
+        // Un fichier sans types disparaît : les autres restent.
+        let v3 = version(&[("a.php", &v2.files[Path::new("a.php")]), ("b.php", &v2.files[Path::new("b.php")])]);
+        assert_eq!(kept(&v3), ["a.php", "b.php"]);
+        // Une méthode renommée : tout est à refaire.
+        let v4 = version(&[("a.php", &Arc::new(typed(2, "n"))), ("b.php", &v2.files[Path::new("b.php")])]);
+        assert!(kept(&v4).is_empty());
+    }
 
     /// Mesure sur un vrai projet : `TENET_MEASURE_ROOT=… cargo test measure_usages -- --ignored
     /// --nocapture`. Compare aux lignes que `rg -w` trouve (référence textuelle).
