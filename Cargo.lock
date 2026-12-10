@@ -6489,6 +6489,7 @@ dependencies = [
  "memmap2",
  "pulldown-cmark",
  "regex",
+ "regex-syntax",
  "reqwest",
  "rfd 0.15.4",
  "russh",

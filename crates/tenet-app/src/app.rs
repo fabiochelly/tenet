@@ -4804,7 +4804,8 @@ impl App {
         // dit si la touche était pour la barre.
         let was_focused = std::mem::replace(&mut self.find.focused, q_focus || r_focus);
         let (mut next, mut prev, mut close, mut rep, mut rep_all) = (false, false, false, false, false);
-        if (was_focused || ui.memory(|m| m.focused().is_none())) && self.find.help.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        let editor_free = matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if t.view.escape_is_free(&t.doc));
+        if (was_focused || editor_free || ui.memory(|m| m.focused().is_none())) && self.find.help.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             close = true;
         }
         if q_focus || r_focus {
@@ -4863,7 +4864,8 @@ impl App {
                 }
                 ui.add_space(left + chevron_w + gap - ui.cursor().left());
                 let bad = self.find.error.is_some() || (count == 0 && !self.find.query.is_empty());
-                let f = findui::field(
+                let syntax = if self.find.regex { findui::Syntax::Regex } else { findui::Syntax::Plain };
+                let f = findui::field_ex(
                     ui,
                     qid,
                     &mut self.find.query,
@@ -4872,6 +4874,7 @@ impl App {
                     field_w,
                     bad,
                     Some(findui::Opts { case: &mut self.find.case, word: &mut self.find.word, regex: &mut self.find.regex }),
+                    syntax,
                 );
                 if std::mem::take(&mut self.find.focus) && !f.resp.has_focus() {
                     f.resp.request_focus();
@@ -4883,7 +4886,7 @@ impl App {
                 ui.add_space(gap);
                 // Compteur en pastille, dans une place réservée : « 3 / 17 », « 0 », l'erreur.
                 let (label, tint, tip) = match (&self.find.error, current) {
-                    (Some(e), _) => ("!".to_string(), theme::DANGER, e.clone()),
+                    (Some(e), _) => (t("Regex invalide").to_string(), theme::DANGER, e.clone()),
                     (None, _) if self.find.query.is_empty() => (String::new(), theme::FAINT, String::new()),
                     (None, _) if count == 0 => (t("Aucun résultat").to_string(), theme::DANGER, String::new()),
                     (None, Some(i)) => (format!("{} / {}", i + 1, count), findui::FIND_TINT, tr!("{} sur {}", i + 1, count)),
@@ -4906,6 +4909,13 @@ impl App {
                 if findui::tool(ui, egui::Id::unique("find-next"), Glyph::Down, t("Suivant (Entrée, F3)"), count > 0) {
                     next = true;
                 }
+                // L'erreur du motif, en clair.
+                if self.find.regex
+                    && let Some((msg, _)) = findui::regex_problem(&self.find.query)
+                {
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new(msg).size(12.5).color(theme::DANGER));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if findui::tool(ui, egui::Id::unique("find-close"), Glyph::Icon(Icon::Cross), t("Fermer (Échap)"), true) {
                         close = true;
@@ -4918,7 +4928,8 @@ impl App {
                     ui.add_space(chevron_w + gap);
                     let _ = left;
                     let hint = if self.find.regex { t("Remplacer par ($1, ${nom}…)") } else { t("Remplacer par") };
-                    findui::field(ui, rid, &mut self.find.replace, hint, Icon::Edit, field_w, false, None);
+                    let syntax = if self.find.regex { findui::Syntax::Replace } else { findui::Syntax::Plain };
+                    findui::field_ex(ui, rid, &mut self.find.replace, hint, Icon::Edit, field_w, false, None, syntax);
                     ui.add_space(gap);
                     if findui::text_button(ui, egui::Id::unique("find-rep"), t("Remplacer"), crate::i18n::key("Entrée"), false, count > 0) {
                         rep = true;

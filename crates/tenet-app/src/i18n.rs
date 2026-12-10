@@ -581,6 +581,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("{} ouvert dans {}", "{} opened in {}", "{} abierto en {}"),
     ("Ouvrir dans csvfab", "Open in csvfab", "Abrir en csvfab"),
     ("Ouvrir comme texte", "Open as text", "Abrir como texto"),
+    ("Regex invalide", "Invalid regex", "Regex no válida"),
     ("Prochain remplacement :", "Next replacement:", "Próximo reemplazo:"),
     ("Remplacer (Ctrl-R)", "Replace (Ctrl-R)", "Reemplazar (Ctrl-R)"),
     ("{} sur {}", "{} of {}", "{} de {}"),

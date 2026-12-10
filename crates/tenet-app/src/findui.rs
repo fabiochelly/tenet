@@ -35,7 +35,141 @@ const CASE_TINT: Color32 = Color32::from_rgb(0xff, 0x9e, 0x64);
 const WORD_TINT: Color32 = Color32::from_rgb(0x7d, 0xcf, 0xff);
 const REGEX_TINT: Color32 = Color32::from_rgb(0xbb, 0x9a, 0xf7);
 
+/// Coloration du texte d'un champ.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Syntax {
+    Plain,
+    /// Une expression régulière : échappements, classes, groupes, quantificateurs, ancres.
+    Regex,
+    /// Un remplacement de regex : $1, ${nom}, $$, \n.
+    Replace,
+}
+
 pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, width: f32, error: bool, opts: Option<Opts>) -> Field {
+    field_ex(ui, id, text, hint, icon, width, error, opts, Syntax::Plain)
+}
+
+/// L'erreur d'une expression régulière : son message et l'endroit fautif (octets).
+pub fn regex_problem(pattern: &str) -> Option<(String, std::ops::Range<usize>)> {
+    if pattern.is_empty() {
+        return None;
+    }
+    match regex_syntax::ast::parse::Parser::new().parse(pattern) {
+        Err(e) => {
+            let sp = e.span();
+            Some((e.kind().to_string(), sp.start.offset..sp.end.offset.max(sp.start.offset + 1).min(pattern.len().max(1))))
+        }
+        Ok(_) => regex::Regex::new(pattern).err().map(|e| (crate::search::regex_error(&e), 0..pattern.len())),
+    }
+}
+
+const RE_ESCAPE: Color32 = Color32::from_rgb(0x7d, 0xcf, 0xff);
+const RE_CLASS: Color32 = Color32::from_rgb(0xff, 0x9e, 0x64);
+const RE_GROUP: Color32 = Color32::from_rgb(0xbb, 0x9a, 0xf7);
+const RE_QUANT: Color32 = Color32::from_rgb(0xe0, 0xaf, 0x68);
+const RE_ANCHOR: Color32 = Color32::from_rgb(0xf7, 0x76, 0x8e);
+
+/// Les couleurs d'un motif, caractère par caractère (octets de début, couleur).
+fn regex_colors(p: &str) -> Vec<(usize, usize, Color32)> {
+    let mut out = Vec::new();
+    let b: Vec<(usize, char)> = p.char_indices().collect();
+    let end_of = |k: usize| b.get(k).map_or(p.len(), |x| x.0);
+    let mut k = 0;
+    let mut in_class = false;
+    while k < b.len() {
+        let (i, c) = b[k];
+        let (len, color) = match c {
+            '\\' => {
+                // \p{…} et \x{…} : jusqu'à l'accolade fermante.
+                let mut n = 2;
+                if matches!(b.get(k + 1).map(|x| x.1), Some('p' | 'P' | 'x' | 'u')) && b.get(k + 2).map(|x| x.1) == Some('{') {
+                    while k + n < b.len() && b[k + n - 1].1 != '}' {
+                        n += 1;
+                    }
+                }
+                (n.min(b.len() - k), if in_class { RE_CLASS } else { RE_ESCAPE })
+            }
+            '[' if !in_class => {
+                in_class = true;
+                (1, RE_CLASS)
+            }
+            ']' if in_class => {
+                in_class = false;
+                (1, RE_CLASS)
+            }
+            _ if in_class => (1, theme::mix(RE_CLASS, theme::TEXT, 0.45)),
+            '(' => {
+                // (?: (?<nom> (?P<nom> (?i) : l'en-tête du groupe entier.
+                let mut n = 1;
+                if b.get(k + 1).map(|x| x.1) == Some('?') {
+                    n = 2;
+                    if matches!(b.get(k + 2).map(|x| x.1), Some('<' | 'P')) {
+                        while k + n < b.len() && b[k + n - 1].1 != '>' {
+                            n += 1;
+                        }
+                    } else {
+                        while k + n < b.len() && !matches!(b[k + n - 1].1, ':' | ')') {
+                            n += 1;
+                        }
+                    }
+                }
+                (n.min(b.len() - k), RE_GROUP)
+            }
+            ')' => (1, RE_GROUP),
+            '*' | '+' | '?' => (1, RE_QUANT),
+            '{' => {
+                let mut n = 1;
+                while k + n < b.len() && b[k + n - 1].1 != '}' {
+                    n += 1;
+                }
+                (n, RE_QUANT)
+            }
+            '^' | '$' | '|' => (1, RE_ANCHOR),
+            '.' => (1, RE_ESCAPE),
+            _ => (1, theme::TEXT),
+        };
+        out.push((i, end_of(k + len), color));
+        k += len;
+    }
+    out
+}
+
+/// Les couleurs d'un remplacement : $1, ${nom}, $$, \n, \t.
+fn replace_colors(p: &str) -> Vec<(usize, usize, Color32)> {
+    let mut out = Vec::new();
+    let b: Vec<(usize, char)> = p.char_indices().collect();
+    let end_of = |k: usize| b.get(k).map_or(p.len(), |x| x.0);
+    let mut k = 0;
+    while k < b.len() {
+        let (i, c) = b[k];
+        let next = b.get(k + 1).map(|x| x.1);
+        let (len, color) = match (c, next) {
+            ('$', Some('$')) => (2, RE_ESCAPE),
+            ('$', Some('{')) => {
+                let mut n = 2;
+                while k + n < b.len() && b[k + n - 1].1 != '}' {
+                    n += 1;
+                }
+                (n, RE_GROUP)
+            }
+            ('$', Some(d)) if d.is_ascii_alphanumeric() || d == '_' => {
+                let mut n = 1;
+                while k + n < b.len() && (b[k + n].1.is_ascii_alphanumeric() || b[k + n].1 == '_') {
+                    n += 1;
+                }
+                (n, RE_GROUP)
+            }
+            ('\\', Some('n' | 't' | '\\')) => (2, RE_ESCAPE),
+            _ => (1, theme::TEXT),
+        };
+        out.push((i, end_of(k + len), color));
+        k += len;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn field_ex(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, width: f32, error: bool, opts: Option<Opts>, syntax: Syntax) -> Field {
     let tint = match icon {
         Icon::Edit => REPLACE_TINT,
         Icon::Files => MASK_TINT,
@@ -126,9 +260,34 @@ pub fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, wid
     let row_h = ui.fonts_mut(|f| f.row_height(&font));
     let band = Rect::from_min_size(pos2(inner.left(), (inner.center().y - row_h / 2.0 + 1.0).round()), vec2(inner.width(), row_h));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(band).layout(egui::Layout::left_to_right(egui::Align::Min)));
+    // Coloration du motif, et l'endroit fautif souligné de rouge.
+    let problem = if syntax == Syntax::Regex { regex_problem(text) } else { None };
+    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+        let s = buf.as_str();
+        let spans = match syntax {
+            Syntax::Regex => regex_colors(s),
+            Syntax::Replace => replace_colors(s),
+            Syntax::Plain => vec![(0, s.len(), theme::TEXT)],
+        };
+        let mut job = egui::text::LayoutJob::default();
+        for (a, b, c) in spans {
+            let bad = problem.as_ref().is_some_and(|(_, r)| a < r.end && b > r.start);
+            let fmt = egui::TextFormat {
+                font_id: FontId::monospace(13.5),
+                color: if bad { theme::DANGER } else { c },
+                underline: if bad { Stroke::new(1.5, theme::DANGER) } else { Stroke::NONE },
+                ..Default::default()
+            };
+            job.append(&s[a..b], 0.0, fmt);
+        }
+        job.wrap.max_width = wrap;
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let colored = syntax != Syntax::Plain;
+    let edit = TextEdit::singleline(text).id(id);
+    let edit = if colored { edit.layouter(&mut layouter) } else { edit };
     let resp = child.add(
-        TextEdit::singleline(text)
-            .id(id)
+        edit
             .font(font)
             .text_color(theme::TEXT)
             .frame(Frame::NONE)

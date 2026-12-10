@@ -278,6 +278,8 @@ pub struct EditorView {
     pub replace_preview: Option<(Range<usize>, String)>,
     /// La bulle d'un diagnostic était affichée à l'image précédente.
     diag_card_shown: bool,
+    /// L'éditeur avait le focus à l'image précédente.
+    had_focus: bool,
     /// Temps passé dans l'éditeur à la dernière image (saisie + coloration + mise en page), en µs.
     pub frame_us: u64,
     pub page_lines: usize,
@@ -379,6 +381,7 @@ impl Default for EditorView {
             find_matches: Arc::new(Vec::new()),
             replace_preview: None,
             diag_card_shown: false,
+            had_focus: false,
             frame_us: 0,
             page_lines: 30,
             completion: None,
@@ -780,6 +783,12 @@ impl EditorView {
         self.target.y
     }
 
+    /// Échap n'a rien à faire dans l'éditeur (pas de complétion, de bulle, de suggestion ni de
+    /// curseurs multiples) : il peut fermer la barre de recherche.
+    pub fn escape_is_free(&self, doc: &Document) -> bool {
+        self.had_focus && self.completion.is_none() && self.ghost.is_none() && self.doc_popup.is_none() && self.param_popup.is_none() && doc.sels.len() == 1
+    }
+
     pub fn focus(&mut self) {
         self.want_focus = true;
     }
@@ -1142,6 +1151,7 @@ impl EditorView {
 
         // ---- clavier
         let focused = ui.memory(|mem| mem.has_focus(id));
+        self.had_focus = focused;
         if focused {
             ui.memory_mut(|mem| mem.set_focus_lock_filter(id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
             let events = ui.input(|i| i.events.clone());
