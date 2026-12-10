@@ -355,3 +355,32 @@ pub fn gradient_vbar(painter: &egui::Painter, r: egui::Rect, top: Color32, botto
 pub fn combo_chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
     crate::icons::paint(ui.painter(), crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)), visuals.fg_stroke.color);
 }
+
+/// Un rectangle arrondi rempli d'un dégradé vertical (`top` → `bottom`).
+pub fn rounded_vgradient(painter: &egui::Painter, r: egui::Rect, radius: f32, top: Color32, bottom: Color32) {
+    let mut pts = Vec::new();
+    egui::epaint::tessellator::path::rounded_rectangle(&mut pts, egui::epaint::RoundedRect::new(r, radius));
+    if pts.len() < 3 {
+        return;
+    }
+    let color = |y: f32| top.lerp_to_gamma(bottom, ((y - r.min.y) / r.height().max(1.0)).clamp(0.0, 1.0));
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.center(), color(r.center().y));
+    for p in &pts {
+        mesh.colored_vertex(*p, color(p.y));
+    }
+    let n = pts.len() as u32;
+    for k in 0..n {
+        mesh.add_triangle(0, 1 + k, 1 + (k + 1) % n);
+    }
+    painter.add(mesh);
+}
+
+/// Le contour d'un rectangle arrondi, coloré point par point (`color(point, cadre)`).
+pub fn gradient_ring(painter: &egui::Painter, r: egui::Rect, radius: f32, width: f32, color: impl Fn(egui::Pos2, egui::Rect) -> Color32 + Send + Sync + 'static) {
+    let mut pts = Vec::new();
+    let inner = r.shrink(width / 2.0);
+    egui::epaint::tessellator::path::rounded_rectangle(&mut pts, egui::epaint::RoundedRect::new(inner, (radius - width / 2.0).max(0.0)));
+    let stroke = egui::epaint::PathStroke::new_uv(width, move |b, p| color(p, b));
+    painter.add(egui::epaint::PathShape::closed_line(pts, stroke));
+}

@@ -5282,8 +5282,7 @@ impl App {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = match style {
                     TabStyle::Chrome => 0.0,
-                    TabStyle::Folder => -4.0,
-                    TabStyle::Card | TabStyle::Capsule => 5.0,
+                    TabStyle::Glass | TabStyle::Prism | TabStyle::Lift => 5.0,
                     TabStyle::Segmented => 2.0,
                     TabStyle::Minimal => 4.0,
                     _ => 3.0,
@@ -5327,7 +5326,7 @@ impl App {
                     let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click());
                     let r = match style {
                         // Du haut de la barre jusqu'à l'éditeur : l'onglet actif s'y fond.
-                        TabStyle::Chrome | TabStyle::Folder => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
+                        TabStyle::Chrome => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
                         _ => Rect::from_min_size(pos2(r.min.x, cy - tab_h / 2.0), r.size()),
                     };
                     span = Some(span.map_or(r, |s| s.union(r)));
@@ -5370,10 +5369,21 @@ impl App {
                     let broken = matches!(tab, Tab::Editor(t) if !t.syntax.1.is_empty());
                     if broken {
                         crate::editor::wavy(pt, x, x + name_w, name_bottom + 1.0, theme::DANGER.gamma_multiply(0.8));
-                    } else if active && style == TabStyle::Minimal {
-                        // Texte seul : un trait court sous le nom de l'actif.
-                        let lx = x + name_w / 2.0;
-                        pt.line_segment([pos2(lx - 8.0, name_bottom + 4.0), pos2(lx + 8.0, name_bottom + 4.0)], Stroke::new(2.0, theme::ACCENT_TEXT));
+                    } else if style == TabStyle::Minimal && (active || h > 0.0) {
+                        // Texte seul : sous le nom, une barre arrondie en dégradé, posée sur sa
+                        // lueur ; au survol, la même, courte et pâle.
+                        let a = if active { 1.0 } else { 0.35 * h };
+                        let half = if active { name_w / 2.0 } else { 7.0 };
+                        let (lx, y) = (x + name_w / 2.0, (name_bottom + 3.0).min(r.max.y - 3.5));
+                        let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 2.5));
+                        if active {
+                            pt.rect_filled(bar_r.expand2(vec2(3.0, 2.5)), 4.0, theme::ACCENT.gamma_multiply(0.10));
+                            pt.rect_filled(bar_r.expand2(vec2(1.5, 1.2)), 3.0, theme::ACCENT.gamma_multiply(0.16));
+                        }
+                        let cap = Rect::from_min_max(bar_r.min, pos2(bar_r.min.x + 1.25, bar_r.max.y));
+                        widgets::gradient_bar(pt, bar_r.shrink2(vec2(1.25, 0.0)), &[theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), PINK_TAB.gamma_multiply(a)]);
+                        pt.circle_filled(pos2(cap.min.x + 1.25, bar_r.center().y), 1.25, theme::NEON.gamma_multiply(a));
+                        pt.circle_filled(pos2(bar_r.max.x - 1.25, bar_r.center().y), 1.25, PINK_TAB.gamma_multiply(a));
                     }
                     // Croix (au survol ou onglet actif), sinon le point des modifications.
                     let xr = Rect::from_center_size(pos2(r.max.x - 16.0, cy), vec2(18.0, 18.0));
@@ -5415,13 +5425,13 @@ impl App {
                 }
                 // Onglet dessiné : une ligne de base de part et d'autre de l'onglet actif, qui
                 // s'ouvre seulement sous lui.
-                if matches!(style, TabStyle::Chrome | TabStyle::Folder) {
+                if style == TabStyle::Chrome {
                     let y = bar.bottom() - 0.5;
                     let line = Stroke::new(1.0, theme::BORDER_STRONG);
                     let (left, right) = (ui.clip_rect().left(), ui.clip_rect().right().max(span.map_or(0.0, |s| s.right())));
                     match active_rect {
                         Some(a) => {
-                            let inset = if style == TabStyle::Folder { 0.0 } else { 0.5 };
+                            let inset = 0.5;
                             ui.painter().hline(left..=(a.left() + inset), y, line);
                             ui.painter().hline((a.right() - inset)..=right, y, line);
                         }
@@ -8569,32 +8579,28 @@ fn dedupe_db_row(list: &mut Vec<Diagnostic>) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabStyle {
     Pill,
-    Underline,
     Neon,
     Chrome,
-    Folder,
     Segmented,
-    Capsule,
-    Card,
     Spotlight,
-    Aurora,
     Hud,
     Glass,
     Minimal,
+    Beam,
+    Prism,
+    Lift,
 }
 
 impl TabStyle {
     fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "underline" => Self::Underline,
             "neon" => Self::Neon,
             "chrome" => Self::Chrome,
-            "folder" => Self::Folder,
-            "capsule" => Self::Capsule,
-            "card" => Self::Card,
             "spotlight" => Self::Spotlight,
-            "aurora" => Self::Aurora,
             "hud" => Self::Hud,
+            "beam" => Self::Beam,
+            "prism" => Self::Prism,
+            "lift" => Self::Lift,
             "segmented" => Self::Segmented,
             "glass" => Self::Glass,
             "minimal" => Self::Minimal,
@@ -8602,6 +8608,8 @@ impl TabStyle {
         }
     }
 }
+
+const PINK_TAB: Color32 = Color32::from_rgb(0xf2, 0x7a, 0xb8);
 
 /// Le fond d'un onglet selon le look : `h` le survol (0 à 1), `prev_active` l'onglet d'avant.
 fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bool, h: f32, prev_active: bool) {
@@ -8612,19 +8620,6 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 pt.rect(r, 7.0, theme::RAISE_2, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
             } else if h > 0.0 {
                 pt.rect_filled(r, 7.0, theme::RAISE.gamma_multiply(h));
-            }
-        }
-        TabStyle::Underline => {
-            if active {
-                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.55));
-                // Dégradé cyan → violet → rose, franc d'un bout à l'autre, sur un léger halo.
-                let stops = [theme::NEON, theme::ACCENT_TEXT, PINK];
-                let line = Rect::from_min_max(pos2(r.min.x + 6.0, bar.bottom() - 2.5), pos2(r.max.x - 6.0, bar.bottom()));
-                let glow: Vec<Color32> = stops.iter().map(|c| c.gamma_multiply(0.22)).collect();
-                widgets::gradient_bar(pt, line.expand2(vec2(0.0, 2.0)).with_max_y(bar.bottom()), &glow);
-                widgets::gradient_bar(pt, line, &stops);
-            } else if h > 0.0 {
-                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.6 * h));
             }
         }
         TabStyle::Neon => {
@@ -8658,40 +8653,6 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 }
             }
         }
-        TabStyle::Folder => {
-            // Onglet trapèze, comme un intercalaire ; l'actif se fond dans l'éditeur.
-            let slant = 9.0;
-            let pts = vec![pos2(r.min.x, r.max.y + 1.0), pos2(r.min.x + slant, r.min.y), pos2(r.max.x - slant, r.min.y), pos2(r.max.x, r.max.y + 1.0)];
-            if active {
-                pt.add(egui::Shape::convex_polygon(pts.clone(), theme::EDITOR_BG, Stroke::NONE));
-                pt.add(egui::Shape::line(pts, Stroke::new(1.0, theme::BORDER_STRONG)));
-                widgets::gradient_bar(pt, Rect::from_min_max(pos2(r.min.x + slant + 1.0, r.min.y), pos2(r.max.x - slant - 1.0, r.min.y + 2.0)), &[theme::NEON, theme::ACCENT_TEXT, PINK]);
-            } else {
-                let fill = theme::mix(theme::BG, theme::RAISE, 0.6 * h);
-                pt.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
-                pt.add(egui::Shape::line(pts, Stroke::new(1.0, theme::BORDER)));
-            }
-        }
-        TabStyle::Capsule => {
-            let round = r.height() / 2.0;
-            if active {
-                pt.add(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: theme::ACCENT.gamma_multiply(0.35) }.as_shape(r, round));
-                pt.rect(r, round, theme::ACCENT_FILL, Stroke::new(1.0, theme::ACCENT_TEXT.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-                pt.hline((r.min.x + round)..=(r.max.x - round), r.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(40)));
-            } else {
-                pt.rect(r, round, theme::RAISE.gamma_multiply(0.35 + 0.65 * h), Stroke::new(1.0, theme::BORDER.gamma_multiply(0.6 + 0.4 * h)), egui::StrokeKind::Inside);
-            }
-        }
-        TabStyle::Card => {
-            // Toutes en cartes ; l'actif plus haut, avec un liseré dégradé en tête.
-            let shadow = egui::epaint::Shadow { offset: [0, if active { 3 } else { 1 }], blur: if active { 10 } else { 4 }, spread: 0, color: Color32::from_black_alpha(if active { 140 } else { 70 }) };
-            pt.add(shadow.as_shape(r, 8.0));
-            let fill = if active { theme::RAISE_2 } else { theme::mix(theme::RAISE, theme::RAISE_2, 0.5 * h) };
-            pt.rect(r, 8.0, fill, Stroke::new(1.0, Color32::from_white_alpha(if active { 16 } else { 8 })), egui::StrokeKind::Inside);
-            if active {
-                widgets::gradient_bar(pt, Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y), pos2(r.max.x - 8.0, r.min.y + 2.0)), &[theme::NEON, theme::ACCENT_TEXT, PINK]);
-            }
-        }
         TabStyle::Spotlight => {
             // Une lumière d'accent qui monte du bas de l'onglet, et un trait qui s'estompe aux bouts.
             let a = if active { 1.0 } else { 0.4 * h };
@@ -8699,15 +8660,6 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 widgets::gradient_vbar(pt, r.with_min_y(r.min.y + 2.0).with_max_y(bar.bottom()), Color32::TRANSPARENT, theme::ACCENT.gamma_multiply(0.32 * a));
                 let line = Rect::from_min_max(pos2(r.min.x, bar.bottom() - 1.5), pos2(r.max.x, bar.bottom()));
                 widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::ACCENT_TEXT.gamma_multiply(a), theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), Color32::TRANSPARENT]);
-            }
-        }
-        TabStyle::Aurora => {
-            // Une aurore : bande dégradée cyan, violet, rose, plus vive en bas.
-            let a = if active { 1.0 } else { 0.35 * h };
-            if a > 0.0 {
-                let body = r.shrink2(vec2(1.0, 2.0));
-                widgets::gradient_bar(pt, body, &[theme::NEON.gamma_multiply(0.13 * a), theme::ACCENT.gamma_multiply(0.2 * a), PINK.gamma_multiply(0.15 * a)]);
-                widgets::gradient_bar(pt, Rect::from_min_max(pos2(body.min.x, body.max.y - 2.0), body.max), &[theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), PINK.gamma_multiply(a)]);
             }
         }
         TabStyle::Hud => {
@@ -8736,18 +8688,87 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
             }
         }
         TabStyle::Glass => {
-            if active {
-                // Halo, verre teinté d'accent, reflet en haut.
-                pt.rect_stroke(r.expand(1.5), 9.0, Stroke::new(3.0, theme::ACCENT.gamma_multiply(0.14)), egui::StrokeKind::Outside);
-                pt.rect(r, 8.0, theme::mix(theme::RAISE, theme::ACCENT, 0.16), Stroke::new(1.0, theme::ACCENT_TEXT.gamma_multiply(0.5)), egui::StrokeKind::Inside);
-                pt.hline((r.min.x + 9.0)..=(r.max.x - 9.0), r.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(22)));
-            } else if h > 0.0 {
-                pt.rect(r, 8.0, theme::mix(theme::FIELD, theme::ACCENT, 0.07 * h), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.18 * h)), egui::StrokeKind::Inside);
+            // Verre : ombre portée, corps teinté plus clair en haut, reflet bombé sur la moitié
+            // haute, arête lumineuse en haut et plus sombre en bas, lueur d'accent au pied.
+            let a = if active { 1.0 } else { 0.55 * h };
+            if a > 0.0 {
+                let rad = 9.0;
+                if active {
+                    pt.add(egui::epaint::Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(120) }.as_shape(r, rad));
+                }
+                let base = theme::mix(theme::RAISE, theme::ACCENT, 0.10);
+                widgets::rounded_vgradient(pt, r, rad, theme::mix(base, Color32::WHITE, 0.10).gamma_multiply(0.92 * a), base.gamma_multiply(0.78 * a));
+                // Reflet : la moitié haute, un voile blanc qui s'efface vers le milieu.
+                widgets::rounded_vgradient(pt, Rect::from_min_max(r.min + vec2(1.5, 1.5), pos2(r.max.x - 1.5, r.center().y)), rad - 1.5, Color32::from_white_alpha((26.0 * a) as u8), Color32::from_white_alpha((4.0 * a) as u8));
+                // Arêtes : lumière en haut, ombre en bas.
+                widgets::gradient_ring(pt, r, rad, 1.0, move |p, b| {
+                    let t = ((p.y - b.min.y) / b.height()).clamp(0.0, 1.0);
+                    let top = Color32::from_white_alpha((70.0 * a) as u8);
+                    let bottom = Color32::from_black_alpha((60.0 * a) as u8);
+                    if t < 0.5 { top.lerp_to_gamma(Color32::from_white_alpha((14.0 * a) as u8), t * 2.0) } else { Color32::from_white_alpha((14.0 * a) as u8).lerp_to_gamma(bottom, (t - 0.5) * 2.0) }
+                });
+                // Reflet spéculaire : un trait vif au haut, effacé aux bouts.
+                let spec = Rect::from_min_max(pos2(r.min.x + 10.0, r.min.y + 1.0), pos2(r.max.x - 10.0, r.min.y + 2.0));
+                widgets::gradient_bar(pt, spec, &[Color32::TRANSPARENT, Color32::from_white_alpha((90.0 * a) as u8), Color32::from_white_alpha((90.0 * a) as u8), Color32::TRANSPARENT]);
+                if active {
+                    // La lumière d'accent qui traverse le verre, au pied.
+                    let foot = Rect::from_min_max(pos2(r.min.x + 12.0, r.max.y - 1.5), pos2(r.max.x - 12.0, r.max.y - 0.5));
+                    widgets::gradient_bar(pt, foot, &[Color32::TRANSPARENT, theme::ACCENT_TEXT.gamma_multiply(0.8), theme::NEON.gamma_multiply(0.8), Color32::TRANSPARENT]);
+                }
             }
         }
         TabStyle::Minimal => {
+            // Le trait sous le nom est dessiné avec le texte ; ici, un léger fond au survol.
             if !active && h > 0.0 {
-                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.45 * h));
+                pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.35 * h));
+            }
+        }
+        TabStyle::Beam => {
+            // Un faisceau : trait lumineux au sommet, cône de lumière qui descend dans l'onglet.
+            let a = if active { 1.0 } else { 0.35 * h };
+            if a > 0.0 {
+                let body = r.shrink2(vec2(2.0, 0.0));
+                if active {
+                    pt.rect_filled(body, 7.0, theme::RAISE.gamma_multiply(0.55));
+                }
+                widgets::gradient_vbar(pt, Rect::from_min_max(pos2(body.min.x + 4.0, body.min.y + 2.0), pos2(body.max.x - 4.0, body.center().y + 6.0)), theme::ACCENT.gamma_multiply(0.22 * a), Color32::TRANSPARENT);
+                let top = Rect::from_min_max(pos2(body.min.x + 4.0, body.min.y), pos2(body.max.x - 4.0, body.min.y + 2.0));
+                let glow: Vec<Color32> = [Color32::TRANSPARENT, theme::NEON.gamma_multiply(0.35 * a), theme::NEON.gamma_multiply(0.35 * a), Color32::TRANSPARENT].to_vec();
+                widgets::gradient_bar(pt, top.expand2(vec2(0.0, 1.5)).with_min_y(body.min.y), &glow);
+                widgets::gradient_bar(pt, top, &[theme::ACCENT_TEXT.gamma_multiply(0.15 * a), theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(0.15 * a)]);
+            }
+        }
+        TabStyle::Prism => {
+            // Un contour en dégradé cyan, violet, rose, sur un voile à peine teinté.
+            let a = if active { 1.0 } else { 0.45 * h };
+            if a > 0.0 {
+                let rad = 8.0;
+                if active {
+                    pt.rect_filled(r.expand(2.0), rad + 2.0, theme::ACCENT.gamma_multiply(0.06));
+                }
+                pt.rect_filled(r, rad, theme::mix(theme::FIELD, theme::ACCENT, 0.10 * a));
+                widgets::gradient_ring(pt, r, rad, if active { 1.4 } else { 1.0 }, move |p, b| {
+                    let t = ((p.x - b.min.x) / b.width()).clamp(0.0, 1.0);
+                    let c = if t < 0.5 { theme::NEON.lerp_to_gamma(theme::ACCENT_TEXT, t * 2.0) } else { theme::ACCENT_TEXT.lerp_to_gamma(PINK, (t - 0.5) * 2.0) };
+                    c.gamma_multiply(a)
+                });
+            }
+        }
+        TabStyle::Lift => {
+            // Une surface qui se soulève : ombre douce, dégradé clair en haut, liseré de lumière.
+            if active {
+                pt.add(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(150) }.as_shape(r, 8.0));
+                widgets::rounded_vgradient(pt, r, 8.0, theme::mix(theme::RAISE_2, Color32::WHITE, 0.05), theme::RAISE);
+                widgets::gradient_ring(pt, r, 8.0, 1.0, |p, b| {
+                    let t = ((p.y - b.min.y) / b.height()).clamp(0.0, 1.0);
+                    Color32::from_white_alpha((34.0 * (1.0 - t) + 6.0) as u8)
+                });
+                // Un court trait d'accent au pied, dans la surface.
+                let foot = Rect::from_center_size(pos2(r.center().x, r.max.y - 2.5), vec2(18.0, 2.0));
+                pt.rect_filled(foot.expand2(vec2(2.0, 1.5)), 3.0, theme::ACCENT.gamma_multiply(0.18));
+                pt.rect_filled(foot, 1.0, theme::ACCENT_TEXT);
+            } else if h > 0.0 {
+                pt.rect_filled(r, 8.0, theme::RAISE.gamma_multiply(0.5 * h));
             }
         }
     }
