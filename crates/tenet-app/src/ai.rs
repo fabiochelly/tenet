@@ -321,8 +321,9 @@ fn stream(addr: SocketAddr, prefix: &str, suffix: &str, n_predict: usize, on_pie
             }
         }
         v.get("stop").and_then(|s| s.as_bool()) != Some(true)
-    })?;
-    Some(out)
+    });
+    // Arrêtée par nous (assez de lignes) : ce qui est déjà écrit reste la proposition.
+    (!out.is_empty()).then_some(out)
 }
 
 /// Une demande POST au serveur, réponse en flux d'événements `data: {…}` : chacun est passé à
