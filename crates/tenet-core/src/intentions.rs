@@ -701,12 +701,15 @@ fn php_specific(cx: &Ctx, out: &mut Vec<Intention>) {
             out.push(Intention::new("Remplacer par l'opérateur ??", c.byte_range(), format!("{} ?? {}", arg.trim(), cx.text(alt))));
         }
     }
-    // PHPDoc d'une fonction ou d'une méthode.
+    // PHPDoc d'une fonction ou d'une méthode. Un bloc qui ne contient que des consignes aux
+    // outils (@noinspection, @phpstan-ignore…) ne compte pas : il est repris dans le nouveau.
     if let Some(f) = cx.find(|n| matches!(n.kind(), "function_definition" | "method_declaration"))
         && f.child_by_field_name("body").is_none_or(|b| cx.pos <= b.start_byte())
-        && f.prev_named_sibling().is_none_or(|p| p.kind() != "comment" || !cx.text(p).starts_with("/**"))
+        && let doc_before = f.prev_named_sibling().filter(|p| p.kind() == "comment" && cx.text(*p).starts_with("/**"))
+        && doc_before.is_none_or(|c| tool_tags_only(cx.text(c)).is_some())
     {
         let indent = cx.indent_at(f.start_byte());
+        let kept: Vec<String> = doc_before.and_then(|c| tool_tags_only(cx.text(c))).unwrap_or_default();
         let mut lines = vec![format!("{indent}/**"), format!("{indent} * ")];
         let params: Vec<Node> = f.child_by_field_name("parameters").map(named_children).unwrap_or_default();
         let mut tags = Vec::new();
@@ -721,6 +724,7 @@ fn php_specific(cx: &Ctx, out: &mut Vec<Intention>) {
         if let Some(rt) = f.child_by_field_name("return_type") {
             tags.push(format!("{indent} * @return {}", cx.text(rt).trim_start_matches(':').trim()));
         }
+        tags.extend(kept.iter().map(|k| format!("{indent} * {k}")));
         if !tags.is_empty() {
             lines.push(format!("{indent} *"));
             lines.extend(tags);
@@ -728,9 +732,23 @@ fn php_specific(cx: &Ctx, out: &mut Vec<Intention>) {
         lines.push(format!("{indent} */"));
         let text = lines.join("\n") + "\n";
         let line_start = cx.src[..f.start_byte()].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        // L'ancien bloc de consignes est remplacé (de sa ligne jusqu'à la fonction).
+        let start = match doc_before {
+            Some(c) => cx.src[..c.start_byte()].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1),
+            None => line_start,
+        };
         let caret = lines[0].len() + 1 + lines[1].len();
-        out.push(Intention { title: "Ajouter un PHPDoc", edits: vec![(line_start..line_start, text)], caret: Some((0, caret)) });
+        out.push(Intention { title: "Ajouter un PHPDoc", edits: vec![(start.min(line_start)..line_start, text)], caret: Some((0, caret)) });
     }
+}
+
+/// Un bloc `/** … */` qui ne contient que des consignes aux outils : ces lignes (sans « * »),
+/// sinon `None` (un vrai PHPDoc).
+fn tool_tags_only(doc: &str) -> Option<Vec<String>> {
+    let body = doc.trim().strip_prefix("/**")?.strip_suffix("*/")?;
+    let lines: Vec<String> = body.lines().map(|l| l.trim().trim_start_matches('*').trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let tool = |l: &String| ["@noinspection", "@phpstan-ignore", "@psalm-suppress", "@phpcs", "@codeCoverageIgnore", "@SuppressWarnings"].iter().any(|t| l.starts_with(t));
+    (!lines.is_empty() && lines.iter().all(tool)).then_some(lines)
 }
 
 // ------------------------------------------------------------------ JavaScript
@@ -850,6 +868,13 @@ mod tests {
             run(p, "<?php\nclass A {\n    public function f|(int $a, $b = 2): string { return ''; }\n}", "Ajouter un PHPDoc").unwrap(),
             "<?php\nclass A {\n    /**\n     * \n     *\n     * @param int $a\n     * @param mixed $b\n     * @return string\n     */\n    public function f(int $a, $b = 2): string { return ''; }\n}"
         );
+        // Un bloc de consignes seules (@noinspection) : repris dans le nouveau PHPDoc.
+        assert_eq!(
+            run(p, "<?php\nclass A {\n    /** @noinspection PhpUnused */\n    public function f|(int $a): int { return 1; }\n}", "Ajouter un PHPDoc").unwrap(),
+            "<?php\nclass A {\n    /**\n     * \n     *\n     * @param int $a\n     * @return int\n     * @noinspection PhpUnused\n     */\n    public function f(int $a): int { return 1; }\n}"
+        );
+        // Un vrai PHPDoc : rien n'est proposé.
+        assert!(run(p, "<?php\nclass A {\n    /** Fait f. */\n    public function f|(int $a): int { return 1; }\n}", "Ajouter un PHPDoc").is_none());
     }
 
     #[test]
