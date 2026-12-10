@@ -15,6 +15,14 @@ fn threshold() -> Option<u64> {
     })
 }
 
+/// Une ligne de mesure, avec l'heure (ms depuis la première mesure) : les étapes d'un Ctrl-clic
+/// ou d'une ouverture se suivent d'une ligne à l'autre.
+pub fn log(line: &str) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let t = START.get_or_init(Instant::now).elapsed().as_millis();
+    eprintln!("[profil +{t} ms] {line}");
+}
+
 pub fn enabled() -> bool {
     threshold().is_some()
 }
@@ -45,7 +53,7 @@ impl Frame {
         let total = self.start.elapsed().as_micros() as u64;
         if threshold().is_some_and(|t| total >= t) {
             let detail: Vec<String> = self.steps.iter().filter(|s| s.1 >= 100).map(|(l, us)| format!("{l} {:.1}", *us as f64 / 1000.0)).collect();
-            eprintln!("[profil] {what} {:.1} ms : {}", total as f64 / 1000.0, detail.join(", "));
+            crate::prof::log(&format!("{what} {:.1} ms : {}", total as f64 / 1000.0, detail.join(", ")));
         }
     }
 }
@@ -64,6 +72,6 @@ pub fn time<T>(label: &str, f: impl FnOnce() -> T) -> T {
     }
     let t = Instant::now();
     let out = f();
-    eprintln!("[profil] {label} : {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+    crate::prof::log(&format!("{label} : {:.2} ms", t.elapsed().as_secs_f64() * 1000.0));
     out
 }
