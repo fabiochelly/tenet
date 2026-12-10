@@ -538,3 +538,21 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         _ => "",
     }
 }
+
+/// La couleur d'un groupe de commandes, dans la palette (Ctrl-Maj-A) : une par menu.
+pub fn tint(cmd: Cmd) -> egui::Color32 {
+    use crate::theme::rgb;
+    let name = MENUS.iter().find(|(_, items)| items.contains(&Some(cmd))).map_or("", |(t, _)| *t);
+    rgb(match name {
+        "Fichier" => 0x7aa2f7,
+        "Édition" => 0x9ece6a,
+        "Sélection" => 0x73daca,
+        "Affichage" => 0xbb9af7,
+        "Aller à" => 0x2ac3de,
+        "Code" | "Refactoriser" => 0xe0af68,
+        "Git" => 0xff9e64,
+        "Déploiement" => 0xf7768e,
+        "Outils" => 0x7dcfff,
+        _ => 0x9aa5ce,
+    })
+}
