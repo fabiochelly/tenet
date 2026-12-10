@@ -59,7 +59,7 @@ pub struct Settings {
     /// Look des onglets : « pill » (boutons), « neon » (ligne néon bleue sous l'actif),
     /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté),
     /// « spotlight » (lumière montante), « hud » (coins néon), « glass » (verre : reflet, arêtes
-    /// de lumière), « minimal » (texte seul, barre dégradée sous le nom), « beam » (faisceau
+    /// de lumière), « minimal » (texte seul, mini trait sous le nom), « beam » (faisceau
     /// lumineux au sommet), « prism » (contour dégradé cyan-violet-rose), « lift » (surface
     /// soulevée, trait d'accent au pied). Survoler une valeur au-dessus de settings.json montre un aperçu.
     pub tab_style: String,
