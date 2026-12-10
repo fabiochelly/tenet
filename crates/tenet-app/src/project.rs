@@ -30,7 +30,8 @@ pub struct SymbolRef {
 
 #[derive(Default)]
 pub struct ProjectIndex {
-    pub files: HashMap<PathBuf, FileIndex>,
+    /// Partagés d'une version de l'index à la suivante : réindexer un fichier n'en copie aucun.
+    pub files: HashMap<PathBuf, Arc<FileIndex>>,
     pub symbols: Vec<SymbolRef>,
     /// Noms distincts, triés, pour la complétion.
     pub names: Arc<Vec<String>>,
@@ -215,6 +216,8 @@ pub struct Indexer {
     pub busy: Arc<Mutex<bool>>,
     /// L'interface à réveiller à la fin (absente tant que la fenêtre n'existe pas).
     wake: Arc<Mutex<Option<egui::Context>>>,
+    /// Fichiers enregistrés à réindexer : le fil qui s'en charge (créé à la première demande).
+    updates: Mutex<Option<std::sync::mpsc::Sender<(PathBuf, PathBuf)>>>,
 }
 
 impl Indexer {
@@ -305,7 +308,7 @@ impl Indexer {
                 let mut index = ProjectIndex { vendor, ..Default::default() };
                 for (rel, stamp, idx) in reused.into_iter().chain(results.into_inner().unwrap()) {
                     index.stamps.insert(rel.clone(), stamp);
-                    index.files.insert(rel, idx);
+                    index.files.insert(rel, Arc::new(idx));
                 }
                 index.rebuild();
                 index.ms = started.elapsed().as_millis() as u64;
@@ -352,14 +355,17 @@ pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
         }
     });
     let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
-    let mut index = ProjectIndex { files: results.into_inner().unwrap().into_iter().collect(), vendor, ..Default::default() };
+    let mut index = ProjectIndex { files: results.into_inner().unwrap().into_iter().map(|(p, i)| (p, Arc::new(i))).collect(), vendor, ..Default::default() };
     index.rebuild();
     index.ms = started.elapsed().as_millis() as u64;
     index
 }
 
 impl Indexer {
-    /// Réindexe un fichier enregistré.
+    /// Réindexe un fichier enregistré, sur un fil à part : l'analyse du fichier et la
+    /// reconstruction des tables (des dizaines de ms sur un gros projet) ne bloquent plus
+    /// l'interface. Les demandes rapprochées (remplacer dans le projet, refactorisation) sont
+    /// regroupées en une seule reconstruction ; l'interface est réveillée à la fin.
     pub fn update_file(&self, root: &Path, path: &Path) {
         let Ok(rel) = path.strip_prefix(root) else {
             return;
@@ -367,26 +373,70 @@ impl Indexer {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return;
         };
-        if !INDEXED.contains(&ext) {
+        if !INDEXED.contains(&ext) || self.current().is_none() {
             return;
         }
-        let Some(current) = self.current() else {
+        let job = (root.to_path_buf(), rel.to_path_buf());
+        let mut tx = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = tx.as_ref()
+            && t.send(job.clone()).is_ok()
+        {
             return;
-        };
-        let Some((stamp, idx)) = index_file(path) else { return };
-        let defines_changed = current.files.get(rel).map(|f| f.defines.len()) != Some(idx.defines.len()) || !idx.defines.is_empty();
-        let mut next = ProjectIndex { files: current.files.clone(), stamps: current.stamps.clone(), ms: current.ms, vendor: current.vendor.clone(), ..Default::default() };
-        next.files.insert(rel.to_path_buf(), idx);
-        next.stamps.insert(rel.to_path_buf(), stamp);
-        next.rebuild();
-        if defines_changed {
-            write_phpstan_bootstrap(root, &next);
         }
-        let next = Arc::new(next);
-        *self.index.lock().unwrap() = Some(next.clone());
-        if let Some(f) = cache_file(root) {
-            save_cache_later(f, next);
+        let (sender, rx) = std::sync::mpsc::channel::<(PathBuf, PathBuf)>();
+        let (slot, wake) = (self.index.clone(), self.wake.clone());
+        let spawned = std::thread::Builder::new().name("tenet-index-update".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                // Tout ce qui attend déjà : une seule reconstruction.
+                let mut jobs = vec![first];
+                jobs.extend(rx.try_iter());
+                crate::prof::time("index : fichiers enregistrés réindexés", || apply_updates(&slot, jobs));
+                let ctx = wake.lock().unwrap().clone();
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            }
+        });
+        if spawned.is_ok() && sender.send(job).is_ok() {
+            *tx = Some(sender);
         }
+    }
+}
+
+/// Les fichiers enregistrés, réanalysés, remplacent les leurs dans une nouvelle version de
+/// l'index (les autres analyses sont partagées, pas copiées).
+fn apply_updates(slot: &Mutex<Option<Arc<ProjectIndex>>>, jobs: Vec<(PathBuf, PathBuf)>) {
+    let Some(current) = slot.lock().unwrap().clone() else { return };
+    let Some(root) = jobs.first().map(|j| j.0.clone()) else { return };
+    let mut next = ProjectIndex { files: current.files.clone(), stamps: current.stamps.clone(), ms: current.ms, vendor: current.vendor.clone(), ..Default::default() };
+    let mut defines_changed = false;
+    let mut seen = std::collections::HashSet::new();
+    for (r, rel) in jobs {
+        // Un autre projet entre-temps, ou le même fichier deux fois.
+        if r != root || !seen.insert(rel.clone()) {
+            continue;
+        }
+        let Some((stamp, idx)) = index_file(&root.join(&rel)) else { continue };
+        defines_changed |= current.files.get(&rel).map(|f| f.defines.len()) != Some(idx.defines.len()) || !idx.defines.is_empty();
+        next.files.insert(rel.clone(), Arc::new(idx));
+        next.stamps.insert(rel, stamp);
+    }
+    next.rebuild();
+    if defines_changed {
+        write_phpstan_bootstrap(&root, &next);
+    }
+    let next = Arc::new(next);
+    {
+        let mut s = slot.lock().unwrap();
+        // L'index a été remplacé pendant ce temps (projet réindexé ou changé) : ne rien écraser.
+        if !s.as_ref().is_some_and(|c| Arc::ptr_eq(c, &current)) {
+            return;
+        }
+        *s = Some(next.clone());
+    }
+    drop(current);
+    if let Some(f) = cache_file(&root) {
+        save_cache_later(f, next);
     }
 }
 
@@ -397,7 +447,7 @@ fn cache_file(root: &Path) -> Option<PathBuf> {
 }
 
 fn save_cache(file: &Path, index: &ProjectIndex) {
-    let entries = index.files.iter().filter_map(|(p, f)| Some((p.as_path(), *index.stamps.get(p)?, f)));
+    let entries = index.files.iter().filter_map(|(p, f)| Some((p.as_path(), *index.stamps.get(p)?, &**f)));
     if let Err(e) = index_cache::save(file, &index_cache::Key::current(), entries) {
         crate::prof::startup(&format!("index : cache non écrit ({e})"));
     }
