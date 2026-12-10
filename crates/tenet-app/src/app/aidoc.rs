@@ -137,6 +137,10 @@ impl App {
             }
         };
         let path = doc.path.clone();
+        let (icon, who) = crate::textai::writer(crate::textai::Use::Doc);
+        if let Some(tab) = self.editor() {
+            tab.view.writing = Some((caret_line, icon, tr!("{} rédige…", who)));
+        }
         self.doc_fill = Some(DocFill { job, path, header, near: header_line });
         self.message = Some((tr!("Rédaction du PHPDoc par {}…", crate::textai::writer(crate::textai::Use::Doc).1), false));
     }
@@ -148,6 +152,11 @@ impl App {
             return;
         }
         let Some(f) = self.doc_fill.take() else { return };
+        for t in &mut self.tabs {
+            if let Tab::Editor(t) = t {
+                t.view.writing = None;
+            }
+        }
         let (text, error) = f.job.shared.lock().map(|s| (s.text.clone(), s.error.clone())).unwrap_or_default();
         let parsed = if error.is_none() { parse(&text) } else { None };
         let Some(d) = parsed else {

@@ -385,6 +385,8 @@ pub struct EditorView {
     pub typed_version: Option<u64>,
     /// Échap pressé : la demande d'autocomplétion en cours ou prévue est abandonnée.
     pub ai_stop: bool,
+    /// Une IA rédige pour cette ligne (PHPDoc…) : son logo et « Claude rédige… » au bout.
+    pub writing: Option<(usize, crate::icons::Icon, String)>,
     /// Occurrences de la recherche en cours (positions en caractères, triées).
     pub find_matches: Arc<Vec<Range<usize>>>,
     /// Remplacement en vue : l'occurrence visée et son nouveau texte, montré dessous.
@@ -507,6 +509,7 @@ impl Default for EditorView {
             want_focus: true,
             typed_version: None,
             ai_stop: false,
+            writing: None,
             find_matches: Arc::new(Vec::new()),
             replace_preview: None,
             diag_card_shown: false,
@@ -1902,6 +1905,16 @@ impl EditorView {
                 if resp.clicked() {
                     self.usages_click = Some(doc.line_start(line) + col);
                 }
+            }
+            // Une IA rédige pour cette ligne : son logo et son nom, au bout du texte.
+            if let Some((_, icon, label)) = self.writing.as_ref().filter(|w| w.0 == line) {
+                let s = (m.line_h * 0.62).round();
+                let g = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), FontId::proportional(m.font.size * 0.78), theme::ACCENT_TEXT));
+                let x = origin.x + laid.galley.size().x + m.char_w * 2.0;
+                let chip = Rect::from_min_size(pos2(x, y + (m.line_h - s - 6.0) / 2.0), vec2(s + g.size().x + 18.0, s + 6.0));
+                text_painter.rect(chip, CornerRadius::same(6), crate::widgets::alpha(theme::ACCENT, 0.14), Stroke::new(1.0, crate::widgets::alpha(theme::ACCENT_TEXT, 0.35)), StrokeKind::Inside);
+                crate::icons::paint_color(&text_painter, *icon, Rect::from_min_size(pos2(chip.left() + 5.0, chip.top() + 3.0), vec2(s, s)));
+                text_painter.galley(pos2(chip.left() + s + 10.0, chip.center().y - g.size().y / 2.0), g, theme::ACCENT_TEXT);
             }
             // Lignes suivantes de la proposition : insérées sous la ligne du curseur.
             if let Some((_, gcol, _)) = ghost.filter(|g| g.0 == line) {
