@@ -339,6 +339,18 @@ pub fn gradient_bar(painter: &egui::Painter, r: egui::Rect, stops: &[Color32]) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Un dégradé vertical, de `top` en haut à `bottom` en bas.
+pub fn gradient_vbar(painter: &egui::Painter, r: egui::Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(r.left_top(), top);
+    mesh.colored_vertex(r.right_top(), top);
+    mesh.colored_vertex(r.left_bottom(), bottom);
+    mesh.colored_vertex(r.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// La flèche des listes déroulantes : un chevron, jamais le triangle plein d'egui.
 pub fn combo_chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
     crate::icons::paint(ui.painter(), crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)), visuals.fg_stroke.color);

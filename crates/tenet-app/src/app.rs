@@ -4957,6 +4957,8 @@ impl App {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = match style {
                     TabStyle::Chrome => 0.0,
+                    TabStyle::Folder => -4.0,
+                    TabStyle::Card | TabStyle::Capsule => 5.0,
                     TabStyle::Segmented => 2.0,
                     TabStyle::Minimal => 4.0,
                     _ => 3.0,
@@ -4966,6 +4968,7 @@ impl App {
                 let track = ui.painter().add(egui::Shape::Noop);
                 let mut span: Option<Rect> = None;
                 let mut prev_active = true;
+                let mut active_rect: Option<Rect> = None;
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let active = i == self.active;
                     let dirty = match tab {
@@ -5007,7 +5010,7 @@ impl App {
                     let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click());
                     let r = match style {
                         // Du haut de la barre jusqu'à l'éditeur : l'onglet actif s'y fond.
-                        TabStyle::Chrome => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
+                        TabStyle::Chrome | TabStyle::Folder => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
                         _ => Rect::from_min_size(pos2(r.min.x, cy - tab_h / 2.0), r.size()),
                     };
                     span = Some(span.map_or(r, |s| s.union(r)));
@@ -5015,6 +5018,9 @@ impl App {
                     let h = widgets::ease(ctx, resp.id, resp.hovered() && !active);
                     let pt = ui.painter();
                     paint_tab(pt, style, r, bar, active, h, prev_active);
+                    if active {
+                        active_rect = Some(r);
+                    }
                     prev_active = active;
                     let mut x = r.min.x + 10.0;
                     icons::paint(pt, icon, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT });
@@ -5078,6 +5084,23 @@ impl App {
                         Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                     });
+                }
+                // Onglet dessiné : une ligne de base de part et d'autre de l'onglet actif, qui
+                // s'ouvre seulement sous lui.
+                if matches!(style, TabStyle::Chrome | TabStyle::Folder) {
+                    let y = bar.bottom() - 0.5;
+                    let line = Stroke::new(1.0, theme::BORDER_STRONG);
+                    let (left, right) = (ui.clip_rect().left(), ui.clip_rect().right().max(span.map_or(0.0, |s| s.right())));
+                    match active_rect {
+                        Some(a) => {
+                            let inset = if style == TabStyle::Folder { 0.0 } else { 0.5 };
+                            ui.painter().hline(left..=(a.left() + inset), y, line);
+                            ui.painter().hline((a.right() - inset)..=right, y, line);
+                        }
+                        None => {
+                            ui.painter().hline(left..=right, y, line);
+                        }
+                    }
                 }
                 if style == TabStyle::Segmented
                     && let Some(s) = span
@@ -8010,7 +8033,13 @@ enum TabStyle {
     Underline,
     Neon,
     Chrome,
+    Folder,
     Segmented,
+    Capsule,
+    Card,
+    Spotlight,
+    Aurora,
+    Hud,
     Glass,
     Minimal,
 }
@@ -8021,6 +8050,12 @@ impl TabStyle {
             "underline" => Self::Underline,
             "neon" => Self::Neon,
             "chrome" => Self::Chrome,
+            "folder" => Self::Folder,
+            "capsule" => Self::Capsule,
+            "card" => Self::Card,
+            "spotlight" => Self::Spotlight,
+            "aurora" => Self::Aurora,
+            "hud" => Self::Hud,
             "segmented" => Self::Segmented,
             "glass" => Self::Glass,
             "minimal" => Self::Minimal,
@@ -8081,6 +8116,74 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 if !prev_active && h == 0.0 {
                     let x = r.min.x.round() + 0.5;
                     pt.vline(x, (r.center().y - 7.0)..=(r.center().y + 7.0), Stroke::new(1.0, theme::BORDER_STRONG));
+                }
+            }
+        }
+        TabStyle::Folder => {
+            // Onglet trapèze, comme un intercalaire ; l'actif se fond dans l'éditeur.
+            let slant = 9.0;
+            let pts = vec![pos2(r.min.x, r.max.y + 1.0), pos2(r.min.x + slant, r.min.y), pos2(r.max.x - slant, r.min.y), pos2(r.max.x, r.max.y + 1.0)];
+            if active {
+                pt.add(egui::Shape::convex_polygon(pts.clone(), theme::EDITOR_BG, Stroke::NONE));
+                pt.add(egui::Shape::line(pts, Stroke::new(1.0, theme::BORDER_STRONG)));
+                widgets::gradient_bar(pt, Rect::from_min_max(pos2(r.min.x + slant + 1.0, r.min.y), pos2(r.max.x - slant - 1.0, r.min.y + 2.0)), &[theme::NEON, theme::ACCENT_TEXT, PINK]);
+            } else {
+                let fill = theme::mix(theme::BG, theme::RAISE, 0.6 * h);
+                pt.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                pt.add(egui::Shape::line(pts, Stroke::new(1.0, theme::BORDER)));
+            }
+        }
+        TabStyle::Capsule => {
+            let round = r.height() / 2.0;
+            if active {
+                pt.add(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: theme::ACCENT.gamma_multiply(0.35) }.as_shape(r, round));
+                pt.rect(r, round, theme::ACCENT_FILL, Stroke::new(1.0, theme::ACCENT_TEXT.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                pt.hline((r.min.x + round)..=(r.max.x - round), r.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(40)));
+            } else {
+                pt.rect(r, round, theme::RAISE.gamma_multiply(0.35 + 0.65 * h), Stroke::new(1.0, theme::BORDER.gamma_multiply(0.6 + 0.4 * h)), egui::StrokeKind::Inside);
+            }
+        }
+        TabStyle::Card => {
+            // Toutes en cartes ; l'actif plus haut, avec un liseré dégradé en tête.
+            let shadow = egui::epaint::Shadow { offset: [0, if active { 3 } else { 1 }], blur: if active { 10 } else { 4 }, spread: 0, color: Color32::from_black_alpha(if active { 140 } else { 70 }) };
+            pt.add(shadow.as_shape(r, 8.0));
+            let fill = if active { theme::RAISE_2 } else { theme::mix(theme::RAISE, theme::RAISE_2, 0.5 * h) };
+            pt.rect(r, 8.0, fill, Stroke::new(1.0, Color32::from_white_alpha(if active { 16 } else { 8 })), egui::StrokeKind::Inside);
+            if active {
+                widgets::gradient_bar(pt, Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y), pos2(r.max.x - 8.0, r.min.y + 2.0)), &[theme::NEON, theme::ACCENT_TEXT, PINK]);
+            }
+        }
+        TabStyle::Spotlight => {
+            // Une lumière d'accent qui monte du bas de l'onglet, et un trait qui s'estompe aux bouts.
+            let a = if active { 1.0 } else { 0.4 * h };
+            if a > 0.0 {
+                widgets::gradient_vbar(pt, r.with_min_y(r.min.y + 2.0).with_max_y(bar.bottom()), Color32::TRANSPARENT, theme::ACCENT.gamma_multiply(0.32 * a));
+                let line = Rect::from_min_max(pos2(r.min.x, bar.bottom() - 1.5), pos2(r.max.x, bar.bottom()));
+                widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::ACCENT_TEXT.gamma_multiply(a), theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), Color32::TRANSPARENT]);
+            }
+        }
+        TabStyle::Aurora => {
+            // Une aurore : bande dégradée cyan, violet, rose, plus vive en bas.
+            let a = if active { 1.0 } else { 0.35 * h };
+            if a > 0.0 {
+                let body = r.shrink2(vec2(1.0, 2.0));
+                widgets::gradient_bar(pt, body, &[theme::NEON.gamma_multiply(0.13 * a), theme::ACCENT.gamma_multiply(0.2 * a), PINK.gamma_multiply(0.15 * a)]);
+                widgets::gradient_bar(pt, Rect::from_min_max(pos2(body.min.x, body.max.y - 2.0), body.max), &[theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), PINK.gamma_multiply(a)]);
+            }
+        }
+        TabStyle::Hud => {
+            // Interface de pilotage : coins en équerre néon autour de l'actif.
+            let a = if active { 1.0 } else { 0.45 * h };
+            if a > 0.0 {
+                let b = r.shrink(1.0);
+                if active {
+                    pt.rect_filled(b, 2.0, theme::NEON.gamma_multiply(0.07));
+                }
+                let c = Stroke::new(1.5, theme::NEON.gamma_multiply(a));
+                let k = 7.0;
+                for (p, dx, dy) in [(b.left_top(), 1.0, 1.0), (b.right_top(), -1.0, 1.0), (b.left_bottom(), 1.0, -1.0), (b.right_bottom(), -1.0, -1.0)] {
+                    pt.line_segment([p, p + vec2(k * dx, 0.0)], c);
+                    pt.line_segment([p, p + vec2(0.0, k * dy)], c);
                 }
             }
         }
