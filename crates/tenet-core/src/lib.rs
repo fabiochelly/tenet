@@ -10,6 +10,7 @@ pub mod history;
 pub mod http;
 pub mod ignore_rules;
 pub mod index;
+pub mod index_cache;
 pub mod language;
 pub mod locals;
 pub mod outline;

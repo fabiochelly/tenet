@@ -21,7 +21,7 @@ use tree_sitter::Node;
 
 // ---------------------------------------------------------------- déclarations
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FnInfo {
     pub name: String,
     /// Arguments obligatoires.
@@ -34,7 +34,7 @@ pub struct FnInfo {
     pub line: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Vis {
     #[default]
     Public,
@@ -42,7 +42,7 @@ pub enum Vis {
     Private,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MethodInfo {
     pub f: FnInfo,
     pub is_static: bool,
@@ -50,7 +50,7 @@ pub struct MethodInfo {
     pub vis: Vis,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClassKind {
     #[default]
     Class,
@@ -59,7 +59,7 @@ pub enum ClassKind {
     Enum,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClassInfo {
     pub name: String,
     pub kind: ClassKind,
@@ -77,7 +77,7 @@ pub struct ClassInfo {
 }
 
 /// Ce qu'un fichier PHP déclare.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Decls {
     pub classes: Vec<ClassInfo>,
     pub functions: Vec<FnInfo>,

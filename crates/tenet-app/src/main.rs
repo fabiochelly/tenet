@@ -109,10 +109,13 @@ fn main() -> eframe::Result {
     prof::startup("préparation anticipée lancée");
     let title = format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let app_id = std::env::var("TENET_APP_ID").unwrap_or_else(|_| "tenet".into());
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]).with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).unwrap_or_default())),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]);
+    // Sous Wayland, l'icône de la fenêtre est ignorée (elle vient du fichier .desktop, par
+    // l'app_id) : inutile de décoder le PNG. X11, Windows et macOS la gardent.
+    if !wayland() {
+        viewport = viewport.with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).unwrap_or_default()));
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     prof::startup("avant run_native");
     eframe::run_native(
         "tenet",
@@ -133,4 +136,10 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// La fenêtre sera-t-elle une fenêtre Wayland ? Même choix que winit : Wayland dès que
+/// WAYLAND_DISPLAY ou WAYLAND_SOCKET est défini (non vide), sinon X11.
+fn wayland() -> bool {
+    cfg!(all(unix, not(target_os = "macos"))) && ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
 }
