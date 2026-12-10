@@ -113,7 +113,12 @@ fn main() {
             let Some(cut_tree) = parser.parse(&cut, Some(&old)) else { continue };
             let t0 = Instant::now();
             let res = phptypes::complete_with(&cut, start, &project, Some(&cut_tree));
-            times.push(t0.elapsed().as_micros());
+            let us = t0.elapsed().as_micros();
+            times.push(us);
+            if us > 200_000 {
+                let line = text[..start].matches('\n').count() + 1;
+                eprintln!("LENT {us} µs {}:{line} {recv}->{name}", paths[pi].display());
+            }
             let s = if scoped {
                 &mut stat
             } else if recv == "$this" {

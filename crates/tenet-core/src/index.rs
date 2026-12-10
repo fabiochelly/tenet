@@ -47,6 +47,8 @@ pub struct FileIndex {
     /// Références à des noms (appels, `->x`, `::x`, `new X`), en minuscules, avec leur nombre :
     /// les compteurs d'usages au-dessus des méthodes.
     pub refs: Vec<(Box<str>, u32)>,
+    /// PHP : classes avec membres et types, pour l'inférence (complétion après `->`).
+    pub phpt: crate::phptypes::FileTypes,
 }
 
 pub fn index_text(lang: Language, text: &str) -> FileIndex {
@@ -73,17 +75,19 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
     }
     let mut defines = Vec::new();
     let mut php = crate::phpcheck::Decls::default();
+    let mut phpt = crate::phptypes::FileTypes::default();
     if lang == Language::Php
         && let Some(tree) = syntax.tree()
     {
         collect_defines(tree.root_node(), text.as_bytes(), &mut defines);
         php = crate::phpcheck::declarations(tree.root_node(), text.as_bytes());
+        phpt = crate::phptypes::extract(tree.root_node(), text.as_bytes());
         for d in &defines {
             symbols.push(Symbol { name: d.name.clone(), kind: SymbolKind::Constant, line: d.line, container: None });
         }
     }
     let sigs = crate::signature::signatures(&syntax, &rope, lang);
-    FileIndex { symbols, defines, sigs, php, refs: references(text) }
+    FileIndex { symbols, defines, sigs, php, refs: references(text), phpt }
 }
 
 /// Les noms référencés dans un texte : suivis de `(`, ou précédés de `->`, `?->`, `::`, `.`
