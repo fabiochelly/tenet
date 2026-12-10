@@ -812,6 +812,8 @@ pub struct App {
     settings_checked: u64,
     /// Version de keymap.json déjà vérifiée.
     keymap_checked: u64,
+    /// keymap.json : lignes changées (ligne, id), pour cette version du texte.
+    keymap_marks: (u64, Vec<(usize, &'static str)>),
     /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q).
     hover_pending: bool,
     /// Diagnostics des outils, par fichier puis par outil.
@@ -947,6 +949,7 @@ impl App {
             http: Default::default(),
             settings_checked: u64::MAX,
             keymap_checked: u64::MAX,
+            keymap_marks: (u64::MAX, Vec::new()),
             hover_pending: false,
             tool_diags: HashMap::new(),
             raw_diags: HashMap::new(),
@@ -1296,6 +1299,7 @@ impl App {
     fn reload_settings(&mut self, ctx: &egui::Context) {
         let (s, err) = Settings::load();
         let font_changed = s.code_font != self.settings.code_font;
+        let lang_changed = s.language != self.settings.language;
         crate::i18n::set(&s.language);
         self.base_code_size = s.code_font_size;
         if s.lsp != self.settings.lsp {
@@ -1304,6 +1308,10 @@ impl App {
         let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
         let linters_changed = s.linters != self.settings.linters;
         self.settings = s;
+        // keymap.json : libellés et raccourcis écrits dans la nouvelle langue.
+        if lang_changed {
+            self.refresh_keymap_file(false);
+        }
         if disabled_changed {
             self.refilter_all();
         }
@@ -1330,6 +1338,7 @@ impl App {
         match serde_json::from_str::<Settings>(text) {
             Ok(s) => {
                 let font_changed = s.code_font != self.settings.code_font;
+                let lang_changed = s.language != self.settings.language;
                 let size_changed = s.code_font_size != self.base_code_size || s.ui_font_size != self.settings.ui_font_size;
                 crate::i18n::set(&s.language);
                 self.base_code_size = s.code_font_size;
@@ -1339,6 +1348,9 @@ impl App {
                 let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
                 let linters_changed = s.linters != self.settings.linters;
                 self.settings = s;
+                if lang_changed {
+                    self.refresh_keymap_file(false);
+                }
                 if disabled_changed {
                     self.refilter_all();
                 }
@@ -2505,10 +2517,7 @@ impl App {
                     self.open(ctx, &p, None);
                 }
             }
-            Cmd::Keymap => match crate::keymap::ensure_file() {
-                Some(p) => self.open(ctx, &p, None),
-                None => self.message = Some((t("Impossible de créer keymap.json").into(), true)),
-            },
+            Cmd::Keymap => self.open_keymap(ctx),
             // Occurrence suivante / précédente de la recherche (la grille d'un onglet de données
             // garde F3 : la commande n'y est pas transmise).
             Cmd::FindNext => self.find_step(true),
@@ -7740,8 +7749,11 @@ impl eframe::App for App {
                 }
                 _ => (Vec::new(), Vec::new()),
             };
+            // keymap.json : ↺ devant les lignes changées.
+            let revert_lines = self.keymap_marks();
             let opts = ViewOptions {
                 tests: &test_states,
+                revert_lines: &revert_lines,
                 blocked,
                 git_changes: &git_changes,
                 separators: self.settings.method_separators,
@@ -7814,6 +7826,16 @@ impl eframe::App for App {
                         && let (Some(path), Some(mark)) = (t.doc.path.clone(), test_marks.iter().find(|m| m.line == line))
                     {
                         self.tests.open_menu(&ctx, path, mark.clone(), at);
+                    }
+                    if let Some(line) = t.view.revert_click.take()
+                        && let Some(&(_, id)) = self.keymap_marks.1.iter().find(|m| m.0 == line)
+                        && let Some(new) = crate::keymap::reverted_line(&t.doc.line_text(line), id)
+                    {
+                        let start = t.doc.line_start(line);
+                        let n = t.doc.line_text(line).trim_end_matches(['\n', '\r']).chars().count();
+                        t.doc.seal_history();
+                        t.doc.apply(vec![(start..start + n, new)], Kind::Other);
+                        t.doc.seal_history();
                     }
                     if let Some(line) = t.view.http_run.take()
                         && let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root)
