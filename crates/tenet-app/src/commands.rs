@@ -261,7 +261,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::DeployDownloadFile, "Récupérer le fichier du serveur", "", None),
     e(Cmd::DeployCompare, "Comparer avec la version du serveur", "", None),
     e(Cmd::SqlDatabase, "Base SQL du projet (validation des requêtes)…", "", None),
-    e(Cmd::Settings, "Réglages (settings.json)", "Ctrl-Alt-S", Some((CA, Key::S))),
+    e(Cmd::Settings, "Réglages (settings.json)", "F1", Some((Modifiers::NONE, Key::F1))),
     e(Cmd::PhpstanBootstrap, "Constantes déclarées pour PHPStan", "", None),
     // Traité par l'éditeur (fichiers .http seulement) : Ctrl-Entrée reste libre ailleurs.
     e(Cmd::HttpRun, "Exécuter la requête HTTP", "Ctrl-Entrée", None),
