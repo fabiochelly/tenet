@@ -3,8 +3,8 @@
 //! réglages), chaque projet en utilisant un ou plusieurs. Les envois se font à la demande :
 //! fichier, dossier ou fichiers non commités ; jamais automatiquement.
 //!
-//! Le transfert passe par russh (comme les tunnels de biodb) : une session gardée ouverte par
-//! déploiement, dans un fil à part ; les mots de passe sont scellés par le trousseau de biodb.
+//! Le transfert passe par russh (comme les tunnels du module base de données) : une session gardée ouverte par
+//! déploiement, dans un fil à part ; les mots de passe sont scellés par le trousseau du module base de données.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-use biodb_core::config::{Sealed, Ssh, SshAuth};
+use tenet_db::config::{Sealed, Ssh, SshAuth};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::tr;
@@ -39,7 +39,7 @@ pub struct Deployment {
 impl Deployment {
     pub fn new(name: &str) -> Self {
         Self {
-            id: biodb_core::config::new_id(),
+            id: tenet_db::config::new_id(),
             name: name.to_string(),
             ssh: Ssh { host: String::new(), port: 22, user: String::new(), auth: SshAuth::Agent, label: String::new() },
             mappings: Vec::new(),
@@ -140,10 +140,10 @@ pub struct SshHost {
 /// Les hôtes de ~/.ssh/config (et des fichiers qu'il inclut), puis les connexions SSH
 /// d'IntelliJ qui n'y sont pas.
 pub fn system_hosts() -> Vec<SshHost> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::platform::home().unwrap_or_default();
     let mut out = Vec::new();
     parse_ssh_config(&home.join(".ssh/config"), &home, &mut out, 0);
-    for (ssh, _) in biodb_core::intellij::ssh_connections() {
+    for (ssh, _) in tenet_db::intellij::ssh_connections() {
         if !out.iter().any(|h| h.ssh.host == ssh.host && h.ssh.user == ssh.user && h.ssh.port == ssh.port) {
             let alias = if ssh.label.is_empty() { ssh.host.clone() } else { ssh.label.clone() };
             out.push(SshHost { alias: format!("{alias} (IntelliJ)"), ssh });
@@ -221,15 +221,15 @@ pub struct Imported {
     pub incomplete: Vec<String>,
 }
 
-/// Le trousseau de biodb (ouvert une fois).
-fn vault() -> Result<Arc<biodb_core::vault::Vault>, String> {
-    static VAULT: std::sync::Mutex<Option<Arc<biodb_core::vault::Vault>>> = std::sync::Mutex::new(None);
+/// Le trousseau du module base de données (ouvert une fois).
+fn vault() -> Result<Arc<tenet_db::vault::Vault>, String> {
+    static VAULT: std::sync::Mutex<Option<Arc<tenet_db::vault::Vault>>> = std::sync::Mutex::new(None);
     let mut slot = VAULT.lock().map_err(|_| "trousseau indisponible")?;
     if let Some(v) = slot.as_ref() {
         return Ok(v.clone());
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let v = Arc::new(rt.block_on(biodb_core::vault::Vault::open())?);
+    let v = Arc::new(rt.block_on(tenet_db::vault::Vault::open())?);
     *slot = Some(v.clone());
     Ok(v)
 }
@@ -242,15 +242,15 @@ pub fn seal(plain: &str) -> Result<Sealed, String> {
 /// Importe les déploiements SFTP d'IntelliJ (projets sous ~/Work, ~/IdeaProjects…, plus
 /// `project`), avec leurs mots de passe du trousseau ; chacun est rattaché à son projet.
 pub fn import_intellij(config: &mut Config, project: &Path) -> Result<Imported, String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::platform::home().unwrap_or_default();
     let roots: Vec<PathBuf> = ["Work", "IdeaProjects", "PhpstormProjects", "Projects", "dev", "src"].iter().map(|d| home.join(d)).filter(|d| d.is_dir()).collect();
-    let found = biodb_core::intellij::discover_deployments(&roots, &[project.to_path_buf()]);
+    let found = tenet_db::intellij::discover_deployments(&roots, &[project.to_path_buf()]);
     let services: Vec<String> = found.iter().filter_map(|f| f.ssh_secret.clone()).collect();
     let passwords = if services.is_empty() {
         HashMap::new()
     } else {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        rt.block_on(biodb_core::intellij::ssh_passwords(&services))
+        rt.block_on(tenet_db::intellij::ssh_passwords(&services))
     };
     let mut report = Imported::default();
     for f in found {
@@ -380,7 +380,7 @@ impl Worker {
 struct Session {
     /// La fiche qui a ouvert la session : une fiche modifiée en rouvre une.
     deploy: Deployment,
-    _ssh: russh::client::Handle<biodb_core::ssh::Client>,
+    _ssh: russh::client::Handle<tenet_db::ssh::Client>,
     sftp: russh_sftp::client::SftpSession,
     /// Dossiers distants déjà vus ou créés.
     dirs: HashSet<String>,
@@ -394,14 +394,14 @@ async fn open(d: &Deployment) -> Result<Session, String> {
         }
     };
     let secrets = match &d.ssh.auth {
-        SshAuth::Password { password } => biodb_core::ssh::SshSecrets { password: unseal(password)?, passphrase: None },
-        SshAuth::Key { passphrase, .. } => biodb_core::ssh::SshSecrets { password: None, passphrase: unseal(passphrase)? },
-        SshAuth::Agent => biodb_core::ssh::SshSecrets::default(),
+        SshAuth::Password { password } => tenet_db::ssh::SshSecrets { password: unseal(password)?, passphrase: None },
+        SshAuth::Key { passphrase, .. } => tenet_db::ssh::SshSecrets { password: None, passphrase: unseal(passphrase)? },
+        SshAuth::Agent => tenet_db::ssh::SshSecrets::default(),
     };
     if d.ssh.host.is_empty() {
         return Err(crate::i18n::t("hôte SSH manquant").to_string());
     }
-    let ssh = biodb_core::ssh::connect(&d.ssh, &secrets).await?;
+    let ssh = tenet_db::ssh::connect(&d.ssh, &secrets).await?;
     let channel = ssh.channel_open_session().await.map_err(|e| format!("SSH : {e}"))?;
     channel.request_subsystem(true, "sftp").await.map_err(|e| format!("SFTP : {e}"))?;
     let sftp = russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| format!("SFTP : {e}"))?;

@@ -157,13 +157,14 @@ fn compute(req: &Request) -> Option<Computed> {
             let quote = src[..start].chars().last().filter(|c| *c == '\'' || *c == '"');
             let items = keys
                 .into_iter()
-                .map(|k| {
+                .enumerate()
+                .map(|(i, k)| {
                     // Guillemet fermant et crochet ajoutés s'ils manquent.
                     let tail = match (quote, next) {
                         (Some(q), n) if n != Some(q) => format!("{q}]"),
                         _ => String::new(),
                     };
-                    CompItem { label: k.clone(), insert: format!("{k}{tail}"), detail: crate::i18n::t("clé").to_string(), highlight: Some(Highlight::String), smart: true, ..Default::default() }
+                    CompItem { label: k.clone(), insert: format!("{k}{tail}"), detail: crate::i18n::t("clé").to_string(), highlight: Some(Highlight::String), depth: i as u32, smart: true, ..Default::default() }
                 })
                 .collect();
             return Some((to_char(start), items, true, String::new()));

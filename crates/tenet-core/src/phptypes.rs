@@ -22,7 +22,7 @@ use crate::signature::Param;
 
 // ---------------------------------------------------------------- modèle
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MemberKind {
     Method,
     Property,
@@ -31,7 +31,7 @@ pub enum MemberKind {
     Case,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Member {
     /// Nom tel qu'écrit ; une propriété, sans `$`.
     pub name: String,
@@ -96,7 +96,7 @@ impl Member {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Class {
     pub name: String,
     /// Nom complet, sans `\` initial.
@@ -115,7 +115,7 @@ pub struct Class {
     pub span: (usize, usize),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     pub name: String,
     pub fqn: String,
@@ -125,7 +125,7 @@ pub struct Function {
     pub line: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UseKind {
     Class,
     Function,
@@ -133,7 +133,7 @@ pub enum UseKind {
 }
 
 /// Un `use` du fichier.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Use {
     pub alias: String,
     pub fqn: String,
@@ -141,7 +141,7 @@ pub struct Use {
 }
 
 /// Ce qu'un fichier PHP apprend aux types.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileTypes {
     pub namespace: String,
     pub uses: Vec<Use>,

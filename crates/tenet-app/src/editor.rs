@@ -395,6 +395,8 @@ pub struct EditorView {
     hover: Option<(usize, Instant, bool)>,
     /// Position survolée assez longtemps : l'application cherche sa documentation.
     pub hover_request: Option<usize>,
+    /// Commande choisie dans le menu du clic droit, pour l'application.
+    pub menu_request: Option<crate::commands::Cmd>,
     /// Place occupée par la bulle de documentation (la souris peut y aller sans la fermer).
     doc_rect: Rect,
     /// Pavé tactile : vitesse du geste en cours (points par seconde, lissée), heure du dernier
@@ -443,6 +445,7 @@ impl Default for EditorView {
             param_dismissed: None,
             hover: None,
             hover_request: None,
+            menu_request: None,
             doc_rect: Rect::NOTHING,
             pad_velocity: Vec2::ZERO,
             pad_last: None,
@@ -617,7 +620,7 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         None => to_display(&map, col),
     };
     // Format de chaque colonne affichée (indice dans `formats`), puis atténuation.
-    let mut formats = vec![TextFormat { font_id: m.font.clone(), color: theme::CODE_TEXT, ..Default::default() }];
+    let mut formats = vec![TextFormat { font_id: m.font.clone(), color: theme::code_text(), ..Default::default() }];
     let mut of = vec![0u16; total];
     for &(s, e, hl) in spans {
         let (ds, de) = (to_display(&map, s), end_of(e).min(total));
@@ -747,7 +750,7 @@ pub(crate) fn ghost_segments(lang: tenet_core::Language, before: &str, ghost: &s
             for (i, c) in text.chars().enumerate() {
                 let col = start + i;
                 let hl = line_spans.iter().find(|s| s.0 <= col && col < s.1).map(|s| s.2);
-                let color = hl.map_or(theme::CODE_TEXT, |h| theme::syntax(h).0).gamma_multiply(theme::GHOST);
+                let color = hl.map_or(theme::code_text(), |h| theme::syntax(h).0).gamma_multiply(theme::GHOST);
                 let piece = if c == '\t' { " ".repeat(tenet_core::document::TAB) } else { c.to_string() };
                 match parts.last_mut() {
                     Some((s, cl)) if *cl == color => s.push_str(&piece),
@@ -1067,6 +1070,27 @@ impl EditorView {
         let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
         let response = ui.interact(rect, ui.scope_id().with("editor"), Sense::click_and_drag());
         let id = response.id;
+        // Clic droit : édition, actions et demandes à l'IA locale.
+        if !opts.blocked {
+            response.context_menu(|ui| {
+                use crate::commands::{Cmd, entry};
+                ui.set_min_width(240.0);
+                for c in [Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::ShowIntentions), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)] {
+                    match c {
+                        None => {
+                            ui.separator();
+                        }
+                        Some(c) => {
+                            let e = entry(c);
+                            if ui.add(egui::Button::new(e.label()).shortcut_text(crate::i18n::shortcut(e.shortcut))).clicked() {
+                                self.menu_request = Some(c);
+                                ui.close();
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let text_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.top()), rect.max);
         let gutter = Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom()));
         let fold_zone = Rect::from_min_max(pos2(gutter.right() - m.char_w * 1.8, gutter.top()), gutter.max);
@@ -1314,7 +1338,7 @@ impl EditorView {
                 // Guillemet après `[`, parenthèse, virgule, `/` : l'analyse a peut-être quelque
                 // chose à proposer (clés, arguments nommés, chemins).
                 if let Event::Text(t) = event
-                    && matches!(t.as_str(), "'" | "\"" | "(" | "," | "/" | " ")
+                    && t.ends_with(['\'', '"', '(', ',', '/', ' '])
                     && doc.sels.len() == 1
                 {
                     self.smart_wanted = Some((doc.primary().head, false));
@@ -1776,7 +1800,7 @@ impl EditorView {
                 let r = Rect::from_min_max(pos2(x0 - 1.0, y + 3.5), pos2(x1 + 1.0, y + m.line_h - 3.5));
                 text_painter.rect_filled(r, CornerRadius::same(4), theme::INLAY_BG);
             }
-            text_painter.galley(origin, laid.galley.clone(), theme::CODE_TEXT);
+            text_painter.galley(origin, laid.galley.clone(), theme::code_text());
             for &(col, c) in &laid.emoji {
                 if let Some(tex) = crate::emoji::texture(ui.ctx(), c) {
                     let a = laid.galley.pos_from_cursor(CCursor::new(col));
@@ -1819,7 +1843,7 @@ impl EditorView {
                     }
                     let g = ui.fonts_mut(|f| f.layout_job(job));
                     let gy = y + k as f32 * m.line_h;
-                    text_painter.galley(pos2(text_rect.left() + pad - self.scroll.x, gy + (m.line_h - g.size().y) / 2.0), g, theme::CODE_TEXT);
+                    text_painter.galley(pos2(text_rect.left() + pad - self.scroll.x, gy + (m.line_h - g.size().y) / 2.0), g, theme::code_text());
                 }
             }
             // Variables réaffectées : un trait fin de leur couleur, comme RustRover.
@@ -1827,7 +1851,7 @@ impl EditorView {
                 let uy = (y + m.line_h / 2.0 + m.font.size * 0.62).round() + 0.5;
                 for &(a, b) in &reassigned {
                     let hl = spans.iter().find(|sp| sp.0 <= a && a < sp.1).map(|sp| sp.2);
-                    let color = hl.map_or(theme::CODE_TEXT, |h| theme::syntax(h).0).gamma_multiply(theme::REASSIGNED);
+                    let color = hl.map_or(theme::code_text(), |h| theme::syntax(h).0).gamma_multiply(theme::REASSIGNED);
                     text_painter.hline(x_of(a)..=x_of(b), uy, Stroke::new(1.0, color));
                 }
             }
@@ -2069,7 +2093,7 @@ impl EditorView {
                 let color = match item.highlight {
                     Some(h) => theme::syntax(h).0,
                     None if k == c.selected => theme::TEXT,
-                    None => theme::CODE_TEXT,
+                    None => theme::code_text(),
                 };
                 let lr = cp.text(pos2(ir.left() + 10.0, ir.center().y), egui::Align2::LEFT_CENTER, &item.label, m.font.clone(), color);
                 if item.deprecated {
@@ -2423,7 +2447,10 @@ impl EditorView {
                 list.push(CompItem { label: t.abbr.clone(), insert: t.abbr.clone(), detail: t.desc.clone(), highlight: Some(Highlight::Keyword), depth: 6, template: Some(Box::new(t)), ..Default::default() });
             }
         }
-        list.extend(postfix);
+        // Après `expr.`, les postfixes passent devant (c'est eux qu'on vient chercher).
+        if !postfix.is_empty() {
+            list.splice(0..0, postfix);
+        }
         self.completion = (!list.is_empty()).then(|| Completion { prefix_chars: prefix.chars().count(), items: list, ..Default::default() });
     }
 
@@ -2879,7 +2906,7 @@ impl EditorView {
             Key::Z if ctrl => {
                 doc.undo();
             }
-            Key::D if ctrl => doc.duplicate(),
+            Key::D if ctrl && shift => doc.duplicate(),
             Key::Y if ctrl => doc.delete_lines(),
             Key::Slash | Key::Colon if ctrl => doc.toggle_comment(),
             Key::A if ctrl => doc.select_all(),
@@ -3149,4 +3176,61 @@ fn selection_outline(rects: &[Rect]) -> Vec<egui::Pos2> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use tenet_core::Language;
+
+    fn item(label: &str, depth: u32, freq: u32) -> CompItem {
+        CompItem { label: label.into(), insert: label.into(), depth, freq, smart: true, ..Default::default() }
+    }
+
+    #[test]
+    fn ranking_and_camel_humps() {
+        let items = vec![item("getTotal", 1, 50), item("get_balance", 0, 2), item("getValue", 0, 1), item("send", 0, 9)];
+        let names = |v: Vec<CompItem>| v.into_iter().map(|i| i.label).collect::<Vec<_>>();
+        // Membres du type même d'abord, puis les plus utilisés.
+        assert_eq!(names(rank_items(&items, "get")), vec!["get_balance", "getValue", "getTotal"]);
+        assert_eq!(names(rank_items(&items, "gV")), vec!["getValue"]);
+        assert_eq!(names(rank_items(&items, "gb")), vec!["get_balance"]);
+        assert_eq!(rank_items(&items, "").len(), 4);
+    }
+
+    #[test]
+    fn snippet_fields_with_tab() {
+        let mut doc = Document::new("<?php\n", Language::Php);
+        doc.set_cursor(6, false);
+        let mut view = EditorView::default();
+        let t = tenet_core::templates::defaults("php").into_iter().find(|t| t.abbr == "fore").unwrap();
+        let exp = tenet_core::templates::expand_template(&t, "", "    ", None);
+        view.insert_expansion(&mut doc, 6..6, exp);
+        // Premier champ sélectionné : on tape, Tab passe au suivant.
+        doc.type_text("$rows");
+        let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert!(view.snippet_key(&mut doc, &tab));
+        doc.type_text("$r");
+        let text = doc.rope.to_string();
+        assert!(text.contains("foreach ($rows as $r)"), "{text}");
+        // Jusqu'à la fin : plus de modèle en cours.
+        while view.snippet.is_some() {
+            view.snippet_key(&mut doc, &tab);
+        }
+        assert!(doc.tracked.is_empty());
+    }
+
+    #[test]
+    fn accepting_a_class_adds_its_use() {
+        let src = "<?php\nnamespace App\\Billing;\n\nuse App\\Zeta\\Thing;\n\n$m = new Mai";
+        let mut doc = Document::new(src, Language::Php);
+        doc.set_cursor(doc.rope.len_chars(), false);
+        let mut view = EditorView::default();
+        let it = CompItem { label: "Mailer".into(), insert: "Mailer".into(), import: Some(crate::smart::Import::Php { fqn: "App\\Mail\\Mailer".into() }), smart: true, ..Default::default() };
+        view.accept(&mut doc, it, 3);
+        assert_eq!(doc.rope.to_string(), "<?php\nnamespace App\\Billing;\n\nuse App\\Mail\\Mailer;\nuse App\\Zeta\\Thing;\n\n$m = new Mailer");
+        // Une seule annulation défait tout.
+        doc.undo();
+        assert_eq!(doc.rope.to_string(), src);
+    }
 }

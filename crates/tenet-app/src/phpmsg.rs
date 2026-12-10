@@ -1,6 +1,7 @@
-//! Les messages de PHPStan, réécrits en phrases courtes comme ceux d'IntelliJ : ce qui est en
-//! cause d'abord (la méthode, la variable), puis le problème, les noms et les types en code.
-//! Le message d'origine reste en note sous la phrase, pour qui veut le détail.
+//! Les messages des analyseurs (PHPStan, Mago, ty, ruff), réécrits en phrases courtes comme
+//! ceux d'IntelliJ : ce qui est en cause d'abord (la méthode, la variable), puis le problème et
+//! quoi faire, les noms et les types en code. Le message d'origine reste en note sous la
+//! phrase, pour qui veut le détail.
 
 use crate::i18n::{fill, t};
 use regex::Regex;
@@ -84,15 +85,252 @@ fn arg(s: &str) -> String {
 
 /// La phrase claire pour un message de PHPStan, ou `None` s'il n'a pas de règle.
 pub fn humanize(message: &str) -> Option<String> {
+    rewrite(&rules(), compiled(), message)
+}
+
+fn rewrite(rules: &[(&'static str, &'static str)], res: &[Regex], message: &str) -> Option<String> {
     let message = message.trim();
-    let rules = rules();
-    for (re, (_, template)) in compiled().iter().zip(rules.iter()) {
+    for (re, (_, template)) in res.iter().zip(rules.iter()) {
         if let Some(c) = re.captures(message) {
             let caps: Vec<String> = c.iter().skip(1).map(|m| arg(m.map_or("", |m| m.as_str()))).collect();
             return Some(numbered(template, &caps));
         }
     }
     None
+}
+
+// ---------------------------------------------------------------- Mago (PHP)
+
+fn mago_rules() -> Vec<(&'static str, &'static str)> {
+    vec![
+        // Valeurs peut-être null ou false
+        (r"^Cannot perform array access on possibly `null` value\.$", t("Lecture d'une clé sur une valeur qui peut être null : vérifiez-la avant (if, `??`, isset)")),
+        (r"^Cannot perform array access on possibly `false` value\.$", t("Lecture d'une clé sur une valeur qui peut valoir false (aucun résultat, échec) : vérifiez-la avant")),
+        (r"^Cannot perform array access on `null`\.$", t("Lecture d'une clé sur une valeur toujours null")),
+        (r"^Attempting to call a method on `null`\.$", t("Appel de méthode sur une valeur qui peut être null : vérifiez-la avant (ou `?->`)")),
+        (r"^Attempting to access a property on a possibly `null` value\.$", t("Accès à une propriété d'une valeur qui peut être null : vérifiez-la avant (ou `?->`)")),
+        (r"^Attempting to access a property on an expression that is always `null`\.$", t("Accès à une propriété d'une valeur toujours null")),
+        (r"^Attempting to call method `(\w+)\(?\)?` on type `(.+)`, which can be `(.+)`\.$", t("`{1}()` appelée sur une valeur qui peut être `{3}` (type `{2}`) : vérifiez-la avant")),
+        (r"^Attempting to access a method on type `(.+)`, which can be `(.+)`\.$", t("Appel de méthode sur une valeur qui peut être `{2}` (type `{1}`)")),
+        (r"^Attempting to call method `(\w+)\(?\)?` on a non-object type \(`(.+)`\)\.$", t("`{1}()` appelée sur `{2}`, qui n'est pas un objet")),
+        (r"^Attempting to access property `(\$?\w+)` on type `(.+)`, which can be `(.+)`\.$", t("Accès à `{1}` sur une valeur qui peut être `{3}` (type `{2}`)")),
+        (r"^Attempting to access property `(\$?\w+)` on a non-object type \(`(.+)`\)\.$", t("Accès à `{1}` sur `{2}`, qui n'est pas un objet")),
+        (r"^Argument #(\d+) of (?:function|method|closure) `([^`]+)` is possibly `false`, but parameter type `(.+)` does not accept it\.$", t("`{2}()` : l'argument {1} peut valoir false (échec de la fonction qui l'a produit) alors qu'il faut `{3}`")),
+        (r"^Argument #(\d+) of (?:function|method|closure) `([^`]+)` is possibly `null`, but parameter type `(.+)` does not accept it\.$", t("`{2}()` : l'argument {1} peut être null alors qu'il faut `{3}`")),
+        (r"^Argument #(\d+) of (?:function|method|closure) `([^`]+)` is `(null|false)`, but parameter type `(.+)` does not accept it\.$", t("`{2}()` : l'argument {1} vaut toujours `{3}` alors qu'il faut `{4}`")),
+        (r"^The first argument for `(\w+)` might be `(false|null)`\.$", t("`{1}()` peut recevoir `{2}` (la fonction qui produit la valeur a pu échouer)")),
+        (r"^Expression being iterated \(type `(.+)`\) might be `(false|null)` at runtime\.$", t("foreach sur une valeur qui peut valoir `{2}` : la boucle ne ferait rien (avec un avertissement PHP)")),
+        (r"^Possibly (false|null) (left|right|middle) operand used in string concatenation \(type `(.+)`\)\.$", t("Peut valoir `{1}` dans la concaténation : devient une chaîne vide")),
+        (r"^(Left|Right) operand in arithmetic operation might be `(false|null)` \(type `(.+)`\)\.$", t("Calcul avec une valeur qui peut valoir `{2}` (comptée comme 0)")),
+        (r"^(Left|Right) operand in `(.+)` comparison might be `(false|null)` \(type `(.+)`\)\.$", t("Comparaison `{2}` avec une valeur qui peut valoir `{3}`")),
+        (r"^Possibly using `null` as an array index.*$", t("Clé peut-être null (elle devient '')")),
+        // Clés de tableau
+        (r"^Possibly undefined array key ('[^']*'|`[^`]*`|\d+) accessed on `.+`\.$", t("Clé {} peut-être absente de ce tableau : `?? valeur` ou isset()")),
+        (r"^Possibly undefined array key accessed on `.+`\.$", t("Clé peut-être absente de ce tableau (elle ne l'est pas dans tous les cas) : `?? valeur` ou isset()")),
+        (r"^Undefined list index `(\d+)` accessed on `(.+)`\.$", t("Index {1} absent de cette liste ({2})")),
+        (r"^Cannot apply `unset` to an offset of non-array type `(.+)`\.$", t("unset() d'une clé sur une valeur qui peut être `{}` et non un tableau")),
+        // Types
+        (r"^Invalid return type for function `([^`]+)`: expected `(.+)`, but found `(.+)`\.$", t("`{1}()` doit renvoyer `{2}`, renvoie ici `{3}`")),
+        (r"^Function `([^`]+)` is declared to return `(.+)` but possibly returns 'false' \(inferred as `(.+)`\)\.$", t("`{1}()` doit renvoyer `{2}` mais peut renvoyer false")),
+        (r"^Function `([^`]+)` is declared to return `(.+)` but possibly returns a nullable value \(inferred as `(.+)`\)\.$", t("`{1}()` doit renvoyer `{2}` mais peut renvoyer null")),
+        (r"^Invalid argument type for argument #(\d+) of `([^`]+)`: expected `(.+)`, but found `(.+)`\.$", t("`{2}()` : l'argument {1} attend `{3}`, reçoit `{4}`")),
+        (r"^Cannot unpack argument of type `(.+)` because it is not an iterable type\.$", t("`...` sur `{}`, qui n'est pas un tableau")),
+        (r"^Invalid type for property `(\$\w+)`: expected `(.+)`, but got `(.+)`\.$", t("La propriété `{1}` attend `{2}`, reçoit `{3}`")),
+        (r"^The expression provided to `foreach` is not iterable\. It resolved to type `(.+)`, which is not iterable\.$", t("foreach sur `{}`, qui n'est pas un tableau")),
+        (r"^Invalid type for (left|right) operand\.$", t("Opérande {} d'un type invalide pour cette opération")),
+        (r"^Invalid type `(.+)` for (?:left|right|middle) operand in string concatenation\.$", t("`{}` ne peut pas être mis dans une chaîne")),
+        (r"^Potentially casting `array` to `string`\.$", t("Peut être un tableau (par exemple `?x[]=` dans l'URL) : en texte, il donnerait « Array »")),
+        (r"^Potential array in (?:left|right|middle) operand of string concatenation\.$", t("Peut être un tableau dans la concaténation : il donnerait « Array »")),
+        (r"^Casting an array to int instead of counting its elements\.$", t("Un tableau converti en entier vaut 0 ou 1 : count() pour compter ses éléments ?")),
+        (r"^Invalid destructuring assignment: Cannot unpack type `(.+)` into variables\.$", t("[…] = sur `{}`, qui n'est pas un tableau")),
+        // Noms inconnus
+        (r"^Method `(\w+)` does not exist on type `(.+)`\.$", t("Méthode `{1}()` inconnue dans `{2}`")),
+        (r"^Class `(.+)` not found\.$", t("Classe `{}` introuvable")),
+        (r"^Cannot find class, interface, enum, or type alias `(.+)`\.$", t("Classe ou type `{}` introuvable")),
+        (r"^Class, (?:I|i)nterface,? (?:enum, )?or (?:T|t)rait `(.+)` (?:does not exist|not found)\.$", t("Classe `{}` introuvable")),
+        (r"^Undefined constant: `(.+)`\.$", t("Constante `{}` non définie")),
+        (r"^Static property `(\$\w+)` does not exist on class `(.+)`\.$", t("Propriété statique `{1}` inconnue dans `{2}`")),
+        (r"^Property `(\$\w+)` does not exist on class `(.+)`\.$", t("Propriété `{1}` inconnue dans `{2}`")),
+        (r"^Too many arguments provided for (?:method|function) `(.+)`\.$", t("`{}()` : trop d'arguments")),
+        (r"^Missing return statement in function `(.+)`$", t("`{}()` : il manque un return")),
+        (r"^Variable `(\$\w+)` might not have been defined on all execution paths leading to this point\.$", t("`{}` peut ne pas être définie ici (affectée seulement dans certains cas)")),
+        (r"^Variable `(\$\w+)` might be undefined here because its assignment occurs within a `(\w+)` block\.$", t("`{1}` peut ne pas être définie ici : elle n'est affectée que dans le bloc `{2}`")),
+        (r"^Call to deprecated function: `(\w+)`\.$", t("`{}()` est dépréciée")),
+        (r"^Call to deprecated method: `(.+)`\.$", t("`{}()` est dépréciée")),
+        // Logique
+        (r"^This condition \(type `(.+)`\) will always evaluate to (true|false)\.$", t("Condition toujours {2}")),
+        (r"^This loop condition \(type `(.+)`\) will always evaluate to (true|false)\.$", t("Condition de boucle toujours {2}")),
+        (r"^Redundant ternary operator: condition is always (falsy|truthy)\.$", t("Ternaire inutile : condition toujours la même")),
+        (r"^Impossible condition: variable `(\$\w+)` \(type `(.+)`\) can never be `(.+)`\.$", t("Condition impossible : `{1}` (`{2}`) n'est jamais `{3}`")),
+        (r"^Duplicate array key `(.+)` detected\.$", t("Clé {} en double : la valeur précédente est perdue")),
+    ]
+}
+
+fn mago_compiled() -> &'static Vec<Regex> {
+    static R: OnceLock<Vec<Regex>> = OnceLock::new();
+    R.get_or_init(|| mago_rules().iter().map(|(p, _)| Regex::new(p).expect("motif Mago")).collect())
+}
+
+/// Ce que tenet fait d'un constat de Mago.
+#[derive(Debug, PartialEq)]
+pub enum MagoVerdict {
+    /// Bruit : jamais montré.
+    Drop,
+    /// Montré, avec sa phrase claire s'il y en a une ; `info` : rétrogradé en remarque discrète.
+    Keep { clear: Option<String>, info: bool },
+}
+
+/// Codes de Mago écartés en plus de `lint::MAGO_IGNORED` : inférences sur des types trop vagues,
+/// conséquences d'une autre erreur (`never`), et préférences de style.
+pub const MAGO_NOISE: &[&str] = &[
+    "ambiguous-object-property-access", "ambiguous-object-method-access", "ambiguous-instantiation-target", "string-member-selector", "unknown-class-instantiation",
+    "implicit-to-string-cast", "redundant-condition-given-docblock-type", "docblock-type-contradiction", "property-type-coercion", "impossible-assignment", "no-value",
+    "never-return", "avoid-catching-error", "mismatched-array-index", "non-iterable-object-iteration", "generic-object-iteration", "invalid-member-selector",
+    "unknown-iterator-type", "non-documented-constant", "reference-constraint-violation", "invalid-param-tag", "docblock-type-mismatch",
+];
+
+/// Codes rétrogradés en remarque : rarement un bug (false devient '' dans une chaîne…).
+const MAGO_INFO: &[&str] = &[
+    "possibly-false-operand", "possibly-null-operand", "array-to-string-conversion", "array-to-int-cast", "deprecated-function", "deprecated-method", "deprecated-class",
+    "possibly-false-iterator", "possibly-null-iterator", "possibly-null-array-index", "impossible-condition", "redundant-ternary",
+];
+
+pub fn mago(code: &str, message: &str) -> MagoVerdict {
+    if MAGO_NOISE.contains(&code) {
+        return MagoVerdict::Drop;
+    }
+    // Types que Mago n'a pas su déduire (`mixed`, `nonnull`, classe de vendor/ non résolue) :
+    // ce qu'il en conclut n'est que du bruit.
+    let vague = ["`mixed`", "`nonnull`", "truthy-mixed", "unknown-ref(", "(`mixed`)", "`array-key`"].iter().any(|v| message.contains(v));
+    if vague && (code.starts_with("invalid-") || code.starts_with("possibly-invalid")) {
+        return MagoVerdict::Drop;
+    }
+    // `$tableau && $x` : un tableau dans une condition est parfaitement valable en PHP.
+    if code == "invalid-operand" && regex_logical().is_match(message) {
+        return MagoVerdict::Drop;
+    }
+    MagoVerdict::Keep { clear: rewrite(&mago_rules(), mago_compiled(), message), info: MAGO_INFO.contains(&code) }
+}
+
+fn regex_logical() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^(?:Left|Right) operand in `(?:&&|\|\||and|or|xor|!)` operation").unwrap())
+}
+
+/// Plusieurs constats de Mago pour un même `return` (type invalide, peut renvoyer false, peut
+/// renvoyer null) : seul le premier reste.
+pub fn mago_dedupe(list: &mut Vec<crate::editor::Diagnostic>) {
+    let returns: std::collections::HashSet<usize> = list.iter().filter(|d| d.message.lines().next().is_some_and(|l| l.ends_with("[invalid-return-statement]"))).map(|d| d.line).collect();
+    list.retain(|d| {
+        let first = d.message.lines().next().unwrap_or("");
+        !((first.ends_with("[falsable-return-statement]") || first.ends_with("[nullable-return-statement]")) && returns.contains(&d.line))
+    });
+}
+
+// ---------------------------------------------------------------- ty (Python)
+
+fn ty_rules() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (r"^Attribute `([^`]+)` is not defined on (.+) in union `([^`]+)`$", t("`.{1}` n'existe pas quand la valeur est {2} (elle peut être `{3}`) : vérifiez son type avant")),
+        (r"^Attribute `([^`]+)` may be missing on object of type `([^`]+)`$", t("`.{1}` peut manquer sur `{2}`")),
+        (r"^Argument to (?:function|bound method|constructor|class) `([^`]+)` is incorrect: Expected `([^`]+)`, found `([^`]+ \| None|None \| [^`]+|None)`$", t("`{1}()` attend `{2}` mais la valeur peut être None (`{3}`) : vérifiez-la avant l'appel")),
+        (r"^Argument to (?:function|bound method|constructor|class) `([^`]+)` is incorrect: Expected `([^`]+)`, found `([^`]+)`$", t("`{1}()` attend `{2}`, reçoit `{3}`")),
+        (r"^Object of type `([^`]+)` has no attribute `([^`]+)`$", t("`{1}` n'a pas d'attribut `{2}`")),
+        (r"^Object of type `([^`]+)` is not assignable to `([^`]+)`$", t("Affectation : `{1}` ne correspond pas au type déclaré `{2}`")),
+        (r"^Function can implicitly return `None`, which is not assignable to return type `([^`]+)`$", t("La fonction peut finir sans return (elle renvoie alors None) alors qu'elle doit renvoyer `{}`")),
+        (r"^Return type does not match returned value: expected `([^`]+)`, found `([^`]+)`$", t("Renvoie `{2}` alors que la fonction doit renvoyer `{1}`")),
+        (r"^Object of type `None` is not callable$", t("Appel d'une valeur qui peut être None : vérifiez-la avant")),
+        (r"^Object of type `([^`]+)` is not callable$", t("`{}` n'est pas une fonction : elle ne peut pas être appelée")),
+        (r"^Object of type `([^`]+)` may not be iterable$", t("Boucle sur une valeur qui n'est pas toujours itérable (`{}`)")),
+        (r"^Object of type `([^`]+)` is not iterable$", t("`{}` n'est pas itérable : la boucle plante")),
+        (r"^Cannot resolve imported module `([^`]+)`$", t("Module `{}` introuvable dans l'environnement Python (venv, dépendance à installer ?)")),
+        (r"^Module `([^`]+)` has no member `([^`]+)`$", t("Le module `{1}` n'a pas de `{2}`")),
+        (r"^Name `([^`]+)` used when not defined$", t("`{}` n'est pas défini")),
+        (r"^Name `([^`]+)` used when possibly not defined$", t("`{}` peut ne pas être défini ici (affecté seulement dans certains cas)")),
+        (r"^No argument provided for required parameter `([^`]+)`(?: of (?:function|bound method) `([^`]+)`)?$", t("Argument `{1}` manquant")),
+        (r"^Too many positional arguments to (?:function|bound method|constructor) `([^`]+)`: expected (\d+), got (\d+)$", t("`{1}()` : {3} arguments donnés, {2} attendus")),
+        (r"^Operator `([^`]+)` is unsupported between objects of type `([^`]+)` and `([^`]+)`$", t("Opération `{1}` impossible entre `{2}` et `{3}`")),
+        (r"^Method `([^`]+)` of type `([^`]+)` is possibly unbound$", t("`{1}` peut ne pas exister sur `{2}`")),
+    ]
+}
+
+fn ty_compiled() -> &'static Vec<Regex> {
+    static R: OnceLock<Vec<Regex>> = OnceLock::new();
+    R.get_or_init(|| ty_rules().iter().map(|(p, _)| Regex::new(p).expect("motif ty")).collect())
+}
+
+/// La phrase claire pour un message de ty, ou `None`.
+pub fn humanize_ty(message: &str) -> Option<String> {
+    rewrite(&ty_rules(), ty_compiled(), message)
+}
+
+/// Codes de ty qui plantent sûrement à l'exécution : des erreurs. Le reste (types déduits,
+/// valeurs peut-être None, modules introuvables) n'est qu'un avertissement.
+pub fn ty_sure_error(code: &str) -> bool {
+    matches!(code, "invalid-syntax" | "unresolved-reference" | "missing-argument" | "too-many-positional-arguments" | "unknown-argument" | "parameter-already-assigned" | "invalid-return-type-outside-function")
+}
+
+// ---------------------------------------------------------------- ruff (Python)
+
+/// Gravité choisie par tenet pour un code de ruff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuffLevel {
+    Error,
+    Warning,
+    /// Style, préférence : discret.
+    Info,
+}
+
+/// Seuls la syntaxe et les noms inconnus plantent ; le style n'est qu'une remarque.
+pub fn ruff_level(code: &str) -> RuffLevel {
+    let style = ["I0", "UP", "EXE", "ISC", "COM", "Q0", "D", "E50", "W29", "W39", "FURB", "SIM", "PLR", "C4", "RET", "PIE", "LOG", "TRY", "EM", "ERA", "N8", "BLE", "S110", "S112", "F541", "PERF", "T20"];
+    if code.is_empty() || code.starts_with("E9") || matches!(code, "F821" | "F822" | "F823" | "F704" | "F706") {
+        RuffLevel::Error
+    } else if style.iter().any(|s| code.starts_with(s)) {
+        RuffLevel::Info
+    } else {
+        RuffLevel::Warning
+    }
+}
+
+/// La phrase claire pour un message de ruff (selon son code), ou `None`.
+pub fn humanize_ruff(code: &str, message: &str) -> Option<String> {
+    let q = |i: usize| message.split('`').nth(i).unwrap_or("").to_string();
+    Some(match code {
+        "F401" => crate::i18n::tr!("`{}` est importé mais jamais utilisé", q(1)),
+        "F841" => crate::i18n::tr!("La variable `{}` reçoit une valeur jamais lue", q(1)),
+        "F821" => crate::i18n::tr!("`{}` n'est pas défini : NameError à l'exécution", q(1)),
+        "F811" => crate::i18n::tr!("`{}` est redéfini avant d'avoir servi", q(1)),
+        "F541" => t("f-string sans {…} : le f est inutile").to_string(),
+        "E722" => t("`except:` nu attrape aussi Ctrl-C et sys.exit() : écrivez `except Exception:`").to_string(),
+        "E711" => t("Comparaison à None : écrivez `is None` / `is not None`").to_string(),
+        "E712" => t("Comparaison à True/False : testez la valeur directement").to_string(),
+        "BLE001" => t("`except Exception` attrape tout, bugs compris : attrapez l'exception attendue").to_string(),
+        "S110" => t("`except … : pass` cache l'erreur : journalisez-la au moins").to_string(),
+        "S112" => t("`except … : continue` cache l'erreur : journalisez-la au moins").to_string(),
+        "SIM115" => t("open() sans `with` : le fichier peut rester ouvert en cas d'erreur").to_string(),
+        "SIM102" => t("Deux `if` imbriqués peuvent n'en faire qu'un (`and`)").to_string(),
+        "PLW1510" => t("`subprocess.run` sans `check=` : une commande qui échoue passe inaperçue (check=True, ou testez returncode)").to_string(),
+        "PLW0602" => crate::i18n::tr!("`global {}` inutile : la fonction ne l'affecte pas", q(1)),
+        "PLW0603" => crate::i18n::tr!("`global {}` : la fonction modifie une variable globale", q(1)),
+        "PLR1722" => t("`exit()` est fait pour l'interpréteur interactif : utilisez `sys.exit()`").to_string(),
+        "EXE001" => t("Ligne #! présente mais le fichier n'est pas exécutable (chmod +x)").to_string(),
+        "EXE002" => t("Fichier exécutable sans ligne #!").to_string(),
+        "I001" => t("Imports dans le désordre (ruff check --fix les trie)").to_string(),
+        "UP017" => t("Écrivez `datetime.UTC` (plus court que timezone.utc)").to_string(),
+        "UP032" => t("`.format()` : une f-string serait plus lisible").to_string(),
+        "ISC004" => t("Deux chaînes collées dans une liste : virgule oubliée ? (sinon, entourez-les de parenthèses)").to_string(),
+        "TRY002" => t("Exception générique : créez une classe d'exception propre").to_string(),
+        "LOG015" => crate::i18n::tr!("`{}` sur le journal racine : utilisez logging.getLogger(__name__)", q(1)),
+        "FURB188" => t("Utilisez str.removeprefix() / removesuffix()").to_string(),
+        "B006" => t("Valeur par défaut modifiable (liste, dict) : partagée entre les appels ; utilisez None").to_string(),
+        "B008" => t("Appel de fonction dans une valeur par défaut : évalué une seule fois, à la définition").to_string(),
+        "S608" => t("Requête SQL construite par concaténation : injection SQL possible ; utilisez des paramètres").to_string(),
+        "S602" | "S604" | "S605" => t("Commande lancée par le shell : injection possible si une donnée externe y entre").to_string(),
+        "S105" | "S106" | "S107" => t("Mot de passe écrit dans le code : mettez-le dans la configuration ou l'environnement").to_string(),
+        "S324" => t("Hachage faible (md5, sha1) : à ne pas utiliser pour la sécurité").to_string(),
+        _ => return None,
+    })
 }
 
 /// `{2}` reçoit le 2e groupe ; `{}` les prend dans l'ordre.
@@ -125,5 +363,60 @@ mod tests {
         assert!(humanize("Something PHPStan says that we do not know.").is_none());
         // Tous les motifs se compilent.
         assert_eq!(compiled().len(), rules().len());
+        assert_eq!(mago_compiled().len(), mago_rules().len());
+        assert_eq!(ty_compiled().len(), ty_rules().len());
+    }
+
+    #[test]
+    fn rewrites_mago_ty_and_ruff() {
+        let _lock = crate::i18n::TEST_LANG.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = |code: &str, m: &str| match mago(code, m) {
+            MagoVerdict::Keep { clear, info } => (clear.unwrap_or_default(), info),
+            MagoVerdict::Drop => ("<écarté>".into(), false),
+        };
+        assert_eq!(keep("invalid-method-access", "Attempting to call method `set()` on type `Redis|bool|null`, which can be `bool`.").0, "`set()` appelée sur une valeur qui peut être `bool` (type `Redis|bool|null`) : vérifiez-la avant");
+        assert_eq!(keep("possibly-false-argument", "Argument #1 of function `base64_encode` is possibly `false`, but parameter type `string` does not accept it.").0, "`base64_encode()` : l'argument 1 peut valoir false (échec de la fonction qui l'a produit) alors qu'il faut `string`");
+        assert_eq!(keep("possibly-undefined-string-array-index", "Possibly undefined array key 'tmp_name' accessed on `array{'error'?: int}`.").0, "Clé 'tmp_name' peut-être absente de ce tableau : `?? valeur` ou isset()");
+        assert_eq!(keep("possibly-false-operand", "Possibly false right operand used in string concatenation (type `false|string`).").1, true);
+        // Bruit : types inconnus, opérateurs logiques sur un tableau.
+        assert_eq!(keep("invalid-iterator", "The expression provided to `foreach` is not iterable. It resolved to type `mixed`, which is not iterable.").0, "<écarté>");
+        assert_eq!(keep("invalid-operand", "Right operand in `||` operation is an `array`.").0, "<écarté>");
+        assert_eq!(keep("string-member-selector", "This member selector uses a non-literal string type (`string`).").0, "<écarté>");
+        assert_eq!(humanize_ty("Argument to function `die` is incorrect: Expected `str`, found `str | None`").unwrap(), "`die()` attend `str` mais la valeur peut être None (`str | None`) : vérifiez-la avant l'appel");
+        assert_eq!(humanize_ty("Attribute `startswith` is not defined on `int`, `float*` in union `str | float`").unwrap(), "`.startswith` n'existe pas quand la valeur est `int`, `float*` (elle peut être `str | float`) : vérifiez son type avant");
+        assert!(!ty_sure_error("invalid-argument-type") && ty_sure_error("unresolved-reference"));
+        assert_eq!(humanize_ruff("F401", "`os` imported but unused").unwrap(), "`os` est importé mais jamais utilisé");
+        assert_eq!(ruff_level("I001"), RuffLevel::Info);
+        assert_eq!(ruff_level("F841"), RuffLevel::Warning);
+        assert_eq!(ruff_level("F821"), RuffLevel::Error);
+    }
+
+    /// Bilan sur une sortie de tenet-mago (une ligne JSON par fichier) :
+    /// TENET_MAGO_AUDIT=fichier.jsonl cargo test -p tenet-app mago_audit -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn mago_audit() {
+        let Some(path) = std::env::var_os("TENET_MAGO_AUDIT") else { return };
+        let (mut total, mut dropped, mut clear, mut info) = (0, 0, 0, 0);
+        let mut unknown: std::collections::BTreeMap<String, usize> = Default::default();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            for i in v["issues"].as_array().into_iter().flatten() {
+                total += 1;
+                let (code, m) = (i["code"].as_str().unwrap_or(""), i["message"].as_str().unwrap_or(""));
+                match mago(code, m) {
+                    MagoVerdict::Drop => dropped += 1,
+                    MagoVerdict::Keep { clear: c, info: f } => {
+                        info += usize::from(f);
+                        if c.is_some() {
+                            clear += 1;
+                        } else {
+                            *unknown.entry(code.to_string()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("constats {total} ; écartés {dropped} ; réécrits {clear} ; en remarque {info} ; sans règle {:?}", unknown);
     }
 }
