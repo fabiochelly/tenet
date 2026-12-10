@@ -2994,6 +2994,7 @@ impl App {
         let id = egui::Id::unique("top-menu");
         let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&ui.interact(mr, id, Sense::hover())));
         let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
+        widgets::flash_button(ui, &resp, mr, Icon::Hamburger, 18.0);
         let mut chosen = None;
         let mut project = None;
         egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
