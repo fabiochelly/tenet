@@ -5266,7 +5266,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let views = [
                     (SideView::Project, Icon::IjProject, t("Projet (Alt-1)")),
-                    (SideView::Changes, Icon::IjChanges, t("Fichiers modifiés, git (Alt-0)")),
+                    (SideView::Changes, Icon::IjGit, t("Fichiers modifiés, git (Alt-0)")),
                     (SideView::Structure, Icon::IjStructure, t("Structure du fichier (Alt-7)")),
                     (SideView::Problems, Icon::IjProblems, t("Problèmes du projet")),
                 ];
