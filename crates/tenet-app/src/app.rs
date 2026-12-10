@@ -1244,6 +1244,7 @@ impl App {
             self.drop_disabled_linters();
         }
         theme::set_palette(&self.settings.syntax_theme);
+        crate::gemini::configure(&self.settings);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
             crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -1278,6 +1279,7 @@ impl App {
                     self.drop_disabled_linters();
                 }
                 theme::set_palette(&self.settings.syntax_theme);
+                crate::gemini::configure(&self.settings);
                 if size_changed {
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
@@ -4271,7 +4273,7 @@ impl App {
     /// Le modèle des messages de commit suit le panneau des modifications : chargé à son
     /// ouverture, arrêté à sa fermeture.
     fn keep_commit_model(&mut self) {
-        let open = self.show_tree && self.side_view == SideView::Changes && !self.db_mode;
+        let open = self.show_tree && self.side_view == SideView::Changes && !self.db_mode && crate::gemini::active().is_none();
         if !open {
             self.commit_warm = None;
             self.commit_warm_failed = false;

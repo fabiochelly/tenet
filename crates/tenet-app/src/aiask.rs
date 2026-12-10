@@ -215,6 +215,9 @@ fn largest_instruct(setting: &str) -> Option<PathBuf> {
 
 /// Envoie une demande ; `Err` si aucun modèle instruct n'est installé.
 pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: String, max_tokens: usize) -> Result<Job, String> {
+    if let Some(cfg) = crate::gemini::active() {
+        return Ok(ask_gemini(ctx, cfg, system, user, max_tokens));
+    }
     let model = largest_instruct(model_setting).ok_or_else(|| {
         let dir = crate::ai::default_model().parent().map(|d| d.display().to_string()).unwrap_or_default();
         crate::i18n::tr!("Aucun modèle « instruct » : placez un .gguf dont le nom contient « instruct » dans {} (ou réglage commit_model)", dir)
@@ -224,6 +227,29 @@ pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: Strin
     let req = Request { model, system, user, max_tokens, shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone() };
     worker().lock().map_err(|e| e.to_string())?.send(req).map_err(|e| e.to_string())?;
     Ok(Job { shared, cancel, started: Instant::now() })
+}
+
+/// La même demande, envoyée à Gemini sur un fil à part.
+fn ask_gemini(ctx: &egui::Context, cfg: crate::gemini::Config, system: String, user: String, max_tokens: usize) -> Job {
+    let shared = Arc::new(Mutex::new(State { phase: t("Gemini…").into(), ..Default::default() }));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (sh, cn, ctx) = (shared.clone(), cancel.clone(), ctx.clone());
+    std::thread::Builder::new()
+        .name("tenet-gemini".into())
+        .spawn(move || {
+            let start = Instant::now();
+            let mut all = String::new();
+            let r = crate::gemini::stream(&cfg, &system, &user, max_tokens, &cn, &mut |p| all.push_str(p));
+            if let Ok(mut s) = sh.lock() {
+                s.text = all;
+                s.gen_ms = start.elapsed().as_millis() as u64;
+                s.error = r.err();
+                s.done = true;
+            }
+            ctx.request_repaint();
+        })
+        .ok();
+    Job { shared, cancel, started: Instant::now() }
 }
 
 // ---------------------------------------------------------------- consignes
