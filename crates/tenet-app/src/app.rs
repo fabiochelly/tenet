@@ -4405,8 +4405,9 @@ impl App {
                     continue;
                 }
                 // Groupe : case, chevron, « Modifiés 3 », repliable.
-                let gkey = PathBuf::from(format!("\u{0}{key}"));
-                let closed = self.changes_collapsed.contains(&gkey);
+                // Les non suivis sont repliés par défaut : on retient alors qu'ils sont ouverts.
+                let gkey = PathBuf::from(if key == "untracked" { "\u{0}untracked-open".to_string() } else { format!("\u{0}{key}") });
+                let closed = self.changes_collapsed.contains(&gkey) != (key == "untracked");
                 let state = check_state(self, files);
                 let resp = Self::side_row(ctx, ui, 20.0, Some(if closed { Icon::ChevronRight } else { Icon::ChevronDown }), title, &files.len().to_string(), None, false);
                 if check_box(ui, &resp, 0.0, state) {
@@ -5371,7 +5372,8 @@ impl App {
                     (SideView::Structure, Icon::IjStructure, t("Structure du fichier (Alt-7)")),
                     (SideView::Problems, Icon::IjProblems, t("Problèmes du projet")),
                 ];
-                let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| !g.files.is_empty());
+                // Des modifications de fichiers suivis (les non suivis ne comptent pas).
+                let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| g.files.iter().any(|(c, _)| c.trim() != "??"));
                 for (view, icon, tip) in views {
                     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
                     let on = !self.db_mode && self.show_tree && self.side_view == view;
@@ -5381,10 +5383,13 @@ impl App {
                     } else if h > 0.0 {
                         ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
                     }
-                    icons::paint(ui.painter(), icon, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), if on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) });
-                    if view == SideView::Changes && dirty {
-                        ui.painter().circle_filled(pos2(r.max.x - 4.0, r.min.y + 4.0), 3.0, theme::ORANGE);
+                    // Modifications en cours : l'icône git s'allume (couleur d'accent, halo doux).
+                    let lit = view == SideView::Changes && dirty;
+                    if lit && !on {
+                        ui.painter().circle_filled(r.center(), 9.0, crate::widgets::alpha(theme::ACCENT, 0.16));
                     }
+                    let color = if on || lit { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+                    icons::paint(ui.painter(), icon, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), color);
                     if resp.on_hover_text(tip).clicked() {
                         if self.db_mode {
                             self.db_mode = false;
