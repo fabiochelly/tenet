@@ -6528,6 +6528,7 @@ dependencies = [
 name = "tenet-core"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "ignore",
  "imara-diff",
  "md-5",
@@ -6535,6 +6536,7 @@ dependencies = [
  "rayon",
  "regex",
  "ropey",
+ "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",

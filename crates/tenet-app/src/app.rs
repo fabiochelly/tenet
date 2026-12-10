@@ -103,10 +103,15 @@ fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
 
 /// Ce qui se prépare dès le lancement, sur d'autres fils, pendant que la fenêtre et son contexte
 /// GL se créent (70 à 100 ms où le fil principal ne fait qu'attendre le pilote graphique) : les
-/// fichiers de la session, lus et analysés, et l'index du projet.
+/// fichiers de la session, lus et analysés, l'index du projet, `git status` et les serveurs de
+/// langage des onglets de la session.
 pub struct Early {
     docs: Option<std::thread::JoinHandle<HashMap<PathBuf, Document>>>,
     indexer: Indexer,
+    git: GitSlot,
+    /// Réveille l'interface quand `git status` répond (la fenêtre n'existe pas encore).
+    git_wake: Wake,
+    lsp: Option<std::thread::JoinHandle<crate::lsp::Lsp>>,
 }
 
 impl Early {
@@ -118,10 +123,25 @@ impl Early {
             paths.extend(sess.files.iter().map(|f| f.path.clone()).filter(|p| Some(p) != sess.active.as_ref()));
         }
         paths.extend(open.map(Path::to_path_buf).filter(|o| !paths.contains(o)));
+        // Les serveurs de langage des onglets : lancés sur un fil (créer un processus prend 1 à
+        // 2 ms), ils s'initialisent pendant que la fenêtre se crée.
+        let langs: Vec<Language> = paths.iter().map(|p| Language::from_path(p)).collect();
+        let (lsp_root, overrides) = (root.to_path_buf(), settings.lsp.clone());
+        let lsp = std::thread::Builder::new()
+            .name("tenet-lsp-start".into())
+            .spawn(move || {
+                let mut lsp = crate::lsp::Lsp::new(&lsp_root, &overrides);
+                lsp.prestart(langs);
+                crate::prof::startup("LSP : serveurs lancés");
+                lsp
+            })
+            .ok();
         let docs = if paths.is_empty() { None } else { std::thread::Builder::new().name("tenet-session".into()).spawn(move || preload(&paths)).ok() };
         let indexer = Indexer::default();
-        indexer.start(None, root, settings);
-        Self { docs, indexer }
+        indexer.start(None, root, settings, true);
+        let git_wake: Wake = Default::default();
+        let git = git_status_wake(git_wake.clone(), root);
+        Self { docs, indexer, git, git_wake, lsp }
     }
 }
 
@@ -188,36 +208,29 @@ fn git_toplevel(root: &Path) -> Option<PathBuf> {
     o.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
 }
 
+/// L'interface à réveiller quand un travail d'arrière-plan finit ; vide tant que la fenêtre
+/// n'existe pas (travail lancé dès le démarrage, voir `Early`).
+type Wake = crate::lsp::Wake;
+
 /// `git status` dans un fil ; l'interface se redessine quand il a fini.
 fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
+    git_status_wake(Arc::new(Mutex::new(Some(ctx.clone()))), root)
+}
+
+/// Un seul processus git : `status --porcelain=v2 --branch` donne aussi HEAD, l'avance et le
+/// retard sur la branche amont. La racine du dépôt est cherchée sans git (dossier `.git`).
+fn git_status_wake(wake: Wake, root: &Path) -> GitSlot {
     let slot: GitSlot = Arc::new(Mutex::new(None));
-    let (s, ctx, root) = (slot.clone(), ctx.clone(), root.to_path_buf());
+    let (s, root) = (slot.clone(), root.to_path_buf());
     std::thread::spawn(move || {
-        let status = match git_toplevel(&root) {
+        let status = match crate::git::find_top(&root).or_else(|| git_toplevel(&root)) {
             None => GitStatus { error: Some(t("Pas un dépôt git").into()), ..Default::default() },
             Some(top) => {
-                let out = crate::platform::command("git").arg("-C").arg(&top).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output();
+                let out = crate::platform::command("git").arg("-C").arg(&top).args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]).output();
                 match out {
                     Ok(o) if o.status.success() => {
-                        let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                        let mut files = Vec::new();
-                        let mut parts = text.split('\0');
-                        while let Some(entry) = parts.next() {
-                            if entry.len() < 4 {
-                                continue;
-                            }
-                            let (code, path) = entry.split_at(3);
-                            let code = code.trim_end().to_string();
-                            if code.starts_with('R') || code.starts_with('C') {
-                                parts.next(); // l'ancien nom
-                            }
-                            files.push((code, PathBuf::from(path)));
-                        }
-                        // Fichiers suivis d'abord, puis les non suivis ; par chemin.
-                        files.sort_by(|a, b| (a.0 == "??", &a.1).cmp(&(b.0 == "??", &b.1)));
-                        let head = crate::platform::command("git").arg("-C").arg(&top).args(["rev-parse", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-                        let (ahead, behind) = crate::git::ahead_behind(&top);
-                        GitStatus { top, head, files, error: None, ahead, behind }
+                        let st = crate::git::parse_status_v2(&String::from_utf8_lossy(&o.stdout));
+                        GitStatus { top, head: st.head, files: st.files, error: None, ahead: st.ahead, behind: st.behind }
                     }
                     Ok(o) => GitStatus { top, error: Some(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or(t("git a échoué")).to_string()), ..Default::default() },
                     Err(e) => GitStatus { top, error: Some(tr!("git introuvable : {}", e)), ..Default::default() },
@@ -226,7 +239,10 @@ fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
         };
         crate::prof::startup("git status : reçu");
         *s.lock().unwrap() = Some(status);
-        ctx.request_repaint();
+        let ctx = wake.lock().unwrap().clone();
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
     });
     slot
 }
@@ -843,7 +859,12 @@ impl App {
         app.state.touch_project(&root);
         crate::prof::startup("App : projet récent enregistré");
         app.indexer.attach(ctx);
-        app.lsp = crate::lsp::Lsp::new(&root, &app.settings.lsp);
+        // git status, lancé au démarrage : le suivant dans 5 s.
+        *early.git_wake.lock().unwrap() = Some(ctx.clone());
+        app.git_status = early.git;
+        app.git_checked = Instant::now();
+        app.lsp = early.lsp.and_then(|h| h.join().ok()).unwrap_or_else(|| crate::lsp::Lsp::new(&root, &app.settings.lsp));
+        app.lsp.attach(ctx);
         // Lus et analysés depuis le lancement : il ne reste, au pire, qu'à attendre la fin.
         if let Some(docs) = early.docs {
             app.preloaded = crate::prof::time("session : fin de la lecture anticipée", || docs.join().unwrap_or_default());
@@ -1185,7 +1206,7 @@ impl App {
         self.root = root.clone();
         self.state.touch_project(&root);
         self.indexer = Indexer::default();
-        self.indexer.start(Some(ctx), &root, &self.settings);
+        self.indexer.start(Some(ctx), &root, &self.settings, true);
         self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())));
         self.message = Some((tr!("Projet : {}", root.display()), false));
@@ -1430,6 +1451,10 @@ impl App {
             numbered: self.numbered.clone(),
             excluded: self.excluded.clone(),
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
+            php: match self.indexer.current() {
+                Some(i) => i.has_php(),
+                None => self.state.sessions.get(&self.root).is_some_and(|s| s.php),
+            },
         }
     }
 
@@ -2192,7 +2217,7 @@ impl App {
             }
             Cmd::Reindex => {
                 self.tree.children.clear();
-                self.indexer.start(Some(ctx), &self.root, &self.settings);
+                self.indexer.start(Some(ctx), &self.root, &self.settings, false);
             }
             Cmd::Settings => {
                 if let Some(p) = crate::settings::path() {
@@ -3665,7 +3690,22 @@ impl App {
     fn poll_magod(&mut self, ctx: &egui::Context) {
         // Un onglet PHP suffit : inutile d'attendre la fin de l'index pour lancer Mago. Jamais
         // pendant la première image utile (lancer un programme prend 1 à 2 ms).
-        let has_php = self.frame_nr > 2 && (self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)) || self.indexer.current().is_some_and(|i| i.has_php()));
+        // Avant l'index, la session dit si le projet a du PHP (lancement précédent).
+        let php_project = match self.indexer.current() {
+            Some(i) => {
+                // Retenu tout de suite (pas seulement à la fermeture) : le prochain lancement le saura.
+                let php = i.has_php();
+                if let Some(s) = self.state.sessions.get_mut(&self.root)
+                    && s.php != php
+                {
+                    s.php = php;
+                    self.state.save();
+                }
+                php
+            }
+            None => self.state.sessions.get(&self.root).is_some_and(|s| s.php),
+        };
+        let has_php = self.frame_nr > 2 && (php_project || self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)));
         self.magod.ensure(ctx, &self.root, &self.settings, has_php);
         let events = self.magod.poll();
         // Prêt : les résultats de Mago lancé par fichier, d'avant, ne font plus foi.

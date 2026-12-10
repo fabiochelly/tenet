@@ -255,9 +255,90 @@ pub fn ahead_behind(top: &Path) -> (usize, usize) {
     (it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
+/// Ce que dit `git status --porcelain=v2 --branch -z` : un seul processus pour HEAD, l'avance
+/// et le retard sur la branche amont, et les fichiers modifiés.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// Commit de HEAD (vide avant le premier commit).
+    pub head: String,
+    pub ahead: usize,
+    pub behind: usize,
+    /// Code à deux lettres comme en porcelain v1 (« M », « A », « ?? », «  M »…, espaces de fin
+    /// retirés), chemin relatif au dépôt.
+    pub files: Vec<(String, PathBuf)>,
+}
+
+pub fn parse_status_v2(out: &str) -> Status {
+    let mut st = Status::default();
+    let mut parts = out.split('\0');
+    while let Some(entry) = parts.next() {
+        if let Some(h) = entry.strip_prefix("# branch.oid ") {
+            st.head = if h == "(initial)" { String::new() } else { h.to_string() };
+        } else if let Some(ab) = entry.strip_prefix("# branch.ab ") {
+            let mut it = ab.split_whitespace().map(|n| n.trim_start_matches(['+', '-']).parse().unwrap_or(0));
+            st.ahead = it.next().unwrap_or(0);
+            st.behind = it.next().unwrap_or(0);
+        } else if let Some(path) = entry.strip_prefix("? ") {
+            st.files.push(("??".into(), PathBuf::from(path)));
+        } else if let Some(rest) = entry.strip_prefix("1 ").or_else(|| entry.strip_prefix("2 ")).or_else(|| entry.strip_prefix("u ")) {
+            // Champs avant le chemin : 1 → 7, 2 → 8 (le score), u → 9 ; le chemin peut contenir
+            // des espaces.
+            let fields = match entry.as_bytes()[0] {
+                b'1' => 7,
+                b'2' => 8,
+                _ => 9,
+            };
+            let mut it = rest.splitn(fields + 1, ' ');
+            let xy = it.next().unwrap_or("");
+            let Some(path) = it.nth(fields - 1) else { continue };
+            let code: String = xy.chars().map(|c| if c == '.' { ' ' } else { c }).collect();
+            st.files.push((code.trim_end().to_string(), PathBuf::from(path)));
+            if entry.starts_with('2') {
+                parts.next(); // l'ancien nom
+            }
+        }
+    }
+    // Fichiers suivis d'abord, puis les non suivis ; par chemin.
+    st.files.sort_by(|a, b| (a.0 == "??", &a.1).cmp(&(b.0 == "??", &b.1)));
+    st
+}
+
+/// La racine du dépôt qui contient `dir` (le dossier qui a un `.git`, dossier ou fichier
+/// d'arbre de travail), sans lancer git.
+pub fn find_top(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_v2_is_parsed_like_v1() {
+        let out = "# branch.oid 0123abcd\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -3\01 .M N... 100644 100644 100644 aaa bbb src/a b.rs\01 A. N... 000000 100644 100644 000 ccc new.rs\02 R. N... 100644 100644 100644 ddd ddd R100 dir/new name.rs\0dir/old.rs\0u UU N... 100644 100644 100644 100644 e f g conflict.rs\0? z.txt\0? a.txt\0";
+        let st = parse_status_v2(out);
+        assert_eq!(st.head, "0123abcd");
+        assert_eq!((st.ahead, st.behind), (2, 3));
+        let files: Vec<(&str, &str)> = st.files.iter().map(|(c, p)| (c.as_str(), p.to_str().unwrap())).collect();
+        assert_eq!(files, vec![("UU", "conflict.rs"), ("R", "dir/new name.rs"), ("A", "new.rs"), (" M", "src/a b.rs"), ("??", "a.txt"), ("??", "z.txt")]);
+        assert_eq!(parse_status_v2("# branch.oid (initial)\0# branch.head main\0").head, "");
+    }
+
+    #[test]
+    fn status_v2_matches_git() {
+        let d = repo();
+        std::fs::write(d.join("a.txt"), "a\n").unwrap();
+        run(&d, &["add", "."]).unwrap();
+        run(&d, &["commit", "-qm", "init"]).unwrap();
+        std::fs::write(d.join("a.txt"), "b\n").unwrap();
+        std::fs::write(d.join("n.txt"), "n\n").unwrap();
+        let out = run(&d, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]).unwrap();
+        let st = parse_status_v2(&out);
+        assert_eq!(st.head, run(&d, &["rev-parse", "HEAD"]).unwrap().trim());
+        assert_eq!(st.files, vec![(" M".to_string(), PathBuf::from("a.txt")), ("??".to_string(), PathBuf::from("n.txt"))]);
+        assert_eq!(find_top(&d.join("sub/dir")), Some(d.clone()));
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     fn repo() -> PathBuf {
         let d = std::env::temp_dir().join(format!("tenet-git-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
