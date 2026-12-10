@@ -69,6 +69,9 @@ struct EditorTab {
     disk: Option<(std::time::SystemTime, u64)>,
     /// Navigation : marques d'héritage de la gouttière, compteurs d'usages.
     nav: nav::TabNav,
+    /// Commentaires `@noinspection` du texte, pour la version notée : recalculés seulement quand
+    /// le texte change (chaque résultat d'analyseur les relisait).
+    scopes: (u64, Option<Arc<crate::suppress::Scopes>>),
 }
 
 type GitBase = Arc<Mutex<Option<Option<Arc<Vec<String>>>>>>;
@@ -163,7 +166,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default() }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
     }
 }
 
@@ -813,6 +816,9 @@ pub struct App {
     tool_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
     /// Les mêmes, avant le retrait des inspections désactivées (réglage, `@noinspection`).
     raw_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
+    /// Commentaires `@noinspection` des fichiers non ouverts, par (date, taille) : un balayage
+    /// du projet (inspections, Mago) ne relit pas chaque fichier sur le fil de l'interface.
+    disk_scopes: HashMap<PathBuf, ((std::time::SystemTime, u64), Arc<crate::suppress::Scopes>)>,
     tool_errors: BTreeMap<&'static str, String>,
     /// Durée de la dernière analyse de chaque outil, en ms.
     tool_ms: BTreeMap<&'static str, u64>,
@@ -943,6 +949,7 @@ impl App {
             hover_pending: false,
             tool_diags: HashMap::new(),
             raw_diags: HashMap::new(),
+            disk_scopes: HashMap::new(),
             tool_errors: BTreeMap::new(),
             tool_ms: BTreeMap::new(),
             dialog: None,
@@ -4065,16 +4072,38 @@ impl App {
         let sources: Vec<&'static str> = raw.keys().copied().filter(|s| only.is_none_or(|o| o == *s)).collect();
         let any = sources.iter().any(|s| raw.get(s).is_some_and(|l| !l.is_empty()));
         // Le texte : celui de l'onglet ouvert, sinon le disque (seulement s'il y a des résultats).
-        let open = self.tabs.iter().find_map(|t| match t {
-            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some((e.doc.rope.to_string(), e.doc.language)),
+        let open = self.tabs.iter_mut().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => {
+                let v = e.doc.version();
+                if e.scopes.0 != v || e.scopes.1.is_none() {
+                    let t = std::time::Instant::now();
+                    e.scopes = (v, Some(Arc::new(crate::suppress::scopes(&e.doc.rope.to_string(), e.doc.language))));
+                    if crate::prof::enabled() {
+                        crate::prof::log(&format!("noinspection : {} en {:.2} ms", path.display(), t.elapsed().as_secs_f64() * 1000.0));
+                    }
+                }
+                e.scopes.1.clone()
+            }
             _ => None,
         });
-        let (text, lang) = match open {
-            Some((t, l)) => (Some(t), l),
-            None => ((any).then(|| std::fs::read_to_string(path).ok()).flatten(), Language::from_path(path)),
-        };
         // Les commentaires du texte, une fois pour tous les analyseurs.
-        let scopes = text.as_deref().map(|t| crate::suppress::scopes(t, lang)).unwrap_or_default();
+        let scopes: Arc<crate::suppress::Scopes> = match open {
+            Some(sc) => sc,
+            None if !any => Default::default(),
+            None => {
+                let stamp = std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+                match (stamp, self.disk_scopes.get(path)) {
+                    (Some(st), Some((k, sc))) if *k == st => sc.clone(),
+                    _ => {
+                        let sc = Arc::new(std::fs::read_to_string(path).map(|t| crate::suppress::scopes(&t, Language::from_path(path))).unwrap_or_default());
+                        if let Some(st) = stamp {
+                            self.disk_scopes.insert(path.to_path_buf(), (st, sc.clone()));
+                        }
+                        sc
+                    }
+                }
+            }
+        };
         for source in sources {
             let list = self.raw_diags.get(path).and_then(|m| m.get(source)).cloned().unwrap_or_default();
             let kept = crate::suppress::filter_with(&scopes, list, &self.settings.disabled_inspections);
@@ -4180,7 +4209,11 @@ impl App {
             Some(Tab::Editor(t)) if t.doc.language == Language::Php => t.doc.path.as_deref().map(|p| (p, t.doc.version(), &t.doc)),
             _ => None,
         };
+        let t0 = Instant::now();
         let updates = self.inspector.poll(ctx, &self.root, index, active);
+        let t1 = Instant::now();
+        let (n, nd) = (updates.len(), updates.iter().map(|u| u.1.len()).sum::<usize>());
+        let _guard = crate::prof::enabled().then(|| DropLog(format!("inspections : poll {:.1} ms, {n} fichiers, {nd} constats", (t1 - t0).as_secs_f64() * 1000.0), t1));
         for (path, diags, sweep) in updates {
             // Un fichier ouvert et modifié garde le résultat de son texte en cours.
             let open_dirty = self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(&path) && e.doc.is_dirty()));
@@ -7250,6 +7283,15 @@ fn read_git_branch(root: &Path) -> Option<String> {
     match head.strip_prefix("ref: refs/heads/") {
         Some(b) => Some(b.to_string()),
         None => Some(head.chars().take(8).collect()),
+    }
+}
+
+struct DropLog(String, Instant);
+impl Drop for DropLog {
+    fn drop(&mut self) {
+        if self.1.elapsed() > Duration::from_millis(2) {
+            crate::prof::log(&format!("{} ; put_diags {:.1} ms", self.0, self.1.elapsed().as_secs_f64() * 1000.0));
+        }
     }
 }
 

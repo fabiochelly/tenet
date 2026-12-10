@@ -34,6 +34,10 @@ pub fn scopes(text: &str, lang: Language) -> Scopes {
         return Vec::new();
     }
     let lines: Vec<&str> = text.lines().collect();
+    // Les accolades, parenthèses, crochets et points-virgules de chaque ligne, hors chaînes :
+    // relevés une fois, au premier élément à délimiter (un fichier a souvent des dizaines de
+    // commentaires, et chaque élément se parcourait caractère par caractère).
+    let mut marks: Option<Vec<Vec<u8>>> = None;
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -72,66 +76,78 @@ pub fn scopes(text: &str, lang: Language) -> Scopes {
             s += 1;
         }
         if s < lines.len() {
-            out.push((start, element_end(&lines, s, lang), codes));
+            let end = if lang == Language::Python { element_end_python(&lines, s) } else { element_end(marks.get_or_insert_with(|| lines.iter().map(|l| line_marks(l)).collect()), s) };
+            out.push((start, end, codes));
         }
         i = end + 1;
     }
     out
 }
 
-/// Dernière ligne de l'élément qui commence à `s` : jusqu'à son `;` ou à l'accolade qui ferme son
-/// bloc ; en Python, son bloc indenté.
-fn element_end(lines: &[&str], s: usize, lang: Language) -> usize {
-    if lang == Language::Python {
-        let indent = |l: &str| l.len() - l.trim_start().len();
-        let base = indent(lines[s]);
-        if !lines[s].trim_end().ends_with(':') {
-            return s;
-        }
-        let mut e = s;
-        for (k, l) in lines.iter().enumerate().skip(s + 1) {
-            if l.trim().is_empty() {
-                continue;
-            }
-            if indent(l) <= base {
-                break;
-            }
-            e = k;
-        }
-        return e;
+/// Python : la dernière ligne du bloc indenté de l'élément qui commence à `s`.
+fn element_end_python(lines: &[&str], s: usize) -> usize {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let base = indent(lines[s]);
+    if !lines[s].trim_end().ends_with(':') {
+        return s;
     }
+    let mut e = s;
+    for (k, l) in lines.iter().enumerate().skip(s + 1) {
+        if l.trim().is_empty() {
+            continue;
+        }
+        if indent(l) <= base {
+            break;
+        }
+        e = k;
+    }
+    e
+}
+
+/// Les signes `{ ( [ ] ) } ;` d'une ligne, hors chaînes (une chaîne ne dépasse pas sa ligne).
+fn line_marks(l: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut prev = ' ';
+    for ch in l.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q && prev != '\\' {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' | '`' => quote = Some(ch),
+                '{' | '(' | '[' | '}' | ')' | ']' | ';' => out.push(ch as u8),
+                _ => {}
+            },
+        }
+        prev = ch;
+    }
+    out
+}
+
+/// Dernière ligne de l'élément qui commence à `s` : jusqu'à son `;` ou à l'accolade qui ferme son
+/// bloc (`marks` : les signes de chaque ligne, voir [`line_marks`]).
+fn element_end(marks: &[Vec<u8>], s: usize) -> usize {
     let mut depth = 0i32;
     let mut opened = false;
-    for (k, l) in lines.iter().enumerate().skip(s) {
-        let mut quote: Option<char> = None;
-        let mut prev = ' ';
-        for ch in l.chars() {
-            match quote {
-                Some(q) => {
-                    if ch == q && prev != '\\' {
-                        quote = None;
+    for (k, m) in marks.iter().enumerate().skip(s) {
+        for &ch in m {
+            match ch {
+                b'{' | b'(' | b'[' => {
+                    depth += 1;
+                    opened |= ch == b'{';
+                }
+                b'}' | b')' | b']' => {
+                    depth -= 1;
+                    if depth <= 0 && opened && ch == b'}' {
+                        return k;
                     }
                 }
-                None => match ch {
-                    '\'' | '"' | '`' => quote = Some(ch),
-                    '{' | '(' | '[' => {
-                        depth += 1;
-                        opened |= ch == '{';
-                    }
-                    '}' | ')' | ']' => {
-                        depth -= 1;
-                        if depth <= 0 && opened && ch == '}' {
-                            return k;
-                        }
-                    }
-                    ';' if depth <= 0 && !opened => return k,
-                    _ => {}
-                },
+                b';' if depth <= 0 && !opened => return k,
+                _ => {}
             }
-            prev = ch;
-        }
-        if l.trim_start().starts_with("//") {
-            continue;
         }
     }
     s
