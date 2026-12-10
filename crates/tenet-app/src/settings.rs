@@ -60,7 +60,7 @@ pub struct Settings {
     /// « cyan », « graphite ».
     pub selection_style: String,
     /// Couleurs du code : « graphite », « tokyo », « darcula », « vscode », « catppuccin », « rosepine »,
-    /// « kanagawa », « neon », « alabaster ». Survoler une valeur au-dessus de settings.json
+    /// « kanagawa », « neon », « onedark », « dracula », « alabaster ». Survoler une valeur au-dessus de settings.json
     /// montre un aperçu.
     pub syntax_theme: String,
     /// Autocomplétion par un modèle local (llama.cpp), jamais dans settings.json : serveur (hôte:port, démarré par tenet

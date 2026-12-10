@@ -115,6 +115,8 @@ pub struct Palette {
     pub text: u32,
     pub comment: u32,
     pub keyword: u32,
+    /// Mots-clés en italique (`public`, `function`, `return`…).
+    pub keyword_italic: bool,
     pub string: u32,
     pub escape: u32,
     pub number: u32,
@@ -125,6 +127,10 @@ pub struct Palette {
     pub function: u32,
     pub builtin: u32,
     pub ty: u32,
+    /// Types natifs et conversions : `string`, `int`, `(int)`…
+    pub ty_builtin: u32,
+    /// Conversions : `(int)`, `(string)`.
+    pub cast: u32,
     pub operator: u32,
     pub punct: u32,
     pub bracket: u32,
@@ -135,23 +141,27 @@ pub struct Palette {
 pub const PALETTES: &[Palette] = &[
     // Graphite, comme l'interface (crmchelly/assets/themes/graphite.css) : gris neutres, un indigo
     // pour la structure ; rose, jaune doux et bleu ciel (chaînes) posés avec parcimonie.
-    Palette { name: "graphite", text: 0xd8d9de, comment: 0x62656e, keyword: 0x8f98f2, string: 0x74a2fa, escape: 0xe8d07e, number: 0xe8d07e, php_var: 0xf27ab8, this: 0xe8d07e, param: 0xdcc890, property: 0xb6bcf6, function: 0xa3abff, builtin: 0xf27ab8, ty: 0xf27ab8, operator: 0x9b9da6, punct: 0x5a5d66, bracket: 0x9b9da6, tag: 0x8f98f2, php_tag: 0x62656e },
+    Palette { name: "graphite", text: 0xd8d9de, comment: 0x62656e, keyword: 0x6fcf97, keyword_italic: true, string: 0x74a2fa, escape: 0xe8d07e, number: 0xe8d07e, php_var: 0xf7a1cd, this: 0xe8d07e, param: 0xdcc890, property: 0xb6bcf6, function: 0xa3abff, builtin: 0xf27ab8, ty: 0xf5a65f, ty_builtin: 0xededf0, cast: 0xc08af5, operator: 0x9b9da6, punct: 0x5a5d66, bracket: 0x9b9da6, tag: 0x8f98f2, php_tag: 0x62656e },
     // Tokyo Night, la palette d'origine.
-    Palette { name: "tokyo", text: 0xc0caf5, comment: 0x565f89, keyword: 0xbb9af7, string: 0x9ece6a, escape: 0x89ddff, number: 0xff9e64, php_var: 0x7dcfff, this: 0xff9e64, param: 0xe0af68, property: 0x73daca, function: 0x7aa2f7, builtin: 0x2ac3de, ty: 0x2ac3de, operator: 0x89ddff, punct: 0x5d6a92, bracket: 0x9abdf5, tag: 0x7aa2f7, php_tag: 0x9aa5ce },
+    Palette { name: "tokyo", text: 0xc0caf5, comment: 0x565f89, keyword: 0xbb9af7, keyword_italic: false, string: 0x9ece6a, escape: 0x89ddff, number: 0xff9e64, php_var: 0x7dcfff, this: 0xff9e64, param: 0xe0af68, property: 0x73daca, function: 0x7aa2f7, builtin: 0x2ac3de, ty: 0x2ac3de, ty_builtin: 0x2ac3de, cast: 0x2ac3de, operator: 0x89ddff, punct: 0x5d6a92, bracket: 0x9abdf5, tag: 0x7aa2f7, php_tag: 0x9aa5ce },
     // Darcula modernisé : les repères d'IntelliJ (mots-clés orange, chaînes vertes, variables violettes), plus lumineux.
-    Palette { name: "darcula", text: 0xbcc6d3, comment: 0x7a7e85, keyword: 0xe08b4f, string: 0x7fb069, escape: 0xd19a66, number: 0x6aa8e0, php_var: 0xb18ad6, this: 0xe08b4f, param: 0xc9b8e8, property: 0xb18ad6, function: 0xf0c674, builtin: 0x56b6c2, ty: 0x6fb3d2, operator: 0xbcc6d3, punct: 0x7f8794, bracket: 0xa9b4c2, tag: 0xe8bf6a, php_tag: 0xe08b4f },
+    Palette { name: "darcula", text: 0xbcc6d3, comment: 0x7a7e85, keyword: 0xe08b4f, keyword_italic: false, string: 0x7fb069, escape: 0xd19a66, number: 0x6aa8e0, php_var: 0xb18ad6, this: 0xe08b4f, param: 0xc9b8e8, property: 0xb18ad6, function: 0xf0c674, builtin: 0x56b6c2, ty: 0x6fb3d2, ty_builtin: 0x6fb3d2, cast: 0x6fb3d2, operator: 0xbcc6d3, punct: 0x7f8794, bracket: 0xa9b4c2, tag: 0xe8bf6a, php_tag: 0xe08b4f },
     // Catppuccin Mocha : pastels doux, très lisibles.
-    Palette { name: "catppuccin", text: 0xcdd6f4, comment: 0x6c7086, keyword: 0xcba6f7, string: 0xa6e3a1, escape: 0xf5c2e7, number: 0xfab387, php_var: 0xb4befe, this: 0xf38ba8, param: 0xeba0ac, property: 0x94e2d5, function: 0x89b4fa, builtin: 0x89dceb, ty: 0xf9e2af, operator: 0x89dceb, punct: 0x7f849c, bracket: 0x9399b2, tag: 0x89b4fa, php_tag: 0xa6adc8 },
+    Palette { name: "catppuccin", text: 0xcdd6f4, comment: 0x6c7086, keyword: 0xcba6f7, keyword_italic: false, string: 0xa6e3a1, escape: 0xf5c2e7, number: 0xfab387, php_var: 0xb4befe, this: 0xf38ba8, param: 0xeba0ac, property: 0x94e2d5, function: 0x89b4fa, builtin: 0x89dceb, ty: 0xf9e2af, ty_builtin: 0xf9e2af, cast: 0xf9e2af, operator: 0x89dceb, punct: 0x7f849c, bracket: 0x9399b2, tag: 0x89b4fa, php_tag: 0xa6adc8 },
     // Rosé Pine Moon : feutré, rose et or.
-    Palette { name: "rosepine", text: 0xe0def4, comment: 0x6e6a86, keyword: 0x3e8fb0, string: 0xf6c177, escape: 0xea9a97, number: 0xea9a97, php_var: 0xc4a7e7, this: 0xeb6f92, param: 0xc4a7e7, property: 0x9ccfd8, function: 0xea9a97, builtin: 0x9ccfd8, ty: 0x9ccfd8, operator: 0x908caa, punct: 0x6e6a86, bracket: 0x908caa, tag: 0x3e8fb0, php_tag: 0x908caa },
+    Palette { name: "rosepine", text: 0xe0def4, comment: 0x6e6a86, keyword: 0x3e8fb0, keyword_italic: false, string: 0xf6c177, escape: 0xea9a97, number: 0xea9a97, php_var: 0xc4a7e7, this: 0xeb6f92, param: 0xc4a7e7, property: 0x9ccfd8, function: 0xea9a97, builtin: 0x9ccfd8, ty: 0x9ccfd8, ty_builtin: 0x9ccfd8, cast: 0x9ccfd8, operator: 0x908caa, punct: 0x6e6a86, bracket: 0x908caa, tag: 0x3e8fb0, php_tag: 0x908caa },
     // Kanagawa : l'estampe japonaise, tons chauds et sourds.
-    Palette { name: "kanagawa", text: 0xdcd7ba, comment: 0x727169, keyword: 0x957fb8, string: 0x98bb6c, escape: 0xe6c384, number: 0xd27e99, php_var: 0xe6c384, this: 0xffa066, param: 0xb8b4d0, property: 0xe6c384, function: 0x7e9cd8, builtin: 0x7fb4ca, ty: 0x7aa89f, operator: 0xc0a36e, punct: 0x9cabca, bracket: 0x9cabca, tag: 0x7e9cd8, php_tag: 0x957fb8 },
+    Palette { name: "kanagawa", text: 0xdcd7ba, comment: 0x727169, keyword: 0x957fb8, keyword_italic: false, string: 0x98bb6c, escape: 0xe6c384, number: 0xd27e99, php_var: 0xe6c384, this: 0xffa066, param: 0xb8b4d0, property: 0xe6c384, function: 0x7e9cd8, builtin: 0x7fb4ca, ty: 0x7aa89f, ty_builtin: 0x7aa89f, cast: 0x7aa89f, operator: 0xc0a36e, punct: 0x9cabca, bracket: 0x9cabca, tag: 0x7e9cd8, php_tag: 0x957fb8 },
     // Néon : synthwave maîtrisé, rose, menthe et cyan.
-    Palette { name: "neon", text: 0xe2e4ff, comment: 0x7a7fb3, keyword: 0xff7edb, string: 0x72f1b8, escape: 0xfede5d, number: 0xf97e72, php_var: 0x36f9f6, this: 0xfe4450, param: 0xfede5d, property: 0x72f1b8, function: 0x36c5f9, builtin: 0xfede5d, ty: 0xfede5d, operator: 0xff7edb, punct: 0x6d72a8, bracket: 0xb6b1f2, tag: 0x72f1b8, php_tag: 0xff7edb },
+    Palette { name: "neon", text: 0xe2e4ff, comment: 0x7a7fb3, keyword: 0xff7edb, keyword_italic: false, string: 0x72f1b8, escape: 0xfede5d, number: 0xf97e72, php_var: 0x36f9f6, this: 0xfe4450, param: 0xfede5d, property: 0x72f1b8, function: 0x36c5f9, builtin: 0xfede5d, ty: 0xfede5d, ty_builtin: 0xfede5d, cast: 0xfede5d, operator: 0xff7edb, punct: 0x6d72a8, bracket: 0xb6b1f2, tag: 0x72f1b8, php_tag: 0xff7edb },
     // VS Code (Dark Modern), sur le fond très foncé de Tenet.
-    Palette { name: "vscode", text: 0xd4d4d4, comment: 0x6a9955, keyword: 0x569cd6, string: 0xce9178, escape: 0xd7ba7d, number: 0xb5cea8, php_var: 0x9cdcfe, this: 0x569cd6, param: 0x9cdcfe, property: 0x9cdcfe, function: 0xdcdcaa, builtin: 0xdcdcaa, ty: 0x4ec9b0, operator: 0xd4d4d4, punct: 0x808080, bracket: 0xffd700, tag: 0x569cd6, php_tag: 0x569cd6 },
+    Palette { name: "vscode", text: 0xd4d4d4, comment: 0x6a9955, keyword: 0x569cd6, keyword_italic: false, string: 0xce9178, escape: 0xd7ba7d, number: 0xb5cea8, php_var: 0x9cdcfe, this: 0x569cd6, param: 0x9cdcfe, property: 0x9cdcfe, function: 0xdcdcaa, builtin: 0xdcdcaa, ty: 0x4ec9b0, ty_builtin: 0x4ec9b0, cast: 0x4ec9b0, operator: 0xd4d4d4, punct: 0x808080, bracket: 0xffd700, tag: 0x569cd6, php_tag: 0x569cd6 },
+    // One Dark Pro (Atom, puis VS Code) : violet, vert, rouge corail, bleu et or.
+    Palette { name: "onedark", text: 0xabb2bf, comment: 0x7f848e, keyword: 0xc678dd, keyword_italic: false, string: 0x98c379, escape: 0x56b6c2, number: 0xd19a66, php_var: 0xe06c75, this: 0xe5c07b, param: 0xd19a66, property: 0xe06c75, function: 0x61afef, builtin: 0x56b6c2, ty: 0xe5c07b, ty_builtin: 0xe5c07b, cast: 0xe5c07b, operator: 0x56b6c2, punct: 0x7d8590, bracket: 0xabb2bf, tag: 0xe06c75, php_tag: 0xbe5046 },
+    // Dracula : rose, vert néon, jaune paille et violet, le classique des thèmes sombres.
+    Palette { name: "dracula", text: 0xf8f8f2, comment: 0x6272a4, keyword: 0xff79c6, keyword_italic: false, string: 0xf1fa8c, escape: 0xff79c6, number: 0xbd93f9, php_var: 0xf8f8f2, this: 0xbd93f9, param: 0xffb86c, property: 0xf8f8f2, function: 0x50fa7b, builtin: 0x8be9fd, ty: 0x8be9fd, ty_builtin: 0x8be9fd, cast: 0x8be9fd, operator: 0xff79c6, punct: 0x9ea8c7, bracket: 0xf8f8f2, tag: 0xff79c6, php_tag: 0xff79c6 },
     // Alabaster : presque monochrome, seuls chaînes, constantes, définitions et commentaires colorés.
-    Palette { name: "alabaster", text: 0xcecece, comment: 0xdfdf8e, keyword: 0xcecece, string: 0x95cb82, escape: 0x95cb82, number: 0xcc8bc9, php_var: 0xcecece, this: 0xcecece, param: 0xcecece, property: 0xcecece, function: 0x71ade7, builtin: 0xcecece, ty: 0xcecece, operator: 0xcecece, punct: 0x708b8d, bracket: 0x9aa6a8, tag: 0x71ade7, php_tag: 0x708b8d },
+    Palette { name: "alabaster", text: 0xcecece, comment: 0xdfdf8e, keyword: 0xcecece, keyword_italic: false, string: 0x95cb82, escape: 0x95cb82, number: 0xcc8bc9, php_var: 0xcecece, this: 0xcecece, param: 0xcecece, property: 0xcecece, function: 0x71ade7, builtin: 0xcecece, ty: 0xcecece, ty_builtin: 0xcecece, cast: 0xcecece, operator: 0xcecece, punct: 0x708b8d, bracket: 0x9aa6a8, tag: 0x71ade7, php_tag: 0x708b8d },
 ];
 
 static PALETTE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -176,7 +186,7 @@ pub fn syntax(hl: Highlight) -> (Color32, bool) {
     let c = |v: u32| rgb(v);
     match hl {
         Highlight::Comment => (c(p.comment), true),
-        Highlight::Keyword => (c(p.keyword), false),
+        Highlight::Keyword => (c(p.keyword), p.keyword_italic),
         Highlight::Modifier => (c(p.keyword), true),
         Highlight::String => (c(p.string), false),
         Highlight::Escape => (c(p.escape), false),
@@ -192,7 +202,8 @@ pub fn syntax(hl: Highlight) -> (Color32, bool) {
         Highlight::FunctionBuiltin => (c(p.builtin), false),
         Highlight::Decorator => (c(p.param), false),
         Highlight::Type | Highlight::Namespace => (c(p.ty), false),
-        Highlight::TypeBuiltin => (c(p.ty), true),
+        Highlight::TypeBuiltin => (c(p.ty_builtin), true),
+        Highlight::TypeCast => (c(p.cast), true),
         Highlight::Operator => (c(p.operator), false),
         // « ; » et « , » : présents partout, ils s'effacent pour laisser le code ressortir.
         Highlight::Punctuation => (c(p.punct), false),
@@ -201,7 +212,8 @@ pub fn syntax(hl: Highlight) -> (Color32, bool) {
         Highlight::Attribute => (c(p.keyword), true),
         Highlight::PhpTag => (c(p.php_tag), false),
         // Requête SQL dans une chaîne : lue comme du code, pas comme une chaîne.
-        Highlight::SqlKeyword => (c(p.keyword), false),
+        // Mots-clés en italique (Graphite) : le SQL garde l'indigo de la structure, droit.
+        Highlight::SqlKeyword => (c(if p.keyword_italic { p.tag } else { p.keyword }), false),
         Highlight::SqlString => (c(p.text), false),
         Highlight::SqlFunction => (c(p.function), false),
         Highlight::SqlType => (c(p.ty), false),
