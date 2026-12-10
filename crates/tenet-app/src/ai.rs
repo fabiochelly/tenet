@@ -263,15 +263,9 @@ fn worker(rx: Receiver<Request>, latest: Arc<AtomicU64>, answer: Arc<Mutex<Optio
             ctx.request_repaint();
         };
         let max = req.max_lines;
-        // Chaque morceau : publié aussitôt (les lignes s'affichent pendant la génération) ;
-        // arrêt dès qu'une demande plus récente arrive ou que les lignes suffisent.
-        let full = stream(sock, &req.prefix, &req.suffix, 256, &|so_far| {
-            if latest.load(Ordering::SeqCst) != req.id {
-                return false;
-            }
-            publish(&cut_lines(so_far, max), false);
-            so_far.matches('\n').count() < max
-        });
+        // La proposition n'est publiée qu'une fois complète (affichée d'un coup) ; arrêt dès
+        // qu'une demande plus récente arrive ou que les lignes suffisent.
+        let full = stream(sock, &req.prefix, &req.suffix, 256, &|so_far| latest.load(Ordering::SeqCst) == req.id && so_far.matches('\n').count() < max);
         if latest.load(Ordering::SeqCst) == req.id {
             publish(&cut_lines(&full.unwrap_or_default(), max), true);
         }
