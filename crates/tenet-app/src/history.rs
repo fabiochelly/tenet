@@ -161,7 +161,7 @@ fn parse_blame(out: &str) -> Vec<String> {
             author = a.to_string();
         } else if let Some(t) = l.strip_prefix("author-time ") {
             time = t.parse().unwrap_or(0);
-        } else if l.len() > 40 && l[..40].bytes().all(|b| b.is_ascii_hexdigit()) {
+        } else if l.len() > 40 && l.as_bytes()[..40].iter().all(|b| b.is_ascii_hexdigit()) {
             uncommitted = l.starts_with("0000000000000000000000000000000000000000");
         } else if l.starts_with('\t') {
             let first = author.split_whitespace().next().unwrap_or("").to_string();
@@ -174,6 +174,13 @@ fn parse_blame(out: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blame_survives_accents_at_byte_40() {
+        // « summary » dont le 40e octet tombe au milieu d'un « é » : plantait le fil.
+        let out = "0123456789012345678901234567890123456789 1 1 1\nauthor Fabio\nauthor-time 0\nsummary xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxé\n\tligne\n";
+        assert_eq!(parse_blame(out).len(), 1);
+    }
 
     #[test]
     fn dates_and_blame() {
