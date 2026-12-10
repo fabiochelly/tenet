@@ -296,7 +296,7 @@ fn parse_docstring(raw: &str) -> DocBlock {
 }
 
 /// Le commentaire de doc collé au-dessus d'une déclaration.
-fn doc_comment<'a>(node: Node, src: &'a [u8]) -> Option<&'a str> {
+pub fn doc_comment<'a>(node: Node, src: &'a [u8]) -> Option<&'a str> {
     let mut prev = node.prev_sibling();
     // TypeScript / JS : la déclaration peut être enveloppée (export, ambient).
     if prev.is_none()
