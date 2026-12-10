@@ -133,6 +133,9 @@ pub struct Palette {
 }
 
 pub const PALETTES: &[Palette] = &[
+    // Graphite, comme l'interface (crmchelly/assets/themes/graphite.css) : gris neutres, un indigo
+    // pour la structure, cyan, vert et ambre posés avec parcimonie.
+    Palette { name: "graphite", text: 0xd8d9de, comment: 0x62656e, keyword: 0x8f98f2, string: 0x6fcf9c, escape: 0xf0a45a, number: 0xf0a45a, php_var: 0x5ec4e2, this: 0xf0a45a, param: 0xe2b768, property: 0xb6bcf6, function: 0xa3abff, builtin: 0x5ec4e2, ty: 0x5ec4e2, operator: 0x9b9da6, punct: 0x5a5d66, bracket: 0x9b9da6, tag: 0x8f98f2, php_tag: 0x62656e },
     // Tokyo Night, la palette d'origine.
     Palette { name: "tokyo", text: 0xc0caf5, comment: 0x565f89, keyword: 0xbb9af7, string: 0x9ece6a, escape: 0x89ddff, number: 0xff9e64, php_var: 0x7dcfff, this: 0xff9e64, param: 0xe0af68, property: 0x73daca, function: 0x7aa2f7, builtin: 0x2ac3de, ty: 0x2ac3de, operator: 0x89ddff, punct: 0x5d6a92, bracket: 0x9abdf5, tag: 0x7aa2f7, php_tag: 0x9aa5ce },
     // Darcula modernisé : les repères d'IntelliJ (mots-clés orange, chaînes vertes, variables violettes), plus lumineux.

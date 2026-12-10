@@ -59,11 +59,11 @@ pub struct Settings {
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
     pub selection_style: String,
-    /// Couleurs du code : « tokyo », « darcula », « vscode », « catppuccin », « rosepine »,
+    /// Couleurs du code : « graphite », « tokyo », « darcula », « vscode », « catppuccin », « rosepine »,
     /// « kanagawa », « neon », « alabaster ». Survoler une valeur au-dessus de settings.json
     /// montre un aperçu.
     pub syntax_theme: String,
-    /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
+    /// Autocomplétion par un modèle local (llama.cpp), désactivée par défaut : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
     /// lignes au plus, pause de frappe avant la demande.
     pub ai_completion: bool,
@@ -127,8 +127,8 @@ impl Default for Settings {
             usage_counts: true,
             usage_style: "brackets-white".into(),
             selection_style: "outline".into(),
-            syntax_theme: "tokyo".into(),
-            ai_completion: true,
+            syntax_theme: "graphite".into(),
+            ai_completion: false,
             ai_server: String::new(),
             ai_model: String::new(),
             commit_model: String::new(),
