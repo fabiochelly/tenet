@@ -6680,25 +6680,34 @@ impl App {
                     return;
                 };
                 if cache.0 != *query {
+                    let started = crate::prof::enabled().then(Instant::now);
                     let q = query.trim().to_string();
                     let recent_rel: Vec<&Path> = recent_files.iter().take(20).filter_map(|p| p.strip_prefix(&root).ok()).collect();
                     let mut scored: Vec<(i64, usize)> = if q.is_empty() {
                         Vec::new()
                     } else {
+                        // Le score d'abord : il écarte presque tous les symboles avant les
+                        // comparaisons de chemins (dossiers exclus, fichiers récents).
                         index
                             .symbols
                             .iter()
                             .enumerate()
-                            .filter(|(_, s)| !excluded_rel.iter().any(|d| s.path.starts_with(d)))
                             .filter_map(|(i, s)| {
+                                let sc = search::symbol_score(&s.name, &q)?;
+                                if excluded_rel.iter().any(|d| s.path.starts_with(d)) {
+                                    return None;
+                                }
                                 // Les fichiers ouverts récemment d'abord, à pertinence voisine.
                                 let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
-                                search::symbol_score(&s.name, &q).map(|sc| (sc + recent, i))
+                                Some((sc + recent, i))
                             })
                             .collect()
                     };
                     scored.sort_by(|a, b| b.0.cmp(&a.0));
                     *cache = (query.clone(), scored.into_iter().take(200).map(|(_, i)| i).collect());
+                    if let Some(t) = started {
+                        crate::prof::log(&format!("Ctrl-N « {q} » : {} symboles, {:.2} ms", index.symbols.len(), t.elapsed().as_secs_f64() * 1000.0));
+                    }
                 }
                 let rows: Vec<PickRow> = cache
                     .1
