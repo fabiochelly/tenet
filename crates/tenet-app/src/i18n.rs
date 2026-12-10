@@ -435,6 +435,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("dépôt distant injoignable (réseau)", "remote unreachable (network)", "remoto inaccesible (red)"),
     ("refusé par un hook pre-push", "refused by a pre-push hook", "rechazado por un hook pre-push"),
     ("commit fait, mais l'envoi a échoué : {}", "committed, but the push failed: {}", "commit hecho, pero el envío falló: {}"),
+    ("Tous les onglets", "All tabs", "Todas las pestañas"),
     ("Déploiement en cours", "Deployment in progress", "Despliegue en curso"),
     ("Poussé vers le dépôt distant", "Pushed to the remote", "Enviado al remoto"),
     ("Validation et envoi…", "Committing and pushing…", "Confirmando y enviando…"),
