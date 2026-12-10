@@ -5382,7 +5382,8 @@ impl App {
                         let a = if active { 1.0 } else { 0.35 * h };
                         // Un trait court qui s'estompe à gauche et à droite.
                         let half = if active { 24.0 } else { 12.0 };
-                        let (lx, y) = (x + name_w / 2.0, (name_bottom + 4.0).min(r.max.y - 4.0));
+                        // Au pied de la barre, comme neon.
+                        let (lx, y) = (x + name_w / 2.0, bar.bottom() - 2.0);
                         let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 2.0));
                         let c = theme::ACCENT_TEXT.gamma_multiply(a);
                         widgets::gradient_bar(pt, bar_r, &[Color32::TRANSPARENT, c, c, Color32::TRANSPARENT]);
@@ -8591,7 +8592,6 @@ enum TabStyle {
     GlassCrystal,
     GlassIce,
     GlassObsidian,
-    LedBar,
     Inset,
     Ember,
 }
@@ -8607,7 +8607,6 @@ impl TabStyle {
             "glass-crystal" => Self::GlassCrystal,
             "glass-ice" => Self::GlassIce,
             "glass-obsidian" => Self::GlassObsidian,
-            "led-bar" => Self::LedBar,
             "inset" => Self::Inset,
             "ember" => Self::Ember,
             "segmented" => Self::Segmented,
@@ -8648,8 +8647,8 @@ impl GlassLook {
             // Verre teinté d'accent, sombre, reflet en biais.
             // Verre fumé neutre.
             TabStyle::GlassSmoke => GlassLook { top: Color32::from_black_alpha(70), bottom: Color32::from_black_alpha(120), rim: 24, rim_dark: 0, sheen: 0, chroma: false, frost: false, foot: None, edges: true, spec: false, base: 44 },
-            // Cristal : presque transparent, bords irisés, reflet vif.
-            TabStyle::GlassCrystal => GlassLook { top: Color32::from_white_alpha(7), bottom: Color32::from_white_alpha(2), rim: 60, rim_dark: 50, sheen: 0, chroma: true, frost: false, foot: Some(pink), edges: true, spec: true, base: 0 },
+            // Cristal : comme l'obsidienne, lumière rose au pied.
+            TabStyle::GlassCrystal => GlassLook { top: Color32::from_black_alpha(150), bottom: Color32::from_black_alpha(200), rim: 70, rim_dark: 100, sheen: 0, chroma: false, frost: false, foot: Some(pink), edges: true, spec: true, base: 0 },
             // Glace : teinte cyan froide.
             TabStyle::GlassIce => GlassLook { top: theme::NEON.gamma_multiply(0.16), bottom: theme::NEON.gamma_multiply(0.04), rim: 56, rim_dark: 60, sheen: 0, chroma: false, frost: false, foot: Some(theme::NEON), edges: true, spec: true, base: 0 },
             // Obsidienne : verre noir, lumière d'arête.
@@ -8814,26 +8813,6 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                     let c = if t < 0.5 { theme::NEON.lerp_to_gamma(theme::ACCENT_TEXT, t * 2.0) } else { theme::ACCENT_TEXT.lerp_to_gamma(PINK, (t - 0.5) * 2.0) };
                     c.gamma_multiply(a)
                 });
-            }
-        }
-        TabStyle::LedBar => {
-            // Une diode allongée sous chaque onglet : éteinte (gris sombre), allumée en bleu sous
-            // l'actif, avec un halo serré.
-            let c = pos2(r.center().x, ((r.max.y + bar.bottom()) / 2.0).min(bar.bottom() - 3.0));
-            let led = |pt: &egui::Painter, rad: f32, col: Color32| {
-                pt.rect_filled(Rect::from_center_size(c, vec2(14.0 + 2.0 * rad, 2.0 * rad.min(1.5) + (rad - 1.5).max(0.0) * 2.0)), rad.max(1.0), col);
-            };
-            if active {
-                widgets::glow_up(pt, Rect::from_min_max(pos2(c.x - 18.0, c.y - 8.0), pos2(c.x + 18.0, c.y)), theme::NEON.gamma_multiply(0.06));
-                for (rad, al) in [(3.6, 0.08), (2.6, 0.2)] {
-                    led(pt, rad, theme::NEON.gamma_multiply(al));
-                }
-                led(pt, 1.6, theme::mix(theme::NEON, Color32::WHITE, 0.55));
-            } else {
-                led(pt, 1.6, theme::mix(theme::BORDER_STRONG, theme::NEON, 0.35 * h));
-                if h > 0.0 {
-                    led(pt, 3.5, theme::NEON.gamma_multiply(0.12 * h));
-                }
             }
         }
         TabStyle::Inset => {

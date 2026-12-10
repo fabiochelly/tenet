@@ -58,10 +58,10 @@ pub struct Settings {
     pub breadcrumbs: bool,
     /// Look des onglets : « pill » (boutons), « neon » (lueur néon bleue au pied),
     /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté),
-    /// « minimal » (texte seul, trait fondu sous le nom), « beam » (faisceau au sommet),
-    /// « prism » (contour dégradé), « led-bar » (diode bleue allongée sous l'onglet),
+    /// « minimal » (texte seul, trait fondu au pied), « beam » (faisceau au sommet),
+    /// « prism » (contour dégradé),
     /// « inset » (onglet enfoncé), « ember » (braise). En verre : « glass-smoke » (fumé),
-    /// « glass-crystal » (cristal irisé), « glass-ice » (glace), « glass-obsidian » (verre noir).
+    /// « glass-crystal » (verre noir, lumière rose), « glass-ice » (glace), « glass-obsidian » (verre noir).
     /// Survoler une valeur au-dessus de settings.json montre un aperçu.
     pub tab_style: String,
     /// Occurrences du nom sous le curseur : « fill », « underline », « halo », « frame », « brackets »,
