@@ -6323,6 +6323,7 @@ impl eframe::App for App {
                 "git" => self.run(&ctx, Cmd::GitOperations),
                 "commit" => self.run(&ctx, Cmd::GitCommit),
                 "deploy" => self.run(&ctx, Cmd::Deployments),
+                "databases" => self.run(&ctx, Cmd::Databases),
                 "about" => self.run(&ctx, Cmd::About),
                 "bookmark" => self.toggle_numbered(3),
                 "select" => {
