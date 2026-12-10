@@ -141,7 +141,7 @@ pub struct Palette {
 pub const PALETTES: &[Palette] = &[
     // Graphite, comme l'interface (crmchelly/assets/themes/graphite.css) : gris neutres, un indigo
     // pour la structure ; rose, jaune doux et bleu ciel (chaînes) posés avec parcimonie.
-    Palette { name: "graphite", text: 0xd8d9de, comment: 0x62656e, keyword: 0x8f98f2, keyword_italic: true, string: 0x74a2fa, escape: 0xe8d07e, number: 0xe8d07e, php_var: 0xededf0, this: 0xe8d07e, param: 0xdcc890, property: 0xb6bcf6, function: 0xa3abff, builtin: 0xf27ab8, ty: 0xf5a65f, ty_builtin: 0xededf0, cast: 0xc08af5, operator: 0x9b9da6, punct: 0x5a5d66, bracket: 0x9b9da6, tag: 0x8f98f2, php_tag: 0x62656e },
+    Palette { name: "graphite", text: 0xd8d9de, comment: 0x62656e, keyword: 0x8f98f2, keyword_italic: true, string: 0x74a2fa, escape: 0xe8d07e, number: 0xe8d07e, php_var: 0xededf0, this: 0xe8d07e, param: 0xdcc890, property: 0xb6bcf6, function: 0xa3abff, builtin: 0xf27ab8, ty: 0xf5a65f, ty_builtin: 0x7fc4c8, cast: 0xc08af5, operator: 0x9b9da6, punct: 0x5a5d66, bracket: 0x9b9da6, tag: 0x8f98f2, php_tag: 0x62656e },
     // Tokyo Night, la palette d'origine.
     Palette { name: "tokyo", text: 0xc0caf5, comment: 0x565f89, keyword: 0xbb9af7, keyword_italic: false, string: 0x9ece6a, escape: 0x89ddff, number: 0xff9e64, php_var: 0x7dcfff, this: 0xff9e64, param: 0xe0af68, property: 0x73daca, function: 0x7aa2f7, builtin: 0x2ac3de, ty: 0x2ac3de, ty_builtin: 0x2ac3de, cast: 0x2ac3de, operator: 0x89ddff, punct: 0x5d6a92, bracket: 0x9abdf5, tag: 0x7aa2f7, php_tag: 0x9aa5ce },
     // Darcula modernisé : les repères d'IntelliJ (mots-clés orange, chaînes vertes, variables violettes), plus lumineux.
