@@ -475,6 +475,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Bloc copié dans l'onglet du fichier de gauche (non enregistré, Ctrl-Z possible)", "Block copied into the left file's tab (unsaved, Ctrl-Z to undo)", "Bloque copiado en la pestaña del archivo izquierdo (sin guardar, Ctrl-Z posible)"),
     ("Bloc copié dans {}", "Block copied into {}", "Bloque copiado en {}"),
     ("Ouvrez d'abord le fichier à comparer", "Open the file to compare first", "Abra primero el archivo a comparar"),
+    ("Ouvrez d'abord un fichier", "Open a file first", "Abra primero un archivo"),
     ("Comparer le fichier actif avec…", "Compare the active file with…", "Comparar el archivo activo con…"),
     ("absent", "absent", "ausente"),
     ("Copier ce bloc à gauche (←)", "Copy this block to the left (←)", "Copiar este bloque a la izquierda (←)"),

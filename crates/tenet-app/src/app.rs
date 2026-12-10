@@ -2143,6 +2143,14 @@ impl App {
             }
             Cmd::ToggleBlame => {
                 let root = self.root.clone();
+                // Depuis un diff ou un historique : le fichier concerné s'ouvre, annoté.
+                if self.editor().is_none() {
+                    let Some(p) = self.current_file() else {
+                        self.message = Some((t("Ouvrez d'abord un fichier").into(), true));
+                        return;
+                    };
+                    self.open(ctx, &p, None);
+                }
                 if let Some(t) = self.editor() {
                     if t.blame.is_some() {
                         t.blame = None;
@@ -2264,7 +2272,10 @@ impl App {
             Cmd::GitLog | Cmd::FileHistory => {
                 let top = self.git_top();
                 let file = if cmd == Cmd::FileHistory {
-                    let Some(p) = self.editor().and_then(|t| t.doc.path.clone()) else { return };
+                    let Some(p) = self.current_file() else {
+                        self.message = Some((t("Ouvrez d'abord un fichier").into(), true));
+                        return;
+                    };
                     Some(p.strip_prefix(&top).unwrap_or(&p).to_path_buf())
                 } else {
                     None
@@ -3129,6 +3140,19 @@ impl App {
     }
 
     /// Le dossier du dépôt (celui de `git status`), sinon la racine du projet.
+    /// Le fichier de l'onglet actif : éditeur, tableur, diff, historique local, ou historique
+    /// git d'un fichier.
+    fn current_file(&self) -> Option<PathBuf> {
+        match self.tabs.get(self.active)? {
+            Tab::Editor(t) => t.doc.path.clone(),
+            Tab::Sheet(s) => s.path().map(Path::to_path_buf),
+            Tab::Diff(d) => Some(d.path.clone()),
+            Tab::History(h) => Some(h.path.clone()),
+            Tab::Log(l) => l.file.as_ref().map(|f| l.top.join(f)),
+            _ => None,
+        }
+    }
+
     fn git_top(&self) -> PathBuf {
         self.git_status.lock().unwrap().as_ref().map(|g| g.top.clone()).filter(|t| !t.as_os_str().is_empty()).unwrap_or_else(|| self.root.clone())
     }
@@ -6980,6 +7004,8 @@ impl eframe::App for App {
             match c.as_str() {
                 "git" => self.run(&ctx, Cmd::GitOperations),
                 "commit" => self.run(&ctx, Cmd::GitCommit),
+                "filehistory" => self.run(&ctx, Cmd::FileHistory),
+                "blame" => self.run(&ctx, Cmd::ToggleBlame),
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "databases" => self.run(&ctx, Cmd::Databases),
                 "about" => self.run(&ctx, Cmd::About),
