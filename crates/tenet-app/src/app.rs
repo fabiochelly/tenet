@@ -4993,10 +4993,16 @@ impl App {
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
                     };
-                    let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), if active { widgets::medium(12.5) } else { FontId::proportional(12.5) }, theme::TEXT);
-                    job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                    let g = ui.painter().layout_job(job);
-                    let w = 10.0 + 14.0 + 8.0 + g.size().x + 8.0 + 16.0 + 8.0;
+                    let layout = |font: FontId| {
+                        let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font, theme::TEXT);
+                        job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        ui.painter().layout_job(job)
+                    };
+                    // La largeur vient toujours du nom en gras : activer un onglet ne le
+                    // redimensionne pas et ne décale pas les suivants.
+                    let wide = layout(widgets::medium(12.5));
+                    let g = if active { wide.clone() } else { layout(FontId::proportional(12.5)) };
+                    let w = 10.0 + 14.0 + 8.0 + wide.size().x + 8.0 + 16.0 + 8.0;
                     let tab_h = if style == TabStyle::Segmented { 26.0 } else { 28.0 };
                     let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click());
                     let r = match style {
@@ -8037,8 +8043,12 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
         TabStyle::Underline => {
             if active {
                 pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.55));
-                let line = Rect::from_min_max(pos2(r.min.x + 6.0, bar.bottom() - 2.0), pos2(r.max.x - 6.0, bar.bottom()));
-                widgets::gradient_rule(pt, line, theme::ACCENT, PINK);
+                // Dégradé cyan → violet → rose, franc d'un bout à l'autre, sur un léger halo.
+                let stops = [theme::NEON, theme::ACCENT_TEXT, PINK];
+                let line = Rect::from_min_max(pos2(r.min.x + 6.0, bar.bottom() - 2.5), pos2(r.max.x - 6.0, bar.bottom()));
+                let glow: Vec<Color32> = stops.iter().map(|c| c.gamma_multiply(0.22)).collect();
+                widgets::gradient_bar(pt, line.expand2(vec2(0.0, 2.0)).with_max_y(bar.bottom()), &glow);
+                widgets::gradient_bar(pt, line, &stops);
             } else if h > 0.0 {
                 pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.6 * h));
             }
@@ -8063,7 +8073,7 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 // fond dans l'éditeur), liseré d'accent en haut.
                 let open = r.with_max_y(r.max.y + 3.0);
                 pt.rect(open, top, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
-                widgets::gradient_rule(pt, Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y), pos2(r.max.x - 8.0, r.min.y + 2.0)), theme::ACCENT, PINK);
+                widgets::gradient_bar(pt, Rect::from_min_max(pos2(r.min.x + 8.0, r.min.y), pos2(r.max.x - 8.0, r.min.y + 2.0)), &[theme::NEON, theme::ACCENT_TEXT, PINK]);
             } else {
                 if h > 0.0 {
                     pt.rect_filled(r.shrink2(vec2(2.0, 0.0)).with_max_y(r.max.y - 4.0), 7.0, theme::RAISE.gamma_multiply(h));

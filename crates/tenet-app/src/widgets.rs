@@ -313,6 +313,32 @@ pub fn gradient_rule(painter: &egui::Painter, r: egui::Rect, a: Color32, b: Colo
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Une barre en dégradé franc par les couleurs `stops`, à pleine opacité sur toute sa largeur
+/// (contrairement à [`gradient_rule`], qui s'efface).
+pub fn gradient_bar(painter: &egui::Painter, r: egui::Rect, stops: &[Color32]) {
+    if stops.is_empty() {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    let n = 32;
+    for k in 0..=n {
+        let f = k as f32 / n as f32;
+        let pos = f * (stops.len() - 1) as f32;
+        let i = (pos.floor() as usize).min(stops.len() - 1);
+        let j = (i + 1).min(stops.len() - 1);
+        let c = crate::theme::mix(stops[i], stops[j], pos - i as f32);
+        let x = r.left() + r.width() * f;
+        mesh.colored_vertex(egui::pos2(x, r.top()), c);
+        mesh.colored_vertex(egui::pos2(x, r.bottom()), c);
+        if k > 0 {
+            let i = (2 * k) as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// La flèche des listes déroulantes : un chevron, jamais le triangle plein d'egui.
 pub fn combo_chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
     crate::icons::paint(ui.painter(), crate::icons::Icon::ChevronDown, egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 13.0)), visuals.fg_stroke.color);
