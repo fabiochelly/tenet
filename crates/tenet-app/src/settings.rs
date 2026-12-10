@@ -57,11 +57,10 @@ pub struct Settings {
     /// en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.
     pub breadcrumbs: bool,
     /// Look des onglets : « pill » (boutons), « neon » (lueur néon bleue au pied),
-    /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté),
-    /// « minimal » (texte seul, trait fondu au pied), « beam » (faisceau au sommet),
-    /// « prism » (contour dégradé),
-    /// « inset » (onglet enfoncé), « ember » (braise). En verre : « glass-smoke » (fumé),
-    /// « glass-crystal » (verre noir, lumière rose), « glass-ice » (glace), « glass-obsidian » (verre noir).
+    /// « ember » (lueur orange au pied), « chrome » (onglet actif fondu dans l'éditeur),
+    /// « segmented » (contrôle segmenté), « minimal » (texte seul, trait fondu au pied),
+    /// « prism » (contour dégradé), « inset » (onglet enfoncé), « glass » (verre fumé),
+    /// « ice » (verre teinté cyan), « obsidian » (verre noir, lumière d'accent).
     /// Survoler une valeur au-dessus de settings.json montre un aperçu.
     pub tab_style: String,
     /// Occurrences du nom sous le curseur : « fill », « underline », « halo », « frame », « brackets »,

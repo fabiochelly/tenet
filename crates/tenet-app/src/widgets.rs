@@ -342,17 +342,6 @@ pub fn gradient_bar(painter: &egui::Painter, r: egui::Rect, stops: &[Color32]) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Un dégradé vertical, de `top` en haut à `bottom` en bas.
-pub fn gradient_vbar(painter: &egui::Painter, r: egui::Rect, top: Color32, bottom: Color32) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(r.left_top(), top);
-    mesh.colored_vertex(r.right_top(), top);
-    mesh.colored_vertex(r.left_bottom(), bottom);
-    mesh.colored_vertex(r.right_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    painter.add(egui::Shape::mesh(mesh));
-}
 
 /// La flèche des listes déroulantes : un chevron, jamais le triangle plein d'egui.
 pub fn combo_chevron(ui: &egui::Ui, rect: egui::Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
@@ -429,21 +418,28 @@ pub fn glow_up(painter: &egui::Painter, r: egui::Rect, color: Color32) {
 }
 
 /// Un halo en demi-ellipse posé sur `base` (centre du bas) : nul aux extrémités, haut de
-/// `height` au centre, la couleur pleine en bas, transparente en haut.
+/// `height` au centre. Il s'efface vers le haut et vers les bouts, sans contour visible.
 pub fn glow_ellipse(painter: &egui::Painter, base: egui::Pos2, half: f32, height: f32, color: Color32) {
-    const N: u32 = 24;
+    const N: u32 = 32;
+    // Rangées : (fraction de la hauteur, intensité) ; la lumière décroît vite en montant.
+    const ROWS: [(f32, f32); 4] = [(0.0, 1.0), (0.3, 0.45), (0.65, 0.12), (1.0, 0.0)];
     let mut mesh = egui::Mesh::default();
     for k in 0..=N {
         let t = k as f32 / N as f32 * 2.0 - 1.0;
         let x = base.x + t * half;
-        let h = height * (1.0 - t * t).max(0.0).sqrt();
-        mesh.colored_vertex(egui::pos2(x, base.y - h), Color32::TRANSPARENT);
-        mesh.colored_vertex(egui::pos2(x, base.y), color);
+        let profile = (1.0 - t * t).max(0.0);
+        let h = height * profile.sqrt();
+        for (fy, i) in ROWS {
+            mesh.colored_vertex(egui::pos2(x, base.y - h * fy), color.gamma_multiply(i * profile));
+        }
     }
+    let n = ROWS.len() as u32;
     for k in 0..N {
-        let (a, b) = (2 * k, 2 * k + 2);
-        mesh.add_triangle(a, a + 1, b);
-        mesh.add_triangle(b, a + 1, b + 1);
+        for row in 0..n - 1 {
+            let (a, b) = (k * n + row, (k + 1) * n + row);
+            mesh.add_triangle(a, a + 1, b);
+            mesh.add_triangle(b, a + 1, b + 1);
+        }
     }
     painter.add(mesh);
 }
