@@ -1071,8 +1071,8 @@ impl App {
                 if linters_changed {
                     self.drop_disabled_linters();
                 }
+                theme::set_palette(&self.settings.syntax_theme);
                 if size_changed {
-                    theme::set_palette(&self.settings.syntax_theme);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
                 if font_changed {
@@ -2121,7 +2121,6 @@ impl App {
 
     fn zoom(&mut self, ctx: &egui::Context, delta: f32) {
         self.settings.code_font_size = (self.settings.code_font_size + delta).clamp(8.0, 40.0);
-        theme::set_palette(&self.settings.syntax_theme);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
     }
 
@@ -2905,6 +2904,7 @@ impl App {
         let y2 = bar.min.y + 38.0;
         let mut edit: Option<(std::ops::Range<usize>, String)> = None;
         let mut rx = bar.max.x - 10.0;
+        let mut hovered_palette: Option<String> = None;
 
         // « Ajouter une clé » : celles qui manquent au fichier.
         let missing: Vec<&help::KeyDoc> = help::keys().iter().filter(|k| !present.contains(&k.key)).collect();
@@ -2971,6 +2971,9 @@ impl App {
                     let fill = if on { theme::ACCENT } else { theme::mix(theme::RAISE, theme::RAISE_2, h) };
                     pt.rect(r, 6.0, fill, Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER_STRONG }), egui::StrokeKind::Inside);
                     pt.galley(pos2(r.min.x + 8.0, y1 - g.size().y / 2.0), g, if on { Color32::WHITE } else { theme::TEXT });
+                    if resp.hovered() && k.key == "syntax_theme" {
+                        hovered_palette = Some(c.trim_matches('"').to_string());
+                    }
                     if resp.clicked()
                         && !on
                         && let Some((a, b)) = help::value_span(&line_text)
@@ -2995,6 +2998,16 @@ impl App {
                 let g = pt.layout_no_wrap(hint, FontId::proportional(12.0), theme::FAINT);
                 pt.galley(pos2(bar.min.x + 34.0, y2 - g.size().y / 2.0), g, theme::FAINT);
             }
+        }
+        // Couleurs du code : la palette survolée s'applique tout de suite (aperçu), sinon celle du
+        // fichier ; un exemple de code la montre tant que le curseur est sur la clé.
+        let want = hovered_palette.clone().unwrap_or_else(|| self.settings.syntax_theme.clone());
+        if theme::palette().name != want {
+            theme::set_palette(&want);
+            ctx.request_repaint();
+        }
+        if key.is_some_and(|k| k.key == "syntax_theme") {
+            palette_sample(ctx, pos2(bar.max.x - 16.0, bar.max.y + 10.0), hovered_palette.is_some());
         }
         if let Some((range, text)) = edit
             && let Some(Tab::Editor(tab)) = self.tabs.get_mut(self.active)
@@ -7278,4 +7291,45 @@ mod suppress_tests {
             assert!(crate::suppress::filter(Some(&text), Language::Php, vec![d], &[]).is_empty(), "choix {pick}");
         }
     }
+}
+
+/// Un petit fichier PHP coloré avec la palette en cours, sous la barre de settings.json.
+fn palette_sample(ctx: &egui::Context, right_top: egui::Pos2, preview: bool) {
+    const SAMPLE: &str = "<?php\n\nnamespace App\\Stock;\n\n/** Les produits en stock, par entrepôt. */\nfinal class Inventory extends Model\n{\n    private const LIMIT = 50;\n\n    public function where(int $min = 0): string\n    {\n        $where = $this->filters_where();\n        if ($min > 0) $where[] = \"qty > {$min}\";\n        return $where ? 'WHERE ' . implode(' AND ', $where) : '';\n    }\n\n    public static function load(): ?array\n    {\n        // Requête préparée, 50 lignes au plus.\n        return db::row(\"SELECT id, name FROM vc_stocks LIMIT \" . self::LIMIT);\n    }\n}\n";
+    let doc = tenet_core::Document::new(SAMPLE, tenet_core::Language::Php);
+    let n = doc.rope.len_lines();
+    let spans = doc.highlight_lines(0..n);
+    let font = FontId::monospace(13.0);
+    let mut job = egui::text::LayoutJob::default();
+    for (i, line) in SAMPLE.lines().enumerate() {
+        let line_spans = spans.get(i).map_or(&[][..], |v| v.as_slice());
+        let chars: Vec<char> = line.chars().collect();
+        let mut col = 0;
+        while col < chars.len() {
+            let hl = line_spans.iter().find(|s| s.0 <= col && col < s.1).map(|s| s.2);
+            let mut end = col + 1;
+            while end < chars.len() && line_spans.iter().find(|s| s.0 <= end && end < s.1).map(|s| s.2) == hl {
+                end += 1;
+            }
+            let (color, italic) = hl.map_or((theme::code_text(), false), theme::syntax);
+            let piece: String = chars[col..end].iter().collect();
+            job.append(&piece, 0.0, egui::TextFormat { font_id: font.clone(), color, italics: italic, ..Default::default() });
+            col = end;
+        }
+        job.append("\n", 0.0, egui::TextFormat { font_id: font.clone(), ..Default::default() });
+    }
+    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+    let size = galley.size() + vec2(36.0, 52.0);
+    egui::Area::new(egui::Id::unique("palette-sample"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(right_top - vec2(size.x, 0.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            let pt = ui.painter();
+            pt.rect(r, 10.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+            let title = if preview { tr!("Aperçu : {}", theme::palette().name) } else { tr!("Palette : {}", theme::palette().name) };
+            pt.text(r.min + vec2(18.0, 14.0), egui::Align2::LEFT_TOP, title, widgets::semibold(12.0), theme::MUTED);
+            pt.galley(r.min + vec2(18.0, 38.0), galley, theme::code_text());
+        });
 }

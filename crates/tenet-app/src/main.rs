@@ -101,6 +101,10 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx, settings.code_font.as_deref());
             theme::set_palette(&settings.syntax_theme);
+            // Essais : TENET_SYNTAX=<palette> l'emporte au lancement.
+            if let Ok(p) = std::env::var("TENET_SYNTAX") {
+                theme::set_palette(&p);
+            }
             theme::apply_style(&cc.egui_ctx, settings.ui_font_size, settings.code_font_size);
             Ok(Box::new(app::App::new(&cc.egui_ctx, root, open, settings, message)))
         }),
