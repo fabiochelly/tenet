@@ -9,7 +9,6 @@ pub mod colcache;
 pub mod combine;
 pub mod compare;
 pub mod convert;
-pub mod diagnose;
 pub mod dupes;
 pub mod edit;
 pub mod enc;

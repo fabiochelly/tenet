@@ -33,7 +33,6 @@ pub struct Palette {
     pub surf_2: Color32,
     pub surf_3: Color32,
     pub bar_2: Color32,
-    pub filter_bg: Color32,
     /// A button joined to a field (the ƒx before the search box).
     pub addon_bg: Color32,
     pub brd: Color32,
@@ -247,31 +246,6 @@ impl Palette {
     }
 }
 
-/// How much the grid draws beyond the values (the status bar's colour wheel), saved in the
-/// config: `ALL`; `NO_TYPES`, numbers and dates in the text's colour; `RAW`, the values as plain
-/// text — no type colours, pills, checks, swatches, links, colour scales nor data bars.
-/// Global: it only changes how cells are drawn.
-pub const ALL: u8 = 2;
-pub const NO_TYPES: u8 = 1;
-pub const RAW: u8 = 0;
-static LOOK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ALL);
-
-pub fn look() -> u8 {
-    LOOK.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn set_look(l: u8) {
-    LOOK.store(l.min(ALL), std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn type_colors() -> bool {
-    look() == ALL
-}
-
-pub fn raw() -> bool {
-    look() == RAW
-}
-
 
 /// La palette de la grille.
 pub fn palette() -> &'static Palette {
@@ -279,7 +253,7 @@ pub fn palette() -> &'static Palette {
         use crate::theme as t;
         Palette {
             bg: t::EDITOR_BG, bg_deep: t::BG, surf: t::SOLID, surf_2: t::RAISE,
-            surf_3: t::RAISE_2, bar_2: t::SOLID, filter_bg: t::FIELD, brd: t::BORDER,
+            surf_3: t::RAISE_2, bar_2: t::SOLID, brd: t::BORDER,
             brd_2: t::BORDER_STRONG, scroll: t::BORDER_STRONG, txt: h(0xc0caf5), txt_hi: t::TEXT,
             txt_strong: h(0xffffff), txt_mut: t::MUTED, txt_sub: h(0x7d8090), txt_dim: t::FAINT,
             txt_faint: h(0x4a4d56), tip_bg: h(0x0c0d11), tip_fg: t::TEXT, tip_brd: t::BORDER_STRONG,
@@ -313,16 +287,12 @@ pub fn palette() -> &'static Palette {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Metrics {
     // ---- Grid ----
-    /// A data row, its 1 px bottom rule included: the density's (`DENSITIES`), 32 by default.
+    /// A data row, its 1 px bottom rule included.
     pub row_h: f32,
     /// The titles' line: 32 + 1 (its rule only when no chart follows).
     pub header_h: f32,
     /// The column charts under the titles, one block with them (68 tall together): 34 + 1 (hidden: 0).
     pub spk_h: f32,
-    /// The filter row: 28 + 1 (hidden: 0).
-    pub filter_h: f32,
-    /// The totals row: a 1 px top rule (`brd_2`) and the rest, as tall as a data row.
-    pub totals_h: f32,
     /// The row-number gutter: 70 + 2 × 10 padding + its 2 px `prim` rule on the right.
     pub gutter_w: f32,
     pub gutter_rule_w: f32,
@@ -340,9 +310,6 @@ pub struct Metrics {
     pub col_title_pad_r: f32,
     /// Type icon before a title (Aa, #, calendar): 16 px tall, min 16 wide, 7 px gap after.
     pub type_icon: f32,
-    /// Filter box of the filter row: 22 px tall, 5 px from the cell's sides, text 24 px in (magnifier at 7).
-    pub filter_box_h: f32,
-    pub filter_cell_pad_x: f32,
     /// Column chart box: 27 px tall, padding 1 top / 7 bottom / 10 sides.
     pub spk_box_h: f32,
     /// Gauge / ribbon at the box's bottom: 4 px, radius 2; the curve stops 3 px above it.
@@ -403,18 +370,12 @@ pub struct Metrics {
     pub font_title: f32,
 }
 
-/// The rows' densities: (name, row height), the setting's order.
-pub const DENSITIES: [(&str, f32); 3] = [("Compacte", 28.0), ("Normale", 32.0), ("Aérée", 38.0)];
-pub const DEFAULT_DENSITY: usize = 1;
-
 impl Default for Metrics {
     fn default() -> Self {
         Self {
-            row_h: DENSITIES[DEFAULT_DENSITY].1,
+            row_h: 32.0,
             header_h: 33.0,
             spk_h: 35.0,
-            filter_h: 29.0,
-            totals_h: DENSITIES[DEFAULT_DENSITY].1,
             gutter_w: 92.0,
             gutter_rule_w: 2.0,
             cell_pad_x: 10.0,
@@ -425,8 +386,6 @@ impl Default for Metrics {
             col_menu: 20.0,
             col_title_pad_r: 26.0,
             type_icon: 16.0,
-            filter_box_h: 22.0,
-            filter_cell_pad_x: 5.0,
             spk_box_h: 27.0,
             spk_gauge_h: 4.0,
             dot_d: 7.0,
@@ -464,20 +423,6 @@ impl Default for Metrics {
             font_micro: 9.0,
             font_title: 14.5,
         }
-    }
-}
-
-impl Metrics {
-
-    /// The rows at density `d` (an index of `DENSITIES`; past them, the default).
-    pub fn set_density(&mut self, d: usize) {
-        let h = DENSITIES.get(d).map_or(DENSITIES[DEFAULT_DENSITY].1, |x| x.1);
-        (self.row_h, self.totals_h) = (h, h);
-    }
-
-    /// The density in force.
-    pub fn density(&self) -> usize {
-        DENSITIES.iter().position(|d| d.1 == self.row_h).unwrap_or(DEFAULT_DENSITY)
     }
 }
 

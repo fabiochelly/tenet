@@ -935,13 +935,6 @@ fn analyses_never_panic() {
                 let _ = vc.search(&ix, &needle(&mut Rng::new(s), &t));
             }
         });
-        step("totals", &ctx, || {
-            let reqs: Vec<stats::TotalReq> = (0..st.ncols).map(|c| stats::TotalReq { col: c, kind: kinds[c], median: true, distinct: true }).collect();
-            for tot in stats::totals(st, ids, &reqs, &no).unwrap() {
-                for f in stats::TotalFn::for_kind(tot.kind) { let _ = tot.value(*f); }
-                assert!(tot.filled + tot.empty <= ids.len() as u64 + 1, "{ctx}: totals");
-            }
-        });
         step("dupes", &ctx, || {
             use dupes::{Clean, DupSpec, Field};
             let cleans = [Clean::Loose, Clean::Exact, Clean::Slug, Clean::Digits, Clean::Phone, Clean::Email, Clean::Sound { tol: 0.8 }, Clean::E164 { cc: 33 }, Clean::Mail { canon: true }];
@@ -1003,7 +996,6 @@ fn analyses_never_panic() {
             }
             let _ = schema::parse(&String::from_utf8_lossy(&gen_bytes(r)));
         });
-        step("diagnose", &ctx, || { for &id in ids.iter().take(50) { let _ = tenet_grid_engine::diagnose::diagnose(st, id); } let _ = tenet_grid_engine::diagnose::dominant_width(st); });
         step("review", &ctx, || { let _ = tenet_grid_engine::review::changes(st, &no); });
         step("clean", &ctx, || { let _ = tenet_grid_engine::edit::clean::scan(st, &no); });
         step("anonymize", &ctx, || {
@@ -1589,13 +1581,10 @@ fn regression_cr_file_with_a_long_first_record() {
     edit_and_reread(b"a;b\r1;2\r", OpenOptions::default(), |t| { let h = t.st.all_id(0); t.set_cells(&[(h, 0, "x".repeat(300 << 10))]); });
 }
 
-/// A table of no column (all deleted) diagnosed; an e-mail rule on "Élodie@…" (cut inside É);
-/// a NUL in a title exported to SQLite (the statement was refused).
+/// An e-mail rule on "Élodie@…" (cut inside É); a NUL in a title exported to SQLite (the
+/// statement was refused).
 #[test]
 fn regression_tools_on_odd_cells() {
-    let mut t = table_of(b"a,b\n1,2,3\n4\n", OpenOptions::default());
-    t.delete_columns(&[0, 1]);
-    for p in 0..t.st.len() { let _ = tenet_grid_engine::diagnose::diagnose(&t.st, t.st.data_id(p)); }
     let t = table_of("mail\nÉlodie@x.fr\nmailto:a@b.fr\n".as_bytes(), OpenOptions::default());
     let spec = dupes::DupSpec { keys: vec![vec![dupes::Field { col: 0, clean: dupes::Clean::Mail { canon: true } }]] };
     let no = AtomicBool::new(false);

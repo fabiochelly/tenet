@@ -591,11 +591,9 @@ pub fn remap_columns(tab: &mut Tab, old_n: usize, map: impl Fn(usize) -> Option<
         tab.keep_col_view(before, old.clone());
     }
     let to = |c: usize| map(c).filter(|&k| k < new_n);
-    let mut filters = vec![String::new(); new_n];
     let mut widths = vec![120.0; new_n];
     for c in 0..old_n {
         if let Some(k) = to(c) {
-            if let Some(f) = old.filters.get(c) { filters[k] = f.clone(); }
             if let Some(w) = old.widths.get(c) { widths[k] = *w; }
         }
     }
@@ -603,7 +601,6 @@ pub fn remap_columns(tab: &mut Tab, old_n: usize, map: impl Fn(usize) -> Option<
     // The frozen block keeps what it held: up to where its last surviving column went.
     let frozen = (0..l.frozen).filter_map(to).max().map_or(0, |k| k + 1);
     let new = crate::sheet::tab::ColView {
-        filters,
         widths,
         sort: old.sort.iter().filter_map(|k| to(k.col).map(|col| tenet_grid_engine::view::SortKey { col, desc: k.desc })).collect(),
         hidden_vals: old.hidden_vals.iter().filter_map(|(c, v)| to(*c).map(|k| (k, v.clone()))).collect(),
@@ -614,7 +611,6 @@ pub fn remap_columns(tab: &mut Tab, old_n: usize, map: impl Fn(usize) -> Option<
             hidden: l.hidden.iter().filter_map(|&c| to(c)).collect(),
             frozen,
         },
-        totals: old.totals.iter().filter_map(|(&c, f)| to(c).map(|k| (k, *f))).collect(),
         rest: None,
     };
     tab.set_col_view(new.clone());

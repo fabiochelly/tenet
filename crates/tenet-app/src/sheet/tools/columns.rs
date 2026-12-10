@@ -343,7 +343,7 @@ mod tests {
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         let m = crate::sheet::theme::Metrics::default();
         let mut tab = Tab::memory("t".into(), b"a,b,c,d\n1,2,3,4\n".to_vec(), &ctx, &m);
-        tab.col_filters = vec!["".into(), "".into(), "".into(), "4".into()];
+        tab.filter.hidden = vec![(3, std::sync::Arc::new(["4".to_string()].into_iter().collect()))];
         tab.sort = vec![tenet_grid_engine::view::SortKey { col: 3, desc: true }];
         tab.grid.widths = vec![10.0, 20.0, 30.0, 40.0];
         let st = tab.st().unwrap().clone();
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(cols::apply_merge(t, plan), "2 columns merged into \"b c\" — not written yet, use Save.");
         form::remap_columns(&mut tab, 4, |c| merge_map(&[1, 2], false, c), &ctx);
         assert_eq!(tab.st().unwrap().headers(), ["a", "b c", "d"]);
-        assert_eq!(tab.col_filters, ["", "", "4"]);
+        assert_eq!(tab.filter.hidden.iter().map(|h| h.0).collect::<Vec<_>>(), [2]);
         assert_eq!(tab.sort[0].col, 2);
         assert_eq!(tab.grid.widths, [10.0, 20.0, 40.0]);
     }
