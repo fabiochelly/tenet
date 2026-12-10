@@ -253,15 +253,22 @@ pub fn run(provider: &Provider, task: &Task, rt: &tokio::runtime::Handle, on_eve
 
 /// The `claude` executable: in PATH, else where the installer puts it.
 pub fn find_claude() -> Option<PathBuf> {
-    let in_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("claude"));
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let usual = home.into_iter().flat_map(|h| [h.join(".local/bin/claude"), h.join(".claude/local/claude"), h.join(".npm-global/bin/claude")]);
-    in_path.chain(usual).find(|p| is_executable(p))
+    // Windows : claude.exe (installeur natif) ou claude.cmd (npm).
+    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd"] } else { &["claude"] };
+    let in_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>());
+    let h = crate::config::home_dir();
+    let usual = [h.join(".local/bin"), h.join(".claude/local"), h.join(".npm-global/bin")];
+    in_path.chain(usual).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| is_executable(p))
 }
 
 fn is_executable(p: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    p.is_file()
 }
 
 pub const CLAUDE_MISSING: &str = "Claude Code est introuvable : installez-le (commande « claude ») et connectez-vous avec votre abonnement, \

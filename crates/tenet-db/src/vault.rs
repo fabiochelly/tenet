@@ -1,6 +1,7 @@
 //! Passwords sealed with AES-256-GCM under a master key kept in the session keyring (GNOME
-//! Keyring, KWallet… through the Secret Service). The keyring opens with the session, so a
-//! logged-in user never types a password; the JSON alone reveals nothing.
+//! Keyring, KWallet… through the Secret Service under Linux; the login Keychain under macOS;
+//! the Credential Manager under Windows). The keyring opens with the session, so a logged-in
+//! user never types a password; the JSON alone reveals nothing.
 //!
 //! Also reads the credentials IntelliJ left in the same keyring, for the import.
 
@@ -10,13 +11,16 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+#[cfg(not(any(windows, target_os = "macos")))]
 use secret_service::{EncryptionType, SecretService};
 
 use crate::config::{Sealed, getrandom};
 
 const PREFIX: &str = "enc:v1:";
+#[cfg(not(any(windows, target_os = "macos")))]
 const ATTRIBUTES: [(&str, &str); 2] = [("application", "tenet"), ("purpose", "master-key")];
 /// La clé de l'ancien outil autonome : reprise telle quelle, sinon ses mots de passe seraient perdus.
+#[cfg(not(any(windows, target_os = "macos")))]
 const LEGACY: [(&str, &str); 2] = [("application", crate::config::LEGACY_NAME), ("purpose", "master-key")];
 
 #[derive(Clone)]
@@ -39,7 +43,33 @@ impl Vault {
         Self { cipher: Aes256Gcm::new_from_slice(key).expect("32-byte key") }
     }
 
+    /// The master key from the Keychain (macOS) or the Credential Manager (Windows), created on
+    /// first use.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub async fn open() -> Result<Self, String> {
+        let key = tokio::task::spawn_blocking(|| -> Result<[u8; 32], String> {
+            let entry = keyring::Entry::new("tenet", "master-key").map_err(err)?;
+            match entry.get_password() {
+                Ok(secret) => {
+                    let bytes = B64.decode(secret.trim()).map_err(|_| err("clé maître illisible"))?;
+                    bytes.try_into().map_err(|_| err("clé maître de mauvaise taille"))
+                }
+                Err(keyring::Error::NoEntry) => {
+                    let mut key = [0u8; 32];
+                    getrandom(&mut key);
+                    entry.set_password(&B64.encode(key)).map_err(err)?;
+                    Ok(key)
+                }
+                Err(e) => Err(err(e)),
+            }
+        })
+        .await
+        .map_err(err)??;
+        Ok(Self::from_key(&key))
+    }
+
     /// The master key from the keyring, created on first use.
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub async fn open() -> Result<Self, String> {
         let ss = SecretService::connect(EncryptionType::Dh).await.map_err(err)?;
         let collection = ss.get_default_collection().await.map_err(err)?;
@@ -92,8 +122,56 @@ impl Vault {
     }
 }
 
+/// IntelliJ's credentials in the macOS Keychain: a generic password per service, the user as
+/// its account. Read with `security`, which finds an item by service alone.
+#[cfg(target_os = "macos")]
+pub async fn intellij_credentials(services: &[String]) -> Result<HashMap<String, (String, String)>, String> {
+    let services = services.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut out = HashMap::new();
+        for service in services {
+            let run = |extra: &[&str]| std::process::Command::new("security").args(["find-generic-password", "-s", &service]).args(extra).output().ok().filter(|o| o.status.success());
+            let Some(pw) = run(&["-w"]) else { continue };
+            let secret = String::from_utf8_lossy(&pw.stdout).trim_end_matches('\n').to_string();
+            // `"acct"<blob>="fabio"` among the attributes.
+            let account = run(&[]).and_then(|o| {
+                let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                text.lines().find_map(|l| l.trim().strip_prefix("\"acct\"<blob>=\"").and_then(|r| r.strip_suffix('"')).map(String::from))
+            });
+            let pair = match account.filter(|a| !a.is_empty()) {
+                Some(user) => (user, secret),
+                None => split_intellij(&secret),
+            };
+            out.insert(service, pair);
+        }
+        out
+    })
+    .await
+    .map_err(err)
+}
+
+/// IntelliJ's credentials in the Windows Credential Manager (when IntelliJ was set to keep its
+/// passwords there rather than in its KeePass file): one generic credential per service.
+#[cfg(windows)]
+pub async fn intellij_credentials(services: &[String]) -> Result<HashMap<String, (String, String)>, String> {
+    let services = services.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut out = HashMap::new();
+        for service in services {
+            let Ok(entry) = keyring::Entry::new_with_target(&service, &service, "") else { continue };
+            if let Ok(secret) = entry.get_password() {
+                out.insert(service, split_intellij(&secret));
+            }
+        }
+        out
+    })
+    .await
+    .map_err(err)
+}
+
 /// IntelliJ's credential for `service` ("IntelliJ Platform DB — <uuid>"…): (user, password).
 /// IntelliJ stores `user@password`, with `\` escaping an `@` or `\` in the user.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub async fn intellij_credentials(services: &[String]) -> Result<HashMap<String, (String, String)>, String> {
     let ss = SecretService::connect(EncryptionType::Dh).await.map_err(err)?;
     let mut out = HashMap::new();

@@ -123,7 +123,7 @@ struct SshConfig {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    crate::config::home_dir()
 }
 
 /// `$USER_HOME$/kdrive/.ssh/k` → an existing path, `kdrive` moved to `biodrive` if needed.
@@ -226,6 +226,11 @@ fn read_pair(shared: &Path, local: &Path, group: &str, ssh: &HashMap<String, Ssh
 
 /// The newest IntelliJ-family config dirs (`~/.config/JetBrains/<Product><Version>`), newest first.
 fn ide_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = home().join("Library/Application Support/JetBrains");
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData/Roaming")).join("JetBrains");
+    #[cfg(not(any(windows, target_os = "macos")))]
     let base = home().join(".config/JetBrains");
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&base)
         .into_iter()
