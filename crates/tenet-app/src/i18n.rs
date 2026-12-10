@@ -1176,6 +1176,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Installé", "Installed", "Instalado"),
     ("Annulé", "Cancelled", "Cancelado"),
     ("{} n'est pas installé", "{} is not installed", "{} no está instalado"),
+    ("À installer : {}", "To install: {}", "Por instalar: {}"),
     ("Où le trouver", "Where to get it", "Dónde obtenerlo"),
     ("Installer", "Install", "Instalar"),
     ("Plus tard", "Later", "Más tarde"),

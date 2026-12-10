@@ -189,10 +189,17 @@ impl ToolsView {
                     ui.set_max_size(size);
                     let r = ui.max_rect();
                     let p = ui.painter().clone();
-                    p.text(pos2(r.left() + 18.0, r.top() + 22.0), Align2::LEFT_CENTER, tr!("{} n'est pas installé", tool.name), widgets::semibold(14.0), theme::TEXT);
-                    p.text(pos2(r.left() + 18.0, r.top() + 46.0), Align2::LEFT_CENTER, &why, FontId::proportional(12.5), theme::MUTED);
+                    // Une ligne chacun, coupée par « … » si elle dépasse la carte.
+                    let line = |y: f32, text: String, font: FontId, color: Color32| {
+                        let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+                        job.wrap = egui::text::TextWrapping { max_width: r.width() - 36.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        let g = p.layout_job(job);
+                        p.galley(pos2(r.left() + 18.0, y - g.size().y / 2.0), g, color);
+                    };
+                    line(r.top() + 22.0, tr!("À installer : {}", tool.name), widgets::semibold(14.0), theme::TEXT);
+                    line(r.top() + 46.0, why.to_string(), FontId::proportional(12.5), theme::MUTED);
                     let size_note = tool.asset().filter(|a| a.size > 0).map(|a| format!(" · {}", size_text(a.size))).unwrap_or_default();
-                    p.text(pos2(r.left() + 18.0, r.top() + 66.0), Align2::LEFT_CENTER, format!("{}{size_note}", t(tool.purpose)), FontId::proportional(12.0), theme::FAINT);
+                    line(r.top() + 66.0, format!("{}{size_note}", t(tool.purpose)), FontId::proportional(12.0), theme::FAINT);
                     let y = r.bottom() - 46.0;
                     let install_label = if matches!(tool.kind, Kind::Guide { .. }) { t("Où le trouver") } else { t("Installer") };
                     let b1 = Rect::from_min_size(pos2(r.right() - 18.0 - 110.0, y), vec2(110.0, 30.0));
