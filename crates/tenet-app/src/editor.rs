@@ -1100,6 +1100,7 @@ impl EditorView {
 
     pub fn show(&mut self, ui: &mut Ui, doc: &mut Document, m: &Metrics, opts: &ViewOptions) {
         let started = Instant::now();
+        let mut sp = crate::prof::Frame::new();
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
@@ -1158,6 +1159,7 @@ impl EditorView {
                 self.param_dismissed = p.arg.map(|_| p.anchor);
             }
         }
+        crate::prof::mark(&mut sp, "bulles");
         // ---- survol : la documentation du nom sous la souris, après un court arrêt.
         let pointer = hover_p.filter(|p| text_rect.contains(*p));
         let over_doc = ui.ctx().pointer_hover_pos().is_some_and(|p| self.doc_rect.expand(6.0).contains(p));
@@ -1202,6 +1204,7 @@ impl EditorView {
             ui.ctx().set_cursor_icon(if ui.input(|i| i.modifiers.command) { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
         }
 
+        crate::prof::mark(&mut sp, "survol");
         // ---- molette : lignes (molette) animées, points (pavé tactile) directs, Ctrl = zoom
         if ui.rect_contains_pointer(full) {
             let events = ui.input(|i| i.events.clone());
@@ -1256,6 +1259,7 @@ impl EditorView {
             }
         }
 
+        crate::prof::mark(&mut sp, "molette");
         // ---- souris dans le texte et la marge
         let (pressed, modifiers, pointer) = ui.input(|i| (i.pointer.primary_pressed() && !opts.blocked, i.modifiers, i.pointer.interact_pos()));
         let mut gutter_click = false;
@@ -1368,6 +1372,7 @@ impl EditorView {
             ui.memory_mut(|mem| mem.request_focus(id));
         }
 
+        crate::prof::mark(&mut sp, "souris");
         // ---- clavier
         let focused = ui.memory(|mem| mem.has_focus(id));
         self.had_focus = focused;
@@ -1444,6 +1449,7 @@ impl EditorView {
             self.ghost = None;
         }
 
+        crate::prof::mark(&mut sp, "clavier");
         // ---- défilement : curseur principal visible, bornes, animation
         let rows = doc.visible_lines();
         let content_h = rows as f32 * m.line_h;
@@ -1501,6 +1507,7 @@ impl EditorView {
         self.scroll.y = self.scroll.y.clamp(0.0, max_y);
         self.scroll.x = self.scroll.x.clamp(0.0, max_x);
 
+        crate::prof::mark(&mut sp, "défilement");
         // ---- lignes visibles
         let painter = ui.painter_at(full);
         painter.rect_filled(full, CornerRadius::ZERO, theme::EDITOR_BG);
@@ -1508,13 +1515,16 @@ impl EditorView {
         let last_row = (first_row + (rect.height() / m.line_h).ceil() as usize + 1).min(rows);
         let lines: Vec<usize> = (first_row..last_row).map(|r| doc.row_to_line(r)).collect();
         self.ensure_highlights(doc, &lines);
+        crate::prof::mark(&mut sp, "coloration");
         // Marques sémantiques (variables inutilisées…) : voir update_marks.
         if opts.semantic_marks && self.marks.0 != doc.version() {
             self.update_marks(ui.ctx(), doc);
+            crate::prof::mark(&mut sp, "marques");
         }
         if opts.separators && self.separators.0 != doc.version() {
             self.separators = (doc.version(), doc.separator_lines().into_iter().collect());
         }
+        crate::prof::mark(&mut sp, "séparateurs");
         if self.fold_marks.0 != doc.version() {
             self.fold_marks = (doc.version(), HashMap::new());
         }
@@ -1531,6 +1541,7 @@ impl EditorView {
             }
             self.decls = (doc.version(), map);
         }
+        crate::prof::mark(&mut sp, "déclarations");
         for &l in &lines {
             if !self.fold_marks.1.contains_key(&l) {
                 let foldable = doc.fold_range(l).is_some();
@@ -1542,8 +1553,10 @@ impl EditorView {
         {
             self.return_marks = (doc.version(), first, last, return_lines(doc, first, last));
         }
+        crate::prof::mark(&mut sp, "replis+retours");
         let cursor_lines: HashSet<usize> = doc.sels.iter().map(|s| doc.line_of(s.head)).collect();
         let member = if opts.current_member { doc.member_at(doc.line_of(doc.primary().head)) } else { None };
+        crate::prof::mark(&mut sp, "méthode courante");
         let text_painter = ui.painter_at(text_rect);
         let pad = m.char_w * 0.5;
         let gutter_hovered = hover_p.is_some_and(|p| gutter.contains(p));
@@ -1564,6 +1577,7 @@ impl EditorView {
             }
             out
         };
+        crate::prof::mark(&mut sp, "guides");
         // Couple touché par le curseur : ses deux délimiteurs s'allument, et le guide du bloc
         // qu'ils encadrent aussi ; sinon, le guide du bloc qui contient le curseur.
         let pair = if doc.primary().is_empty() { doc.matching_pair(doc.primary().head) } else { None };
@@ -1574,6 +1588,7 @@ impl EditorView {
             }
             _ => active_block(doc, doc.line_of(doc.primary().head)),
         };
+        crate::prof::mark(&mut sp, "bloc du curseur");
         let ghost = self.ghost_parts(doc);
         let guide_x = |level: usize| text_rect.left() + pad - self.scroll.x + (level * tab) as f32 * m.char_w;
         let hover_pos = hover_p.filter(|p| text_rect.contains(*p));
@@ -1608,6 +1623,7 @@ impl EditorView {
             }
         }
 
+        crate::prof::mark(&mut sp, "lignes: préparation");
         // ---- marques sémantiques, indications, occurrences (calculées une fois par image)
         let marks = if opts.semantic_marks { Some(self.marks.1.clone()) } else { None };
         match (opts.param_names, lines.first(), lines.last()) {
@@ -2277,6 +2293,7 @@ impl EditorView {
             }
         }
 
+        crate::prof::mark(&mut sp, "lignes: dessin");
         // ---- bulles d'aide (paramètres au-dessus de l'appel, documentation sous le nom)
         let char_pos = |pos: usize| {
             let (line, col) = doc.line_col(pos);
@@ -2311,6 +2328,7 @@ impl EditorView {
             self.doc_rect = crate::docpop::draw(ui, dp, at, above, &m.font, bounds);
         }
 
+        crate::prof::mark(&mut sp, "bulles d'aide");
         // ---- barres de défilement
         self.vertical_scrollbar(ui, doc, full, rect, m, opts, max_y, content_h);
         if hbar {
@@ -2320,6 +2338,10 @@ impl EditorView {
             ui.ctx().request_repaint();
         }
         self.frame_us = started.elapsed().as_micros() as u64;
+        crate::prof::mark(&mut sp, "barres");
+        if let Some(p) = sp {
+            p.finish("  éditeur");
+        }
     }
 
     /// Barre verticale à la csvfab : glisser le pouce défile sans délai, un clic dans la bande y

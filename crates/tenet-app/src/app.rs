@@ -7587,6 +7587,7 @@ impl eframe::App for App {
                     self.http_action(&ctx, action);
                 }
             }
+            crate::prof::mark(&mut prof, "fil d'Ariane+barres");
             let matches = if self.find.open { self.find.cache.as_ref().map(|c| c.2.clone()) } else { None };
             // Noms des paramètres pour les indications : mêmes sources que l'aide aux paramètres,
             // et rien quand plusieurs signatures possibles ne s'accordent pas.
@@ -7594,6 +7595,7 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs(t), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
                 _ => None,
             };
+            crate::prof::mark(&mut prof, "signatures");
             let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
@@ -7612,6 +7614,7 @@ impl eframe::App for App {
                 let same = |e: &crate::docpop::Entry| e.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$')).eq(names.iter().map(String::as_str));
                 (!names.is_empty() && it.all(same)).then_some(names)
             };
+            crate::prof::mark(&mut prof, "contexte des indications");
             let (bookmark_lines, blame_lines) = match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
                     let marks = Self::bookmark_lines(&mut self.bookmarks, &mut self.numbered, t);
@@ -7683,6 +7686,7 @@ impl eframe::App for App {
                 }
                 _ => ((Vec::new(), Vec::new()), None),
             };
+            crate::prof::mark(&mut prof, "gouttière git+blame");
             let git_changes: Vec<tenet_core::diff::LineChange> = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => t.git_changes.1.clone(),
                 _ => Vec::new(),
@@ -7690,6 +7694,7 @@ impl eframe::App for App {
             let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open;
             self.update_inherit();
             self.track_edits();
+            crate::prof::mark(&mut prof, "héritage+suivi");
             let inherit_marks = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => t.nav.inherit.2.clone(),
                 _ => Default::default(),
@@ -7860,7 +7865,9 @@ impl eframe::App for App {
         self.poll_lsp(&ctx);
         crate::prof::mark(&mut prof, "lsp");
         self.poll_sql(&ctx);
+        crate::prof::mark(&mut prof, "sql");
         self.poll_inspect(&ctx);
+        crate::prof::mark(&mut prof, "inspections");
         // git status régulier (toutes les 5 s) : explorateur à jour, et si HEAD a changé
         // (commit, checkout), les marques de la gouttière repartent de la nouvelle version.
         if self.git_checked.elapsed() > Duration::from_secs(5) {
@@ -8108,7 +8115,9 @@ impl eframe::App for App {
             // fenêtre : sans lui, aucun widget n'a le clavier (`Response::has_focus`).
             raw.focused = true;
             let i = STEP.load(Ordering::Relaxed);
-            if i < steps.len() && time > 2.0 + 0.7 * i as f64 {
+            // TENET_TEST_STEP_MS : l'écart entre deux étapes (700 ms par défaut).
+            let step = std::env::var("TENET_TEST_STEP_MS").ok().and_then(|v| v.parse::<f64>().ok()).map_or(0.7, |ms| ms / 1000.0);
+            if i < steps.len() && time > 2.0 + step * i as f64 {
                 STEP.store(i + 1, Ordering::Relaxed);
                 // w:dx,dy : molette (crans) ; z:dx,dy : la même avec Ctrl ; s:dx,dy : avec Maj.
                 if let Some((k @ ('w' | 'z' | 's'), d)) = parse(steps[i]).filter(|(k, _)| matches!(k, 'w' | 'z' | 's')) {
