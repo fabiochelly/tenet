@@ -5358,6 +5358,10 @@ impl App {
     // ------------------------------------------------------------------ panneaux
 
     fn status_ui(&mut self, ui: &mut Ui) {
+        // Essais : TENET_TEST_MESSAGE=texte reste affiché dans la barre.
+        if let Ok(m) = std::env::var("TENET_TEST_MESSAGE") {
+            self.message = Some((m, false));
+        }
         let diags = self.active_diagnostics();
         let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
         let warnings = diags.len() - errors;
@@ -5463,12 +5467,34 @@ impl App {
                     self.run(&ctx, Cmd::SqlDatabase);
                 }
             }
+            // La partie droite (symboles, position, langage) : sa largeur est réservée, le
+            // message est coupé avant elle plutôt que de passer dessous.
+            let right_w = {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(Tab::Editor(t)) = self.tabs.get(self.active).filter(|_| !self.db_mode) {
+                    let (line, col) = t.doc.line_col(t.doc.primary().head);
+                    parts.push(t.doc.language.name().to_string());
+                    parts.push(format!("{}:{}", line + 1, col + 1));
+                    if t.doc.sels.len() > 1 {
+                        parts.push(format!("{} curseurs", t.doc.sels.len()));
+                    }
+                    if self.settings.show_frame_time {
+                        parts.push("frappe 00.00 ms · image 00.00 ms".into());
+                    }
+                }
+                if let Some(idx) = self.indexer.current() {
+                    parts.push(tr!("{} symboles", idx.symbols.len()));
+                }
+                let sp = ui.spacing().item_spacing.x;
+                parts.iter().map(|p| ui.fonts_mut(|f| f.layout_no_wrap(p.clone(), FontId::proportional(12.0), theme::TEXT)).size().x + sp).sum::<f32>() + 24.0
+            };
+            let room = (ui.available_width() - right_w).max(40.0);
             if let Some((msg, error)) = &self.message {
                 let first = msg.lines().next().unwrap_or("");
                 if *error {
                     // Une erreur : pastille et texte clair sur un fond teinté, pas du texte rouge.
                     let g = ui.fonts_mut(|f| f.layout_no_wrap(first.to_string(), FontId::proportional(12.0), theme::TEXT));
-                    let w = (g.size().x + 34.0).min(ui.available_width() * 0.6);
+                    let w = (g.size().x + 34.0).min(room);
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
                     let p = ui.painter_at(r);
                     p.rect(r, 5.0, theme::mix(theme::SOLID, theme::DANGER, 0.14), Stroke::new(1.0, theme::DANGER.gamma_multiply(0.35)), egui::StrokeKind::Inside);
@@ -5476,10 +5502,14 @@ impl App {
                     p.galley(pos2(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, theme::TEXT);
                     resp.on_hover_text(msg.as_str());
                 } else {
-                    ui.label(RichText::new(first).size(12.0).color(theme::MUTED)).on_hover_text(msg.as_str());
+                    ui.allocate_ui(vec2(room, 20.0), |ui| {
+                        ui.add(egui::Label::new(RichText::new(first).size(12.0).color(theme::MUTED)).truncate()).on_hover_text(msg.as_str());
+                    });
                 }
             } else if let Some((tool, e)) = self.tool_errors.iter().next() {
-                ui.label(RichText::new(e).size(12.0).color(theme::WARNING)).on_hover_text(*tool);
+                ui.allocate_ui(vec2(room, 20.0), |ui| {
+                    ui.add(egui::Label::new(RichText::new(e).size(12.0).color(theme::WARNING)).truncate()).on_hover_text(*tool);
+                });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let frame = self.frame_us;
