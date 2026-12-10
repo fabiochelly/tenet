@@ -92,8 +92,21 @@ macro_rules! tr {
 }
 pub(crate) use tr;
 
+/// Touches de macOS (⌘ ⌥ ⇧) à la place de Ctrl, Alt, Maj.
+const MAC_KEYS: bool = cfg!(target_os = "macos");
+
 /// Le nom d'une touche, tel qu'affiché sur les touches dessinées.
 pub fn key(k: &str) -> &str {
+    // macOS : les raccourcis « Ctrl » se font avec Cmd (Modifiers::COMMAND), affichés ⌘ ;
+    // Alt est ⌥ (Option), Maj ⇧.
+    if MAC_KEYS {
+        match k {
+            "Ctrl" => return "⌘",
+            "Alt" => return "⌥",
+            "Maj" => return "⇧",
+            _ => {}
+        }
+    }
     let (en, es) = match k {
         "Maj" => ("Shift", "Mayús"),
         "Espace" => ("Space", "Espacio"),
@@ -131,7 +144,8 @@ pub fn shortcut(s: &str) -> String {
                     parts.push(key(p).to_string());
                 }
             }
-            parts.join("-").replace("--", "-")
+            // macOS : « ⌘⇧K », sans tirets.
+            if MAC_KEYS { parts.concat() } else { parts.join("-").replace("--", "-") }
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -1132,6 +1146,54 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Rien à copier : la sélection est identique des deux côtés", "Nothing to copy: the selection is identical on both sides", "Nada que copiar: la selección es idéntica en ambos lados"),
     ("Seulement les différences", "Differences only", "Solo las diferencias"),
     ("Taille", "Size", "Tamaño"),
+    // Outils externes (tools.rs, toolsview.rs)
+    ("Outils externes", "External tools", "Herramientas externas"),
+    ("Outils externes (télécharger ruff, llama-server…)", "External tools (download ruff, llama-server…)", "Herramientas externas (descargar ruff, llama-server…)"),
+    ("Téléchargés depuis leurs versions officielles dans {}, préférés à ceux du PATH", "Downloaded from their official releases into {}, preferred over those in PATH", "Descargadas de sus versiones oficiales en {}, preferidas a las del PATH"),
+    ("Intelligence artificielle locale", "Local AI", "Inteligencia artificial local"),
+    ("Python", "Python", "Python"),
+    ("JavaScript et TypeScript", "JavaScript and TypeScript", "JavaScript y TypeScript"),
+    ("Serveurs de langage", "Language servers", "Servidores de lenguaje"),
+    ("Polices", "Fonts", "Fuentes"),
+    ("Autocomplétion et messages de commit par un modèle local (llama.cpp)", "Completion and commit messages by a local model (llama.cpp)", "Autocompletado y mensajes de commit con un modelo local (llama.cpp)"),
+    ("Modèle de l'autocomplétion (complète au curseur)", "Completion model (completes at the cursor)", "Modelo del autocompletado (completa en el cursor)"),
+    ("Modèle des messages de commit (résume les modifications)", "Commit message model (summarizes the changes)", "Modelo de los mensajes de commit (resume los cambios)"),
+    ("Analyse et formatage du Python", "Python linting and formatting", "Análisis y formateo de Python"),
+    ("Vérification des types Python", "Python type checking", "Comprobación de tipos de Python"),
+    ("Analyse du JavaScript et du TypeScript", "JavaScript and TypeScript linting", "Análisis de JavaScript y TypeScript"),
+    ("Fait tourner les serveurs de langage installés par npm", "Runs the language servers installed by npm", "Ejecuta los servidores de lenguaje instalados por npm"),
+    ("Serveurs de langage PHP, JavaScript / TypeScript et Python (npm)", "PHP, JavaScript / TypeScript and Python language servers (npm)", "Servidores de lenguaje PHP, JavaScript / TypeScript y Python (npm)"),
+    ("Police à chasse fixe du code", "Monospace code font", "Fuente monoespaciada del código"),
+    ("Police de l'interface", "Interface font", "Fuente de la interfaz"),
+    ("Emoji en couleur dans l'éditeur", "Color emoji in the editor", "Emoji en color en el editor"),
+    ("Historique, différences, commits, branches", "History, diffs, commits, branches", "Historial, diferencias, commits, ramas"),
+    ("à installer soi-même", "to be installed manually", "hay que instalarlo a mano"),
+    ("pas de version pour {}", "no build for {}", "no hay versión para {}"),
+    ("empreinte SHA-256 inattendue ({}) : fichier refusé", "unexpected SHA-256 checksum ({}): file rejected", "suma SHA-256 inesperada ({}): archivo rechazado"),
+    ("{} absent de l'archive", "{} not found in the archive", "{} no está en el archivo"),
+    ("Go", "GB", "GB"),
+    ("Installé : redémarrez Tenet pour utiliser la police", "Installed: restart Tenet to use the font", "Instalada: reinicie Tenet para usar la fuente"),
+    ("Installé", "Installed", "Instalado"),
+    ("Annulé", "Cancelled", "Cancelado"),
+    ("{} n'est pas installé", "{} is not installed", "{} no está instalado"),
+    ("Où le trouver", "Where to get it", "Dónde obtenerlo"),
+    ("Installer", "Install", "Instalar"),
+    ("Plus tard", "Later", "Más tarde"),
+    ("Ne plus proposer", "Don't ask again", "No volver a proponer"),
+    ("Installé par Tenet", "Installed by Tenet", "Instalado por Tenet"),
+    ("Installé par Tenet · {}", "Installed by Tenet · {}", "Instalado por Tenet · {}"),
+    ("sur le système", "on the system", "en el sistema"),
+    ("Absent", "Missing", "Ausente"),
+    ("Site", "Website", "Sitio web"),
+    ("Mettre à jour", "Update", "Actualizar"),
+    ("Réinstaller", "Reinstall", "Reinstalar"),
+    ("Vérification (SHA-256)…", "Verifying (SHA-256)…", "Verificando (SHA-256)…"),
+    ("Installation…", "Installing…", "Instalando…"),
+    ("npm install… (quelques minutes)", "npm install… (a few minutes)", "npm install… (unos minutos)"),
+    ("Serveur de langage (complétion, documentation, aller à la déclaration)", "Language server (completion, documentation, go to declaration)", "Servidor de lenguaje (autocompletado, documentación, ir a la declaración)"),
+    ("Analyse du code", "Code analysis", "Análisis del código"),
+    ("Autocomplétion par l'IA locale", "Completion by the local AI", "Autocompletado con la IA local"),
+    ("Messages de commit écrits par l'IA locale", "Commit messages written by the local AI", "Mensajes de commit escritos por la IA local"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -1148,11 +1210,13 @@ mod tests {
     fn every_text_is_translated() {
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         keys.extend(crate::commands::ENTRIES.iter().map(|e| e.fr.to_string()));
         keys.extend(crate::commands::MENUS.iter().map(|m| m.0.to_string()));
+        // Les outils externes : rôle et groupe, affichés par `t`.
+        keys.extend(crate::tools::TOOLS.iter().flat_map(|t| [t.purpose.to_string(), t.group.to_string()]));
         // Les refus des refactorisations (tenet-core), affichés par `t`.
         let refusals = regex::Regex::new(r#""([A-ZÉÈÀ][^"]* [^"]*)""#).unwrap();
         keys.extend(refusals.captures_iter(include_str!("../../tenet-core/src/refactor.rs")).map(|c| c[1].to_string()));
@@ -1166,11 +1230,17 @@ mod tests {
         let _lock = super::TEST_LANG.lock().unwrap_or_else(|e| e.into_inner());
         CURRENT.store(Lang::En as u8, Ordering::Relaxed);
         assert_eq!(tr!("lignes {}–{}", 2, 5), "lines 2–5");
-        assert_eq!(key("Maj"), "Shift");
-        assert_eq!(shortcut("Ctrl-Maj-O"), "Ctrl-Shift-O");
-        assert_eq!(shortcut("Ctrl-Espace · F4"), "Ctrl-Space · F4");
-        assert_eq!(shortcut("Ctrl-moins"), "Ctrl-Minus");
+        if MAC_KEYS {
+            assert_eq!(shortcut("Ctrl-Maj-O"), "⌘⇧O");
+            assert_eq!(shortcut("Ctrl-Espace · F4"), "⌘Space · F4");
+        } else {
+            assert_eq!(key("Maj"), "Shift");
+            assert_eq!(shortcut("Ctrl-Maj-O"), "Ctrl-Shift-O");
+            assert_eq!(shortcut("Ctrl-Espace · F4"), "Ctrl-Space · F4");
+            assert_eq!(shortcut("Ctrl-moins"), "Ctrl-Minus");
+            CURRENT.store(Lang::Fr as u8, Ordering::Relaxed);
+            assert_eq!(shortcut("Ctrl-Maj-O"), "Ctrl-Maj-O");
+        }
         CURRENT.store(Lang::Fr as u8, Ordering::Relaxed);
-        assert_eq!(shortcut("Ctrl-Maj-O"), "Ctrl-Maj-O");
     }
 }

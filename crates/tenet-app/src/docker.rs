@@ -101,7 +101,7 @@ pub fn parse_ps(out: &str) -> Vec<Service> {
 }
 
 fn compose(file: &Path) -> Command {
-    let mut c = Command::new("docker");
+    let mut c = crate::platform::command("docker");
     c.arg("compose").arg("-f").arg(file);
     if let Some(dir) = file.parent() {
         c.current_dir(dir);

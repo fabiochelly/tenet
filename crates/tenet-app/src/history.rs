@@ -76,7 +76,7 @@ pub fn record(path: &Path, text: String) {
 pub fn clear_committed(root: &Path, old: &str, new: &str) {
     let (root, old, new) = (root.to_path_buf(), old.to_string(), new.to_string());
     std::thread::spawn(move || {
-        let out = std::process::Command::new("git").arg("-C").arg(&root).args(["diff", "--name-only", "--relative", &old, &new]).output();
+        let out = crate::platform::command("git").arg("-C").arg(&root).args(["diff", "--name-only", "--relative", &old, &new]).output();
         let Ok(out) = out else { return };
         if !out.status.success() {
             return;
@@ -102,20 +102,7 @@ pub fn format_ms(ms: u64, with_time: bool) -> String {
 
 fn local_offset_secs() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        #[cfg(unix)]
-        {
-            let out = std::process::Command::new("date").arg("+%z").output().ok();
-            let z = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-            if z.len() == 5 {
-                let sign = if z.starts_with('-') { -1 } else { 1 };
-                let h: i64 = z[1..3].parse().unwrap_or(0);
-                let m: i64 = z[3..5].parse().unwrap_or(0);
-                return sign * (h * 3600 + m * 60);
-            }
-        }
-        0
-    })
+    *OFFSET.get_or_init(crate::platform::local_offset_secs)
 }
 
 /// Jours depuis 1970 → (année, mois, jour) (algorithme de Howard Hinnant).
@@ -140,7 +127,7 @@ pub fn blame(ctx: &egui::Context, root: &Path, path: &Path) -> Blame {
     let slot: Blame = Arc::new(Mutex::new(None));
     let (s, ctx, root, path) = (slot.clone(), ctx.clone(), root.to_path_buf(), path.to_path_buf());
     std::thread::spawn(move || {
-        let out = std::process::Command::new("git").arg("-C").arg(&root).args(["blame", "--line-porcelain", "--"]).arg(&path).output();
+        let out = crate::platform::command("git").arg("-C").arg(&root).args(["blame", "--line-porcelain", "--"]).arg(&path).output();
         let res = match out {
             Ok(o) if o.status.success() => Ok(Arc::new(parse_blame(&String::from_utf8_lossy(&o.stdout)))),
             Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("git blame").to_string()),

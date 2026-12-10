@@ -290,7 +290,7 @@ impl App {
         self.rt.spawn(async move {
             let r = async {
                 let vault = Vault::open().await?;
-                let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+                let home = tenet_db::config::home_dir();
                 let report = tenet_db::intellij::import(&mut config, &[home.join("Work"), home.join("biodrive/devs"), home.join("IdeaProjects"), home.join("PhpstormProjects")], &vault).await?;
                 let mut text = format!("IntelliJ : {} ajoutée(s), {} mise(s) à jour", report.added, report.updated);
                 if report.kept > 0 {
@@ -1823,8 +1823,8 @@ impl App {
                 crate::widgets::checkbox(ui, &mut d.use_ssh, "Passer par SSH");
                 ui.end_row();
                 if d.use_ssh {
-                    let home = std::env::var("HOME").unwrap_or_default();
-                    let ssh = c.ssh.get_or_insert_with(|| Ssh { host: String::new(), port: 22, user: std::env::var("USER").unwrap_or_default(), auth: SshAuth::Key { path: format!("{home}/.ssh/id_ed25519"), passphrase: None }, label: String::new() });
+                    let home = tenet_db::config::home_dir().to_string_lossy().into_owned();
+                    let ssh = c.ssh.get_or_insert_with(|| Ssh { host: String::new(), port: 22, user: std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default(), auth: SshAuth::Key { path: format!("{home}/.ssh/id_ed25519"), passphrase: None }, label: String::new() });
                     field_label(ui, "Hôte SSH");
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut ssh.host).desired_width(290.0));
@@ -2015,7 +2015,7 @@ impl App {
         let Some(s) = self.sessions.get(self.active) else { return };
         let database = database.or_else(|| s.catalog.current.clone()).unwrap_or_default();
         let via_ssh = via_ssh && s.conn.ssh.is_some();
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = tenet_db::config::home_dir().to_string_lossy().into_owned();
         let path = match kind {
             JobKind::Dump => format!("{home}/{}-{}.sql.zst", if database.is_empty() { "dump" } else { &database }, today()),
             JobKind::Load => String::new(),

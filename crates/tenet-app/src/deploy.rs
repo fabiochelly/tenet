@@ -140,7 +140,7 @@ pub struct SshHost {
 /// Les hôtes de ~/.ssh/config (et des fichiers qu'il inclut), puis les connexions SSH
 /// d'IntelliJ qui n'y sont pas.
 pub fn system_hosts() -> Vec<SshHost> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::platform::home().unwrap_or_default();
     let mut out = Vec::new();
     parse_ssh_config(&home.join(".ssh/config"), &home, &mut out, 0);
     for (ssh, _) in tenet_db::intellij::ssh_connections() {
@@ -242,7 +242,7 @@ pub fn seal(plain: &str) -> Result<Sealed, String> {
 /// Importe les déploiements SFTP d'IntelliJ (projets sous ~/Work, ~/IdeaProjects…, plus
 /// `project`), avec leurs mots de passe du trousseau ; chacun est rattaché à son projet.
 pub fn import_intellij(config: &mut Config, project: &Path) -> Result<Imported, String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::platform::home().unwrap_or_default();
     let roots: Vec<PathBuf> = ["Work", "IdeaProjects", "PhpstormProjects", "Projects", "dev", "src"].iter().map(|d| home.join(d)).filter(|d| d.is_dir()).collect();
     let found = tenet_db::intellij::discover_deployments(&roots, &[project.to_path_buf()]);
     let services: Vec<String> = found.iter().filter_map(|f| f.ssh_secret.clone()).collect();

@@ -669,13 +669,25 @@ fn copy_one(src: &Path, dst: &Path, kind: EntryKind) -> io::Result<u64> {
                 fs::remove_file(dst)?;
             }
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, dst)?;
-            #[cfg(not(unix))]
+            {
+                std::os::unix::fs::symlink(&target, dst)?;
+                Ok(0)
+            }
+            // Windows : un lien vers un dossier n'est pas un lien vers un fichier.
+            #[cfg(windows)]
+            {
+                if src.parent().map(|p| p.join(&target)).is_some_and(|t| t.is_dir()) {
+                    std::os::windows::fs::symlink_dir(&target, dst)?;
+                } else {
+                    std::os::windows::fs::symlink_file(&target, dst)?;
+                }
+                Ok(0)
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = target;
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "symlink"));
+                Err(io::Error::new(io::ErrorKind::Unsupported, "symlink"))
             }
-            Ok(0)
         }
         EntryKind::Other => Ok(0),
     }

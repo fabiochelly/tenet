@@ -142,9 +142,9 @@ pub struct SqliteFile {
 impl SqliteFile {
     /// The path with `~/` expanded.
     pub fn resolved(&self) -> PathBuf {
-        match (self.path.strip_prefix("~/"), std::env::var_os("HOME")) {
-            (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
-            _ => PathBuf::from(&self.path),
+        match self.path.strip_prefix("~/") {
+            Some(rest) => home_dir().join(rest),
+            None => PathBuf::from(&self.path),
         }
     }
 }
@@ -208,14 +208,8 @@ pub fn new_id() -> String {
 }
 
 pub(crate) fn getrandom(buf: &mut [u8]) {
-    use std::io::Read;
-    // The kernel's generator; never blocks once the system is up.
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(buf).is_ok()
-    {
-        return;
-    }
-    panic!("no random source");
+    // The system's generator (getrandom(2), SecRandomCopyBytes, ProcessPrng).
+    getrandom::fill(buf).expect("no random source");
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -282,12 +276,52 @@ impl Default for Config {
     }
 }
 
+/// Le dossier personnel (`%USERPROFILE%` sous Windows).
+pub fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    let h = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let h = std::env::var_os("HOME");
+    h.map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Le décalage de l'heure locale sur UTC, en secondes (heure d'été comprise).
+pub fn local_offset_secs() -> i64 {
+    #[cfg(unix)]
+    // SAFETY: localtime_r écrit dans le tm fourni.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            return tm.tm_gmtoff;
+        }
+        0
+    }
+    #[cfg(windows)]
+    // SAFETY: GetTimeZoneInformation remplit la structure fournie.
+    unsafe {
+        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        let bias = match GetTimeZoneInformation(&mut tz) {
+            2 => tz.Bias + tz.DaylightBias,
+            0xFFFF_FFFF => return 0,
+            _ => tz.Bias + tz.StandardBias,
+        };
+        -(bias as i64) * 60
+    }
+    #[cfg(not(any(unix, windows)))]
+    0
+}
+
+/// Les réglages : `~/.config` (XDG) sous Linux, `~/Library/Application Support` sous macOS,
+/// `%APPDATA%` sous Windows (comme Tenet).
 fn config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(target_os = "macos")]
+    return home_dir().join("Library/Application Support");
+    #[cfg(windows)]
+    return std::env::var_os("APPDATA").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home_dir().join("AppData/Roaming"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home_dir().join(".config"));
 }
 
 /// `~/.config/tenet/db` : connexions, historique des requêtes, brouillons SQL.
@@ -352,8 +386,11 @@ impl Config {
         let tmp = path.with_extension("json.tmp");
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
             f.write_all(&json).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
         }

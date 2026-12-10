@@ -403,7 +403,7 @@ impl DeployWindow {
 /// La première clé privée de ~/.ssh, pour préremplir.
 fn dirs_ssh_key() -> String {
     for k in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-        if std::env::var_os("HOME").map(PathBuf::from).is_some_and(|h| h.join(".ssh").join(k).is_file()) {
+        if crate::platform::home().is_some_and(|h| h.join(".ssh").join(k).is_file()) {
             return format!("~/.ssh/{k}");
         }
     }

@@ -1,13 +1,22 @@
-# Construit tenet pour Linux à chaque tag « v* » et joint l'archive à la version GitHub.
+# Construit tenet pour Linux, macOS (universel : Apple Silicon et Intel) et Windows à chaque
+# tag « v* », et joint les paquets à la version GitHub :
+#   Linux    tenet-<v>-x86_64-linux.tar.gz          (+ install.sh)
+#   macOS    tenet-<v>-macos-universal.dmg / .zip    (Tenet.app)
+#   Windows  tenet-<v>-windows-x86_64.zip            (+ installateur -setup.exe)
+# Chaque paquet contient tenet et tenet-mago (l'analyse PHP résidente), côte à côte.
 # Publier : git tag v0.1.0 && git push origin v0.1.0
 name: release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   linux:
@@ -30,10 +39,98 @@ jobs:
           cp packaging/tenet.desktop packaging/tenet.svg packaging/install.sh "$name/"
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            tenet-*.tar.gz
+            tenet-*.tar.gz.sha256
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Outils de l'icône
+        run: brew install librsvg
+      - name: Construction (arm64 et x86_64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Le binaire démarre
+        run: target/aarch64-apple-darwin/release/tenet --version
+      - name: Tenet.app, .dmg et .zip
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          case "$version" in [0-9]*) ;; *) version=0.0.0-dev ;; esac
+          sh packaging/macos/bundle.sh "$version" target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/*.zip
+            dist/*.zip.sha256
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Construction
+        run: cargo build --release
+      - name: Le binaire démarre
+        shell: bash
+        run: target/release/tenet.exe --version
+      - name: Archive .zip
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($version -notmatch '^[0-9]') { $version = '0.0.0-dev' }
+          $name = "tenet-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item target/release/tenet.exe, target/release/tenet-mago.exe, packaging/README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip" -Force
+          (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+          "VERSION=$version" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+      - name: Installateur (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup --no-progress -y }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DVersion=$env:VERSION" "/DSource=$PWD\target\release" packaging\windows\tenet.iss
+          $setup = "dist/tenet-$env:VERSION-windows-x86_64-setup.exe"
+          (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $setup -Leaf) | Out-File -Encoding ascii "$setup.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*-setup.exe
+            dist/*-setup.exe.sha256
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            tenet-*.tar.gz
-            tenet-*.tar.gz.sha256
+            artifacts/*
             packaging/install.sh
           generate_release_notes: true
