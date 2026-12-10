@@ -91,8 +91,22 @@ pub fn startup_enabled() -> bool {
 pub fn startup(label: &str) {
     if let Some(t0) = t0() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        eprintln!("[T +{:.2} ms] {label}", now.saturating_sub(t0) as f64 / 1e6);
+        eprintln!("[T +{:.2} ms, fil {:.1} ms] {label}", now.saturating_sub(t0) as f64 / 1e6, thread_cpu_ms());
     }
+}
+
+/// Temps de processeur consommé par le fil courant : ce qu'il a calculé, attentes exclues (une
+/// machine chargée allonge l'heure, pas ce chiffre).
+fn thread_cpu_ms() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: écrit dans `ts`, sur la pile.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6
+    }
+    #[cfg(not(target_os = "linux"))]
+    0.0
 }
 
 /// Avec TENET_T0, les messages de eframe, glutin et winit sortent aussi, horodatés de même.

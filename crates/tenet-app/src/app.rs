@@ -715,6 +715,8 @@ pub struct App {
     /// Branche git du projet, et quand elle a été lue.
     git: (Option<Instant>, Option<String>),
     started: bool,
+    /// Images dessinées (la 1re est vide, la 2e est la première utile).
+    frame_nr: u32,
     frame_us: u64,
     test_search_done: bool,
     /// Documents déjà lus et analysés (en parallèle, au rétablissement de la session), que
@@ -812,6 +814,7 @@ impl App {
             disk_checked: Instant::now(),
             git: (None, None),
             started: false,
+            frame_nr: 0,
             frame_us: 0,
             test_search_done: false,
             preloaded: HashMap::new(),
@@ -3571,7 +3574,9 @@ impl App {
 
     /// Mago résident : lancé pour un projet PHP, ses constats couvrent tout le projet.
     fn poll_magod(&mut self, ctx: &egui::Context) {
-        let has_php = self.indexer.current().is_some_and(|i| i.has_php());
+        // Un onglet PHP suffit : inutile d'attendre la fin de l'index pour lancer Mago. Jamais
+        // pendant la première image utile (lancer un programme prend 1 à 2 ms).
+        let has_php = self.frame_nr > 2 && (self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)) || self.indexer.current().is_some_and(|i| i.has_php()));
         self.magod.ensure(ctx, &self.root, &self.settings, has_php);
         let events = self.magod.poll();
         // Prêt : les résultats de Mago lancé par fichier, d'avant, ne font plus foi.
@@ -3632,6 +3637,10 @@ impl App {
     }
 
     fn poll_lsp(&mut self, ctx: &egui::Context) {
+        // Le serveur de langage se lance après la première image utile, pas pendant.
+        if self.frame_nr <= 2 {
+            return;
+        }
         let docs: Vec<(&Path, &Document)> = self
             .tabs
             .iter()
@@ -6214,8 +6223,8 @@ fn short_home(p: &Path) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Première image : la taille et l'échelle de la fenêtre ne sont pas encore connues.
-        static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let frame_nr = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.frame_nr = self.frame_nr.saturating_add(1);
+        let frame_nr = self.frame_nr;
         if frame_nr <= 80 && crate::prof::startup_enabled() {
             crate::prof::startup(&format!("image {frame_nr} : début ({:?}, échelle {})", ui.ctx().content_rect().size(), ui.ctx().pixels_per_point()));
         }
@@ -6836,6 +6845,12 @@ impl eframe::App for App {
         // sinon (sans événement d'entrée, ex. réponse du serveur de langage au Ctrl-clic) le
         // résultat n'apparaîtrait qu'au prochain mouvement de la souris.
         if self.view_key() != drawn {
+            ctx.request_repaint();
+        }
+        // Première image utile : les serveurs (langage, Mago) se lancent à la suivante, et
+        // l'index passe à pleine puissance.
+        if frame_nr == 2 {
+            crate::project::ui_ready();
             ctx.request_repaint();
         }
         self.frame_us = started.elapsed().as_micros() as u64;

@@ -115,6 +115,22 @@ impl ProjectIndex {
 
 const INDEXED: &[&str] = &["php", "phtml", "inc", "py", "pyi", "js", "mjs", "cjs", "jsx"];
 
+/// La première image utile est-elle affichée ? Avant, l'index ne tourne qu'à deux fils : le
+/// reste de la machine est à l'interface (contexte graphique, onglets, première image).
+static UI_READY: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// La première image utile est affichée : l'index passe à pleine puissance.
+pub fn ui_ready() {
+    *UI_READY.0.lock().unwrap() = true;
+    UI_READY.1.notify_all();
+}
+
+/// Attend la première image utile (au plus 2 s : l'index n'en dépend pas pour finir).
+fn wait_ui_ready() {
+    let ready = UI_READY.0.lock().unwrap();
+    let _ = UI_READY.1.wait_timeout_while(ready, std::time::Duration::from_secs(2), |r| !*r);
+}
+
 #[derive(Default)]
 pub struct Indexer {
     pub index: Arc<Mutex<Option<Arc<ProjectIndex>>>>,
@@ -155,8 +171,14 @@ impl Indexer {
                 let results = Mutex::new(Vec::with_capacity(files.len()));
                 let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
                 std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        s.spawn(|| {
+                    for worker in 0..workers {
+                        let (next, files, results, root) = (&next, &files, &results, &root);
+                        s.spawn(move || {
+                            // Au lancement, deux fils seulement tant que la première image
+                            // n'est pas affichée ; les autres attendent.
+                            if worker >= 2 {
+                                wait_ui_ready();
+                            }
                             let mut local = Vec::new();
                             loop {
                                 let i = next.fetch_add(1, Ordering::Relaxed);
