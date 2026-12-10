@@ -2479,7 +2479,7 @@ impl EditorView {
             Key::Z if ctrl => {
                 doc.undo();
             }
-            Key::D if ctrl => doc.duplicate(),
+            Key::D if ctrl && shift => doc.duplicate(),
             Key::Y if ctrl => doc.delete_lines(),
             Key::Slash | Key::Colon if ctrl => doc.toggle_comment(),
             Key::A if ctrl => doc.select_all(),

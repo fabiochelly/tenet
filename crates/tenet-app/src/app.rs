@@ -416,6 +416,9 @@ enum Overlay {
     None,
     /// Mettre à la corbeille ces fichiers et dossiers de l'explorateur ?
     DeleteFiles { paths: Vec<PathBuf> },
+    /// Ctrl-D : que faire avec le serveur ? Puis U envoie, D compare, R récupère, A envoie les
+    /// fichiers non commités (avec ou sans Ctrl).
+    DeployMenu { selected: usize },
     /// Le projet a plusieurs déploiements : lequel ?
     DeployPick {
         op: DeployOp,
@@ -2037,6 +2040,12 @@ impl App {
             }
             Cmd::InstallServers => self.start_git(crate::lsp::install(ctx)),
             Cmd::Deployments => self.deploy_win.open(&self.root),
+            // Ctrl-D deux fois : comparer.
+            Cmd::DeployMenu if matches!(self.overlay, Overlay::DeployMenu { .. }) => {
+                self.overlay = Overlay::None;
+                self.run(ctx, Cmd::DeployCompare);
+            }
+            Cmd::DeployMenu => self.overlay = Overlay::DeployMenu { selected: 0 },
             Cmd::DeployUploadChanged => {
                 let files = self.uncommitted_files();
                 if files.is_empty() {
@@ -5466,6 +5475,87 @@ impl App {
                     self.delete_files(ctx, paths);
                     return;
                 } else if cancel || outside {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+            }
+            Overlay::DeployMenu { selected } => {
+                const ITEMS: [(Cmd, &str, Key); 5] = [
+                    (Cmd::DeployUploadFile, "U", Key::U),
+                    (Cmd::DeployCompare, "D", Key::D),
+                    (Cmd::DeployDownloadFile, "R", Key::R),
+                    (Cmd::DeployUploadChanged, "A", Key::A),
+                    (Cmd::Deployments, "S", Key::S),
+                ];
+                let n = ITEMS.len();
+                let mut chosen = None;
+                let (up, down, enter) = ctx.input_mut(|i| {
+                    for (k, (cmd, _, key)) in ITEMS.iter().enumerate() {
+                        if i.consume_key(Modifiers::NONE, *key) || i.consume_key(Modifiers::COMMAND, *key) {
+                            chosen = Some(*cmd);
+                            *selected = k;
+                        }
+                    }
+                    // Les lettres ne doivent pas arriver dans l'éditeur.
+                    if chosen.is_some() {
+                        i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                    }
+                    (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter))
+                });
+                if down {
+                    *selected = (*selected + 1) % n;
+                }
+                if up {
+                    *selected = (*selected + n - 1) % n;
+                }
+                let file = match self.tabs.get(self.active) {
+                    Some(Tab::Editor(t)) => t.doc.path.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()),
+                    _ => None,
+                };
+                let screen = ctx.content_rect();
+                let resp = egui::Area::new(egui::Id::unique("deploy-menu")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.18)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().inner_margin(6).show(ui, |ui| {
+                        ui.set_min_width(440.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        ui.add_space(4.0);
+                        let head = match &file {
+                            Some(f) => tr!("Déploiement · {}", f),
+                            None => t("Déploiement").to_string(),
+                        };
+                        ui.label(RichText::new(format!("  {head}")).color(theme::MUTED).size(12.5));
+                        ui.add_space(4.0);
+                        for (k, (cmd, letter, _)) in ITEMS.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(440.0), 38.0), Sense::click());
+                            if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
+                                *selected = k;
+                            }
+                            if k == *selected {
+                                ui.painter().rect_filled(r, 7.0, theme::PAIR_FILL);
+                            }
+                            icons::paint(ui.painter(), commands::icon(*cmd).unwrap_or(Icon::Push), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(15.0, 15.0)), theme::ACCENT_TEXT);
+                            let label = match cmd {
+                                Cmd::DeployUploadFile => t("Envoyer le fichier sur le serveur"),
+                                Cmd::DeployCompare => t("Comparer avec la version du serveur"),
+                                Cmd::DeployDownloadFile => t("Récupérer le fichier du serveur"),
+                                Cmd::DeployUploadChanged => t("Envoyer les fichiers non commités"),
+                                _ => t("Déploiements…"),
+                            };
+                            ui.painter().text(pos2(r.left() + 40.0, r.center().y), egui::Align2::LEFT_CENTER, label, widgets::medium(13.5), theme::TEXT);
+                            let keys = if k < 2 { format!("Ctrl-{letter}  ·  {letter}") } else { letter.to_string() };
+                            ui.painter().text(pos2(r.right() - 14.0, r.center().y), egui::Align2::RIGHT_CENTER, keys, FontId::monospace(12.0), theme::MUTED);
+                            if resp.clicked() {
+                                chosen = Some(*cmd);
+                            }
+                        }
+                    });
+                });
+                let outside = ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
+                let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                if let Some(cmd) = chosen.or(enter.then(|| ITEMS[*selected].0)) {
+                    self.overlay = Overlay::None;
+                    self.run(ctx, cmd);
+                    return;
+                } else if outside || escape {
                     self.overlay = Overlay::None;
                     return;
                 }
