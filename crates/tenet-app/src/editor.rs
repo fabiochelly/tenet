@@ -1124,7 +1124,7 @@ impl EditorView {
                         }
                         Some(c) => {
                             let e = entry(c);
-                            if ui.add(egui::Button::new(e.label()).shortcut_text(crate::i18n::shortcut(e.shortcut))).clicked() {
+                            if ui.add(egui::Button::new(e.label()).shortcut_text(crate::i18n::shortcut(e.keys()))).clicked() {
                                 self.menu_request = Some(c);
                                 ui.close();
                             }
@@ -2985,10 +2985,6 @@ impl EditorView {
                 (true, false)
             }
             Event::Key { key, pressed: true, modifiers, .. } => {
-                if *key == Key::Space && modifiers.command {
-                    self.update_completion(doc, true);
-                    return (true, false);
-                }
                 let backspace = *key == Key::Backspace;
                 let handled = self.handle_key(doc, *key, *modifiers);
                 if backspace && self.completion.is_some() {
@@ -3001,9 +2997,48 @@ impl EditorView {
         }
     }
 
-    /// Raccourcis d'édition, à la IntelliJ (avec les personnalisations de Fabio).
+    /// Une commande d'édition (`Scope::Editor`), venue de son raccourci. Faux si elle ne
+    /// s'applique pas ici (requête HTTP hors d'un fichier .http) : la touche suit son cours.
+    fn run_editor_command(&mut self, doc: &mut Document, cmd: crate::commands::Cmd) -> bool {
+        use crate::commands::Cmd;
+        match cmd {
+            Cmd::Undo => {
+                doc.undo();
+            }
+            Cmd::Redo => {
+                doc.redo();
+            }
+            Cmd::SelectAll => doc.select_all(),
+            Cmd::DeleteLine => doc.delete_lines(),
+            Cmd::ToggleComment => doc.toggle_comment(),
+            Cmd::NextOccurrence => doc.select_next_occurrence(),
+            Cmd::AllOccurrences => doc.select_all_occurrences(),
+            Cmd::CursorAbove => doc.add_cursor_vertical(false),
+            Cmd::CursorBelow => doc.add_cursor_vertical(true),
+            Cmd::MoveLineUp => doc.move_lines(false),
+            Cmd::MoveLineDown => doc.move_lines(true),
+            Cmd::PrevMember => doc.goto_member(false),
+            Cmd::NextMember => doc.goto_member(true),
+            Cmd::Fold => doc.fold_at_cursor(),
+            Cmd::Unfold => doc.unfold_at_cursor(),
+            Cmd::FoldAll => doc.fold_all(),
+            Cmd::UnfoldAll => doc.unfold_all(),
+            Cmd::Complete => self.update_completion(doc, true),
+            Cmd::HttpRun if doc.language == tenet_core::Language::Http => self.http_run = Some(doc.line_of(doc.primary().head)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Raccourcis d'édition : ceux des commandes (keymap.json appliqué), puis les touches de
+    /// déplacement et de saisie, fixes.
     fn handle_key(&mut self, doc: &mut Document, key: Key, mods: Modifiers) -> bool {
-        let (ctrl, shift, alt) = (mods.command, mods.shift, mods.alt);
+        if let Some(cmd) = crate::keymap::current().editor_command(key, mods)
+            && self.run_editor_command(doc, cmd)
+        {
+            return true;
+        }
+        let (ctrl, shift) = (mods.command, mods.shift);
         let page = self.page_lines;
         match key {
             // Déplacements
@@ -3011,14 +3046,6 @@ impl EditorView {
             Key::ArrowRight if ctrl => doc.move_sels(Move::WordRight, shift),
             Key::ArrowLeft => doc.move_sels(Move::Left, shift),
             Key::ArrowRight => doc.move_sels(Move::Right, shift),
-            Key::ArrowUp if ctrl && shift && !alt => doc.move_lines(false),
-            Key::ArrowDown if ctrl && shift && !alt => doc.move_lines(true),
-            Key::ArrowUp if ctrl && !alt => doc.goto_member(false),
-            Key::ArrowDown if ctrl && !alt => doc.goto_member(true),
-            Key::ArrowUp if alt && shift => doc.move_lines(false),
-            Key::ArrowDown if alt && shift => doc.move_lines(true),
-            Key::ArrowUp if alt => doc.add_cursor_vertical(false),
-            Key::ArrowDown if alt => doc.add_cursor_vertical(true),
             Key::ArrowUp => doc.move_sels(Move::Up, shift),
             Key::ArrowDown => doc.move_sels(Move::Down, shift),
             Key::Home if ctrl => doc.move_sels(Move::DocStart, shift),
@@ -3028,7 +3055,6 @@ impl EditorView {
             Key::PageUp => doc.move_sels(Move::PageUp(page), shift),
             Key::PageDown => doc.move_sels(Move::PageDown(page), shift),
             // Édition
-            Key::Enter if ctrl && doc.language == tenet_core::Language::Http => self.http_run = Some(doc.line_of(doc.primary().head)),
             Key::Enter if shift => {
                 doc.move_sels(Move::End, false);
                 doc.type_text("\n");
@@ -3038,26 +3064,6 @@ impl EditorView {
             Key::Delete => doc.delete(ctrl),
             Key::Tab if !shift && self.expand_template_at_cursor(doc) => {}
             Key::Tab => doc.indent(shift),
-            Key::Z if ctrl && shift => {
-                doc.redo();
-            }
-            Key::Z if ctrl => {
-                doc.undo();
-            }
-            Key::D if ctrl && shift => doc.duplicate(),
-            Key::Y if ctrl => doc.delete_lines(),
-            Key::Slash | Key::Colon if ctrl => doc.toggle_comment(),
-            Key::A if ctrl => doc.select_all(),
-            // Repliage : Ctrl-moins / Ctrl-plus, avec Maj pour tout le fichier
-            Key::Minus if ctrl && shift => doc.fold_all(),
-            Key::Minus if ctrl => doc.fold_at_cursor(),
-            Key::Plus | Key::Equals if ctrl && shift => doc.unfold_all(),
-            Key::Plus | Key::Equals if ctrl => doc.unfold_at_cursor(),
-            // Multicurseur : F4 / Alt-J occurrence suivante, Ctrl-J / Maj-F4 toutes
-            Key::F4 if shift => doc.select_all_occurrences(),
-            Key::F4 if !ctrl => doc.select_next_occurrence(),
-            Key::J if alt => doc.select_next_occurrence(),
-            Key::J if ctrl => doc.select_all_occurrences(),
             Key::Escape => {
                 if doc.sels.len() > 1 {
                     let p = doc.primary();
