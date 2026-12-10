@@ -6223,6 +6223,8 @@ impl App {
         let root = self.root.clone();
         let mono = FontId::monospace((self.settings.code_font_size - 1.5).max(10.0));
         let recent_files = self.recent_files.clone();
+        // Dossiers exclus, relatifs au projet : leurs symboles n'apparaissent pas dans Ctrl-N.
+        let excluded_rel: Vec<PathBuf> = self.excluded.iter().filter_map(|d| d.strip_prefix(&root).ok().map(Path::to_path_buf)).collect();
         let codegen_lang = match self.tabs.get(self.active) {
             Some(Tab::Editor(e)) => e.doc.language,
             _ => Language::Plain,
@@ -6641,6 +6643,7 @@ impl App {
                             .symbols
                             .iter()
                             .enumerate()
+                            .filter(|(_, s)| !excluded_rel.iter().any(|d| s.path.starts_with(d)))
                             .filter_map(|(i, s)| {
                                 // Les fichiers ouverts récemment d'abord, à pertinence voisine.
                                 let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
