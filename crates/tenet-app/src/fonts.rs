@@ -244,7 +244,12 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
         (FontFamily::Name(UI_SEMIBOLD.into()), chain(&[(has_semibold, "ui-semibold-face"), (has_ui, "ui")], &ui_base)),
         (FontFamily::Name(UI_BOLD.into()), chain(&[(has_bold, "ui-bold-face"), (has_semibold, "ui-semibold-face"), (has_ui, "ui")], &ui_base)),
     ];
-    for (family, list) in families {
+    // Les emoji et symboles (✅ ❌ 🚀…) : egui 0.37 ne met plus de police d'emoji dans ses
+    // familles ; sans elle, ces caractères s'affichent en rectangles barrés. La police Noto
+    // Emoji (monochrome) qu'il embarque est remise en dernier recours partout.
+    definitions.font_data.insert("emoji".to_owned(), Arc::new(FontData::from_static(epaint_default_fonts::NOTO_EMOJI_REGULAR)));
+    for (family, mut list) in families {
+        list.push("emoji".to_owned());
         definitions.families.insert(family, list);
     }
     ctx.set_fonts(definitions);
