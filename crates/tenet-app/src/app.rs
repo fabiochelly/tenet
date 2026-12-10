@@ -2996,8 +2996,7 @@ impl App {
         let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
         let mut chosen = None;
         let mut project = None;
-        // Fermé seulement par un clic dehors ou par un choix (après son clignotement).
-        egui::Popup::menu(&resp).frame(widgets::menu_frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
+        egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
 
         // Projet : icône, nom, et la branche git.
         let mut x = mr.max.x + 10.0;
@@ -3089,7 +3088,7 @@ impl App {
         widgets::width(ui, 300.0);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).pick(ui) {
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
@@ -3104,7 +3103,7 @@ impl App {
             for p in &others {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let dir = p.parent().map(|d| short_home(d)).unwrap_or_default();
-                if widgets::Item::new(&name).icon(Some(Icon::Folder)).keys(&dir).pick(ui) {
+                if widgets::Item::new(&name).icon(Some(Icon::Folder)).keys(&dir).show(ui).clicked() {
                     *project = Some((*p).clone());
                     ui.close();
                 }
@@ -3138,7 +3137,7 @@ impl App {
                         _ => None,
                     };
                     let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
-                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.shortcut).pick(ui) {
+                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.shortcut).show(ui).clicked() {
                         *chosen = Some(*cmd);
                         ui.close();
                     }
@@ -3148,7 +3147,7 @@ impl App {
         widgets::sep(ui);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).pick(ui) {
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
