@@ -57,6 +57,9 @@ struct EditorTab {
     linted: bool,
     /// git blame en cours ou reçu, et version du document où les signets ont été recalés.
     blame: Option<crate::history::Blame>,
+    /// Le blame affiché (le dernier reçu), la version du texte qu'il annote et l'heure de la
+    /// dernière demande : il suit les modifications non enregistrées, au plus toutes les 0,4 s.
+    blame_shown: (Option<Arc<Vec<String>>>, u64, Instant),
     marks_version: u64,
     /// Le fichier dans git HEAD (lu en arrière-plan ; None dedans : pas suivi), et les blocs
     /// modifiés de la version indiquée, avec le moment du dernier calcul.
@@ -160,7 +163,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default() }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default() }
     }
 }
 
@@ -2155,7 +2158,9 @@ impl App {
                     if t.blame.is_some() {
                         t.blame = None;
                     } else if let Some(p) = t.doc.path.clone() {
-                        t.blame = Some(crate::history::blame(ctx, &root, &p));
+                        let contents = t.doc.is_dirty().then(|| t.doc.rope.to_string());
+                        t.blame = Some(crate::history::blame(ctx, &root, &p, contents));
+                        t.blame_shown = (None, t.doc.version(), Instant::now());
                     }
                 }
             }
@@ -7266,11 +7271,30 @@ impl eframe::App for App {
                         Some(_) => {}
                         None => t.git_changes.1.clear(),
                     }
+                    let mut done = false;
                     if let Some(slot) = &t.blame {
                         match slot.lock().unwrap().as_ref() {
-                            Some(Ok(lines)) if !t.doc.is_dirty() => blame = Some(lines.clone()),
+                            Some(Ok(lines)) => {
+                                t.blame_shown.0 = Some(lines.clone());
+                                done = true;
+                            }
                             Some(Err(e)) => self.message = Some((tr!("git blame : {}", e), true)),
-                            _ => {}
+                            None => {}
+                        }
+                        blame = t.blame_shown.0.clone();
+                    }
+                    // Le texte a changé depuis : nouvelle annotation, sur le texte en cours.
+                    if done && t.blame_shown.1 != t.doc.version() {
+                        let wait = Duration::from_millis(400).saturating_sub(t.blame_shown.2.elapsed());
+                        if wait.is_zero() {
+                            if let Some(p) = t.doc.path.clone() {
+                                let contents = t.doc.is_dirty().then(|| t.doc.rope.to_string());
+                                t.blame = Some(crate::history::blame(&ctx, &self.root, &p, contents));
+                                t.blame_shown.1 = t.doc.version();
+                                t.blame_shown.2 = Instant::now();
+                            }
+                        } else {
+                            ctx.request_repaint_after(wait);
                         }
                     }
                     if matches!(t.blame.as_ref().map(|s| s.lock().unwrap().as_ref().map(|r| r.is_err())), Some(Some(true))) {
