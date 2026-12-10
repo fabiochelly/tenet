@@ -119,6 +119,8 @@ const INDEXED: &[&str] = &["php", "phtml", "inc", "py", "pyi", "js", "mjs", "cjs
 pub struct Indexer {
     pub index: Arc<Mutex<Option<Arc<ProjectIndex>>>>,
     pub busy: Arc<Mutex<bool>>,
+    /// L'interface à réveiller à la fin (absente tant que la fenêtre n'existe pas).
+    wake: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl Indexer {
@@ -130,10 +132,19 @@ impl Indexer {
         self.busy.lock().map(|b| *b).unwrap_or(false)
     }
 
-    /// Indexe tout le projet en arrière-plan.
-    pub fn start(&self, ctx: &egui::Context, root: &Path, settings: &Settings) {
+    /// L'interface existe : l'index la réveillera en finissant.
+    pub fn attach(&self, ctx: &egui::Context) {
+        *self.wake.lock().unwrap() = Some(ctx.clone());
+    }
+
+    /// Indexe tout le projet en arrière-plan. Sans `ctx` (au lancement, avant la fenêtre),
+    /// [`Self::attach`] le donnera.
+    pub fn start(&self, ctx: Option<&egui::Context>, root: &Path, settings: &Settings) {
         *self.busy.lock().unwrap() = true;
-        let (slot, busy, ctx, root, settings) = (self.index.clone(), self.busy.clone(), ctx.clone(), root.to_path_buf(), settings.clone());
+        if let Some(ctx) = ctx {
+            self.attach(ctx);
+        }
+        let (slot, busy, wake, root, settings) = (self.index.clone(), self.busy.clone(), self.wake.clone(), root.to_path_buf(), settings.clone());
         std::thread::Builder::new()
             .name("tenet-index".into())
             .spawn(move || {
@@ -167,7 +178,10 @@ impl Indexer {
                 crate::prof::startup("index : prêt (amorce PHPStan écrite)");
                 *slot.lock().unwrap() = Some(Arc::new(index));
                 *busy.lock().unwrap() = false;
-                ctx.request_repaint();
+                let ctx = wake.lock().unwrap().clone();
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
             })
             .ok();
     }

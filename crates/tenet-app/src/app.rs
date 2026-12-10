@@ -99,6 +99,30 @@ fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
     out.into_inner().unwrap_or_default()
 }
 
+/// Ce qui se prépare dès le lancement, sur d'autres fils, pendant que la fenêtre et son contexte
+/// GL se créent (70 à 100 ms où le fil principal ne fait qu'attendre le pilote graphique) : les
+/// fichiers de la session, lus et analysés, et l'index du projet.
+pub struct Early {
+    docs: Option<std::thread::JoinHandle<HashMap<PathBuf, Document>>>,
+    indexer: Indexer,
+}
+
+impl Early {
+    pub fn start(root: &Path, open: Option<&Path>, state: &State, settings: &Settings) -> Self {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        if let Some(sess) = state.sessions.get(root) {
+            // L'onglet affiché d'abord : c'est lui que la première image attend.
+            paths.extend(sess.active.iter().cloned());
+            paths.extend(sess.files.iter().map(|f| f.path.clone()).filter(|p| Some(p) != sess.active.as_ref()));
+        }
+        paths.extend(open.map(Path::to_path_buf).filter(|o| !paths.contains(o)));
+        let docs = if paths.is_empty() { None } else { std::thread::Builder::new().name("tenet-session".into()).spawn(move || preload(&paths)).ok() };
+        let indexer = Indexer::default();
+        indexer.start(None, root, settings);
+        Self { docs, indexer }
+    }
+}
+
 /// Vérification SQL en cours : (fichier, version, génération du catalogue, résultat).
 type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
@@ -701,12 +725,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, message: Option<String>) -> Self {
+    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, state: State, early: Early, message: Option<String>) -> Self {
         let mut app = Self {
             root: root.clone(),
             base_code_size: settings.code_font_size,
             settings,
-            state: State::load(),
+            state,
             message: message.map(|e| (e, true)),
             tree: Tree::default(),
             show_tree: true,
@@ -737,7 +761,7 @@ impl App {
             sql_checked: HashMap::new(),
             sql_pending: None,
             sql_job: None,
-            indexer: Indexer::default(),
+            indexer: early.indexer,
             inspector: Default::default(),
             magod: Default::default(),
             deploys: crate::deploy::Config::load(),
@@ -798,14 +822,19 @@ impl App {
         app.tree.expanded.insert(root.clone());
         app.state.touch_project(&root);
         crate::prof::startup("App : projet récent enregistré");
-        app.indexer.start(ctx, &root, &app.settings);
+        app.indexer.attach(ctx);
         app.lsp = crate::lsp::Lsp::new(&root, &app.settings.lsp);
-        crate::prof::startup("App : indexation lancée");
+        // Lus et analysés depuis le lancement : il ne reste, au pire, qu'à attendre la fin.
+        if let Some(docs) = early.docs {
+            app.preloaded = crate::prof::time("session : fin de la lecture anticipée", || docs.join().unwrap_or_default());
+        }
+        crate::prof::startup("App : fichiers de la session prêts");
         app.restore_session(ctx);
         crate::prof::startup("App : session rétablie");
         if let Some(path) = open {
             app.open(ctx, &path, None);
         }
+        app.preloaded.clear();
         app
     }
 
@@ -1116,11 +1145,12 @@ impl App {
         self.root = root.clone();
         self.state.touch_project(&root);
         self.indexer = Indexer::default();
-        self.indexer.start(ctx, &root, &self.settings);
+        self.indexer.start(Some(ctx), &root, &self.settings);
         self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())));
         self.message = Some((tr!("Projet : {}", root.display()), false));
         self.restore_session(ctx);
+        self.preloaded.clear();
     }
 
     /// Recherche dans le projet, dans un nouvel onglet de résultats.
@@ -1389,9 +1419,13 @@ impl App {
                 self.tree.expanded.insert(d);
             }
         }
-        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre.
-        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| p.is_file()).collect();
-        self.preloaded = crate::prof::time("session : lecture et analyse", || preload(&paths));
+        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre. Au
+        // lancement, c'est déjà fait (voir `Early`).
+        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file()).collect();
+        if !paths.is_empty() {
+            let more = crate::prof::time("session : lecture et analyse", || preload(&paths));
+            self.preloaded.extend(more);
+        }
         crate::docpop::warm(self.preloaded.values().map(|d| d.language).collect());
         // Sans analyse : seul l'onglet affiché sera analysé (et les autres en y arrivant).
         self.quiet_open = true;
@@ -1413,7 +1447,6 @@ impl App {
             }
         }
         self.quiet_open = false;
-        self.preloaded.clear();
         if let Some(a) = &sess.active
             && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(a)))
         {
@@ -2082,7 +2115,7 @@ impl App {
             }
             Cmd::Reindex => {
                 self.tree.children.clear();
-                self.indexer.start(ctx, &self.root, &self.settings);
+                self.indexer.start(Some(ctx), &self.root, &self.settings);
             }
             Cmd::Settings => {
                 if let Some(p) = crate::settings::path() {
