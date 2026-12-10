@@ -12,7 +12,6 @@ use crate::table::{RowId, State};
 use crate::text::{fold_into, parse_date, parse_number};
 use crate::view::Kind;
 use hashbrown::HashTable;
-use std::sync::Arc;
 use rayon::prelude::*;
 use std::cmp::Ordering as Ord;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -806,261 +805,6 @@ pub fn profile_cols(st: &State, ids: &[RowId], cols: &[usize], cancel: &AtomicBo
     by.into_iter().zip(cols).map(|(parts, &c)| ProfAcc::finish(parts, st, ids, c)).collect()
 }
 
-// ---------------------------------------------------------------------------
-// Totals
-
-/// A function of the totals row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TotalFn {
-    Sum,
-    Avg,
-    Median,
-    Min,
-    Max,
-    Filled,
-    Empty,
-    Distinct,
-    Pct,
-}
-
-impl TotalFn {
-    /// The functions a column of this kind offers, its own first.
-    pub fn for_kind(kind: Kind) -> &'static [TotalFn] {
-        use TotalFn::*;
-        match kind {
-            Kind::Number => &[Sum, Avg, Median, Min, Max, Filled, Empty, Distinct, Pct],
-            Kind::Date => &[Min, Max, Filled, Empty, Distinct, Pct],
-            Kind::Text => &[Filled, Empty, Distinct, Pct],
-        }
-    }
-
-    /// The short label in the cell, the name in the menu.
-    pub fn labels(self, kind: Kind) -> (&'static str, &'static str) {
-        use TotalFn::*;
-        match (self, kind) {
-            (Min, Kind::Date) => ("First", "Earliest"),
-            (Max, Kind::Date) => ("Last", "Latest"),
-            (Sum, _) => ("Sum", "Sum"),
-            (Avg, _) => ("Avg", "Average"),
-            (Median, _) => ("Median", "Median"),
-            (Min, _) => ("Min", "Smallest"),
-            (Max, _) => ("Max", "Largest"),
-            (Filled, _) => ("Filled", "Filled cells"),
-            (Empty, _) => ("Empty", "Empty cells"),
-            (Distinct, _) => ("Distinct", "Distinct values"),
-            (Pct, _) => ("Filled", "Share filled"),
-        }
-    }
-}
-
-/// A column to total: what beyond the running counts it needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TotalReq {
-    pub col: usize,
-    pub kind: Kind,
-    pub median: bool,
-    pub distinct: bool,
-}
-
-/// A column's totals over the rows shown: everything but the median and the
-/// distinct count comes with every pass; those two only when asked for.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Totals {
-    pub col: usize,
-    pub kind: Kind,
-    /// Rows shown.
-    pub rows: usize,
-    /// Numbers (or dates) read.
-    pub n: u64,
-    pub sum: f64,
-    pub min: f64,
-    pub max: f64,
-    /// A date column's bounds as written.
-    pub min_s: String,
-    pub max_s: String,
-    pub filled: u64,
-    pub empty: u64,
-    /// Filled cells that are not of the column's kind.
-    pub bad: u64,
-    /// Decimals the column writes (from its first TOT_DEC_ROWS numbers), six at most.
-    pub dec: usize,
-    pub median: Option<f64>,
-    pub distinct: Option<u64>,
-}
-
-/// What a total shows: the text in the cell, the text copied, the tooltip.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TotalValue {
-    pub text: String,
-    pub raw: String,
-    pub tip: String,
-}
-
-pub const TOT_DEC_ROWS: usize = 2000;
-
-/// Decimals as the column writes them: "12,50" two, "1 234" none — and
-/// "1,234" none either, a whole number with three digits after its mark being
-/// thousands. Six at most.
-pub fn decimals(s: &str, x: f64) -> usize {
-    let b = s.as_bytes();
-    let mut end = b.len();
-    while end > 0 && !b[end - 1].is_ascii_digit() { end -= 1; }
-    let mut start = end;
-    while start > 0 && b[start - 1].is_ascii_digit() { start -= 1; }
-    if start == 0 || end == start || !matches!(b[start - 1], b'.' | b',') {
-        return 0;
-    }
-    let d = end - start;
-    if d == 3 && x.fract() == 0.0 { 0 } else { d.min(6) }
-}
-
-struct TotAcc {
-    n: u64,
-    sum: f64,
-    lo: Best,
-    hi: Best,
-    filled: u64,
-    empty: u64,
-    bad: u64,
-    decs: Vec<u8>,
-    vals: Vec<f64>,
-    set: Option<Sharded>,
-}
-
-/// One cell read for a column's totals: empty, not of the column's kind, or its key and decimals.
-#[derive(Clone, Copy)]
-enum Read {
-    Empty,
-    Bad,
-    Val(f64, u8),
-    /// Filled, in a text column.
-    Text,
-}
-
-#[inline]
-fn read_total(kind: Kind, v: &str) -> Read {
-    let v = v.trim();
-    if v.is_empty() {
-        return Read::Empty;
-    }
-    match kind {
-        Kind::Number => num_cell(v).map_or(Read::Bad, |x| Read::Val(x, decimals(v, x) as u8)),
-        Kind::Date => parse_date(v).map_or(Read::Bad, |x| Read::Val(x, 0)),
-        Kind::Text => Read::Text,
-    }
-}
-
-impl TotAcc {
-    #[inline]
-    fn add(&mut self, r: &TotalReq, c: Read, pos: u32) {
-        match c {
-            Read::Empty => self.empty += 1,
-            Read::Bad => { self.filled += 1; self.bad += 1; }
-            Read::Text => self.filled += 1,
-            Read::Val(x, d) => {
-                self.filled += 1;
-                self.n += 1;
-                self.lo.lower(x, pos);
-                self.hi.higher(x, pos);
-                if r.kind == Kind::Number {
-                    self.sum += x;
-                    if r.median { self.vals.push(x); }
-                    if self.decs.len() < TOT_DEC_ROWS { self.decs.push(d); }
-                }
-            }
-        }
-    }
-}
-
-/// The totals of columns `reqs` over rows `ids`, in one parallel pass (a row
-/// still as read is split once for all of them). None if cancelled. A column
-/// with a dictionary (`colcache`) is not read at all: each distinct value is
-/// read once, every row only gives its code (the rows edited here aside).
-///
-/// Incremental as the JS: the caller keeps each column's `Totals` for the
-/// rows they were computed on, and asks again only for the columns whose
-/// rows changed or whose new function needs what they lack (`has`) — and a
-/// few cells edited are told to their totals (`Totals::edit`).
-pub fn totals(st: &State, ids: &[RowId], reqs: &[TotalReq], cancel: &AtomicBool) -> Option<Vec<Totals>> {
-    if reqs.is_empty() {
-        return Some(Vec::new());
-    }
-    // Per request with a dictionary: each value read once, and the rows the dictionary does not give.
-    let dicts: Vec<Option<(Arc<crate::colcache::Dict>, Vec<Read>, Option<crate::colcache::Bits>)>> = reqs.iter().map(|r| {
-        if r.distinct { return None; }
-        let d = crate::colcache::get(st, r.col).dict?;
-        let reads = d.values.par_iter().map(|v| read_total(r.kind, v)).collect();
-        Some((d, reads, crate::colcache::edited_rows(st, r.col)))
-    }).collect();
-    // The other columns in ascending order for one split of the row; `slot[k]`: where req k's cells come.
-    let mut cols: Vec<usize> = reqs.iter().zip(&dicts).filter(|(_, d)| d.is_none()).map(|(r, _)| r.col).collect();
-    cols.sort_unstable();
-    cols.dedup();
-    let by_slot: Vec<Vec<usize>> = cols.iter().map(|&c| (0..reqs.len()).filter(|&k| dicts[k].is_none() && reqs[k].col == c).collect()).collect();
-    let coded: Vec<usize> = (0..reqs.len()).filter(|&k| dicts[k].is_some()).collect();
-    let n = st.base.n;
-    let new = || {
-        let accs: Vec<TotAcc> = reqs.iter().map(|r| TotAcc { n: 0, sum: 0.0, lo: Best::NONE, hi: Best::NONE, filled: 0, empty: 0, bad: 0, decs: Vec::new(), vals: Vec::new(), set: r.distinct.then(Sharded::new) }).collect();
-        (accs, Vec::new())
-    };
-    let parts = chunked(ids.len(), cancel, new, |(accs, tmp), p| {
-        let (pos, id) = (p as u32, ids[p]);
-        for &k in &coded {
-            let (d, reads, edited) = dicts[k].as_ref().unwrap();
-            let r = &reqs[k];
-            if (id as usize) < n && !edited.as_ref().is_some_and(|e| e.has(id)) {
-                accs[k].add(r, reads[d.codes[id as usize] as usize], pos);
-            } else {
-                let c = st.with_cell(id, r.col, tmp, |v| read_total(r.kind, v));
-                accs[k].add(r, c, pos);
-            }
-        }
-        if cols.is_empty() { return; }
-        st.visit_cols(id, &cols, |s, v| {
-            for &k in &by_slot[s] {
-                let (r, a) = (&reqs[k], &mut accs[k]);
-                let c = read_total(r.kind, v);
-                if let (Some(set), Read::Bad | Read::Text | Read::Val(..)) = (&mut a.set, c) { set.add(v.trim(), pos); }
-                a.add(r, c, pos);
-            }
-        });
-    })?;
-    let mut out = Vec::with_capacity(reqs.len());
-    let mut chunks: Vec<Vec<TotAcc>> = parts.into_iter().map(|p| p.0).collect();
-    let mut tmp = Vec::new();
-    for (k, r) in reqs.iter().enumerate() {
-        let mut t = Totals { col: r.col, kind: r.kind, rows: ids.len(), n: 0, sum: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY, min_s: String::new(), max_s: String::new(), filled: 0, empty: 0, bad: 0, dec: 0, median: None, distinct: None };
-        let (mut lo, mut hi, mut seen) = (Best::NONE, Best::NONE, 0);
-        let mut vals = Vec::new();
-        let mut sets = Vec::new();
-        for c in chunks.iter_mut() {
-            let a = &mut c[k];
-            t.n += a.n; t.sum += a.sum; t.filled += a.filled; t.empty += a.empty; t.bad += a.bad;
-            if a.lo.pos != u32::MAX { lo.lower(a.lo.key, a.lo.pos); hi.higher(a.hi.key, a.hi.pos); }
-            for &d in a.decs.iter().take(TOT_DEC_ROWS - seen) { t.dec = t.dec.max(d as usize); }
-            seen += a.decs.len().min(TOT_DEC_ROWS - seen);
-            if r.median { vals.push(std::mem::take(&mut a.vals)); }
-            if let Some(s) = a.set.take() { sets.push(s); }
-        }
-        if lo.pos != u32::MAX {
-            t.min = lo.key;
-            t.max = hi.key;
-            if r.kind == Kind::Date {
-                t.min_s = st.with_cell(ids[lo.pos as usize], r.col, &mut tmp, |v| v.trim().to_string());
-                t.max_s = st.with_cell(ids[hi.pos as usize], r.col, &mut tmp, |v| v.trim().to_string());
-            }
-        }
-        if r.median {
-            t.median = median(vals.concat());
-        }
-        if r.distinct {
-            t.distinct = Some(Sharded::merge(sets).iter().map(|c| c.ents.len() as u64).sum());
-        }
-        out.push(t);
-    }
-    if cancel.load(Ordering::Relaxed) { None } else { Some(out) }
-}
-
 /// Of rows `0..n` (row `p` is `id(p)`), the first whose number in `col` is closest to `x`
 /// (the column panel's "go to"), read in parallel. None if cancelled; Some(None): no number.
 pub fn closest(st: &State, n: usize, id: impl Fn(usize) -> RowId + Sync + Send, col: usize, x: f64, cancel: &AtomicBool) -> Option<Option<usize>> {
@@ -1075,41 +819,6 @@ pub fn closest(st: &State, n: usize, id: impl Fn(usize) -> RowId + Sync + Send, 
     Some(parts.into_iter().filter_map(|p| p.0).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|b| b.1))
 }
 
-/// The decimals a number column's totals write: the most among its first TOT_DEC_ROWS numbers
-/// over `rows` (what a pass of `totals` finds), for totals kept up by `Totals::edit`.
-pub fn total_decimals(st: &State, rows: impl Iterator<Item = RowId>, col: usize) -> usize {
-    let (mut seen, mut dec, mut tmp) = (0, 0, Vec::new());
-    for id in rows {
-        if let Read::Val(_, d) = st.with_cell(id, col, &mut tmp, |v| read_total(Kind::Number, v)) {
-            dec = dec.max(d as usize);
-            seen += 1;
-            if seen == TOT_DEC_ROWS { break; }
-        }
-    }
-    dec
-}
-
-/// The middle value (the mean of the two middle ones for an even count), by selection, not a sort.
-pub fn median(mut v: Vec<f64>) -> Option<f64> {
-    if v.is_empty() {
-        return None;
-    }
-    let (h, odd) = (v.len() / 2, v.len() % 2 == 1);
-    let (low, m, _) = v.select_nth_unstable_by(h, f64::total_cmp);
-    let m = *m;
-    if odd {
-        return Some(m);
-    }
-    let below = low.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Some((below + m) / 2.0)
-}
-
-/// The value at fraction `p` of the sorted values (index rounded), by selection.
-pub fn quantile(v: &mut [f64], p: f64) -> f64 {
-    let i = (p * (v.len() - 1) as f64).round() as usize;
-    *v.select_nth_unstable_by(i, f64::total_cmp).1
-}
-
 /// The values at fractions `a` ≤ `b`: the second selected among the values
 /// right of the first only.
 pub fn quantiles(v: &mut [f64], a: f64, b: f64) -> (f64, f64) {
@@ -1121,137 +830,6 @@ pub fn quantiles(v: &mut [f64], a: f64, b: f64) -> (f64, f64) {
         return (x, x);
     }
     (x, *right.select_nth_unstable_by(j - i - 1, f64::total_cmp).1)
-}
-
-impl Totals {
-    /// One cell of the rows counted changed from `old` to `new`: the totals follow without
-    /// counting the rows again. False when they cannot — a median or a distinct count kept, a
-    /// bound that may move inwards, a date bound whose text is the first row's —: count again.
-    /// The decimals written stay to be found again (`total_decimals`).
-    pub fn edit(&mut self, old: &str, new: &str) -> bool {
-        if self.median.is_some() || self.distinct.is_some() {
-            return false;
-        }
-        let dec = |a: &mut u64| a.checked_sub(1).map(|x| *a = x).is_some();
-        match read_total(self.kind, old) {
-            Read::Empty => if !dec(&mut self.empty) { return false },
-            Read::Text => if !dec(&mut self.filled) { return false },
-            Read::Bad => if !dec(&mut self.filled) || !dec(&mut self.bad) { return false },
-            Read::Val(x, _) => {
-                if !dec(&mut self.filled) || !dec(&mut self.n) || x <= self.min || x >= self.max { return false; }
-                if self.kind == Kind::Number { self.sum -= x; }
-            }
-        }
-        match read_total(self.kind, new) {
-            Read::Empty => self.empty += 1,
-            Read::Text => self.filled += 1,
-            Read::Bad => { self.filled += 1; self.bad += 1; }
-            Read::Val(x, _) => {
-                if self.kind == Kind::Date && (x == self.min || x == self.max) { return false; }
-                self.filled += 1;
-                self.n += 1;
-                if self.kind == Kind::Number { self.sum += x; }
-                let text = || if self.kind == Kind::Date { new.trim().to_string() } else { String::new() };
-                if x < self.min { self.min_s = text(); self.min = x; }
-                if x > self.max { self.max_s = text(); self.max = x; }
-            }
-        }
-        true
-    }
-
-    /// Whether this pass computed what `f` needs.
-    pub fn has(&self, f: TotalFn) -> bool {
-        match f {
-            TotalFn::Median => self.median.is_some() || self.n == 0,
-            TotalFn::Distinct => self.distinct.is_some(),
-            _ => true,
-        }
-    }
-
-    /// What the cell shows for `f`; None when this pass did not compute it.
-    pub fn value(&self, f: TotalFn) -> Option<TotalValue> {
-        if !self.has(f) {
-            return None;
-        }
-        let rows = self.rows as u64;
-        let date = self.kind == Kind::Date;
-        let what = if date { "date" } else { "number" };
-        let num = |x: f64, tip: String| TotalValue { text: fmt_num(x, self.dec, self.dec, true), raw: fmt_num(x, 0, self.dec, false), tip };
-        let left = if self.bad > 0 { format!(" · {} value{} not {} left out", fmt_int(self.bad), plural(self.bad), if date { "a date" } else { "a number" }) } else { String::new() };
-        let of = format!("{} {what}{} in {} row{} shown{left}", fmt_int(self.n), plural(self.n), fmt_int(rows), plural(rows));
-        let none = || TotalValue { text: "—".into(), raw: String::new(), tip: format!("No {what} in the {} rows shown", fmt_int(rows)) };
-        let cnt = |k: u64, tip: String| TotalValue { text: fmt_int(k), raw: k.to_string(), tip };
-        Some(match f {
-            TotalFn::Sum => if self.n == 0 { none() } else { num(self.sum, format!("Sum of {of}")) },
-            TotalFn::Avg | TotalFn::Median => {
-                if self.n == 0 { return Some(none()); }
-                let (x, name) = if f == TotalFn::Avg { (self.sum / self.n as f64, "Average") } else { (self.median?, "Median") };
-                let d1 = self.dec.max(2);
-                TotalValue { text: fmt_num(x, self.dec, d1, true), raw: fmt_num(x, 0, d1, false), tip: format!("{name} of {of}") }
-            }
-            TotalFn::Min | TotalFn::Max => {
-                if self.n == 0 { return Some(none()); }
-                let lo = f == TotalFn::Min;
-                let name = f.labels(self.kind).1;
-                if date {
-                    let s = if lo { &self.min_s } else { &self.max_s };
-                    TotalValue { text: s.clone(), raw: s.clone(), tip: format!("{name} of {of}") }
-                } else {
-                    num(if lo { self.min } else { self.max }, format!("{name} of {of}"))
-                }
-            }
-            TotalFn::Filled => cnt(self.filled, format!("{} filled cells in {} rows shown", fmt_int(self.filled), fmt_int(rows))),
-            TotalFn::Empty => cnt(self.empty, format!("{} empty cells in {} rows shown", fmt_int(self.empty), fmt_int(rows))),
-            TotalFn::Pct => {
-                let p = if rows > 0 { self.filled as f64 / rows as f64 * 100.0 } else { 0.0 };
-                let s = fmt_num(p, 0, if p > 0.0 && p < 1.0 { 1 } else { 0 }, true) + " %";
-                TotalValue { text: s.clone(), raw: s, tip: format!("{} of {} rows shown are filled", fmt_int(self.filled), fmt_int(rows)) }
-            }
-            TotalFn::Distinct => {
-                let k = self.distinct?;
-                cnt(k, format!("{} distinct values in {} rows shown", fmt_int(k), fmt_int(rows)))
-            }
-        })
-    }
-}
-
-fn plural(n: u64) -> &'static str {
-    if n == 1 { "" } else { "s" }
-}
-
-const AMOUNT_WORDS: &[&str] = &[
-    "montant", "amount", "total", "totaux", "prix", "price", "tarif", "ca", "chiffre", "revenue", "revenu", "qty", "quantite", "quantity", "nb", "nombre",
-    "count", "somme", "sum", "cout", "cost", "budget", "salaire", "salary", "poids", "weight", "volume", "surface", "duree", "duration", "heures", "hours",
-    "points", "score", "solde", "balance", "ht", "ttc", "tva", "vat", "remise", "discount", "marge", "margin",
-];
-
-/// Whether the totals row sums a column by default: a number column that
-/// reads as a quantity — an amount-like title, or decimals in its values —
-/// not an ID, a phone number or a postal code.
-pub fn sum_by_default(st: &State, col: usize, kind: Kind, title: &str) -> bool {
-    if kind != Kind::Number {
-        return false;
-    }
-    let slug = crate::text::fold(title);
-    if slug.split(|c: char| !c.is_alphanumeric()).any(|w| AMOUNT_WORDS.contains(&w)) {
-        return true;
-    }
-    let (mut seen, mut dec, mut codes) = (0, 0, 0);
-    let mut tmp = Vec::new();
-    for p in 0..st.len() {
-        let stop = st.with_cell(st.data_id(p), col, &mut tmp, |v| {
-            let v = v.trim();
-            if v.is_empty() { return false; }
-            let b = v.as_bytes();
-            if b.windows(2).any(|w| matches!(w[0], b'.' | b',') && w[1].is_ascii_digit()) { dec += 1; }
-            // A leading zero, or nine digits and more: a code, a phone.
-            if (b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit()) || b.iter().filter(|c| c.is_ascii_digit()).count() >= 9 { codes += 1; }
-            seen += 1;
-            seen >= 400
-        });
-        if stop { break; }
-    }
-    seen > 0 && dec > 0 && codes == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,10 +936,6 @@ mod tests {
         s
     }
 
-    fn num(s: &str) -> f64 {
-        s.replace(' ', "").replace(',', ".").parse().unwrap()
-    }
-
     #[test]
     fn kinds_of_cells() {
         assert_eq!(cell_kind("  "), None);
@@ -1370,10 +944,6 @@ mod tests {
         assert_eq!(cell_kind("Lyon"), Some(Kind::Text));
         assert_eq!(cell_kind("12 rue"), Some(Kind::Text));
         assert_eq!(num_cell("1 250,00"), Some(1250.0));
-        assert_eq!(decimals("12,50", 12.5), 2);
-        assert_eq!(decimals("1,234", 1234.0), 0);
-        assert_eq!(decimals("1 250,00 €", 1250.0), 2);
-        assert_eq!(decimals("3", 3.0), 0);
     }
 
     #[test]
@@ -1390,102 +960,6 @@ mod tests {
         assert_eq!(fmt_num(1e21, 0, 0, true).chars().count(), 22 + 7);   // no exponent
         assert_eq!(fmt_pct(0.6), "60 %");
         assert_eq!(fmt_pct(0.025), "2,5 %");
-    }
-
-    #[test]
-    fn totals_as_the_js() {
-        let t = table(&ventes());
-        let no = AtomicBool::new(false);
-        let ids = all(&t);
-        let kinds = crate::view::detect_kinds(&t.st);
-        assert_eq!(kinds, vec![Kind::Number, Kind::Text, Kind::Number, Kind::Date, Kind::Text]);
-        let h = t.st.headers();
-        let def: Vec<bool> = (0..5).map(|c| sum_by_default(&t.st, c, kinds[c], &h[c])).collect();
-        assert_eq!(def, vec![false, false, true, false, false]);   // the id is not summed
-        let reqs: Vec<TotalReq> = (0..5).map(|c| TotalReq { col: c, kind: kinds[c], median: c == 2, distinct: c == 1 }).collect();
-        let r = totals(&t.st, &ids, &reqs, &no).unwrap();
-        let vals: Vec<f64> = (1..=120).filter(|&i| i != 60).map(|i| num(MONTANTS[i % 4])).collect();
-        let tot: f64 = vals.iter().sum();
-        let m = &r[2];
-        assert_eq!(m.n, 119);
-        assert_eq!(m.bad, 1);
-        assert_eq!(m.dec, 2);
-        let v = m.value(TotalFn::Sum).unwrap();
-        assert_eq!(v.text, fmt_num(tot, 2, 2, true));
-        assert!(v.tip.contains("119 numbers"), "{}", v.tip);
-        assert!(v.tip.contains("1 value not a number left out"));
-        assert_eq!(m.value(TotalFn::Avg).unwrap().text, fmt_num(tot / 119.0, 2, 2, true));
-        let mut s = vals.clone();
-        s.sort_by(f64::total_cmp);
-        assert_eq!(m.median, Some(s[59]));
-        assert_eq!(r[1].value(TotalFn::Distinct).unwrap().text, "4");
-        assert!(r[1].value(TotalFn::Median).is_none() || r[1].n == 0);
-        assert!(r[2].value(TotalFn::Distinct).is_none());
-        let dates: Vec<String> = (1..=120).filter(|i| i % 10 != 0).map(|i| format!("2024-{:02}-{:02}", i % 12 + 1, i % 27 + 1)).collect();
-        assert_eq!(r[3].value(TotalFn::Max).unwrap().text, *dates.iter().max().unwrap());
-        assert_eq!(r[3].value(TotalFn::Min).unwrap().text, *dates.iter().min().unwrap());
-        assert!(r[3].value(TotalFn::Max).unwrap().tip.starts_with("Latest of"));
-        assert_eq!(r[3].value(TotalFn::Empty).unwrap().text, "12");
-        assert_eq!(r[3].value(TotalFn::Pct).unwrap().text, "90 %");
-        // The rows shown only: "vip" rows write 12,5 — one decimal.
-        let vip: Vec<RowId> = ids.iter().copied().filter(|&id| t.st.cell(id, 1) == "vip").collect();
-        let r = totals(&t.st, &vip, &reqs[2..3], &no).unwrap();
-        let tot: f64 = (1..=120).filter(|&i| i != 60 && i % 4 == 1).map(|i| num(MONTANTS[i % 4])).sum();
-        assert_eq!(r[0].value(TotalFn::Sum).unwrap().text, fmt_num(tot, 1, 1, true));
-    }
-
-    /// A column with a dictionary is counted from its codes: the same totals as read cell by
-    /// cell, its edited and new rows read live.
-    #[test]
-    fn totals_from_the_dictionary() {
-        let mut t = table(&ventes());
-        let no = AtomicBool::new(false);
-        let kinds = crate::view::detect_kinds(&t.st);
-        let reqs: Vec<TotalReq> = (0..5).map(|c| TotalReq { col: c, kind: kinds[c], median: c == 2, distinct: false }).collect();
-        let id = t.st.data_id(4);
-        t.set_cells(&[(id, 2, "99,99".into()), (id, 3, "".into())]);
-        let fresh = t.insert_rows(0, 1)[0];
-        t.set_cells(&[(fresh, 2, "1".into()), (fresh, 1, "vip".into())]);
-        let ids = all(&t);
-        let read = totals(&t.st, &ids, &reqs, &no).unwrap();
-        for c in 0..5 { crate::colcache::ensure(&t.st, c, crate::colcache::Need::Dict, &no); }
-        assert!([1, 2].iter().all(|&c| crate::colcache::get(&t.st, c).dict.is_some()));
-        let coded = totals(&t.st, &ids, &reqs, &no).unwrap();
-        assert_eq!(coded, read);
-        assert_eq!(read[2].dec, 2);
-    }
-
-    /// Cells edited one by one, told to the totals: what a count over the rows gives (the sum to
-    /// rounding), or a refusal where only a count can say.
-    #[test]
-    fn totals_follow_edits() {
-        let mut t = table(&ventes());
-        let no = AtomicBool::new(false);
-        let kinds = crate::view::detect_kinds(&t.st);
-        let reqs: Vec<TotalReq> = (0..5).map(|c| TotalReq { col: c, kind: kinds[c], median: false, distinct: false }).collect();
-        let ids = all(&t);
-        let mut kept = totals(&t.st, &ids, &reqs, &no).unwrap();
-        let vals = ["", "7", "1 250,00", "n/a", "2024-01-03", "2030-12-31", "2001-01-01", "0,5", "  ", "-4"];
-        let (mut told, mut refused) = (0, 0);
-        for step in 0..300usize {
-            let (p, c) = ((step * 37) % ids.len(), [2, 3, 1, 0][step % 4]);
-            let v = vals[(step * 7 + c) % vals.len()];
-            let old = t.st.cell(ids[p], c);
-            t.set_cells(&[(ids[p], c, v.into())]);
-            let full = totals(&t.st, &ids, &reqs[c..c + 1], &no).unwrap().remove(0);
-            if kept[c].edit(&old, v) {
-                told += 1;
-                kept[c].dec = if kinds[c] == Kind::Number { total_decimals(&t.st, ids.iter().copied(), c) } else { 0 };
-                let k = &kept[c];
-                assert!((k.sum - full.sum).abs() < 1e-6 * full.sum.abs().max(1.0), "step {step}");
-                assert_eq!((k.n, k.filled, k.empty, k.bad, k.min, k.max, &k.min_s, &k.max_s, k.dec), (full.n, full.filled, full.empty, full.bad, full.min, full.max, &full.min_s, &full.max_s, full.dec), "step {step}: {old:?} → {v:?} in {c}");
-                kept[c].sum = full.sum;
-            } else {
-                refused += 1;
-                kept[c] = full;
-            }
-        }
-        assert!(told > 200 && refused > 0, "{told} told, {refused} refused");
     }
 
     #[test]
@@ -1640,9 +1114,6 @@ mod tests {
     fn selections() {
         let v: Vec<f64> = (0..1001).map(|i| ((i * 37) % 1001) as f64).collect();
         assert_eq!(quantiles(&mut v.clone(), 0.02, 0.98), (20.0, 980.0));
-        assert_eq!(quantile(&mut v.clone(), 0.5), 500.0);
-        assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), Some(2.5));
-        assert_eq!(median(vec![]), None);
     }
 
     #[test]
@@ -1688,19 +1159,11 @@ mod tests {
             let vc = value_counts(&t.st, &ids, col("total_spent"), false, &no).unwrap();
             time("panel_profile total_spent", &|| format!("{:?}", panel_profile(&vc).median));
             time("profile (all columns)", &|| { let p = profile(&t.st, &ids, &no).unwrap(); format!("{} cols", p.len()) });
-            let reqs: Vec<TotalReq> = [col("orders"), col("total_spent")].iter().map(|&c| TotalReq { col: c, kind: kinds[c], median: false, distinct: false }).collect();
-            time("totals sum ×2", &|| { let r = totals(&t.st, &ids, &reqs, &no).unwrap(); r[1].value(TotalFn::Sum).unwrap().text });
-            let reqs: Vec<TotalReq> = (0..t.st.ncols).map(|c| TotalReq { col: c, kind: kinds[c], median: false, distinct: false }).collect();
-            time("totals all columns, counts", &|| { let r = totals(&t.st, &ids, &reqs, &no).unwrap(); format!("{}", r.len()) });
-            let reqs = [TotalReq { col: col("total_spent"), kind: Kind::Number, median: true, distinct: true }];
-            time("totals total_spent median+distinct", &|| { let r = totals(&t.st, &ids, &reqs, &no).unwrap(); format!("{:?} {:?}", r[0].median, r[0].distinct) });
-            let half: Vec<RowId> = ids.iter().copied().filter(|i| i % 3 == 0).collect();
-            let reqs = [TotalReq { col: col("total_spent"), kind: Kind::Number, median: false, distinct: false }];
-            time("totals sum on a third of the rows", &|| totals(&t.st, &half, &reqs, &no).unwrap()[0].value(TotalFn::Sum).unwrap().text);
             use crate::sparkline::{spark_base, spark_filtered, refine, Pick, Sample};
             time("spark_base (JS sample)", &|| { let s = spark_base(&t.st, &kinds, Sample::Js, &no).unwrap(); format!("{} rows read", s.s) });
             time("spark_base (every row)", &|| { let s = spark_base(&t.st, &kinds, Sample::All, &no).unwrap(); format!("{} rows read", s.s) });
             let sp = spark_base(&t.st, &kinds, Sample::Js, &no).unwrap();
+            let half: Vec<RowId> = ids.iter().copied().filter(|i| i % 3 == 0).collect();
             let lyon: Vec<RowId> = ids.iter().copied().filter(|&id| t.st.cell(id, col("city")) == "Lyon").collect();
             time("spark_filtered (JS sample, Lyon)", &|| { let f = spark_filtered(&t.st, &sp, &lyon, Sample::Js, &no).unwrap(); format!("{} of {}", f.s, f.n) });
             time("spark_filtered (every row, a third)", &|| { let f = spark_filtered(&t.st, &sp, &half, Sample::All, &no).unwrap(); format!("{} of {}", f.s, f.n) });

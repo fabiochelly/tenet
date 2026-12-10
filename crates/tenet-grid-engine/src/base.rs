@@ -600,11 +600,6 @@ impl Base {
         raw.data.get(a..e)
     }
 
-    /// The offset in the file of `at`, a line start in `bytes()` (itself when it cannot be told).
-    pub(crate) fn raw_offset(&self, at: usize) -> usize {
-        self.raw.as_ref().and_then(|r| self.raw_at(r, at, &mut (0, 0))).unwrap_or(at)
-    }
-
     /// Whether the rows left as they were keep the file's bytes when saved in its encoding.
     pub(crate) fn has_raw(&self) -> bool {
         self.raw.as_ref().is_some_and(|r| !r.marks.is_empty())

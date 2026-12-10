@@ -267,20 +267,17 @@ type SumKey = (usize, usize, usize, usize, u64, u64);
 /// A reading option picked: None, unchanged; Some(None), detected ("Auto"); Some(Some(x)), x.
 pub type Choice<T> = Option<Option<T>>;
 
-/// The view's settings tied to column positions: the column filters, widths, sort, values
-/// hidden from a panel, find's column, the grid's hidden / frozen columns, scales and bars,
-/// the totals picked. A structural edit carries them over (`edit_kit::remap_columns`);
+/// The view's settings tied to column positions: widths, sort, values hidden from a panel,
+/// find's column, the grid's hidden / frozen columns. A structural edit carries them over (`edit_kit::remap_columns`);
 /// kept per table version, Undo and Redo bring them back with the columns.
 #[derive(Clone)]
 pub struct ColView {
-    pub filters: Vec<String>,
     pub widths: Vec<f32>,
     pub sort: Vec<SortKey>,
     pub hidden_vals: Vec<(usize, Arc<HashSet<String>>)>,
     pub picks: Vec<view::ValuePick>,
     pub find_col: Option<usize>,
     pub look: crate::sheet::grid::ColLook,
-    pub totals: crate::sheet::totals_ui::Choices,
     /// The rest of the view, kept by an edit that clears it ("Delete hidden rows"): the search
     /// (text, expression mode) and the rows a tool showed. None: left as it is.
     pub rest: Option<(String, bool, Option<Restrict>)>,
@@ -320,16 +317,12 @@ pub struct Tab {
     pub rich: Vec<Option<Rich>>,
     pub pills: Vec<Option<Pills>>,
     pub filter: FilterSpec,
-    /// Per column filter texts, as typed (the spec is rebuilt from them).
-    pub col_filters: Vec<String>,
     pub sort: Vec<SortKey>,
     pub restrict: Option<Restrict>,
     /// The search box holds a formula (`num({Amount}) > 1000`), not text.
     pub expr_mode: bool,
     pub marks: Arc<Marks>,
     pub filter_error: Option<String>,
-    /// The column whose filter box holds the error (None: the search box).
-    pub filter_error_col: Option<usize>,
     /// The expression filter's rows that raised an error (hidden), with the first message:
     /// set by the view job, said in the status bar.
     pub expr_errors: Arc<std::sync::Mutex<Option<(usize, String)>>>,
@@ -342,14 +335,9 @@ pub struct Tab {
     /// To tell the user, once: the app takes it each frame.
     pub note: Option<String>,
     pub grid: crate::sheet::grid::GridState,
-    pub show_filters: bool,
-    pub show_totals: bool,
-    /// The app's band settings were given to this tab (on its first frame).
-    pub bands_set: bool,
-    /// Bumped whenever the rows shown or their content change: views computed
-    /// from them (charts, totals) know they are stale.
+    /// Bumped whenever the rows shown or their content change: what is computed from them
+    /// knows it is stale.
     pub generation: u64,
-    pub totals: crate::sheet::totals_ui::State,
     pub find: Find,
     pub ghost: Option<Arc<Ghost>>,
     /// The duplicate marks' count after the table changed (`tools::dupes::start_refresh`): the
@@ -403,8 +391,6 @@ impl Tab {
         let base = Base::from_bytes(bytes, OpenOptions::default());
         t.table = Some(Table::new(Arc::new(base), None));
         t.analyse();
-        let n = t.table.as_ref().unwrap().st.ncols;
-        t.col_filters.resize(n, String::new());
         t.grid.reset_widths(&t.table.as_ref().unwrap().st, ctx, m);
         t
     }
@@ -458,13 +444,11 @@ impl Tab {
             rich: Vec::new(),
             pills: Vec::new(),
             filter: FilterSpec::default(),
-            col_filters: Vec::new(),
             sort: Vec::new(),
             restrict: None,
             expr_mode: false,
             marks: Arc::default(),
             filter_error: None,
-            filter_error_col: None,
             expr_errors: Default::default(),
             job: None,
             memo: None,
@@ -473,11 +457,7 @@ impl Tab {
             backed_up: false,
             note: None,
             grid: Default::default(),
-            show_filters: true,
-            show_totals: false,
-            bands_set: false,
             generation: 0,
-            totals: Default::default(),
             find: Find::default(),
             ghost: None,
             dups_job: None,
@@ -599,17 +579,14 @@ impl Tab {
         let n = self.table.as_ref().unwrap().st.ncols;
         let reread = std::mem::take(&mut self.reread);
         if reread {
-            self.col_filters.clear();
             self.filter.hidden.clear();
             self.filter.picks.clear();
             self.sort.clear();
             self.restrict = None;
             self.find.col = None;
             self.grid.set_col_look(Default::default(), n);
-            self.totals.set_choices(Default::default());
             self.col_views.clear();
         }
-        self.col_filters.resize(n, String::new());
         if first || reread || self.grid.widths.len() != n {
             if grows { self.grid.fit_count(n); } else { self.grid.reset_widths(&self.table.as_ref().unwrap().st, ctx, m); }
         }
@@ -795,7 +772,7 @@ impl Tab {
 
     /// Whether filters or a tool's rows narrow the view (a sort aside).
     pub fn narrowed(&self) -> bool {
-        !self.filter.is_empty() || self.col_filters.iter().any(|s| !s.is_empty()) || self.restrict.is_some()
+        !self.filter.is_empty() || self.restrict.is_some()
     }
 
     /// Whether filters, a sort or a tool's rows narrow or reorder the view.
@@ -809,7 +786,7 @@ impl Tab {
     }
 
     pub fn filtered(&self) -> bool {
-        !self.filter.is_empty() || self.col_filters.iter().any(|s| !s.is_empty()) || !self.sort.is_empty() || self.restrict.is_some()
+        !self.filter.is_empty() || !self.sort.is_empty() || self.restrict.is_some()
     }
 
     /// Hides (or shows again) values of a column, as the column panel and a cell's menu do: the
@@ -858,13 +835,12 @@ impl Tab {
             if p.view.is_some() { self.memo = Some(p); }
         }
         if self.table.is_none() { return; }
-        self.filter.cols = self.col_filters.iter().enumerate().filter(|(_, s)| !s.is_empty()).map(|(c, s)| (c, s.clone())).collect();
         self.generation += 1;
         *self.expr_errors.lock().unwrap() = None;
         let q = match self.query(None) {
-            Ok(q) => { (self.filter_error, self.filter_error_col) = (None, None); q }
+            Ok(q) => { self.filter_error = None; q }
             // The rows shown stay those of the last filter that compiled; the status bar says why.
-            Err((e, col)) => { (self.filter_error, self.filter_error_col) = (Some(e), col); return; }
+            Err(e) => { self.filter_error = Some(e); return; }
         };
         let t = self.table.as_ref().unwrap();
         if q.is_empty() && self.sort.is_empty() {
@@ -944,10 +920,9 @@ impl Tab {
     /// The filters as they stand, ready to run (`Query::run`): `skip`, a column whose value
     /// filters are left out (its panel counts what the others let through). Err: one does not
     /// compile (the reason).
-    pub fn query(&self, skip: Option<usize>) -> Result<Query, (String, Option<usize>)> {
-        let t = self.table.as_ref().ok_or_else(|| (String::new(), None))?;
+    pub fn query(&self, skip: Option<usize>) -> Result<Query, String> {
+        let t = self.table.as_ref().ok_or_else(String::new)?;
         let mut spec = self.filter.clone();
-        spec.cols = self.col_filters.iter().enumerate().filter(|(_, s)| !s.is_empty()).map(|(c, s)| (c, s.clone())).collect();
         if let Some(c) = skip {
             spec.hidden.retain(|h| h.0 != c);
             spec.picks.retain(|p| p.col != c);
@@ -956,24 +931,16 @@ impl Tab {
         let expr = if self.expr_mode && !spec.global.trim().is_empty() {
             match tenet_grid_engine::formula::compile(&spec.global, &t.st.headers()) {
                 Ok(mut e) => { e.set_decimal_comma(tenet_grid_engine::formula::decimal_comma(&t.st)); Some(e) }
-                Err(e) => return Err((crate::i18n::tr!("expression : {}", e.msg), None)),
+                Err(e) => return Err(crate::i18n::tr!("expression : {}", e.msg)),
             }
         } else { None };
         let expr_text = expr.as_ref().map(|_| spec.global.clone());
         if self.expr_mode { spec.global.clear(); }
-        // Invert flips the text tests, as the web's: the search, the column filters, the
-        // expression — never the value filters (ticked by hand). The search alone, the engine
-        // inverts it itself (the value filters apply as they are).
-        let whole = spec.invert && (!spec.cols.is_empty() || expr.is_some());
-        let compile = |s: &FilterSpec| view::Filter::compile(s).map_err(|e| {
-            // Said with the column it is in.
-            let bad = spec.cols.iter().find(|(_, t)| view::Filter::compile(&FilterSpec { cols: vec![(0, t.clone())], regex: spec.regex, match_case: spec.match_case, ..Default::default() }).is_err());
-            match bad {
-                Some((c, _)) => (crate::i18n::tr!("colonne « {} » : {}", t.st.headers().get(*c).map_or("", |h| h.as_str()), e), Some(*c)),
-                None if spec.regex => (crate::i18n::tr!("expression régulière : {}", e), None),
-                None => (e, None),
-            }
-        });
+        // Invert flips the text tests, as the web's: the search, the expression — never the
+        // value filters (ticked by hand). The search alone, the engine inverts it itself (the
+        // value filters apply as they are).
+        let whole = spec.invert && expr.is_some();
+        let compile = |s: &FilterSpec| view::Filter::compile(s).map_err(|e| if spec.regex { crate::i18n::tr!("expression régulière : {}", e) } else { e });
         let (values, texts) = if whole {
             (compile(&spec.values())?, compile(&FilterSpec { invert: false, ..spec.texts() })?)
         } else {
@@ -996,12 +963,7 @@ impl Tab {
     pub fn apply_changes(&mut self, changes: &[(RowId, usize, String)], ctx: &egui::Context) {
         let Some(t) = &mut self.table else { return };
         let grow = changes.iter().any(|c| c.1 >= t.st.ncols);
-        // A few cells typed under the totals row: told to it, not counted again (a view's rows
-        // are looked through for each, hence so few).
-        let few = if self.view.is_some() { 4 } else { 64 };
-        let before = (self.show_totals && !grow && changes.len() <= few).then(|| t.st.clone());
         t.set_cells(changes);
-        if let Some(b) = before { crate::sheet::totals_ui::edited(self, &b, changes); }
         self.generation += 1;
         self.after_edit(grow, ctx);
     }
@@ -1018,29 +980,25 @@ impl Tab {
 
     pub fn col_view(&self) -> ColView {
         ColView {
-            filters: self.col_filters.clone(),
             widths: self.grid.widths.clone(),
             sort: self.sort.clone(),
             hidden_vals: self.filter.hidden.clone(),
             picks: self.filter.picks.clone(),
             find_col: self.find.col,
             look: self.grid.col_look(),
-            totals: self.totals.choices(),
             rest: None,
         }
     }
 
     /// Puts column settings back (made for the table's present columns).
     pub fn set_col_view(&mut self, v: ColView) {
-        let n = v.filters.len();
-        self.col_filters = v.filters;
+        let n = v.widths.len();
         self.grid.widths = v.widths;
         self.sort = v.sort;
         self.filter.hidden = v.hidden_vals;
         self.filter.picks = v.picks;
         self.find.col = v.find_col;
         self.grid.set_col_look(v.look, n);
-        self.totals.set_choices(v.totals);
         if let Some((global, expr, restrict)) = v.rest {
             (self.filter.global, self.expr_mode, self.restrict) = (global, expr, restrict);
         }
@@ -1060,9 +1018,7 @@ impl Tab {
         self.generation += 1;
         if structure {
             if let Some(t) = &self.table {
-                let n = t.st.ncols;
-                self.col_filters.resize(n, String::new());
-                self.grid.fit_count(n);
+                self.grid.fit_count(t.st.ncols);
             }
             self.analyse();
             let n = self.table.as_ref().map_or(0, |t| t.st.ncols);
@@ -1078,7 +1034,6 @@ impl Tab {
         self.generation += 1;
         let Some(st) = self.table.as_ref().map(|t| t.st.clone()) else { return };
         let n = st.ncols;
-        self.col_filters.resize(n, String::new());
         self.grid.fit_count(n);
         let (mut kinds, mut rich, mut pills) = (vec![None; n], vec![None; n], vec![None; n]);
         for c in 0..old_n.min(self.kinds.len()) {
@@ -1099,9 +1054,7 @@ impl Tab {
         self.pills = pills.into_iter().map(Option::flatten).collect();
         self.sort.retain(|k| k.col < n);
         if moved && self.job.is_none() {
-            // The filters follow their columns (`filter.cols` from the texts moved with them);
-            // the rows they keep are the same, in the same order.
-            self.filter.cols = self.col_filters.iter().enumerate().filter(|(_, s)| !s.is_empty()).map(|(c, s)| (c, s.clone())).collect();
+            // The rows the filters keep are the same, in the same order.
             self.memo = None;
             return;
         }
@@ -1151,32 +1104,20 @@ mod tests {
     fn expected(t: &Tab) -> Vec<RowId> {
         let st = &t.table.as_ref().unwrap().st;
         let no = AtomicBool::new(false);
-        let mut spec = t.filter.clone();
-        spec.cols = t.col_filters.iter().enumerate().filter(|(_, s)| !s.is_empty()).map(|(c, s)| (c, s.clone())).collect();
-        // Invert flips the text tests once column filters join the search; the values hidden
-        // apply as they are.
-        let whole = spec.invert && !spec.cols.is_empty();
         let all: Vec<RowId> = match &t.restrict { Some(r) => r.ids.to_vec(), None => (0..st.len()).map(|p| st.data_id(p)).collect() };
-        let mut ids = if whole {
-            let base = view::filter_ids(st, &view::Filter::compile(&spec.values()).unwrap(), &all, &no).unwrap();
-            let pass: std::collections::HashSet<RowId> = view::filter_ids(st, &view::Filter::compile(&FilterSpec { invert: false, ..spec.texts() }).unwrap(), &base, &no).unwrap().into_iter().collect();
-            base.into_iter().filter(|id| !pass.contains(id)).collect()
-        } else {
-            view::filter_ids(st, &view::Filter::compile(&spec).unwrap(), &all, &no).unwrap()
-        };
+        let mut ids = view::filter_ids(st, &view::Filter::compile(&t.filter).unwrap(), &all, &no).unwrap();
         view::sort(st, &mut ids, &t.sort, &t.kinds, &no);
         ids
     }
 
-    /// Invert flips the search and the column filters, never the values hidden or kept (as the
-    /// web's); a value filter compares the exact text.
+    /// Invert flips the search, never the values hidden or kept (as the web's); a value filter
+    /// compares the exact text.
     #[test]
     fn invert_leaves_value_filters_alone() {
         let ctx = egui::Context::default();
         let mut t = Tab::blank();
         t.table = Some(Table::new(Arc::new(Base::from_bytes(b"name,city\na,Lyon\nb,Paris\nc,Lyon \nd,Nice\ne,Paris\n".to_vec(), OpenOptions::default())), None));
         t.analyse();
-        t.col_filters = vec![String::new(); 2];
         let names = |t: &mut Tab| -> String {
             t.refresh(&ctx);
             settle(t);
@@ -1187,12 +1128,11 @@ mod tests {
         assert_eq!(names(&mut t), "bcde", "\"Lyon \" is not \"Lyon\"");
         t.filter.invert = true;
         assert_eq!(names(&mut t), "bcde", "nothing to flip");
-        t.col_filters[1] = "paris".into();
+        t.filter.global = "paris".into();
         assert_eq!(names(&mut t), "cd");
         t.filter.invert = false;
         t.filter.hidden.clear();
         t.keep_values(1, Some(view::Keeps::Values(Arc::new(["Paris".to_string(), "Nice".to_string()].into_iter().collect()))), &ctx);
-        t.col_filters[1].clear();
         t.filter.global = "a".into();
         t.filter.invert = true;
         assert_eq!(names(&mut t), "d", "the search flipped within the values kept");
@@ -1210,12 +1150,11 @@ mod tests {
         let mut t = Tab::blank();
         t.table = Some(Table::new(Arc::new(Base::from_bytes(csv.into_bytes(), OpenOptions::default())), None));
         t.analyse();
-        t.col_filters = vec![String::new(); 3];
         let check = |t: &mut Tab| {
             t.refresh(&ctx);
             settle(t);
             let got: Vec<RowId> = match &t.view { Some(v) => v.to_vec(), None => (0..t.st().unwrap().len()).map(|p| t.st().unwrap().data_id(p)).collect() };
-            assert_eq!(got, expected(t), "{:?} {:?} {:?}", t.filter.global, t.col_filters, t.sort);
+            assert_eq!(got, expected(t), "{:?} {:?}", t.filter.global, t.sort);
         };
         for g in ["l", "ly", "lyo", "lyon", "lyo", "lyonn"] {
             t.filter.global = g.into();
@@ -1227,11 +1166,9 @@ mod tests {
         check(&mut t);
         t.sort[0].desc = true;
         check(&mut t);
-        t.col_filters[1] = "l".into();
+        t.filter.global = "l ly".into();
         check(&mut t);
-        t.col_filters[1] = "ly".into();
-        check(&mut t);
-        t.col_filters[1] = "lyo".into();
+        t.filter.global = "l lyo".into();
         check(&mut t);
         t.sort = vec![SortKey { col: 0, desc: false }, SortKey { col: 2, desc: true }];
         check(&mut t);

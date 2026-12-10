@@ -150,7 +150,6 @@ pub struct Sheet {
     saving: Option<Saving>,
     /// A big selection being copied (its text built off the UI thread).
     copying: Option<Job<Option<tenet_grid_engine::edit::clipboard::Copied>>>,
-    pub card: crate::sheet::rowcard::Card,
     pub toasts: Vec<Toast>,
     /// The table's version at the end of the last frame: a toast following an edit made
     /// since offers to undo it.
@@ -232,14 +231,13 @@ impl Sheet {
         } else {
             Tab::open_with(path.clone(), open_options(&path, text), None, ctx)
         };
-        let mut s = Sheet {
+        let s = Sheet {
             tab,
             p: theme::palette(),
             m: Metrics::default(),
             dialog: None,
             saving: None,
             copying: None,
-            card: Default::default(),
             toasts: Vec::new(),
             seen: (0, 0),
             written: None,
@@ -260,8 +258,6 @@ impl Sheet {
             pending_line: None,
             close_when_saved: false,
         };
-        // La ligne des graphiques n'existe pas ici ; filtres et totaux visibles.
-        (s.tab.show_filters, s.tab.show_totals, s.tab.bands_set) = (!text, !text, true);
         s.note_open();
         s
     }
@@ -709,7 +705,6 @@ impl Sheet {
                         self.pending.push(Cmd::Toast(if sorted { tr!("Ligne {} déplacée en {} (le tri est retiré) — pas encore écrite, utilisez Enregistrer.", from, to) } else { tr!("Ligne {} déplacée en {} — pas encore écrite, utilisez Enregistrer.", from, to) }));
                     }
                 }
-                Action::FiltersChanged => tab.refresh(ctx),
                 Action::InsertRows { before, count } => {
                     self.pending.push(Cmd::Toast(if count == 1 { t("Ligne insérée").into() } else { tr!("{} lignes insérées", grid::fmt_int(count)) }));
                     // Before the row shown at `before`, in file order.
@@ -809,8 +804,6 @@ impl Sheet {
                     }
                 }
                 Action::RequestPaste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                Action::RowCard => self.card.toggle(),
-                Action::RowCardRaw => self.card.open_raw(),
                 Action::RenameTo(col, text) => {
                     let old = table.st.headers().get(col).cloned().unwrap_or_default();
                     self.pending.push(Cmd::Toast(tr!("Colonne « {} » renommée en « {} »", old, text)));
@@ -821,9 +814,6 @@ impl Sheet {
                         deferred.push(Box::new(c.run) as Box<dyn FnOnce(&mut Cx)>);
                     }
                 }
-                Action::ToggleFilters => tab.show_filters = !tab.show_filters,
-                Action::ToggleTotals => tab.show_totals = !tab.show_totals,
-                Action::Diagnose(id) => self.pending.push(Cmd::Tool(tools::diagnose::open(tab, id))),
                 Action::Dup(act) => deferred.push(Box::new(move |cx: &mut Cx| tools::dupes::apply(cx, act))),
                 Action::Tool(t) => self.pending.push(Cmd::Tool(t)),
                 // The column tools act on the column under the cursor: put it there, then run the tool's command.
@@ -920,7 +910,7 @@ impl Sheet {
             // Columns added, removed or moved: their settings as they were at this version.
             let ncols = tab.st().map_or(0, |s| s.ncols);
             let v = tab.table.as_ref().map_or(0, |t| t.version());
-            if let Some(cv) = tab.col_views.get(&v).filter(|cv| structure && cv.filters.len() == ncols).cloned() {
+            if let Some(cv) = tab.col_views.get(&v).filter(|cv| structure && cv.widths.len() == ncols).cloned() {
                 tab.set_col_view(cv);
             }
             tab.after_edit(structure, ctx);
@@ -989,7 +979,6 @@ impl Sheet {
                     if self.tab.path.is_none() && self.tab.table.is_none() {
                         let p = std::fs::canonicalize(&p).unwrap_or(p);
                         self.tab = Tab::open_with(p.clone(), open_options(&p, false), None, ctx);
-                        (self.tab.show_filters, self.tab.show_totals, self.tab.bands_set) = (true, true, true);
                         self.note_open();
                     } else {
                         self.requests.push(Request::Open(p));
@@ -1062,12 +1051,6 @@ impl Sheet {
         crate::sheet::chrome::status_bar(self, ui);
         let mut actions = Vec::new();
         let p = self.p;
-        // The row card, docked at the right of the grid (before the central panel, which takes the rest).
-        if self.card.open && self.tab.table.is_some() {
-            actions = crate::sheet::rowcard::panel(&mut self.card, ui, &mut self.tab, p, &self.m, &mut self.pending);
-        } else {
-            crate::sheet::rowcard::closed(&ctx);
-        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let tab = &mut self.tab;
             if tab.table.is_none() {
@@ -1235,7 +1218,7 @@ impl Sheet {
                         ),
                         OnDisk::Cut => (
                             tr!("{} a été raccourci par un autre programme", name),
-                            t("Une partie de ce qui a été lu n'est plus dans le fichier : elle apparaît vide ici et ne peut pas être réécrite. Rechargez pour voir le fichier tel qu'il est maintenant. Revoir les modifications… liste vos modifications avant qu'elles partent."),
+                            t("Une partie de ce qui a été lu n'est plus dans le fichier : elle apparaît vide ici et ne peut pas être réécrite. Rechargez pour voir le fichier tel qu'il est maintenant."),
                             t("Recharger"),
                             t("Plus tard"),
                         ),

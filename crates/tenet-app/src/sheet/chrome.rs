@@ -35,8 +35,6 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Suppr", "Vider les cellules sélectionnées"),
     ("Ctrl-D", "Prolonger une série dans la sélection (1, 2, 3… ou la même valeur)"),
     ("Ctrl-E", "Remplir d'après un exemple : un ou deux résultats tapés, la colonne suit"),
-    ("Ctrl-I", "Fiche de la ligne"),
-    ("Alt-↑ / Alt-↓", "Fiche de la ligne : ligne précédente / suivante"),
     ("Ctrl-G", "Aller à une ligne"),
     ("Ctrl-B", "Marquer la ligne de départ d'une plage (encore : retirer la marque)"),
     ("Ctrl-Maj-B", "Sélectionner de la ligne de départ jusqu'au curseur"),
@@ -134,11 +132,6 @@ fn filter_chips(tab: &crate::sheet::tab::Tab) -> Vec<Chip> {
         chips.push((if tab.expr_mode { t("Expression").into() } else { t("Recherche").into() }, tab.filter.global.clone(), 0, 0));
     }
     let heads = tab.heads();
-    for (c, f) in tab.col_filters.iter().enumerate() {
-        if !f.is_empty() {
-            chips.push((heads.get(c).cloned().unwrap_or_default(), f.clone(), 1, c));
-        }
-    }
     // Values hidden from a column's panel, a chart's part or a cell's menu.
     for (c, set) in &tab.filter.hidden {
         if set.is_empty() { continue; }
@@ -251,7 +244,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         let id = Id::unique("global-search");
         let focused = ctx.memory(|mem| mem.has_focus(id));
         let ff = ease(&ctx, id.with("ring"), focused);
-        let bad = tab.filter_error.is_some() && tab.filter_error_col.is_none();
+        let bad = tab.filter_error.is_some();
         let group = Rect::from_min_max(fr.min, pos2(sr.max.x + tgl_w, sr.max.y));
         let sh = ease(&ctx, id.with("hover"), ui.rect_contains_pointer(group));
         if ff > 0.0 {
@@ -286,7 +279,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         if r.changed() {
             refresh = true;
         }
-        if let (Some(e), None) = (&tab.filter_error, tab.filter_error_col) {
+        if let Some(e) = &tab.filter_error {
             r.on_hover_text(e.clone());
         }
 
@@ -413,17 +406,9 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         Some("save_as") => app.save_as(&ctx),
         Some("undo") => app.undo(false, &ctx),
         Some("redo") => app.undo(true, &ctx),
-        Some("card") => app.card.toggle(),
         Some("discard") => app.open_tool(tools::export::discard()),
-        Some("filters") => app.tab.show_filters = !app.tab.show_filters,
-        Some("totals") => app.tab.show_totals = !app.tab.show_totals,
         Some("shortcuts") => app.dialog = Some(Dialog::Shortcuts),
-        Some(d) => {
-            if let Some(i) = crate::sheet::theme::DENSITIES.iter().position(|x| x.0 == d) {
-                app.m.set_density(i);
-            }
-        }
-        None => {}
+        _ => {}
     }
 }
 
@@ -444,7 +429,6 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
     let tips: Vec<String> = chips.iter().map(|(what, value, kind, _)| match kind {
         0 if tab.expr_mode => tr!("Lignes où : {}{}", value, if f.invert { format!(" · {}", t("inversé")) } else { String::new() }),
         0 => tr!("Lignes contenant : {}{}", value, opts),
-        1 => tr!("La colonne « {} » contient : {}{}", what, value, opts),
         3 => tr!("Colonne « {} » : {} — défini dans son panneau ou un graphique", what, value),
         _ => tr!("Seulement les lignes : {}", what),
     }).collect();
@@ -490,13 +474,13 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
             let r = Rect::from_center_size(slot.center(), slot.size() * (0.96 + 0.04 * e));
             let fade = |col: Color32| col.gamma_multiply(e);
             // A test Invert flips: its chip outlined in the Invert toggle's orange.
-            let flipped = tab.filter.invert && *kind <= 1;
+            let flipped = tab.filter.invert && *kind == 0;
             pt.rect(r, 13.0, fade(p.chip_bg), Stroke::new(1.0, fade(if flipped { p.orange_txt } else { p.chip_brd })), StrokeKind::Inside);
             pt.text(pos2(r.min.x + 9.0, r.center().y), Align2::LEFT_CENTER, what, semibold(12.0), fade(p.txt_strong));
             if !v.is_empty() {
                 pt.text(pos2(r.min.x + 9.0 + gw + 6.0, r.center().y), Align2::LEFT_CENTER, v, ui_font(12.0), fade(p.txt_hi));
             }
-            if cut || (*kind <= 1 && !opts.is_empty()) { let _ = ui.interact(r, Id::unique(("chip", k)), Sense::hover()).on_hover_text(&tips[k]); }
+            if cut || (*kind == 0 && !opts.is_empty()) { let _ = ui.interact(r, Id::unique(("chip", k)), Sense::hover()).on_hover_text(&tips[k]); }
             let xr = Rect::from_center_size(pos2(r.max.x - 3.0 - 9.0, r.center().y), vec2(18.0, 18.0));
             let xresp = ui.interact(xr, Id::unique(("chip-x", k)), Sense::click());
             let xh = ease(&ctx, xresp.id, xresp.hovered());
@@ -545,7 +529,6 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
         if let Some((kind, c)) = remove {
             match kind {
                 0 => tab.filter.global.clear(),
-                1 => tab.col_filters[c].clear(),
                 // Leaving the marked rows keeps their tints (the status bar's ◆ chip drops them).
                 2 => tab.restrict = None,
                 3 => {
@@ -554,7 +537,6 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
                 }
                 _ => {
                     tab.filter.global.clear();
-                    tab.col_filters.iter_mut().for_each(|s| s.clear());
                     tab.filter.hidden.clear();
                     tab.filter.picks.clear();
                     tab.restrict = None;
@@ -579,7 +561,6 @@ fn command_icon(name: &str) -> Option<Icon> {
         "Split column…" => Icon::SplitColumn,
         "Computed column…" => Icon::Formula,
         "Find & replace" => Icon::Find,
-        "Review changes…" => Icon::FileDiff,
         "Compare with another tab or file…" => Icon::Compare,
         "Delete hidden rows" => Icon::EyeOff,
         "Edit filtered rows…" => Icon::Edit,
@@ -629,16 +610,9 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
             *run = Some(c.run);
         }
     };
-    match crate::sheet::widgets::row_buttons(ui, p, Some(Icon::Row), t("Ligne"), &[(Some(Icon::Goto), t("Aller à…"), has), (Some(Icon::Card), t("Fiche"), has)]) {
-        Some(0) => {
-            *dialog = Some(Dialog::GoTo(String::new()));
-            ui.close();
-        }
-        Some(_) => {
-            *cmd = Some("card");
-            ui.close();
-        }
-        None => {}
+    if crate::sheet::widgets::row_buttons(ui, p, Some(Icon::Row), t("Ligne"), &[(Some(Icon::Goto), t("Aller à…"), has)]).is_some() {
+        *dialog = Some(Dialog::GoTo(String::new()));
+        ui.close();
     }
     let (u, r) = (table.is_some_and(|t| t.can_undo()), table.is_some_and(|t| t.can_redo()));
     match crate::sheet::widgets::row_buttons(ui, p, Some(Icon::History), t("Édition"), &[(Some(Icon::Undo), t("Annuler"), u), (Some(Icon::Redo), t("Rétablir"), r)]) {
@@ -651,10 +625,6 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
             ui.close();
         }
         None => {}
-    }
-    if Item::new(tools::label("Review changes…")).icon(Icon::FileDiff).enabled(ok("Review changes…")).show(ui, p).clicked() {
-        go("Review changes…");
-        ui.close();
     }
     if Item::new(tools::label("Find & replace")).icon(Icon::Find).keys("Ctrl+F").enabled(ok("Find & replace")).show(ui, p).clicked() {
         go("Find & replace");
@@ -679,29 +649,9 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
                     ui.close();
                 }
             }
-            // The bands, on and off (also in the status bar).
-            if g == "Columns" {
-                sep(ui, p);
-                for (label, on, key) in [(t("Ligne des filtres"), tab.show_filters, "filters"), (t("Ligne des totaux"), tab.show_totals, "totals")] {
-                    if Item::new(label).checked(on).show(ui, p).clicked() {
-                        *cmd = Some(key);
-                        ui.close();
-                    }
-                }
-            }
         });
     }
     sep(ui, p);
-    let resp = Item::new(t("Densité")).icon(Icon::Rows).submenu().show(ui, p);
-    egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
-        width(ui, 200.0);
-        for (k, (name, _)) in crate::sheet::theme::DENSITIES.iter().enumerate() {
-            if Item::new(t(*name)).checked(k == app.m.density()).show(ui, p).clicked() {
-                *cmd = Some(*name);
-                ui.close();
-            }
-        }
-    });
     if Item::new(t("Raccourcis clavier")).icon(Icon::Keyboard).keys("F1").show(ui, p).clicked() {
         *cmd = Some("shortcuts");
         ui.close();
@@ -780,74 +730,6 @@ fn spinner(ui: &mut Ui, p: &Colors) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 }
 
-/// The colour level switch, as its level: `ALL` the palette's hues around the disc from the
-/// top, clockwise, each blended into the next (`.sb-kcol`'s conic gradient); `NO_TYPES` the disc
-/// halved, grey and blue; `RAW` grey, "raw" across it in white. Ringed in each case.
-fn look_switch(pt: &egui::Painter, r: Rect, level: u8, p: &Colors) {
-    let (c, rad) = (r.center(), r.width() / 2.0);
-    match level {
-        crate::sheet::theme::ALL => {
-            let hues = [p.danger_txt, p.orange_txt, p.warn, p.ok_txt, p.cyan_txt, p.prim, p.violet_txt, p.pink_txt];
-            let at = |t: f32| {
-                let f = t * hues.len() as f32;
-                let (i, u) = (f.floor() as usize % hues.len(), f.fract());
-                mix(hues[(i + 1) % hues.len()], hues[i], u)
-            };
-            // Wedges, each with its own centre in its middle hue: the hues meet at the centre unblurred.
-            const STEPS: usize = 64;
-            let rim = |t: f32| { let a = std::f32::consts::TAU * t - std::f32::consts::FRAC_PI_2; c + vec2(a.cos(), a.sin()) * rad };
-            let mut mesh = egui::Mesh::default();
-            for k in 0..STEPS {
-                let (t0, t1) = (k as f32 / STEPS as f32, (k + 1) as f32 / STEPS as f32);
-                let n = mesh.vertices.len() as u32;
-                mesh.colored_vertex(c, at((t0 + t1) / 2.0));
-                mesh.colored_vertex(rim(t0), at(t0));
-                mesh.colored_vertex(rim(t1), at(t1));
-                mesh.add_triangle(n, n + 1, n + 2);
-            }
-            pt.add(egui::Shape::mesh(mesh));
-        }
-        crate::sheet::theme::NO_TYPES => {
-            pt.circle_filled(c, rad, p.gray_hi);
-            // The right half, blue: a half disc from the top round to the bottom.
-            let mut pts: Vec<egui::Pos2> = (0..=24).map(|k| {
-                let a = std::f32::consts::PI * (-0.5 + k as f32 / 24.0);
-                c + vec2(a.cos(), a.sin()) * rad
-            }).collect();
-            pts.push(c);
-            pt.add(egui::Shape::convex_polygon(pts, p.prim, Stroke::NONE));
-        }
-        _ => {
-            pt.circle_filled(c, rad, p.gray);
-            pt.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, t("brut"), semibold(r.width() * 0.4), Color32::WHITE);
-        }
-    }
-    pt.circle_stroke(c, rad, Stroke::new(1.0, alpha(p.hi, 0.3)));
-}
-
-/// What the status bar must have left for its density control to show: the control and the
-/// pills, counts and a message's worth beside it.
-const DENSITY_ROOM: f32 = 900.0;
-
-/// The density's segmented control: its names side by side, the one in force lit. Returns the one clicked.
-fn density_seg(ui: &mut Ui, p: &Colors, on: usize) -> Option<usize> {
-    let font = medium(11.5);
-    let ws = crate::sheet::theme::DENSITIES.map(|d| (ui.painter().layout_no_wrap(t(d.0).to_string(), font.clone(), p.txt).size().x + 16.0).round());
-    let (r, _) = ui.allocate_exact_size(vec2(ws.iter().sum::<f32>() + 2.0 * 2.0 + 2.0, 24.0), Sense::hover());
-    ui.painter().rect_filled(r, 7.0, alpha(p.gray, 0.12));
-    let mut x = r.min.x + 2.0;
-    let mut pick = None;
-    for (k, (name, _)) in crate::sheet::theme::DENSITIES.iter().enumerate() {
-        let b = Rect::from_min_size(pos2(x, r.min.y + 2.0), vec2(ws[k], 20.0));
-        x = b.max.x + 1.0;
-        let resp = ui.interact(b, Id::unique(("density", k)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if k == on { ui.painter().rect_filled(b, 5.0, p.surf_3); }
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, t(*name), font.clone(), if k == on { p.txt_hi } else if resp.hovered() { p.txt } else { p.txt_mut });
-        if resp.clicked() && k != on { pick = Some(k); }
-    }
-    pick
-}
-
 pub fn status_bar(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let (p, m) = (app.p.clone(), app.m.clone());
@@ -856,7 +738,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     let mut reread_ask: Option<(crate::sheet::tab::Choice<Enc>, crate::sheet::tab::Choice<u8>)> = None;
     let mut open_clean = false;
     let mut follow_toggle = false;
-    let mut density_pick = None;
     let big_text = app.big;
     let frame = egui::Frame::new().inner_margin(egui::Margin { left: 18, right: 12, top: 0, bottom: 0 });
     egui::Panel::bottom("sheet-status").exact_size(m.status_h).frame(frame).show_separator_line(false).show(ui, |ui| {
@@ -969,44 +850,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 msg.append(&if n > 1 { tr!("{} lignes en erreur, masquées ({})", fmt_int(n), first) } else { tr!("{} ligne en erreur, masquée ({})", fmt_int(n), first) }, 0.0, tf(p.warn, ui_font(12.0)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Switches, right to left: theme, type colours, charts, filter row, totals, spaced
-                // as the web's (#sb-fmt gap 8 + margin 6; 4 before the theme); sizes as its icons.
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let switch = |ui: &mut Ui, size: f32, grow: f32, on: bool, tip: &str, draw: &dyn Fn(&egui::Painter, Rect, Color32)| -> bool {
-                    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-                    let h = ease(&ctx, resp.id, resp.hovered());
-                    let r2 = Rect::from_center_size(r.center(), r.size() * (1.0 + grow * h));
-                    draw(ui.painter(), r2, if on { Color32::WHITE } else { alpha(p.gray_hi, 0.45 + 0.25 * h) });
-                    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                };
-                // The colour level, three steps a click goes through: every colour (a wheel of the
-                // palette's hues), no type colours (a disc half grey, half blue), raw values (a grey
-                // disc reading "raw").
-                let lv = crate::sheet::theme::look();
-                let tip = match lv {
-                    crate::sheet::theme::ALL => crate::i18n::t("Toutes les couleurs · clic : sans les couleurs des types"),
-                    crate::sheet::theme::NO_TYPES => crate::i18n::t("Sans les couleurs des types · clic : valeurs brutes"),
-                    _ => crate::i18n::t("Valeurs brutes : ni couleurs, ni points, ni liens, ni échelles · clic : toutes les couleurs"),
-                };
-                if switch(ui, 18.0, 0.1, true, tip, &|pt, r, _| look_switch(pt, r, lv, &p)) {
-                    let next = if lv == crate::sheet::theme::RAW { crate::sheet::theme::ALL } else { lv - 1 };
-                    crate::sheet::theme::set_look(next);
-                }
-                ui.add_space(14.0);
-                if switch(ui, 15.0, 0.12, tab.show_filters, crate::i18n::t("Ligne des filtres"), &|pt, r, c| icons::funnel(pt, r, true, if c == Color32::WHITE { p.accent_2 } else { c })) {
-                    tab.show_filters = !tab.show_filters;
-                }
-                ui.add_space(14.0);
-                if switch(ui, 15.0, 0.12, tab.show_totals, crate::i18n::t("Ligne des totaux"), &|pt, r, c| icons::sigma(pt, r, if c == Color32::WHITE { p.orange_txt } else { c })) {
-                    tab.show_totals = !tab.show_totals;
-                }
-                ui.add_space(14.0);
-                // The rows' density; a narrow bar leaves it to the menu, the pills go first.
-                if ui.available_width() > DENSITY_ROOM {
-                    density_pick = density_seg(ui, &p, m.density());
-                    ui.add_space(14.0);
-                }
-
                 // Format pills (right to left): line breaks, titles, encoding, delimiter.
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let gray = (p.txt_mut, alpha(p.gray, 0.12), alpha(p.gray, 0.25));
@@ -1258,9 +1101,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
             });
         });
     });
-    if let Some(d) = density_pick {
-        app.m.set_density(d);
-    }
     if open_clean {
         if let Some(c) = tools::commands().iter().find(|c| c.name == "Clean up…") {
             app.run_command(c.run, &ctx);
