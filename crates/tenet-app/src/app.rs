@@ -1315,6 +1315,7 @@ impl App {
         }
         theme::set_palette(&self.settings.syntax_theme);
         crate::textai::configure(&self.settings);
+        crate::dbhost::install(&self.settings);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
             crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -1350,6 +1351,7 @@ impl App {
                 }
                 theme::set_palette(&self.settings.syntax_theme);
                 crate::textai::configure(&self.settings);
+                crate::dbhost::install(&self.settings);
                 if size_changed {
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
@@ -2478,6 +2480,7 @@ impl App {
             Cmd::Databases => {
                 self.db_mode = !self.db_mode;
                 if self.db_mode && self.db_ui.is_none() {
+                    crate::dbhost::install(&self.settings);
                     self.db_ui = Some(Box::new(tenet_dbui::app::App::embedded(ctx)));
                 }
                 if !self.db_mode

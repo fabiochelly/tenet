@@ -33,7 +33,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool, tint: Opti
 /// A button with an icon and a label.
 pub fn labeled_button(ui: &mut Ui, icon: Icon, label: &str, primary: bool) -> Response {
     let font = medium(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, theme::TEXT);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let size = vec2(galley.size().x + 44.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter();
