@@ -600,6 +600,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("SQL : {} injoignable", "SQL: {} unreachable", "SQL: {} inaccesible"),
     ("Message de commit : {}", "Commit message: {}", "Mensaje de commit: {}"),
     ("Rédiger le message", "Write the message", "Redactar el mensaje"),
+    ("Message ({} fichiers) :", "Message ({} files):", "Mensaje ({} archivos):"),
+    ("Message (1 fichier) :", "Message (1 file):", "Mensaje (1 archivo):"),
     ("{} : {} en entrée, {} en sortie par million de jetons", "{}: {} input, {} output per million tokens", "{}: {} de entrada, {} de salida por millón de tokens"),
     ("accès gratuit possible (vos données peuvent alors servir à Google)", "free tier available (your data may then be used by Google)", "acceso gratuito posible (sus datos pueden servir a Google)"),
     ("payant uniquement", "paid only", "solo de pago"),
