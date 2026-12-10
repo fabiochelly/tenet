@@ -495,6 +495,7 @@ impl Server {
                 let caps = &result["capabilities"];
                 self.utf32 = caps["positionEncoding"].as_str() == Some("utf-32");
                 self.triggers = caps.pointer("/completionProvider/triggerCharacters").and_then(Value::as_array).map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()).unwrap_or_default();
+                crate::prof::startup(&format!("LSP {} : initialisé", self.name));
                 self.ready = true;
                 self.send_now(json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
                 for m in std::mem::take(&mut self.queue) {

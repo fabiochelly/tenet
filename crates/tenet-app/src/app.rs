@@ -100,6 +100,30 @@ fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
     out.into_inner().unwrap_or_default()
 }
 
+/// Ce qui se prépare dès le lancement, sur d'autres fils, pendant que la fenêtre et son contexte
+/// GL se créent (70 à 100 ms où le fil principal ne fait qu'attendre le pilote graphique) : les
+/// fichiers de la session, lus et analysés, et l'index du projet.
+pub struct Early {
+    docs: Option<std::thread::JoinHandle<HashMap<PathBuf, Document>>>,
+    indexer: Indexer,
+}
+
+impl Early {
+    pub fn start(root: &Path, open: Option<&Path>, state: &State, settings: &Settings) -> Self {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        if let Some(sess) = state.sessions.get(root) {
+            // L'onglet affiché d'abord : c'est lui que la première image attend.
+            paths.extend(sess.active.iter().cloned());
+            paths.extend(sess.files.iter().map(|f| f.path.clone()).filter(|p| Some(p) != sess.active.as_ref()));
+        }
+        paths.extend(open.map(Path::to_path_buf).filter(|o| !paths.contains(o)));
+        let docs = if paths.is_empty() { None } else { std::thread::Builder::new().name("tenet-session".into()).spawn(move || preload(&paths)).ok() };
+        let indexer = Indexer::default();
+        indexer.start(None, root, settings);
+        Self { docs, indexer }
+    }
+}
+
 /// Vérification SQL en cours : (fichier, version, génération du catalogue, résultat).
 type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
@@ -199,6 +223,7 @@ fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
                 }
             }
         };
+        crate::prof::startup("git status : reçu");
         *s.lock().unwrap() = Some(status);
         ctx.request_repaint();
     });
@@ -698,6 +723,8 @@ pub struct App {
     /// Branche git du projet, et quand elle a été lue.
     git: (Option<Instant>, Option<String>),
     started: bool,
+    /// Images dessinées (la 1re est vide, la 2e est la première utile).
+    frame_nr: u32,
     frame_us: u64,
     test_search_done: bool,
     /// Documents déjà lus et analysés (en parallèle, au rétablissement de la session), que
@@ -708,12 +735,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, message: Option<String>) -> Self {
+    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, state: State, early: Early, message: Option<String>) -> Self {
         let mut app = Self {
             root: root.clone(),
             base_code_size: settings.code_font_size,
             settings,
-            state: State::load(),
+            state,
             message: message.map(|e| (e, true)),
             tree: Tree::default(),
             show_tree: true,
@@ -744,7 +771,7 @@ impl App {
             sql_checked: HashMap::new(),
             sql_pending: None,
             sql_job: None,
-            indexer: Indexer::default(),
+            indexer: early.indexer,
             inspector: Default::default(),
             magod: Default::default(),
             deploys: crate::deploy::Config::load(),
@@ -796,20 +823,30 @@ impl App {
             disk_checked: Instant::now(),
             git: (None, None),
             started: false,
+            frame_nr: 0,
             frame_us: 0,
             test_search_done: false,
             preloaded: HashMap::new(),
             ime_composing: false,
             modifiers: Modifiers::NONE,
         };
+        crate::prof::startup("App : état lu");
         app.tree.expanded.insert(root.clone());
         app.state.touch_project(&root);
-        app.indexer.start(ctx, &root, &app.settings);
+        crate::prof::startup("App : projet récent enregistré");
+        app.indexer.attach(ctx);
         app.lsp = crate::lsp::Lsp::new(&root, &app.settings.lsp);
+        // Lus et analysés depuis le lancement : il ne reste, au pire, qu'à attendre la fin.
+        if let Some(docs) = early.docs {
+            app.preloaded = crate::prof::time("session : fin de la lecture anticipée", || docs.join().unwrap_or_default());
+        }
+        crate::prof::startup("App : fichiers de la session prêts");
         app.restore_session(ctx);
+        crate::prof::startup("App : session rétablie");
         if let Some(path) = open {
             app.open(ctx, &path, None);
         }
+        app.preloaded.clear();
         app
     }
 
@@ -1128,11 +1165,12 @@ impl App {
         self.root = root.clone();
         self.state.touch_project(&root);
         self.indexer = Indexer::default();
-        self.indexer.start(ctx, &root, &self.settings);
+        self.indexer.start(Some(ctx), &root, &self.settings);
         self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())));
         self.message = Some((tr!("Projet : {}", root.display()), false));
         self.restore_session(ctx);
+        self.preloaded.clear();
     }
 
     /// Recherche dans le projet, dans un nouvel onglet de résultats.
@@ -1401,9 +1439,13 @@ impl App {
                 self.tree.expanded.insert(d);
             }
         }
-        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre.
-        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| p.is_file()).collect();
-        self.preloaded = crate::prof::time("session : lecture et analyse", || preload(&paths));
+        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre. Au
+        // lancement, c'est déjà fait (voir `Early`).
+        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file()).collect();
+        if !paths.is_empty() {
+            let more = crate::prof::time("session : lecture et analyse", || preload(&paths));
+            self.preloaded.extend(more);
+        }
         crate::docpop::warm(self.preloaded.values().map(|d| d.language).collect());
         // Sans analyse : seul l'onglet affiché sera analysé (et les autres en y arrivant).
         self.quiet_open = true;
@@ -1425,7 +1467,6 @@ impl App {
             }
         }
         self.quiet_open = false;
-        self.preloaded.clear();
         if let Some(a) = &sess.active
             && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(a)))
         {
@@ -2128,7 +2169,7 @@ impl App {
             }
             Cmd::Reindex => {
                 self.tree.children.clear();
-                self.indexer.start(ctx, &self.root, &self.settings);
+                self.indexer.start(Some(ctx), &self.root, &self.settings);
             }
             Cmd::Settings => {
                 if let Some(p) = crate::settings::path() {
@@ -3598,7 +3639,9 @@ impl App {
 
     /// Mago résident : lancé pour un projet PHP, ses constats couvrent tout le projet.
     fn poll_magod(&mut self, ctx: &egui::Context) {
-        let has_php = self.indexer.current().is_some_and(|i| i.has_php());
+        // Un onglet PHP suffit : inutile d'attendre la fin de l'index pour lancer Mago. Jamais
+        // pendant la première image utile (lancer un programme prend 1 à 2 ms).
+        let has_php = self.frame_nr > 2 && (self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)) || self.indexer.current().is_some_and(|i| i.has_php()));
         self.magod.ensure(ctx, &self.root, &self.settings, has_php);
         let events = self.magod.poll();
         // Prêt : les résultats de Mago lancé par fichier, d'avant, ne font plus foi.
@@ -3659,6 +3702,10 @@ impl App {
     }
 
     fn poll_lsp(&mut self, ctx: &egui::Context) {
+        // Le serveur de langage se lance après la première image utile, pas pendant.
+        if self.frame_nr <= 2 {
+            return;
+        }
         let docs: Vec<(&Path, &Document)> = self
             .tabs
             .iter()
@@ -6322,6 +6369,11 @@ fn short_home(p: &Path) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Première image : la taille et l'échelle de la fenêtre ne sont pas encore connues.
+        self.frame_nr = self.frame_nr.saturating_add(1);
+        let frame_nr = self.frame_nr;
+        if frame_nr <= 80 && crate::prof::startup_enabled() {
+            crate::prof::startup(&format!("image {frame_nr} : début ({:?}, échelle {})", ui.ctx().content_rect().size(), ui.ctx().pixels_per_point()));
+        }
         if !std::mem::replace(&mut self.started, true) {
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BG);
             ui.ctx().request_repaint();
@@ -6954,7 +7006,16 @@ impl eframe::App for App {
         if self.view_key() != drawn {
             ctx.request_repaint();
         }
+        // Première image utile : les serveurs (langage, Mago) se lancent à la suivante, et
+        // l'index passe à pleine puissance.
+        if frame_nr == 2 {
+            crate::project::ui_ready();
+            ctx.request_repaint();
+        }
         self.frame_us = started.elapsed().as_micros() as u64;
+        if frame_nr <= 80 && crate::prof::startup_enabled() {
+            crate::prof::startup(&format!("image {frame_nr} : fin de ui ({:.2} ms)", self.frame_us as f64 / 1000.0));
+        }
         if let Some(p) = prof {
             p.finish("image");
         }

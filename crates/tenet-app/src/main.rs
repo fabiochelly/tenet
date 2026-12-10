@@ -67,6 +67,8 @@ fn tune_allocator() {
 
 fn main() -> eframe::Result {
     tune_allocator();
+    prof::startup("main");
+    prof::startup_logger();
     if std::env::args().any(|a| a == "--version") {
         println!("tenet {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -81,10 +83,13 @@ fn main() -> eframe::Result {
     // Dock) ou le dossier du programme (menu Démarrer) : le dernier projet.
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
     let launcher = arg.is_none() && (Some(&cwd) == platform::home().as_ref() || cwd.parent().is_none() || Some(&cwd) == exe_dir.as_ref() || std::env::var_os("WINDIR").is_some_and(|w| cwd.starts_with(w)));
-    let last = if launcher { settings::State::load().recent_projects.into_iter().find(|p| p.is_dir()) } else { None };
+    let state = settings::State::load();
+    let last = if launcher { state.recent_projects.iter().find(|p| p.is_dir()).cloned() } else { None };
     let target = arg.map(|p| if p.is_absolute() { p } else { cwd.join(p) }).or(last).unwrap_or(cwd.clone());
     let target = platform::canonical(&target);
+    prof::startup("cible résolue");
     let (settings, mut message) = settings::Settings::load();
+    prof::startup("réglages lus");
     i18n::set(&settings.language);
     // Un fichier ouvre son projet : le dossier git qui le contient, sinon son dossier.
     let (root, open) = if target.is_file() {
@@ -97,24 +102,33 @@ fn main() -> eframe::Result {
         message = Some(format!("{} : introuvable", target.display()));
         (cwd, None)
     };
+    // Tout de suite, avant la fenêtre : les fichiers de la session et l'index, sur d'autres fils.
+    let early = app::Early::start(&root, open.as_deref(), &state, &settings);
+    prof::startup("préparation anticipée lancée");
     let title = format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let app_id = std::env::var("TENET_APP_ID").unwrap_or_else(|_| "tenet".into());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]).with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).unwrap_or_default())),
         ..Default::default()
     };
+    prof::startup("avant run_native");
     eframe::run_native(
         "tenet",
         options,
         Box::new(move |cc| {
+            prof::startup("fenêtre et contexte GL prêts (créateur appelé)");
             fonts::install(&cc.egui_ctx, settings.code_font.as_deref());
             theme::set_palette(&settings.syntax_theme);
             // Essais : TENET_SYNTAX=<palette> l'emporte au lancement.
             if let Ok(p) = std::env::var("TENET_SYNTAX") {
                 theme::set_palette(&p);
             }
+            prof::startup("polices installées");
             theme::apply_style(&cc.egui_ctx, settings.ui_font_size, settings.code_font_size);
-            Ok(Box::new(app::App::new(&cc.egui_ctx, root, open, settings, message)))
+            prof::startup("style appliqué");
+            let app = app::App::new(&cc.egui_ctx, root, open, settings, state, early, message);
+            prof::startup("App::new terminé");
+            Ok(Box::new(app))
         }),
     )
 }
