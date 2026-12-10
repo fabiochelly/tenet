@@ -605,8 +605,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
             icons::paint(ui.painter(), Icon::Database, icons::square(r.center(), 17.0), theme::TEXT_DIM);
-            ui.label(RichText::new("Bases de données").font(semibold(15.0)).color(theme::TEXT));
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             // Open sessions, as tabs.
             let mut activate = None;
             let mut close = None;
