@@ -8,7 +8,6 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -45,7 +44,7 @@ impl CommitGen {
 }
 
 fn git(top: &Path, args: &[&str]) -> String {
-    Command::new("git").arg("-C").arg(top).args(args).env("LC_ALL", "C").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    crate::platform::command("git").arg("-C").arg(top).args(args).env("LC_ALL", "C").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
 
 /// Les modèles « instruct » du dossier des modèles, le plus petit d'abord (le plus rapide).

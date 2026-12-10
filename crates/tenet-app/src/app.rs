@@ -67,7 +67,7 @@ fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
     std::thread::spawn(move || {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
         let spec = format!("HEAD:./{}", name.to_string_lossy());
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["show", &spec]).output();
+        let out = crate::platform::command("git").arg("-C").arg(dir).args(["show", &spec]).output();
         let lines = out.ok().filter(|o| o.status.success()).map(|o| Arc::new(String::from_utf8_lossy(&o.stdout).split('\n').map(str::to_string).collect::<Vec<_>>()));
         *s.lock().unwrap() = Some(lines);
         ctx.request_repaint();
@@ -158,7 +158,7 @@ struct GitStatus {
 type GitSlot = Arc<Mutex<Option<GitStatus>>>;
 
 fn git_toplevel(root: &Path) -> Option<PathBuf> {
-    let o = std::process::Command::new("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let o = crate::platform::command("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok()?;
     o.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
 }
 
@@ -170,7 +170,7 @@ fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
         let status = match git_toplevel(&root) {
             None => GitStatus { error: Some(t("Pas un dépôt git").into()), ..Default::default() },
             Some(top) => {
-                let out = std::process::Command::new("git").arg("-C").arg(&top).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output();
+                let out = crate::platform::command("git").arg("-C").arg(&top).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output();
                 match out {
                     Ok(o) if o.status.success() => {
                         let text = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -189,7 +189,7 @@ fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
                         }
                         // Fichiers suivis d'abord, puis les non suivis ; par chemin.
                         files.sort_by(|a, b| (a.0 == "??", &a.1).cmp(&(b.0 == "??", &b.1)));
-                        let head = std::process::Command::new("git").arg("-C").arg(&top).args(["rev-parse", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+                        let head = crate::platform::command("git").arg("-C").arg(&top).args(["rev-parse", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
                         let (ahead, behind) = crate::git::ahead_behind(&top);
                         GitStatus { top, head, files, error: None, ahead, behind }
                     }
@@ -609,6 +609,8 @@ pub struct App {
     deploys: crate::deploy::Config,
     deploy_win: crate::deployview::DeployWindow,
     about: crate::aboutview::About,
+    /// Outils externes : la fenêtre, les propositions et les téléchargements.
+    tools_win: crate::toolsview::ToolsView,
     deploy_worker: Option<crate::deploy::Worker>,
     /// Dernier transfert : (texte, erreur ?).
     deploy_last: Option<(String, bool)>,
@@ -742,6 +744,7 @@ impl App {
             deploys: crate::deploy::Config::load(),
             deploy_win: Default::default(),
             about: Default::default(),
+            tools_win: Default::default(),
             deploy_worker: None,
             deploy_last: None,
             deploy_request: None,
@@ -1639,8 +1642,21 @@ impl App {
         t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover });
     }
 
+    /// Un outil vient d'être installé (fenêtre des outils) : ce qui en dépend repart.
+    fn tool_installed(&mut self, id: &str) {
+        match id {
+            // L'autocomplétion relance son serveur avec le nouveau programme ou modèle.
+            "llama" | "model-fim" | "model-instruct" => self.ai = None,
+            "node" | "lsp-servers" => {
+                crate::lint::forget_tools();
+                self.lsp.restart(&self.settings.lsp);
+            }
+            _ => crate::lint::forget_tools(),
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.deploy_win.open || self.about.open {
+        if self.deploy_win.open || self.about.open || self.tools_win.open {
             return;
         }
         // Signets numérotés : Ctrl-Maj-chiffre pose, Ctrl-chiffre y va. La touche physique
@@ -2035,7 +2051,8 @@ impl App {
                 self.magod.text(&path, &text);
                 }
             }
-            Cmd::InstallServers => self.start_git(crate::lsp::install(ctx)),
+            Cmd::InstallServers => self.tools_win.install(ctx, "lsp-servers"),
+            Cmd::Tools => self.tools_win.show_tools(ctx, None),
             Cmd::Deployments => self.deploy_win.open(&self.root),
             Cmd::DeployUploadChanged => {
                 let files = self.uncommitted_files();
@@ -4170,7 +4187,7 @@ impl App {
         let _ = ctx;
         let top = git_toplevel(&self.root).unwrap_or_else(|| self.root.clone());
         let rel = path.strip_prefix(&top).unwrap_or(path).to_path_buf();
-        let head = std::process::Command::new("git")
+        let head = crate::platform::command("git")
             .arg("-C")
             .arg(&top)
             .arg("show")
@@ -6023,7 +6040,7 @@ impl App {
             Action::Project(path, new_window) => {
                 if new_window {
                     if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).arg(&path).spawn();
+                        let _ = crate::platform::command(exe).arg(&path).spawn();
                     }
                 } else if path != self.root {
                     self.switch_project(ctx, path);
@@ -6221,6 +6238,9 @@ impl eframe::App for App {
                 "commit" => self.run(&ctx, Cmd::GitCommit),
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "about" => self.run(&ctx, Cmd::About),
+                "tools" => self.run(&ctx, Cmd::Tools),
+                "tools-offer" => crate::tools::want("ruff", crate::i18n::t("Analyse du code")),
+                c if c.starts_with("install:") => self.tools_win.install(&ctx, &c["install:".len()..]),
                 "bookmark" => self.toggle_numbered(3),
                 "select" => {
                     if let Some(t) = self.editor() {
@@ -6327,6 +6347,10 @@ impl eframe::App for App {
         self.overlay_ui(&ctx);
         self.poll_deploy(&ctx);
         self.about.show(&ctx);
+        self.tools_win.show(&ctx);
+        for id in self.tools_win.take_installed() {
+            self.tool_installed(id);
+        }
         for req in self.deploy_win.show(&ctx, &self.root.clone()) {
             match req {
                 crate::deployview::Request::Test(d) => self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(&ctx)).start(&d, crate::deploy::Op::Test),
@@ -6477,7 +6501,7 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) => t.git_changes.1.clone(),
                 _ => Vec::new(),
             };
-            let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open;
+            let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open;
             let http_lines = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
                 _ => Vec::new(),
@@ -7022,7 +7046,7 @@ fn word_regex(word: &str) -> regex::Regex {
 /// ou échoue.
 fn run_filter(prog: &str, args: &[String], input: &str) -> Option<String> {
     use std::io::Write;
-    let mut child = std::process::Command::new(prog).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut child = crate::platform::command(prog).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let text = input.to_string();
     let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));

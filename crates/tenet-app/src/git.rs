@@ -34,7 +34,7 @@ pub struct Job {
 }
 
 fn git(top: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = crate::platform::command("git");
     c.arg("-C").arg(top).env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env("GIT_SEQUENCE_EDITOR", "true").env("LC_ALL", "C");
     c
 }

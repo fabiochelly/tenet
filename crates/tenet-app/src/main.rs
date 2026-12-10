@@ -1,4 +1,6 @@
 //! tenet : un IDE pour PHP, Python, HTML, JS et CSS, rapide et à la main de Fabio.
+// Windows : une application graphique, sans fenêtre de console (sauf en debug).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod emoji;
 mod findfiles;
@@ -46,6 +48,8 @@ mod deployview;
 mod aboutview;
 #[allow(dead_code)]
 mod theme;
+mod tools;
+mod toolsview;
 mod widgets;
 
 use std::path::PathBuf;
@@ -67,15 +71,19 @@ fn main() -> eframe::Result {
         println!("tenet {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    platform::complete_path();
     fonts::prefetch();
-    // tenet [dossier | fichier] : un fichier ouvre son dossier comme projet.
-    let arg = std::env::args().nth(1).map(PathBuf::from);
+    // tenet [dossier | fichier] : un fichier ouvre son dossier comme projet. (macOS ajoute
+    // « -psn_… » quand le Finder lance l'application : ignoré.)
+    let arg = std::env::args().nth(1).filter(|a| !a.starts_with("-psn_")).map(PathBuf::from);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // Sans argument, lancé depuis le dossier personnel (menu, raccourci) : le dernier projet.
-    let launcher = arg.is_none() && (Some(&cwd) == platform::home().as_ref() || cwd == std::path::Path::new("/"));
+    // Sans argument, lancé depuis le dossier personnel (menu, raccourci), la racine (Finder,
+    // Dock) ou le dossier du programme (menu Démarrer) : le dernier projet.
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let launcher = arg.is_none() && (Some(&cwd) == platform::home().as_ref() || cwd.parent().is_none() || Some(&cwd) == exe_dir.as_ref() || std::env::var_os("WINDIR").is_some_and(|w| cwd.starts_with(w)));
     let last = if launcher { settings::State::load().recent_projects.into_iter().find(|p| p.is_dir()) } else { None };
     let target = arg.map(|p| if p.is_absolute() { p } else { cwd.join(p) }).or(last).unwrap_or(cwd.clone());
-    let target = target.canonicalize().unwrap_or(target);
+    let target = platform::canonical(&target);
     let (settings, mut message) = settings::Settings::load();
     i18n::set(&settings.language);
     // Un fichier ouvre son projet : le dossier git qui le contient, sinon son dossier.

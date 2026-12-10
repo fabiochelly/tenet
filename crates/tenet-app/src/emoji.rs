@@ -8,14 +8,37 @@ use std::sync::{Mutex, OnceLock};
 
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 
-/// La police couleur, lue une fois (None : absente).
+/// La police couleur du système, avec des images (PNG) : Noto Color Emoji (Linux), Apple Color
+/// Emoji (macOS). Windows n'en a pas (Segoe UI Emoji est vectorielle) : la fenêtre des outils
+/// propose de télécharger Noto Color Emoji.
+pub fn system_font() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<String> = Vec::new();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}", "Noto Color Emoji"]).output() {
+        candidates.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+    candidates.extend(["/usr/share/fonts/noto/NotoColorEmoji.ttf", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", "/System/Library/Fonts/Apple Color Emoji.ttc"].map(String::from));
+    candidates
+        .into_iter()
+        .filter(|p| {
+            let l = p.to_ascii_lowercase();
+            l.contains("coloremoji") || l.contains("color emoji")
+        })
+        .map(std::path::PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// La police couleur, lue une fois (None : absente) : celle téléchargée par Tenet, sinon
+/// celle du système.
 fn font() -> Option<&'static [u8]> {
-    static FONT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    // Projetée en mémoire plutôt que lue : Apple Color Emoji pèse 180 Mo, seules les images
+    // dessinées sont chargées.
+    static FONT: OnceLock<Option<memmap2::Mmap>> = OnceLock::new();
     FONT.get_or_init(|| {
-        let out = std::process::Command::new("fc-match").args(["-f", "%{file}", "Noto Color Emoji"]).output().ok()?;
-        let path = String::from_utf8(out.stdout).ok()?;
-        let candidates = [path.trim().to_string(), "/usr/share/fonts/noto/NotoColorEmoji.ttf".into(), "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf".into()];
-        candidates.iter().filter(|p| p.to_ascii_lowercase().contains("coloremoji")).find_map(|p| std::fs::read(p).ok())
+        let own = crate::tools::fonts_dir().join("font-emoji/NotoColorEmoji.ttf");
+        let file = std::fs::File::open(Some(own).filter(|p| p.is_file()).or_else(system_font)?).ok()?;
+        // SAFETY: lecture seule ; une police remplacée l'est par un nouveau fichier.
+        unsafe { memmap2::Mmap::map(&file) }.ok()
     })
     .as_deref()
 }

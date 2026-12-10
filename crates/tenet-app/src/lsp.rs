@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -74,23 +74,28 @@ fn language_id(lang: Language) -> &'static str {
 /// serveurs de tenet, puis dans le PATH.
 fn find_exe(name: &str, root: &Path) -> Option<PathBuf> {
     let mut dirs = vec![root.join("node_modules/.bin"), root.join("vendor/bin"), servers_dir().join("node_modules/.bin"), servers_dir().join("bin")];
+    dirs.extend(crate::tools::bin_dirs());
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+    crate::platform::find_in(dirs, name)
 }
 
-/// Le dossier où tenet installe ses propres serveurs (~/.local/share/tenet/servers).
+/// Le dossier où tenet installe ses propres serveurs (`<données>/servers`).
 pub fn servers_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))).unwrap_or_else(|| PathBuf::from("."));
-    base.join("tenet/servers")
+    crate::tools::servers_dir()
 }
 
 // ------------------------------------------------------------------ URI et positions
 
 pub fn uri(path: &Path) -> String {
     let mut out = String::from("file://");
-    for b in path.to_string_lossy().bytes() {
+    // Windows : file:///C:/dossier/fichier (barres obliques, une de plus devant le lecteur).
+    let text = path.to_string_lossy().replace('\\', "/");
+    if !text.starts_with('/') {
+        out.push('/');
+    }
+    for b in text.bytes() {
         if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
             out.push(b as char);
         } else {
@@ -117,7 +122,14 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+    let text = String::from_utf8_lossy(&out).into_owned();
+    // Windows : « /C:/x » → « C:\x » (le serveur peut aussi écrire « c%3A »).
+    #[cfg(windows)]
+    let text = {
+        let t = text.strip_prefix('/').filter(|t| t.as_bytes().get(1) == Some(&b':')).unwrap_or(&text);
+        t.replace('/', "\\")
+    };
+    Some(PathBuf::from(text))
 }
 
 /// Colonne LSP (unités UTF-16, ou caractères) d'une colonne en caractères.
@@ -193,7 +205,7 @@ struct Open {
 struct Server {
     name: String,
     source: &'static str,
-    child: Child,
+    child: Option<Child>,
     tx: Sender<Vec<u8>>,
     rx: Receiver<Option<Value>>,
     next: i64,
@@ -211,9 +223,10 @@ struct Server {
 
 impl Server {
     fn start(name: &str, cmd: &Path, args: &[String], root: &Path, ctx: &egui::Context) -> std::io::Result<Self> {
-        let mut child = Command::new(cmd).args(args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut child = crate::platform::command(cmd).args(args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let mut stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
+        crate::platform::adopt(&child);
         let (tx, wrx) = channel::<Vec<u8>>();
         std::thread::Builder::new().name(format!("lsp-out-{name}")).spawn(move || {
             for msg in wrx {
@@ -264,7 +277,7 @@ impl Server {
             }
         })?;
         let source: &'static str = Box::leak(name.to_string().into_boxed_str());
-        let mut s = Self { name: name.into(), source, child, tx, rx, next: 1, pending: HashMap::new(), ready: false, utf32: false, queue: Vec::new(), open: HashMap::new(), triggers: Vec::new(), progress: BTreeMap::new(), dead: false, root: root.to_path_buf() };
+        let mut s = Self { name: name.into(), source, child: Some(child), tx, rx, next: 1, pending: HashMap::new(), ready: false, utf32: false, queue: Vec::new(), open: HashMap::new(), triggers: Vec::new(), progress: BTreeMap::new(), dead: false, root: root.to_path_buf() };
         let root_uri = uri(root);
         let storage = servers_dir().join("storage");
         let params = json!({
@@ -555,8 +568,8 @@ impl Drop for Server {
             self.send_now(json!({ "jsonrpc": "2.0", "id": 999_999, "method": "shutdown" }));
             self.send_now(json!({ "jsonrpc": "2.0", "method": "exit" }));
         }
-        let mut child = std::mem::replace(&mut self.child, Command::new("true").spawn().expect("true"));
         // Laisse au serveur une seconde pour sortir proprement, sans bloquer l'interface.
+        let Some(mut child) = self.child.take() else { return };
         std::thread::spawn(move || {
             let until = Instant::now() + Duration::from_secs(1);
             while Instant::now() < until {
@@ -595,12 +608,16 @@ impl Lsp {
             let found = match self.overrides.get(family.key()) {
                 Some(cmd) if cmd.is_empty() => None,
                 Some(cmd) => {
-                    let exe = if cmd[0].contains('/') { Some(PathBuf::from(&cmd[0])) } else { find_exe(&cmd[0], &self.root) };
-                    exe.map(|e| (cmd[0].rsplit('/').next().unwrap_or(&cmd[0]).to_string(), e, cmd[1..].to_vec()))
+                    let exe = if cmd[0].contains(['/', '\\']) { Some(PathBuf::from(&cmd[0])) } else { find_exe(&cmd[0], &self.root) };
+                    exe.map(|e| (cmd[0].rsplit(['/', '\\']).next().unwrap_or(&cmd[0]).to_string(), e, cmd[1..].to_vec()))
                 }
                 None => family.candidates().iter().find_map(|(name, args)| find_exe(name, &self.root).map(|e| (name.to_string(), e, args.iter().map(|a| a.to_string()).collect()))),
             };
             let Some((name, exe, args)) = found else {
+                // Aucun serveur : la fenêtre des outils propose de l'installer.
+                if !self.overrides.contains_key(family.key()) {
+                    crate::tools::want_exe(family.candidates()[0].0, crate::i18n::t("Serveur de langage (complétion, documentation, aller à la déclaration)"));
+                }
                 self.missing.insert(family);
                 return None;
             };
@@ -722,29 +739,9 @@ impl Lsp {
     }
 }
 
-/// Les serveurs installables par npm, dans le dossier de tenet (sans droits administrateur).
-const NPM_PACKAGES: &[&str] = &["intelephense", "typescript", "typescript-language-server", "pyright"];
-
-/// Installe (ou met à jour) les serveurs de langage avec npm.
-pub fn install(ctx: &egui::Context) -> crate::git::Job {
-    let dir = servers_dir();
-    crate::git::spawn(ctx, crate::git::JobKind::Install, crate::i18n::t("Installation des serveurs de langage…").to_string(), move || {
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let out = Command::new("npm")
-            .args(["install", "--prefix"])
-            .arg(&dir)
-            .args(["--no-fund", "--no-audit", "--loglevel=error"])
-            .args(NPM_PACKAGES)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { crate::i18n::t("npm est introuvable : installez Node.js").to_string() } else { e.to_string() })?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("npm").trim().to_string());
-        }
-        Ok(crate::i18n::tr!("Serveurs de langage installés dans {}", dir.display()))
-    })
-}
+/// Les serveurs installables par npm, dans le dossier de tenet (sans droits administrateur) ;
+/// installés par la fenêtre des outils (tools.rs), avec Node.js s'il manque.
+pub const NPM_PACKAGES: &[&str] = &["intelephense", "typescript", "typescript-language-server", "basedpyright"];
 
 /// Le texte d'une bulle de survol (markdown) : la signature (premier bloc de code) et le reste,
 /// en texte simple.

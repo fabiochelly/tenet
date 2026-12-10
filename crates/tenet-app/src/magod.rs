@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
@@ -77,11 +77,12 @@ const SURE_ERRORS: &[&str] = &[
 ];
 
 fn binary() -> Option<PathBuf> {
-    let here = std::env::current_exe().ok()?.parent()?.join("tenet-mago");
+    // À côté de tenet (tenet-mago.exe sous Windows ; dans Tenet.app/Contents/MacOS sous macOS).
+    let here = std::env::current_exe().ok()?.parent()?.join(format!("tenet-mago{}", std::env::consts::EXE_SUFFIX));
     if here.is_file() {
         return Some(here);
     }
-    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("tenet-mago")).find(|p| p.is_file()))
+    std::env::var_os("PATH").and_then(|p| crate::platform::find_in(std::env::split_paths(&p), "tenet-mago"))
 }
 
 /// Exclusions et version de PHP du projet, lues dans `mago.toml` et `phpstan.neon` (copies générées,
@@ -178,13 +179,15 @@ impl Daemon {
             self.failed = true;
             return;
         };
-        let mut cmd = Command::new(bin);
+        let mut cmd = crate::platform::command(bin);
         cmd.arg(root).args(["--ignore", &crate::lint::MAGO_IGNORED.join(",")]).args(project_args(root));
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        crate::platform::tie_to_parent(&mut cmd);
         let Ok(mut child) = cmd.spawn() else {
             self.failed = true;
             return;
         };
+        crate::platform::adopt(&child);
         let stdout = child.stdout.take().unwrap();
         self.stdin = child.stdin.take().map(|mut stdin| {
             let (tx, rx) = channel::<Value>();

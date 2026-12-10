@@ -9,7 +9,7 @@ use crate::i18n::{t, tr};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -25,8 +25,16 @@ fn home() -> PathBuf {
 }
 
 fn is_exe(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    crate::platform::is_executable(p)
+}
+
+static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+
+/// Oublie les outils cherchés (un outil vient d'être installé).
+pub fn forget_tools() {
+    if let Some(c) = CACHE.get() {
+        c.lock().unwrap().clear();
+    }
 }
 
 /// Le chemin d'un outil, ou None. Résultat gardé en cache (hors réglages et projet).
@@ -34,33 +42,24 @@ pub fn find_tool(name: &str, root: &Path, settings: &Settings) -> Option<PathBuf
     if let Some(p) = settings.tools.get(name) {
         return Some(PathBuf::from(p));
     }
-    for dir in ["vendor/bin", "node_modules/.bin", ".venv/bin"] {
-        let p = root.join(dir).join(name);
-        if is_exe(&p) {
-            return Some(p);
-        }
+    // Windows : l'environnement virtuel range ses programmes dans .venv\Scripts.
+    let venv = if cfg!(windows) { ".venv/Scripts" } else { ".venv/bin" };
+    if let Some(p) = crate::platform::find_in(["vendor/bin", "node_modules/.bin", venv].map(|d| root.join(d)), name) {
+        return Some(p);
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(found) = cache.lock().unwrap().get(name) {
         return found.clone();
     }
     let found = (|| {
-        if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path) {
-                let p = dir.join(name);
-                if is_exe(&p) {
-                    return Some(p);
-                }
-            }
+        // Les outils installés par Tenet, puis le PATH.
+        if let Some(p) = crate::platform::which(name) {
+            return Some(p);
         }
         let h = home();
         // Outils installés par cargo install (mago…) ou uv tool install (ty), souvent hors PATH.
-        for dir in [".cargo/bin", ".local/bin"] {
-            let p = h.join(dir).join(name);
-            if is_exe(&p) {
-                return Some(p);
-            }
+        if let Some(p) = crate::platform::find_in([".cargo/bin", ".local/bin"].map(|d| h.join(d)), name) {
+            return Some(p);
         }
         let mason = h.join(".local/share/nvim/mason");
         for p in [mason.join("bin").join(name), mason.join("packages").join(name).join(name)] {
@@ -168,6 +167,7 @@ impl Linter {
 
     fn spawn(&mut self, ctx: &egui::Context, root: &Path, path: &Path, tool: &'static str, text: Option<String>, settings: &Settings) {
         let Some(exe) = find_tool(tool, root, settings) else {
+            crate::tools::want_exe(tool, t("Analyse du code"));
             let _ = self.tx.send(LintResult {
                 path: path.to_path_buf(),
                 source: tool,
@@ -273,7 +273,7 @@ pub fn venv_python(venv: &Path) -> PathBuf {
 }
 
 fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: Option<&str>, memory: &str) -> Result<Vec<Diagnostic>, String> {
-    let mut cmd = Command::new(exe);
+    let mut cmd = crate::platform::command(exe);
     cmd.current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     match tool {
         "phpstan" => {
