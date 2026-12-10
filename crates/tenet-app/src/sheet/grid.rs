@@ -8,7 +8,7 @@
 //! fill-by-example ghosts, groups of a sorted view, frozen columns.
 //!
 //! Nothing here grows with the file on the UI thread: every pass over the rows
-//! (totals, fills, strip marks) is a `Job`, and until it
+//! (fills, strip marks) is a `Job`, and until it
 //! ends the previous picture stays — never a frame drawn differently and back.
 
 use crate::i18n::{t, tr};
@@ -57,7 +57,6 @@ struct StripPic<K> {
 #[derive(PartialEq)]
 struct HlKey {
     global: String,
-    cols: Vec<String>,
     regex: bool,
     case: bool,
     off: bool,
@@ -65,13 +64,10 @@ struct HlKey {
 
 #[derive(Default)]
 pub struct GridState {
-    /// The search's and the column filters' highlights (a regex compiled once, not every frame).
-    hl: Option<(HlKey, Arc<(Hl, Vec<Hl>)>, u64)>,
+    /// The search's highlights (a regex compiled once, not every frame).
+    hl: Option<(HlKey, Arc<Hl>, u64)>,
     /// A regex find's pattern, by its text and case.
     find_re: Option<((String, bool), Option<Arc<tenet_grid_engine::re::Re>>)>,
-    /// The navigator held down, and whether the pointer has reached the magnified map
-    /// since (the view then follows the pointer on it).
-    nav_hold: Option<bool>,
     /// Where the view is scrolled to, in pixels from the first row: f64 holds
     /// the pixel exactly far past a billion rows, so the wheel, the strip and the
     /// keys all move smoothly by the pixel, never by the row.
@@ -126,7 +122,6 @@ pub struct GridState {
     pub menu_at: Option<Cell>,
     /// Rows that fit on screen (last frame).
     pub page: usize,
-    pub focus_filter: Option<usize>,
     /// Columns frozen at the left (0: none), counted from the first.
     pub frozen: usize,
     /// The column panel while its popup is open.
@@ -181,7 +176,6 @@ pub enum Action {
     /// Cells made ready as a patch (a selection cleared or filled); `pasted`: told as a paste.
     Patch { patch: Patch, pasted: bool },
     Sort(Vec<SortKey>),
-    FiltersChanged,
     InsertRows { before: usize, count: usize },
     /// A row dragged by its number, dropped next to `target` (after it when `after`).
     MoveRow { id: RowId, target: RowId, after: bool },
@@ -193,8 +187,6 @@ pub enum Action {
     RenameColumn(usize),
     /// A column renamed in its title (the in-place field).
     RenameTo(usize, String),
-    /// The row card, open on the row as it sits in the file.
-    RowCardRaw,
     /// A command of the registry, by name (a menu's way to a tool).
     RunCommand(&'static str),
     /// Go to the row of id `id`; `clear`: the filters hid it, clear them first.
@@ -205,17 +197,12 @@ pub enum Action {
     Paste(String),
     /// From a menu: ask the system for the clipboard, which comes back as a paste event.
     RequestPaste,
-    RowCard,
-    ToggleFilters,
-    ToggleTotals,
     FitWidth(usize),
     /// The column panel's Split / Merge / Convert buttons and the title's menu: open
     /// that tool on this column (the edit-tools agent's dialogs).
     SplitColumn(usize),
     MergeColumns(usize),
     ConvertColumn(usize),
-    /// "Why does this row look wrong?" (row ⋮ and cell menus): `tools::diagnose::open(tab, id)`.
-    Diagnose(RowId),
     /// A duplicate row's bar (delete, merge) or a differing cell's arrows: `tools::dupes::apply`.
     Dup(crate::sheet::tools::dupes::DupAct),
     /// A tool to open (the column panel's Group by / Pivot table by this column).
@@ -289,18 +276,9 @@ impl GridState {
         if self.menu_at.is_some_and(|c| c.col >= n) { self.menu_at = None; }
         if self.peek.is_some_and(|(c, _)| c.col >= n) { self.peek = None; }
         if self.col_drag.is_some_and(|c| c >= n) { self.col_drag = None; }
-        if self.focus_filter.is_some_and(|c| c >= n) { self.focus_filter = None; }
         if self.focus_col.is_some_and(|c| c >= n) { self.focus_col = None; }
         self.frozen = self.frozen.min(n);
         self.hidden.retain(|&c| c < n);
-    }
-
-    /// Goes to column `c` (a hidden one shown again, as the web's `goToColumn`), the cursor on
-    /// it in `row`, scrolled into view.
-    pub fn go_to_col(&mut self, row: usize, c: usize) {
-        self.hidden.retain(|&k| k != c);
-        self.select(Cell { row, col: c }, false);
-        self.reveal_col = true;
     }
 
     /// Scrolls so that `row` is the first one shown.
@@ -525,7 +503,7 @@ fn matches(s: &str, needle: &str, out: &mut Vec<(usize, usize)>) {
 
 /// A value as the peek shows it: JSON indented when it is an object or a list, at most 4 000 characters.
 /// The peek's box: at most 300 px wide and 5 lines high (the user's limits); the whole value
-/// is in the cell's editor (Enter, F2) and the row card (Ctrl+I).
+/// is in the cell's editor (Enter, F2).
 const PEEK_W: f32 = 300.0;
 const PEEK_LINES: usize = 5;
 
@@ -754,7 +732,7 @@ struct Look<'a> {
     pills: &'a [Option<Pills>],
     marks: &'a crate::sheet::tab::Marks,
     dups: Option<&'a crate::sheet::tools::dupes::DupMarks>,
-    hl: &'a (Hl, Vec<Hl>),
+    hl: &'a Hl,
     /// The highlights' identity (the search's, the column filters', the find's): a cell whose
     /// text and this are the last frame's has the same marks, not looked for again.
     hl_gen: u64,
@@ -1073,8 +1051,8 @@ impl Look<'_> {
             };
             let (mut color, mut font) = match (kind, pill) {
                 (_, Some(_)) => (p.txt, 2u8),
-                (Kind::Number, _) if crate::sheet::theme::type_colors() => (p.num_txt, 0),
-                (Kind::Date, _) if crate::sheet::theme::type_colors() => (p.date_txt, 0),
+                (Kind::Number, _) => (p.num_txt, 0),
+                (Kind::Date, _) => (p.date_txt, 0),
                 (Kind::Text, _) if link => (p.accent_2, 0),
                 (Kind::Text, _) if matches!(rich, Some(Rich::Json)) => (p.txt_mut, 0),
                 _ => (p.txt, 0),
@@ -1084,20 +1062,16 @@ impl Look<'_> {
             // as any cell's; the theme's syntax colours are in its key.
             let colored = syn.filter(|_| !differs);
             if colored.is_some() { font |= 0x80; }
-            // Search highlights (the global search and this column's filter), then a find's: not
-            // looked for again when the text, the look and the searches are the last frame's.
-            let (hl_global, hl_col) = (&self.hl.0, &self.hl.1);
+            // Search highlights, then a find's: not looked for again when the text, the look
+            // and the searches are the last frame's.
             hits.clear();
             let probe = TextLook { color, font, max_w: max_w.to_bits(), marks: entry.look.marks };
             let mut reuse = entry.hl == self.hl_gen && entry.look == probe && entry.galley.as_ref().is_some_and(|g| g.job.text == text);
             let mut look = probe;
             if !reuse {
                 let mut marks_key = 0u64;
-                if !hl_global.is_empty() || !hl_col[c].is_empty() || self.find.is_some() {
-                    hl_global.hits(text, hits, hits2);
-                    let mine = std::mem::take(hits);
-                    hl_col[c].hits(text, hits, hits2);
-                    hits.extend(mine);
+                if !self.hl.is_empty() || self.find.is_some() {
+                    self.hl.hits(text, hits, hits2);
                     let n = hits.len();
                     if let Some(fl) = &self.find {
                         if fl.col.is_none_or(|fc| fc == c) && fl.matches.binary_search(&(pos, c)).is_ok() {
@@ -1407,11 +1381,6 @@ fn ids_of(st: &State, view: &Option<Arc<Vec<RowId>>>) -> Arc<Vec<RowId>> {
     }
 }
 
-struct Band {
-    head: Rect,
-    filt: Option<Rect>,
-}
-
 /// Picks up the grid's own jobs: fills.
 fn poll_jobs(tab: &mut Tab, actions: &mut Vec<Action>) {
     let shown = tab.shown();
@@ -1482,7 +1451,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
         tab.grid.fit_count(ncols);
     }
     if tab.grid.ncols_seen != ncols {
-        if tab.grid.ncols_seen != 0 { tab.grid.reset_columns(); tab.totals.reset_columns(); }
+        if tab.grid.ncols_seen != 0 { tab.grid.reset_columns(); }
         tab.grid.ncols_seen = ncols;
     }
     let ctx = ui.ctx().clone();
@@ -1505,16 +1474,9 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
 
     let sw = m.strip_w;
     let gut = m.gutter_w;
-    let mut y = full.min.y;
-    let head = Rect::from_min_size(pos2(full.min.x, y), vec2(full.width() - sw, m.header_h));
-    y = head.max.y;
-    let filt = tab.show_filters.then(|| { let r = Rect::from_min_size(pos2(full.min.x, y), vec2(head.width(), m.filter_h)); y = r.max.y; r });
-    let band = Band { head, filt };
-    let foot = if tab.show_totals && rows > 0 { m.totals_h } else { 0.0 };
-    // The totals row sits right under the last row when every row fits.
-    let body_max = full.max.y - sw - foot;
-    let body_max = body_max.min(y + rows as f32 * m.row_h).max(y + 1.0).min(full.max.y - sw - foot);
-    let body = Rect::from_min_max(pos2(full.min.x, y), pos2(full.max.x - sw, if foot > 0.0 { body_max } else { full.max.y - sw }));
+    let head = Rect::from_min_size(full.min, vec2(full.width() - sw, m.header_h));
+    let y = head.max.y;
+    let body = Rect::from_min_max(pos2(full.min.x, y), pos2(full.max.x - sw, full.max.y - sw));
     let cells_x0 = full.min.x + gut;
     let frozen = tab.grid.frozen.min(ncols);
     let widths = tab.grid.laid();
@@ -1526,13 +1488,8 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
     tab.grid.xoff = tab.grid.xoff.clamp(0.0, (total_w - view_w).max(0.0));
     let page = ((body.height() / m.row_h).floor() as usize).max(1);
     tab.grid.page = page;
-    // Another density: the same row stays on top; what moved was drawn at the old height.
-    if tab.grid.row_h > 0.0 && tab.grid.row_h != m.row_h {
-        tab.grid.scroll *= (m.row_h / tab.grid.row_h) as f64;
-        tab.grid.motion = None;
-    }
     tab.grid.row_h = m.row_h;
-    tab.grid.body_h = (full.max.y - sw - foot - y).max(1.0);
+    tab.grid.body_h = (full.max.y - sw - y).max(1.0);
     let ppp = ctx.pixels_per_point();
     let ctrl = ui.input(|i| i.modifiers.command);
     if std::mem::take(&mut tab.grid.reveal_col) { tab.grid.reveal(rows, view_w); }
@@ -1778,25 +1735,17 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
     let mut flashed = Vec::new();
     let mut drawn = std::mem::take(&mut tab.grid.drawn);
     drawn.clear();
-    // What the search and each column's filter matched, marked in the cells: each word, or
-    // the regex (nothing when inverted: the rows shown are those without it). Made again only
-    // when they change.
+    // What the search matched, marked in the cells: each word, or the regex (nothing when
+    // inverted: the rows shown are those without it). Made again only when it changes.
     let hl = {
         let (rx, case) = (tab.filter.regex, tab.filter.match_case);
         let off = tab.filter.invert || tab.expr_mode;
-        let fresh = |k: &HlKey| k.global == tab.filter.global && k.cols.len() == ncols && k.cols.iter().zip(&tab.col_filters).all(|(a, b)| a == b) && k.regex == rx && k.case == case && k.off == off;
+        let fresh = |k: &HlKey| k.global == tab.filter.global && k.regex == rx && k.case == case && k.off == off;
         match &tab.grid.hl {
             Some((k, h, n)) if fresh(k) => (h.clone(), *n),
             _ => {
-                let global = if off { Hl::default() } else { Hl::new(&tab.filter.global, rx, case) };
-                let cols: Vec<Hl> = (0..ncols)
-                    .map(|c| {
-                        let f = tab.col_filters.get(c).map_or("", |s| s.as_str());
-                        if tab.filter.invert || (!rx && f.starts_with(['=', '!', '<', '>'])) { Hl::default() } else { Hl::new(f, rx, case) }
-                    })
-                    .collect();
-                let h = Arc::new((global, cols));
-                let key = HlKey { global: tab.filter.global.clone(), cols: (0..ncols).map(|c| tab.col_filters.get(c).cloned().unwrap_or_default()).collect(), regex: rx, case, off };
+                let h = Arc::new(if off { Hl::default() } else { Hl::new(&tab.filter.global, rx, case) });
+                let key = HlKey { global: tab.filter.global.clone(), regex: rx, case, off };
                 // Numbered: a cell's marks are told apart from those of the searches before.
                 let n = tab.grid.hl.as_ref().map_or(1, |x| x.2 + 1);
                 tab.grid.hl = Some((key, h.clone(), n));
@@ -1833,15 +1782,13 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
         });
         let range = tabr.grid.range();
         let multi = range.as_ref().is_some_and(|(r, cs)| r.start() != r.end() || cs.start() != cs.end());
-        // Raw values: none of what is drawn from them beyond the text.
-        let raw = crate::sheet::theme::raw();
         let lk = Look {
             st: &st,
             p,
             m,
             kinds: &tabr.kinds,
-            rich: if raw { &[] } else { &tabr.rich },
-            pills: if raw { &[] } else { &tabr.pills },
+            rich: &tabr.rich,
+            pills: &tabr.pills,
             marks: &tabr.marks,
             dups: tabr.marks.dups.as_deref(),
             hl: &hl,
@@ -1870,14 +1817,14 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
             multi,
             fill_target: fill_target.map(|x| x.1),
             tint: tabr.grid.focus_col.map(|c| (c, alpha(p.accent, 0.07))),
-            units: !raw,
+            units: true,
             font: mono(m),
             font_bold: mono_bold(m.font_grid),
             pill_font: FontId::proportional(12.0),
             cw: char_w(&ctx, m),
             ppp,
             ctrl,
-            syn: (st.base.dialect.lines && !raw).then(|| crate::sheet::syntax::lang_of(&tabr.name).g),
+            syn: st.base.dialect.lines.then(|| crate::sheet::syntax::lang_of(&tabr.name).g),
         };
         let num_font = FontId::monospace(12.0);
         let mut cx = CellCx { cells: &mut cells, flashed: &mut flashed, flashes: &flash_a, tmp: Vec::new(), hits: Vec::new(), hits2: Vec::new(), row: RowFields::default() };
@@ -2070,7 +2017,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
         pb.text(body.center_top() + vec2(0.0, 40.0), Align2::CENTER_CENTER, msg, FontId::proportional(14.0), p.txt_mut);
     }
     // Gutter rule, on every band.
-    painter.rect_filled(Rect::from_min_max(pos2(cells_x0 - m.gutter_rule_w, full.min.y), pos2(cells_x0, body.max.y + foot)), 0.0, p.prim);
+    painter.rect_filled(Rect::from_min_max(pos2(cells_x0 - m.gutter_rule_w, full.min.y), pos2(cells_x0, body.max.y)), 0.0, p.prim);
 
     // ---- Over the rows: the ⋮ of the hovered row, the group tag, a mark's tooltip, the peek.
     row_button(ui, tab, &painter, body, hover_row, &row_y, p, m);
@@ -2091,18 +2038,9 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
         tab.grid.peek = None;
     }
 
-    // ---- Cell editor, header bands, totals, scroll strips, menus.
+    // ---- Cell editor, header, scroll strips, menus.
     editor(ui, tab, &st, &painter, body, &vis_all, end, rows, ncols, view_w, p, m, &resp, &mut actions, off);
-    header(ui, tab, &st, &painter, &band, &vis_scroll, &vis_frz, cells_x0, scroll_x0, full, p, m, &mut actions);
-    if foot > 0.0 {
-        let r = Rect::from_min_max(pos2(full.min.x, body.max.y), pos2(body.max.x, body.max.y + foot));
-        crate::sheet::totals_ui::row(ui, tab, &painter, r, p, m, &mut actions);
-        crate::sheet::totals_ui::cells(ui, tab, &painter, r, Rect::from_min_max(pos2(scroll_x0, r.min.y), r.max), &vis_scroll, p, m, false);
-        if frozen > 0 {
-            crate::sheet::totals_ui::cells(ui, tab, &painter, r, Rect::from_min_max(pos2(cells_x0, r.min.y), pos2(scroll_x0, r.max.y)), &vis_frz, p, m, true);
-        }
-        painter.rect_filled(Rect::from_min_max(pos2(cells_x0 - m.gutter_rule_w, r.min.y + 1.0), pos2(cells_x0, r.max.y)), 0.0, p.prim);
-    }
+    header(ui, tab, &st, &painter, head, &vis_scroll, &vis_frz, cells_x0, scroll_x0, full, p, m, &mut actions);
     strips(ui, tab, &st, &painter, full, rows, page, total_w, view_w, cells_x0, frz_w, p, m);
     if let Some(c) = tab.grid.menu_at.filter(|_| !gutter_menu) {
         let heads = titles(&st, tab);
@@ -2395,17 +2333,6 @@ fn row_menu(ui: &mut Ui, tab: &mut Tab, st: &State, ncols: usize, p: &Palette, m
         if Item::new(t("Insérer une ligne au-dessous")).icon(Icon::RowBelow).show(ui, p).clicked() { actions.push(Action::InsertRows { before: pos + 1, count: 1 }); ui.close(); }
         if Item::new(t("Dupliquer au-dessous")).icon(Icon::Copy).show(ui, p).clicked() { duplicate_row(tab, pos, &ctx); ui.close(); }
         sep(ui, p);
-        if Item::new(t("Fiche de la ligne — chaque champ dans un formulaire")).icon(Icon::Card).show(ui, p).clicked() {
-            tab.grid.select(Cell { row: pos, col: tab.grid.cursor.map_or(0, |c| c.col) }, false);
-            actions.push(Action::RowCard);
-            ui.close();
-        }
-        if Item::new(t("Ligne brute — telle qu'elle est dans le fichier")).icon(Icon::FileText).show(ui, p).clicked() {
-            tab.grid.select(Cell { row: pos, col: tab.grid.cursor.map_or(0, |c| c.col) }, false);
-            actions.push(Action::RowCardRaw);
-            ui.close();
-        }
-        if Item::new(t("Pourquoi cette ligne semble-t-elle fausse ?")).icon(Icon::Code).show(ui, p).clicked() { actions.push(Action::Diagnose(id)); ui.close(); }
         crate::sheet::tools::range::menu_items(ui, tab, pos, p, actions);
         sep(ui, p);
         let many = tab.grid.range().filter(|(r, _)| r.contains(&pos) && r.end() > r.start()).map(|(r, _)| r);
@@ -2568,27 +2495,20 @@ fn editor(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, body:
     }
 }
 
-/// The bands' fills over `clip`: titles `surf`, filters `filter_bg`.
-fn band_fills(pt: &egui::Painter, band: &Band, p: &Palette) {
-    pt.rect_filled(band.head, 0.0, p.surf);
-    if let Some(r) = band.filt { pt.rect_filled(r, 0.0, p.filter_bg); }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, band: &Band, vis_scroll: &[(usize, f32, f32)], vis_frz: &[(usize, f32, f32)], cells_x0: f32, scroll_x0: f32, full: Rect, p: &Palette, m: &Metrics, actions: &mut Vec<Action>) {
+fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, head: Rect, vis_scroll: &[(usize, f32, f32)], vis_frz: &[(usize, f32, f32)], cells_x0: f32, scroll_x0: f32, full: Rect, p: &Palette, m: &Metrics, actions: &mut Vec<Action>) {
     let ctx = ui.ctx().clone();
-    let bottom = band.filt.unwrap_or(band.head).max.y;
-    let all = Rect::from_min_max(band.head.min, pos2(band.head.max.x, bottom));
+    let all = head;
     let mut new_sort = None;
     let mut panel_seen = false;
     let mut drop: Option<(usize, bool)> = None;
     let heads = titles(st, tab);
     for (list, clip, frz) in [(vis_scroll, Rect::from_min_max(pos2(scroll_x0, all.min.y), all.max), false), (vis_frz, Rect::from_min_max(pos2(cells_x0, all.min.y), pos2(scroll_x0, all.max.y)), true)] {
         if list.is_empty() { continue; }
-        band_fills(&painter.with_clip_rect(clip), band, p);
+        painter.with_clip_rect(clip).rect_filled(head, 0.0, p.surf);
         for (k, &(c, x, w)) in list.iter().enumerate() {
             let last_frozen = frz && k + 1 == list.len();
-            header_col(ui, tab, st, &heads, painter, band, all, clip, c, x, w, last_frozen, p, m, actions, &mut new_sort, &mut panel_seen, &mut drop);
+            header_col(ui, tab, st, &heads, painter, head, clip, c, x, w, last_frozen, p, m, actions, &mut new_sort, &mut panel_seen, &mut drop);
         }
     }
     // A title dragged: the drop marker on the title under the pointer; moved on release.
@@ -2597,11 +2517,11 @@ fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, band:
         let target = q.and_then(|q| vis_scroll.iter().chain(vis_frz.iter()).find(|v| q.x >= v.1 && q.x < v.1 + v.2 && q.x >= cells_x0).map(|v| (v.0, v.1, v.2, q.x < v.1 + v.2 / 2.0)));
         let ph = painter.with_clip_rect(Rect::from_min_max(pos2(cells_x0, all.min.y), all.max));
         if let Some(&(_, x, w)) = vis_scroll.iter().chain(vis_frz.iter()).find(|v| v.0 == from) {
-            ph.rect_filled(Rect::from_min_size(pos2(x, band.head.min.y), vec2(w - 1.0, m.header_h - 1.0)), 0.0, p.surf.gamma_multiply(0.55));
+            ph.rect_filled(Rect::from_min_size(pos2(x, head.min.y), vec2(w - 1.0, m.header_h - 1.0)), 0.0, p.surf.gamma_multiply(0.55));
         }
         if let Some((tc, x, w, before)) = target {
             let bx = if before { x } else { x + w - 4.0 };
-            ph.rect_filled(Rect::from_min_size(pos2(bx, band.head.min.y), vec2(3.0, m.header_h - 1.0)), 0.0, p.prim);
+            ph.rect_filled(Rect::from_min_size(pos2(bx, head.min.y), vec2(3.0, m.header_h - 1.0)), 0.0, p.prim);
             if tc != from { drop = Some((tc, before)); }
         }
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -2629,19 +2549,19 @@ fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, band:
     if let Some(s) = new_sort { actions.push(Action::Sort(s)); }
     if !panel_seen { tab.grid.panel = None; }
 
-    // Gutter cells of the bands: icons that toggle them.
+    // The gutter's cell of the header: the columns manager.
     let gx = full.min.x;
     let gw = m.gutter_w - m.gutter_rule_w;
     painter.rect_filled(Rect::from_min_max(pos2(gx, all.min.y), pos2(gx + gw, all.max.y)), 0.0, p.surf_2);
     // The columns manager: show, hide, reorder the columns.
-    let sr = Rect::from_min_max(pos2(gx, band.head.min.y), pos2(gx + gw, band.head.max.y));
+    let sr = Rect::from_min_max(pos2(gx, head.min.y), pos2(gx + gw, head.max.y));
     let sresp = ui.interact(sr, ui.scope_id().with("g-columns"), Sense::click());
     let pid = egui::Popup::default_response_id(&sresp);
     if std::mem::take(&mut tab.grid.open_manager) { egui::Popup::open_id(&ctx, pid); }
     let open = egui::Popup::is_id_open(&ctx, pid);
     let hot = sresp.hovered() || open;
     if hot { painter.rect_filled(Rect::from_center_size(sr.center(), vec2(28.0, 26.0)), 5.0, p.surf_3); }
-    icons::sliders(painter, Rect::from_center_size(pos2(gx + gw / 2.0, band.head.center().y), vec2(16.0, 16.0)), if hot { p.txt_hi } else { p.txt });
+    icons::sliders(painter, Rect::from_center_size(pos2(gx + gw / 2.0, head.center().y), vec2(16.0, 16.0)), if hot { p.txt_hi } else { p.txt });
     let nh = tab.grid.hidden.len();
     if nh > 0 {
         // Columns hidden: their count in a small prim badge by the icon.
@@ -2660,16 +2580,7 @@ fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, band:
         .frame(crate::sheet::theme::menu_frame(p, m))
         .show(|ui| colpanel::manager(ui, tab, p, &ctx));
     if shown.is_none() { tab.grid.manager = None; }
-    if let Some(r) = band.filt {
-        let ir = Rect::from_min_max(pos2(gx, r.min.y), pos2(gx + gw, r.max.y));
-        let b = ui.interact(ir, ui.scope_id().with("g-filters"), Sense::click());
-        icons::funnel(painter, Rect::from_center_size(ir.center(), vec2(13.0, 13.0)), true, if b.hovered() { p.txt_mut } else { p.txt_faint });
-        if b.hovered() { tip(&ctx, p, m, ir, t("Masquer la ligne des filtres (ses filtres sont effacés)")); }
-        if b.clicked() { actions.push(Action::ToggleFilters); }
-    }
-    for yy in [Some(band.head.max.y), band.filt.map(|r| r.max.y)].into_iter().flatten() {
-        painter.hline(full.min.x..=all.max.x, yy - 0.5, Stroke::new(1.0, p.brd));
-    }
+    painter.hline(full.min.x..=all.max.x, head.max.y - 0.5, Stroke::new(1.0, p.brd));
 }
 
 /// A column's kind as its badge shows it: glyph (None: the calendar), tint, text colour,
@@ -2693,20 +2604,20 @@ pub(crate) fn kind_style(tab: &Tab, c: usize, p: &Palette) -> (Option<&'static s
 }
 
 /// One column of the header: its title (type icon, title, sort arrow, number, ▾, resize
-/// handle) and its filter box.
+/// handle).
 #[allow(clippy::too_many_arguments)]
-fn header_col(ui: &mut Ui, tab: &mut Tab, st: &State, heads: &[String], painter: &egui::Painter, band: &Band, all: Rect, clip: Rect, c: usize, x: f32, w: f32, last_frozen: bool, p: &Palette, m: &Metrics, actions: &mut Vec<Action>, new_sort: &mut Option<Vec<SortKey>>, panel_seen: &mut bool, _drop: &mut Option<(usize, bool)>) {
+fn header_col(ui: &mut Ui, tab: &mut Tab, st: &State, heads: &[String], painter: &egui::Painter, head: Rect, clip: Rect, c: usize, x: f32, w: f32, last_frozen: bool, p: &Palette, m: &Metrics, actions: &mut Vec<Action>, new_sort: &mut Option<Vec<SortKey>>, panel_seen: &mut bool, _drop: &mut Option<(usize, bool)>) {
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
     let ph = painter.with_clip_rect(clip);
     let title_font = semibold(m.font_header);
     let bold_mono = mono_bold(10.0);
-    let hr = Rect::from_min_size(pos2(x, band.head.min.y), vec2(w, m.header_h));
+    let hr = Rect::from_min_size(pos2(x, head.min.y), vec2(w, m.header_h));
     let hclip = ph.with_clip_rect(hr.intersect(clip));
     let hresp = ui.interact(hr.intersect(clip), ui.scope_id().with(("head", c)), Sense::click_and_drag());
     if tab.grid.focus_col == Some(c) {
-        let top = band.head.max.y;
+        let top = head.max.y;
         ph.rect_filled(Rect::from_min_max(hr.min, pos2(hr.max.x - 1.0, top - 1.0)), 0.0, alpha(p.accent, 0.07));
     }
     let cy = hr.center().y - 0.5;
@@ -2857,9 +2768,9 @@ fn header_col(ui: &mut Ui, tab: &mut Tab, st: &State, heads: &[String], painter:
             tip(&ctx, p, m, hr, &title);
         }
     }
-    ph.vline(x + w - 0.5, all.min.y..=all.max.y, Stroke::new(1.0, if last_frozen { p.frz_rule } else { p.brd }));
+    ph.vline(x + w - 0.5, head.min.y..=head.max.y, Stroke::new(1.0, if last_frozen { p.frz_rule } else { p.brd }));
     // Resize handle: the last 5 px of the title cell.
-    let handle = Rect::from_min_max(pos2(x + w - m.resize_w, band.head.min.y), pos2(x + w, band.head.max.y));
+    let handle = Rect::from_min_max(pos2(x + w - m.resize_w, head.min.y), pos2(x + w, head.max.y));
     let rresp = ui.interact(handle.intersect(clip), ui.scope_id().with(("resize", c)), Sense::click_and_drag());
     if rresp.hovered() || rresp.dragged() {
         ctx.set_cursor_icon(CursorIcon::ResizeColumn);
@@ -2871,37 +2782,6 @@ fn header_col(ui: &mut Ui, tab: &mut Tab, st: &State, heads: &[String], painter:
     }
     if rresp.drag_stopped() { tab.grid.resizing = None; }
     if rresp.double_clicked() { tab.grid.width_to = Some((c, tab.grid.widths[c], fit_width(&ctx, st, tab, c, m), Instant::now())); }
-
-    // Filter box.
-    if let Some(fb) = band.filt {
-        let fr = Rect::from_min_size(pos2(x + m.filter_cell_pad_x, fb.min.y + ((m.filter_h - 1.0 - m.filter_box_h) / 2.0).round()), vec2(w - 2.0 * m.filter_cell_pad_x - 1.0, m.filter_box_h));
-        let fclip_r = Rect::from_min_max(pos2(clip.min.x, fb.min.y), pos2(clip.max.x, fb.max.y));
-        if fr.max.x > clip.min.x + 20.0 && c < tab.col_filters.len() {
-            let fid = Id::unique(("col-filter", c));
-            let has = !tab.col_filters[c].is_empty();
-            let focused = ctx.memory(|mem| mem.has_focus(fid));
-            let hovered = ui.rect_contains_pointer(fr.intersect(fclip_r));
-            let bad = tab.filter_error_col == Some(c) && tab.filter_error.is_some();
-            let (fill, border) = if bad { (if focused { p.bg } else { mix(p.danger, p.bg, 0.08) }, p.danger) } else if focused { (p.bg, p.prim) } else if has { (mix(p.prim, p.bg, 0.1), alpha(p.prim, 0.55)) } else { (p.bg, if hovered { p.surf_3 } else { Color32::TRANSPARENT }) };
-            let fclip = painter.with_clip_rect(fclip_r);
-            if focused { fclip.rect_stroke(fr, 6.0, Stroke::new(3.0, p.focus_ring_sm), StrokeKind::Outside); }
-            fclip.rect(fr, 5.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
-            icons::magnifier(&fclip, Rect::from_center_size(pos2(fr.min.x + 7.0 + 5.5, fr.center().y), vec2(11.0, 11.0)), 2.5, Color32::from_rgb(0x6e, 0x76, 0x81));
-            let inner = Rect::from_min_max(pos2(fr.min.x + 24.0, fr.min.y), pos2(fr.max.x - 8.0, fr.max.y)).intersect(fclip_r);
-            if inner.width() > 4.0 {
-                let te = egui::TextEdit::singleline(&mut tab.col_filters[c])
-                    .id(fid)
-                    .hint_text(egui::RichText::new(t("Filtrer")).font(FontId::proportional(12.0)).color(p.txt_faint))
-                    .font(FontId::proportional(12.0))
-                    .text_color(p.txt_hi)
-                    .frame(egui::Frame::NONE);
-                let r = crate::sheet::widgets::centered_edit(ui, inner, te);
-                let r = if bad { r.on_hover_text(tab.filter_error.clone().unwrap_or_default()) } else { r };
-                if tab.grid.focus_filter == Some(c) { r.request_focus(); tab.grid.focus_filter = None; }
-                if r.changed() { actions.push(Action::FiltersChanged); }
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3115,145 +2995,6 @@ fn strips(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, full:
         }
         fg.galley(pos2(tr.min.x + 9.0 + lead, ((cy - gl.size().y / 2.0) * ppp).round() / ppp), gl, p.txt_hi);
     }
-
-    // The corner where the strips meet: a navigator — the whole table in small (its columns
-    // as faint bands), the part on screen as a window; a click or a drag goes there in both
-    // directions at once, a double-click back to the start.
-    let corner = Rect::from_min_max(pos2(full.max.x - sw, full.max.y - sw), full.max);
-    painter.rect_filled(corner, 0.0, p.surf);
-    painter.vline(corner.min.x + 0.5, corner.y_range(), Stroke::new(1.0, p.brd));
-    painter.hline(corner.x_range(), corner.min.y + 0.5, Stroke::new(1.0, p.brd));
-    let map = Rect::from_min_max(corner.min + vec2(5.0, 5.0), corner.max - vec2(4.0, 4.0));
-    let cr = ui.interact(corner.shrink(1.0), ui.scope_id().with("strip-corner"), Sense::click_and_drag());
-    let hot = cr.hovered() || cr.dragged();
-    let rows_h = (rows as f64 * m.row_h as f64).max(1.0);
-    if all_w > 0.0 {
-        // Every other column a faint band.
-        let mut q = Quads::default();
-        let (mut x, k) = (map.min.x, map.width() / all_w);
-        for (n, &(_, _, cw)) in slots.iter().enumerate() {
-            let w = cw / scale * k;
-            if n % 2 == 1 && w >= 0.5 { q.add(Rect::from_min_max(pos2(x, map.min.y), pos2(x + w, map.max.y)), map, alpha(p.gray, 0.09)); }
-            x += w;
-        }
-        q.flush(painter, None);
-    }
-    painter.rect_stroke(map, 2.0, Stroke::new(1.0, alpha(p.gray, if hot { 0.45 } else { 0.28 })), StrokeKind::Inside);
-    let (fx0, fx1) = if all_w > 0.0 { ((frz_w + tab.grid.xoff) / all_w, (frz_w + tab.grid.xoff + view_w) / all_w) } else { (0.0, 1.0) };
-    let (fy0, fy1) = ((tab.grid.scroll / rows_h) as f32, ((tab.grid.scroll + tab.grid.body_h as f64) / rows_h) as f32);
-    let snapv = |v: f32| (v * ppp).round() / ppp;
-    let mut win = Rect::from_min_max(pos2(snapv(map.min.x + map.width() * fx0.clamp(0.0, 1.0)), snapv(map.min.y + map.height() * fy0.clamp(0.0, 1.0))), pos2(snapv(map.min.x + map.width() * fx1.clamp(0.0, 1.0)), snapv(map.min.y + map.height() * fy1.clamp(0.0, 1.0))));
-    // At least 3 px each way, kept inside.
-    if win.width() < 3.0 { win.max.x = (win.min.x + 3.0).min(map.max.x); win.min.x = win.max.x - 3.0; }
-    if win.height() < 3.0 { win.max.y = (win.min.y + 3.0).min(map.max.y); win.min.y = win.max.y - 3.0; }
-    painter.rect(win, 1.5, if hot { p.thumb_hot } else { p.thumb }, Stroke::new(1.0, if hot { p.accent } else { alpha(p.accent, 0.8) }), StrokeKind::Inside);
-    let at = |q: Pos2| (((q.x - map.min.x) / map.width()).clamp(0.0, 1.0), ((q.y - map.min.y) / map.height()).clamp(0.0, 1.0));
-    // Goes to the shares (fx, fy) of the table: the window centred there.
-    let go = |tab: &mut Tab, fx: f32, fy: f32| {
-        tab.grid.xoff = (fx * all_w - frz_w - view_w / 2.0).clamp(0.0, (total_w - view_w).max(0.0));
-        tab.grid.scroll = (fy as f64 * rows_h - tab.grid.body_h as f64 / 2.0).clamp(0.0, tab.grid.max_scroll(rows));
-    };
-    if cr.double_clicked() {
-        tab.grid.scroll = 0.0;
-        tab.grid.xoff = 0.0;
-        tab.grid.nav_hold = None;
-    } else if cr.is_pointer_button_down_on() {
-        if let Some(q) = cr.interact_pointer_pos() {
-            let (_, big) = nav_rects(corner);
-            match tab.grid.nav_hold {
-                // Pressed: there at once, and the magnifier opens.
-                None => {
-                    let (fx, fy) = at(q);
-                    tab.grid.nav_hold = Some(false);
-                    go(tab, fx, fy);
-                }
-                // Held: once the pointer is on the magnified map, the view goes where it points
-                // (held at the map's edges, so overshooting towards the corner reaches the end).
-                Some(on) => if on || big.contains(q) {
-                    tab.grid.nav_hold = Some(true);
-                    go(tab, ((q.x - big.min.x) / big.width()).clamp(0.0, 1.0), ((q.y - big.min.y) / big.height()).clamp(0.0, 1.0));
-                }
-            }
-        }
-    } else {
-        tab.grid.nav_hold = None;
-    }
-    if cr.dragged() { ctx.set_cursor_icon(CursorIcon::Grabbing); }
-    if tab.grid.nav_hold.is_some() {
-        let heads = titles(&st, tab);
-        let widths: Vec<(usize, f32)> = slots.iter().map(|&(c, _, cw)| (c, cw / scale)).collect();
-        magnifier(&ctx, tab, corner, &heads, &widths, all_w, (fx0, fx1, fy0, fy1), rows, p, m);
-    } else if let Some(q) = cr.hover_pos() {
-        let (fx, fy) = at(q);
-        let row = ((fy as f64 * rows as f64) as usize).min(rows.saturating_sub(1)) + 1;
-        let col = slot_at(lane.min.x + fx * lane.width()).unwrap_or(0);
-        let ncols = st.ncols;
-        tip(&ctx, p, m, corner, &tr!("Ligne {} sur {} · colonne {} sur {}\nMaintenir, puis glisser sur la carte · double-clic : retour au début", fmt_int(row.min(rows.max(1))), fmt_int(rows), col, fmt_int(ncols)));
-    }
-}
-
-/// The magnified navigator (its box, its map): a square five times the corner's, just above
-/// it with its map's bottom-right next to the corner — every part of the table a short move
-/// up-left of the pointer, which sits by the screen's edge.
-fn nav_rects(corner: Rect) -> (Rect, Rect) {
-    let side = corner.width() * 5.0;
-    let outer = Rect::from_min_max(pos2(corner.max.x - side - 20.0, corner.min.y - side - 50.0), pos2(corner.max.x - 4.0, corner.min.y - 6.0));
-    let map = Rect::from_min_max(pos2(outer.min.x + 8.0, outer.max.y - 8.0 - side), outer.max - vec2(8.0, 8.0));
-    (outer, map)
-}
-
-/// The navigator held down: the whole table, magnified, just above the corner — its columns
-/// as bands named when they have room, the part on screen as the accent window, the row and
-/// column it stands on spelled out above.
-#[allow(clippy::too_many_arguments)]
-fn magnifier(ctx: &egui::Context, tab: &Tab, corner: Rect, heads: &[String], widths: &[(usize, f32)], all_w: f32, (fx0, fx1, fy0, fy1): (f32, f32, f32, f32), rows: usize, p: &Palette, m: &Metrics) {
-    let ppp = ctx.pixels_per_point();
-    let snapv = |v: f32| (v * ppp).round() / ppp;
-    let (outer, map) = nav_rects(corner);
-    let fg = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("nav-magnifier")));
-    fg.add(egui::Shape::Rect(egui::epaint::RectShape::filled(outer.translate(vec2(0.0, 6.0)).expand(6.0), 12.0, Color32::from_black_alpha(70))));
-    fg.rect(outer, 8.0, p.surf, Stroke::new(1.0, p.brd_2), StrokeKind::Inside);
-    fg.rect_filled(map, 4.0, p.bg);
-    // Columns: every other a band, named where the name fits.
-    if all_w > 0.0 {
-        let k = map.width() / all_w;
-        let mut x = map.min.x;
-        for (n, &(c, w)) in widths.iter().enumerate() {
-            let cw = w * k;
-            if n % 2 == 1 { fg.rect_filled(Rect::from_min_max(pos2(snapv(x), map.min.y), pos2(snapv(x + cw), map.max.y)), 0.0, alpha(p.gray, 0.10)); }
-            if cw >= 34.0 {
-                let mut job = LayoutJob::simple_singleline(heads.get(c).cloned().unwrap_or_default(), semibold(9.5), p.txt_dim);
-                job.wrap = TextWrapping { max_width: cw - 6.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                let g = fg.layout_job(job);
-                fg.galley(pos2(snapv(x + 3.0), snapv(map.min.y + 3.0)), g, p.txt_dim);
-            }
-            x += cw;
-        }
-    }
-    // The part on screen: the accent window, at least 6 px each way, a crosshair through it.
-    let mut win = Rect::from_min_max(
-        pos2(map.min.x + map.width() * fx0.clamp(0.0, 1.0), map.min.y + map.height() * fy0.clamp(0.0, 1.0)),
-        pos2(map.min.x + map.width() * fx1.clamp(0.0, 1.0), map.min.y + map.height() * fy1.clamp(0.0, 1.0)),
-    );
-    let c = win.center();
-    if win.width() < 6.0 { win = Rect::from_center_size(pos2(c.x, win.center().y), vec2(6.0, win.height())); }
-    if win.height() < 6.0 { win = Rect::from_center_size(pos2(win.center().x, c.y), vec2(win.width(), 6.0)); }
-    let win = Rect::from_min_max(pos2(snapv(win.min.x), snapv(win.min.y)), pos2(snapv(win.max.x), snapv(win.max.y)));
-    fg.hline(map.x_range(), snapv(c.y) + 0.5, Stroke::new(1.0, alpha(p.accent, 0.35)));
-    fg.vline(snapv(c.x) + 0.5, map.y_range(), Stroke::new(1.0, alpha(p.accent, 0.35)));
-    fg.rect(win, 2.5, alpha(p.accent, 0.30), Stroke::new(1.5, p.accent), StrokeKind::Inside);
-    fg.rect_stroke(map, 4.0, Stroke::new(1.0, p.brd), StrokeKind::Inside);
-    // Where it stands.
-    let row = ((fy0.max(0.0) as f64 * rows as f64) as usize + 1).min(rows.max(1));
-    let col = widths.iter().scan(0.0f32, |acc, &(c, w)| { let a = *acc; *acc += w; Some((c, a, *acc)) }).find(|&(_, a, b)| { let x = fx0 * all_w; x >= a && x < b }).map_or(0, |x| x.0);
-    // Above the map, cut to its width: the row (semibold 11 `txt_hi`), the column (11 `txt_mut`).
-    let lines = [(tr!("Ligne {}", fmt_int(row)), semibold(11.0), p.txt_hi), (heads.get(col).cloned().unwrap_or_default(), FontId::proportional(11.0), p.txt_mut)];
-    for (i, (text, font, color)) in lines.into_iter().enumerate() {
-        let mut job = LayoutJob::simple_singleline(text, font, color);
-        job.wrap = TextWrapping { max_width: map.width(), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        fg.galley(pos2(map.min.x, snapv(outer.min.y + 6.0 + i as f32 * 14.0)), fg.layout_job(job), color);
-    }
-    let _ = (tab, m);
 }
 
 /// The marks along the vertical strip, each computed in the background and kept until the
@@ -3383,7 +3124,6 @@ fn keys(ui: &mut Ui, tab: &mut Tab, st: &State, rows: usize, ncols: usize, page:
             start_edit = Some((String::new(), false));
         }
         if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace) { clear = true; }
-        if i.consume_key(Modifiers::COMMAND, Key::I) { actions.push(Action::RowCard); }
         let mut typed = None;
         i.events.retain(|e| match e {
             egui::Event::Text(t) if typed.is_none() && !m.command => { typed = Some(t.clone()); false }
@@ -3463,8 +3203,6 @@ fn cell_menu(ui: &mut Ui, tab: &mut Tab, st: &State, c: Cell, heads: &[String], 
     }
     sep(ui, p);
     if Item::new(t("Remplir d'après un exemple")).icon(Icon::Sparkles).keys("Ctrl+E").show(ui, p).clicked() { actions.push(Action::RunCommand("Fill by example")); ui.close(); }
-    if Item::new(t("Fiche de la ligne")).icon(Icon::Card).keys("Ctrl+I").show(ui, p).clicked() { actions.push(Action::RowCard); ui.close(); }
-    if Item::new(t("Pourquoi cette ligne semble-t-elle fausse ?")).icon(Icon::Code).show(ui, p).clicked() { actions.push(Action::Diagnose(id)); ui.close(); }
     if Item::new(t("Insérer une ligne au-dessous")).icon(Icon::RowBelow).show(ui, p).clicked() { actions.push(Action::InsertRows { before: c.row + 1, count: 1 }); ui.close(); }
     crate::sheet::tools::range::menu_items(ui, tab, c.row, p, actions);
     let n = tab.grid.range().map_or(1, |(r, _)| r.end() - r.start() + 1);

@@ -48,9 +48,6 @@ impl<X> Failed for Result<X, (bool, String)> {
 impl<A, B> Failed for (Vec<A>, Vec<B>) {
     fn failed(_: &str) -> Self { (Vec::new(), Vec::new()) }
 }
-impl Failed for tenet_grid_engine::diagnose::Diagnosis {
-    fn failed(_: &str) -> Self { Default::default() }
-}
 impl<X> Failed for Result<X, tenet_grid_engine::pivot::PivotError> {
     fn failed(_: &str) -> Self { Err(tenet_grid_engine::pivot::PivotError::Cancelled) }
 }

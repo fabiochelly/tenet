@@ -9,12 +9,10 @@ pub mod colpanel;
 pub mod grid;
 pub mod icons;
 pub mod job;
-pub mod rowcard;
 pub mod syntax;
 pub mod tab;
 pub mod theme;
 pub mod tools;
-pub mod totals_ui;
 pub mod widgets;
 
 pub use app::Sheet;

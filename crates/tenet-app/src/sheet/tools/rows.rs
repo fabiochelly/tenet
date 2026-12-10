@@ -23,7 +23,7 @@ pub fn commands() -> Vec<Command> {
             name: "Clear all filters",
             group: "Rows",
             keys: None,
-            enabled: |t| t.table.is_some() && (!t.filter.is_empty() || t.col_filters.iter().any(|s| !s.is_empty()) || t.restrict.is_some()),
+            enabled: |t| t.table.is_some() && (!t.filter.is_empty() || t.restrict.is_some()),
             run: |cx| {
                 clear_filters(cx.tab);
                 cx.tab.refresh(cx.ctx);
@@ -224,7 +224,6 @@ pub(crate) fn clear_filters(tab: &mut Tab) {
     tab.filter.global.clear();
     tab.filter.hidden.clear();
     tab.filter.picks.clear();
-    tab.col_filters.iter_mut().for_each(String::clear);
     tab.restrict = None;
     tab.grid.scroll = 0.0;
     tab.grid.cursor = None;

@@ -1,6 +1,6 @@
 //! Les icônes de la grille : celles de Tenet (`crate::icons`), et les fonctions de dessin
 //! qu'appellent la grille et ses barres. Les largeurs de trait passées sont ignorées (elles
-//! sont dans les SVG), sauf celle de la loupe, qui dit laquelle des deux est voulue.
+//! sont dans les SVG).
 
 use egui::{Color32, Painter, Rect};
 
@@ -18,11 +18,6 @@ pub fn arrow(p: &Painter, r: Rect, up: bool, _w: f32, c: Color32) {
     }
 }
 
-/// Celle de la recherche (trait 2), ou celle de la ligne des filtres (`w` ≥ 2,25).
-pub fn magnifier(p: &Painter, r: Rect, w: f32, c: Color32) {
-    paint(p, if w >= 2.25 { Icon::MagnifierFilter } else { Icon::Magnifier }, r, c);
-}
-
 pub fn funnel(p: &Painter, r: Rect, filled: bool, c: Color32) {
     paint(p, if filled { Icon::FunnelFilled } else { Icon::Funnel }, r, c);
 }
@@ -33,10 +28,6 @@ pub fn sliders(p: &Painter, r: Rect, c: Color32) {
 
 pub fn calendar(p: &Painter, r: Rect, _w: f32, c: Color32) {
     paint(p, Icon::Calendar, r, c);
-}
-
-pub fn sigma(p: &Painter, r: Rect, c: Color32) {
-    paint(p, Icon::Sigma, r, c);
 }
 
 pub fn cross(p: &Painter, r: Rect, _w: f32, c: Color32) {
