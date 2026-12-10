@@ -171,7 +171,6 @@ impl Highlight {
 
 /// Grammaire, requête de coloration et requête de structure d'un langage, compilées une fois.
 pub(crate) struct LangConfig {
-    pub language: tree_sitter::Language,
     pub highlights: Query,
     capture_map: Vec<Option<Highlight>>,
     pub outline: Option<Query>,
@@ -305,7 +304,7 @@ fn try_build(language: tree_sitter::Language, highlights: &str, outline: &str) -
     };
     let capture_map = hq.capture_names().iter().map(|n| Highlight::from_capture(n)).collect();
     let outline = (!outline.is_empty()).then(|| Query::new(&language, outline).ok()).flatten();
-    Some(LangConfig { language, highlights: hq, capture_map, outline })
+    Some(LangConfig { highlights: hq, capture_map, outline })
 }
 
 /// Compile d'avance la grammaire et les requêtes d'un langage (plus de 100 ms pour PHP), par
@@ -314,16 +313,46 @@ pub fn warm(lang: Language) {
     config(lang);
 }
 
-pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
+type ConfigCell = &'static OnceLock<Option<&'static LangConfig>>;
+
+fn config_cell(lang: Language) -> ConfigCell {
     use std::collections::HashMap as Map;
     use std::sync::Mutex;
-    type Cell = &'static OnceLock<Option<&'static LangConfig>>;
-    static CACHE: OnceLock<Mutex<Map<Language, Cell>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<Map<Language, ConfigCell>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Map::new()));
     // Une cellule par langage : une seule compilation, même demandée par plusieurs fils à la
     // fois (les autres attendent), sans bloquer les autres langages.
-    let cell: Cell = *cache.lock().unwrap().entry(lang).or_insert_with(|| Box::leak(Box::new(OnceLock::new())));
-    *cell.get_or_init(|| build_config(lang))
+    *cache.lock().unwrap().entry(lang).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+}
+
+pub(crate) fn config(lang: Language) -> Option<&'static LangConfig> {
+    *config_cell(lang).get_or_init(|| build_config(lang))
+}
+
+/// La grammaire seule, sans compiler les requêtes : de quoi analyser un texte tout de suite.
+fn grammar(lang: Language) -> Option<tree_sitter::Language> {
+    Some(match lang {
+        Language::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        Language::Css => tree_sitter_css::LANGUAGE.into(),
+        Language::Html => tree_sitter_html::LANGUAGE.into(),
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        Language::Bash => tree_sitter_bash::LANGUAGE.into(),
+        Language::Json => tree_sitter_json::LANGUAGE.into(),
+        Language::Yaml => tree_sitter_yaml::LANGUAGE.into(),
+        Language::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
+        Language::Sql => tree_sitter_sequel::LANGUAGE.into(),
+        Language::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
+        Language::Ini => tree_sitter_ini::LANGUAGE.into(),
+        Language::Properties => tree_sitter_properties::LANGUAGE.into(),
+        Language::Nginx => tree_sitter_nginx::LANGUAGE.into(),
+        Language::Pascal => tree_sitter_pascal::LANGUAGE.into(),
+        Language::Lua => tree_sitter_lua::LANGUAGE.into(),
+        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Plain => return None,
+    })
 }
 
 fn build_config(lang: Language) -> Option<&'static LangConfig> {
@@ -357,7 +386,7 @@ fn build_config(lang: Language) -> Option<&'static LangConfig> {
 
 /// La grammaire Tree-sitter d'un langage.
 pub fn ts_language(lang: Language) -> Option<tree_sitter::Language> {
-    config(lang).map(|c| c.language.clone())
+    grammar(lang)
 }
 
 /// Fournit à Tree-sitter le texte d'un nœud, morceau par morceau, sans recopier le document.
@@ -430,6 +459,18 @@ pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> V
     out
 }
 
+fn parse(parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
+    let len = rope.len_bytes();
+    let mut read = |byte: usize, _: Point| -> &[u8] {
+        if byte >= len {
+            return &[];
+        }
+        let (chunk, start, _, _) = rope.chunk_at_byte(byte);
+        &chunk.as_bytes()[byte - start..]
+    };
+    parser.parse_with_options(&mut read, old, None)
+}
+
 pub struct Syntax {
     parser: Parser,
     tree: Option<Tree>,
@@ -439,12 +480,19 @@ pub struct Syntax {
 
 impl Syntax {
     pub fn new(lang: Language, rope: &Rope) -> Option<Self> {
-        let config = config(lang)?;
         let mut parser = Parser::new();
-        parser.set_language(&config.language).ok()?;
-        let mut syntax = Self { parser, tree: None, config, language: lang };
-        syntax.reparse(rope);
-        Some(syntax)
+        parser.set_language(&grammar(lang)?).ok()?;
+        let (config, tree) = match config_cell(lang).get() {
+            Some(config) => (*config, parse(&mut parser, rope, None)),
+            // Premier fichier de ce langage : ses requêtes se compilent (75 ms pour PHP) sur un
+            // autre fil pendant que celui-ci analyse le texte, qui n'en a pas besoin.
+            None => std::thread::scope(|s| {
+                let compiling = s.spawn(|| config(lang));
+                let tree = parse(&mut parser, rope, None);
+                (compiling.join().ok().flatten(), tree)
+            }),
+        };
+        Some(Self { parser, tree, config: config?, language: lang })
     }
 
     pub fn tree(&self) -> Option<&Tree> {
@@ -459,15 +507,7 @@ impl Syntax {
 
     /// Analyse incrémentale : seules les zones touchées par les `edit` sont réanalysées.
     pub fn reparse(&mut self, rope: &Rope) {
-        let len = rope.len_bytes();
-        let mut read = |byte: usize, _: Point| -> &[u8] {
-            if byte >= len {
-                return &[];
-            }
-            let (chunk, start, _, _) = rope.chunk_at_byte(byte);
-            &chunk.as_bytes()[byte - start..]
-        };
-        self.tree = self.parser.parse_with_options(&mut read, self.tree.as_ref(), None);
+        self.tree = parse(&mut self.parser, rope, self.tree.as_ref());
     }
 
     /// Les requêtes SQL écrites dans des chaînes du fichier : le contenu de chaque chaîne
@@ -617,6 +657,7 @@ mod tests {
         ];
         for (lang, text) in samples {
             assert!(config(*lang).is_some(), "grammaire de {lang:?}");
+            assert!(grammar(*lang).is_some(), "grammaire seule de {lang:?}");
             let d = Document::new(text, *lang);
             let hl = d.highlight_lines(0..d.len_lines());
             assert!(hl.iter().any(|l| !l.is_empty()), "aucune couleur pour {lang:?}");

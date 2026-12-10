@@ -75,7 +75,8 @@ fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // Sans argument, lancé depuis le dossier personnel (menu, raccourci) : le dernier projet.
     let launcher = arg.is_none() && (Some(&cwd) == platform::home().as_ref() || cwd == std::path::Path::new("/"));
-    let last = if launcher { settings::State::load().recent_projects.into_iter().find(|p| p.is_dir()) } else { None };
+    let state = settings::State::load();
+    let last = if launcher { state.recent_projects.iter().find(|p| p.is_dir()).cloned() } else { None };
     let target = arg.map(|p| if p.is_absolute() { p } else { cwd.join(p) }).or(last).unwrap_or(cwd.clone());
     let target = target.canonicalize().unwrap_or(target);
     prof::startup("cible résolue");
@@ -93,6 +94,9 @@ fn main() -> eframe::Result {
         message = Some(format!("{} : introuvable", target.display()));
         (cwd, None)
     };
+    // Tout de suite, avant la fenêtre : les fichiers de la session et l'index, sur d'autres fils.
+    let early = app::Early::start(&root, open.as_deref(), &state, &settings);
+    prof::startup("préparation anticipée lancée");
     let title = format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let app_id = std::env::var("TENET_APP_ID").unwrap_or_else(|_| "tenet".into());
     let options = eframe::NativeOptions {
@@ -109,7 +113,7 @@ fn main() -> eframe::Result {
             prof::startup("polices installées");
             theme::apply_style(&cc.egui_ctx, settings.ui_font_size, settings.code_font_size);
             prof::startup("style appliqué");
-            let app = app::App::new(&cc.egui_ctx, root, open, settings, message);
+            let app = app::App::new(&cc.egui_ctx, root, open, settings, state, early, message);
             prof::startup("App::new terminé");
             Ok(Box::new(app))
         }),

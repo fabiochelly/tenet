@@ -6487,6 +6487,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
+ "log",
  "memmap2",
  "pulldown-cmark",
  "regex",
