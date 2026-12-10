@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Tenet
+GenericName=Code Editor
+GenericName[fr]=Éditeur de code
+GenericName[es]=Editor de código
+Comment=The fast code editor, written in Rust
+Comment[fr]=L'éditeur de code rapide, écrit en Rust
+Comment[es]=El editor de código rápido, escrito en Rust
+Exec=tenet %f
+Icon=tenet
+Terminal=false
+StartupNotify=true
+StartupWMClass=tenet
+Categories=Development;TextEditor;IDE;
+Keywords=code;editor;php;python;rust;sql;ide;
+MimeType=text/plain;text/x-php;application/x-php;text/x-python;text/x-rust;text/javascript;application/json;text/markdown;text/x-sql;
