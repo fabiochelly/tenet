@@ -81,7 +81,13 @@ impl<'a> Item<'a> {
         let hot = self.enabled && (resp.hovered() || resp.has_focus());
         let t = ease(ui.ctx(), resp.id, hot);
         let pt = ui.painter();
-        if t > 0.0 {
+        // Choisie (`pick`) : double clignotement bref, éteint, allumé, éteint, allumé.
+        let flash = ui.ctx().data(|d| d.get_temp::<f64>(resp.id.with("flash"))).map(|t0| ui.input(|i| i.time) - t0);
+        if let Some(e) = flash {
+            if matches!((e / FLASH_STEP) as u32, 1 | 3..) {
+                pt.rect_filled(r, 5.0, theme::mix(theme::RAISE_2, theme::ACCENT, 0.38));
+            }
+        } else if t > 0.0 {
             pt.rect_filled(r, 5.0, theme::RAISE_2.gamma_multiply(t));
         }
         let fade = |c: Color32| {
@@ -111,6 +117,35 @@ impl<'a> Item<'a> {
             icons::paint(pt, Icon::MenuCheck, Rect::from_min_size(pos2(r.min.x + 10.0, y - 8.0), vec2(16.0, 16.0)), theme::ACCENT_TEXT);
         }
         resp
+    }
+}
+
+/// Une étape du clignotement d'une ligne de menu choisie (quatre étapes).
+const FLASH_STEP: f64 = 0.045;
+
+impl Item<'_> {
+    /// Comme `show`, mais le clic fait d'abord clignoter la ligne deux fois : vrai une fois
+    /// le clignotement fini (le menu doit rester ouvert jusque-là).
+    pub fn pick(self, ui: &mut Ui) -> bool {
+        let resp = self.show(ui);
+        let key = resp.id.with("flash");
+        let now = ui.input(|i| i.time);
+        if resp.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(key, now));
+            ui.ctx().request_repaint();
+            return false;
+        }
+        match ui.ctx().data(|d| d.get_temp::<f64>(key)) {
+            Some(t0) if now - t0 >= 4.0 * FLASH_STEP => {
+                ui.ctx().data_mut(|d| d.remove::<f64>(key));
+                true
+            }
+            Some(_) => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(15));
+                false
+            }
+            None => false,
+        }
     }
 }
 
