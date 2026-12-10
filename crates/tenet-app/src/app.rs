@@ -472,6 +472,10 @@ struct PickRow {
     indent: usize,
     /// Couleur de la ligne : pastille de l'icône, groupe, sélection.
     tint: Option<Color32>,
+    /// Couleur du nom (état git du fichier).
+    main_color: Option<Color32>,
+    /// Fichier : taille et date, en deux colonnes alignées à droite.
+    file_meta: Option<(String, String)>,
 }
 
 /// Ce qu'on fait avec un déploiement.
@@ -5798,6 +5802,17 @@ impl App {
                         if !row.keys.is_empty() {
                             rx = widgets::key_caps(pt, rx, cy, row.keys) - 10.0;
                         }
+                        // Taille et date : deux colonnes fixes, alignées à droite, chiffres à chasse fixe.
+                        if let Some((size, date)) = &row.file_meta {
+                            let col = |pt: &egui::Painter, right: f32, text: &str, w: f32, c: Color32| {
+                                let g = pt.layout_no_wrap(text.to_string(), FontId::proportional(11.5), c);
+                                pt.galley(pos2(right - g.size().x, widgets::snap(ctx, cy - g.size().y / 2.0)), g, c);
+                                right - w
+                            };
+                            let dim = if sel { theme::MUTED } else { theme::FAINT };
+                            rx = col(pt, rx, date, 64.0, dim);
+                            rx = col(pt, rx - 6.0, size, 56.0, dim) - 6.0;
+                        }
                         if !row.right.is_empty() {
                             let g = pt.layout_no_wrap(row.right.clone(), FontId::proportional(12.0), theme::FAINT);
                             rx -= g.size().x;
@@ -5815,7 +5830,11 @@ impl App {
                             pt.galley(pos2(gr.min.x + 7.0, widgets::snap(ctx, cy - g.size().y / 2.0)), g, gt);
                             rx = gr.min.x - 10.0;
                         }
-                        let base = if sel { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.7) };
+                        let base = match row.main_color {
+                            Some(c) => if sel { theme::mix(c, theme::TEXT, 0.2) } else { c },
+                            None if sel => theme::TEXT,
+                            None => theme::mix(theme::MUTED, theme::TEXT, 0.7),
+                        };
                         let hits = if q.is_empty() { Vec::new() } else { widgets::fuzzy(&q, &row.main).map(|h| h.1).unwrap_or_default() };
                         let mut job = widgets::highlighted(&row.main, &hits, 13.5, base);
                         if !row.detail.is_empty() {
@@ -5884,7 +5903,16 @@ impl App {
                     .iter()
                     .map(|p| {
                         let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
-                        PickRow { main: name.to_string(), detail: dir.to_string(), badge: None, right: String::new(), indent: 0, ..Default::default() }
+                        let abs = root.join(p);
+                        let icon = icons::file_icon(name);
+                        PickRow {
+                            main: name.to_string(),
+                            detail: dir.to_string(),
+                            icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })),
+                            main_color: self.git_marks.1.get(&abs).copied(),
+                            file_meta: crate::filemeta::meta(&abs).map(|(size, at)| (crate::filemeta::size(size), crate::filemeta::date(at))),
+                            ..Default::default()
+                        }
                     })
                     .collect();
                 let footer = err.unwrap_or(if done { format!("{total} fichiers") } else { format!("{total} fichiers…") });
@@ -5906,7 +5934,14 @@ impl App {
                         let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         let dir = rel.parent().map(|d| d.display().to_string()).unwrap_or_default();
                         let icon = icons::file_icon(&name);
-                        PickRow { main: name, detail: dir, icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })), ..Default::default() }
+                        PickRow {
+                            main: name,
+                            detail: dir,
+                            icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })),
+                            main_color: self.git_marks.1.get(*p).copied(),
+                            file_meta: crate::filemeta::meta(p).map(|(size, at)| (crate::filemeta::size(size), crate::filemeta::date(at))),
+                            ..Default::default()
+                        }
                     })
                     .collect();
                 if let Some((i, _)) = Self::picker(ctx, t("Fichiers récents"), t("Fichier…"), query, &rows, selected, "", 640.0) {
