@@ -59,8 +59,9 @@ pub struct Settings {
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
     pub selection_style: String,
-    /// Couleurs du code : « tokyo », « darcula », « catppuccin », « rosepine », « kanagawa »,
-    /// « neon », « alabaster ».
+    /// Couleurs du code : « tokyo », « darcula », « vscode », « catppuccin », « rosepine »,
+    /// « kanagawa », « neon », « alabaster ». Survoler une valeur au-dessus de settings.json
+    /// montre un aperçu.
     pub syntax_theme: String,
     /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),

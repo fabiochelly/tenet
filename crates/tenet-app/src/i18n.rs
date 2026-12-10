@@ -574,6 +574,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("le modèle n'a pas répondu", "the model did not answer", "el modelo no respondió"),
     ("le modèle n'a rien proposé", "the model proposed nothing", "el modelo no propuso nada"),
     ("Bases de données", "Databases", "Bases de datos"),
+    ("Aperçu : {}", "Preview: {}", "Vista previa: {}"),
+    ("Palette : {}", "Palette: {}", "Paleta: {}"),
     ("Retour au code (Alt-8)", "Back to the code (Alt-8)", "Volver al código (Alt-8)"),
     ("Bases de données (Alt-8)", "Databases (Alt-8)", "Bases de datos (Alt-8)"),
     ("le modèle a recopié un ancien message ; écrivez-le vous-même", "the model copied an old message; please write it yourself", "el modelo copió un mensaje antiguo; escríbalo usted mismo"),

@@ -145,15 +145,16 @@ pub const PALETTES: &[Palette] = &[
     Palette { name: "kanagawa", text: 0xdcd7ba, comment: 0x727169, keyword: 0x957fb8, string: 0x98bb6c, escape: 0xe6c384, number: 0xd27e99, php_var: 0xe6c384, this: 0xffa066, param: 0xb8b4d0, property: 0xe6c384, function: 0x7e9cd8, builtin: 0x7fb4ca, ty: 0x7aa89f, operator: 0xc0a36e, punct: 0x9cabca, bracket: 0x9cabca, tag: 0x7e9cd8, php_tag: 0x957fb8 },
     // Néon : synthwave maîtrisé, rose, menthe et cyan.
     Palette { name: "neon", text: 0xe2e4ff, comment: 0x7a7fb3, keyword: 0xff7edb, string: 0x72f1b8, escape: 0xfede5d, number: 0xf97e72, php_var: 0x36f9f6, this: 0xfe4450, param: 0xfede5d, property: 0x72f1b8, function: 0x36c5f9, builtin: 0xfede5d, ty: 0xfede5d, operator: 0xff7edb, punct: 0x6d72a8, bracket: 0xb6b1f2, tag: 0x72f1b8, php_tag: 0xff7edb },
+    // VS Code (Dark Modern), sur le fond très foncé de Tenet.
+    Palette { name: "vscode", text: 0xd4d4d4, comment: 0x6a9955, keyword: 0x569cd6, string: 0xce9178, escape: 0xd7ba7d, number: 0xb5cea8, php_var: 0x9cdcfe, this: 0x569cd6, param: 0x9cdcfe, property: 0x9cdcfe, function: 0xdcdcaa, builtin: 0xdcdcaa, ty: 0x4ec9b0, operator: 0xd4d4d4, punct: 0x808080, bracket: 0xffd700, tag: 0x569cd6, php_tag: 0x569cd6 },
     // Alabaster : presque monochrome, seuls chaînes, constantes, définitions et commentaires colorés.
     Palette { name: "alabaster", text: 0xcecece, comment: 0xdfdf8e, keyword: 0xcecece, string: 0x95cb82, escape: 0x95cb82, number: 0xcc8bc9, php_var: 0xcecece, this: 0xcecece, param: 0xcecece, property: 0xcecece, function: 0x71ade7, builtin: 0xcecece, ty: 0xcecece, operator: 0xcecece, punct: 0x708b8d, bracket: 0x9aa6a8, tag: 0x71ade7, php_tag: 0x708b8d },
 ];
 
 static PALETTE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Choisit la palette (nom inconnu : la première). TENET_SYNTAX l'emporte, pour les essais.
+/// Choisit la palette (nom inconnu : la première).
 pub fn set_palette(name: &str) {
-    let name = std::env::var("TENET_SYNTAX").unwrap_or_else(|_| name.to_string());
     let i = PALETTES.iter().position(|p| p.name == name).unwrap_or(0);
     PALETTE.store(i, std::sync::atomic::Ordering::Relaxed);
 }
