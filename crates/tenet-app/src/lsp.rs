@@ -169,6 +169,17 @@ enum Req {
     Definition { path: PathBuf, pos: usize, word: String },
 }
 
+impl Req {
+    fn name(&self) -> &'static str {
+        match self {
+            Req::Init => "initialize",
+            Req::Completion { .. } => "completion",
+            Req::Hover { .. } => "hover",
+            Req::Definition { .. } => "definition",
+        }
+    }
+}
+
 struct Open {
     /// Version du document envoyée, et la version LSP qui lui correspond.
     sent: u64,
@@ -381,7 +392,10 @@ impl Server {
                 }
                 (Some(method), None) => self.notification(method, &msg["params"], out),
                 (None, Some(id)) => {
-                    if let Some((req, _)) = self.pending.remove(&id) {
+                    if let Some((req, at)) = self.pending.remove(&id) {
+                        if crate::prof::enabled() {
+                            crate::prof::log(&format!("réponse LSP {} en {:.1} ms", req.name(), at.elapsed().as_secs_f64() * 1000.0));
+                        }
                         self.response(req, msg.get("result").cloned().unwrap_or(Value::Null), out);
                     }
                 }
@@ -671,6 +685,26 @@ impl Lsp {
         let at = s.position(doc, pos);
         s.request("textDocument/definition", json!({ "textDocument": { "uri": uri(path) }, "position": at }), Req::Definition { path: path.to_path_buf(), pos, word: word.to_string() });
         true
+    }
+
+    /// La demande de déclaration en attente de réponse (la plus ancienne) : depuis combien de
+    /// temps, et pour quoi (fichier, position, mot).
+    pub fn definition_pending(&self) -> Option<(Duration, PathBuf, usize, String)> {
+        self.servers
+            .values()
+            .flat_map(|s| s.pending.values())
+            .filter_map(|(r, at)| match r {
+                Req::Definition { path, pos, word } => Some((at.elapsed(), path.clone(), *pos, word.clone())),
+                _ => None,
+            })
+            .max_by_key(|d| d.0)
+    }
+
+    /// Abandonne les demandes de déclaration en cours (leur réponse sera ignorée).
+    pub fn cancel_definitions(&mut self) {
+        for s in self.servers.values_mut() {
+            s.pending.retain(|_, (r, _)| !matches!(r, Req::Definition { .. }));
+        }
     }
 
     /// Les serveurs actifs et ce qu'ils font (indexation…), pour la barre d'état.

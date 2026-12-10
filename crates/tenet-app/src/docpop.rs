@@ -30,6 +30,24 @@ pub struct Popup {
     pub hover: bool,
 }
 
+/// Décompresse d'avance, sur un autre fil, la documentation intégrée de ces langages (des
+/// dizaines de ms au premier usage : aide aux paramètres, indications).
+pub fn warm(langs: Vec<Language>) {
+    let mut dbs: Vec<Db> = Vec::new();
+    for db in langs.into_iter().filter_map(db_of) {
+        if !dbs.contains(&db) {
+            dbs.push(db);
+        }
+    }
+    if !dbs.is_empty() {
+        std::thread::spawn(move || {
+            for db in dbs {
+                tenet_core::docs::by_name(db, "");
+            }
+        });
+    }
+}
+
 fn db_of(lang: Language) -> Option<Db> {
     match lang {
         Language::Php => Some(Db::Php),

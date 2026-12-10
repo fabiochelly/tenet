@@ -23,8 +23,12 @@ pub fn code_of(d: &Diagnostic) -> Option<&str> {
     (!code.is_empty()).then_some(code)
 }
 
+/// Les portées des commentaires d'un texte (voir `scopes`), calculées une fois pour filtrer
+/// les résultats de plusieurs analyseurs.
+pub type Scopes = Vec<(usize, usize, Vec<String>)>;
+
 /// Lignes (incluses) et codes que fait taire chaque commentaire `noinspection`.
-fn scopes(text: &str, lang: Language) -> Vec<(usize, usize, Vec<String>)> {
+pub fn scopes(text: &str, lang: Language) -> Scopes {
     static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:@|\b)noinspection\s+([A-Za-z0-9_.,:\- ]+)").unwrap());
     if !text.contains("noinspection") {
         return Vec::new();
@@ -33,7 +37,8 @@ fn scopes(text: &str, lang: Language) -> Vec<(usize, usize, Vec<String>)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let Some(c) = RE.captures(lines[i]) else {
+        // Le mot d'abord (simple recherche) : l'expression ne sert qu'aux lignes qui l'ont.
+        let Some(c) = lines[i].contains("noinspection").then(|| RE.captures(lines[i])).flatten() else {
             i += 1;
             continue;
         };
@@ -133,8 +138,13 @@ fn element_end(lines: &[&str], s: usize, lang: Language) -> usize {
 }
 
 /// Retire les diagnostics désactivés : réglage `disabled` ou commentaire dans `text`.
+#[cfg(test)]
 pub fn filter(text: Option<&str>, lang: Language, list: Vec<Diagnostic>, disabled: &[String]) -> Vec<Diagnostic> {
-    let scopes = text.map(|t| scopes(t, lang)).unwrap_or_default();
+    filter_with(&text.map(|t| scopes(t, lang)).unwrap_or_default(), list, disabled)
+}
+
+/// Comme `filter`, avec les portées déjà calculées.
+pub fn filter_with(scopes: &Scopes, list: Vec<Diagnostic>, disabled: &[String]) -> Vec<Diagnostic> {
     if scopes.is_empty() && disabled.is_empty() {
         return list;
     }

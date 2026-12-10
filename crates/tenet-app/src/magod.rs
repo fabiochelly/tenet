@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -37,7 +37,9 @@ pub enum Event {
 #[derive(Default)]
 pub struct Daemon {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    /// Les messages pour le programme, écrits par un fil à part : un gros fichier (des
+    /// centaines de Ko à chaque frappe) ne bloque pas l'interface le temps que Mago le lise.
+    stdin: Option<Sender<Value>>,
     rx: Option<Receiver<Event>>,
     root: PathBuf,
     /// Dernier texte envoyé par fichier : un texte identique ne repart pas.
@@ -184,7 +186,17 @@ impl Daemon {
             return;
         };
         let stdout = child.stdout.take().unwrap();
-        self.stdin = child.stdin.take();
+        self.stdin = child.stdin.take().map(|mut stdin| {
+            let (tx, rx) = channel::<Value>();
+            std::thread::spawn(move || {
+                for v in rx {
+                    if writeln!(stdin, "{v}").and_then(|_| stdin.flush()).is_err() {
+                        break;
+                    }
+                }
+            });
+            tx
+        });
         self.child = Some(child);
         self.started = Some(Instant::now());
         let (tx, rx) = channel();
@@ -244,24 +256,24 @@ impl Daemon {
             return;
         }
         self.sent.insert(path.to_path_buf(), h);
-        self.write(&serde_json::json!({"path": path, "text": text}));
+        self.write(serde_json::json!({"path": path, "text": text}));
     }
 
     /// Le disque fait foi à nouveau pour ce fichier (onglet fermé sans enregistrer, fichier remplacé).
     pub fn reload(&mut self, path: &Path) {
         self.sent.remove(path);
-        self.write(&serde_json::json!({"path": path}));
+        self.write(serde_json::json!({"path": path}));
     }
 
-    fn write(&mut self, v: &Value) {
+    fn write(&mut self, v: Value) {
         if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
             eprintln!("magod → {} ready={} {}", v.get("path").and_then(Value::as_str).unwrap_or(""), self.ready, v.get("text").is_some());
         }
-        if !self.ready || !path_is_php(v) {
+        if !self.ready || !path_is_php(&v) {
             return;
         }
-        if let Some(w) = &mut self.stdin
-            && writeln!(w, "{v}").and_then(|_| w.flush()).is_err()
+        if let Some(w) = &self.stdin
+            && w.send(v).is_err()
         {
             self.stdin = None;
         }
