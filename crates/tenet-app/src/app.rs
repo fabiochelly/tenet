@@ -5044,7 +5044,15 @@ impl App {
                     let mut x = r.min.x + 10.0;
                     icons::paint(pt, icon, Rect::from_min_size(pos2(x, cy - 8.0), vec2(16.0, 16.0)), if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT });
                     x += 22.0;
-                    let name_c = if active {
+                    // Couleur git du fichier (modifié, nouveau…), comme dans l'explorateur.
+                    let git_c = match tab {
+                        Tab::Editor(t) => t.doc.path.as_ref().and_then(|p| self.git_marks.1.get(p).copied()),
+                        Tab::Sheet(s) => s.path().and_then(|p| self.git_marks.1.get(p).copied()),
+                        _ => None,
+                    };
+                    let name_c = if let Some(c) = git_c {
+                        if active { theme::mix(c, theme::TEXT, 0.15) } else { theme::mix(c, theme::TEXT, 0.12 * h) }
+                    } else if active {
                         theme::TEXT
                     } else if style == TabStyle::Minimal {
                         theme::mix(theme::FAINT, theme::TEXT, h)
