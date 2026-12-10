@@ -48,6 +48,14 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 sha2 = "0.10"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Les onglets de données (tableaux, gros fichiers) : le moteur, le texte de droite à gauche
+# dans les cellules, les travaux parallèles, les expressions régulières à regard arrière des
+# couleurs du texte brut, les fenêtres de choix de fichier de leurs outils (déjà dans le module base de données).
+tenet-grid-engine = { path = "../tenet-grid-engine" }
+unicode-bidi = "0.3"
+rayon = "1.12"
+fancy-regex = "0.20"
+rfd = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -62,6 +70,5 @@ winresource = "0.1"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 sys-locale = "0.3"
-rfd = "0.15"
 arboard = "3"
 ttf-parser = "0.25"

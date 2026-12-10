@@ -169,26 +169,6 @@ pub fn adopt(child: &std::process::Child) {
     let _ = child;
 }
 
-/// Lance un programme détaché : il survit à Tenet (groupe de processus à lui sous Unix, sans
-/// console sous Windows), et son attente se fait à part (pas de zombie).
-pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
-}
-
 /// Le décalage de l'heure locale sur UTC, en secondes (heure d'été comprise).
 pub fn local_offset_secs() -> i64 {
     tenet_db::config::local_offset_secs()

@@ -118,6 +118,8 @@ impl Early {
             paths.extend(sess.files.iter().map(|f| f.path.clone()).filter(|p| Some(p) != sess.active.as_ref()));
         }
         paths.extend(open.map(Path::to_path_buf).filter(|o| !paths.contains(o)));
+        // Tableaux et gros fichiers : ouverts par le moteur des données, jamais lus en entier.
+        paths.retain(|p| crate::sheet::route(p, false).is_none());
         let docs = if paths.is_empty() { None } else { std::thread::Builder::new().name("tenet-session".into()).spawn(move || preload(&paths)).ok() };
         let indexer = Indexer::default();
         indexer.start(None, root, settings);
@@ -157,6 +159,9 @@ enum Tab {
     Log(Box<crate::logview::LogTab>),
     Merge(Box<crate::mergeview::MergeTab>),
     Folder(Box<crate::folderview::FolderTab>),
+    /// Un tableau, ou un fichier trop gros pour l'éditeur : lu par le moteur de la grille, sans
+    /// analyse (ni coloration, ni linter, ni serveur de langage, ni index, ni historique local).
+    Sheet(Box<crate::sheet::Sheet>),
 }
 
 /// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
@@ -414,6 +419,7 @@ impl Tab {
             Tab::Log(l) => l.title.clone(),
             Tab::Merge(m) => m.title.clone(),
             Tab::Folder(f) => f.title(),
+            Tab::Sheet(s) => s.title(),
         }
     }
 }
@@ -872,25 +878,24 @@ impl App {
         // Un fichier ouvert (Ctrl-P, recherche…) ramène au code.
         self.db_mode = false;
         let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
-        let existing = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_deref() == Some(&path)));
-        // Un tableur s'ouvre dans csvfab, à part : pas au rétablissement de la session, ni pour
-        // aller à une ligne précise (résultat de recherche), ni s'il est déjà en onglet.
-        if existing.is_none()
-            && at.is_none()
-            && !self.quiet_open
-            && !std::mem::take(&mut self.open_as_text)
-            && crate::spreadsheet::is_spreadsheet(&path)
-            && let Some(bin) = crate::spreadsheet::app(&self.settings.spreadsheet_app)
-        {
-            match crate::spreadsheet::launch(&bin, &path) {
-                Ok(()) => self.message = Some((tr!("{} ouvert dans {}", path.file_name().unwrap_or_default().to_string_lossy(), bin.file_name().unwrap_or_default().to_string_lossy()), false)),
-                Err(e) => self.message = Some((format!("{} : {e}", bin.display()), true)),
-            }
-            return;
-        }
-        self.open_as_text = false;
+        // Un tableau, ou un fichier au-delà de `sheet::BIG_FILE` : un onglet de données, lu par le
+        // moteur (jamais chargé en entier) et pas analysé. « Ouvrir comme texte » : l'éditeur,
+        // sauf pour un gros fichier (le texte brut du moteur, alors).
+        let as_text = std::mem::take(&mut self.open_as_text);
+        let route = crate::sheet::route(&path, as_text);
+        let canon = route.map(|_| std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+        let existing = self.tabs.iter().position(|t| match t {
+            Tab::Editor(e) => route.is_none() && e.doc.path.as_deref() == Some(&path),
+            Tab::Sheet(s) => route.is_some() && s.big_text == (route == Some(true)) && s.path() == canon.as_deref(),
+            _ => false,
+        });
         let index = match existing {
             Some(i) => i,
+            None if let Some(text) = route => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Sheet(Box::new(crate::sheet::Sheet::open(path.clone(), text, ctx))));
+                at
+            }
             None => match self.preloaded.remove(&path).map_or_else(|| crate::prof::time("Document::open", || Document::open(&path)), Ok) {
                 Ok(doc) => {
                     let text = doc.rope.to_string();
@@ -913,6 +918,11 @@ impl App {
             },
         };
         self.active = index;
+        if let Some(Tab::Sheet(s)) = self.tabs.get_mut(index)
+            && let Some((line, _)) = at
+        {
+            s.go_to_line(line);
+        }
         if let Some(Tab::Editor(t)) = self.tabs.get_mut(index) {
             t.view.focus();
             if let Some((line, col)) = at {
@@ -982,6 +992,16 @@ impl App {
     fn close(&mut self, ctx: &egui::Context, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        // Un onglet de données modifié s'enregistre d'abord (en fond) ; il se ferme ensuite.
+        if let Tab::Sheet(s) = &mut self.tabs[index] {
+            if !s.close(ctx) {
+                self.active = index;
+                return;
+            }
+            if let Some(p) = s.path() {
+                self.closed.push(p.to_path_buf());
+            }
         }
         if let Tab::Editor(t) = &self.tabs[index] {
             // Comme IntelliJ : un fichier modifié est enregistré, jamais perdu.
@@ -1407,11 +1427,13 @@ impl App {
                     scroll: t.view.scroll_y(),
                     folds: t.doc.folds.iter().map(|f| f.0).collect(),
                 }),
+                Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new() }),
                 _ => None,
             })
             .collect();
         let active = match self.tabs.get(self.active) {
             Some(Tab::Editor(t)) => t.doc.path.clone(),
+            Some(Tab::Sheet(s)) if !s.big_text => s.path().map(Path::to_path_buf),
             _ => None,
         };
         let mut expanded: Vec<PathBuf> = self.tree.expanded.iter().filter(|p| p.starts_with(&self.root) && **p != self.root).cloned().collect();
@@ -1460,8 +1482,9 @@ impl App {
             }
         }
         // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre. Au
-        // lancement, c'est déjà fait (voir `Early`).
-        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file()).collect();
+        // lancement, c'est déjà fait (voir `Early`). Les tableaux et les gros fichiers ne passent
+        // pas par l'éditeur : rien à lire d'avance.
+        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file() && crate::sheet::route(p, false).is_none()).collect();
         if !paths.is_empty() {
             let more = crate::prof::time("session : lecture et analyse", || preload(&paths));
             self.preloaded.extend(more);
@@ -1488,7 +1511,11 @@ impl App {
         }
         self.quiet_open = false;
         if let Some(a) = &sess.active
-            && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(a)))
+            && let Some(i) = self.tabs.iter().position(|t| match t {
+                Tab::Editor(e) => e.doc.path.as_ref() == Some(a),
+                Tab::Sheet(s) => s.path().is_some_and(|p| p == a.as_path() || std::fs::canonicalize(a).is_ok_and(|c| c == p)),
+                _ => false,
+            })
         {
             self.active = i;
         }
@@ -1770,6 +1797,7 @@ impl App {
             }
         }
         let mut run = Vec::new();
+        let sheet_mode = !self.term_focused && !self.db_mode && matches!(self.tabs.get(self.active), Some(Tab::Sheet(_)));
         ctx.input_mut(|i| {
             // Les plus précis d'abord : egui ignore Maj et Alt quand un raccourci ne les nomme
             // pas, et Ctrl-P répondrait aussi à Ctrl-Maj-P.
@@ -1779,11 +1807,17 @@ impl App {
             // Bases de données : le module base de données garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
             // commandes de la fenêtre restent à tenet.
             let db_mode = self.db_mode;
+            // Onglet de données : il garde ses touches (Ctrl-S, Ctrl-Z, Ctrl-F, Ctrl-G, F2, F3,
+            // Ctrl-D, Ctrl-E, Ctrl-B…) ; à tenet, celles de la fenêtre, des onglets et du projet.
+            let sheet_mode = sheet_mode;
             for e in entries {
                 if term_focused && e.cmd != Cmd::Terminal {
                     continue;
                 }
                 if db_mode && !matches!(e.cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::FindInProject) {
+                    continue;
+                }
+                if sheet_mode && !SHEET_KEEPS.contains(&e.cmd) {
                     continue;
                 }
                 if let Some((m, k)) = e.key
@@ -1810,8 +1844,9 @@ impl App {
                 }
             }
         });
-        // F3 / Maj-F3 : occurrence suivante / précédente de la recherche.
-        let (f3, sf3) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::SHIFT, Key::F3)));
+        // F3 / Maj-F3 : occurrence suivante / précédente de la recherche (celle de la grille
+        // dans un onglet de données).
+        let (f3, sf3) = if sheet_mode { (false, false) } else { ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::SHIFT, Key::F3))) };
         for cmd in run {
             self.run(ctx, cmd);
         }
@@ -1885,6 +1920,26 @@ impl App {
     }
 
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        // Les commandes que l'onglet de données reprend (menus, palette).
+        if let Some(Tab::Sheet(s)) = self.tabs.get_mut(self.active) {
+            use crate::sheet::app::Command as S;
+            let c = match cmd {
+                Cmd::Save => Some(S::Save),
+                Cmd::SaveAs => Some(S::SaveAs),
+                Cmd::Undo => Some(S::Undo),
+                Cmd::Redo => Some(S::Redo),
+                Cmd::Find | Cmd::Replace => Some(S::Find),
+                Cmd::GotoLine => Some(S::GoTo),
+                _ => None,
+            };
+            if let Some(c) = c {
+                s.command(c, ctx);
+                if cmd == Cmd::Save {
+                    self.save_all(ctx);
+                }
+                return;
+            }
+        }
         if self.run_edit(ctx, cmd) {
             return;
         }
@@ -4659,17 +4714,13 @@ impl App {
                     self.save_session();
                 }
             }
-            let sheet = !is_dir && crate::spreadsheet::is_spreadsheet(&path);
+            let sheet = !is_dir && crate::sheet::is_table(&path);
             let deployable = !is_dir && self.deploys.of_project(&self.root).iter().any(|d| d.covers(&path));
             if !is_dir {
                 let mut pick = None;
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
                     widgets::width(ui, 300.0);
-                    if sheet && crate::spreadsheet::app(&self.settings.spreadsheet_app).is_some() && widgets::Item::new(t("Ouvrir dans csvfab")).icon(Some(Icon::FileText)).show(ui).clicked() {
-                        pick = Some(false);
-                        ui.close();
-                    }
                     if sheet && widgets::Item::new(t("Ouvrir comme texte")).icon(Some(Icon::File)).show(ui).clicked() {
                         pick = Some(true);
                         ui.close();
@@ -4723,7 +4774,11 @@ impl App {
                 ui.add_space(6.0);
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let active = i == self.active;
-                    let dirty = matches!(tab, Tab::Editor(t) if t.doc.is_dirty());
+                    let dirty = match tab {
+                        Tab::Editor(t) => t.doc.is_dirty(),
+                        Tab::Sheet(s) => s.dirty(),
+                        _ => false,
+                    };
                     // Nombre d'erreurs et d'avertissements (pour la bulle de l'onglet).
                     let (n_err, n_warn) = match tab {
                         Tab::Editor(t) => {
@@ -4736,7 +4791,7 @@ impl App {
                     let _ = n_warn;
                     let title = tab.title();
                     let icon = match tab {
-                        Tab::Editor(_) => icons::file_icon(&title),
+                        Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
                         Tab::Search(_) => Icon::IjFind,
                         Tab::Diff(_) => Icon::IjVcsDiff,
                         Tab::History(_) => Icon::History,
@@ -4810,6 +4865,7 @@ impl App {
                         Tab::History(h) => h.path.display().to_string(),
                         Tab::Merge(m) => m.path.display().to_string(),
                         Tab::Folder(f) => f.tooltip(),
+                        Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                     });
                 }
@@ -5960,7 +6016,7 @@ impl App {
                 for (i, t) in self.tabs.iter().enumerate() {
                     let title = t.title();
                     let icon = match t {
-                        Tab::Editor(_) => icons::file_icon(&title),
+                        Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
                         Tab::Search(_) => Icon::IjFind,
                         Tab::Diff(_) => Icon::IjVcsDiff,
                         Tab::History(_) => Icon::History,
@@ -6364,6 +6420,38 @@ fn open_hunk(t: &EditorTab, i: usize, at: egui::Pos2) -> Option<crate::hunkview:
 }
 
 static TEST_HUNK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Les raccourcis de tenet qui restent les siens sur un onglet de données : la fenêtre, les
+/// onglets, le projet, git. Les autres touches vont à la grille.
+const SHEET_KEEPS: &[Cmd] = &[
+    Cmd::NewFile,
+    Cmd::OpenFile,
+    Cmd::OpenProject,
+    Cmd::CloseTab,
+    Cmd::ReopenTab,
+    Cmd::Quit,
+    Cmd::CopyPath,
+    Cmd::FindInProject,
+    Cmd::ReplaceInProject,
+    Cmd::ToggleTree,
+    Cmd::ToggleProblems,
+    Cmd::Palette,
+    Cmd::GotoFile,
+    Cmd::GotoSymbol,
+    Cmd::NavBack,
+    Cmd::NavForward,
+    Cmd::NextTab,
+    Cmd::PrevTab,
+    Cmd::Terminal,
+    Cmd::ShowChanges,
+    Cmd::GitCommit,
+    Cmd::GitPush,
+    Cmd::GitPull,
+    Cmd::GitLog,
+    Cmd::GitOperations,
+    Cmd::Databases,
+    Cmd::Settings,
+];
 
 /// Remet un bloc tel qu'il est dans HEAD (une seule étape d'annulation).
 fn revert_hunk(doc: &mut Document, change: &tenet_core::diff::LineChange, old: &[String]) {
@@ -6839,6 +6927,7 @@ impl eframe::App for App {
                 Some(Tab::Log(l)) => l.show(ui),
                 Some(Tab::Merge(m)) => m.show(ui, &metrics),
                 Some(Tab::Folder(f)) => f.show(ui),
+                Some(Tab::Sheet(s)) => s.show(ui),
                 Some(Tab::History(h)) => {
                     // L'entrée « actuelle » suit le tampon de l'éditeur.
                     let path = h.path.clone();
@@ -6920,6 +7009,22 @@ impl eframe::App for App {
                         t.git_changes.0 = u64::MAX;
                     }
                 }
+            }
+        }
+        // Onglet de données : un fichier à ouvrir (le CSV d'un export…), ou la fermeture
+        // demandée, une fois ses modifications enregistrées.
+        let sheet = match self.tabs.get_mut(self.active) {
+            Some(Tab::Sheet(s)) => Some((std::mem::take(&mut s.requests), s.closable())),
+            _ => None,
+        };
+        if let Some((requests, close)) = sheet {
+            for r in requests {
+                match r {
+                    crate::sheet::app::Request::Open(p) => self.open(&ctx, &p, None),
+                }
+            }
+            if close && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Sheet(s) if !s.dirty() && !s.saving())).filter(|&i| i == self.active) {
+                self.close(&ctx, i);
             }
         }
         // Comparaison de dossiers : une paire de fichiers à comparer, ou un fichier à ouvrir.
@@ -7128,6 +7233,9 @@ impl eframe::App for App {
                 let button = if k == 'r' { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
                 raw.events.push(egui::Event::PointerButton { pos: p, button, pressed: false, modifiers: Default::default() });
             }
+            // Un compositeur sans clavier (sway sans écran) ne donne jamais le focus à la
+            // fenêtre : sans lui, aucun widget n'a le clavier (`Response::has_focus`).
+            raw.focused = true;
             let i = STEP.load(Ordering::Relaxed);
             if i < steps.len() && time > 2.0 + 0.7 * i as f64 {
                 STEP.store(i + 1, Ordering::Relaxed);
@@ -7184,6 +7292,9 @@ impl eframe::App for App {
         }
         // Comme IntelliJ : rien n'est perdu en quittant, les fichiers modifiés sont enregistrés.
         for tab in &mut self.tabs {
+            if let Tab::Sheet(s) = tab {
+                s.save_on_exit();
+            }
             if let Tab::Editor(t) = tab
                 && t.doc.is_dirty()
                 && t.doc.path.is_some()

@@ -75,9 +75,6 @@ pub struct Settings {
     /// fichier dont le nom contient « instruct » dans ~/.local/share/tenet/models, sinon le
     /// modèle de l'autocomplétion (plus sommaire).
     pub commit_model: String,
-    /// Tableurs (.csv, .tsv, .xlsx…) : programme qui les ouvre, dans sa propre fenêtre
-    /// (« csvfab » : cherché dans le PATH puis à côté de tenet). Vide : ouverts comme texte.
-    pub spreadsheet_app: String,
     /// Met en valeur la méthode où se trouve le curseur.
     pub highlight_current_method: bool,
     /// Fond de la méthode mise en valeur : « glass » (carte vitrée), « raised » (carte pleine un rien plus claire), « dark », « tint », « none ».
@@ -132,7 +129,6 @@ impl Default for Settings {
             ai_server: String::new(),
             ai_model: String::new(),
             commit_model: String::new(),
-            spreadsheet_app: "csvfab".into(),
             ai_max_lines: 15,
             ai_delay_ms: 150,
             highlight_current_method: true,
