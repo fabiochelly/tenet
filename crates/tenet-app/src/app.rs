@@ -798,6 +798,10 @@ pub struct App {
     commit_msg: String,
     /// Message de commit en cours de rédaction par le modèle local.
     commit_gen: Option<crate::commitgen::CommitGen>,
+    /// Le modèle qui rédige les messages de commit, chargé tant que le panneau des
+    /// modifications est ouvert (et `false` après un échec de lancement : pas de nouvel essai).
+    commit_warm: Option<crate::commitgen::Warm>,
+    commit_warm_failed: bool,
     commit_amend: bool,
     /// Hauteur de la zone de validation (message, boutons), réglable à la poignée.
     commit_box_h: f32,
@@ -912,6 +916,8 @@ impl App {
             changes_collapsed: HashSet::new(),
             git_job: None,
             commit_msg: String::new(),
+            commit_warm: None,
+            commit_warm_failed: false,
             commit_gen: None,
             commit_amend: false,
             tab_style_preview: None,
@@ -4228,6 +4234,19 @@ impl App {
         resp
     }
 
+    /// Le modèle des messages de commit suit le panneau des modifications : chargé à son
+    /// ouverture, arrêté à sa fermeture.
+    fn keep_commit_model(&mut self) {
+        let open = self.show_tree && self.side_view == SideView::Changes && !self.db_mode;
+        if !open {
+            self.commit_warm = None;
+            self.commit_warm_failed = false;
+        } else if self.commit_warm.is_none() && !self.commit_warm_failed {
+            self.commit_warm = crate::commitgen::Warm::start(&self.settings.commit_model);
+            self.commit_warm_failed = self.commit_warm.is_none();
+        }
+    }
+
     fn changes_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let status = self.git_status.lock().unwrap().clone();
         let (ahead, behind) = status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
@@ -4402,7 +4421,7 @@ impl App {
                             icons::paint(pt, Icon::Sparkle, Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(14.0, 14.0)), if can { theme::ACCENT_TEXT } else { theme::FAINT });
                             pt.galley(pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g, if can { theme::TEXT } else { theme::FAINT });
                             if resp.on_hover_text(t("Le modèle local résume les fichiers cochés, dans le style des derniers commits")).clicked() {
-                                self.commit_gen = Some(crate::commitgen::start(ctx, &status.top, chosen_codes.clone(), &self.settings.commit_model, &self.settings.ai_server, &self.settings.ai_model));
+                                self.commit_gen = Some(crate::commitgen::start(ctx, &status.top, chosen_codes.clone(), &self.settings.commit_model, &self.settings.ai_server, &self.settings.ai_model, self.commit_warm.as_ref().map(|w| w.addr)));
                             }
                         }
                     }
@@ -7397,6 +7416,7 @@ impl eframe::App for App {
         }
         crate::prof::mark(&mut prof, "zone centrale");
         self.poll_git_job(&ctx);
+        self.keep_commit_model();
         self.sync_disk();
         crate::prof::mark(&mut prof, "git+disque");
         self.poll_lsp(&ctx);
@@ -7758,10 +7778,21 @@ fn clean_proposal(doc: &Document, pos: usize, text: &str) -> String {
     let base = indent(&cur);
     let rest: String = cur.chars().skip(pos - doc.line_start(line)).collect();
     let next = (line + 1..(line + 40).min(doc.len_lines())).map(|l| doc.line_text(l).trim_end().to_string()).find(|l| !l.trim().is_empty());
+    // Les lignes qui suivent déjà (30) : une proposition qui en recopie une s'arrête là (le
+    // modèle reproposait le PHPDoc tout juste créé sous le curseur, en boucle).
+    let telling = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).count() >= 3;
+    let following: std::collections::HashSet<String> = (line + 1..(line + 31).min(doc.len_lines())).map(|l| doc.line_text(l).trim().to_string()).filter(|l| telling(l)).collect();
+    let before: String = cur.chars().take(pos - doc.line_start(line)).collect();
     let mut out: Vec<&str> = Vec::new();
     for (k, l) in text.split('\n').enumerate() {
+        if k == 0 {
+            let whole = format!("{before}{l}");
+            if telling(l) && following.contains(whole.trim()) {
+                return String::new();
+            }
+        }
         if k > 0 {
-            if next.as_deref() == Some(l.trim_end()) {
+            if next.as_deref() == Some(l.trim_end()) || (telling(l) && following.contains(l.trim())) {
                 break;
             }
             if !l.trim().is_empty() && indent(l) < base {
@@ -7803,6 +7834,12 @@ mod ai_tests {
             d.set_cursor(10, false);
             d
         }));
+        // Ne repropose pas un PHPDoc déjà écrit sous le curseur.
+        let src = "<?php\n/**\n * \n *\n * @param mixed $zip\n * @return int\n */\nfunction f($zip) {}\n";
+        let doc = Document::new(src, Language::Php);
+        let pos = src.find(" * \n").unwrap() + 3;
+        assert_eq!(clean_proposal(&doc, pos, "@param mixed $zip\n * @return int\n */"), "");
+        assert_eq!(clean_proposal(&doc, pos, "Calcule le niveau de revenu.\n *\n * @param mixed $zip"), "Calcule le niveau de revenu.");
     }
 }
 
