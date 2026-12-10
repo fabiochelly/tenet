@@ -228,7 +228,7 @@ pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: Strin
 
 // ---------------------------------------------------------------- consignes
 
-fn answer_language() -> &'static str {
+pub fn answer_language() -> &'static str {
     match lang() {
         Lang::Fr => "Réponds en français.",
         Lang::En => "Answer in English.",
