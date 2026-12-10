@@ -7628,8 +7628,21 @@ impl eframe::App for App {
                             // Recalcul à chaque modification, espacé sur les gros fichiers.
                             let big = t.doc.len_lines() > 4000;
                             if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
-                                let lines: Vec<String> = t.doc.rope.lines().map(|l| l.to_string().trim_end_matches('\n').to_string()).collect();
-                                t.git_changes = (t.doc.version(), tenet_core::diff::line_changes(&base, &lines), Some(Instant::now()));
+                                // Les lignes empruntées au texte (une copie seulement pour celles à cheval
+                                // sur deux morceaux de la corde).
+                                let changes = crate::prof::time("gouttière git : différences", || {
+                                    let lines: Vec<std::borrow::Cow<str>> = t
+                                        .doc
+                                        .rope
+                                        .lines()
+                                        .map(|l| match l.as_str() {
+                                            Some(s) => std::borrow::Cow::Borrowed(s.trim_end_matches('\n')),
+                                            None => std::borrow::Cow::Owned(l.to_string().trim_end_matches('\n').to_string()),
+                                        })
+                                        .collect();
+                                    tenet_core::diff::line_changes(&base, &lines)
+                                });
+                                t.git_changes = (t.doc.version(), changes, Some(Instant::now()));
                             } else {
                                 ctx.request_repaint_after(Duration::from_millis(260));
                             }
