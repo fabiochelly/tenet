@@ -8002,6 +8002,7 @@ fn dedupe_db_row(list: &mut Vec<Diagnostic>) {
 enum TabStyle {
     Pill,
     Underline,
+    Neon,
     Chrome,
     Segmented,
     Glass,
@@ -8012,6 +8013,7 @@ impl TabStyle {
     fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "underline" => Self::Underline,
+            "neon" => Self::Neon,
             "chrome" => Self::Chrome,
             "segmented" => Self::Segmented,
             "glass" => Self::Glass,
@@ -8039,6 +8041,19 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 widgets::gradient_rule(pt, line, theme::ACCENT, PINK);
             } else if h > 0.0 {
                 pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.6 * h));
+            }
+        }
+        TabStyle::Neon => {
+            // Aucun fond : une ligne néon bleue sous l'onglet actif, avec son halo.
+            if active {
+                let (x0, x1, y) = (r.min.x + 6.0, r.max.x - 6.0, bar.bottom() - 1.5);
+                for (w, a) in [(9.0, 0.06), (5.0, 0.14), (3.0, 0.3)] {
+                    pt.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(w, theme::NEON.gamma_multiply(a)));
+                }
+                pt.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, theme::NEON));
+            } else if h > 0.0 {
+                let y = bar.bottom() - 1.5;
+                pt.line_segment([pos2(r.min.x + 6.0, y), pos2(r.max.x - 6.0, y)], Stroke::new(2.0, theme::NEON.gamma_multiply(0.25 * h)));
             }
         }
         TabStyle::Chrome => {
