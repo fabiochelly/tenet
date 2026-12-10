@@ -1,8 +1,7 @@
 //! Les commandes de tenet : une seule table, d'où viennent les menus, la palette (Ctrl-P) et
-//! les raccourcis de l'application. Les raccourcis d'édition (Ctrl-Maj-D, F4…) sont traités par
-//! l'éditeur lui-même ; la table ne fait que les afficher.
-
-use egui::{Key, Modifiers};
+//! les raccourcis. Chaque commande a un id stable (keymap.json) et ses raccourcis par défaut ;
+//! `keymap` y applique les personnalisations. Les raccourcis d'édition (F4, Ctrl-Z…) sont
+//! traités par l'éditeur lui-même (`Scope::Editor`), les autres par l'application.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
@@ -29,6 +28,8 @@ pub enum Cmd {
     ToggleComment,
     Find,
     Replace,
+    FindNext,
+    FindPrev,
     FindInProject,
     ReplaceInProject,
     // Sélection
@@ -36,6 +37,7 @@ pub enum Cmd {
     AllOccurrences,
     CursorAbove,
     CursorBelow,
+    ColumnMode,
     MoveLineUp,
     MoveLineDown,
     Indent,
@@ -44,6 +46,7 @@ pub enum Cmd {
     ToggleTree,
     ToggleProblems,
     ToggleSeparators,
+    SoftWrap,
     MarkdownPreview,
     ZoomIn,
     ZoomOut,
@@ -139,167 +142,204 @@ pub enum Cmd {
     DeployCompare,
     DeployMenu,
     Settings,
+    Keymap,
     PhpstanBootstrap,
     HttpRun,
+    // Tests
+    RunTestsFile,
+    RerunTests,
+    RerunFailedTests,
+    ToggleTests,
     // Aide
     About,
 }
 
-/// (commande, libellé, raccourci affiché, raccourci traité par l'application)
-pub struct Entry {
-    pub cmd: Cmd,
-    /// Libellé français ; `label()` le donne dans la langue de l'interface.
-    pub fr: &'static str,
-    pub shortcut: &'static str,
-    pub key: Option<(Modifiers, Key)>,
+/// Qui traite le raccourci d'une commande.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// L'application, partout (sauf terminal, bases de données, onglet de données : voir
+    /// `App::shortcuts`).
+    App,
+    /// L'éditeur de code, quand il a le clavier.
+    Editor,
+    /// Fixé (presse-papiers, Tab, molette) : affiché, pas personnalisable.
+    Fixed,
 }
 
-const C: Modifiers = Modifiers::COMMAND;
-const CS: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
-const CA: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
-const CAS: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers::COMMAND };
-const S: Modifiers = Modifiers::SHIFT;
-const A: Modifiers = Modifiers::ALT;
-const N: Modifiers = Modifiers::NONE;
+/// Une commande : son id stable (keymap.json), son libellé, ses raccourcis par défaut.
+pub struct Entry {
+    pub cmd: Cmd,
+    /// L'id de la commande dans keymap.json (snake_case, ne change pas).
+    pub id: &'static str,
+    /// Libellé français ; `label()` le donne dans la langue de l'interface.
+    pub fr: &'static str,
+    /// Raccourcis par défaut, séparés par « · » (« F4 · Alt-J ») ; les gestes de souris
+    /// (« Ctrl-clic », « Ctrl-molette ») sont seulement affichés.
+    pub default_keys: &'static str,
+    pub scope: Scope,
+}
 
-const fn e(cmd: Cmd, label: &'static str, shortcut: &'static str, key: Option<(Modifiers, Key)>) -> Entry {
-    Entry { cmd, fr: label, shortcut, key }
+use Scope::{App, Editor, Fixed};
+
+const fn e(cmd: Cmd, id: &'static str, label: &'static str, default_keys: &'static str, scope: Scope) -> Entry {
+    Entry { cmd, id, fr: label, default_keys, scope }
 }
 
 impl Entry {
     pub fn label(&self) -> &'static str {
         crate::i18n::t(self.fr)
     }
+
+    /// Les raccourcis en vigueur (keymap.json appliqué), en français : `i18n::shortcut` les
+    /// traduit à l'affichage.
+    pub fn keys(&self) -> &'static str {
+        crate::keymap::shortcut(self.cmd)
+    }
+}
+
+/// « Libellé (Ctrl-Maj-K) » avec le raccourci en vigueur, ou le libellé seul.
+pub fn with_keys(label: &str, cmd: Cmd) -> String {
+    let k = entry(cmd).keys();
+    if k.is_empty() { label.to_string() } else { format!("{label} ({})", crate::i18n::shortcut(k)) }
 }
 
 pub const ENTRIES: &[Entry] = &[
-    e(Cmd::NewFile, "Nouveau fichier", "Ctrl-Alt-N", Some((CA, Key::N))),
-    e(Cmd::OpenFile, "Ouvrir un fichier…", "Ctrl-O", Some((C, Key::O))),
-    e(Cmd::OpenProject, "Ouvrir un projet…", "Ctrl-Maj-O", Some((CS, Key::O))),
-    e(Cmd::Save, "Enregistrer", "Ctrl-S", Some((C, Key::S))),
-    e(Cmd::SaveAs, "Enregistrer sous…", "Ctrl-Maj-S", Some((CS, Key::S))),
-    e(Cmd::SaveAll, "Tout enregistrer", "", None),
-    e(Cmd::CloseTab, "Fermer l'onglet", "Ctrl-F4", Some((C, Key::F4))),
-    e(Cmd::ReopenTab, "Rouvrir l'onglet fermé", "Ctrl-Maj-T", Some((CS, Key::T))),
-    e(Cmd::Quit, "Quitter", "", None),
-    e(Cmd::Undo, "Annuler", "Ctrl-Z", None),
-    e(Cmd::Redo, "Rétablir", "Ctrl-Maj-Z", None),
-    e(Cmd::Cut, "Couper", "Ctrl-X", None),
-    e(Cmd::Copy, "Copier", "Ctrl-C", None),
-    e(Cmd::Paste, "Coller", "Ctrl-V", None),
-    e(Cmd::CopyPath, "Copier le chemin du fichier", "Ctrl-Maj-C", Some((CS, Key::C))),
-    e(Cmd::SelectAll, "Tout sélectionner", "Ctrl-A", None),
-    e(Cmd::ExpandSelection, "Étendre la sélection", "Ctrl-W", Some((C, Key::W))),
-    e(Cmd::ShrinkSelection, "Réduire la sélection", "Ctrl-Maj-W", Some((CS, Key::W))),
-    e(Cmd::JoinLines, "Joindre les lignes", "Ctrl-Maj-J", Some((CS, Key::J))),
-    e(Cmd::ToggleCase, "Majuscules / minuscules", "Ctrl-Maj-U", Some((CS, Key::U))),
-    e(Cmd::Duplicate, "Dupliquer la ligne ou la sélection", "Ctrl-Maj-D", Some((CS, Key::D))),
-    e(Cmd::DeleteLine, "Supprimer la ligne", "Ctrl-Y", None),
-    e(Cmd::ToggleComment, "Commenter / décommenter", "Ctrl-/", None),
-    e(Cmd::Find, "Rechercher…", "Ctrl-F", Some((C, Key::F))),
-    e(Cmd::Replace, "Remplacer…", "Ctrl-R", Some((C, Key::R))),
-    e(Cmd::FindInProject, "Rechercher dans le projet…", "Ctrl-Maj-F", Some((CS, Key::F))),
-    e(Cmd::ReplaceInProject, "Remplacer dans le projet…", "Ctrl-Maj-R", Some((CS, Key::R))),
-    e(Cmd::NextOccurrence, "Ajouter l'occurrence suivante", "F4 · Alt-J", None),
-    e(Cmd::AllOccurrences, "Sélectionner toutes les occurrences", "Ctrl-J · Maj-F4", None),
-    e(Cmd::CursorAbove, "Ajouter un curseur au-dessus", "Alt-↑", None),
-    e(Cmd::CursorBelow, "Ajouter un curseur au-dessous", "Alt-↓", None),
-    e(Cmd::MoveLineUp, "Monter la ligne", "Ctrl-Maj-↑", None),
-    e(Cmd::MoveLineDown, "Descendre la ligne", "Ctrl-Maj-↓", None),
-    e(Cmd::Indent, "Indenter", "Tab", None),
-    e(Cmd::Outdent, "Désindenter", "Maj-Tab", None),
-    e(Cmd::ToggleTree, "Explorateur", "Alt-1", Some((A, Key::Num1))),
-    e(Cmd::ToggleProblems, "Problèmes", "Alt-6", Some((A, Key::Num6))),
-    e(Cmd::ToggleSeparators, "Séparateurs de méthodes", "", None),
-    e(Cmd::MarkdownPreview, "Aperçu Markdown", "Ctrl-Maj-V", Some((CS, Key::V))),
-    e(Cmd::ZoomIn, "Agrandir le code", "Ctrl-molette", None),
-    e(Cmd::ZoomOut, "Réduire le code", "Ctrl-molette", None),
-    e(Cmd::ZoomReset, "Taille du code par défaut", "", None),
-    e(Cmd::Palette, "Palette de commandes…", "Ctrl-P", Some((C, Key::P))),
-    e(Cmd::GotoFile, "Fichier…", "Ctrl-Maj-N", Some((CS, Key::N))),
-    e(Cmd::GotoSymbol, "Symbole du projet…", "Ctrl-N", Some((C, Key::N))),
-    e(Cmd::GotoMember, "Méthode du fichier…", "Ctrl-G", Some((C, Key::G))),
-    e(Cmd::GotoLine, "Ligne…", "Ctrl-Maj-G", Some((CS, Key::G))),
-    e(Cmd::GotoDeclaration, "Déclaration", "Ctrl-B · Ctrl-clic", Some((C, Key::B))),
-    e(Cmd::GotoImplementation, "Implémentation(s)", "Ctrl-Alt-B", Some((CA, Key::B))),
-    e(Cmd::GotoSuper, "Méthode parente", "Ctrl-Alt-U", Some((CA, Key::U))),
-    e(Cmd::GotoTypeDeclaration, "Déclaration du type", "Ctrl-Maj-B", Some((CS, Key::B))),
-    e(Cmd::TypeHierarchy, "Hiérarchie des types", "Ctrl-H", Some((C, Key::H))),
-    e(Cmd::CallHierarchy, "Hiérarchie des appels", "Ctrl-Alt-H", Some((CA, Key::H))),
-    e(Cmd::PrevMember, "Méthode précédente", "Ctrl-↑", None),
-    e(Cmd::NextMember, "Méthode suivante", "Ctrl-↓", None),
-    e(Cmd::NextProblem, "Problème suivant", "F2", Some((N, Key::F2))),
-    e(Cmd::PrevProblem, "Problème précédent", "Maj-F2", Some((S, Key::F2))),
-    e(Cmd::ShowIntentions, "Actions contextuelles…", "Alt-Entrée", Some((A, Key::Enter))),
-    e(Cmd::AiExplain, "IA : expliquer ce code", "", None),
-    e(Cmd::AiFixSelection, "IA : corriger la sélection", "", None),
-    e(Cmd::AiSecurity, "IA : chercher des failles de sécurité", "", None),
-    e(Cmd::StringManipulation, "Manipulation de texte…", "Alt-M", Some((A, Key::M))),
-    e(Cmd::ToggleNameStyle, "Changer de style de nommage", "Alt-Maj-M", Some((Modifiers { shift: true, ..Modifiers::ALT }, Key::M))),
-    e(Cmd::ToggleBookmark, "Signet", "F11", Some((N, Key::F11))),
-    e(Cmd::ShowBookmarks, "Signets…", "Maj-F11", Some((S, Key::F11))),
-    e(Cmd::ToggleBlame, "Annoter avec git blame", "", None),
-    e(Cmd::LocalHistory, "Historique local du fichier…", "Ctrl-L", Some((C, Key::L))),
-    e(Cmd::Terminal, "Terminal", "Alt-F12", Some((A, Key::F12))),
-    e(Cmd::ClaudeCode, "Claude Code dans le terminal", "", None),
-    e(Cmd::ExternalTerminal, "Ouvrir un terminal externe", "", None),
-    e(Cmd::Reformat, "Reformater le code", "Ctrl-Alt-L", Some((CA, Key::L))),
-    e(Cmd::FindUsages, "Rechercher les usages", "Alt-F7", Some((A, Key::F7))),
-    e(Cmd::Rename, "Renommer…", "Maj-F6", Some((S, Key::F6))),
-    e(Cmd::ExtractVariable, "Extraire une variable…", "Ctrl-Alt-V", Some((CA, Key::V))),
-    e(Cmd::ExtractConstant, "Extraire une constante…", "Ctrl-Alt-C", Some((CA, Key::C))),
-    e(Cmd::ExtractMethod, "Extraire une méthode…", "Ctrl-Alt-M", Some((CA, Key::M))),
-    e(Cmd::InlineVariable, "Intégrer la variable", "Ctrl-Alt-Maj-N", Some((CAS, Key::N))),
-    e(Cmd::ChangeSignature, "Changer la signature…", "Ctrl-F6", Some((C, Key::F6))),
-    e(Cmd::MoveClass, "Déplacer la classe dans son fichier…", "F6", Some((N, Key::F6))),
-    e(Cmd::Generate, "Générer…", "Alt-Inser", Some((A, Key::Insert))),
-    e(Cmd::OptimizeImports, "Optimiser les imports", "Ctrl-Alt-O", Some((CA, Key::O))),
-    e(Cmd::SurroundWith, "Entourer de…", "Ctrl-Alt-T", Some((CA, Key::T))),
-    e(Cmd::InsertTemplate, "Insérer un modèle…", "Ctrl-Alt-J", Some((CA, Key::J))),
-    e(Cmd::EditTemplates, "Modèles de code…", "", None),
-    e(Cmd::ImportClass, "Importer la classe…", "", None),
-    e(Cmd::RecentFiles, "Fichiers récents…", "Ctrl-E", Some((C, Key::E))),
-    e(Cmd::NavBack, "Retour", "Alt-← · Ctrl-Alt-←", Some((CA, Key::ArrowLeft))),
-    e(Cmd::NavForward, "Avancer", "Alt-→ · Ctrl-Alt-→", Some((CA, Key::ArrowRight))),
-    e(Cmd::NextTab, "Onglet suivant", "Ctrl-Tab", Some((C, Key::Tab))),
-    e(Cmd::PrevTab, "Onglet précédent", "Ctrl-Maj-Tab", Some((CS, Key::Tab))),
-    e(Cmd::Complete, "Compléter", "Ctrl-Espace", None),
-    e(Cmd::QuickDoc, "Documentation rapide", "Ctrl-Q", Some((C, Key::Q))),
-    e(Cmd::ParameterInfo, "Infos sur les paramètres", "Ctrl-Maj-P", Some((CS, Key::P))),
-    e(Cmd::Fold, "Replier le bloc", "Ctrl-moins", None),
-    e(Cmd::Unfold, "Déplier le bloc", "Ctrl-plus", None),
-    e(Cmd::FoldAll, "Replier toutes les méthodes", "Ctrl-Maj-moins", None),
-    e(Cmd::UnfoldAll, "Tout déplier", "Ctrl-Maj-plus", None),
-    e(Cmd::Analyze, "Analyser le fichier (PHPStan, ruff, basedpyright)", "F9", Some((N, Key::F9))),
-    e(Cmd::DiffHead, "Comparer avec la version git (HEAD)", "Ctrl-Alt-D", Some((CA, Key::D))),
-    e(Cmd::ShowChanges, "Fichiers modifiés (git)", "Alt-0", Some((A, Key::Num0))),
-    e(Cmd::CompareWith, "Comparer avec un fichier…", "", None),
-    e(Cmd::CompareFolders, "Comparer deux dossiers…", "", None),
-    e(Cmd::GitCommit, "Valider (commit)…", "Ctrl-K", Some((C, Key::K))),
-    e(Cmd::GitPush, "Pousser (push)", "Ctrl-Maj-K", Some((CS, Key::K))),
-    e(Cmd::GitPull, "Mettre à jour le projet (pull)", "Ctrl-T", Some((C, Key::T))),
-    e(Cmd::GitLog, "Journal git", "Alt-9", Some((A, Key::Num9))),
-    e(Cmd::FileHistory, "Historique git du fichier", "", None),
-    e(Cmd::GitOperations, "Branches et opérations git…", "Alt-`", Some((A, Key::Backtick))),
-    e(Cmd::ShowStructure, "Structure du fichier", "Alt-7", Some((A, Key::Num7))),
-    e(Cmd::ShowTodo, "TODO et FIXME du projet", "", None),
-    e(Cmd::RecentLocations, "Emplacements récents", "Ctrl-Maj-E", Some((CS, Key::E))),
-    e(Cmd::Reindex, "Réindexer le projet", "", None),
-    e(Cmd::InstallServers, "Installer les serveurs de langage (LSP)", "", None),
-    e(Cmd::Tools, "Outils externes (télécharger ruff, llama-server…)", "", None),
-    e(Cmd::Databases, "Bases de données", "Alt-8", Some((A, Key::Num8))),
-    e(Cmd::DeployMenu, "Menu de déploiement (puis Ctrl-U envoyer, Ctrl-D comparer)", "Ctrl-D", Some((C, Key::D))),
-    e(Cmd::Deployments, "Déploiements…", "", None),
-    e(Cmd::DeployUploadChanged, "Envoyer les fichiers non commités", "", None),
-    e(Cmd::DeployUploadFile, "Envoyer le fichier sur le serveur", "Ctrl-Alt-Maj-X", Some((Modifiers { shift: true, ..CA }, Key::X))),
-    e(Cmd::DeployDownloadFile, "Récupérer le fichier du serveur", "", None),
-    e(Cmd::DeployCompare, "Comparer avec la version du serveur", "", None),
-    e(Cmd::SqlDatabase, "Base SQL du projet (validation des requêtes)…", "", None),
-    e(Cmd::Settings, "Réglages (settings.json)", "F1", Some((Modifiers::NONE, Key::F1))),
-    e(Cmd::PhpstanBootstrap, "Constantes déclarées pour PHPStan", "", None),
+    e(Cmd::NewFile, "new_file", "Nouveau fichier", "Ctrl-Alt-N", App),
+    e(Cmd::OpenFile, "open_file", "Ouvrir un fichier…", "Ctrl-O", App),
+    e(Cmd::OpenProject, "open_project", "Ouvrir un projet…", "Ctrl-Maj-O", App),
+    e(Cmd::Save, "save", "Enregistrer", "Ctrl-S", App),
+    e(Cmd::SaveAs, "save_as", "Enregistrer sous…", "Ctrl-Maj-S", App),
+    e(Cmd::SaveAll, "save_all", "Tout enregistrer", "", App),
+    e(Cmd::CloseTab, "close_tab", "Fermer l'onglet", "Ctrl-F4", App),
+    e(Cmd::ReopenTab, "reopen_tab", "Rouvrir l'onglet fermé", "Ctrl-Maj-T", App),
+    e(Cmd::Quit, "quit", "Quitter", "", App),
+    e(Cmd::Undo, "undo", "Annuler", "Ctrl-Z", Editor),
+    e(Cmd::Redo, "redo", "Rétablir", "Ctrl-Maj-Z", Editor),
+    e(Cmd::Cut, "cut", "Couper", "Ctrl-X", Fixed),
+    e(Cmd::Copy, "copy", "Copier", "Ctrl-C", Fixed),
+    e(Cmd::Paste, "paste", "Coller", "Ctrl-V", Fixed),
+    e(Cmd::CopyPath, "copy_path", "Copier le chemin du fichier", "Ctrl-Maj-C", App),
+    e(Cmd::SelectAll, "select_all", "Tout sélectionner", "Ctrl-A", Editor),
+    e(Cmd::ExpandSelection, "expand_selection", "Étendre la sélection", "Ctrl-W", App),
+    e(Cmd::ShrinkSelection, "shrink_selection", "Réduire la sélection", "Ctrl-Maj-W", App),
+    e(Cmd::JoinLines, "join_lines", "Joindre les lignes", "Ctrl-Maj-J", App),
+    e(Cmd::ToggleCase, "toggle_case", "Majuscules / minuscules", "Ctrl-Maj-U", App),
+    e(Cmd::Duplicate, "duplicate_line", "Dupliquer la ligne ou la sélection", "Ctrl-Maj-D", App),
+    e(Cmd::DeleteLine, "delete_line", "Supprimer la ligne", "Ctrl-Y", Editor),
+    e(Cmd::ToggleComment, "toggle_comment", "Commenter / décommenter", "Ctrl-/ · Ctrl-:", Editor),
+    e(Cmd::Find, "find", "Rechercher…", "Ctrl-F", App),
+    e(Cmd::Replace, "replace", "Remplacer…", "Ctrl-R", App),
+    e(Cmd::FindNext, "find_next", "Occurrence suivante", "F3", App),
+    e(Cmd::FindPrev, "find_previous", "Occurrence précédente", "Maj-F3", App),
+    e(Cmd::FindInProject, "find_in_project", "Rechercher dans le projet…", "Ctrl-Maj-F", App),
+    e(Cmd::ReplaceInProject, "replace_in_project", "Remplacer dans le projet…", "Ctrl-Maj-R", App),
+    e(Cmd::NextOccurrence, "next_occurrence", "Ajouter l'occurrence suivante", "F4 · Alt-J", Editor),
+    e(Cmd::AllOccurrences, "all_occurrences", "Sélectionner toutes les occurrences", "Ctrl-J · Maj-F4", Editor),
+    e(Cmd::CursorAbove, "cursor_above", "Ajouter un curseur au-dessus", "Alt-↑", Editor),
+    e(Cmd::CursorBelow, "cursor_below", "Ajouter un curseur au-dessous", "Alt-↓", Editor),
+    e(Cmd::ColumnMode, "column_mode", "Mode sélection en colonne", "Alt-Maj-Inser", App),
+    e(Cmd::MoveLineUp, "move_line_up", "Monter la ligne", "Ctrl-Maj-↑ · Alt-Maj-↑", Editor),
+    e(Cmd::MoveLineDown, "move_line_down", "Descendre la ligne", "Ctrl-Maj-↓ · Alt-Maj-↓", Editor),
+    e(Cmd::Indent, "indent", "Indenter", "Tab", Fixed),
+    e(Cmd::Outdent, "outdent", "Désindenter", "Maj-Tab", Fixed),
+    e(Cmd::ToggleTree, "toggle_tree", "Explorateur", "Alt-1", App),
+    e(Cmd::ToggleProblems, "toggle_problems", "Problèmes", "Alt-6", App),
+    e(Cmd::ToggleSeparators, "toggle_separators", "Séparateurs de méthodes", "", App),
+    e(Cmd::SoftWrap, "soft_wrap", "Retour à la ligne automatique", "", App),
+    e(Cmd::MarkdownPreview, "markdown_preview", "Aperçu Markdown", "Ctrl-Maj-V", App),
+    e(Cmd::ZoomIn, "zoom_in", "Agrandir le code", "Ctrl-molette", Fixed),
+    e(Cmd::ZoomOut, "zoom_out", "Réduire le code", "Ctrl-molette", Fixed),
+    e(Cmd::ZoomReset, "zoom_reset", "Taille du code par défaut", "", App),
+    e(Cmd::Palette, "command_palette", "Palette de commandes…", "Ctrl-P", App),
+    e(Cmd::GotoFile, "goto_file", "Fichier…", "Ctrl-Maj-N", App),
+    e(Cmd::GotoSymbol, "goto_symbol", "Symbole du projet…", "Ctrl-N", App),
+    e(Cmd::GotoMember, "goto_method", "Méthode du fichier…", "Ctrl-G", App),
+    e(Cmd::GotoLine, "goto_line", "Ligne…", "Ctrl-Maj-G", App),
+    e(Cmd::GotoDeclaration, "goto_declaration", "Déclaration", "Ctrl-B · Ctrl-clic", App),
+    e(Cmd::GotoImplementation, "goto_implementation", "Implémentation(s)", "Ctrl-Alt-B", App),
+    e(Cmd::GotoSuper, "goto_super", "Méthode parente", "Ctrl-Alt-U", App),
+    e(Cmd::GotoTypeDeclaration, "goto_type_declaration", "Déclaration du type", "Ctrl-Maj-B", App),
+    e(Cmd::TypeHierarchy, "type_hierarchy", "Hiérarchie des types", "Ctrl-H", App),
+    e(Cmd::CallHierarchy, "call_hierarchy", "Hiérarchie des appels", "Ctrl-Alt-H", App),
+    e(Cmd::PrevMember, "prev_member", "Méthode précédente", "Ctrl-↑", Editor),
+    e(Cmd::NextMember, "next_member", "Méthode suivante", "Ctrl-↓", Editor),
+    e(Cmd::NextProblem, "next_problem", "Problème suivant", "F2", App),
+    e(Cmd::PrevProblem, "prev_problem", "Problème précédent", "Maj-F2", App),
+    e(Cmd::ShowIntentions, "show_intentions", "Actions contextuelles…", "Alt-Entrée", App),
+    e(Cmd::AiExplain, "ai_explain", "IA : expliquer ce code", "", App),
+    e(Cmd::AiFixSelection, "ai_fix_selection", "IA : corriger la sélection", "", App),
+    e(Cmd::AiSecurity, "ai_security", "IA : chercher des failles de sécurité", "", App),
+    e(Cmd::StringManipulation, "string_manipulation", "Manipulation de texte…", "Alt-M", App),
+    e(Cmd::ToggleNameStyle, "toggle_name_style", "Changer de style de nommage", "Alt-Maj-M", App),
+    e(Cmd::ToggleBookmark, "toggle_bookmark", "Signet", "F11", App),
+    e(Cmd::ShowBookmarks, "show_bookmarks", "Signets…", "Maj-F11", App),
+    e(Cmd::ToggleBlame, "toggle_blame", "Annoter avec git blame", "", App),
+    e(Cmd::LocalHistory, "local_history", "Historique local du fichier…", "Ctrl-L", App),
+    e(Cmd::Terminal, "toggle_terminal", "Terminal", "Alt-F12", App),
+    e(Cmd::ClaudeCode, "claude_code", "Claude Code dans le terminal", "", App),
+    e(Cmd::ExternalTerminal, "external_terminal", "Ouvrir un terminal externe", "", App),
+    e(Cmd::Reformat, "reformat", "Reformater le code", "Ctrl-Alt-L", App),
+    e(Cmd::FindUsages, "find_usages", "Rechercher les usages", "Alt-F7", App),
+    e(Cmd::Rename, "rename", "Renommer…", "Maj-F6", App),
+    e(Cmd::ExtractVariable, "extract_variable", "Extraire une variable…", "Ctrl-Alt-V", App),
+    e(Cmd::ExtractConstant, "extract_constant", "Extraire une constante…", "Ctrl-Alt-C", App),
+    e(Cmd::ExtractMethod, "extract_method", "Extraire une méthode…", "Ctrl-Alt-M", App),
+    e(Cmd::InlineVariable, "inline_variable", "Intégrer la variable", "Ctrl-Alt-Maj-N", App),
+    e(Cmd::ChangeSignature, "change_signature", "Changer la signature…", "Ctrl-F6", App),
+    e(Cmd::MoveClass, "move_class", "Déplacer la classe dans son fichier…", "F6", App),
+    e(Cmd::Generate, "generate", "Générer…", "Alt-Inser", App),
+    e(Cmd::OptimizeImports, "optimize_imports", "Optimiser les imports", "Ctrl-Alt-O", App),
+    e(Cmd::SurroundWith, "surround_with", "Entourer de…", "Ctrl-Alt-T", App),
+    e(Cmd::InsertTemplate, "insert_template", "Insérer un modèle…", "Ctrl-Alt-J", App),
+    e(Cmd::EditTemplates, "edit_templates", "Modèles de code…", "", App),
+    e(Cmd::ImportClass, "import_class", "Importer la classe…", "", App),
+    e(Cmd::RecentFiles, "recent_files", "Fichiers récents…", "Ctrl-E", App),
+    e(Cmd::NavBack, "nav_back", "Retour", "Alt-← · Ctrl-Alt-←", App),
+    e(Cmd::NavForward, "nav_forward", "Avancer", "Alt-→ · Ctrl-Alt-→", App),
+    e(Cmd::NextTab, "next_tab", "Onglet suivant", "Ctrl-Tab", App),
+    e(Cmd::PrevTab, "prev_tab", "Onglet précédent", "Ctrl-Maj-Tab", App),
+    e(Cmd::Complete, "complete", "Compléter", "Ctrl-Espace", Editor),
+    e(Cmd::QuickDoc, "quick_doc", "Documentation rapide", "Ctrl-Q", App),
+    e(Cmd::ParameterInfo, "parameter_info", "Infos sur les paramètres", "Ctrl-Maj-P", App),
+    e(Cmd::Fold, "fold", "Replier le bloc", "Ctrl-moins", Editor),
+    e(Cmd::Unfold, "unfold", "Déplier le bloc", "Ctrl-plus", Editor),
+    e(Cmd::FoldAll, "fold_all", "Replier toutes les méthodes", "Ctrl-Maj-moins", Editor),
+    e(Cmd::UnfoldAll, "unfold_all", "Tout déplier", "Ctrl-Maj-plus", Editor),
+    e(Cmd::Analyze, "analyze", "Analyser le fichier (PHPStan, ruff, basedpyright)", "F9", App),
+    e(Cmd::DiffHead, "diff_head", "Comparer avec la version git (HEAD)", "Ctrl-Alt-D", App),
+    e(Cmd::ShowChanges, "show_changes", "Fichiers modifiés (git)", "Alt-0", App),
+    e(Cmd::CompareWith, "compare_with", "Comparer avec un fichier…", "", App),
+    e(Cmd::CompareFolders, "compare_folders", "Comparer deux dossiers…", "", App),
+    e(Cmd::GitCommit, "git_commit", "Valider (commit)…", "Ctrl-K", App),
+    e(Cmd::GitPush, "git_push", "Pousser (push)", "Ctrl-Maj-K", App),
+    e(Cmd::GitPull, "git_pull", "Mettre à jour le projet (pull)", "Ctrl-T", App),
+    e(Cmd::GitLog, "git_log", "Journal git", "Alt-9", App),
+    e(Cmd::FileHistory, "file_history", "Historique git du fichier", "", App),
+    e(Cmd::GitOperations, "git_operations", "Branches et opérations git…", "Alt-`", App),
+    e(Cmd::ShowStructure, "show_structure", "Structure du fichier", "Alt-7", App),
+    e(Cmd::ShowTodo, "show_todo", "TODO et FIXME du projet", "", App),
+    e(Cmd::RecentLocations, "recent_locations", "Emplacements récents", "Ctrl-Maj-E", App),
+    e(Cmd::Reindex, "reindex", "Réindexer le projet", "", App),
+    e(Cmd::InstallServers, "install_servers", "Installer les serveurs de langage (LSP)", "", App),
+    e(Cmd::Tools, "tools", "Outils externes (télécharger ruff, llama-server…)", "", App),
+    e(Cmd::Databases, "databases", "Bases de données", "Alt-8", App),
+    e(Cmd::DeployMenu, "deploy_menu", "Menu de déploiement (puis Ctrl-U envoyer, Ctrl-D comparer)", "Ctrl-D", App),
+    e(Cmd::Deployments, "deployments", "Déploiements…", "", App),
+    e(Cmd::DeployUploadChanged, "deploy_upload_changed", "Envoyer les fichiers non commités", "", App),
+    e(Cmd::DeployUploadFile, "deploy_upload_file", "Envoyer le fichier sur le serveur", "Ctrl-Alt-Maj-X", App),
+    e(Cmd::DeployDownloadFile, "deploy_download_file", "Récupérer le fichier du serveur", "", App),
+    e(Cmd::DeployCompare, "deploy_compare", "Comparer avec la version du serveur", "", App),
+    e(Cmd::SqlDatabase, "sql_database", "Base SQL du projet (validation des requêtes)…", "", App),
+    e(Cmd::Settings, "open_settings", "Réglages (settings.json)", "F1 · Ctrl-Alt-S", App),
+    e(Cmd::Keymap, "keyboard_shortcuts", "Raccourcis clavier (keymap.json)", "", App),
+    e(Cmd::PhpstanBootstrap, "phpstan_bootstrap", "Constantes déclarées pour PHPStan", "", App),
     // Traité par l'éditeur (fichiers .http seulement) : Ctrl-Entrée reste libre ailleurs.
-    e(Cmd::HttpRun, "Exécuter la requête HTTP", "Ctrl-Entrée", None),
-    e(Cmd::About, "À propos de tenet", "", None),
+    e(Cmd::HttpRun, "http_run", "Exécuter la requête HTTP", "Ctrl-Entrée", Editor),
+    e(Cmd::RunTestsFile, "run_tests_file", "Lancer les tests du fichier", "Ctrl-Maj-F10", App),
+    e(Cmd::RerunTests, "rerun_tests", "Relancer les derniers tests", "Maj-F10", App),
+    e(Cmd::RerunFailedTests, "rerun_failed_tests", "Relancer les échecs", "", App),
+    e(Cmd::ToggleTests, "toggle_tests", "Résultats des tests", "", App),
+    e(Cmd::About, "about", "À propos de tenet", "", App),
 ];
 
 pub fn entry(cmd: Cmd) -> &'static Entry {
@@ -347,6 +387,8 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
             None,
             Some(Cmd::Find),
             Some(Cmd::Replace),
+            Some(Cmd::FindNext),
+            Some(Cmd::FindPrev),
             Some(Cmd::FindInProject),
             Some(Cmd::ReplaceInProject),
         ],
@@ -362,6 +404,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
             Some(Cmd::AllOccurrences),
             Some(Cmd::CursorAbove),
             Some(Cmd::CursorBelow),
+            Some(Cmd::ColumnMode),
             None,
             Some(Cmd::MoveLineUp),
             Some(Cmd::MoveLineDown),
@@ -380,6 +423,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
             Some(Cmd::ShowTodo),
             Some(Cmd::ToggleProblems),
             Some(Cmd::ToggleSeparators),
+            Some(Cmd::SoftWrap),
             Some(Cmd::MarkdownPreview),
             None,
             Some(Cmd::ZoomIn),
@@ -425,7 +469,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
-    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
+    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Settings), Some(Cmd::Keymap), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Palette), Some(Cmd::About)]),
 ];
 
@@ -448,13 +492,14 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::Duplicate => I::Duplicates,
         Cmd::DeleteLine => I::Trash,
         Cmd::ToggleComment => I::Code,
-        Cmd::Find | Cmd::Replace => I::Find,
+        Cmd::Find | Cmd::Replace | Cmd::FindNext | Cmd::FindPrev => I::Find,
         Cmd::FindInProject | Cmd::ReplaceInProject => I::Magnifier,
-        Cmd::SelectAll | Cmd::NextOccurrence | Cmd::AllOccurrences | Cmd::CursorAbove | Cmd::CursorBelow => I::Rows,
+        Cmd::SelectAll | Cmd::NextOccurrence | Cmd::AllOccurrences | Cmd::CursorAbove | Cmd::CursorBelow | Cmd::ColumnMode => I::Rows,
         Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::Indent | Cmd::Outdent => I::Columns,
         Cmd::ToggleTree => I::IjProject,
         Cmd::ToggleProblems | Cmd::NextProblem | Cmd::PrevProblem | Cmd::Analyze => I::Problems,
         Cmd::ToggleSeparators => I::Eye,
+        Cmd::SoftWrap => I::Columns,
         Cmd::MarkdownPreview => I::Columns,
         Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => I::Magnifier,
         Cmd::Palette => I::Command,
@@ -516,8 +561,11 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::DeployDownloadFile => I::Pull,
         Cmd::DeployCompare => I::Compare,
         Cmd::Settings => I::Settings,
+        Cmd::Keymap => I::Command,
         Cmd::PhpstanBootstrap => I::Link,
         Cmd::HttpRun => I::Goto,
+        Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests => I::Bolt,
+        Cmd::ToggleTests => I::IjTestRoot,
         Cmd::About => I::Info,
     })
 }
@@ -531,6 +579,8 @@ pub fn group(cmd: Cmd) -> &'static str {
 pub fn keywords(cmd: Cmd) -> &'static str {
     match cmd {
         Cmd::DiffHead => "diff git head compare différences",
+        Cmd::SoftWrap => "soft wrap word wrap retour ligne lignes longues coupure",
+        Cmd::ColumnMode => "column selection colonne rectangle bloc block multicurseur",
         Cmd::InstallServers => "lsp language server intelephense typescript pyright basedpyright npm node installer serveur",
         Cmd::Tools => "outils tools dépendances dependencies télécharger download installer install llama llama-server modèle model gguf ruff ty oxlint node npm police font emoji git",
         Cmd::DeployMenu => "deploy deployment déploiement menu envoyer comparer upload compare serveur",
@@ -556,6 +606,8 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::GotoMember => "outline méthodes fonctions",
         Cmd::GotoSymbol => "classe symbol",
         Cmd::Settings => "settings preferences options json",
+        Cmd::Keymap => "keymap keybindings shortcuts raccourcis touches clavier keyboard json",
+        Cmd::FindNext | Cmd::FindPrev => "find next previous suivant précédent occurrence recherche",
         Cmd::Analyze => "phpstan ruff pyright lint inspect",
         Cmd::FindInProject => "grep rg search",
         Cmd::GotoFile => "fd fichier open",
@@ -598,6 +650,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::NavBack => "back navigate previous location retour",
         Cmd::NavForward => "forward navigate next location",
         Cmd::HttpRun => "http client rest api request requête curl run exécuter envoyer send",
+        Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests | Cmd::ToggleTests => "test tests phpunit pest jest vitest cargo run lancer exécuter unit unitaires",
         Cmd::ParameterInfo => "parameters paramètres signature arguments hint",
         Cmd::MarkdownPreview => "markdown md preview aperçu readme rendu",
         _ => "",

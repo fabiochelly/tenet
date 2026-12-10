@@ -11,6 +11,8 @@ mod hist;
 #[allow(dead_code)]
 pub mod icons;
 mod session;
+pub mod host;
+mod aifix;
 mod theme;
 mod view;
 mod widgets;

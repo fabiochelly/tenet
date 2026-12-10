@@ -105,6 +105,8 @@ pub struct ViewOptions<'a> {
     pub numbered: &'a [(usize, u8)],
     /// Fichiers .http : lignes des requêtes, marquées ▶ dans la gouttière (clic : `http_run`).
     pub run_lines: &'a [usize],
+    /// Classes et méthodes de test : ▶, ✓ ou ✗ dans la gouttière (clic : `test_click`).
+    pub tests: &'a [(usize, crate::testrun::TestState)],
     /// Une fenêtre est ouverte par-dessus : l'éditeur ignore le survol et les clics.
     pub blocked: bool,
     /// Lignes modifiées par rapport à git HEAD : barres et triangles dans la gouttière.
@@ -423,6 +425,8 @@ pub struct EditorView {
     pub git_click: Option<(usize, Pos2)>,
     /// Requête HTTP à exécuter (ligne) : clic sur ▶ ou Ctrl-Entrée dans un fichier .http.
     pub http_run: Option<usize>,
+    /// Clic sur la marque d'un test dans la gouttière : (ligne, position à l'écran du menu).
+    pub test_click: Option<(usize, Pos2)>,
     /// Clic sur la pastille d'un diagnostic dans la marge : (ligne, position à l'écran) pour
     /// ouvrir le menu Alt-Entrée (ignorer…).
     pub diag_click: Option<(usize, Pos2)>,
@@ -454,6 +458,16 @@ pub struct EditorView {
     ghost_colors: (String, Vec<Vec<(String, Color32)>>),
     /// Aperçu Markdown de l'onglet (mode, mise en page, images).
     pub md: crate::mdview::Preview,
+    /// Retour à la ligne automatique dans cet onglet.
+    pub soft_wrap: bool,
+    /// Mode sélection en colonne (Alt-Maj-Inser) : Maj-flèches et le glisser font des rectangles.
+    pub column_mode: bool,
+    /// Glisser en colonne en cours (Alt ou bouton du milieu) : ligne et colonne visuelle de
+    /// l'ancre.
+    col_drag: Option<(usize, usize)>,
+    /// Sélection en colonne au clavier : ancre et tête (ligne, colonne visuelle), et les
+    /// sélections produites (si elles ont changé depuis, on repart du curseur).
+    column: Option<((usize, usize), (usize, usize), Vec<Selection>)>,
 }
 
 /// Une proposition de l'IA, à insérer à `pos` ; valable tant que le document est à `version`.
@@ -478,6 +492,7 @@ impl Default for EditorView {
             caret_screen: Pos2::ZERO,
             git_click: None,
             http_run: None,
+            test_click: None,
             diag_click: None,
             param_dismissed: None,
             hover: None,
@@ -494,6 +509,10 @@ impl Default for EditorView {
             ghost: None,
             ghost_colors: (String::new(), Vec::new()),
             md: Default::default(),
+            soft_wrap: false,
+            column_mode: false,
+            col_drag: None,
+            column: None,
             max_width: 0.0,
             highlights: (u64::MAX, HashMap::new()),
             separators: (u64::MAX, HashSet::new()),
@@ -586,6 +605,9 @@ pub(crate) struct LaidLine {
     pub inlays: Vec<(usize, usize)>,
     /// Emoji à peindre en couleur : (colonne affichée, caractère). Leur glyphe est transparent.
     pub emoji: Vec<(usize, char)>,
+    /// Ligne coupée (retour à la ligne) : indices affichés (début, fin) de chaque rangée ; vide
+    /// pour une ligne d'une seule rangée.
+    pub rows: Vec<(usize, usize)>,
 }
 
 /// Ce qu'on ajoute à une ligne en plus de sa coloration.
@@ -598,6 +620,9 @@ pub(crate) struct LineExtras<'a> {
     /// Proposition de l'IA : (colonne, morceaux colorés de sa première ligne), affichée après
     /// le curseur.
     pub ghost: Option<(usize, &'a [(String, Color32)])>,
+    /// Retour à la ligne : colonnes où commencent les rangées suivantes, leur retrait (colonnes)
+    /// et la hauteur d'une rangée.
+    pub wrap: Option<(&'a [usize], usize, f32)>,
 }
 
 pub(crate) fn layout_line(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)]) -> LaidLine {
@@ -606,7 +631,9 @@ pub(crate) fn layout_line(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usi
 
 pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)], extras: &LineExtras) -> LaidLine {
     let mut ghost_ranges: Vec<(usize, usize, Color32)> = Vec::new();
-    let (shown, map, ends, inlay_ranges) = if extras.inlays.is_empty() && extras.ghost.is_none() {
+    let wrap = extras.wrap.filter(|w| !w.0.is_empty());
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    let (shown, map, ends, inlay_ranges) = if extras.inlays.is_empty() && extras.ghost.is_none() && wrap.is_none() {
         let (shown, map) = display_line(text);
         (shown, map, None, Vec::new())
     } else {
@@ -616,8 +643,20 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         let (mut map, mut ends, mut ranges) = (Vec::with_capacity(text.len() + 1), Vec::with_capacity(text.len() + 1), Vec::new());
         let (mut d, mut v) = (0, 0);
         let mut next = extras.inlays.iter().peekable();
+        let mut cuts = wrap.map_or(&[][..], |w| w.0).iter().peekable();
+        let mut row_start = 0;
         for (col, c) in text.chars().chain(std::iter::once('\n')).enumerate() {
             ends.push(d);
+            // Coupure : la rangée suivante commence ici, après le retrait.
+            if let Some((_, indent, _)) = wrap
+                && cuts.next_if(|&&b| b <= col).is_some()
+            {
+                rows.push((row_start, d));
+                out.push('\n');
+                out.extend(std::iter::repeat_n(' ', indent));
+                d += 1 + indent;
+                row_start = d;
+            }
             while let Some((at, label)) = next.next_if(|(at, _)| *at <= col) {
                 let _ = at;
                 let n = label.chars().count();
@@ -638,6 +677,9 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
                 }
             }
             if c == '\n' {
+                if !rows.is_empty() {
+                    rows.push((row_start, d));
+                }
                 break;
             }
             if c == '\t' {
@@ -653,7 +695,9 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         }
         (out, Some(map), Some(ends), ranges)
     };
-    let mut job = LayoutJob { wrap: egui::text::TextWrapping::no_max_width(), break_on_newline: false, ..Default::default() };
+    let mut job = LayoutJob { wrap: egui::text::TextWrapping::no_max_width(), break_on_newline: wrap.is_some(), ..Default::default() };
+    // Ligne coupée : chaque rangée prend la hauteur d'une ligne de l'éditeur.
+    let line_height = wrap.map(|w| w.2);
     job.text = shown;
     let total = job.text.chars().count();
     let end_of = |col: usize| match &ends {
@@ -729,6 +773,7 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         if f {
             format.color = format.color.gamma_multiply(theme::FADE);
         }
+        format.line_height = line_height;
         job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: egui::text::ByteIndex(byte_of[i])..egui::text::ByteIndex(byte_of[j]), format });
         i = j;
     }
@@ -740,7 +785,7 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         });
     }
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    LaidLine { galley, map, inlays: inlay_ranges, emoji }
+    LaidLine { galley, map, inlays: inlay_ranges, emoji, rows }
 }
 
 /// Longueur (octets) du prochain « mot » d'une proposition : espaces de tête (saut de ligne
@@ -805,6 +850,12 @@ pub(crate) fn ghost_segments(lang: tenet_core::Language, before: &str, ghost: &s
 
 /// Les parties d'une ligne écrites en SQL (colonnes) : mots-clés et texte des chaînes SQL
 /// qui se touchent, variables interpolées comprises ; une concaténation les sépare.
+/// Rangée affichée et colonne d'écran (retrait des rangées coupées compris) d'une position.
+fn screen_of(doc: &Document, pos: usize) -> (usize, usize) {
+    let (line, k) = doc.vrow_of(pos);
+    (doc.line_to_vrow(line) + k, doc.screen_col(pos))
+}
+
 /// Abscisse des marques git : entre les numéros de ligne et la zone de repliage.
 fn git_bar_x(fold_zone: Rect) -> f32 {
     fold_zone.left() - 3.0
@@ -818,15 +869,18 @@ fn git_change_at(doc: &Document, changes: &[tenet_core::diff::LineChange], p: Po
     }
     let fy = (p.y - rect.top() + scroll_y) / line_h;
     let row = fy.floor().max(0.0) as usize;
-    let line = doc.row_to_line(row.min(doc.visible_lines().saturating_sub(1)));
+    let line = doc.vrow_to_line(row.min(doc.visible_vrows().saturating_sub(1))).0;
     // Les blocs pleins d'abord, puis un triangle proche de la frontière de lignes.
     if let Some(i) = changes.iter().position(|c| c.kind != tenet_core::diff::ChangeKind::Deleted && c.lines.contains(&line)) {
         return Some(i);
     }
     let boundary = fy.round() as usize;
     if (fy - fy.round()).abs() < 0.35 {
-        let bl = doc.row_to_line(boundary.min(doc.visible_lines()));
-        let bl = if boundary >= doc.visible_lines() { doc.len_lines() } else { bl };
+        let (bl, sub) = doc.vrow_to_line(boundary.min(doc.visible_vrows()));
+        if sub != 0 && boundary < doc.visible_vrows() {
+            return None;
+        }
+        let bl = if boundary >= doc.visible_vrows() { doc.len_lines() } else { bl };
         return changes.iter().position(|c| c.kind == tenet_core::diff::ChangeKind::Deleted && c.lines.start == bl);
     }
     None
@@ -1043,23 +1097,65 @@ impl EditorView {
         out
     }
 
-    /// Ligne et position (caractère) sous un point de l'écran.
-    fn pos_at(&self, ui: &Ui, doc: &Document, m: &Metrics, text_rect: Rect, p: Pos2) -> usize {
-        let mut row = ((p.y - text_rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize;
+    /// Indications (noms de paramètres) d'une ligne. Avec le retour à la ligne, une ligne
+    /// qu'elles feraient déborder n'en a pas : les coupures ne comptent que le texte.
+    fn line_inlays(&self, doc: &Document, line: usize) -> &[(usize, String)] {
+        let list = self.inlays.3.get(&line).map_or(&[][..], |v| v.as_slice());
+        if let Some(width) = doc.wrap_width()
+            && !list.is_empty()
+        {
+            let extra: usize = list.iter().map(|(_, l)| l.chars().count()).sum();
+            if doc.line_rows(line) > 1 || doc.visual_col(line, doc.line_len(line)) + extra > width {
+                return &[];
+            }
+        }
+        list
+    }
+
+    /// Ligne et rangée affichée (dans la ligne) sous une ordonnée de l'écran.
+    fn line_at_y(&self, doc: &Document, m: &Metrics, top: f32, y: f32) -> (usize, usize) {
+        let mut row = ((y - top + self.scroll.y) / m.line_h).floor().max(0.0) as usize;
         // Les lignes de la proposition de l'IA décalent celles qui suivent.
         if let Some(g) = &self.ghost {
-            let (gr, n) = (doc.line_to_row(doc.line_of(g.pos)), g.text.matches('\n').count());
+            let gl = doc.line_of(g.pos);
+            let (gr, n) = (doc.line_to_vrow(gl) + doc.line_rows(gl) - 1, g.text.matches('\n').count());
             if row > gr {
                 row = if row <= gr + n { gr } else { row - n };
             }
         }
-        let line = doc.row_to_line(row.min(doc.visible_lines().saturating_sub(1)));
+        doc.vrow_to_line(row.min(doc.visible_vrows().saturating_sub(1)))
+    }
+
+    /// Ligne et position (caractère) sous un point de l'écran.
+    fn pos_at(&self, ui: &Ui, doc: &Document, m: &Metrics, text_rect: Rect, p: Pos2) -> usize {
+        let (line, k) = self.line_at_y(doc, m, text_rect.top(), p.y);
         let text = doc.line_text(line);
-        let inlays = self.inlays.3.get(&line).map_or(&[][..], |v| v.as_slice());
-        let laid = layout_line_ex(ui, m, &text, &[], &LineExtras { inlays, ..Default::default() });
+        let inlays = self.line_inlays(doc, line);
+        let breaks = doc.wrap_breaks(line);
+        let wrap = (!breaks.starts.is_empty()).then_some((breaks.starts.as_slice(), breaks.indent, m.line_h));
+        let laid = layout_line_ex(ui, m, &text, &[], &LineExtras { inlays, wrap, ..Default::default() });
         let x = p.x - text_rect.left() - m.char_w * 0.5 + self.scroll.x;
-        let dcol = laid.galley.cursor_from_pos(vec2(x.max(0.0), 0.0)).index.0;
+        let mut dcol = laid.galley.cursor_from_pos(vec2(x.max(0.0), (k as f32 + 0.5) * m.line_h)).index.0;
+        // Dans le retrait d'une rangée suivante : son premier caractère.
+        if let Some(&(start, _)) = laid.rows.get(k) {
+            dcol = dcol.max(start);
+        }
         doc.line_start(line) + from_display(&laid.map, dcol).min(doc.line_len(line))
+    }
+
+    /// Ligne et colonne visuelle sous un point, au-delà de la fin de la ligne comprise (pour la
+    /// sélection en colonne).
+    fn column_at(&self, ui: &Ui, doc: &Document, m: &Metrics, text_rect: Rect, p: Pos2) -> (usize, usize) {
+        let pos = self.pos_at(ui, doc, m, text_rect, p);
+        let (line, col) = doc.line_col(pos);
+        let vcol = doc.visual_col(line, col);
+        if col < doc.line_len(line) || doc.line_rows(line) > 1 {
+            return (line, vcol);
+        }
+        // Après la fin : autant de colonnes que la souris en est loin.
+        let end_x = text_rect.left() + m.char_w * 0.5 - self.scroll.x + vcol as f32 * m.char_w;
+        let extra = ((p.x - end_x) / m.char_w).round().max(0.0) as usize;
+        (line, vcol + extra)
     }
 
     fn scroll_to(&mut self, y: f32, animate: bool) {
@@ -1104,11 +1200,20 @@ impl EditorView {
         ui.allocate_rect(full, Sense::hover());
         let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
         let blame_w = if opts.blame.is_some() { (16.0 * m.char_w * 0.82).round() + 10.0 } else { 0.0 };
-        let run_w = if opts.run_lines.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
+        let run_w = if opts.run_lines.is_empty() && opts.tests.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
         let mark_w = if opts.inherit.is_empty() { 0.0 } else { (m.char_w * 2.6).round().max(22.0) };
         let gutter_w = (digits + 4.0) * m.char_w + blame_w + run_w + mark_w;
         let content_w = (self.max_width + m.char_w * 8.0).max(0.0);
-        let hbar = content_w > full.width() - gutter_w - SCROLLBAR_W;
+        // Retour à la ligne : pas de défilement horizontal ; les lignes se coupent au bord
+        // (les rangées ne sont calculées qu'au changement de largeur ou de texte).
+        let wrapping = self.soft_wrap;
+        let hbar = !wrapping && content_w > full.width() - gutter_w - SCROLLBAR_W;
+        let wrap_cols = ((full.width() - gutter_w - SCROLLBAR_W - m.char_w * 2.5) / m.char_w).floor().max(0.0) as usize;
+        doc.set_wrap(wrapping.then_some(wrap_cols.max(20)));
+        if wrapping {
+            self.scroll.x = 0.0;
+            self.target.x = 0.0;
+        }
         let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
         let response = ui.interact(rect, ui.scope_id().with("editor"), Sense::click_and_drag());
         let id = response.id;
@@ -1124,7 +1229,7 @@ impl EditorView {
                         }
                         Some(c) => {
                             let e = entry(c);
-                            if ui.add(egui::Button::new(e.label()).shortcut_text(crate::i18n::shortcut(e.shortcut))).clicked() {
+                            if ui.add(egui::Button::new(e.label()).shortcut_text(crate::i18n::shortcut(e.keys()))).clicked() {
                                 self.menu_request = Some(c);
                                 ui.close();
                             }
@@ -1269,39 +1374,46 @@ impl EditorView {
             }
             self.completion = None;
             let git_hit = git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y);
-            let run_hit = run_zone.contains(p).then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1)))).filter(|l| opts.run_lines.contains(l));
+            // La ligne sous la souris, sans le décalage de la proposition (comme la gouttière).
+            let click_line = doc.vrow_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
+            let run_hit = run_zone.contains(p).then_some(click_line).filter(|l| opts.run_lines.contains(l) || opts.tests.iter().any(|t| t.0 == *l));
             // La pastille d'un diagnostic : toute la hauteur de la ligne, un peu de marge.
             let dot_x = rect.left() + blame_w + run_w + m.char_w * 0.7;
             let diag_hit = ((p.x - dot_x).abs() <= m.char_w.max(6.0))
-                .then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1))))
+                .then_some(click_line)
                 .filter(|&l| opts.diagnostics.iter().any(|d| d.line <= l && l <= d.end_line.max(d.line)));
             let mark_hit = (mark_w > 0.0 && mark_zone.contains(p))
-                .then(|| doc.row_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_lines().saturating_sub(1))))
+                .then_some(click_line)
                 .and_then(|l| opts.inherit.iter().find(|g| g.line == l))
                 .map(|g| (g.line, g.up.is_some() && (g.down.is_none() || p.x < mark_zone.center().x)));
             if let Some((line, up)) = mark_hit {
                 gutter_click = true;
-                let row = doc.line_to_row(line);
+                let row = doc.line_to_vrow(line);
                 self.inherit_click = Some((line, up, pos2(p.x - 8.0, rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
             } else if let Some(line) = run_hit {
                 gutter_click = true;
-                self.http_run = Some(line);
+                if opts.tests.iter().any(|t| t.0 == line) {
+                    let row = doc.line_to_row(line);
+                    self.test_click = Some((line, pos2(run_zone.left(), rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
+                } else {
+                    self.http_run = Some(line);
+                }
             } else if let Some(line) = diag_hit {
                 gutter_click = true;
-                let row = doc.line_to_row(line);
+                let row = doc.line_to_vrow(line);
                 self.diag_click = Some((line, pos2(dot_x - 6.0, rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
             } else if let Some(i) = git_hit {
                 gutter_click = true;
                 // La fenêtre s'ouvre sous le bloc : bord bas de sa dernière ligne.
                 let c = &opts.git_changes[i];
                 let last = c.lines.end.max(c.lines.start + 1) - 1;
-                let row = doc.line_to_row(last.min(doc.len_lines().saturating_sub(1)));
+                let last = last.min(doc.len_lines().saturating_sub(1));
+                let row = doc.line_to_vrow(last) + doc.line_rows(last) - 1;
                 let bottom = rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y;
                 self.git_click = Some((i, pos2(p.x, bottom)));
             } else if gutter.contains(p) {
                 gutter_click = true;
-                let row = ((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize;
-                let line = doc.row_to_line(row.min(doc.visible_lines().saturating_sub(1)));
+                let line = click_line;
                 if fold_zone.contains(p) && (doc.is_folded(line) || doc.fold_range(line).is_some()) {
                     doc.toggle_fold(line);
                 } else {
@@ -1312,12 +1424,20 @@ impl EditorView {
                 }
             } else {
                 let pos = self.pos_at(ui, doc, m, text_rect, p);
+                self.col_drag = None;
                 if modifiers.command && !modifiers.shift {
                     doc.set_cursor(pos, false);
                     self.goto_request = Some(pos);
                     self.drag_anchor = None;
-                } else if modifiers.alt {
-                    doc.toggle_cursor(pos);
+                } else if modifiers.alt || self.column_mode {
+                    // Alt-clic : un curseur de plus ; Alt-glisser (ou glisser en mode colonne) :
+                    // une sélection rectangulaire depuis ce point.
+                    self.col_drag = Some(self.column_at(ui, doc, m, text_rect, p));
+                    if self.column_mode && !modifiers.alt {
+                        doc.set_cursor(pos, false);
+                    } else {
+                        doc.toggle_cursor(pos);
+                    }
                     self.drag_anchor = None;
                 } else {
                     doc.set_cursor(pos, modifiers.shift);
@@ -1338,6 +1458,36 @@ impl EditorView {
                 doc.sels = vec![Selection::new(doc.line_start(line), end)];
                 doc.primary = 0;
             }
+        }
+        // Bouton du milieu : sélection en colonne, comme Alt-glisser.
+        let middle_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle)) && !opts.blocked;
+        if middle_pressed && let Some(p) = pointer.filter(|p| text_rect.contains(*p) && on_top(p)) {
+            if !ui.memory(|mem| mem.has_focus(id)) {
+                ui.memory_mut(|mem| mem.request_focus(id));
+            }
+            self.completion = None;
+            let pos = self.pos_at(ui, doc, m, text_rect, p);
+            doc.set_cursor(pos, false);
+            self.col_drag = Some(self.column_at(ui, doc, m, text_rect, p));
+            self.drag_anchor = None;
+        }
+        let any_down = ui.input(|i| i.pointer.primary_down() || i.pointer.button_down(egui::PointerButton::Middle));
+        if let (Some(anchor), Some(p), true) = (self.col_drag, pointer, any_down) {
+            let head = self.column_at(ui, doc, m, text_rect, p);
+            // Un simple Alt-clic (sans bouger) garde son curseur ajouté.
+            if head != anchor {
+                doc.select_column(anchor, head);
+            }
+            if p.y < text_rect.top() || p.y > text_rect.bottom() {
+                let out = if p.y < text_rect.top() { p.y - text_rect.top() } else { p.y - text_rect.bottom() };
+                let step = out.signum() * m.line_h * (1.0 + out.abs() / 30.0);
+                self.target.y += step;
+                self.scroll.y += step;
+                ui.ctx().request_repaint();
+            }
+        }
+        if !any_down {
+            self.col_drag = None;
         }
         if response.dragged()
             && let (Some(anchor), Some(p)) = (self.drag_anchor, pointer)
@@ -1445,14 +1595,15 @@ impl EditorView {
         }
 
         // ---- défilement : curseur principal visible, bornes, animation
-        let rows = doc.visible_lines();
+        let rows = doc.visible_vrows();
         let content_h = rows as f32 * m.line_h;
         let max_y = (content_h - text_rect.height() * 0.5).max(0.0);
         let max_x = (content_w - text_rect.width()).max(0.0);
         if self.reveal_cursor {
             self.reveal_cursor = false;
             let (line, col) = doc.line_col(doc.primary().head);
-            let y = doc.line_to_row(line) as f32 * m.line_h;
+            let (_, k) = doc.vrow_of(doc.primary().head);
+            let y = (doc.line_to_vrow(line) + k) as f32 * m.line_h;
             let margin = m.line_h * 3.0;
             if y < self.target.y + margin.min(text_rect.height() / 3.0) {
                 self.target.y = y - margin;
@@ -1460,7 +1611,9 @@ impl EditorView {
                 self.target.y = y + m.line_h + margin - text_rect.height();
             }
             let x = doc.visual_col(line, col) as f32 * m.char_w;
-            if x < self.target.x + m.char_w * 2.0 {
+            if wrapping {
+                self.target.x = 0.0;
+            } else if x < self.target.x + m.char_w * 2.0 {
                 self.target.x = (x - m.char_w * 8.0).max(0.0);
             } else if x + m.char_w * 4.0 > self.target.x + text_rect.width() {
                 self.target.x = x + m.char_w * 8.0 - text_rect.width();
@@ -1506,7 +1659,20 @@ impl EditorView {
         painter.rect_filled(full, CornerRadius::ZERO, theme::EDITOR_BG);
         let first_row = (self.scroll.y / m.line_h).floor() as usize;
         let last_row = (first_row + (rect.height() / m.line_h).ceil() as usize + 1).min(rows);
-        let lines: Vec<usize> = (first_row..last_row).map(|r| doc.row_to_line(r)).collect();
+        // Lignes visibles et la rangée affichée où chacune commence (une ligne coupée en prend
+        // plusieurs ; sans retour à la ligne, une par ligne).
+        let mut lines: Vec<usize> = Vec::new();
+        let mut line_vrows: Vec<usize> = Vec::new();
+        if first_row < last_row {
+            let (mut l, _) = doc.vrow_to_line(first_row);
+            let mut v = doc.line_to_vrow(l);
+            while v < last_row && l < doc.len_lines() {
+                lines.push(l);
+                line_vrows.push(v);
+                v += doc.line_rows(l);
+                l = doc.folds.iter().find(|f| f.0 == l).map_or(l, |f| f.1) + 1;
+            }
+        }
         self.ensure_highlights(doc, &lines);
         // Marques sémantiques (variables inutilisées…) : voir update_marks.
         if opts.semantic_marks && self.marks.0 != doc.version() {
@@ -1589,8 +1755,8 @@ impl EditorView {
             _ => 0.0,
         };
         let member_rect = member.map(|(a, b)| {
-            let top = rect.top() + doc.line_to_row(a) as f32 * m.line_h - self.scroll.y;
-            let bottom = rect.top() + (doc.line_to_row(b) + 1) as f32 * m.line_h - self.scroll.y + ghost_shift(b);
+            let top = rect.top() + doc.line_to_vrow(a) as f32 * m.line_h - self.scroll.y;
+            let bottom = rect.top() + (doc.line_to_vrow(b) + doc.line_rows(b)) as f32 * m.line_h - self.scroll.y + ghost_shift(b);
             Rect::from_min_max(pos2(text_rect.left() - MEMBER_OVERHANG, top.round()), pos2(text_rect.right() - 4.0, bottom.round()))
         });
         let member_level = member.and_then(|(a, b)| (a..=b.min(a + 50)).find_map(|l| indent_of(&doc.line_text(l)))).map_or(0, |v| v / tab);
@@ -1644,16 +1810,19 @@ impl EditorView {
         let mut sel_rects: Vec<(usize, Rect)> = Vec::new();
         let mut preview_at: Option<egui::Pos2> = None;
         for (i, &line) in lines.iter().enumerate() {
-            let row_i = first_row + i;
-            let y = rect.top() + row_i as f32 * m.line_h - self.scroll.y + ghost_shift(line);
-            let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), m.line_h));
+            let y = rect.top() + line_vrows[i] as f32 * m.line_h - self.scroll.y + ghost_shift(line);
+            // Ligne coupée (retour à la ligne) : ses rangées, et le bas de la dernière.
+            let breaks = if wrapping { doc.wrap_breaks(line) } else { Default::default() };
+            let nrows = breaks.rows();
+            let line_bottom = y + nrows as f32 * m.line_h;
+            let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), nrows as f32 * m.line_h));
             if cursor_lines.contains(&line) {
                 match member_rect.filter(|r| r.y_range().contains(y + m.line_h / 2.0)) {
                     // Dans la carte : la ligne du curseur reste dans la carte, un cran plus sombre.
                     Some(r) if opts.member_bg.is_some() => {
                         painter.rect_filled(Rect::from_min_max(row.min, pos2(r.left(), row.bottom())), CornerRadius::ZERO, theme::CURRENT_LINE);
                         // Assombrie en transparence : le verre reste visible dessous.
-                        painter.rect_filled(Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), y + m.line_h)), CornerRadius::ZERO, theme::MEMBER_CURRENT_LINE);
+                        painter.rect_filled(Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), line_bottom)), CornerRadius::ZERO, theme::MEMBER_CURRENT_LINE);
                     }
                     _ => {
                         painter.rect_filled(row, CornerRadius::ZERO, theme::CURRENT_LINE);
@@ -1675,12 +1844,40 @@ impl EditorView {
                 }
                 None => (Vec::new(), Vec::new()),
             };
-            let inlays = self.inlays.3.get(&line).map_or(&[][..], |v| v.as_slice());
+            let inlays = self.line_inlays(doc, line);
             let ghost_here = ghost.filter(|g| g.0 == line).map(|g| (g.1, self.ghost_colors.1.first().map_or(&[][..], |v| v.as_slice())));
-            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here });
-            self.max_width = self.max_width.max(laid.galley.size().x + pad * 2.0);
-            let origin = pos2(text_rect.left() + pad - self.scroll.x, y + (m.line_h - laid.galley.size().y) / 2.0);
+            let wrap = (nrows > 1).then_some((breaks.starts.as_slice(), breaks.indent, m.line_h));
+            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here, wrap });
+            if !wrapping {
+                self.max_width = self.max_width.max(laid.galley.size().x + pad * 2.0);
+            }
+            let origin = pos2(text_rect.left() + pad - self.scroll.x, y + (nrows as f32 * m.line_h - laid.galley.size().y) / 2.0);
             let x_of = |col: usize| origin.x + laid.galley.pos_from_cursor(CCursor::new(to_display(&laid.map, col))).min.x;
+            // Abscisse d'un indice affiché, et haut de la rangée d'une colonne.
+            let gx = |d: usize| origin.x + laid.galley.pos_from_cursor(CCursor::new(d)).min.x;
+            let row_y = |col: usize| y + breaks.row_of(col) as f32 * m.line_h;
+            // Une plage de colonnes en morceaux, un par rangée : (x début, x fin, haut de rangée).
+            let segs = |a: usize, b: usize| -> Vec<(f32, f32, f32)> {
+                if laid.rows.is_empty() {
+                    return vec![(x_of(a), x_of(b), y)];
+                }
+                // Une fin sur une coupure s'arrête au bout de la rangée précédente.
+                let at_cut = b > a && breaks.starts.contains(&b);
+                let ra = breaks.row_of(a);
+                let rb = if at_cut { breaks.row_of(b) - 1 } else { breaks.row_of(b) }.max(ra);
+                (ra..=rb)
+                    .map(|k| {
+                        let x0 = if k == ra { x_of(a) } else { gx(laid.rows[k].0) };
+                        let x1 = if k < rb || at_cut { gx(laid.rows[k].1) } else { x_of(b) };
+                        (x0, x1, y + k as f32 * m.line_h)
+                    })
+                    .collect()
+            };
+            // Bout du texte (étiquettes après la ligne) : fin de la dernière rangée.
+            let (tail_x, tail_y) = match laid.rows.last() {
+                Some(&(_, end)) => (gx(end), line_bottom - m.line_h),
+                None => (origin.x + laid.galley.size().x, y),
+            };
 
             // Requête SQL sur plusieurs lignes : un trait de lumière à sa gauche, du violet des
             // mots-clés au cyan, avec un halo ; vif quand le curseur est dedans. Sur sa première
@@ -1691,7 +1888,7 @@ impl EditorView {
                 let k = if active { 1.0 } else { 0.5 };
                 let (c0, c1) = (theme::SQL_SPINE_TOP, theme::SQL_SPINE_BOTTOM);
                 if b.first == i {
-                    let y1 = rect.top() + (first_row + b.last) as f32 * m.line_h - self.scroll.y + ghost_shift(lines[b.last]) + m.line_h;
+                    let y1 = rect.top() + (line_vrows[b.last] + doc.line_rows(lines[b.last])) as f32 * m.line_h - self.scroll.y + ghost_shift(lines[b.last]);
                     let x = (text_rect.left() + pad - self.scroll.x + b.col as f32 * m.char_w - m.char_w * 1.2).max(text_rect.left() + 3.0);
                     let (top, bottom) = (y + 4.0, y1 - 4.0);
                     for (w, a) in [(14.0, 0.035), (7.0, 0.09), (2.0, 1.0)] {
@@ -1710,8 +1907,8 @@ impl EditorView {
                     };
                     let g = ui.fonts_mut(|f| f.layout_no_wrap(label, crate::widgets::semibold(10.5), c0));
                     let w = g.size().x + 14.0 + if opts.sql_db.is_some() { 10.0 } else { 0.0 };
-                    let cx = origin.x + laid.galley.size().x + m.char_w * 2.0;
-                    let chip = Rect::from_min_size(pos2(cx, y + (m.line_h - 17.0) / 2.0), vec2(w, 17.0));
+                    let cx = tail_x + m.char_w * 2.0;
+                    let chip = Rect::from_min_size(pos2(cx, tail_y + (m.line_h - 17.0) / 2.0), vec2(w, 17.0));
                     text_painter.rect(chip, 8.5, theme::mix(theme::EDITOR_BG, c0, 0.10 * k + 0.04), Stroke::new(1.0, c0.gamma_multiply(0.25 + 0.25 * k)), StrokeKind::Inside);
                     let mut tx = chip.left() + 7.0;
                     if let Some((_, state)) = opts.sql_db {
@@ -1733,8 +1930,10 @@ impl EditorView {
             for r in matches[from..].iter().take_while(|r| r.start <= line_start + line_len) {
                 let a = r.start.max(line_start) - line_start;
                 let b = r.end.min(line_start + line_len) - line_start;
-                let rr = Rect::from_min_max(pos2(x_of(a), y + 1.0), pos2(x_of(b).max(x_of(a) + 2.0), y + m.line_h - 1.0));
-                text_painter.rect_filled(rr, CornerRadius::same(3), theme::find_match());
+                for (x0, x1, ry) in segs(a, b) {
+                    let rr = Rect::from_min_max(pos2(x0, ry + 1.0), pos2(x1.max(x0 + 2.0), ry + m.line_h - 1.0));
+                    text_painter.rect_filled(rr, CornerRadius::same(3), theme::find_match());
+                }
             }
             // Sélections
             for (si, s) in doc.sels.iter().enumerate() {
@@ -1751,10 +1950,12 @@ impl EditorView {
                 if hit.is_some() {
                     let a = s.start().max(line_start) - line_start;
                     let b = s.end().min(line_start + line_len) - line_start;
-                    let r = Rect::from_min_max(pos2(x_of(a), y + 1.0), pos2(x_of(b).max(x_of(a) + 2.0), y + m.line_h - 1.0));
+                    let parts = segs(a, b);
                     let gold = theme::NEON;
-                    if self.replace_preview.as_ref().is_some_and(|(pr, _)| pr.start == s.start() && pr.end == s.end()) {
-                        preview_at = Some(pos2(r.left(), y + m.line_h));
+                    if self.replace_preview.as_ref().is_some_and(|(pr, _)| pr.start == s.start() && pr.end == s.end())
+                        && let Some(&(x0, _, ry)) = parts.last()
+                    {
+                        preview_at = Some(pos2(x0, ry + m.line_h));
                     }
                     // Une flèche néon dans la gouttière, pour repérer la ligne au premier coup d'œil.
                     if s.start() >= line_start {
@@ -1770,68 +1971,80 @@ impl EditorView {
                             gp.add(Shape::line(head.clone(), Stroke::new(w, c)));
                         }
                     }
-                    text_painter.rect_filled(r, CornerRadius::same(3), theme::mix(theme::EDITOR_BG, theme::NEON, 0.38));
-                    let r = r.expand(1.5);
-                    let l = 5.0;
-                    let st = Stroke::new(1.5, gold);
-                    for (k, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
-                        text_painter.line_segment([k, pos2(k.x + dx * l, k.y)], st);
-                        text_painter.line_segment([k, pos2(k.x, k.y + dy * l)], st);
+                    for (x0, x1, ry) in parts {
+                        let r = Rect::from_min_max(pos2(x0, ry + 1.0), pos2(x1.max(x0 + 2.0), ry + m.line_h - 1.0));
+                        text_painter.rect_filled(r, CornerRadius::same(3), theme::mix(theme::EDITOR_BG, theme::NEON, 0.38));
+                        let r = r.expand(1.5);
+                        let l = 5.0;
+                        let st = Stroke::new(1.5, gold);
+                        for (k, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+                            text_painter.line_segment([k, pos2(k.x + dx * l, k.y)], st);
+                            text_painter.line_segment([k, pos2(k.x, k.y + dy * l)], st);
+                        }
                     }
                     continue;
                 }
                 let a = s.start().max(line_start) - line_start;
                 let b = s.end().min(line_start + line_len) - line_start;
-                let mut right = x_of(b);
-                if s.end() > line_start + line_len {
-                    right += m.char_w * 0.6; // le saut de ligne est sélectionné
-                }
                 let sel_style = SelStyle::of(opts.selection_style);
-                // Une ligne courte (vide) sous une ligne dont la sélection commence plus loin :
-                // élargie jusqu'à la toucher, pour que la sélection reste d'un seul tenant.
-                let bridge = 2.0 * m.char_w;
-                if !sel_style.classic
-                    && let Some((_, p)) = sel_rects.iter().rev().find(|(k, p)| *k == si && (p.bottom() - y).abs() < 0.5)
-                    && right < p.left() + bridge
-                {
-                    right = p.left() + bridge;
-                }
-                // Une ligne vide au milieu de la sélection : aussi large que la plus courte de
-                // ses voisines, sans encoche dans le contour.
-                let blank = doc.line_text(line).trim().is_empty();
-                if !sel_style.classic
-                    && blank
-                    && s.start() < line_start
-                    && s.end() > line_start + line_len
-                    && let Some((_, p)) = sel_rects.iter().rev().find(|(k, p)| *k == si && (p.bottom() - y).abs() < 0.5)
-                {
-                    let next = doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count();
-                    let next_end = if s.end() <= doc.line_start(line + 1) + next { s.end() - doc.line_start(line + 1) } else { next };
-                    let next_right = x_of(0) + next_end as f32 * m.char_w;
-                    right = right.max(p.right().min(next_right));
-                }
-                if right > x_of(a) {
-                    let r = Rect::from_min_max(pos2(x_of(a), y), pos2(right, y + m.line_h));
-                    if sel_style.classic {
-                        text_painter.rect_filled(r, CornerRadius::same(3), theme::selection());
-                    } else {
-                        // Coins arrondis seulement à l'extérieur de la forme (lignes voisines).
-                        let prev = sel_rects.iter().rev().find(|(k, _)| *k == si).map(|(_, p)| *p).filter(|p| (p.bottom() - r.top()).abs() < 0.5 && p.left() < r.right() && p.right() > r.left());
-                        let starts_here = s.start() >= line_start;
-                        let ends_here = s.end() <= line_start + line_len + 1;
-                        let next_line_len = if ends_here { 0 } else { doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count() };
-                        let next_right = (x_of(0) + (next_line_len as f32 + 0.6) * m.char_w).max(r.left() + bridge);
-                        let detached = next_right <= r.left() + 0.5;
-                        let rad = 4u8;
-                        let tl = prev.is_none_or(|p| p.left() > r.left() + 0.5);
-                        let tr = prev.is_none_or(|p| p.right() < r.right() - 0.5);
-                        let bl = ends_here || detached || x_of(0) > r.left() + 0.5;
-                        let br = ends_here || detached || next_right < r.right() - 0.5;
-                        let _ = starts_here;
-                        let cr = CornerRadius { nw: if tl { rad } else { 0 }, ne: if tr { rad } else { 0 }, sw: if bl { rad } else { 0 }, se: if br { rad } else { 0 } };
-                        text_painter.rect_filled(r, cr, sel_style.fill);
+                let parts = segs(a, b);
+                for (k, &(x0, x1, ry)) in parts.iter().enumerate() {
+                    let last = k + 1 == parts.len();
+                    let mut right = x1;
+                    if last && s.end() > line_start + line_len {
+                        right += m.char_w * 0.6; // le saut de ligne est sélectionné
                     }
-                    sel_rects.push((si, r));
+                    // Une ligne courte (vide) sous une ligne dont la sélection commence plus loin :
+                    // élargie jusqu'à la toucher, pour que la sélection reste d'un seul tenant.
+                    let bridge = 2.0 * m.char_w;
+                    if !sel_style.classic
+                        && let Some((_, p)) = sel_rects.iter().rev().find(|(k, p)| *k == si && (p.bottom() - ry).abs() < 0.5)
+                        && right < p.left() + bridge
+                    {
+                        right = p.left() + bridge;
+                    }
+                    // Une ligne vide au milieu de la sélection : aussi large que la plus courte de
+                    // ses voisines, sans encoche dans le contour.
+                    let blank = doc.line_text(line).trim().is_empty();
+                    if !sel_style.classic
+                        && blank
+                        && s.start() < line_start
+                        && s.end() > line_start + line_len
+                        && let Some((_, p)) = sel_rects.iter().rev().find(|(k, p)| *k == si && (p.bottom() - ry).abs() < 0.5)
+                    {
+                        let next = doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count();
+                        let next_end = if s.end() <= doc.line_start(line + 1) + next { s.end() - doc.line_start(line + 1) } else { next };
+                        let next_right = x_of(0) + next_end as f32 * m.char_w;
+                        right = right.max(p.right().min(next_right));
+                    }
+                    if right > x0 {
+                        let r = Rect::from_min_max(pos2(x0, ry), pos2(right, ry + m.line_h));
+                        if sel_style.classic {
+                            text_painter.rect_filled(r, CornerRadius::same(3), theme::selection());
+                        } else {
+                            // Coins arrondis seulement à l'extérieur de la forme (lignes voisines).
+                            let prev = sel_rects.iter().rev().find(|(k, _)| *k == si).map(|(_, p)| *p).filter(|p| (p.bottom() - r.top()).abs() < 0.5 && p.left() < r.right() && p.right() > r.left());
+                            let ends_here = last && s.end() <= line_start + line_len + 1;
+                            // Ce qui est sélectionné juste dessous : la rangée suivante de la ligne
+                            // coupée, ou la ligne suivante.
+                            let (next_left, next_right) = match parts.get(k + 1) {
+                                Some(&(nx0, nx1, _)) => (nx0, nx1.max(nx0 + bridge)),
+                                None => {
+                                    let next_line_len = if ends_here { 0 } else { doc.line_text(line + 1).trim_end_matches(['\n', '\r']).chars().count() };
+                                    (x_of(0), (x_of(0) + (next_line_len as f32 + 0.6) * m.char_w).max(r.left() + bridge))
+                                }
+                            };
+                            let detached = next_right <= r.left() + 0.5;
+                            let rad = 4u8;
+                            let tl = prev.is_none_or(|p| p.left() > r.left() + 0.5);
+                            let tr = prev.is_none_or(|p| p.right() < r.right() - 0.5);
+                            let bl = ends_here || detached || next_left > r.left() + 0.5;
+                            let br = ends_here || detached || next_right < r.right() - 0.5;
+                            let cr = CornerRadius { nw: if tl { rad } else { 0 }, ne: if tr { rad } else { 0 }, sw: if bl { rad } else { 0 }, se: if br { rad } else { 0 } };
+                            text_painter.rect_filled(r, cr, sel_style.fill);
+                        }
+                        sel_rects.push((si, r));
+                    }
                 }
             }
             // Guides d'indentation
@@ -1841,7 +2054,7 @@ impl EditorView {
                 let x = guide_x(level).round() + 0.5;
                 if x > text_rect.left() {
                     let color = if active { theme::GUIDE_ACTIVE } else { theme::GUIDE };
-                    text_painter.vline(x, y..=y + m.line_h, Stroke::new(1.0, color));
+                    text_painter.vline(x, y..=line_bottom, Stroke::new(1.0, color));
                 }
             }
             // Séparateur de méthodes
@@ -1853,7 +2066,9 @@ impl EditorView {
                 for p in [a, b] {
                     if p >= line_start && p < line_start + line_len.max(1) && doc.line_of(p) == line {
                         let c = p - line_start;
-                        let r = Rect::from_min_max(pos2(x_of(c) - 0.5, y + 2.0), pos2(x_of(c + 1) + 0.5, y + m.line_h - 2.0));
+                        let ry = row_y(c);
+                        let next_x = if row_y(c + 1) == ry { x_of(c + 1) } else { x_of(c) + m.char_w };
+                        let r = Rect::from_min_max(pos2(x_of(c) - 0.5, ry + 2.0), pos2(next_x + 0.5, ry + m.line_h - 2.0));
                         text_painter.rect_filled(r, CornerRadius::same(3), theme::PAIR_FILL);
                         text_painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, theme::PAIR_STROKE), StrokeKind::Inside);
                     }
@@ -1861,15 +2076,19 @@ impl EditorView {
             }
             // Occurrences du nom sous le curseur : pastilles, ambrées là où on écrit.
             for &(a, b, write) in usages.get(&line).map_or(&[][..], |v| v.as_slice()) {
-                let r = Rect::from_min_max(pos2(x_of(a) - 1.0, y + 2.0), pos2(x_of(b) + 1.0, y + m.line_h - 2.0));
                 let origin = line == caret.0 && a <= caret.1 && caret.1 <= b;
-                usage_mark(&text_painter, opts.usage_style, r, write, origin);
+                for (x0, x1, ry) in segs(a, b) {
+                    let r = Rect::from_min_max(pos2(x0 - 1.0, ry + 2.0), pos2(x1 + 1.0, ry + m.line_h - 2.0));
+                    usage_mark(&text_painter, opts.usage_style, r, write, origin);
+                }
             }
             // Indications : une pastille discrète sous chaque nom de paramètre.
             for &(a, b) in &laid.inlays {
-                let x0 = origin.x + laid.galley.pos_from_cursor(CCursor::new(a)).min.x;
+                let pa = laid.galley.pos_from_cursor(CCursor::new(a));
+                let x0 = origin.x + pa.min.x;
                 let x1 = origin.x + laid.galley.pos_from_cursor(CCursor::new(b.saturating_sub(1))).min.x;
-                let r = Rect::from_min_max(pos2(x0 - 1.0, y + 3.5), pos2(x1 + 1.0, y + m.line_h - 3.5));
+                let ry = if laid.rows.is_empty() { y } else { origin.y + pa.min.y };
+                let r = Rect::from_min_max(pos2(x0 - 1.0, ry + 3.5), pos2(x1 + 1.0, ry + m.line_h - 3.5));
                 text_painter.rect_filled(r, CornerRadius::same(4), theme::INLAY_BG);
             }
             text_painter.galley(origin, laid.galley.clone(), theme::code_text());
@@ -1878,7 +2097,8 @@ impl EditorView {
                     let a = laid.galley.pos_from_cursor(CCursor::new(col));
                     let b = laid.galley.pos_from_cursor(CCursor::new(col + 1));
                     let side = (m.line_h * 0.82).min(m.font.size * 1.25);
-                    let center = pos2(origin.x + (a.min.x + b.min.x) / 2.0, y + m.line_h / 2.0);
+                    let ry = if laid.rows.is_empty() { y } else { origin.y + a.min.y };
+                    let center = pos2(origin.x + (a.min.x + b.min.x) / 2.0, ry + m.line_h / 2.0);
                     let r = Rect::from_center_size(center, vec2(side, side));
                     text_painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
@@ -1893,8 +2113,8 @@ impl EditorView {
                 };
                 let font = FontId::proportional((m.font.size * 0.8).max(10.0));
                 let g = ui.fonts_mut(|f| f.layout_no_wrap(label, font, theme::INLAY_TEXT));
-                let x = origin.x + laid.galley.size().x + m.char_w * 2.0;
-                let r = Rect::from_min_size(pos2(x, y + (m.line_h - g.size().y) / 2.0), g.size());
+                let x = tail_x + m.char_w * 2.0;
+                let r = Rect::from_min_size(pos2(x, tail_y + (m.line_h - g.size().y) / 2.0), g.size());
                 let resp = ui.interact(r.expand(2.0), ui.scope_id().with(("usages", line)), if opts.blocked { Sense::hover() } else { Sense::click() });
                 let color = if resp.hovered() { theme::ACCENT_TEXT } else if n == 0 { theme::INLAY_TEXT.gamma_multiply(0.6) } else { theme::INLAY_TEXT };
                 if resp.hovered() {
@@ -1910,8 +2130,8 @@ impl EditorView {
             if let Some((_, icon, label)) = self.writing.as_ref().filter(|w| w.0 == line) {
                 let s = (m.line_h * 0.62).round();
                 let g = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), FontId::proportional(m.font.size * 0.78), theme::ACCENT_TEXT));
-                let x = origin.x + laid.galley.size().x + m.char_w * 2.0;
-                let chip = Rect::from_min_size(pos2(x, y + (m.line_h - s - 6.0) / 2.0), vec2(s + g.size().x + 18.0, s + 6.0));
+                let x = tail_x + m.char_w * 2.0;
+                let chip = Rect::from_min_size(pos2(x, tail_y + (m.line_h - s - 6.0) / 2.0), vec2(s + g.size().x + 18.0, s + 6.0));
                 text_painter.rect(chip, CornerRadius::same(6), crate::widgets::alpha(theme::ACCENT, 0.14), Stroke::new(1.0, crate::widgets::alpha(theme::ACCENT_TEXT, 0.35)), StrokeKind::Inside);
                 crate::icons::paint_color(&text_painter, *icon, Rect::from_min_size(pos2(chip.left() + 5.0, chip.top() + 3.0), vec2(s, s)));
                 text_painter.galley(pos2(chip.left() + s + 10.0, chip.center().y - g.size().y / 2.0), g, theme::ACCENT_TEXT);
@@ -1922,8 +2142,9 @@ impl EditorView {
                 // des lignes suivantes (de leur premier caractère au plus long).
                 let first_len: usize = self.ghost_colors.1.first().map_or(0, |p| p.iter().map(|(t, _)| t.chars().count()).sum());
                 let d0 = to_display(&laid.map, gcol);
-                let x0 = origin.x + laid.galley.pos_from_cursor(CCursor::new(d0)).min.x;
-                let x1 = origin.x + laid.galley.pos_from_cursor(CCursor::new(d0 + first_len)).min.x;
+                let x0 = gx(d0);
+                let x1 = gx(d0 + first_len);
+                let gy0 = row_y(gcol);
                 let mut block: Option<Rect> = None;
                 for (k, parts) in self.ghost_colors.1.iter().enumerate().skip(1) {
                     let mut job = LayoutJob { wrap: egui::text::TextWrapping::no_max_width(), ..Default::default() };
@@ -1931,7 +2152,7 @@ impl EditorView {
                         job.append(piece, 0.0, TextFormat { font_id: m.font.clone(), color: *color, ..Default::default() });
                     }
                     let g = ui.fonts_mut(|f| f.layout_job(job));
-                    let gy = y + k as f32 * m.line_h;
+                    let gy = line_bottom - m.line_h + k as f32 * m.line_h;
                     let left = text_rect.left() + pad - self.scroll.x;
                     let lead = parts.iter().map(|(t, _)| t.as_str()).collect::<String>().chars().take_while(|c| *c == ' ' || *c == '\t').count() as f32 * m.char_w;
                     if g.size().x > lead + 1.0 {
@@ -1946,7 +2167,7 @@ impl EditorView {
                 };
                 let mut last = None;
                 if x1 > x0 + 1.0 {
-                    let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + m.line_h));
+                    let r = Rect::from_min_max(pos2(x0, gy0), pos2(x1, gy0 + m.line_h));
                     frame(r);
                     last = Some(r);
                 }
@@ -1965,21 +2186,23 @@ impl EditorView {
             }
             // Variables réaffectées : un trait fin de leur couleur, comme RustRover.
             if !reassigned.is_empty() {
-                let uy = (y + m.line_h / 2.0 + m.font.size * 0.62).round() + 0.5;
                 for &(a, b) in &reassigned {
                     let hl = spans.iter().find(|sp| sp.0 <= a && a < sp.1).map(|sp| sp.2);
                     let color = hl.map_or(theme::code_text(), |h| theme::syntax(h).0).gamma_multiply(theme::REASSIGNED);
-                    text_painter.hline(x_of(a)..=x_of(b), uy, Stroke::new(1.0, color));
+                    for (x0, x1, ry) in segs(a, b) {
+                        let uy = (ry + m.line_h / 2.0 + m.font.size * 0.62).round() + 0.5;
+                        text_painter.hline(x0..=x1, uy, Stroke::new(1.0, color));
+                    }
                 }
             }
             // Région repliée : résumé cliquable après la ligne.
             if let Some(&(_, end)) = doc.folds.iter().find(|&&(a, _)| a == line) {
                 let label = doc.fold_placeholder(end);
                 let g = ui.fonts_mut(|f| f.layout_no_wrap(label, m.font.clone(), theme::MUTED));
-                let x = origin.x + laid.galley.size().x + m.char_w;
-                let r = Rect::from_min_size(pos2(x, y + 3.0), vec2(g.size().x + m.char_w, m.line_h - 6.0));
+                let x = tail_x + m.char_w;
+                let r = Rect::from_min_size(pos2(x, tail_y + 3.0), vec2(g.size().x + m.char_w, m.line_h - 6.0));
                 text_painter.rect_filled(r, CornerRadius::same(4), theme::RAISE_2);
-                text_painter.galley(pos2(r.left() + m.char_w * 0.5, y + (m.line_h - g.size().y) / 2.0), g, theme::MUTED);
+                text_painter.galley(pos2(r.left() + m.char_w * 0.5, tail_y + (m.line_h - g.size().y) / 2.0), g, theme::MUTED);
                 if response.clicked() && pointer.is_some_and(|p| r.contains(p)) {
                     placeholder_click = Some(line);
                 }
@@ -1997,18 +2220,20 @@ impl EditorView {
                     (a, b)
                 };
                 b = b2.max(a + 1);
-                let (x0, x1) = (x_of(a), x_of(b.min(line_len)).max(x_of(a) + m.char_w));
-                wavy(&text_painter, x0, x1, y + m.line_h - 3.0, d.severity.color());
                 worst = worst.max(Some(d.severity));
-                if let Some(p) = hover_pos
-                    && p.y >= y
-                    && p.y < y + m.line_h
-                    && p.x >= x0 - 2.0
-                    && p.x <= x1 + 2.0
-                    && !hovered_diag.iter().any(|h| h.message == d.message && h.source == d.source)
-                {
-                    hovered_diag.push(d);
-                    hovered_line_y = y + m.line_h;
+                for (x0, x1, ry) in segs(a, b.min(line_len)) {
+                    let x1 = x1.max(x0 + m.char_w);
+                    wavy(&text_painter, x0, x1, ry + m.line_h - 3.0, d.severity.color());
+                    if let Some(p) = hover_pos
+                        && p.y >= ry
+                        && p.y < ry + m.line_h
+                        && p.x >= x0 - 2.0
+                        && p.x <= x1 + 2.0
+                        && !hovered_diag.iter().any(|h| h.message == d.message && h.source == d.source)
+                    {
+                        hovered_diag.push(d);
+                        hovered_line_y = ry + m.line_h;
+                    }
                 }
             }
             if let Some(sev) = worst {
@@ -2026,7 +2251,8 @@ impl EditorView {
                 for s in &doc.sels {
                     if s.head >= line_start && s.head <= line_start + line_len && doc.line_of(s.head) == line {
                         let x = x_of(s.head - line_start);
-                        let r = Rect::from_min_size(pos2(x - 1.0, y + m.line_h * 0.12), vec2(2.0, m.line_h * 0.76));
+                        let ry = row_y(s.head - line_start);
+                        let r = Rect::from_min_size(pos2(x - 1.0, ry + m.line_h * 0.12), vec2(2.0, m.line_h * 0.76));
                         text_painter.rect_filled(r, CornerRadius::same(1), if focused { theme::ACCENT } else { theme::FAINT });
                     }
                 }
@@ -2036,6 +2262,12 @@ impl EditorView {
             let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
             let num_x = if mark_w > 0.0 { mark_zone.left() } else { fold_zone.left() } - m.char_w * 0.6 - num.size().x;
             painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
+            // Rangées suivantes d'une ligne coupée : une petite flèche à la place du numéro.
+            for k in 1..nrows {
+                let cy = y + (k as f32 + 0.5) * m.line_h;
+                let right = if mark_w > 0.0 { mark_zone.left() } else { fold_zone.left() } - m.char_w * 0.6;
+                painter.text(pos2(right, cy), egui::Align2::RIGHT_CENTER, "↪", FontId::proportional(m.font.size * 0.8), theme::GUIDE_ACTIVE);
+            }
             // Signet : un petit ruban devant le numéro.
             if let Some(&(_, digit)) = opts.numbered.iter().find(|b| b.0 == line) {
                 // Signet numéroté : son chiffre dans une pastille.
@@ -2080,6 +2312,16 @@ impl EditorView {
                 let h = (m.line_h * 0.24).min(run_w * 0.3);
                 let color = if hot { theme::mix(theme::SUCCESS, theme::TEXT, 0.25) } else { theme::SUCCESS };
                 painter.add(Shape::convex_polygon(vec![pos2(c.x - h * 0.75, c.y - h), pos2(c.x + h, c.y), pos2(c.x - h * 0.75, c.y + h)], color, Stroke::NONE));
+            }
+            // Test : ▶ pas encore lancé, ✓ réussi, ✗ en échec ; fond au survol.
+            if let Some(&(_, state)) = opts.tests.iter().find(|t| t.0 == line) {
+                let c = pos2(run_zone.center().x, y + m.line_h / 2.0);
+                let hot = hover_p.is_some_and(|p| run_zone.contains(p) && p.y >= y && p.y < y + m.line_h);
+                if hot {
+                    painter.rect_filled(Rect::from_center_size(c, vec2(run_w - 2.0, m.line_h - 2.0)), CornerRadius::same(4), theme::SUCCESS.gamma_multiply(0.18));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                crate::testrun::paint_state(&painter, c, (m.line_h * 0.26).min(run_w * 0.34), state);
             }
             // git blame : date et auteur, en petit, à gauche de la gouttière.
             if let Some(label) = opts.blame.and_then(|b| b.get(line)).filter(|l| !l.is_empty()) {
@@ -2164,10 +2406,18 @@ impl EditorView {
             let gp = painter.with_clip_rect(Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(fold_zone.right(), rect.bottom())));
             let first_row = (self.scroll.y / m.line_h).floor().max(0.0) as usize;
             let last_row = first_row + (rect.height() / m.line_h).ceil() as usize + 1;
-            let y_of = |line: usize| rect.top() + doc.line_to_row(line.min(doc.len_lines().saturating_sub(1))) as f32 * m.line_h - self.scroll.y + if line >= doc.len_lines() { m.line_h } else { 0.0 };
+            let y_of = |line: usize| {
+                let l = line.min(doc.len_lines().saturating_sub(1));
+                rect.top() + doc.line_to_vrow(l) as f32 * m.line_h - self.scroll.y + if line >= doc.len_lines() { doc.line_rows(l) as f32 * m.line_h } else { 0.0 }
+            };
+            // Bas d'une ligne : sous sa dernière rangée.
+            let bottom_of = |line: usize| {
+                let l = line.min(doc.len_lines().saturating_sub(1));
+                rect.top() + (doc.line_to_vrow(l) + doc.line_rows(l)) as f32 * m.line_h - self.scroll.y
+            };
             let hovered = hover_p.and_then(|p| git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y));
             for (i, c) in opts.git_changes.iter().enumerate() {
-                let (r0, r1) = (doc.line_to_row(c.lines.start.min(doc.len_lines().saturating_sub(1))), doc.line_to_row(c.lines.end.saturating_sub(1).min(doc.len_lines().saturating_sub(1))));
+                let (r0, r1) = (doc.line_to_vrow(c.lines.start.min(doc.len_lines().saturating_sub(1))), doc.line_to_vrow(c.lines.end.saturating_sub(1).min(doc.len_lines().saturating_sub(1))));
                 if r1 + 1 < first_row || r0 > last_row {
                     continue;
                 }
@@ -2180,7 +2430,7 @@ impl EditorView {
                     }
                     kind => {
                         let color = if kind == tenet_core::diff::ChangeKind::Added { theme::GIT_ADDED } else { theme::GIT_MODIFIED };
-                        let (y0, y1) = (y_of(c.lines.start), y_of(c.lines.end.saturating_sub(1)) + m.line_h);
+                        let (y0, y1) = (y_of(c.lines.start), bottom_of(c.lines.end.saturating_sub(1)));
                         let w = if wide { 5.0 } else { 3.0 };
                         gp.rect_filled(Rect::from_min_max(pos2(x, y0 + 1.0), pos2(x + w, y1 - 1.0)), 1.0, color);
                     }
@@ -2203,10 +2453,11 @@ impl EditorView {
 
         // Complétion
         if let Some(c) = &self.completion {
-            let (line, col) = doc.line_col(doc.primary().head);
-            let row = doc.line_to_row(line);
+            let head = doc.primary().head;
+            let (row, _) = screen_of(doc, head);
             let y = rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y;
-            let x = text_rect.left() + pad - self.scroll.x + doc.visual_col(line, col.saturating_sub(c.prefix_chars)) as f32 * m.char_w - 8.0;
+            let (_, scol) = screen_of(doc, head.saturating_sub(c.prefix_chars).max(doc.line_start(doc.line_of(head))));
+            let x = text_rect.left() + pad - self.scroll.x + scol as f32 * m.char_w - 8.0;
             let layer = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("completion"));
             let cp = ui.ctx().layer_painter(layer);
             let row_h = m.line_h.max(22.0);
@@ -2266,10 +2517,10 @@ impl EditorView {
                     if l0 != l1 {
                         continue;
                     }
-                    let row = doc.line_to_row(l0);
+                    let ((row, s0), (row1, s1)) = (screen_of(doc, doc.pos(l0, c0)), screen_of(doc, doc.pos(l1, c1)));
                     let y = rect.top() + row as f32 * m.line_h - self.scroll.y;
-                    let x0 = text_rect.left() + pad - self.scroll.x + doc.visual_col(l0, c0) as f32 * m.char_w;
-                    let x1 = text_rect.left() + pad - self.scroll.x + doc.visual_col(l1, c1) as f32 * m.char_w;
+                    let x0 = text_rect.left() + pad - self.scroll.x + s0 as f32 * m.char_w;
+                    let x1 = if row1 == row { text_rect.left() + pad - self.scroll.x + s1 as f32 * m.char_w } else { text_rect.right() - pad };
                     let fr = Rect::from_min_max(pos2(x0 - 2.0, y + 1.0), pos2(x1.max(x0 + 2.0) + 2.0, y + m.line_h - 1.0));
                     let color = if g == sn.current { theme::ACCENT } else { theme::mix(theme::SOLID, theme::ACCENT, 0.45) };
                     painter.rect_stroke(fr, 3.0, Stroke::new(1.0, color), StrokeKind::Outside);
@@ -2279,9 +2530,8 @@ impl EditorView {
 
         // ---- bulles d'aide (paramètres au-dessus de l'appel, documentation sous le nom)
         let char_pos = |pos: usize| {
-            let (line, col) = doc.line_col(pos);
-            let row = doc.line_to_row(line);
-            let x = text_rect.left() + pad - self.scroll.x + doc.visual_col(line, col) as f32 * m.char_w;
+            let (row, scol) = screen_of(doc, pos);
+            let x = text_rect.left() + pad - self.scroll.x + scol as f32 * m.char_w;
             (x, rect.top() + row as f32 * m.line_h - self.scroll.y)
         };
         let bounds = full;
@@ -2336,8 +2586,8 @@ impl EditorView {
         let track = track_r.shrink2(vec2(0.0, 3.0));
         let total_lines = doc.len_lines().max(1) as f32;
         // Position dans la bande proportionnelle aux lignes affichées (repliage compris).
-        let rows = doc.visible_lines().max(1) as f32;
-        let y_of_line = |line: usize| track.top() + track.height() * (doc.line_to_row(line) as f32 / rows);
+        let rows = doc.visible_vrows().max(1) as f32;
+        let y_of_line = |line: usize| track.top() + track.height() * (doc.line_to_vrow(line) as f32 / rows);
         let _ = total_lines;
 
         // Méthodes et classes : traits discrets à gauche.
@@ -2363,8 +2613,8 @@ impl EditorView {
             let y0 = y_of_line(c.lines.start.min(last));
             let (color, y1) = match c.kind {
                 tenet_core::diff::ChangeKind::Deleted => (theme::GIT_DELETED, y0 + 2.0),
-                tenet_core::diff::ChangeKind::Added => (theme::GIT_ADDED, y_of_line(c.lines.end.min(last + 1).saturating_sub(1)) + track.height() / rows),
-                tenet_core::diff::ChangeKind::Modified => (theme::GIT_MODIFIED, y_of_line(c.lines.end.min(last + 1).saturating_sub(1)) + track.height() / rows),
+                tenet_core::diff::ChangeKind::Added => (theme::GIT_ADDED, y_of_line(c.lines.end.min(last + 1).saturating_sub(1)) + track.height() * doc.line_rows(c.lines.end.min(last + 1).saturating_sub(1)) as f32 / rows),
+                tenet_core::diff::ChangeKind::Modified => (theme::GIT_MODIFIED, y_of_line(c.lines.end.min(last + 1).saturating_sub(1)) + track.height() * doc.line_rows(c.lines.end.min(last + 1).saturating_sub(1)) as f32 / rows),
             };
             let y1 = y1.max(y0 + 2.0);
             painter.rect_filled(Rect::from_min_max(pos2(track_r.right() - 6.0, y0 - 1.0), pos2(track_r.right() - 2.0, y1)), 1.0, color);
@@ -2412,7 +2662,7 @@ impl EditorView {
             // Bulle : ligne et méthode à cet endroit (ou au centre de l'écran pendant le glisser).
             if let Some(q) = r.hover_pos().or(r.interact_pointer_pos()).filter(|_| hot) {
                 let row = if r.dragged() { ((self.scroll.y + rect.height() / 2.0) / m.line_h) as usize } else { (((q.y - track.top()) / track.height()).clamp(0.0, 1.0) * rows) as usize };
-                let line = doc.row_to_line(row);
+                let line = doc.vrow_to_line(row).0;
                 let mut text = tr!("Ligne {}", line + 1);
                 if let Some(item) = doc.outline_cached().and_then(|o| o.iter().rev().find(|i| i.top_line <= line)) {
                     text = format!("{text} · {}", item.name);
@@ -2985,10 +3235,6 @@ impl EditorView {
                 (true, false)
             }
             Event::Key { key, pressed: true, modifiers, .. } => {
-                if *key == Key::Space && modifiers.command {
-                    self.update_completion(doc, true);
-                    return (true, false);
-                }
                 let backspace = *key == Key::Backspace;
                 let handled = self.handle_key(doc, *key, *modifiers);
                 if backspace && self.completion.is_some() {
@@ -3001,24 +3247,78 @@ impl EditorView {
         }
     }
 
-    /// Raccourcis d'édition, à la IntelliJ (avec les personnalisations de Fabio).
+    /// Mode colonne : Maj-flèche agrandit (ou réduit) le rectangle d'une colonne ou d'une ligne.
+    /// Le rectangle repart du curseur principal si les sélections ont changé depuis.
+    fn extend_column(&mut self, doc: &mut Document, key: Key) {
+        let (anchor, head) = match &self.column {
+            Some((a, h, sels)) if *sels == doc.sels => (*a, *h),
+            _ => {
+                let p = doc.primary();
+                let ((al, ac), (hl, hc)) = (doc.line_col(p.anchor), doc.line_col(p.head));
+                ((al, doc.visual_col(al, ac)), (hl, doc.visual_col(hl, hc)))
+            }
+        };
+        let head = match key {
+            Key::ArrowLeft => (head.0, head.1.saturating_sub(1)),
+            Key::ArrowRight => (head.0, head.1 + 1),
+            Key::ArrowUp => (doc.step_visible(head.0, -1), head.1),
+            _ => (doc.step_visible(head.0, 1), head.1),
+        };
+        doc.select_column(anchor, head);
+        self.column = Some((anchor, head, doc.sels.clone()));
+    }
+
+    /// Une commande d'édition (`Scope::Editor`), venue de son raccourci. Faux si elle ne
+    /// s'applique pas ici (requête HTTP hors d'un fichier .http) : la touche suit son cours.
+    fn run_editor_command(&mut self, doc: &mut Document, cmd: crate::commands::Cmd) -> bool {
+        use crate::commands::Cmd;
+        match cmd {
+            Cmd::Undo => {
+                doc.undo();
+            }
+            Cmd::Redo => {
+                doc.redo();
+            }
+            Cmd::SelectAll => doc.select_all(),
+            Cmd::DeleteLine => doc.delete_lines(),
+            Cmd::ToggleComment => doc.toggle_comment(),
+            Cmd::NextOccurrence => doc.select_next_occurrence(),
+            Cmd::AllOccurrences => doc.select_all_occurrences(),
+            Cmd::CursorAbove => doc.add_cursor_vertical(false),
+            Cmd::CursorBelow => doc.add_cursor_vertical(true),
+            Cmd::MoveLineUp => doc.move_lines(false),
+            Cmd::MoveLineDown => doc.move_lines(true),
+            Cmd::PrevMember => doc.goto_member(false),
+            Cmd::NextMember => doc.goto_member(true),
+            Cmd::Fold => doc.fold_at_cursor(),
+            Cmd::Unfold => doc.unfold_at_cursor(),
+            Cmd::FoldAll => doc.fold_all(),
+            Cmd::UnfoldAll => doc.unfold_all(),
+            Cmd::Complete => self.update_completion(doc, true),
+            Cmd::HttpRun if doc.language == tenet_core::Language::Http => self.http_run = Some(doc.line_of(doc.primary().head)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Raccourcis d'édition : ceux des commandes (keymap.json appliqué), puis les touches de
+    /// déplacement et de saisie, fixes.
     fn handle_key(&mut self, doc: &mut Document, key: Key, mods: Modifiers) -> bool {
-        let (ctrl, shift, alt) = (mods.command, mods.shift, mods.alt);
+        if let Some(cmd) = crate::keymap::current().editor_command(key, mods)
+            && self.run_editor_command(doc, cmd)
+        {
+            return true;
+        }
+        let (ctrl, shift) = (mods.command, mods.shift);
         let page = self.page_lines;
         match key {
+            // Mode colonne (Alt-Maj-Inser) : Maj-flèches étendent un rectangle.
+            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown if self.column_mode && shift && !ctrl && !mods.alt => self.extend_column(doc, key),
             // Déplacements
             Key::ArrowLeft if ctrl => doc.move_sels(Move::WordLeft, shift),
             Key::ArrowRight if ctrl => doc.move_sels(Move::WordRight, shift),
             Key::ArrowLeft => doc.move_sels(Move::Left, shift),
             Key::ArrowRight => doc.move_sels(Move::Right, shift),
-            Key::ArrowUp if ctrl && shift && !alt => doc.move_lines(false),
-            Key::ArrowDown if ctrl && shift && !alt => doc.move_lines(true),
-            Key::ArrowUp if ctrl && !alt => doc.goto_member(false),
-            Key::ArrowDown if ctrl && !alt => doc.goto_member(true),
-            Key::ArrowUp if alt && shift => doc.move_lines(false),
-            Key::ArrowDown if alt && shift => doc.move_lines(true),
-            Key::ArrowUp if alt => doc.add_cursor_vertical(false),
-            Key::ArrowDown if alt => doc.add_cursor_vertical(true),
             Key::ArrowUp => doc.move_sels(Move::Up, shift),
             Key::ArrowDown => doc.move_sels(Move::Down, shift),
             Key::Home if ctrl => doc.move_sels(Move::DocStart, shift),
@@ -3028,7 +3328,6 @@ impl EditorView {
             Key::PageUp => doc.move_sels(Move::PageUp(page), shift),
             Key::PageDown => doc.move_sels(Move::PageDown(page), shift),
             // Édition
-            Key::Enter if ctrl && doc.language == tenet_core::Language::Http => self.http_run = Some(doc.line_of(doc.primary().head)),
             Key::Enter if shift => {
                 doc.move_sels(Move::End, false);
                 doc.type_text("\n");
@@ -3038,26 +3337,6 @@ impl EditorView {
             Key::Delete => doc.delete(ctrl),
             Key::Tab if !shift && self.expand_template_at_cursor(doc) => {}
             Key::Tab => doc.indent(shift),
-            Key::Z if ctrl && shift => {
-                doc.redo();
-            }
-            Key::Z if ctrl => {
-                doc.undo();
-            }
-            Key::D if ctrl && shift => doc.duplicate(),
-            Key::Y if ctrl => doc.delete_lines(),
-            Key::Slash | Key::Colon if ctrl => doc.toggle_comment(),
-            Key::A if ctrl => doc.select_all(),
-            // Repliage : Ctrl-moins / Ctrl-plus, avec Maj pour tout le fichier
-            Key::Minus if ctrl && shift => doc.fold_all(),
-            Key::Minus if ctrl => doc.fold_at_cursor(),
-            Key::Plus | Key::Equals if ctrl && shift => doc.unfold_all(),
-            Key::Plus | Key::Equals if ctrl => doc.unfold_at_cursor(),
-            // Multicurseur : F4 / Alt-J occurrence suivante, Ctrl-J / Maj-F4 toutes
-            Key::F4 if shift => doc.select_all_occurrences(),
-            Key::F4 if !ctrl => doc.select_next_occurrence(),
-            Key::J if alt => doc.select_next_occurrence(),
-            Key::J if ctrl => doc.select_all_occurrences(),
             Key::Escape => {
                 if doc.sels.len() > 1 {
                     let p = doc.primary();

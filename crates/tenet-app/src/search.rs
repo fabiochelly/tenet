@@ -517,7 +517,7 @@ mod tests {
         let settings = Settings::default();
         let files = list_files(&ctx, root, &settings, &[]);
         assert!(wait(&files) > 5);
-        assert!(files.shared.lock().unwrap().items.iter().any(|f| f == "src/search.rs" || f == "src\\\\search.rs"));
+        assert!(files.shared.lock().unwrap().items.iter().any(|f| f == "src/search.rs" || f == "src\\search.rs"));
         let hits = grep(&ctx, root, "lists_and_greps_this_crate", true, false, None, &settings, &[]);
         assert!(wait(&hits) >= 1);
         // Le dossier src exclu : plus rien, sauf si l'on cherche dedans.

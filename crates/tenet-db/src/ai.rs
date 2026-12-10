@@ -26,7 +26,9 @@ pub const SCHEMA_MAX_BYTES: usize = 48 * 1024;
 /// What is asked. `schema`: CREATE statements of the tables involved (structure only).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Task {
-    ExplainError { sql: String, error: String, server_version: String, schema_ddl: Vec<String> },
+    /// `known_tables`: names of the base's tables, given when the query names one that does
+    /// not exist (names only).
+    ExplainError { sql: String, error: String, server_version: String, schema_ddl: Vec<String>, known_tables: Vec<String> },
     ExplainQuery { sql: String, schema: Vec<String> },
     Optimize { sql: String, explain_rows: String, schema: Vec<String> },
     FromFrench { request: String, schema: Vec<String> },
@@ -102,11 +104,71 @@ fn push_sql(out: &mut String, title: &str, sql: &str) {
     out.push_str("\n```");
 }
 
+const FRENCH: &str = "Réponds toujours en français, de façon concise";
+
+/// The prompt of a task, its answer in another language than French: `answer_language` is an
+/// instruction such as "Answer in English.".
+pub fn build_prompt_in(task: &Task, answer_language: &str) -> Prompt {
+    let mut p = build_prompt(task);
+    if !answer_language.trim().is_empty() && !answer_language.contains("français") {
+        p.system = p.system.replacen(FRENCH, "Réponds de façon concise", 1);
+        p.system.push(' ');
+        p.system.push_str(answer_language.trim());
+    }
+    p
+}
+
+/// The tables a statement names (FROM, JOIN, UPDATE, INTO, TABLE), once each, without the
+/// names of its WITH clauses: (database if written, table).
+pub fn referenced_tables(sql: &str) -> Vec<(Option<String>, String)> {
+    use crate::sql::lexer::{Kind, significant, unquote};
+    let tokens = significant(sql);
+    // `WITH a AS (…), b AS (…)`: a and b are not tables.
+    let mut ctes: Vec<String> = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == Kind::Punct || !tokens.get(i + 1).is_some_and(|n| n.text(sql).eq_ignore_ascii_case("AS")) || !tokens.get(i + 2).is_some_and(|n| n.text(sql) == "(") {
+            continue;
+        }
+        let before = i.checked_sub(1).map(|k| tokens[k].text(sql).to_ascii_uppercase());
+        if matches!(before.as_deref(), Some("WITH" | "RECURSIVE" | ",")) {
+            ctes.push(unquote(t.text(sql)).to_lowercase());
+        }
+    }
+    let mut out: Vec<(Option<String>, String)> = Vec::new();
+    for r in crate::sql::complete::table_refs(&tokens, sql) {
+        if r.table.is_empty() || (r.db.is_none() && ctes.contains(&r.table.to_lowercase())) {
+            continue;
+        }
+        let same = |o: &(Option<String>, String)| o.1.eq_ignore_ascii_case(&r.table) && o.0.as_deref().map(str::to_lowercase) == r.db.as_deref().map(str::to_lowercase);
+        if !out.iter().any(same) {
+            out.push((r.db, r.table));
+        }
+    }
+    out
+}
+
+/// A CREATE statement as sent: the AUTO_INCREMENT counter (a hint of how many rows) taken out.
+pub fn structure_only(create: &str) -> String {
+    let mut out = String::with_capacity(create.len());
+    let mut rest = create;
+    while let Some(k) = rest.find(" AUTO_INCREMENT=") {
+        out.push_str(&rest[..k]);
+        let after = &rest[k + " AUTO_INCREMENT=".len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            out.push_str(" AUTO_INCREMENT=");
+        }
+        rest = &after[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The prompt of a task.
 pub fn build_prompt(task: &Task) -> Prompt {
     let mut u = String::new();
     match task {
-        Task::ExplainError { sql, error, server_version, schema_ddl } => {
+        Task::ExplainError { sql, error, server_version, schema_ddl, known_tables } => {
             u.push_str("Cette requête a échoué.");
             if !server_version.trim().is_empty() {
                 u.push_str(&format!(" Serveur : {}.", server_version.trim()));
@@ -117,6 +179,20 @@ pub fn build_prompt(task: &Task) -> Prompt {
             u.push_str(error.trim());
             u.push_str("\n```");
             push_schema(&mut u, schema_ddl);
+            if !known_tables.is_empty() {
+                let mut names = String::new();
+                for n in known_tables {
+                    if names.len() + n.len() > 4000 {
+                        names.push_str(", …");
+                        break;
+                    }
+                    if !names.is_empty() {
+                        names.push_str(", ");
+                    }
+                    names.push_str(n);
+                }
+                u.push_str(&format!("\n\nTables existantes de la base (noms seulement) : {names}"));
+            }
             u.push_str("\n\nExplique la cause de l'erreur en quelques phrases, puis donne la requête corrigée dans un seul bloc ```sql.");
         }
         Task::ExplainQuery { sql, schema } => {
@@ -668,6 +744,7 @@ mod tests {
             error: "You have an error in your SQL syntax".into(),
             server_version: "8.0.36".into(),
             schema_ddl: vec!["CREATE TABLE `clients` (`id` int)".into(), "  ".into()],
+            known_tables: vec![],
         };
         let p = build_prompt(&t);
         assert!(p.system.contains("français"));
@@ -680,6 +757,36 @@ mod tests {
         assert!(p.user.contains("aucune donnée"));
         // The prompt has no answer block to extract.
         assert_eq!(extract_sql(&p.user).as_deref(), Some("CREATE TABLE `clients` (`id` int);"));
+    }
+
+    #[test]
+    fn prompt_explain_error_with_tables_and_language() {
+        let sql = "SELECT c.nom, f.total FROM clients c JOIN shop.factures AS f ON f.client = c.id WHERE c.id IN (SELECT client FROM `avoirs`)";
+        let tables = referenced_tables(sql);
+        assert_eq!(tables, vec![(None, "clients".to_string()), (Some("shop".to_string()), "factures".to_string()), (None, "avoirs".to_string())]);
+        // WITH names are not tables; a table named twice comes once.
+        let with = "WITH r AS (SELECT * FROM ventes), s AS (SELECT 1) SELECT * FROM r JOIN ventes v ON 1 JOIN Ventes w ON 1";
+        assert_eq!(referenced_tables(with), vec![(None, "ventes".to_string())]);
+        assert_eq!(referenced_tables("UPDATE stock SET n = 1"), vec![(None, "stock".to_string())]);
+        assert_eq!(referenced_tables("INSERT INTO log (a) VALUES (1)"), vec![(None, "log".to_string())]);
+        assert!(referenced_tables("SELECT 1").is_empty());
+        let t = Task::ExplainError {
+            sql: sql.into(),
+            error: "Table 'shop.avoirs' doesn't exist".into(),
+            server_version: "11.4.2-MariaDB".into(),
+            schema_ddl: vec![structure_only("CREATE TABLE `clients` (\n  `id` int NOT NULL AUTO_INCREMENT\n) ENGINE=InnoDB AUTO_INCREMENT=4521 DEFAULT CHARSET=utf8mb4")],
+            known_tables: vec!["clients".into(), "factures".into(), "avoir".into()],
+        };
+        let p = build_prompt_in(&t, "Answer in English.");
+        assert!(p.system.ends_with("Answer in English."));
+        assert!(!p.system.contains("en français"));
+        assert!(p.user.contains("Serveur : 11.4.2-MariaDB."));
+        assert!(p.user.contains("Table 'shop.avoirs' doesn't exist"));
+        assert!(p.user.contains("`id` int NOT NULL AUTO_INCREMENT\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"), "{}", p.user);
+        assert!(!p.user.contains("4521"));
+        assert!(p.user.contains("(noms seulement) : clients, factures, avoir"));
+        // French stays French.
+        assert!(build_prompt_in(&t, "Réponds en français.").system.contains("Réponds toujours en français"));
     }
 
     #[test]
