@@ -64,51 +64,150 @@ pub fn instruct_model(setting: &str) -> Option<PathBuf> {
     found.into_iter().next().map(|(_, p)| p)
 }
 
-/// Le diff des fichiers retenus : (résumé --stat, patch), le patch coupé à `max` caractères.
-fn changes(top: &Path, files: &[(String, PathBuf)], max: usize) -> (String, String) {
-    let has_head = !git(top, &["rev-parse", "--verify", "-q", "HEAD"]).trim().is_empty();
-    let tracked: Vec<String> = files.iter().filter(|(c, _)| !c.contains('?')).map(|(_, r)| r.to_string_lossy().into_owned()).collect();
-    let base = if has_head { "HEAD" } else { "--cached" };
-    let mut stat = String::new();
-    let mut patch = String::new();
-    // Chaque fichier a sa part du budget : avec beaucoup de fichiers, le diff entier coupé
-    // net ne montrait que les premiers, et le modèle brodait sur le reste.
-    let n = files.len().max(1);
-    let share = (max / n).max(350);
-    let mut chunks: Vec<String> = Vec::new();
-    if !tracked.is_empty() {
-        let mut a = vec!["diff", base, "--stat=100", "--"];
-        a.extend(tracked.iter().map(String::as_str));
-        stat = git(top, &a);
-        let mut a = vec!["diff", base, "-U1", "--no-color", "--"];
-        a.extend(tracked.iter().map(String::as_str));
-        let full = git(top, &a);
-        for c in full.split("\ndiff --git ").filter(|c| !c.trim().is_empty()) {
-            // Sans les lignes d'en-tête inutiles (index, mode) : place au contenu.
-            let body: String = c.lines().filter(|l| !l.starts_with("index ") && !l.starts_with("diff --git") && !l.starts_with("--- ") && !l.contains("mode ")).map(|l| format!("{l}\n")).collect();
-            chunks.push(body);
+/// Un fichier verrouillé, minifié ou généré : son contenu n'apprend rien au modèle.
+fn generated(rel: &Path) -> bool {
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let path = rel.to_string_lossy().replace('\\', "/");
+    name.ends_with(".lock")
+        || matches!(name.as_str(), "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "composer.lock" | "cargo.lock" | "poetry.lock")
+        || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".map")
+        || ["vendor/", "node_modules/", "dist/", "build/", "target/"].iter().any(|d| path.starts_with(d) || path.contains(&format!("/{d}")))
+}
+
+/// Les déclarations d'un fichier (classes, fonctions, méthodes, règles CSS), nommées avec leur
+/// parent (« Classe::méthode »), avec leurs lignes (0 = première).
+fn declarations(rel: &Path, text: &str) -> Vec<(String, usize, usize)> {
+    let lang = tenet_core::Language::from_path(rel);
+    let rope = tenet_core::Rope::from_str(text);
+    let Some(syn) = tenet_core::syntax::Syntax::new(lang, &rope) else { return Vec::new() };
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut out = Vec::new();
+    for it in tenet_core::outline::outline(&syn, &rope) {
+        while stack.last().is_some_and(|(d, _)| *d >= it.depth) {
+            stack.pop();
         }
+        let name = match stack.last() {
+            Some((_, parent)) => format!("{parent}::{}", it.name),
+            None => it.name.clone(),
+        };
+        stack.push((it.depth, name.clone()));
+        out.push((name, it.top_line.min(it.line), it.end_line.max(it.line)));
     }
-    for (_, rel) in files.iter().filter(|(c, _)| c.contains('?')) {
-        stat.push_str(&format!(" {} (nouveau)\n", rel.display()));
-        let head: String = std::fs::read_to_string(top.join(rel)).unwrap_or_default().lines().take(30).map(|l| format!("+{l}\n")).collect();
-        chunks.push(format!("+++ b/{} (nouveau fichier)\n{head}", rel.display()));
-    }
-    for c in chunks {
-        if patch.len() >= max {
-            patch.push_str("[… autres fichiers omis …]\n");
+    out
+}
+
+/// La déclaration la plus intérieure qui contient la ligne `line`.
+fn innermost(decls: &[(String, usize, usize)], line: usize) -> Option<&str> {
+    decls.iter().filter(|(_, a, b)| *a <= line && line <= *b).min_by_key(|(_, a, b)| b - a).map(|(n, _, _)| n.as_str())
+}
+
+/// Une ligne qui dit quelque chose : ni vide, ni accolade ou ponctuation seule.
+fn telling(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+}
+
+/// Ce que les modifications font, fichier par fichier, préparé par Tenet plutôt que le diff brut :
+/// les fonctions et classes ajoutées, modifiées ou supprimées (trouvées par l'analyse
+/// syntaxique de l'ancienne et de la nouvelle version), le nombre de lignes, et quelques lignes
+/// changées significatives. Le petit modèle n'a plus qu'à formuler.
+fn summary(top: &Path, files: &[(String, PathBuf)], max: usize) -> String {
+    let has_head = !git(top, &["rev-parse", "--verify", "-q", "HEAD"]).trim().is_empty();
+    let share = (max / files.len().max(1)).clamp(300, 1600);
+    let mut out = String::new();
+    for (code, rel) in files {
+        let shown = rel.to_string_lossy().replace('\\', "/");
+        if generated(rel) {
+            out.push_str(&format!("- {shown} (fichier généré ou verrouillé, mis à jour)\n"));
+            continue;
+        }
+        let new_file = code.contains('?') || code.trim_start().starts_with('A');
+        let deleted = code.contains('D');
+        let new_text = if deleted { String::new() } else { std::fs::read_to_string(top.join(rel)).unwrap_or_default() };
+        let old_text = if new_file || !has_head { String::new() } else { git(top, &["show", &format!("HEAD:{shown}")]) };
+        // Lignes changées : (côté ancien, côté nouveau) d'après `git diff -U0`.
+        let (mut plus, mut minus): (Vec<(usize, String)>, Vec<(usize, String)>) = (Vec::new(), Vec::new());
+        if new_file {
+            plus = new_text.lines().enumerate().map(|(i, l)| (i, l.to_string())).collect();
+        } else if deleted {
+            minus = old_text.lines().enumerate().map(|(i, l)| (i, l.to_string())).collect();
+        } else {
+            let diff = git(top, &["diff", if has_head { "HEAD" } else { "--cached" }, "-U0", "--no-color", "--", &shown]);
+            let (mut o, mut n) = (0usize, 0usize);
+            for l in diff.lines() {
+                if let Some(h) = l.strip_prefix("@@ -") {
+                    let num = |s: &str| s.split(',').next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(1);
+                    let mut parts = h.split(' ');
+                    o = num(parts.next().unwrap_or("1")).saturating_sub(1);
+                    n = num(parts.next().unwrap_or("+1").trim_start_matches('+')).saturating_sub(1);
+                } else if l.starts_with("+++") || l.starts_with("---") {
+                } else if let Some(t) = l.strip_prefix('+') {
+                    plus.push((n, t.to_string()));
+                    n += 1;
+                } else if let Some(t) = l.strip_prefix('-') {
+                    minus.push((o, t.to_string()));
+                    o += 1;
+                }
+            }
+        }
+        if plus.is_empty() && minus.is_empty() {
+            continue;
+        }
+        let (new_decls, old_decls) = (declarations(rel, &new_text), declarations(rel, &old_text));
+        let old_names: std::collections::HashSet<&str> = old_decls.iter().map(|d| d.0.as_str()).collect();
+        let new_names: std::collections::HashSet<&str> = new_decls.iter().map(|d| d.0.as_str()).collect();
+        let (mut added, mut changed, mut removed): (Vec<&str>, Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new(), Vec::new());
+        fn push<'a>(v: &mut Vec<&'a str>, n: &'a str) {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        for (line, _) in &plus {
+            if let Some(n) = innermost(&new_decls, *line) {
+                if old_names.contains(n) { push(&mut changed, n) } else { push(&mut added, n) }
+            }
+        }
+        for (line, _) in &minus {
+            if let Some(n) = innermost(&old_decls, *line) {
+                if !new_names.contains(n) {
+                    push(&mut removed, n);
+                } else if !added.contains(&n) {
+                    push(&mut changed, n);
+                }
+            }
+        }
+        let state = if new_file { "nouveau" } else if deleted { "supprimé" } else { "modifié" };
+        let mut block = format!("- {shown} ({state}, +{} −{})\n", plus.len(), minus.len());
+        let list = |label: &str, v: &[&str]| if v.is_empty() { String::new() } else { format!("  {label} : {}\n", v.iter().take(12).copied().collect::<Vec<_>>().join(", ")) };
+        block.push_str(&list("ajouté", &added));
+        block.push_str(&list("modifié", &changed));
+        block.push_str(&list("supprimé", &removed));
+        // Quelques lignes qui parlent, les ajouts d'abord.
+        let mut lines: Vec<String> = Vec::new();
+        for (sign, set) in [('+', &plus), ('-', &minus)] {
+            for (_, l) in set.iter().filter(|(_, l)| telling(l)) {
+                if lines.len() >= 8 {
+                    break;
+                }
+                let t: String = l.trim().chars().take(110).collect();
+                lines.push(format!("  {sign} {t}\n"));
+            }
+        }
+        for l in lines {
+            if block.len() + l.len() > share {
+                break;
+            }
+            block.push_str(&l);
+        }
+        if out.len() + block.len() > max {
+            out.push_str("- … (autres fichiers)\n");
             break;
         }
-        let mut cut = c.len().min(share);
-        while !c.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        patch.push_str(&c[..cut]);
-        if cut < c.len() {
-            patch.push_str("[…]\n");
-        }
+        out.push_str(&block);
     }
-    (stat, patch)
+    out
 }
 
 /// Le style des derniers messages, en mots : langue et forme « type(portée): ».
@@ -155,7 +254,7 @@ fn wait_ready(addr: SocketAddr, cancel: &AtomicBool, secs: u64) -> bool {
     false
 }
 
-pub fn start(ctx: &egui::Context, top: &Path, files: Vec<(String, PathBuf)>, commit_model: &str, ai_server: &str, ai_model: &str) -> CommitGen {
+pub fn start(ctx: &egui::Context, top: &Path, files: Vec<(String, PathBuf)>, commit_model: &str, ai_server: &str, ai_model: &str, warm: Option<SocketAddr>) -> CommitGen {
     let shared = Arc::new(Mutex::new(State { phase: t("lecture des modifications…").into(), ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
     let (sh, cn, ctx, top) = (shared.clone(), cancel.clone(), ctx.clone(), top.to_path_buf());
@@ -171,7 +270,7 @@ pub fn start(ctx: &egui::Context, top: &Path, files: Vec<(String, PathBuf)>, com
                 }
                 ctx.request_repaint();
             };
-            let result = run(&top, &files, instruct.as_deref(), &base_model, &ai_addr, &cn, &|phase: &str| set(&|s| s.phase = phase.to_string()), &|piece: &str| {
+            let result = run(&top, &files, instruct.as_deref(), warm, &base_model, &ai_addr, &cn, &|phase: &str| set(&|s| s.phase = phase.to_string()), &|piece: &str| {
                 set(&|s| s.text.push_str(piece));
             });
             set(&|s| {
@@ -187,17 +286,28 @@ pub fn start(ctx: &egui::Context, top: &Path, files: Vec<(String, PathBuf)>, com
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, base_model: &Path, ai_addr: &str, cancel: &AtomicBool, phase: &dyn Fn(&str), piece: &dyn Fn(&str)) -> Result<(), String> {
+fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, warm: Option<SocketAddr>, base_model: &Path, ai_addr: &str, cancel: &AtomicBool, phase: &dyn Fn(&str), piece: &dyn Fn(&str)) -> Result<(), String> {
     let recent: Vec<String> = git(top, &["log", "--format=%s", "-8"]).lines().map(|l| l.chars().take(160).collect()).collect();
     let cancelled = || cancel.load(Ordering::SeqCst);
     if let Some(model) = instruct {
-        let (stat, patch) = changes(top, files, 14_000);
-        if stat.trim().is_empty() && patch.trim().is_empty() {
+        let facts = summary(top, files, 6_000);
+        if facts.trim().is_empty() {
             return Err(t("aucune modification dans les fichiers cochés").into());
         }
-        phase(t("chargement du modèle…"));
-        let (mut child, addr) = crate::ai::spawn_server(model, 16_384)?;
-        let _guard = KillOnDrop(&mut child);
+        // Le modèle tourne déjà s'il a été lancé à l'ouverture du panneau ; sinon on le lance.
+        let mut own = None;
+        let addr = match warm {
+            Some(a) => a,
+            None => {
+                let (child, a) = crate::ai::spawn_server(model, WARM_CTX)?;
+                own = Some(child);
+                a
+            }
+        };
+        let _guard = own.as_mut().map(KillOnDrop);
+        if !crate::ai::healthy(addr) {
+            phase(t("chargement du modèle…"));
+        }
         if !wait_ready(addr, cancel, 90) {
             return Err(if cancelled() { t("annulé").into() } else { t("le modèle ne démarre pas (llama-server)").into() });
         }
@@ -207,8 +317,8 @@ fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, base_mo
         let style = style_of(&recent);
         let body = serde_json::json!({
             "messages": [
-                {"role": "system", "content": format!("Tu écris le message de commit git qui résume les modifications fournies. Une seule ligne, moins de 90 caractères, {style}. Décris uniquement ce que montre le diff, sans inventer. Si plusieurs fichiers changent, résume le point commun. Réponds par le message seul.")},
-                {"role": "user", "content": format!("Fichiers modifiés :\n{stat}\nDiff :\n{patch}\n\nMessage de commit :")},
+                {"role": "system", "content": format!("Tu écris le message de commit git qui résume des modifications. On te donne, pour chaque fichier, les fonctions et classes ajoutées, modifiées ou supprimées, et quelques lignes changées (+ ajoutée, - retirée). Déduis-en l'intention du changement et écris-la. Une seule ligne, moins de 90 caractères, {style}. Ne cite pas de noms de fichiers sauf s'ils sont le sujet ; n'invente rien. Si plusieurs fichiers changent, résume le point commun. Réponds par le message seul.")},
+                {"role": "user", "content": format!("Modifications :\n{facts}\nMessage de commit :")},
             ],
             "temperature": 0.2,
             "max_tokens": 80,
@@ -235,8 +345,8 @@ fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, base_mo
         return Ok(());
     }
     // Le modèle de l'autocomplétion : continuation d'un « git commit -m " » après le diff.
-    let (stat, patch) = changes(top, files, 5_000);
-    if stat.trim().is_empty() && patch.trim().is_empty() {
+    let facts = summary(top, files, 4_000);
+    if facts.trim().is_empty() {
         return Err(t("aucune modification dans les fichiers cochés").into());
     }
     let mut own = None;
@@ -260,7 +370,7 @@ fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, base_mo
     };
     phase(t("rédaction…"));
     let log: String = recent.iter().take(5).map(|m| format!("{}\n", m.chars().take(100).collect::<String>())).collect();
-    let prompt = format!("$ git log --format=%s -5\n{log}$ git diff --stat\n{stat}$ git diff\n{patch}\n$ git commit -am \"");
+    let prompt = format!("$ git log --format=%s -5\n{log}$ tenet changes\n{facts}\n$ git commit -am \"");
     let body = serde_json::json!({"prompt": prompt, "n_predict": 80, "temperature": 0.1, "stop": ["\n", "\""], "stream": true, "cache_prompt": true});
     let mut all = String::new();
     let r = crate::ai::post_sse(addr, "/completion", &body, Duration::from_secs(60), &mut |v| {
@@ -281,6 +391,31 @@ fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, base_mo
     Ok(())
 }
 
+/// Taille de contexte du modèle « instruct » : le résumé tient en quelques milliers de jetons.
+const WARM_CTX: usize = 8192;
+
+/// Le modèle « instruct » chargé d'avance, tant que le panneau des modifications est ouvert :
+/// « Rédiger le message » n'attend plus son chargement. Arrêté quand on le lâche.
+pub struct Warm {
+    child: std::process::Child,
+    pub addr: SocketAddr,
+}
+
+impl Warm {
+    pub fn start(commit_model: &str) -> Option<Self> {
+        let model = instruct_model(commit_model)?;
+        let (child, addr) = crate::ai::spawn_server(&model, WARM_CTX).map_err(|e| eprintln!("modèle des commits : {e}")).ok()?;
+        Some(Warm { child, addr })
+    }
+}
+
+impl Drop for Warm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 struct KillOnDrop<'a>(&'a mut std::process::Child);
 
 impl Drop for KillOnDrop<'_> {
@@ -293,6 +428,17 @@ impl Drop for KillOnDrop<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `TENET_SUMMARY_REPO=… cargo test -p tenet-app show_summary -- --ignored --nocapture` :
+    /// le résumé envoyé au modèle pour les fichiers modifiés de ce dépôt.
+    #[test]
+    #[ignore]
+    fn show_summary() {
+        let Ok(top) = std::env::var("TENET_SUMMARY_REPO") else { return };
+        let top = PathBuf::from(top);
+        let files: Vec<(String, PathBuf)> = git(&top, &["status", "--porcelain"]).lines().filter(|l| l.len() > 3).map(|l| (l[..2].to_string(), PathBuf::from(&l[3..]))).collect();
+        println!("{}", summary(&top, &files, 6_000));
+    }
 
     #[test]
     fn spots_copies_and_style() {
