@@ -63,7 +63,7 @@ pub struct Settings {
     /// « kanagawa », « neon », « alabaster ». Survoler une valeur au-dessus de settings.json
     /// montre un aperçu.
     pub syntax_theme: String,
-    /// Autocomplétion par un modèle local (llama.cpp), désactivée par défaut : serveur (hôte:port, démarré par tenet
+    /// Autocomplétion par un modèle local (llama.cpp), jamais dans settings.json : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
     /// lignes au plus, pause de frappe avant la demande.
     pub ai_completion: bool,
@@ -128,7 +128,7 @@ impl Default for Settings {
             usage_style: "brackets-white".into(),
             selection_style: "outline".into(),
             syntax_theme: "graphite".into(),
-            ai_completion: false,
+            ai_completion: true,
             ai_server: String::new(),
             ai_model: String::new(),
             commit_model: String::new(),
