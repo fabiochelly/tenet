@@ -31,6 +31,8 @@ pub enum Highlight {
     Method,
     Type,
     TypeBuiltin,
+    /// Conversion de type : `(int)`, `(string)`.
+    TypeCast,
     Namespace,
     Operator,
     Punctuation,
@@ -67,7 +69,7 @@ impl Highlight {
 }
 
 impl Highlight {
-    const ALL: [Highlight; 36] = [
+    const ALL: [Highlight; 37] = [
         Self::Comment,
         Self::Keyword,
         Self::Modifier,
@@ -85,6 +87,7 @@ impl Highlight {
         Self::Method,
         Self::Type,
         Self::TypeBuiltin,
+        Self::TypeCast,
         Self::Namespace,
         Self::Operator,
         Self::Punctuation,
@@ -144,6 +147,7 @@ impl Highlight {
             ("function.macro", Highlight::Decorator),
             ("function", Highlight::Function),
             ("constructor", Highlight::Type),
+            ("type.cast", Highlight::TypeCast),
             ("type.builtin", Highlight::TypeBuiltin),
             ("type", Highlight::Type),
             ("namespace", Highlight::Namespace),
@@ -212,8 +216,9 @@ fn php_highlights() -> String {
         .replace("(variable_name) @variable\n", "(variable_name) @variable.php\n")
         .replace("\"$\" @operator", "")
         .replace("((name) @variable.builtin\n (#eq? @variable.builtin \"this\"))", "")
-        .replace("  (php_end_tag)\n] @tag", "  (php_end_tag)\n] @tag.php");
-    debug_assert!(q.contains("@variable.php") && q.contains("@tag.php"), "requête PHP inattendue");
+        .replace("  (php_end_tag)\n] @tag", "  (php_end_tag)\n] @tag.php")
+        .replace("(cast_type) @type.builtin", "(cast_type) @type.cast");
+    debug_assert!(q.contains("@variable.php") && q.contains("@tag.php") && q.contains("@type.cast"), "requête PHP inattendue");
     q
 }
 
