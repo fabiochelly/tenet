@@ -64,8 +64,9 @@ pub struct Settings {
     /// cyan-violet-rose), « hud » (coins néon), « glass » (verre teinté lumineux), « minimal »
     /// (texte seul). Survoler une valeur au-dessus de settings.json montre un aperçu.
     pub tab_style: String,
-    /// Occurrences du nom sous le curseur : « forme-couleur » (forme : brackets, frame ; couleur :
-    /// white, pink, gold, blue), ou « fill », « underline », « halo ».
+    /// Occurrences du nom sous le curseur : « fill », « underline », « halo », « frame », « brackets »,
+    /// ou une forme et une couleur : « brackets-white » « brackets-pink » « brackets-gold »
+    /// « brackets-blue » « frame-white » « frame-pink » « frame-gold » « frame-blue ».
     pub usage_style: String,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
@@ -82,8 +83,9 @@ pub struct Settings {
     pub ai_model: String,
     pub ai_max_lines: usize,
     pub ai_delay_ms: u64,
-    /// Modèle « instruct » (.gguf) qui écrit les messages de commit. Vide : le plus petit
-    /// fichier dont le nom contient « instruct » dans ~/.local/share/tenet/models, sinon le
+    /// Fichier du modèle local instruct (chemin d'un .gguf) qui rédige les textes quand doc_ai ou
+    /// commit_ai vaut local ; Gemini se choisit avec ces deux clés. Vide : le plus petit fichier
+    /// dont le nom contient instruct dans ~/.local/share/tenet/models, sinon le
     /// modèle de l'autocomplétion (plus sommaire).
     pub commit_model: String,
     /// Qui rédige les textes courants, fréquents (PHPDoc, corriger, expliquer, failles) :
