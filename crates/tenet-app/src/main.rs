@@ -1,5 +1,6 @@
 //! tenet : un IDE pour PHP, Python, HTML, JS et CSS, rapide et à la main de Fabio.
 
+mod emoji;
 mod findfiles;
 mod findui;
 mod ai;

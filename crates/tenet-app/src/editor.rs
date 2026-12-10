@@ -460,6 +460,8 @@ pub(crate) struct LaidLine {
     pub map: Option<Vec<usize>>,
     /// Indications insérées (noms de paramètres) : plages en colonnes affichées.
     pub inlays: Vec<(usize, usize)>,
+    /// Emoji à peindre en couleur : (colonne affichée, caractère). Leur glyphe est transparent.
+    pub emoji: Vec<(usize, char)>,
 }
 
 /// Ce qu'on ajoute à une ligne en plus de sa coloration.
@@ -571,6 +573,26 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
             faded[ds..de].fill(true);
         }
     }
+    // Emoji en couleur : glyphe invisible (il garde sa place), l'image est peinte par-dessus.
+    let mut emoji = Vec::new();
+    if !job.text.is_ascii() {
+        let chars: Vec<char> = job.text.chars().collect();
+        let mut clear = None;
+        for (i, &c) in chars.iter().enumerate() {
+            if !c.is_ascii() && crate::emoji::wanted(c, chars.get(i + 1).copied()) {
+                let k = *clear.get_or_insert_with(|| {
+                    formats.push(TextFormat { font_id: m.font.clone(), color: Color32::TRANSPARENT, ..Default::default() });
+                    (formats.len() - 1) as u16
+                });
+                of[i] = k;
+                emoji.push((i, c));
+            } else if matches!(c, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}') {
+                // Sélecteurs de variante et liant : invisibles et presque sans largeur.
+                formats.push(TextFormat { font_id: FontId::new(0.5, m.font.family.clone()), color: Color32::TRANSPARENT, ..Default::default() });
+                of[i] = (formats.len() - 1) as u16;
+            }
+        }
+    }
     let byte_of: Vec<usize> = job.text.char_indices().map(|(b, _)| b).chain(std::iter::once(job.text.len())).collect();
     let mut i = 0;
     while i < total {
@@ -594,7 +616,7 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         });
     }
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    LaidLine { galley, map, inlays: inlay_ranges }
+    LaidLine { galley, map, inlays: inlay_ranges, emoji }
 }
 
 /// Longueur (octets) du prochain « mot » d'une proposition : espaces de tête (saut de ligne
@@ -1655,6 +1677,16 @@ impl EditorView {
                 text_painter.rect_filled(r, CornerRadius::same(4), theme::INLAY_BG);
             }
             text_painter.galley(origin, laid.galley.clone(), theme::CODE_TEXT);
+            for &(col, c) in &laid.emoji {
+                if let Some(tex) = crate::emoji::texture(ui.ctx(), c) {
+                    let a = laid.galley.pos_from_cursor(CCursor::new(col));
+                    let b = laid.galley.pos_from_cursor(CCursor::new(col + 1));
+                    let side = (m.line_h * 0.82).min(m.font.size * 1.25);
+                    let center = pos2(origin.x + (a.min.x + b.min.x) / 2.0, y + m.line_h / 2.0);
+                    let r = Rect::from_center_size(center, vec2(side, side));
+                    text_painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+            }
             // Compteur d'usages après une déclaration, comme les « code vision » d'IntelliJ.
             if let (Some(count), Some((name, col))) = (opts.usage_count, self.decls.1.get(&line)) {
                 let n = count(name);
