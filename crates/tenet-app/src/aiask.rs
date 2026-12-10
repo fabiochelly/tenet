@@ -2,7 +2,7 @@
 //! une sélection, chercher des failles de sécurité.
 //!
 //! Le modèle est celui du message de commit (un .gguf « instruct » du dossier des modèles, ou
-//! le réglage `commit_model`). Un seul `llama-server` lui est consacré, lancé à la première
+//! le réglage `local_model`). Un seul `llama-server` lui est consacré, lancé à la première
 //! demande sur un port libre par un fil qui vit autant que tenet (le serveur meurt avec lui),
 //! et arrêté après 10 minutes sans demande. Les demandes passent une par une.
 //!
@@ -215,12 +215,12 @@ fn largest_instruct(setting: &str) -> Option<PathBuf> {
 
 /// Envoie une demande ; `Err` si aucun modèle instruct n'est installé.
 pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: String, max_tokens: usize) -> Result<Job, String> {
-    if let Some(cfg) = crate::gemini::active(crate::gemini::Use::Doc) {
-        return Ok(ask_gemini(ctx, cfg, system, user, max_tokens));
+    if let Some(remote) = crate::textai::active(crate::textai::Use::Doc) {
+        return Ok(ask_remote(ctx, remote, system, user, max_tokens));
     }
     let model = largest_instruct(model_setting).ok_or_else(|| {
         let dir = crate::ai::default_model().parent().map(|d| d.display().to_string()).unwrap_or_default();
-        crate::i18n::tr!("Aucun modèle « instruct » : placez un .gguf dont le nom contient « instruct » dans {} (ou réglage commit_model)", dir)
+        crate::i18n::tr!("Aucun modèle « instruct » : placez un .gguf dont le nom contient « instruct » dans {} (ou réglage local_model)", dir)
     })?;
     let shared = Arc::new(Mutex::new(State { phase: t("en attente…").into(), ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -229,9 +229,9 @@ pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: Strin
     Ok(Job { shared, cancel, started: Instant::now() })
 }
 
-/// La même demande, envoyée à Gemini sur un fil à part.
-fn ask_gemini(ctx: &egui::Context, cfg: crate::gemini::Config, system: String, user: String, max_tokens: usize) -> Job {
-    let shared = Arc::new(Mutex::new(State { phase: t("Gemini…").into(), ..Default::default() }));
+/// La même demande, envoyée à Gemini ou Claude sur un fil à part.
+fn ask_remote(ctx: &egui::Context, remote: crate::textai::Remote, system: String, user: String, max_tokens: usize) -> Job {
+    let shared = Arc::new(Mutex::new(State { phase: t(remote.phase()).into(), ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
     let (sh, cn, ctx) = (shared.clone(), cancel.clone(), ctx.clone());
     std::thread::Builder::new()
@@ -239,7 +239,7 @@ fn ask_gemini(ctx: &egui::Context, cfg: crate::gemini::Config, system: String, u
         .spawn(move || {
             let start = Instant::now();
             let mut all = String::new();
-            let r = crate::gemini::stream(&cfg, &system, &user, max_tokens, &cn, &mut |p| all.push_str(p));
+            let r = remote.run(&system, &user, max_tokens, &cn, &mut |p| all.push_str(p));
             if let Ok(mut s) = sh.lock() {
                 s.text = all;
                 s.gen_ms = start.elapsed().as_millis() as u64;

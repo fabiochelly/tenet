@@ -32,7 +32,7 @@ impl App {
 
     fn ai_start(&mut self, ctx: &egui::Context, title: String, purpose: Purpose, region: Region, version: u64, prompt: (String, String), max_tokens: usize) {
         let file = self.ai_path();
-        let (job, outcome) = match aiask::ask(ctx, &self.settings.commit_model, prompt.0, prompt.1, max_tokens) {
+        let (job, outcome) = match aiask::ask(ctx, &self.settings.local_model, prompt.0, prompt.1, max_tokens) {
             Ok(j) => (Some(j), Outcome::Waiting),
             Err(e) => (None, Outcome::Error(e)),
         };

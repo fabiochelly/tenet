@@ -110,7 +110,7 @@ pub(super) fn prompt(code: &str, tags: &str) -> (String, String) {
 impl App {
     /// Après l'ajout d'un PHPDoc : demande sa description au modèle (rien sans modèle).
     pub(super) fn doc_fill_start(&mut self, ctx: &egui::Context) {
-        let model = self.settings.commit_model.clone();
+        let model = self.settings.local_model.clone();
         let Some(tab) = self.editor() else { return };
         let doc = &tab.doc;
         if doc.language != Language::Php {

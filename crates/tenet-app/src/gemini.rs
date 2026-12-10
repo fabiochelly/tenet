@@ -5,7 +5,6 @@
 //! Seul le code concerné par la demande part chez Google (la fonction, le résumé des
 //! modifications), jamais le projet entier.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -16,15 +15,6 @@ pub struct Config {
     pub key: String,
     pub model: String,
 }
-
-/// Les deux usages : textes courants (PHPDoc, corriger, expliquer…) et messages de commit.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Use {
-    Doc,
-    Commit,
-}
-
-static CONFIG: Mutex<[Option<Config>; 2]> = Mutex::new([None, None]);
 
 /// Modèle par défaut : rapide et peu coûteux, largement suffisant pour ces textes courts.
 pub const DEFAULT_MODEL: &str = "gemini-3.1-flash-lite";
@@ -69,20 +59,6 @@ pub fn price_info(id: &str) -> Option<String> {
     }
     s.push_str(&tr!(" · tarifs du {}", PRICES_DATE));
     Some(s)
-}
-
-/// Applique les réglages : Gemini pour chaque usage où il est choisi (`doc_ai`, `commit_ai`).
-pub fn configure(s: &crate::settings::Settings) {
-    let key = if s.gemini_key.trim().is_empty() { std::env::var("GEMINI_API_KEY").unwrap_or_default() } else { s.gemini_key.trim().to_string() };
-    let pick = |choice: &str, model: &str, default: &str| {
-        choice.trim().eq_ignore_ascii_case("gemini").then(|| Config { key: key.clone(), model: if model.trim().is_empty() { default.to_string() } else { model.trim().to_string() } })
-    };
-    *CONFIG.lock().unwrap() = [pick(&s.doc_ai, &s.gemini_model, DEFAULT_MODEL), pick(&s.commit_ai, &s.gemini_commit_model, DEFAULT_COMMIT_MODEL)];
-}
-
-/// Gemini est choisi pour cet usage.
-pub fn active(u: Use) -> Option<Config> {
-    CONFIG.lock().unwrap()[u as usize].clone()
 }
 
 /// Le corps de la demande. Les modèles 2.5 « flash » réfléchissent par défaut, et cette
