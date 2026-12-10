@@ -138,9 +138,9 @@ fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
 }
 
-/// Tous les fichiers du projet, chemins relatifs à la racine.
-pub fn list_files(ctx: &egui::Context, root: &Path, settings: &Settings) -> Job<String> {
-    let (root, w) = (root.to_path_buf(), walker(root, settings));
+/// Tous les fichiers du projet, chemins relatifs à la racine, sauf ceux des dossiers exclus.
+pub fn list_files(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[PathBuf]) -> Job<String> {
+    let (root, w) = (root.to_path_buf(), walker_without(root, settings, excluded.to_vec()));
     job(ctx, 400_000, move |out| {
         w.build_parallel().run(|| {
             let root = root.clone();
@@ -515,7 +515,7 @@ mod tests {
         let ctx = egui::Context::default();
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let settings = Settings::default();
-        let files = list_files(&ctx, root, &settings);
+        let files = list_files(&ctx, root, &settings, &[]);
         assert!(wait(&files) > 5);
         assert!(files.shared.lock().unwrap().items.iter().any(|f| f == "src/search.rs" || f == "src\\\\search.rs"));
         let hits = grep(&ctx, root, "lists_and_greps_this_crate", true, false, None, &settings, &[]);
@@ -524,6 +524,10 @@ mod tests {
         let src = root.join("src");
         assert_eq!(wait(&grep(&ctx, root, "lists_and_greps_this_crate", true, false, None, &settings, std::slice::from_ref(&src))), 0);
         assert!(wait(&grep(&ctx, root, "lists_and_greps_this_crate", true, false, Some(&src), &settings, std::slice::from_ref(&src))) >= 1);
+        // Ctrl-Maj-N : aucun fichier d'un dossier exclu.
+        let listed = list_files(&ctx, root, &settings, std::slice::from_ref(&src));
+        wait(&listed);
+        assert!(!listed.shared.lock().unwrap().items.iter().any(|f| f.starts_with("src")));
     }
 
     /// Temps sur un vrai projet : `TENET_BENCH=~/Work/crmchelly cargo test -- --ignored --nocapture bench`
@@ -537,12 +541,12 @@ mod tests {
         let settings = Settings::default();
         for _ in 0..3 {
             let t = Instant::now();
-            let n = wait(&list_files(&ctx, &root, &settings));
+            let n = wait(&list_files(&ctx, &root, &settings, &[]));
             let walk = t.elapsed();
             let t = Instant::now();
             let h = wait(&grep(&ctx, &root, "function", false, false, None, &settings, &[]));
             if let Some(dump) = std::env::var_os("TENET_DUMP") {
-                let job = list_files(&ctx, &root, &settings);
+                let job = list_files(&ctx, &root, &settings, &[]);
                 wait(&job);
                 let mut v = job.shared.lock().unwrap().items.clone();
                 v.sort();
