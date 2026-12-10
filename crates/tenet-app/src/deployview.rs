@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use biodb_core::config::SshAuth;
+use tenet_db::config::SshAuth;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::deploy::{Config, Deployment, Mapping, SshHost};

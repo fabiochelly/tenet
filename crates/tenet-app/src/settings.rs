@@ -210,7 +210,7 @@ pub struct ProjectSession {
     pub numbered: Vec<(u8, PathBuf, usize, String)>,
     /// Dossiers exclus : absents du Ctrl-clic et de la recherche dans le projet.
     pub excluded: Vec<PathBuf>,
-    /// La base qui valide les requêtes SQL : (connexion biodb, base).
+    /// La base qui valide les requêtes SQL : (connexion le module base de données, base).
     #[serde(default)]
     pub sql_db: Option<(String, String)>,
 }

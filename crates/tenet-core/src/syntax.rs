@@ -259,8 +259,8 @@ pub fn is_sql_string(text: &str) -> bool {
 }
 
 /// La catégorie de couleur d'un jeton SQL (None : espace).
-fn sql_highlight(kind: biodb_sql::sql::lexer::Kind) -> Option<Highlight> {
-    use biodb_sql::sql::lexer::Kind;
+fn sql_highlight(kind: tenet_sql::sql::lexer::Kind) -> Option<Highlight> {
+    use tenet_sql::sql::lexer::Kind;
     Some(match kind {
         Kind::Space => return None,
         Kind::Comment => Highlight::SqlComment,
@@ -535,11 +535,11 @@ impl Syntax {
                     }
                 }
             }
-            // Les jetons du lexer de biodb, là où la chaîne n'a pas d'autre couleur (variables
+            // Les jetons du lexer du module base de données, là où la chaîne n'a pas d'autre couleur (variables
             // interpolées, séquences d'échappement).
             let sql_string = Highlight::SqlString as u8;
             let (ca, cb) = string_content(&text);
-            biodb_sql::sql::lexer::scan(&text[ca..cb], |tok| {
+            tenet_sql::sql::lexer::scan(&text[ca..cb], |tok| {
                 let Some(hl) = sql_highlight(tok.kind) else { return };
                 let (ka, kb) = ((a + ca + tok.start).max(start_byte), (a + ca + tok.end).min(end_byte));
                 if ka < kb {

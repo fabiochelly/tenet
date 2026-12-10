@@ -494,50 +494,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "biodb-app"
-version = "0.1.0"
-dependencies = [
- "biodb-core",
- "eframe",
- "egui",
- "egui_extras",
- "libc",
- "memmap2",
- "mysql_async",
- "rfd 0.17.2",
- "tokio",
- "ttf-parser",
-]
-
-[[package]]
-name = "biodb-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "base64 0.23.1",
- "biodb-sql",
- "flate2",
- "mysql_async",
- "quick-xml 0.42.0",
- "reqwest",
- "rusqlite",
- "russh",
- "rust_xlsxwriter",
- "secret-service",
- "serde",
- "serde_json",
- "tokio",
- "zstd",
-]
-
-[[package]]
-name = "biodb-sql"
-version = "0.1.0"
-dependencies = [
- "sqlparser",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6474,9 +6430,6 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "arboard",
- "biodb-app",
- "biodb-core",
- "biodb-sql",
  "eframe",
  "egui",
  "egui_extras",
@@ -6499,6 +6452,9 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "tenet-core",
+ "tenet-db",
+ "tenet-dbui",
+ "tenet-sql",
  "tokio",
  "trash",
  "ttf-parser",
@@ -6508,7 +6464,6 @@ dependencies = [
 name = "tenet-core"
 version = "0.1.0"
 dependencies = [
- "biodb-sql",
  "ignore",
  "imara-diff",
  "md-5",
@@ -6519,6 +6474,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "tenet-sql",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-css",
@@ -6541,6 +6497,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenet-db"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "flate2",
+ "mysql_async",
+ "quick-xml 0.42.0",
+ "reqwest",
+ "rusqlite",
+ "russh",
+ "rust_xlsxwriter",
+ "secret-service",
+ "serde",
+ "serde_json",
+ "tenet-sql",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "tenet-dbui"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui_extras",
+ "libc",
+ "memmap2",
+ "mysql_async",
+ "rfd 0.17.2",
+ "tenet-db",
+ "tokio",
+ "ttf-parser",
+]
+
+[[package]]
 name = "tenet-mago"
 version = "0.1.0"
 dependencies = [
@@ -6552,6 +6545,13 @@ dependencies = [
  "mago-reporting",
  "serde_json",
  "zstd",
+]
+
+[[package]]
+name = "tenet-sql"
+version = "0.1.0"
+dependencies = [
+ "sqlparser",
 ]
 
 [[package]]

@@ -17,8 +17,7 @@ const PARTS: &[(&str, &str, &str)] = &[
     ("Ropey", "Texte des documents", "MIT"),
     ("Alacritty", "Terminal intégré", "Apache-2.0"),
     ("russh · russh-sftp", "SSH des bases et des déploiements", "Apache-2.0"),
-    ("biodb", "Bases de données, SQL", "MIT"),
-    ("IntelliJ (icônes)", "Icônes de fichiers et de symboles", "Apache-2.0"),
+        ("IntelliJ (icônes)", "Icônes de fichiers et de symboles", "Apache-2.0"),
     ("vscode-icons", "Icône PHP", "MIT"),
 ];
 

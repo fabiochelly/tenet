@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# Le SQL de biodb (lexer, lint, catalogue) : une seule source pour les deux outils.
-biodb-sql = { path = "../biodb-sql" }
+# Le SQL du module base de données (lexer, lint, catalogue) : une seule source pour les deux outils.
+tenet-sql = { path = "../tenet-sql" }
 ignore = "0.4.35"
 imara-diff = "0.2.0"
 md-5 = "0.10"

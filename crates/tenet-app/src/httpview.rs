@@ -1,6 +1,6 @@
 //! Le client HTTP des fichiers `.http` / `.rest`, comme celui d'IntelliJ : barre au-dessus de
 //! l'éditeur (environnement, exécution), requêtes envoyées sur un fil à part (reqwest, la pile
-//! rustls de biodb), et panneau de réponse : état coloré, durée, taille, en-têtes repliables,
+//! rustls du module base de données), et panneau de réponse : état coloré, durée, taille, en-têtes repliables,
 //! corps remis en forme et coloré par la coloration de tenet, vue brute, copie, ouverture dans
 //! un onglet. Un court historique des réponses par requête, en mémoire.
 //!

@@ -10,12 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 alacritty_terminal = "0.25"
-# Les connexions, le trousseau et le catalogue (module biodb, dans ce dépôt) : les requêtes du code validées par la base.
-biodb-core = { path = "../biodb-core" }
-biodb-sql = { path = "../biodb-sql" }
-# L'interface de biodb, affichée dans tenet (mode Bases de données).
-biodb-app = { path = "../biodb-app" }
-# Déploiements : SSH (russh, comme biodb) et SFTP.
+# Les connexions, le trousseau et le catalogue (module le module base de données, dans ce dépôt) : les requêtes du code validées par la base.
+tenet-db = { path = "../tenet-db" }
+tenet-sql = { path = "../tenet-sql" }
+# L'interface du module base de données, affichée dans tenet (mode Bases de données).
+tenet-dbui = { path = "../tenet-dbui" }
+# Déploiements : SSH (russh, comme le module base de données) et SFTP.
 russh = "0.66"
 russh-sftp = "4"
 tenet-core = { path = "../tenet-core" }
@@ -37,7 +37,7 @@ regex-syntax = "0.8.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["rt-multi-thread", "io-util"] }
-# Le client HTTP des fichiers .http (déjà présent via biodb-core : même pile rustls).
+# Le client HTTP des fichiers .http (déjà présent via tenet-db : même pile rustls).
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "blocking"] }
 ttf-parser = "0.25"
 trash = "5"
