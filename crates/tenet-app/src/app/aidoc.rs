@@ -138,7 +138,7 @@ impl App {
         };
         let path = doc.path.clone();
         self.doc_fill = Some(DocFill { job, path, header, near: header_line });
-        self.message = Some((t("Rédaction du PHPDoc par l'IA…").into(), false));
+        self.message = Some((tr!("Rédaction du PHPDoc par {}…", crate::textai::writer(crate::textai::Use::Doc).1), false));
     }
 
     /// À chaque image : la description arrivée entre dans le bloc.

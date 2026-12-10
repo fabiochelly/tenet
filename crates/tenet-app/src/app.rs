@@ -4496,9 +4496,13 @@ impl App {
                     match &self.commit_gen {
                         Some(g) => {
                             ui.add(egui::Spinner::new().size(12.0).color(theme::ACCENT_TEXT));
+                            // Qui rédige : son logo et son nom.
+                            let (icon, who) = crate::textai::writer(crate::textai::Use::Commit);
+                            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            icons::paint_color(ui.painter(), icon, r);
                             let (text, _, _, phase) = g.poll();
                             let label = if text.is_empty() { phase } else { t("rédaction…").to_string() };
-                            ui.label(RichText::new(format!("{label} {:.0} s", g.started.elapsed().as_secs_f32())).size(11.5).color(theme::ACCENT_TEXT));
+                            ui.label(RichText::new(format!("{who} · {label} {:.0} s", g.started.elapsed().as_secs_f32())).size(11.5).color(theme::ACCENT_TEXT));
                             ctx.request_repaint_after(Duration::from_millis(250));
                             if ui.add(egui::Button::new(RichText::new(t("Arrêter")).size(11.5)).fill(theme::RAISE).corner_radius(5.0)).clicked() {
                                 self.commit_gen = None;
@@ -4511,9 +4515,15 @@ impl App {
                             let h = widgets::ease(ctx, resp.id, resp.hovered() && can);
                             let pt = ui.painter();
                             pt.rect(r, 6.0, theme::mix(theme::RAISE, theme::ACCENT, 0.12 + 0.18 * h), Stroke::new(1.0, theme::ACCENT.gamma_multiply(if can { 0.35 + 0.3 * h } else { 0.15 })), egui::StrokeKind::Inside);
-                            icons::paint(pt, Icon::Sparkle, Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(14.0, 14.0)), if can { theme::ACCENT_TEXT } else { theme::FAINT });
+                            let (who_icon, who) = crate::textai::writer(crate::textai::Use::Commit);
+                            let ir = Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(14.0, 14.0));
+                            if can {
+                                icons::paint_color(pt, who_icon, ir);
+                            } else {
+                                icons::paint(pt, who_icon, ir, theme::FAINT);
+                            }
                             pt.galley(pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g, if can { theme::TEXT } else { theme::FAINT });
-                            if resp.on_hover_text(t("Le modèle local résume les fichiers cochés, dans le style des derniers commits")).clicked() {
+                            if resp.on_hover_text(tr!("{} résume les fichiers cochés, dans le style des derniers commits", who)).clicked() {
                                 self.commit_gen = Some(crate::commitgen::start(ctx, &status.top, chosen_codes.clone(), &self.settings.local_model, &self.settings.ai_server, &self.settings.ai_model, self.commit_warm.as_ref().map(|w| w.addr)));
                             }
                         }
