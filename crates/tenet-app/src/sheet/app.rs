@@ -183,6 +183,8 @@ pub struct Sheet {
     pub requests: Vec<Request>,
     /// Un gros fichier texte ouvert ici plutôt que dans l'éditeur : l'analyse est désactivée.
     pub big_text: bool,
+    /// Au-delà de `sheet::BIG_FILE` (un gros texte, ou un gros tableau) : la barre d'état le dit.
+    pub big: bool,
     /// Une ligne où aller (ouvert depuis un résultat de recherche) dès que le fichier est lu.
     pending_line: Option<usize>,
     /// Fermer l'onglet une fois enregistré (Tenet enregistre ce qu'on ferme, comme IntelliJ).
@@ -254,6 +256,7 @@ impl Sheet {
             deferred: Vec::new(),
             requests: Vec::new(),
             big_text: text,
+            big: text || crate::sheet::is_big(&path),
             pending_line: None,
             close_when_saved: false,
         };
