@@ -31,6 +31,7 @@ mod hunkview;
 mod logview;
 mod lsp;
 mod terminal;
+mod testrun;
 mod mergeview;
 mod i18n;
 mod i18n_code;
