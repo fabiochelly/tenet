@@ -662,7 +662,8 @@ mod tests {
         assert_eq!(out[0].ssh.host, "203.0.113.7");
         assert_eq!(out[0].ssh.user, "deploy");
         assert_eq!(out[0].ssh.port, 2222);
-        assert_eq!(out[0].ssh.auth, SshAuth::Key { path: "/home/u/.ssh/id_prod".into(), passphrase: None });
+        let key = Path::new("/home/u").join(".ssh/id_prod");
+        assert_eq!(out[0].ssh.auth, SshAuth::Key { path: key.to_string_lossy().into_owned().into(), passphrase: None });
         assert_eq!(out[1].ssh.host, "203.0.113.7");
         assert_eq!(out[2].ssh.host, "dev.example");
         assert_eq!(out[2].ssh.auth, SshAuth::Agent);
