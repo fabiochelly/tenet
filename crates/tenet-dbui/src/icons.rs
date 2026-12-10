@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use egui::{Color32, ColorImage, Context, Id, Painter, Rect, Shape, SizeHint, TextureHandle, TextureId, TextureOptions, Vec2, pos2};
 
@@ -51,7 +50,6 @@ icons! {
     Layers = "layers",
     List = "list",
     Lock = "lock",
-    Logo = "logo",
     Magnifier = "magnifier",
     Plan = "plan",
     Play = "play",
@@ -86,35 +84,6 @@ fn rasterize(icon: Icon, pixels: [u32; 2]) -> Option<ColorImage> {
     egui_extras::image::load_svg_bytes_with_size(icon.svg(), hint, &Default::default()).ok()
 }
 
-/// The logo's sizes on the toolbar and on the welcome page, in points.
-const LOGO_SIDES: [u32; 2] = [24, 58];
-
-type Ahead = Vec<((Icon, [u32; 2]), ColorImage)>;
-
-/// The images asked for by [`prefetch`], until the first icon is drawn.
-static AHEAD: Mutex<Option<JoinHandle<Ahead>>> = Mutex::new(None);
-
-/// Starts rasterizing the logo on a thread, while the window and its GL context are created:
-/// with its gradients and its shadow it takes longer than all the other icons together, and the
-/// first frame waited for it. The scale of the screen is not known yet: both usual ones.
-pub fn prefetch() {
-    let work = || {
-        let mut images = Ahead::new();
-        for scale in [2, 1] {
-            for side in LOGO_SIDES {
-                let pixels = [side * scale; 2];
-                if let Some(image) = rasterize(Icon::Logo, pixels) {
-                    images.push(((Icon::Logo, pixels), image));
-                }
-            }
-        }
-        images
-    };
-    if let Ok(mut slot) = AHEAD.lock() {
-        *slot = std::thread::Builder::new().name("tenet-db-icons".into()).spawn(work).ok();
-    }
-}
-
 fn texture(ctx: &Context, icon: Icon, pixels: [u32; 2]) -> Option<TextureHandle> {
     let id = Id::unique("tenet-db-icons");
     let cache: Cache = ctx.data_mut(|data| data.get_temp_mut_or_default::<Cache>(id).clone());
@@ -123,17 +92,6 @@ fn texture(ctx: &Context, icon: Icon, pixels: [u32; 2]) -> Option<TextureHandle>
         return Some(handle.clone());
     }
     let load = |image: ColorImage, icon: Icon, pixels: [u32; 2]| ctx.load_texture(format!("icon-{icon:?}-{pixels:?}"), image, TextureOptions::NEAREST);
-    // What was rasterized ahead: the sizes of the screen's scale are kept, the others dropped.
-    let ahead = AHEAD.lock().ok().and_then(|mut slot| slot.take()).and_then(|thread| thread.join().ok());
-    for ((icon, size), image) in ahead.into_iter().flatten() {
-        let scale = ctx.pixels_per_point();
-        if LOGO_SIDES.iter().any(|side| (*side as f32 * scale).round() as u32 == size[0]) {
-            cache.insert((icon, size), load(image, icon, size));
-        }
-    }
-    if let Some(handle) = cache.get(&(icon, pixels)) {
-        return Some(handle.clone());
-    }
     let image = rasterize(icon, pixels)?;
     let handle = load(image, icon, pixels);
     cache.insert((icon, pixels), handle.clone());

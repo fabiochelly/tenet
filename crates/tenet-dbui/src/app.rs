@@ -604,7 +604,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            icons::paint(ui.painter(), Icon::Logo, r, Color32::WHITE);
+            icons::paint(ui.painter(), Icon::Database, icons::square(r.center(), 17.0), theme::TEXT_DIM);
             ui.label(RichText::new("Bases de données").font(semibold(15.0)).color(theme::TEXT));
             ui.add_space(10.0);
             // Open sessions, as tabs.
@@ -1471,27 +1471,12 @@ impl App {
             let (area, _) = ui.allocate_exact_size(vec2(width, content_h.max(ui.available_height())), Sense::hover());
             let pt = ui.painter().clone();
             let top = area.min.y + (area.height() - content_h).max(0.0) * 0.25 + 40.0;
-            // Aurora: three soft lights behind the title.
-            widgets::glow(&pt, pos2(cx - 140.0, top + 40.0), vec2(320.0, 120.0), theme::ACCENT.gamma_multiply(0.10));
-            widgets::glow(&pt, pos2(cx + 120.0, top + 30.0), vec2(280.0, 110.0), theme::PURPLE.gamma_multiply(0.10));
-            widgets::glow(&pt, pos2(cx + 10.0, top + 90.0), vec2(260.0, 80.0), theme::TEAL.gamma_multiply(0.06));
-            // Logo and the name in a gradient, letter by letter.
-            let word = "Bases de données";
-            let stops = [theme::CYAN, theme::ACCENT, theme::PURPLE];
-            let mut job = egui::text::LayoutJob::default();
-            let n = word.chars().count() as f32 - 1.0;
-            for (i, ch) in word.chars().enumerate() {
-                let t = i as f32 / n * 2.0;
-                let (a, b, f) = if t < 1.0 { (stops[0], stops[1], t) } else { (stops[1], stops[2], t - 1.0) };
-                let mut fmt = egui::text::TextFormat::simple(semibold(44.0), theme::mix(a, b, f));
-                fmt.extra_letter_spacing = -0.8;
-                job.append(&ch.to_string(), 0.0, fmt);
-            }
-            let title = pt.layout_job(job);
-            let tw = 58.0 + 18.0 + title.size().x;
+            // Une icône claire et le titre, sobres.
+            let title = pt.layout_no_wrap("Bases de données".to_string(), semibold(40.0), theme::TEXT);
+            let tw = 58.0 + 14.0 + title.size().x;
             let logo = egui::Rect::from_min_size(pos2((cx - tw / 2.0).round(), top), vec2(58.0, 58.0));
-            icons::paint(&pt, Icon::Logo, logo, Color32::WHITE);
-            pt.galley(pos2(logo.max.x + 18.0, logo.center().y - title.size().y / 2.0 - 2.0), title, theme::TEXT);
+            icons::paint(&pt, Icon::Database, icons::square(logo.center(), 44.0), theme::TEXT_DIM);
+            pt.galley(pos2(logo.max.x + 14.0, logo.center().y - title.size().y / 2.0 - 2.0), title, theme::TEXT);
             pt.text(pos2(cx, logo.max.y + 26.0), Align2::CENTER_CENTER, "Client MySQL & MariaDB — natif, rapide, en Rust", FontId::proportional(14.0), theme::TEXT_DIM);
             // Two actions, as soft pills.
             let mut ay = logo.max.y + 58.0;
