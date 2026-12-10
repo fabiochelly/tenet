@@ -5184,7 +5184,7 @@ impl App {
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
                     widgets::width(ui, 360.0);
-                    let label = if excluded_now { t("Ne plus exclure") } else { t("Exclure de la recherche et du Ctrl-clic") };
+                    let label = if excluded_now { t("Ne plus exclure") } else { t("Exclure de la recherche") };
                     if widgets::Item::new(label).icon(Some(Icon::Eye)).show(ui).clicked() {
                         toggle = true;
                         ui.close();

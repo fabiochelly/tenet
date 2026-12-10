@@ -520,7 +520,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Les deux : leur puis nôtre", "Both: theirs, then yours", "Ambas: la suya y luego nuestra"),
     ("exclu", "excluded", "excluido"),
     ("Ne plus exclure", "Stop excluding", "Dejar de excluir"),
-    ("Exclure de la recherche et du Ctrl-clic", "Exclude from search and Ctrl-click", "Excluir de la búsqueda y del Ctrl-clic"),
+    ("Exclure de la recherche", "Exclude from search", "Excluir de la búsqueda"),
     ("Le serveur de langage {} s'est arrêté", "Language server {} stopped", "El servidor de lenguaje {} se detuvo"),
     ("{} : démarrage…", "{}: starting…", "{}: iniciando…"),
     ("Serveur de langage (LSP)", "Language server (LSP)", "Servidor de lenguaje (LSP)"),
