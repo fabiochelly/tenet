@@ -76,7 +76,8 @@ fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
 }
 
 /// Lit et analyse des fichiers en parallèle (une analyse complète par fichier : des dizaines
-/// de ms pour un gros fichier PHP). Les fichiers illisibles sont absents du résultat.
+/// de ms pour un gros fichier PHP), structure comprise. Les fichiers illisibles sont absents
+/// du résultat.
 fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(paths.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -85,7 +86,10 @@ fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
         for _ in 0..workers {
             s.spawn(|| {
                 while let Some(p) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    if let Ok(d) = Document::open(p) {
+                    if let Ok(mut d) = Document::open(p) {
+                        // La structure aussi (séparateurs, méthode du curseur…) : le premier
+                        // affichage de l'onglet n'aura pas à la calculer.
+                        d.outline();
                         out.lock().unwrap().insert(p.clone(), d);
                     }
                 }
