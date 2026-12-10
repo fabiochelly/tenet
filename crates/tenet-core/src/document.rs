@@ -998,8 +998,19 @@ impl Document {
             } else {
                 let (line, col) = self.line_col(p);
                 let before: String = self.rope.slice(self.line_start(line)..p).into();
-                if col > 0 && before.chars().all(|c| c == ' ') {
-                    // Dans l'indentation : retour au cran de tabulation précédent.
+                if col > 0 && before.chars().all(|c| c == ' ' || c == '\t') && line > 0 {
+                    // Après l'indentation seule : on remonte d'une ligne. Ligne du dessus vide :
+                    // elle disparaît (on garde son niveau d'indentation) ; sinon, la ligne
+                    // rejoint la fin de celle du dessus.
+                    let prev = line - 1;
+                    if self.line_text(prev).trim().is_empty() {
+                        edits.push((self.line_start(prev)..self.line_start(line), String::new()));
+                        continue;
+                    }
+                    let text = self.line_text(prev);
+                    self.line_start(prev) + text.trim_end().chars().count()
+                } else if col > 0 && before.chars().all(|c| c == ' ') {
+                    // Indentation de la première ligne : retour au cran de tabulation précédent.
                     p - (((col - 1) % TAB) + 1)
                 } else if self.char_at(p - 1) == Some('\n') && p >= 2 && self.char_at(p - 2) == Some('\r') {
                     p - 2
@@ -2257,6 +2268,27 @@ mod tests {
         d.set_cursor(8, false);
         d.backspace(false);
         assert_eq!(d.rope.to_string(), "    x");
+    }
+
+    #[test]
+    fn backspace_after_indent_goes_up_a_line() {
+        // Ligne du dessus non vide : on rejoint sa fin.
+        let mut d = doc("    a();\n    b();");
+        d.set_cursor(13, false);
+        d.backspace(false);
+        assert_eq!(d.rope.to_string(), "    a();b();");
+        assert_eq!(d.primary().head, 8);
+        // Ligne vide (indentée seulement) : on rejoint sa fin, curseur à la fin de « a(); ».
+        let mut d = doc("    a();\n    ");
+        d.set_cursor(13, false);
+        d.backspace(false);
+        assert_eq!(d.rope.to_string(), "    a();");
+        // Ligne du dessus vide : elle disparaît, l'indentation reste.
+        let mut d = doc("{\n\n    b();");
+        d.set_cursor(7, false);
+        d.backspace(false);
+        assert_eq!(d.rope.to_string(), "{\n    b();");
+        assert_eq!(d.primary().head, 6);
     }
 
     #[test]
