@@ -76,6 +76,9 @@ pub struct Document {
     pub last_edit_us: u64,
     /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre.
     pub surround: bool,
+    /// Plages suivies à travers les modifications (champs d'un modèle de code) : un texte
+    /// tapé au bord d'une plage l'agrandit.
+    pub tracked: Vec<Range<usize>>,
 }
 
 impl Document {
@@ -98,6 +101,7 @@ impl Document {
             folds: Vec::new(),
             last_edit_us: 0,
             surround: true,
+            tracked: Vec::new(),
         }
     }
 
@@ -663,6 +667,7 @@ impl Document {
             self.rope.remove(start..end);
             self.rope.insert(start, text);
             let new_end = start + text.chars().count();
+            self.map_tracked(start, end, new_end);
             let edit = InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + text.len(), start_position, old_end_position, new_end_position: self.point_at_char(new_end) };
             if let Some(s) = &mut self.syntax {
                 s.edit(&edit);
@@ -709,6 +714,7 @@ impl Document {
             }
             self.rope.remove(start..end);
             self.rope.insert(start, insert);
+            self.map_tracked(start, end, start + insert.chars().count());
             let edit =
                 InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + insert.len(), start_position, old_end_position, new_end_position: self.point_at_char(start + insert.chars().count()) };
             if let Some(s) = &mut self.syntax {
@@ -749,6 +755,32 @@ impl Document {
             s.head = s.head.min(len);
         }
         self.primary = selection::normalize(&mut self.sels, self.primary);
+    }
+
+    /// Reporte les plages suivies après le remplacement de `start..end` par un texte qui finit
+    /// à `new_end`.
+    fn map_tracked(&mut self, start: usize, end: usize, new_end: usize) {
+        if self.tracked.is_empty() {
+            return;
+        }
+        let delta = new_end as isize - end as isize;
+        let shift = |p: usize| (p as isize + delta).max(start as isize) as usize;
+        for r in &mut self.tracked {
+            if end < r.start || (end == r.start && start < r.start) {
+                // Avant la plage.
+                *r = shift(r.start)..shift(r.end);
+            } else if start > r.end {
+                // Après : rien.
+            } else if start >= r.start && end <= r.end {
+                // Dedans, ou à un bord : la plage suit le texte.
+                r.end = (r.end as isize + delta) as usize;
+            } else {
+                // À cheval : la plage est ramenée à ce qui reste.
+                let s = if start < r.start { new_end } else { r.start };
+                let e = if end > r.end { new_end.max(s) } else { shift(r.end) };
+                *r = s..e.max(s);
+            }
+        }
     }
 
     /// Coupe le regroupement des frappes (le curseur a bougé, le fichier a été enregistré…).
@@ -2033,6 +2065,28 @@ impl Snapshot {
             (Some(tree), Some(config)) => crate::syntax::sql_strings_in(config, tree, &self.rope),
             _ => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tracked_tests {
+    use super::*;
+
+    #[test]
+    fn tracked_ranges_follow_typing() {
+        let mut d = Document::new("for ($i = 0; $i < $n; $i++) {}", Language::Php);
+        d.tracked = vec![5..7, 13..15, 22..24, 18..20];
+        // Taper dans les trois `$i` à la fois (fin de chaque plage) : elles grandissent.
+        d.sels = vec![Selection::cursor(7), Selection::cursor(15), Selection::cursor(24)];
+        d.type_text("dx");
+        assert_eq!(d.rope.to_string(), "for ($idx = 0; $idx < $n; $idx++) {}");
+        assert_eq!(d.tracked, vec![5..9, 15..19, 26..30, 22..24]);
+        // Remplacer une plage sélectionnée.
+        d.sels = vec![Selection::new(22, 24)];
+        d.type_text("$len");
+        assert_eq!(d.tracked[3], 22..26);
+        d.undo();
+        assert_eq!(d.tracked[3], 22..24);
     }
 }
 

@@ -100,7 +100,7 @@ pub(super) fn command_of(it: &Intention) -> Option<Cmd> {
     if !it.edits.is_empty() {
         return None;
     }
-    [Cmd::ExtractVariable, Cmd::ExtractConstant, Cmd::ExtractMethod, Cmd::InlineVariable, Cmd::ChangeSignature, Cmd::MoveClass].into_iter().find(|c| commands::entry(*c).fr == it.title)
+    [Cmd::ExtractVariable, Cmd::ExtractConstant, Cmd::ExtractMethod, Cmd::InlineVariable, Cmd::ChangeSignature, Cmd::MoveClass, Cmd::ImportClass].into_iter().find(|c| commands::entry(*c).fr == it.title)
 }
 
 /// Écrit un fichier en passant par un fichier temporaire (droits gardés).

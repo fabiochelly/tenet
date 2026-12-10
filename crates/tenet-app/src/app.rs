@@ -30,6 +30,7 @@ use crate::widgets;
 mod hier;
 mod nav;
 mod places;
+mod codegen;
 mod refactor;
 mod todo;
 mod aifix;
@@ -588,6 +589,8 @@ enum Overlay {
         /// L'image où elle s'est ouverte.
         since: u64,
     },
+    /// Générer, entourer, modèles, imports.
+    Codegen(Box<codegen::Dialog>),
     /// Plusieurs déclarations : choisir.
     Choose {
         title: String,
@@ -693,6 +696,8 @@ pub struct App {
     /// Dossiers exclus du projet (chemins absolus).
     excluded: Vec<PathBuf>,
     indexer: Indexer,
+    /// Complétion qui connaît le code (fil à part).
+    smart: crate::smart::Smart,
     inspector: crate::inspect::Inspector,
     magod: crate::magod::Daemon,
     /// Déploiements (une liste pour tous les projets), leur fenêtre, et les transferts.
@@ -840,6 +845,7 @@ impl App {
             sql_pending: None,
             sql_job: None,
             indexer: early.indexer,
+            smart: Default::default(),
             inspector: Default::default(),
             magod: Default::default(),
             deploys: crate::deploy::Config::load(),
@@ -1111,6 +1117,9 @@ impl App {
                 items.extend(type_intentions(&mut t.doc, d));
             }
             items.extend(refactor::intentions(&t.doc));
+            let import = self.import_intention();
+            let Some(t) = self.editor() else { return };
+            items.extend(import);
             // Chaque code présent sur la ligne (Mago, SQL, Tenet…), du plus grave au moins grave.
             let mut seen: Vec<String> = Vec::new();
             for d in &here {
@@ -2147,6 +2156,12 @@ impl App {
                 }
             }
             Cmd::ExtractVariable | Cmd::ExtractConstant | Cmd::ExtractMethod | Cmd::InlineVariable | Cmd::ChangeSignature | Cmd::MoveClass => self.refactor(ctx, cmd),
+            Cmd::Generate => self.start_generate(),
+            Cmd::OptimizeImports => self.optimize_imports(),
+            Cmd::SurroundWith => self.start_surround(),
+            Cmd::InsertTemplate => self.start_template(),
+            Cmd::EditTemplates => self.edit_templates(ctx),
+            Cmd::ImportClass => self.import_class(),
             Cmd::NavForward => self.navigate(ctx, false),
             Cmd::RecentFiles => {
                 let items: Vec<PathBuf> = self.recent_files.iter().filter(|p| p.is_file()).cloned().collect();
@@ -3910,6 +3925,20 @@ impl App {
             .collect();
         self.lsp.sync(ctx, &docs);
         if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+            && let Some((head, forced)) = t.view.smart_wanted.take()
+        {
+            let req = crate::smart::Request { snap: t.doc.snapshot(), head, path: t.doc.path.clone(), root: self.root.clone(), index: self.indexer.current(), forced };
+            self.smart.request(ctx, req);
+        }
+        for reply in self.smart.poll() {
+            if crate::prof::enabled() {
+                crate::prof::log(&format!("complétion de l'analyse : {} propositions en {} µs", reply.items.len(), reply.micros));
+            }
+            if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
+                t.view.smart_completion(&t.doc, reply);
+            }
+        }
+        if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
             && let Some((pos, trigger)) = t.view.lsp_wanted.take()
             && let Some(p) = &t.doc.path
         {
@@ -5655,6 +5684,10 @@ impl App {
         let root = self.root.clone();
         let mono = FontId::monospace((self.settings.code_font_size - 1.5).max(10.0));
         let recent_files = self.recent_files.clone();
+        let codegen_lang = match self.tabs.get(self.active) {
+            Some(Tab::Editor(e)) => e.doc.language,
+            _ => Language::Plain,
+        };
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Files { query, job, selected, cache, compare } => {
@@ -6269,6 +6302,11 @@ impl App {
                     action = Some(Action::Refactor(done));
                 }
             }
+            Overlay::Codegen(d) => {
+                if let Some(done) = codegen::show(ctx, codegen_lang, d) {
+                    action = Some(Action::Codegen(done));
+                }
+            }
             Overlay::Rename { old, new, local } => {
                 let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 let screen = ctx.content_rect();
@@ -6354,6 +6392,7 @@ impl App {
             }
             Action::Rename(old, new, local) => self.rename(ctx, &old, &new, local),
             Action::Refactor(done) => self.refactor_done(ctx, done),
+            Action::Codegen(done) => self.codegen_done(done),
             Action::StringOp(op) => self.string_op(op),
             Action::RevertHunk(change, old, version) => {
                 if let Some(t) = self.editor()
@@ -6477,6 +6516,7 @@ enum Action {
     FindTab(crate::search::Query, Option<String>, Option<PathBuf>, bool),
     Rename(String, String, Option<(usize, usize)>),
     Refactor(refactor::Done),
+    Codegen(codegen::Done),
     StringOp(tenet_core::strmanip::Op),
     Intention(tenet_core::intentions::Intention, u64),
     /// Ajoute un code d'inspection au réglage `disabled_inspections`.
@@ -7407,7 +7447,8 @@ impl eframe::App for App {
                 } else if let Some(text) = steps[i].strip_prefix("t:") {
                     raw.events.push(egui::Event::Text(text.to_string()));
                 } else if let Some(name) = steps[i].strip_prefix("k:") {
-                    // k:Escape, k:ctrl+F, k:ctrl+alt+B, k:shift+F3… : une touche, pressée puis relâchée.
+                    // k:Escape, k:ctrl+F, k:ctrl+alt+B, k:alt+Enter, k:shift+F3… : une touche, pressée puis
+                    // relâchée. Les préfixes se cumulent : k:ctrl+alt+O, k:shift+Tab.
                     let (mut mods, mut name) = (egui::Modifiers::NONE, name);
                     loop {
                         if let Some(n) = name.strip_prefix("ctrl+") {

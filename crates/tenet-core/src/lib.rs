@@ -1,15 +1,18 @@
 //! Cœur de tenet : le texte (ropey), les sélections multiples, l'historique et la syntaxe
 //! (Tree-sitter incrémental). Aucune dépendance graphique : tout se teste et se mesure sans fenêtre.
 
+pub mod arraykeys;
 pub mod diff;
 pub mod dirscan;
 pub mod docs;
 pub mod document;
 pub mod fold;
 pub mod hierarchy;
+pub mod generate;
 pub mod history;
 pub mod http;
 pub mod ignore_rules;
+pub mod imports;
 pub mod index;
 pub mod index_cache;
 pub mod language;
@@ -17,11 +20,13 @@ pub mod locals;
 pub mod outline;
 pub mod phpcheck;
 pub mod phpflow;
+pub mod phptypes;
 pub mod selection;
 pub mod intentions;
 pub mod refactor;
 pub mod signature;
 pub mod strmanip;
+pub mod templates;
 pub mod simple;
 pub mod syntax;
 pub mod todo;
