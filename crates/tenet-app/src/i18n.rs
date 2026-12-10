@@ -578,8 +578,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Bases de données (Alt-8)", "Databases (Alt-8)", "Bases de datos (Alt-8)"),
     ("le modèle a recopié un ancien message ; écrivez-le vous-même", "the model copied an old message; please write it yourself", "el modelo copió un mensaje antiguo; escríbalo usted mismo"),
     ("Glisser pour agrandir la zone du message", "Drag to resize the message area", "Arrastrar para cambiar el tamaño del mensaje"),
-    ("{} ouvert dans {}", "{} opened in {}", "{} abierto en {}"),
-    ("Ouvrir dans csvfab", "Open in csvfab", "Abrir en csvfab"),
     ("Ouvrir comme texte", "Open as text", "Abrir como texto"),
     ("Regex invalide", "Invalid regex", "Regex no válida"),
     ("Prochain remplacement :", "Next replacement:", "Próximo reemplazo:"),
@@ -1147,6 +1145,55 @@ mod tests {
         for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
+        // Les onglets de données.
+        for src in [
+            include_str!("sheet/mod.rs"),
+            include_str!("sheet/app.rs"),
+            include_str!("sheet/bidi.rs"),
+            include_str!("sheet/chrome.rs"),
+            include_str!("sheet/colpanel.rs"),
+            include_str!("sheet/grid.rs"),
+            include_str!("sheet/icons.rs"),
+            include_str!("sheet/job.rs"),
+            include_str!("sheet/rowcard.rs"),
+            include_str!("sheet/syntax.rs"),
+            include_str!("sheet/tab.rs"),
+            include_str!("sheet/theme.rs"),
+            include_str!("sheet/totals_ui.rs"),
+            include_str!("sheet/widgets.rs"),
+            include_str!("sheet/tools/mod.rs"),
+            include_str!("sheet/tools/analysis_kit.rs"),
+            include_str!("sheet/tools/anonymize.rs"),
+            include_str!("sheet/tools/bulk.rs"),
+            include_str!("sheet/tools/clean.rs"),
+            include_str!("sheet/tools/columns.rs"),
+            include_str!("sheet/tools/combine.rs"),
+            include_str!("sheet/tools/compare.rs"),
+            include_str!("sheet/tools/convert.rs"),
+            include_str!("sheet/tools/diagnose.rs"),
+            include_str!("sheet/tools/dupes.rs"),
+            include_str!("sheet/tools/edit_kit.rs"),
+            include_str!("sheet/tools/export.rs"),
+            include_str!("sheet/tools/fill_example.rs"),
+            include_str!("sheet/tools/find.rs"),
+            include_str!("sheet/tools/form.rs"),
+            include_str!("sheet/tools/formula.rs"),
+            include_str!("sheet/tools/fx_picker.rs"),
+            include_str!("sheet/tools/import.rs"),
+            include_str!("sheet/tools/lookup.rs"),
+            include_str!("sheet/tools/names.rs"),
+            include_str!("sheet/tools/noise.rs"),
+            include_str!("sheet/tools/range.rs"),
+            include_str!("sheet/tools/review.rs"),
+            include_str!("sheet/tools/rows.rs"),
+            include_str!("sheet/tools/split.rs"),
+            include_str!("sheet/tools/tail.rs"),
+        ] {
+            keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
+        }
+        keys.extend(crate::sheet::tools::names::NAMES.iter().map(|n| n.1.to_string()));
+        keys.extend(crate::sheet::chrome::SHORTCUTS.iter().map(|s| s.1.to_string()));
+        keys.extend(crate::sheet::chrome::MOUSE.iter().flat_map(|s| [s.0.to_string(), s.1.to_string()]));
         keys.extend(crate::commands::ENTRIES.iter().map(|e| e.fr.to_string()));
         keys.extend(crate::commands::MENUS.iter().map(|m| m.0.to_string()));
         // Les refus des refactorisations (tenet-core), affichés par `t`.

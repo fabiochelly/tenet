@@ -1,0 +1,53 @@
+# Le moteur des tableaux de données : lecture paresseuse (mmap) des fichiers de toute taille,
+# vue (filtres, tris), modifications, enregistrement, encodages, conversions. Aucune interface ici.
+[package]
+name = "tenet-grid-engine"
+version.workspace = true
+# Écrit pour l'édition 2021 (motifs et portées des temporaires) : gardée telle quelle.
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+memmap2 = "0.9"
+memchr = "2.8"
+rayon = "1.12"
+# Enregistrer dans les vieux encodages asiatiques : tables inverses au lieu d'une recherche linéaire.
+encoding_rs = { version = "0.8", features = ["fast-legacy-encode"] }
+# Un fichier ni UTF-8 ni marqué : son encodage le plus probable, sur un échantillon (enc::detect).
+chardetng = "1"
+regex = "1.13"
+regex-syntax = "0.8"
+aho-corasick = "1"
+unicode-normalization = "0.1"
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+foldhash = "0.2"
+calamine = "0.37"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+zstd = { version = "0.14", default-features = false }
+z64 = { path = "z64" }
+crc32fast = "1.5"
+itoa = "1"
+zmij = "1"
+rust_xlsxwriter = { version = "0.105", features = ["constant_memory"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+md-5 = "0.11.0"
+sha1 = "0.11.0"
+sha2 = "0.11.1"
+sha3 = "0.12.0"
+blake2 = "0.11.0"
+blake3 = "1.8.7"
+getrandom = "0.4.3"
+libc = "0.2"
+fancy-regex = "0.20"
+rustc-hash = "2"
+# Parquet : sans les fonctions par défaut, seulement ce que les fichiers emploient.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-zlib-rs", "lz4", "zstd", "brotli", "simdutf8", "crc"] }
+# Pas employé ici : parquet le prend sans sa fonction `std`, et sans elle aucune compilation
+# x86_64 ne choisit AVX2 à l'exécution. Nommé pour cette fonction.
+simdutf8 = "0.1"
+arrow-array = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
+bytes = "1"

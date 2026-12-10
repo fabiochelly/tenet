@@ -43,12 +43,23 @@ icons! {
     Redo = "redo", Regex = "regex", Rows = "rows", Save = "save", Settings = "settings", Sidebar = "sidebar",
     Sparkle = "sparkle", Tag = "tag", Trash = "trash", Undo = "undo", Warning = "warning", Columns = "columns",
     Duplicates = "duplicates", Link = "link", Sliders = "sliders", Revert = "revert", Compare = "compare", Terminal = "terminal", Database = "database",
+    // La grille de données.
+    AccentE = "accent-e", AccentMark = "accent-mark", Anonymise = "anonymise", ArrowUp = "arrow-up", Bars = "bars", Bolt = "bolt", Calendar = "calendar", Card = "card", Checkbox = "checkbox", ChevronDownBold = "chevron-down-bold", ChevronDownWide = "chevron-down-wide", ChevronLeft = "chevron-left", ChevronUpBold = "chevron-up-bold", Clean = "clean", CombineFiles = "combine-files", Convert = "convert", ConvertColumn = "convert-column", DashedSquare = "dashed-square", Discard = "discard", DupDelete = "dup-delete", DupMerge = "dup-merge", Extract = "extract", EyeOff = "eye-off", FileDiff = "file-diff", FillBlanks = "fill-blanks", FillDown = "fill-down", Formula = "formula", Freeze = "freeze", FreezeColumn = "freeze-column", Funnel = "funnel", FunnelClear = "funnel-clear", FunnelFilled = "funnel-filled", FunnelX = "funnel-x", Fx = "fx", Hide = "hide", InsertAfter = "insert-after", InsertBefore = "insert-before", Kebab = "kebab", Keep = "keep", MagnifierFilter = "magnifier-filter", Merge = "merge", MergeColumns = "merge-columns", MergeDrop = "merge-drop", MergeKeep = "merge-keep", Noise = "noise", NotEqual = "not-equal", Radio = "radio", Row = "row", RowAbove = "row-above", RowBelow = "row-below", SelectChevron = "select-chevron", Sigma = "sigma", Sparkles = "sparkles", Split = "split", SplitColumn = "split-column", SplitFiles = "split-files", ToastDanger = "toast-danger", ToastInfo = "toast-info", ToastOk = "toast-ok", ToastWarn = "toast-warn", Totals = "totals",
     // IntelliJ (nouvelle interface, licence Apache 2.0), en couleurs : dessinées sans teinte.
     IjArchive = "ij/archive", IjBookmarks = "ij/bookmarks", IjChanges = "ij/changes", IjClass = "ij/class", IjClassAbstract = "ij/classAbstract", IjCollapseAll = "ij/collapseAll", IjCommit = "ij/commit", IjConfig = "ij/config", IjConstant = "ij/constant", IjCss = "ij/css", IjCsv = "ij/csv", IjDocker = "ij/docker", IjEditorConfig = "ij/editorConfig", IjEnum = "ij/enum", IjExcludeRoot = "ij/excludeRoot", IjExpandAll = "ij/expandAll", IjField = "ij/field", IjFind = "ij/find", IjFolder = "ij/folder", IjFolderOpen = "ij/folderOpen", IjFont = "ij/font", IjFunction = "ij/function", IjHtml = "ij/html", IjIgnored = "ij/ignored", IjImage = "ij/image", IjInterface = "ij/interface", IjJavaScript = "ij/javaScript", IjJson = "ij/json", IjLocate = "ij/locate", IjMarkdown = "ij/markdown", IjMethod = "ij/method", IjModule = "ij/module", IjPatch = "ij/patch", IjPhp = "ij/php", IjProblems = "ij/problems", IjProject = "ij/project", IjProperties = "ij/properties", IjProperty = "ij/property", IjPython = "ij/python", IjRefresh = "ij/refresh", IjResourcesRoot = "ij/resourcesRoot", IjSearch = "ij/search", IjSettings = "ij/settings", IjShell = "ij/shell", IjSourceRoot = "ij/sourceRoot", IjSql = "ij/sql", IjStructure = "ij/structure", IjTestRoot = "ij/testRoot", IjText = "ij/text", IjToml = "ij/toml", IjTypeScript = "ij/typeScript", IjUnknown = "ij/unknown", IjVariable = "ij/variable", IjVcsDiff = "ij/vcs-diff", IjVcsMerge = "ij/vcs-merge", IjXml = "ij/xml", IjYaml = "ij/yaml",
 }
 
 /// Dessine `icon` en `color`, ajustée à `rect` (centrée, proportions gardées).
 pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
+    draw(painter, icon, rect, color, false);
+}
+
+/// `paint`, l'icône retournée d'un demi-tour (la flèche d'un tri décroissant).
+pub fn paint_turned(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
+    draw(painter, icon, rect, color, true);
+}
+
+fn draw(painter: &Painter, icon: Icon, rect: Rect, color: Color32, turned: bool) {
     let ppp = painter.pixels_per_point();
     let px = pixels(rect.size(), ppp);
     if px[0] == 0 || px[1] == 0 {
@@ -58,7 +69,8 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
     let size = Vec2::new(slot.size[0] as f32, slot.size[1] as f32);
     // Sur des pixels entiers : chaque texel tombe sur un pixel.
     let min = ((rect.center().to_vec2() * ppp - size / 2.0).round() / ppp).to_pos2();
-    painter.image(slot.tex, Rect::from_min_size(min, size / ppp), slot.uv, color);
+    let uv = if turned { Rect::from_min_max(slot.uv.max, slot.uv.min) } else { slot.uv };
+    painter.image(slot.tex, Rect::from_min_size(min, size / ppp), uv, color);
 }
 
 /// Une icône en couleurs (celles d'IntelliJ), dessinée telle quelle.
