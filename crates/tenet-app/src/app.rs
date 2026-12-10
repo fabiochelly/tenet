@@ -5323,7 +5323,11 @@ impl App {
                     let wide = layout(widgets::medium(12.5));
                     let g = if active { wide.clone() } else { layout(FontId::proportional(12.5)) };
                     let w = 10.0 + 14.0 + 8.0 + wide.size().x + 8.0 + 16.0 + 8.0;
-                    let tab_h = if style == TabStyle::Segmented { 26.0 } else { 28.0 };
+                    let tab_h = match style {
+                        TabStyle::Segmented => 30.0,
+                        TabStyle::Prism | TabStyle::Beam | TabStyle::Minimal | TabStyle::Glass => 32.0,
+                        _ => 28.0,
+                    };
                     let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click());
                     let r = match style {
                         // Du haut de la barre jusqu'à l'éditeur : l'onglet actif s'y fond.
@@ -5373,18 +5377,15 @@ impl App {
                     } else if style == TabStyle::Minimal && (active || h > 0.0) {
                         // Texte seul : sous le nom, une barre arrondie en dégradé, posée sur sa
                         // lueur ; au survol, la même, courte et pâle.
+                        // Un mini trait aux bouts arrondis, centré sous le nom, sur une lueur douce.
                         let a = if active { 1.0 } else { 0.35 * h };
-                        let half = if active { name_w / 2.0 } else { 7.0 };
-                        let (lx, y) = (x + name_w / 2.0, (name_bottom + 3.0).min(r.max.y - 3.5));
-                        let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 2.5));
+                        let half = if active { 8.0 } else { 5.0 };
+                        let (lx, y) = (x + name_w / 2.0, (name_bottom + 4.0).min(r.max.y - 4.0));
+                        let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 3.0));
                         if active {
-                            pt.rect_filled(bar_r.expand2(vec2(3.0, 2.5)), 4.0, theme::ACCENT.gamma_multiply(0.10));
-                            pt.rect_filled(bar_r.expand2(vec2(1.5, 1.2)), 3.0, theme::ACCENT.gamma_multiply(0.16));
+                            pt.rect_filled(bar_r.expand2(vec2(3.0, 2.0)), 4.0, theme::ACCENT.gamma_multiply(0.14));
                         }
-                        let cap = Rect::from_min_max(bar_r.min, pos2(bar_r.min.x + 1.25, bar_r.max.y));
-                        widgets::gradient_bar(pt, bar_r.shrink2(vec2(1.25, 0.0)), &[theme::NEON.gamma_multiply(a), theme::ACCENT_TEXT.gamma_multiply(a), PINK_TAB.gamma_multiply(a)]);
-                        pt.circle_filled(pos2(cap.min.x + 1.25, bar_r.center().y), 1.25, theme::NEON.gamma_multiply(a));
-                        pt.circle_filled(pos2(bar_r.max.x - 1.25, bar_r.center().y), 1.25, PINK_TAB.gamma_multiply(a));
+                        pt.rect_filled(bar_r, 1.5, theme::ACCENT_TEXT.gamma_multiply(a));
                     }
                     // Croix (au survol ou onglet actif), sinon le point des modifications.
                     let xr = Rect::from_center_size(pos2(r.max.x - 16.0, cy), vec2(18.0, 18.0));
@@ -8610,8 +8611,6 @@ impl TabStyle {
     }
 }
 
-const PINK_TAB: Color32 = Color32::from_rgb(0xf2, 0x7a, 0xb8);
-
 /// Le fond d'un onglet selon le look : `h` le survol (0 à 1), `prev_active` l'onglet d'avant.
 fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bool, h: f32, prev_active: bool) {
     const PINK: Color32 = Color32::from_rgb(0xf2, 0x7a, 0xb8);
@@ -8693,24 +8692,24 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
             // haute, arête lumineuse en haut et plus sombre en bas, lueur d'accent au pied.
             let a = if active { 1.0 } else { 0.55 * h };
             if a > 0.0 {
-                let rad = 9.0;
+                let rad = 6.0;
                 if active {
                     pt.add(egui::epaint::Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(120) }.as_shape(r, rad));
                 }
                 let base = theme::mix(theme::RAISE, theme::ACCENT, 0.10);
                 widgets::rounded_vgradient(pt, r, rad, theme::mix(base, Color32::WHITE, 0.10).gamma_multiply(0.92 * a), base.gamma_multiply(0.78 * a));
                 // Reflet : la moitié haute, un voile blanc qui s'efface vers le milieu.
-                widgets::rounded_vgradient(pt, Rect::from_min_max(r.min + vec2(1.5, 1.5), pos2(r.max.x - 1.5, r.center().y)), rad - 1.5, Color32::from_white_alpha((26.0 * a) as u8), Color32::from_white_alpha((4.0 * a) as u8));
+                widgets::rounded_vgradient(pt, Rect::from_min_max(r.min + vec2(1.5, 1.5), pos2(r.max.x - 1.5, r.center().y)), rad - 1.5, Color32::from_white_alpha((18.0 * a) as u8), Color32::from_white_alpha((3.0 * a) as u8));
                 // Arêtes : lumière en haut, ombre en bas.
                 widgets::gradient_ring(pt, r, rad, 1.0, move |p, b| {
                     let t = ((p.y - b.min.y) / b.height()).clamp(0.0, 1.0);
-                    let top = Color32::from_white_alpha((70.0 * a) as u8);
+                    let top = Color32::from_white_alpha((38.0 * a) as u8);
                     let bottom = Color32::from_black_alpha((60.0 * a) as u8);
                     if t < 0.5 { top.lerp_to_gamma(Color32::from_white_alpha((14.0 * a) as u8), t * 2.0) } else { Color32::from_white_alpha((14.0 * a) as u8).lerp_to_gamma(bottom, (t - 0.5) * 2.0) }
                 });
                 // Reflet spéculaire : un trait vif au haut, effacé aux bouts.
-                let spec = Rect::from_min_max(pos2(r.min.x + 10.0, r.min.y + 1.0), pos2(r.max.x - 10.0, r.min.y + 2.0));
-                widgets::gradient_bar(pt, spec, &[Color32::TRANSPARENT, Color32::from_white_alpha((90.0 * a) as u8), Color32::from_white_alpha((90.0 * a) as u8), Color32::TRANSPARENT]);
+                let spec = Rect::from_min_max(pos2(r.min.x + 12.0, r.min.y + 0.5), pos2(r.max.x - 12.0, r.min.y + 1.0));
+                widgets::gradient_bar(pt, spec, &[Color32::TRANSPARENT, Color32::from_white_alpha((55.0 * a) as u8), Color32::from_white_alpha((55.0 * a) as u8), Color32::TRANSPARENT]);
                 if active {
                     // La lumière d'accent qui traverse le verre, au pied.
                     let foot = Rect::from_min_max(pos2(r.min.x + 12.0, r.max.y - 1.5), pos2(r.max.x - 12.0, r.max.y - 0.5));
