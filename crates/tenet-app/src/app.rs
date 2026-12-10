@@ -13,6 +13,7 @@ use tenet_core::history::Kind;
 use tenet_core::index::SymbolKind;
 use tenet_core::outline::ItemKind;
 use tenet_core::{Document, Language, Selection};
+use crate::findui;
 use egui::{Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Panel, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::commands::{self, Cmd};
@@ -402,6 +403,8 @@ struct PickRow {
     group: &'static str,
     right: String,
     indent: usize,
+    /// Couleur de la ligne : pastille de l'icône, groupe, sélection.
+    tint: Option<Color32>,
 }
 
 /// Ce qu'on fait avec un déploiement.
@@ -5097,23 +5100,7 @@ impl App {
         let card = shown.response.rect;
         let top = Rect::from_min_size(pos2(card.left(), card.bottom() - 1.0), vec2(card.width(), 1.5));
         let tints = if self.find.show_replace { [findui::FIND_TINT, findui::REPLACE_TINT] } else { [findui::FIND_TINT, findui::MASK_TINT] };
-        let mut mesh = egui::Mesh::default();
-        let n = 24;
-        for k in 0..=n {
-            let f = k as f32 / n as f32;
-            let x = top.left() + top.width() * f;
-            // Fondu vers la droite.
-            let a = (1.0 - f * 0.85).clamp(0.0, 1.0) * 0.8;
-            let c = widgets::alpha(theme::mix(tints[0], tints[1], f), a);
-            mesh.colored_vertex(pos2(x, top.top()), c);
-            mesh.colored_vertex(pos2(x, top.bottom()), c);
-            if k > 0 {
-                let i = (2 * k) as u32;
-                mesh.add_triangle(i - 2, i - 1, i);
-                mesh.add_triangle(i - 1, i + 1, i);
-            }
-        }
-        ui.painter().add(egui::Shape::mesh(mesh));
+        widgets::gradient_rule(ui.painter(), top, tints[0], tints[1]);
         if let Some((replace, at)) = help_at {
             self.find.help = if self.find.help.is_some() { None } else { Some((replace, at)) };
         }
@@ -5245,7 +5232,9 @@ impl App {
                 // Ligne de saisie, 52 de haut.
                 let (row, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
                 let pt = ui.painter().clone();
-                icons::paint(&pt, Icon::Magnifier, Rect::from_center_size(pos2(row.min.x + 25.0, row.center().y), vec2(18.0, 18.0)), if query.is_empty() { theme::FAINT } else { theme::ACCENT_TEXT });
+                let badge = Rect::from_center_size(pos2(row.min.x + 26.0, row.center().y), vec2(28.0, 28.0));
+                pt.rect_filled(badge, 8.0, widgets::alpha(findui::FIND_TINT, if query.is_empty() { 0.10 } else { 0.18 }));
+                icons::paint(&pt, Icon::Magnifier, Rect::from_center_size(badge.center(), vec2(16.0, 16.0)), findui::FIND_TINT);
                 let esc = widgets::key_cap(&pt, row.max.x - 16.0, row.center().y, "Échap");
                 let mut right = esc.min.x - 12.0;
                 if !title.is_empty() {
@@ -5269,6 +5258,7 @@ impl App {
                 keep_focus(&edit);
                 changed = edit.changed();
                 pt.hline(row.x_range(), pt.round_to_pixel_center(row.max.y - 0.5), Stroke::new(1.0, theme::BORDER));
+                widgets::gradient_rule(&pt, Rect::from_min_size(pos2(row.min.x, row.max.y - 1.5), vec2(row.width(), 1.5)), findui::FIND_TINT, findui::MASK_TINT);
                 Frame::new().inner_margin(6).show(ui, |ui| {
                     let w = width - 12.0;
                     ui.set_width(w);
@@ -5286,14 +5276,23 @@ impl App {
                         let sel = i == *selected;
                         let h = widgets::ease(ctx, resp.id, resp.hovered() && !sel);
                         let pt = ui.painter();
+                        let tint = row.tint;
                         if sel {
-                            pt.rect_filled(r, 8.0, theme::mix(theme::SOLID, theme::ACCENT, 0.2));
+                            let c = tint.unwrap_or(theme::ACCENT);
+                            pt.rect(r, 8.0, theme::mix(theme::SOLID, c, 0.2), Stroke::new(1.0, widgets::alpha(c, 0.55)), egui::StrokeKind::Inside);
+                            pt.rect_filled(Rect::from_min_size(pos2(r.min.x + 1.0, r.min.y + 8.0), vec2(3.0, r.height() - 16.0)), 1.5, c);
                         } else if h > 0.0 {
                             pt.rect_filled(r, 8.0, theme::RAISE_2.gamma_multiply(0.7 * h));
                         }
                         let cy = r.center().y;
                         let mut x = r.min.x + 12.0 + row.indent as f32 * 18.0;
-                        if let Some((icon, c)) = row.icon {
+                        if let (Some((icon, _)), Some(tc)) = (row.icon, tint) {
+                            let br = Rect::from_center_size(pos2(x + 9.0, cy), vec2(24.0, 24.0));
+                            pt.rect_filled(br, 7.0, widgets::alpha(tc, if sel { 0.32 } else { 0.18 }));
+                            let ic = if icon.colored() { Color32::WHITE } else { tc };
+                            icons::paint(pt, icon, Rect::from_center_size(br.center(), vec2(15.0, 15.0)), ic);
+                            x += 30.0;
+                        } else if let Some((icon, c)) = row.icon {
                             let c = if icon.colored() {
                                 Color32::WHITE
                             } else if sel {
@@ -5323,8 +5322,12 @@ impl App {
                         if !row.group.is_empty() {
                             let g = pt.layout_no_wrap(row.group.to_string(), FontId::proportional(11.0), theme::MUTED);
                             let gr = Rect::from_min_size(pos2(rx - g.size().x - 14.0, cy - 9.0), vec2(g.size().x + 14.0, 18.0));
-                            pt.rect_filled(gr, 9.0, theme::RAISE_2);
-                            pt.galley(pos2(gr.min.x + 7.0, widgets::snap(ctx, cy - g.size().y / 2.0)), g, theme::MUTED);
+                            let (gb, gt) = match tint {
+                                Some(c) => (widgets::alpha(c, 0.17), theme::mix(c, theme::TEXT, 0.1)),
+                                None => (theme::RAISE_2, theme::MUTED),
+                            };
+                            pt.rect_filled(gr, 9.0, gb);
+                            pt.galley(pos2(gr.min.x + 7.0, widgets::snap(ctx, cy - g.size().y / 2.0)), g, gt);
                             rx = gr.min.x - 10.0;
                         }
                         let base = if sel { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.7) };
@@ -5828,7 +5831,7 @@ impl App {
                     .iter()
                     .map(|e| {
                         let row =
-                            PickRow { main: e.label().to_string(), icon: commands::icon(e.cmd).map(|i| (i, theme::MUTED)), keys: e.shortcut, group: commands::group(e.cmd), ..Default::default() };
+                            PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.shortcut, group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() };
                         (row, Action::Run(e.cmd))
                     })
                     .collect();
@@ -5844,12 +5847,12 @@ impl App {
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
                     };
-                    all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), ..Default::default() }, Action::Tab(i)));
+                    all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
                 }
                 for p in &self.state.recent_projects {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let detail = p.parent().map(short_home).unwrap_or_default();
-                    all.push((PickRow { main: name, detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), ..Default::default() }, Action::Project(p.clone(), false)));
+                    all.push((PickRow { main: name, detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), tint: Some(findui::REPLACE_TINT), ..Default::default() }, Action::Project(p.clone(), false)));
                 }
                 let mut scored: Vec<(i32, usize)> = if q.is_empty() {
                     (0..all.len()).map(|i| (0, i)).collect()
