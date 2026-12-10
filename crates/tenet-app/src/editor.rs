@@ -1959,7 +1959,7 @@ impl EditorView {
                     let s = (m.line_h * 0.62).round();
                     let chip = Rect::from_min_size(pos2(r.right() + 8.0, r.top() + (m.line_h - s - 4.0) / 2.0), vec2(s + 26.0, s + 4.0));
                     text_painter.rect_filled(chip, CornerRadius::same(5), crate::widgets::alpha(theme::ACCENT, 0.16));
-                    crate::icons::paint(&text_painter, crate::icons::Icon::Sparkles, Rect::from_min_size(pos2(chip.left() + 4.0, chip.top() + 2.0), vec2(s, s)), theme::ACCENT_TEXT);
+                    crate::icons::paint_color(&text_painter, crate::icons::Icon::AiTenet, Rect::from_min_size(pos2(chip.left() + 4.0, chip.top() + 2.0), vec2(s, s)));
                     text_painter.text(pos2(chip.left() + s + 7.0, chip.center().y), egui::Align2::LEFT_CENTER, "IA", FontId::proportional(m.font.size * 0.72), theme::ACCENT_TEXT);
                 }
             }
