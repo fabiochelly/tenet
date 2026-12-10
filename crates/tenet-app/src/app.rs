@@ -5422,6 +5422,7 @@ impl App {
         let index = self.indexer.current();
         let root = self.root.clone();
         let mono = FontId::monospace((self.settings.code_font_size - 1.5).max(10.0));
+        let recent_files = self.recent_files.clone();
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Files { query, job, selected, cache, compare } => {
@@ -5714,7 +5715,7 @@ impl App {
                 };
                 if cache.0 != *query {
                     let q = query.trim().to_string();
-                    let lower = q.to_lowercase();
+                    let recent_rel: Vec<&Path> = recent_files.iter().take(20).filter_map(|p| p.strip_prefix(&root).ok()).collect();
                     let mut scored: Vec<(i64, usize)> = if q.is_empty() {
                         Vec::new()
                     } else {
@@ -5723,14 +5724,9 @@ impl App {
                             .iter()
                             .enumerate()
                             .filter_map(|(i, s)| {
-                                let bonus = if s.name.eq_ignore_ascii_case(&q) {
-                                    10_000
-                                } else if s.name.to_lowercase().starts_with(&lower) {
-                                    5_000
-                                } else {
-                                    0
-                                };
-                                search::fuzzy_score(&s.name, &q).map(|sc| (sc + bonus, i))
+                                // Les fichiers ouverts récemment d'abord, à pertinence voisine.
+                                let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
+                                search::symbol_score(&s.name, &q).map(|sc| (sc + recent, i))
                             })
                             .collect()
                     };
