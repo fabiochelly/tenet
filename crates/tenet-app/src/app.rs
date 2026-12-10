@@ -1800,6 +1800,16 @@ impl App {
 
     fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings) {
         let (version, head) = (t.doc.version(), t.doc.primary().head);
+        // Échap : tout s'arrête tout de suite, demande en cours comme demande prévue.
+        if std::mem::take(&mut t.view.ai_stop) {
+            if t.ai_req.take().is_some() {
+                ai.cancel();
+            }
+            t.ai_due = None;
+            t.view.ghost = None;
+            t.ai_seen = version;
+            return;
+        }
         // Réception
         if let Some((id, pos, ver)) = t.ai_req {
             if ver != version || pos != head {
@@ -3262,6 +3272,7 @@ impl App {
         let mut rx = bar.max.x - 10.0;
         let mut hovered_palette: Option<String> = None;
         let mut hovered_tab_style: Option<String> = None;
+        let mut hovered_gemini: Option<String> = None;
 
         // « Ajouter une clé » : celles qui manquent au fichier.
         let missing: Vec<&help::KeyDoc> = help::keys().iter().filter(|k| !present.contains(&k.key)).collect();
@@ -3315,12 +3326,21 @@ impl App {
                 }
                 let current = help::value_span(&line_text).map(|(a, b)| line_text.chars().skip(a).take(b - a).collect::<String>());
                 x += 8.0;
-                for c in &choices {
+                // Où écrire une valeur choisie (début et fin de la valeur dans le fichier).
+                let target = match (help::value_span(&line_text), self.tabs.get(self.active)) {
+                    (Some((a, b)), Some(Tab::Editor(tab))) => Some((tab.doc.line_start(line) + a)..(tab.doc.line_start(line) + b)),
+                    _ => None,
+                };
+                let mut hidden: Vec<String> = Vec::new();
+                for (ci, c) in choices.iter().enumerate() {
                     let on = current.as_deref() == Some(c.as_str());
                     let shown = c.trim_matches('"').to_string();
                     let g = pt.layout_no_wrap(shown, widgets::semibold(11.5), if on { Color32::WHITE } else { theme::TEXT });
                     let r = Rect::from_min_size(pos2(x, y1 - 11.0), vec2(g.size().x + 16.0, 22.0));
-                    if r.max.x > rx {
+                    // Place gardée pour « autres » s'il reste des valeurs après celle-ci.
+                    let room = if ci + 1 < choices.len() { 74.0 } else { 0.0 };
+                    if r.max.x > rx - room {
+                        hidden = choices[ci..].to_vec();
                         break;
                     }
                     let resp = ui.interact(r, ui.scope_id().with(("settings-val", c.as_str())), Sense::click());
@@ -3331,24 +3351,60 @@ impl App {
                     if resp.hovered() && k.key == "syntax_theme" {
                         hovered_palette = Some(c.trim_matches('"').to_string());
                     }
+                    if resp.hovered() && k.key == "gemini_model" {
+                        hovered_gemini = Some(c.trim_matches('"').to_string());
+                    }
                     if resp.hovered() && k.key == "tab_style" {
                         hovered_tab_style = Some(c.trim_matches('"').to_string());
                     }
                     if resp.clicked()
                         && !on
-                        && let Some((a, b)) = help::value_span(&line_text)
-                        && let Some(Tab::Editor(tab)) = self.tabs.get(self.active)
+                        && let Some(t) = &target
                     {
-                        let start = tab.doc.line_start(line);
-                        edit = Some((start + a..start + b, c.clone()));
+                        edit = Some((t.clone(), c.clone()));
                     }
                     x = r.max.x + 6.0;
                 }
-                let mut job = egui::text::LayoutJob::simple_singleline(if k.doc.is_empty() { t("Pas de description").to_string() } else { k.doc.clone() }, FontId::proportional(12.0), theme::MUTED);
+                // Les valeurs qui ne tiennent pas : dans un menu.
+                if !hidden.is_empty() {
+                    let g = pt.layout_no_wrap(format!("+{}", hidden.len()), widgets::semibold(11.5), theme::TEXT);
+                    let r = Rect::from_min_size(pos2(x, y1 - 11.0), vec2(g.size().x + 34.0, 22.0));
+                    let resp = ui.interact(r, ui.scope_id().with("settings-more"), Sense::click());
+                    let h = widgets::ease(ctx, resp.id, resp.hovered());
+                    pt.rect(r, 6.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+                    pt.galley(pos2(r.min.x + 8.0, y1 - g.size().y / 2.0), g, theme::TEXT);
+                    icons::paint(&pt, Icon::ChevronDown, Rect::from_center_size(pos2(r.max.x - 13.0, y1), vec2(13.0, 13.0)), theme::MUTED);
+                    let key_name = k.key.clone();
+                    egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| {
+                        widgets::width(ui, 300.0);
+                        for c in &hidden {
+                            let v = c.trim_matches('"');
+                            let resp = widgets::Item::new(v).show(ui);
+                            if resp.hovered() && key_name == "gemini_model" {
+                                hovered_gemini = Some(v.to_string());
+                            }
+                            if resp.clicked() {
+                                if let Some(t) = &target {
+                                    edit = Some((t.clone(), c.clone()));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                // Modèle Gemini : le tarif du modèle survolé, sinon de celui choisi.
+                let price = (k.key == "gemini_model")
+                    .then(|| hovered_gemini.clone().or_else(|| current.as_ref().map(|c| c.trim_matches('"').to_string())).filter(|m| !m.is_empty()).unwrap_or_else(|| crate::gemini::DEFAULT_MODEL.to_string()))
+                    .and_then(|m| crate::gemini::price_info(&m));
+                let (line2, color2) = match price {
+                    Some(p) => (p, theme::ACCENT_TEXT),
+                    None => (if k.doc.is_empty() { t("Pas de description").to_string() } else { k.doc.clone() }, theme::MUTED),
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(line2, FontId::proportional(12.0), color2);
                 job.wrap = egui::text::TextWrapping { max_width: bar.width() - 50.0, max_rows: 1, break_anywhere: false, overflow_character: Some('…') };
                 let g = pt.layout_job(job);
                 let doc_rect = Rect::from_min_size(pos2(bar.min.x + 34.0, y2 - g.size().y / 2.0), g.size());
-                pt.galley(doc_rect.min, g, theme::MUTED);
+                pt.galley(doc_rect.min, g, color2);
                 ui.interact(doc_rect, ui.scope_id().with("settings-doc"), Sense::hover()).on_hover_text(&k.doc);
             }
             None => {
@@ -6990,6 +7046,12 @@ impl eframe::App for App {
                 let len = t.doc.line_text(line).trim_end_matches(['\n', '\r']).chars().count();
                 let col = nums.get(1).map_or(len, |c| c.saturating_sub(1).min(len));
                 t.doc.set_cursor(t.doc.line_start(line) + col, false);
+            }
+            // TENET_TEST_GHOST=texte (\n pour les retours) : une proposition de l'IA au curseur.
+            if let Ok(g) = std::env::var("TENET_TEST_GHOST")
+                && let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+            {
+                t.view.ghost = Some(crate::editor::Ghost { pos: t.doc.primary().head, text: g.replace("\\n", "\n"), version: t.doc.version() });
             }
             if std::env::var_os("TENET_TEST_SEARCH").is_none() && std::env::var_os("TENET_TEST_CMD").is_none() {
                 self.test_search_done = true;

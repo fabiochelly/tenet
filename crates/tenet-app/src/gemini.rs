@@ -20,7 +20,47 @@ pub struct Config {
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 
 /// Modèle par défaut : rapide et peu coûteux, largement suffisant pour ces textes courts.
-pub const DEFAULT_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_MODEL: &str = "gemini-3.1-flash-lite";
+
+/// Un modèle proposé : identifiant, prix en dollars par million de jetons (entrée, sortie,
+/// réflexion comprise, accès payant), accès gratuit, remarque.
+pub struct Model {
+    pub id: &'static str,
+    pub input: f32,
+    pub output: f32,
+    pub free: bool,
+    pub note: &'static str,
+}
+
+/// Tarifs relevés sur aistudio.google.com/docs/pricing le 10 décembre 2026.
+pub const PRICES_DATE: &str = "10/12/2026";
+pub const MODELS: &[Model] = &[
+    Model { id: "gemini-3.1-flash-lite", input: 0.25, output: 1.50, free: true, note: "" },
+    Model { id: "gemini-3.5-flash-lite", input: 0.30, output: 2.50, free: true, note: "" },
+    Model { id: "gemini-2.5-flash-lite", input: 0.10, output: 0.40, free: true, note: "réservé aux comptes qui utilisaient déjà les modèles 2.5" },
+    Model { id: "gemini-3-flash-preview", input: 0.50, output: 3.00, free: true, note: "préversion" },
+    Model { id: "gemini-3.6-flash", input: 0.75, output: 3.75, free: true, note: "prix doublé au 1er janvier 2027" },
+    Model { id: "gemini-3.8-flash", input: 0.75, output: 3.75, free: true, note: "prix doublé au 1er janvier 2027" },
+    Model { id: "gemini-4-hydrogen", input: 1.50, output: 7.50, free: true, note: "" },
+    Model { id: "gemini-4-neon", input: 3.00, output: 15.00, free: false, note: "" },
+    Model { id: "gemini-4-carbon", input: 4.00, output: 20.00, free: false, note: "" },
+    Model { id: "gemini-3.1-pro-preview", input: 2.00, output: 12.00, free: false, note: "préversion ; au-delà de 200 000 jetons : 4 $ / 18 $" },
+];
+
+/// Le tarif d'un modèle, en une ligne, pour l'aide des réglages.
+pub fn price_info(id: &str) -> Option<String> {
+    let m = MODELS.iter().find(|m| m.id == id)?;
+    let money = |v: f32| format!("{v:.2} $").replace('.', if crate::i18n::lang() == crate::i18n::Lang::En { "." } else { "," });
+    let mut s = tr!("{} : {} en entrée, {} en sortie par million de jetons", m.id, money(m.input), money(m.output));
+    s.push_str(" · ");
+    s.push_str(if m.free { t("accès gratuit possible (vos données peuvent alors servir à Google)") } else { t("payant uniquement") });
+    if !m.note.is_empty() {
+        s.push_str(" · ");
+        s.push_str(t(m.note));
+    }
+    s.push_str(&tr!(" · tarifs du {}", PRICES_DATE));
+    Some(s)
+}
 
 /// Applique les réglages : Gemini si `text_ai` vaut « gemini ».
 pub fn configure(s: &crate::settings::Settings) {
@@ -39,13 +79,17 @@ pub fn active() -> Option<Config> {
 
 /// Le corps de la demande. Les modèles 2.5 « flash » réfléchissent par défaut, et cette
 /// réflexion se prend sur le nombre de jetons de la réponse : coupée ici (textes courts).
-fn body(model: &str, system: &str, user: &str, max_tokens: usize) -> serde_json::Value {
-    let mut generation = serde_json::json!({ "temperature": 0.2, "maxOutputTokens": max_tokens });
-    if model.contains("2.5-flash") {
-        generation["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
-    } else {
-        // Les autres modèles réfléchissent toujours : de la place pour cela en plus.
-        generation["maxOutputTokens"] = serde_json::json!(max_tokens + 4096);
+fn body(model: &str, system: &str, user: &str, max_tokens: usize, thinking: bool) -> serde_json::Value {
+    // La réflexion se prend sur les jetons de la réponse : de la place pour elle en plus.
+    let mut generation = serde_json::json!({ "temperature": 0.2, "maxOutputTokens": max_tokens + 4096 });
+    if thinking {
+        if model.starts_with("gemini-2.5") {
+            generation["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
+            generation["maxOutputTokens"] = serde_json::json!(max_tokens);
+        } else {
+            // Gemini 3 et 4 : réflexion au plus bas (textes courts, réponse rapide).
+            generation["thinkingConfig"] = serde_json::json!({ "thinkingLevel": "low" });
+        }
     }
     serde_json::json!({
         "systemInstruction": { "parts": [{ "text": system }] },
@@ -81,13 +125,24 @@ pub fn stream(cfg: &Config, system: &str, user: &str, max_tokens: usize, cancel:
     }
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse", cfg.model);
     let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?;
-    let resp = client
-        .post(&url)
-        .header("x-goog-api-key", &cfg.key)
-        .header("content-type", "application/json")
-        .body(body(&cfg.model, system, user, max_tokens).to_string())
-        .send()
-        .map_err(|e| tr!("Gemini injoignable : {}", e))?;
+    let send = |thinking: bool| {
+        client
+            .post(&url)
+            .header("x-goog-api-key", &cfg.key)
+            .header("content-type", "application/json")
+            .body(body(&cfg.model, system, user, max_tokens, thinking).to_string())
+            .send()
+            .map_err(|e| tr!("Gemini injoignable : {}", e))
+    };
+    let mut resp = send(true)?;
+    // Un modèle qui refuse le réglage de réflexion : la demande repart sans.
+    if resp.status().as_u16() == 400 {
+        let text = resp.text().unwrap_or_default();
+        if !text.to_lowercase().contains("think") {
+            return Err(api_error(400, &text));
+        }
+        resp = send(false)?;
+    }
     let status = resp.status().as_u16();
     if status != 200 {
         let text = resp.text().unwrap_or_default();
@@ -118,11 +173,15 @@ mod tests {
 
     #[test]
     fn request_and_response_shapes() {
-        let b = body("gemini-2.5-flash", "sys", "user", 300);
+        let b = body("gemini-2.5-flash-lite", "sys", "user", 300, true);
         assert_eq!(b["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
         assert_eq!(b["systemInstruction"]["parts"][0]["text"], "sys");
-        let b = body("gemini-2.5-pro", "s", "u", 300);
+        let b = body("gemini-3.1-flash-lite", "s", "u", 300, true);
+        assert_eq!(b["generationConfig"]["thinkingConfig"]["thinkingLevel"], "low");
         assert_eq!(b["generationConfig"]["maxOutputTokens"], 4396);
+        assert!(body("x", "s", "u", 1, false)["generationConfig"].get("thinkingConfig").is_none());
+        assert!(price_info("gemini-3.1-flash-lite").unwrap().contains("0,25 $"));
+        assert!(MODELS.iter().any(|m| m.id == DEFAULT_MODEL));
         let v: serde_json::Value = serde_json::from_str(r#"{"candidates":[{"content":{"parts":[{"text":"pensée","thought":true},{"text":"Ajoute "},{"text":"X"}]}}]}"#).unwrap();
         assert_eq!(piece_text(&v), "Ajoute X");
         assert!(api_error(429, "{}").contains("quota"));

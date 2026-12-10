@@ -379,10 +379,12 @@ pub struct EditorView {
     /// Prendre le focus à la prochaine image (fichier ouvert, superposition fermée). Une seule
     /// fois : redemander le focus à chaque image réinitialise la méthode de saisie.
     want_focus: bool,
-    /// Version du document après la dernière frappe au clavier qui l'a modifié (caractère,
-    /// Retour arrière, Suppr, Entrée, Tab sans Ctrl ni Alt) : l'autocomplétion par l'IA ne part
-    /// qu'après une telle frappe, jamais après un collage, une commande ou une génération.
+    /// Version du document après la dernière frappe au clavier qui y a ajouté du texte
+    /// (caractère, Entrée, Tab sans Ctrl ni Alt) : l'autocomplétion par l'IA ne part qu'après
+    /// une telle frappe ; ni après une suppression, un collage, une commande ou une génération.
     pub typed_version: Option<u64>,
+    /// Échap pressé : la demande d'autocomplétion en cours ou prévue est abandonnée.
+    pub ai_stop: bool,
     /// Occurrences de la recherche en cours (positions en caractères, triées).
     pub find_matches: Arc<Vec<Range<usize>>>,
     /// Remplacement en vue : l'occurrence visée et son nouveau texte, montré dessous.
@@ -504,6 +506,7 @@ impl Default for EditorView {
             reveal_cursor: true,
             want_focus: true,
             typed_version: None,
+            ai_stop: false,
             find_matches: Arc::new(Vec::new()),
             replace_preview: None,
             diag_card_shown: false,
@@ -1142,6 +1145,9 @@ impl EditorView {
         let pointer_in_text = hover_p.is_some_and(|p| text_rect.contains(p));
 
         // ---- bulles : Échap ferme la documentation, puis l'aide aux paramètres.
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.ai_stop = true;
+        }
         if (self.doc_popup.is_some() || self.param_popup.is_some()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.doc_popup.take().is_none()
                 && let Some(p) = self.param_popup.take()
@@ -1367,6 +1373,10 @@ impl EditorView {
             let events = ui.input(|i| i.events.clone());
             let mut typed = false;
             for event in &events {
+                // Échap arrête l'autocomplétion par l'IA, quoi qu'il ferme par ailleurs.
+                if matches!(event, Event::Key { key: Key::Escape, pressed: true, .. }) {
+                    self.ai_stop = true;
+                }
                 if self.ghost.is_some() && self.ghost_key(doc, event) {
                     self.reveal_cursor = true;
                     continue;
@@ -1384,7 +1394,7 @@ impl EditorView {
                 let keyed = match event {
                     Event::Text(_) | Event::Ime(egui::ImeEvent::Commit(_)) => true,
                     Event::Key { key, pressed: true, modifiers, .. } => {
-                        !modifiers.ctrl && !modifiers.alt && !modifiers.command && matches!(key, egui::Key::Backspace | egui::Key::Delete | egui::Key::Enter | egui::Key::Tab)
+                        !modifiers.ctrl && !modifiers.alt && !modifiers.command && matches!(key, egui::Key::Enter | egui::Key::Tab)
                     }
                     _ => false,
                 };
@@ -1894,7 +1904,14 @@ impl EditorView {
                 }
             }
             // Lignes suivantes de la proposition : insérées sous la ligne du curseur.
-            if ghost.is_some_and(|g| g.0 == line) {
+            if let Some((_, gcol, _)) = ghost.filter(|g| g.0 == line) {
+                // Le cadre de la proposition : sa partie sur la ligne du curseur, puis le bloc
+                // des lignes suivantes (de leur premier caractère au plus long).
+                let first_len: usize = self.ghost_colors.1.first().map_or(0, |p| p.iter().map(|(t, _)| t.chars().count()).sum());
+                let d0 = to_display(&laid.map, gcol);
+                let x0 = origin.x + laid.galley.pos_from_cursor(CCursor::new(d0)).min.x;
+                let x1 = origin.x + laid.galley.pos_from_cursor(CCursor::new(d0 + first_len)).min.x;
+                let mut block: Option<Rect> = None;
                 for (k, parts) in self.ghost_colors.1.iter().enumerate().skip(1) {
                     let mut job = LayoutJob { wrap: egui::text::TextWrapping::no_max_width(), ..Default::default() };
                     for (piece, color) in parts {
@@ -1902,7 +1919,35 @@ impl EditorView {
                     }
                     let g = ui.fonts_mut(|f| f.layout_job(job));
                     let gy = y + k as f32 * m.line_h;
-                    text_painter.galley(pos2(text_rect.left() + pad - self.scroll.x, gy + (m.line_h - g.size().y) / 2.0), g, theme::code_text());
+                    let left = text_rect.left() + pad - self.scroll.x;
+                    let lead = parts.iter().map(|(t, _)| t.as_str()).collect::<String>().chars().take_while(|c| *c == ' ' || *c == '\t').count() as f32 * m.char_w;
+                    if g.size().x > lead + 1.0 {
+                        let r = Rect::from_min_max(pos2(left + lead, gy), pos2(left + g.size().x, gy + m.line_h));
+                        block = Some(block.map_or(r, |b| b.union(r)));
+                    }
+                    text_painter.galley(pos2(left, gy + (m.line_h - g.size().y) / 2.0), g, theme::code_text());
+                }
+                let frame = |r: Rect| {
+                    let r = r.expand2(vec2(3.0, -1.0));
+                    text_painter.rect(r, CornerRadius::same(4), crate::widgets::alpha(theme::ACCENT, 0.07), Stroke::new(1.0, crate::widgets::alpha(theme::ACCENT_TEXT, 0.38)), StrokeKind::Inside);
+                };
+                let mut last = None;
+                if x1 > x0 + 1.0 {
+                    let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + m.line_h));
+                    frame(r);
+                    last = Some(r);
+                }
+                if let Some(b) = block {
+                    frame(b);
+                    last = last.or(Some(b));
+                }
+                // L'étiquette IA, à droite du cadre : c'est une proposition, pas du code.
+                if let Some(r) = last {
+                    let s = (m.line_h * 0.62).round();
+                    let chip = Rect::from_min_size(pos2(r.right() + 8.0, r.top() + (m.line_h - s - 4.0) / 2.0), vec2(s + 26.0, s + 4.0));
+                    text_painter.rect_filled(chip, CornerRadius::same(5), crate::widgets::alpha(theme::ACCENT, 0.16));
+                    crate::icons::paint(&text_painter, crate::icons::Icon::Sparkles, Rect::from_min_size(pos2(chip.left() + 4.0, chip.top() + 2.0), vec2(s, s)), theme::ACCENT_TEXT);
+                    text_painter.text(pos2(chip.left() + s + 7.0, chip.center().y), egui::Align2::LEFT_CENTER, "IA", FontId::proportional(m.font.size * 0.72), theme::ACCENT_TEXT);
                 }
             }
             // Variables réaffectées : un trait fin de leur couleur, comme RustRover.
@@ -2678,6 +2723,7 @@ impl EditorView {
             }
             Event::Key { key: Key::Escape, pressed: true, .. } => {
                 self.ghost = None;
+                self.ai_stop = true;
                 true
             }
             Event::Text(t) if g.text.starts_with(t.as_str()) && !t.is_empty() => {
