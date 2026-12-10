@@ -1320,6 +1320,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Barre verticale |", "Pipe |", "Barra vertical |"),
     ("Texte brut ¶", "Raw text ¶", "Texto sin formato ¶"),
     ("lignes", "rows", "filas"),
+    ("ligne", "row", "fila"),
     ("colonnes", "columns", "columnas"),
     ("{} masquées", "{} hidden", "{} ocultas"),
     ("{} · lu en {} ms{} · index {} · modifications {}", "{} · read in {} ms{} · index {} · edits {}", "{} · leído en {} ms{} · índice {} · cambios {}"),

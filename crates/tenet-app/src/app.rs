@@ -6941,6 +6941,9 @@ impl eframe::App for App {
                 let button = if k == 'r' { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
                 raw.events.push(egui::Event::PointerButton { pos: p, button, pressed: false, modifiers: Default::default() });
             }
+            // Un compositeur sans clavier (sway sans écran) ne donne jamais le focus à la
+            // fenêtre : sans lui, aucun widget n'a le clavier (`Response::has_focus`).
+            raw.focused = true;
             let i = STEP.load(Ordering::Relaxed);
             if i < steps.len() && time > 2.0 + 0.7 * i as f64 {
                 STEP.store(i + 1, Ordering::Relaxed);

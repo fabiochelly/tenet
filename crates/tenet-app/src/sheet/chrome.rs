@@ -857,7 +857,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     let mut open_clean = false;
     let mut follow_toggle = false;
     let mut density_pick = None;
-    let big_text = app.big_text;
+    let big_text = app.big;
     let frame = egui::Frame::new().inner_margin(egui::Margin { left: 18, right: 12, top: 0, bottom: 0 });
     egui::Panel::bottom("sheet-status").exact_size(m.status_h).frame(frame).show_separator_line(false).show(ui, |ui| {
         let r = ui.max_rect().expand2(vec2(18.0, 0.0));
@@ -1109,9 +1109,9 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                     job.append(" / ", 0.0, tf(sepc, ui_font(12.0)));
                 }
                 job.append(&fmt_int(total_a), 0.0, tf(p.stat_total, semibold(12.0)));
-                job.append(&format!(" {}  ·  ", crate::i18n::t("lignes")), 0.0, tf(p.status_fg, ui_font(12.0)));
+                job.append(&format!(" {}  ·  ", crate::i18n::t(if total == 1 { "ligne" } else { "lignes" })), 0.0, tf(p.status_fg, ui_font(12.0)));
                 job.append(&st.ncols.to_string(), 0.0, tf(p.txt_hi, semibold(12.0)));
-                job.append(&format!(" {}", crate::i18n::t("colonnes")), 0.0, tf(p.status_fg, ui_font(12.0)));
+                job.append(&format!(" {}", crate::i18n::t(if st.ncols == 1 { "colonne" } else { "colonnes" })), 0.0, tf(p.status_fg, ui_font(12.0)));
                 let hidden = hidden_columns(tab);
                 if hidden > 0 {
                     job.append(&format!(" ({})", tr!("{} masquées", fmt_int(hidden))), 0.0, tf(p.txt_dim, ui_font(12.0)));
