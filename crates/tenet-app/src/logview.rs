@@ -107,7 +107,11 @@ pub fn load(ctx: &egui::Context, top: &Path, file: Option<PathBuf>) -> Arc<Mutex
         cmd.args(["log", "-n", "5000", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e"]);
         match &file {
             Some(f) => {
-                cmd.arg("--follow").arg("--").arg(f);
+                // --follow (renommages) ne vaut que pour un fichier, pas pour un dossier.
+                if top.join(f).is_file() {
+                    cmd.arg("--follow");
+                }
+                cmd.arg("--").arg(f);
             }
             None => {
                 // Branches, étiquettes et HEAD ; pas les commits internes des mises de côté.

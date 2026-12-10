@@ -209,6 +209,30 @@ pub fn rollback(ctx: &egui::Context, top: &Path, files: Vec<PathBuf>) -> Job {
     })
 }
 
+/// Ajoute des fichiers ou dossiers à l'index (`git add`).
+pub fn add(ctx: &egui::Context, top: &Path, files: Vec<PathBuf>) -> Job {
+    let top = top.to_path_buf();
+    spawn(ctx, JobKind::Resolve, t("Ajout à git…").to_string(), move || {
+        let paths: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut args = vec!["add", "-A", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        run(&top, &args)?;
+        Ok(tr!("Ajouté à git : {}", paths.join(", ")))
+    })
+}
+
+/// Cesse de suivre des fichiers sans les effacer du disque (`git rm --cached`).
+pub fn untrack(ctx: &egui::Context, top: &Path, files: Vec<PathBuf>) -> Job {
+    let top = top.to_path_buf();
+    spawn(ctx, JobKind::Resolve, t("Retrait du suivi git…").to_string(), move || {
+        let paths: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut args = vec!["rm", "-r", "--cached", "--quiet", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        run(&top, &args)?;
+        Ok(tr!("Plus suivi par git (fichiers conservés) : {}", paths.join(", ")))
+    })
+}
+
 /// Marque un fichier comme résolu (`git add`).
 pub fn mark_resolved(ctx: &egui::Context, top: &Path, rel: PathBuf) -> Job {
     let top = top.to_path_buf();

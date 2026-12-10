@@ -382,6 +382,18 @@ impl ChangeTree {
     }
 }
 
+/// Une action du sous-menu « Git » de l'explorateur.
+#[derive(Clone, Copy)]
+enum GitOp {
+    Add,
+    Diff,
+    History,
+    Blame,
+    Rollback,
+    Untrack,
+    Ignore,
+}
+
 /// Ce que l'utilisateur a fait dans la vue « Modifications » pendant cette image.
 #[derive(Default)]
 struct ChangeEvents {
@@ -3172,6 +3184,83 @@ impl App {
         }
     }
 
+    /// Sous-menu « Git » du clic droit de l'explorateur : seules les actions qui ont un sens
+    /// pour l'état git du fichier (ou du dossier) sont proposées.
+    fn git_menu(&self, ui: &mut Ui, path: &Path, is_dir: bool) -> Option<GitOp> {
+        let (top, codes) = {
+            let st = self.git_status.lock().unwrap();
+            let st = st.as_ref()?;
+            if st.top.as_os_str().is_empty() || !path.starts_with(&st.top) {
+                return None;
+            }
+            let rel = path.strip_prefix(&st.top).ok()?.to_path_buf();
+            let codes: Vec<String> = st.files.iter().filter(|(_, r)| if is_dir { r.starts_with(&rel) } else { r == &rel }).map(|(c, _)| c.trim().to_string()).collect();
+            (st.top.clone(), codes)
+        };
+        let _ = top;
+        let untracked = !codes.is_empty() && codes.iter().all(|c| c == "??");
+        let changed = codes.iter().any(|c| c != "??");
+        // Un fichier absent de l'état git est soit suivi et propre, soit ignoré.
+        let tracked = !untracked && (changed || !is_dir && self.git_tracked(path));
+        let mut op = None;
+        let resp = widgets::Item::new(t("Git")).icon(Some(Icon::IjGit)).submenu().show(ui);
+        egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+            widgets::width(ui, 440.0);
+            let mut item = |ui: &mut Ui, label: &str, icon: Icon, on: bool, o: GitOp| {
+                if on && widgets::Item::new(label).icon(Some(icon)).show(ui).clicked() {
+                    op = Some(o);
+                    ui.close();
+                }
+            };
+            item(ui, &t("Ajouter (git add)"), Icon::Plus, untracked || changed, GitOp::Add);
+            item(ui, &t("Comparer avec HEAD"), Icon::Compare, !is_dir && changed, GitOp::Diff);
+            item(ui, &t("Historique (git)"), Icon::History, tracked || is_dir && !untracked, GitOp::History);
+            item(ui, &t("Annoter (git blame)"), Icon::GitBranch, !is_dir && tracked, GitOp::Blame);
+            if changed || tracked || untracked {
+                ui.separator();
+            }
+            item(ui, &t("Annuler les modifications (revenir à HEAD)"), Icon::Undo, changed, GitOp::Rollback);
+            item(ui, &t("Ne plus suivre (garder le fichier)"), Icon::Revert, tracked, GitOp::Untrack);
+            item(ui, &t("Ajouter au .gitignore"), Icon::EyeOff, true, GitOp::Ignore);
+        });
+        op
+    }
+
+    /// Le fichier est-il suivi par git (`git ls-files`) ? Appelé à l'ouverture du menu seulement.
+    fn git_tracked(&self, path: &Path) -> bool {
+        let top = self.git_top();
+        crate::platform::command("git").arg("-C").arg(&top).args(["ls-files", "--error-unmatch", "--"]).arg(path).output().is_ok_and(|o| o.status.success())
+    }
+
+    fn git_file_op(&mut self, ctx: &egui::Context, op: GitOp, path: &Path, many: &[PathBuf], is_dir: bool) {
+        let top = self.git_top();
+        let rels: Vec<PathBuf> = many.iter().filter_map(|p| p.strip_prefix(&top).ok().map(Path::to_path_buf)).collect();
+        match op {
+            GitOp::Add => self.start_git(crate::git::add(ctx, &top, rels)),
+            GitOp::Rollback => self.start_git(crate::git::rollback(ctx, &top, rels)),
+            GitOp::Untrack => self.start_git(crate::git::untrack(ctx, &top, rels)),
+            GitOp::Ignore => self.add_to_gitignore(ctx, path, is_dir),
+            GitOp::Diff => self.open_diff(ctx, path),
+            GitOp::History => {
+                let rel = path.strip_prefix(&top).unwrap_or(path).to_path_buf();
+                if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Log(l) if l.file.as_ref() == Some(&rel))) {
+                    self.active = i;
+                } else {
+                    let tab = crate::logview::LogTab::new(ctx, &top, Some(rel));
+                    let at = (self.active + 1).min(self.tabs.len());
+                    self.tabs.insert(at, Tab::Log(Box::new(tab)));
+                    self.active = at;
+                }
+            }
+            GitOp::Blame => {
+                self.open(ctx, path, None);
+                if self.editor().is_some_and(|t| t.blame.is_none() && t.doc.path.as_deref() == Some(path)) {
+                    self.run(ctx, Cmd::ToggleBlame);
+                }
+            }
+        }
+    }
+
     /// Ajoute le fichier ou le dossier au .gitignore du dépôt (« /chemin », « /dossier/ »),
     /// puis relit l'état git.
     fn add_to_gitignore(&mut self, ctx: &egui::Context, path: &Path, dir: bool) {
@@ -5058,14 +5147,14 @@ impl App {
             // Ce que vise « Supprimer » : la sélection si la ligne en fait partie.
             let targets = if self.tree_sel.len() > 1 && self.tree_sel.contains(&path) { self.tree_sel.clone() } else { vec![path.clone()] };
             let mut delete = false;
-            let mut ignore = false;
+            let mut git_op = None;
             if is_dir {
                 let mut toggle = false;
                 let mut compare = false;
                 let excluded_now = self.excluded.contains(&path);
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
-                    widgets::width(ui, 330.0);
+                    widgets::width(ui, 360.0);
                     let label = if excluded_now { t("Ne plus exclure") } else { t("Exclure de la recherche et du Ctrl-clic") };
                     if widgets::Item::new(label).icon(Some(Icon::Eye)).show(ui).clicked() {
                         toggle = true;
@@ -5075,10 +5164,7 @@ impl App {
                         compare = true;
                         ui.close();
                     }
-                    if widgets::Item::new(t("Ajouter au .gitignore")).icon(Some(Icon::EyeOff)).show(ui).clicked() {
-                        ignore = true;
-                        ui.close();
-                    }
+                    git_op = self.git_menu(ui, &path, true);
                     deploy_op = self.deploy_menu(ui, &path, true);
                     ui.separator();
                     if delete_item(ui, targets.len()) {
@@ -5111,10 +5197,7 @@ impl App {
                         pick = Some(true);
                         ui.close();
                     }
-                    if widgets::Item::new(t("Ajouter au .gitignore")).icon(Some(Icon::EyeOff)).show(ui).clicked() {
-                        ignore = true;
-                        ui.close();
-                    }
+                    git_op = self.git_menu(ui, &path, false);
                     deploy_op = self.deploy_menu(ui, &path, false);
                     ui.separator();
                     if delete_item(ui, targets.len()) {
@@ -5134,11 +5217,13 @@ impl App {
                     None => {}
                 }
             }
+            if let Some(op) = git_op {
+                // Ajout, annulation, retrait du suivi : sur toute la sélection.
+                let many = if targets.contains(&path) { targets.clone() } else { vec![path.clone()] };
+                self.git_file_op(&ui.ctx().clone(), op, &path, &many, is_dir);
+            }
             if delete {
                 self.overlay = Overlay::DeleteFiles { paths: targets };
-            }
-            if ignore {
-                self.add_to_gitignore(&ui.ctx().clone(), &path, is_dir);
             }
             if expanded {
                 self.tree_rows(ui, &path, depth + 1, active, open);
