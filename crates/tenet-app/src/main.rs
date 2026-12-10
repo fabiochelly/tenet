@@ -39,7 +39,7 @@ mod searchview;
 mod settings;
 mod settings_help;
 mod sqlcheck;
-mod spreadsheet;
+mod sheet;
 mod phpmsg;
 mod inspect;
 mod magod;

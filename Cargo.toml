@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tenet-core", "crates/tenet-app", "crates/tenet-mago", "crates/tenet-sql", "crates/tenet-db", "crates/tenet-dbui"]
+members = ["crates/tenet-core", "crates/tenet-grid-engine", "crates/tenet-app", "crates/tenet-mago", "crates/tenet-sql", "crates/tenet-db", "crates/tenet-dbui"]
 
 [workspace.package]
 version = "0.1.0"
