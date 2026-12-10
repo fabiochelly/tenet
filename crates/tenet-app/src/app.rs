@@ -1043,6 +1043,9 @@ impl App {
         if disabled_changed {
             self.refilter_all();
         }
+        if !self.settings.ai_completion {
+            self.stop_ai();
+        }
         if linters_changed {
             self.drop_disabled_linters();
         }
@@ -1073,6 +1076,9 @@ impl App {
                 self.settings = s;
                 if disabled_changed {
                     self.refilter_all();
+                }
+                if !self.settings.ai_completion {
+                    self.stop_ai();
                 }
                 if linters_changed {
                     self.drop_disabled_linters();
@@ -1564,6 +1570,16 @@ impl App {
     /// Autocomplétion par l'IA : une demande part après une courte pause de frappe, quand le
     /// curseur est en fin de ligne (ou seulement suivi de fermetures) ; la proposition arrive
     /// au fil de l'eau et s'affiche en texte fantôme.
+    /// Autocomplétion par l'IA désactivée : plus de proposition affichée, serveur arrêté.
+    fn stop_ai(&mut self) {
+        self.ai = None;
+        for t in &mut self.tabs {
+            if let Tab::Editor(t) = t {
+                t.view.ghost = None;
+            }
+        }
+    }
+
     fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings) {
         let (version, head) = (t.doc.version(), t.doc.primary().head);
         // Réception
