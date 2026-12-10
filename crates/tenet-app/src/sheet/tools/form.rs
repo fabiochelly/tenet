@@ -457,22 +457,11 @@ pub fn value_part(v: &str, sty: Sty, max: usize) -> (String, Sty) {
 #[derive(Clone, Default)]
 pub struct PvRow {
     pub cells: Vec<PvCell>,
-    /// A section head (`tr.sec th`): ui 600 `txt_mut`, padding 6 × 8.
-    pub sec: bool,
-    /// Clickable (`tr.go`).
-    pub go: bool,
 }
 
 impl PvRow {
     pub fn new(cells: Vec<PvCell>) -> PvRow {
-        PvRow { cells, sec: false, go: false }
-    }
-    pub fn sec(cells: Vec<PvCell>) -> PvRow {
-        PvRow { cells, sec: true, go: false }
-    }
-    pub fn go(mut self) -> PvRow {
-        self.go = true;
-        self
+        PvRow { cells }
     }
 }
 
@@ -509,8 +498,8 @@ fn cell_job(p: &Palette, c: &PvCell, sec: bool, width: f32) -> LayoutJob {
 /// A preview table: a bordered box (radius 6, 10 above), the head row sticky,
 /// rows 24 tall (padding 4 × 8, ui 12, 1 px `brd` rules), `max_h` tall at most
 /// (scrolls). Column widths from their content, `max_w` at most; the last one
-/// takes the room left. Returns the index of the row clicked.
-pub fn pv(ui: &mut Ui, p: &Palette, id: &str, head: &[PvCell], rows: &[PvRow], max_h: f32, max_w: f32) -> Option<usize> {
+/// takes the room left.
+pub fn pv(ui: &mut Ui, p: &Palette, id: &str, head: &[PvCell], rows: &[PvRow], max_h: f32, max_w: f32) {
     ui.add_space(10.0);
     let total_w = ui.available_width();
     let ncols = head.len().max(rows.iter().map(|r| r.cells.iter().map(|c| c.span.max(1)).sum::<usize>()).max().unwrap_or(0)).max(1);
@@ -524,7 +513,7 @@ pub fn pv(ui: &mut Ui, p: &Palette, id: &str, head: &[PvCell], rows: &[PvRow], m
     for r in rows.iter().take(400) {
         let mut k = 0;
         for c in &r.cells {
-            if c.span.max(1) == 1 && k < ncols { widths[k] = widths[k].max(measure(c, r.sec).min(max_w)); }
+            if c.span.max(1) == 1 && k < ncols { widths[k] = widths[k].max(measure(c, false).min(max_w)); }
             k += c.span.max(1);
         }
     }
@@ -572,7 +561,6 @@ pub fn pv(ui: &mut Ui, p: &Palette, id: &str, head: &[PvCell], rows: &[PvRow], m
         }
         pt.hline(bx.min.x + 1.0..=bx.max.x - 1.0, snap(y + row_h) - 0.5, Stroke::new(1.0, p.brd));
     };
-    let mut hit = None;
     let body = Rect::from_min_size(pos2(bx.min.x, bx.min.y + 1.0 + head_h), vec2(total_w, body_h));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("pv", id)));
     egui::ScrollArea::vertical().id_salt(("pv-scroll", id)).max_height(body_h).auto_shrink([false, false]).show_viewport(&mut child, |ui, vp| {
@@ -582,16 +570,7 @@ pub fn pv(ui: &mut Ui, p: &Palette, id: &str, head: &[PvCell], rows: &[PvRow], m
         let last = ((vp.max.y / row_h).ceil() as usize).min(rows.len());
         for (i, r) in rows.iter().enumerate().take(last).skip(first) {
             let y = top + i as f32 * row_h;
-            let rr = Rect::from_min_size(pos2(bx.min.x + 1.0, y), vec2(total_w - 2.0, row_h));
-            if r.go {
-                let resp = ui.interact(rr, ui.scope_id().with(("pvrow", i)), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(rr, 0.0, alpha(p.hi, 0.06));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if resp.clicked() { hit = Some(i); }
-            }
-            draw_row(ui.painter(), y, &r.cells, r.sec, false);
+            draw_row(ui.painter(), y, &r.cells, false, false);
         }
     });
     if !head.is_empty() {
@@ -601,7 +580,6 @@ pub fn pv(ui: &mut Ui, p: &Palette, id: &str, head: &[PvCell], rows: &[PvRow], m
         draw_row(pt, hr.min.y, head, true, true);
     }
     ui.painter().rect_stroke(bx, 6.0, Stroke::new(1.0, p.brd), StrokeKind::Inside);
-    hit
 }
 
 // --- Files ------------------------------------------------------------------
