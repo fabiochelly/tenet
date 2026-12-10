@@ -75,3 +75,43 @@ pub fn time<T>(label: &str, f: impl FnOnce() -> T) -> T {
     crate::prof::log(&format!("{label} : {:.2} ms", t.elapsed().as_secs_f64() * 1000.0));
     out
 }
+
+/// Chronologie du démarrage (diagnostic). TENET_T0=<ns depuis l'époque>, pris par le lanceur
+/// juste avant de lancer tenet (`TENET_T0=$(date +%s%N) tenet …`) : chaque étape s'affiche avec
+/// son heure depuis ce moment, fils d'arrière-plan compris. Sans la variable : un test de booléen.
+fn t0() -> Option<u128> {
+    static T0: OnceLock<Option<u128>> = OnceLock::new();
+    *T0.get_or_init(|| std::env::var("TENET_T0").ok()?.parse().ok())
+}
+
+pub fn startup_enabled() -> bool {
+    t0().is_some()
+}
+
+pub fn startup(label: &str) {
+    if let Some(t0) = t0() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        eprintln!("[T +{:.2} ms] {label}", now.saturating_sub(t0) as f64 / 1e6);
+    }
+}
+
+/// Avec TENET_T0, les messages de eframe, glutin et winit sortent aussi, horodatés de même.
+pub fn startup_logger() {
+    struct L;
+    impl ::log::Log for L {
+        fn enabled(&self, m: &::log::Metadata) -> bool {
+            m.level() <= ::log::Level::Debug
+        }
+        fn log(&self, r: &::log::Record) {
+            let t = r.target();
+            if self.enabled(r.metadata()) && ["eframe", "egui", "glutin", "winit", "egui_glow", "egui_winit"].iter().any(|p| t.starts_with(p)) {
+                let text = r.args().to_string();
+                startup(&format!("log {t} : {}", text.chars().take(140).collect::<String>()));
+            }
+        }
+        fn flush(&self) {}
+    }
+    if startup_enabled() && ::log::set_logger(&L).is_ok() {
+        ::log::set_max_level(::log::LevelFilter::Debug);
+    }
+}
