@@ -14,6 +14,7 @@ use tenet_core::phpcheck::{self, ClassInfo, Decls, FnInfo, Finding, Level, Looku
 use crate::editor::{Diagnostic, Severity};
 use crate::i18n::tr;
 use crate::project::ProjectIndex;
+use tenet_core::index::FileIndex;
 
 pub const SOURCE: &str = "tenet";
 
@@ -107,7 +108,76 @@ fn diagnostics(found: &[Finding], text: &str) -> Vec<Diagnostic> {
 
 enum Msg {
     File(PathBuf, (u64, usize), Vec<Diagnostic>),
-    Sweep(usize, Vec<(PathBuf, Vec<Diagnostic>)>),
+    Sweep(Swept, Vec<(PathBuf, Vec<Diagnostic>)>),
+}
+
+/// L'index avec lequel le projet a été balayé (référence faible : son adresse ne peut pas
+/// resservir), et l'analyse de chaque fichier (partagée avec l'index, rien n'est copié) pour
+/// savoir ce qui a changé depuis.
+struct Swept {
+    index: std::sync::Weak<ProjectIndex>,
+    files: HashMap<PathBuf, Arc<FileIndex>>,
+    vendor: Arc<String>,
+}
+
+/// Les déclarations PHP d'un fichier telles que les vérifications les voient : sans les numéros
+/// de ligne (jamais lus par phpcheck), qu'une ligne ajoutée plus haut décale.
+fn decl_shape(d: &Decls) -> Decls {
+    let mut d = d.clone();
+    for c in &mut d.classes {
+        c.line = 0;
+        for m in &mut c.methods {
+            m.f.line = 0;
+        }
+    }
+    for f in &mut d.functions {
+        f.line = 0;
+    }
+    d
+}
+
+/// Les fichiers PHP à revérifier quand l'index passe de `prev` à `ix`. Le résultat d'un fichier
+/// dépend de son texte et des déclarations PHP de tout le projet : tant que celles-ci ne
+/// changent pas (enregistrement d'un fichier sans toucher ses signatures), seuls les fichiers
+/// modifiés sont à revérifier ; sinon, tout le projet (None). Aussi : les fichiers disparus.
+fn changed_files(prev: &Swept, ix: &ProjectIndex) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    if !Arc::ptr_eq(&prev.vendor, &ix.vendor) && *prev.vendor != *ix.vendor {
+        return None;
+    }
+    let php = |p: &Path| p.extension().is_some_and(|e| e == "php");
+    let has_decls = |f: &FileIndex| !f.php.classes.is_empty() || !f.php.functions.is_empty();
+    let mut changed = Vec::new();
+    for (p, f) in &ix.files {
+        match prev.files.get(p) {
+            Some(old) if Arc::ptr_eq(old, f) => {}
+            Some(old) => {
+                if old.php != f.php && decl_shape(&old.php) != decl_shape(&f.php) {
+                    return None;
+                }
+                if php(p) {
+                    changed.push(p.clone());
+                }
+            }
+            None => {
+                if has_decls(f) {
+                    return None;
+                }
+                if php(p) {
+                    changed.push(p.clone());
+                }
+            }
+        }
+    }
+    let mut gone = Vec::new();
+    for (p, old) in &prev.files {
+        if !ix.files.contains_key(p) {
+            if has_decls(old) {
+                return None;
+            }
+            gone.push(p.clone());
+        }
+    }
+    Some((changed, gone))
 }
 
 pub struct Inspector {
@@ -118,14 +188,14 @@ pub struct Inspector {
     pending: Option<(PathBuf, (u64, usize), Instant)>,
     file_running: bool,
     sweep_running: bool,
-    /// L'index (adresse) dont le projet a été balayé.
-    swept: usize,
+    /// L'index dont le projet a été balayé.
+    swept: Option<Swept>,
 }
 
 impl Default for Inspector {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx, checked: HashMap::new(), pending: None, file_running: false, sweep_running: false, swept: 0 }
+        Self { tx, rx, checked: HashMap::new(), pending: None, file_running: false, sweep_running: false, swept: None }
     }
 }
 
@@ -145,9 +215,9 @@ impl Inspector {
                     self.checked.insert(p.clone(), v);
                     out.push((p, d, false));
                 }
-                Msg::Sweep(addr, all) => {
+                Msg::Sweep(swept, all) => {
                     self.sweep_running = false;
-                    self.swept = addr;
+                    self.swept = Some(swept);
                     out.extend(all.into_iter().map(|(p, d)| (p, d, true)));
                 }
             }
@@ -155,14 +225,21 @@ impl Inspector {
         // Le projet entier, sur tous les cœurs.
         if let Some(ix) = index.clone()
             && !self.sweep_running
-            && Arc::as_ptr(&ix) as usize != self.swept
+            && self.swept.as_ref().is_none_or(|s| s.index.as_ptr() != Arc::as_ptr(&ix))
         {
             self.sweep_running = true;
+            // Après un enregistrement qui ne change aucune déclaration : les fichiers modifiés
+            // seulement (un balayage complet coûte des secondes de processeur).
+            let only = self.swept.as_ref().and_then(|prev| changed_files(prev, &ix));
             let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), root.to_path_buf());
             std::thread::Builder::new()
                 .name("tenet-inspect".into())
                 .spawn(move || {
-                    let rels: Vec<&PathBuf> = ix.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).collect();
+                    let started = Instant::now();
+                    let (rels, gone): (Vec<&PathBuf>, Vec<PathBuf>) = match &only {
+                        Some((changed, gone)) => (changed.iter().collect(), gone.clone()),
+                        None => (ix.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).collect(), Vec::new()),
+                    };
                     let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
                     let view = View { index: Some(&ix), skip: None, live: None };
                     let found = phpcheck::check_all(&abs, &view);
@@ -175,8 +252,13 @@ impl Inspector {
                             let d = if f.is_empty() { Vec::new() } else { diagnostics(&f, &std::fs::read_to_string(p).unwrap_or_default()) };
                             (p.clone(), d)
                         })
+                        .chain(gone.iter().map(|r| (root.join(r), Vec::new())))
                         .collect();
-                    let _ = tx.send(Msg::Sweep(Arc::as_ptr(&ix) as usize, all));
+                    if crate::prof::enabled() {
+                        crate::prof::log(&format!("inspections : {} fichiers vérifiés ({}) en {:.0} ms", abs.len(), if only.is_some() { "modifiés" } else { "tout le projet" }, started.elapsed().as_secs_f64() * 1000.0));
+                    }
+                    let swept = Swept { index: Arc::downgrade(&ix), files: ix.files.clone(), vendor: ix.vendor.clone() };
+                    let _ = tx.send(Msg::Sweep(swept, all));
                     ctx.request_repaint();
                 })
                 .ok();
@@ -215,5 +297,38 @@ impl Inspector {
             });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Après un enregistrement qui ne change aucune déclaration PHP, seuls les fichiers modifiés
+    /// sont revérifiés ; une déclaration changée (ou un fichier qui en déclare, ajouté ou
+    /// supprimé) fait revérifier tout le projet.
+    #[test]
+    fn sweep_only_changed_files_when_declarations_unchanged() {
+        let decl = |line: usize, min: usize| FileIndex { php: Decls { functions: vec![FnInfo { name: "f".into(), min, line, ..Default::default() }], classes: Vec::new() }, ..Default::default() };
+        let version = |files: &[(&str, Arc<FileIndex>)]| {
+            let mut ix = ProjectIndex::default();
+            ix.files = files.iter().map(|(p, f)| (PathBuf::from(p), f.clone())).collect();
+            Arc::new(ix)
+        };
+        let (a, b) = (Arc::new(decl(3, 1)), Arc::new(FileIndex::default()));
+        let v1 = version(&[("a.php", a.clone()), ("b.php", b.clone()), ("c.js", Arc::new(FileIndex::default()))]);
+        let prev = Swept { index: Arc::downgrade(&v1), files: v1.files.clone(), vendor: v1.vendor.clone() };
+        // a.php décalé d'une ligne, b.php enregistré, c.js supprimé : pas de déclaration changée.
+        let v2 = version(&[("a.php", Arc::new(decl(4, 1))), ("b.php", Arc::new(FileIndex::default()))]);
+        let (mut changed, gone) = changed_files(&prev, &v2).expect("seulement les fichiers modifiés");
+        changed.sort();
+        assert_eq!(changed, [PathBuf::from("a.php"), PathBuf::from("b.php")]);
+        assert_eq!(gone, [PathBuf::from("c.js")]);
+        // Le nombre d'arguments obligatoires de f() change : tout le projet.
+        let v3 = version(&[("a.php", Arc::new(decl(3, 2))), ("b.php", b.clone())]);
+        assert!(changed_files(&prev, &v3).is_none());
+        // Un nouveau fichier qui déclare : tout le projet.
+        let v4 = version(&[("a.php", a), ("b.php", b), ("d.php", Arc::new(decl(1, 0)))]);
+        assert!(changed_files(&prev, &v4).is_none());
     }
 }
