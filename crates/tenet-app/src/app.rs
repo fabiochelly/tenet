@@ -1048,6 +1048,7 @@ impl App {
                     let lang = doc.language;
                     let at = (self.active + 1).min(self.tabs.len());
                     let mut tab = EditorTab::new(doc);
+                    tab.view.soft_wrap = self.settings.soft_wrap_for(&path);
                     tab.view.symbols = self.indexer.current().map(|i| i.names.clone()).unwrap_or_default();
                     tab.linted = !self.quiet_open;
                     self.tabs.insert(at, Tab::Editor(Box::new(tab)));
@@ -1582,8 +1583,10 @@ impl App {
                     cursor: t.doc.primary().head,
                     scroll: t.view.scroll_y(),
                     folds: t.doc.folds.iter().map(|f| f.0).collect(),
+                    // Retenu seulement s'il diffère du réglage pour cette extension.
+                    soft_wrap: (t.view.soft_wrap != self.settings.soft_wrap_for(p)).then_some(t.view.soft_wrap),
                 }),
-                Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new() }),
+                Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }),
                 _ => None,
             })
             .collect();
@@ -1668,6 +1671,9 @@ impl App {
                     }
                 }
                 t.doc.set_cursor(f.cursor.min(t.doc.rope.len_chars()), false);
+                if let Some(w) = f.soft_wrap {
+                    t.view.soft_wrap = w;
+                }
                 t.view.restore_scroll(f.scroll);
             }
         }
@@ -2088,6 +2094,8 @@ impl App {
             Cmd::AllOccurrences => doc.select_all_occurrences(),
             Cmd::CursorAbove => doc.add_cursor_vertical(false),
             Cmd::CursorBelow => doc.add_cursor_vertical(true),
+            Cmd::ColumnMode => t.view.column_mode = !t.view.column_mode,
+            Cmd::SoftWrap => t.view.soft_wrap = !t.view.soft_wrap,
             Cmd::MoveLineUp => doc.move_lines(false),
             Cmd::MoveLineDown => doc.move_lines(true),
             Cmd::Indent => doc.indent(false),
@@ -3135,6 +3143,10 @@ impl App {
                         Cmd::ToggleTree => Some(self.show_tree),
                         Cmd::ToggleProblems => Some(self.show_problems),
                         Cmd::ToggleSeparators => Some(self.settings.method_separators),
+                        Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
+                            Some(Tab::Editor(t)) => Some(if *cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
+                            _ => None,
+                        },
                         _ => None,
                     };
                     let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
@@ -7329,6 +7341,7 @@ impl eframe::App for App {
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "databases" => self.run(&ctx, Cmd::Databases),
                 "about" => self.run(&ctx, Cmd::About),
+                "softwrap" => self.run(&ctx, Cmd::SoftWrap),
                 "tools" => self.run(&ctx, Cmd::Tools),
                 "tools-offer" => crate::tools::want("ruff", crate::i18n::t("Analyse du code")),
                 c if c.starts_with("install:") => self.tools_win.install(&ctx, &c["install:".len()..]),
@@ -8027,6 +8040,7 @@ impl eframe::App for App {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             static STEP: AtomicUsize = AtomicUsize::new(0);
             static RELEASE: AtomicBool = AtomicBool::new(false);
+            static ALT: AtomicBool = AtomicBool::new(false);
             let steps: Vec<&str> = script.split(';').filter(|s| !s.is_empty()).collect();
             let time = raw.time.unwrap_or(0.0);
             let parse = |s: &str| -> Option<(char, egui::Pos2)> {
@@ -8090,8 +8104,22 @@ impl eframe::App for App {
                     } else if k == 'p' {
                         // p:x,y : bouton enfoncé ici, relâché à l'étape « u:x,y » (glisser).
                         raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    } else if k == 'q' {
+                        // q:x,y : bouton enfoncé avec Alt (sélection en colonne), Alt tenu jusqu'à « u ».
+                        ALT.store(true, Ordering::Relaxed);
+                        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::ALT });
+                    } else if k == 'n' {
+                        // n:x,y : bouton du milieu enfoncé, relâché à l'étape « v:x,y ».
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() });
+                    } else if k == 'v' {
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() });
                     } else if k == 'u' {
-                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                        let modifiers = if ALT.swap(false, Ordering::Relaxed) { egui::Modifiers::ALT } else { Default::default() };
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers });
+                        if modifiers.alt {
+                            raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+                        }
                     } else if k == 'b' {
                         // b:x,y : bouton « précédent » de la souris (Extra1).
                         for pressed in [true, false] {
