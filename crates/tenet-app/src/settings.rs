@@ -58,9 +58,11 @@ pub struct Settings {
     pub breadcrumbs: bool,
     /// Look des onglets : « pill » (boutons), « underline » (trait dégradé sous l'actif), « neon »
     /// (sans fond, ligne néon bleue sous l'actif),
-    /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté, carte en
-    /// relief), « glass » (verre teinté lumineux), « minimal » (texte seul). Survoler une valeur
-    /// au-dessus de settings.json montre un aperçu.
+    /// « chrome » (onglet actif fondu dans l'éditeur), « folder » (intercalaires en trapèze),
+    /// « segmented » (contrôle segmenté, carte en relief), « capsule » (gélule d'accent),
+    /// « card » (cartes flottantes), « spotlight » (lumière montante), « aurora » (bande
+    /// cyan-violet-rose), « hud » (coins néon), « glass » (verre teinté lumineux), « minimal »
+    /// (texte seul). Survoler une valeur au-dessus de settings.json montre un aperçu.
     pub tab_style: String,
     /// Occurrences du nom sous le curseur : « forme-couleur » (forme : brackets, frame ; couleur :
     /// white, pink, gold, blue), ou « fill », « underline », « halo ».
