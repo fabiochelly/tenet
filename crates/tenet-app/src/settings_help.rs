@@ -90,6 +90,9 @@ fn quoted(doc: &str) -> Vec<String> {
     v
 }
 
+/// Clés dont les valeurs citées ne sont que des propositions : toute autre valeur est permise.
+const OPEN: &[&str] = &["gemini_model"];
+
 pub fn get(key: &str) -> Option<&'static KeyDoc> {
     keys().iter().find(|k| k.key == key)
 }
@@ -168,6 +171,7 @@ pub fn validate(text: &str) -> Vec<Diagnostic> {
             out.push(diag(line, col, len, Severity::Error, tr!("« {} » attend un {} ; la valeur par défaut s'applique", key, k.type_name())));
         } else if let Value::String(s) = v
             && !k.values.is_empty()
+            && !OPEN.contains(&key.as_str())
             && !k.values.iter().any(|x| x == s)
         {
             out.push(diag(line, col, len, Severity::Warning, tr!("« {} » n'est pas une valeur connue de « {} » ({})", s, key, k.values.join(", "))));
