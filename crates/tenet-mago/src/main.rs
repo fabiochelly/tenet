@@ -114,7 +114,13 @@ fn main() {
         eprintln!("usage : tenet-mago <racine> [--ignore codes,…] [--exclude dossier]…");
         std::process::exit(2);
     };
-    let root: &'static Path = Box::leak(std::fs::canonicalize(&root).unwrap_or_else(|_| PathBuf::from(&root)).into_boxed_path());
+    let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| PathBuf::from(&root));
+    // Windows : « C:\… » comme Tenet, pas « \\?\C:\… ».
+    let canonical = match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => canonical,
+    };
+    let root: &'static Path = Box::leak(canonical.into_boxed_path());
     let mut ignored: HashSet<String> = HashSet::new();
     let mut php = PHPVersion::LATEST;
     let mut excludes: Vec<String> = ["node_modules", ".git", ".venv", ".tenet"].map(String::from).to_vec();

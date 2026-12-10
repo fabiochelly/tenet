@@ -10,12 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 alacritty_terminal = "0.25"
-# Les connexions, le trousseau et le catalogue (module biodb, dans ce dépôt) : les requêtes du code validées par la base.
-biodb-core = { path = "../biodb-core" }
-biodb-sql = { path = "../biodb-sql" }
-# L'interface de biodb, affichée dans tenet (mode Bases de données).
-biodb-app = { path = "../biodb-app" }
-# Déploiements : SSH (russh, comme biodb) et SFTP.
+# Les connexions, le trousseau et le catalogue (module le module base de données, dans ce dépôt) : les requêtes du code validées par la base.
+tenet-db = { path = "../tenet-db" }
+tenet-sql = { path = "../tenet-sql" }
+# L'interface du module base de données, affichée dans tenet (mode Bases de données).
+tenet-dbui = { path = "../tenet-dbui" }
+# Déploiements : SSH (russh, comme le module base de données) et SFTP.
 russh = "0.66"
 russh-sftp = "4"
 tenet-core = { path = "../tenet-core" }
@@ -27,6 +27,8 @@ grep-matcher = "0.1.10"
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
 ignore = "0.4.35"
+# Chronologie du démarrage (TENET_T0) : les messages de eframe et de glutin, horodatés.
+log = "0.4"
 # Images de l'aperçu Markdown (PNG, JPEG), décodées dans un fil.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 memmap2 = "0.9"
@@ -37,16 +39,36 @@ regex-syntax = "0.8.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["rt-multi-thread", "io-util"] }
-# Le client HTTP des fichiers .http (déjà présent via biodb-core : même pile rustls).
+# Le client HTTP des fichiers .http (déjà présent via tenet-db : même pile rustls).
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "blocking"] }
 ttf-parser = "0.25"
 trash = "5"
+# Gestionnaire des outils externes : archives des versions officielles, vérifiées (SHA-256).
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+sha2 = "0.10"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Les onglets de données (tableaux, gros fichiers) : le moteur, le texte de droite à gauche
+# dans les cellules, les travaux parallèles, les expressions régulières à regard arrière des
+# couleurs du texte brut, les fenêtres de choix de fichier de leurs outils (déjà dans le module base de données).
+tenet-grid-engine = { path = "../tenet-grid-engine" }
+unicode-bidi = "0.3"
+rayon = "1.12"
+fancy-regex = "0.20"
+rfd = "0.17"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# L'icône et la version dans tenet.exe (ressources Windows) ; build.rs ne s'en sert que pour
+# une cible Windows.
+[build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 sys-locale = "0.3"
-rfd = "0.15"
 arboard = "3"
 ttf-parser = "0.25"

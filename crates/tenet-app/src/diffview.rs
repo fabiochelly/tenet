@@ -367,7 +367,7 @@ impl DiffTab {
     }
 
     /// Dessine la comparaison ; renvoie vrai si l'utilisateur a changé de style (rubans / cadres).
-    pub fn show(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool, framed: bool) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool, framed: bool, trackpad_speed: f32) -> bool {
         let ctx = ui.ctx().clone();
         let full = ui.available_rect_before_wrap();
         let raw_rows = self.result.rows.len().max(1) as f32;
@@ -447,13 +447,15 @@ impl DiffTab {
                     let delta = if modifiers.shift { vec2(delta.y, delta.x) } else { delta };
                     let (dx, dy) = match unit {
                         egui::MouseWheelUnit::Line => (delta.x * 8.0 * m.char_w, delta.y * 3.0),
-                        egui::MouseWheelUnit::Point => (delta.x, delta.y / row_h),
+                        // Pavé tactile : la même vitesse que dans l'éditeur, et direct (sans
+                        // l'amorti de la molette, qui le rendait lent et mou).
+                        egui::MouseWheelUnit::Point => (delta.x * trackpad_speed, delta.y * trackpad_speed / row_h),
                         egui::MouseWheelUnit::Page => (delta.x * pane_w, delta.y * view_rows),
                     };
                     self.hscroll -= dx;
                     self.target -= dy;
-                    if !smooth {
-                        self.pos = self.target;
+                    if !smooth || unit == egui::MouseWheelUnit::Point {
+                        self.pos -= dy;
                     }
                 }
             }

@@ -13,6 +13,7 @@ use tenet_core::history::Kind;
 use tenet_core::index::SymbolKind;
 use tenet_core::outline::ItemKind;
 use tenet_core::{Document, Language, Selection};
+use crate::findui;
 use egui::{Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Panel, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::commands::{self, Cmd};
@@ -31,6 +32,7 @@ mod nav;
 mod places;
 mod refactor;
 mod todo;
+mod aifix;
 
 struct EditorTab {
     doc: Document,
@@ -73,7 +75,7 @@ fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
     std::thread::spawn(move || {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
         let spec = format!("HEAD:./{}", name.to_string_lossy());
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["show", &spec]).output();
+        let out = crate::platform::command("git").arg("-C").arg(dir).args(["show", &spec]).output();
         let lines = out.ok().filter(|o| o.status.success()).map(|o| Arc::new(String::from_utf8_lossy(&o.stdout).split('\n').map(str::to_string).collect::<Vec<_>>()));
         *s.lock().unwrap() = Some(lines);
         ctx.request_repaint();
@@ -103,6 +105,52 @@ fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
         }
     });
     out.into_inner().unwrap_or_default()
+}
+
+/// Ce qui se prépare dès le lancement, sur d'autres fils, pendant que la fenêtre et son contexte
+/// GL se créent (70 à 100 ms où le fil principal ne fait qu'attendre le pilote graphique) : les
+/// fichiers de la session, lus et analysés, l'index du projet, `git status` et les serveurs de
+/// langage des onglets de la session.
+pub struct Early {
+    docs: Option<std::thread::JoinHandle<HashMap<PathBuf, Document>>>,
+    indexer: Indexer,
+    git: GitSlot,
+    /// Réveille l'interface quand `git status` répond (la fenêtre n'existe pas encore).
+    git_wake: Wake,
+    lsp: Option<std::thread::JoinHandle<crate::lsp::Lsp>>,
+}
+
+impl Early {
+    pub fn start(root: &Path, open: Option<&Path>, state: &State, settings: &Settings) -> Self {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        if let Some(sess) = state.sessions.get(root) {
+            // L'onglet affiché d'abord : c'est lui que la première image attend.
+            paths.extend(sess.active.iter().cloned());
+            paths.extend(sess.files.iter().map(|f| f.path.clone()).filter(|p| Some(p) != sess.active.as_ref()));
+        }
+        paths.extend(open.map(Path::to_path_buf).filter(|o| !paths.contains(o)));
+        // Tableaux et gros fichiers : ouverts par le moteur des données, jamais lus en entier.
+        paths.retain(|p| crate::sheet::route(p, false).is_none());
+        // Les serveurs de langage des onglets : lancés sur un fil (créer un processus prend 1 à
+        // 2 ms), ils s'initialisent pendant que la fenêtre se crée.
+        let langs: Vec<Language> = paths.iter().map(|p| Language::from_path(p)).collect();
+        let (lsp_root, overrides) = (root.to_path_buf(), settings.lsp.clone());
+        let lsp = std::thread::Builder::new()
+            .name("tenet-lsp-start".into())
+            .spawn(move || {
+                let mut lsp = crate::lsp::Lsp::new(&lsp_root, &overrides);
+                lsp.prestart(langs);
+                crate::prof::startup("LSP : serveurs lancés");
+                lsp
+            })
+            .ok();
+        let docs = if paths.is_empty() { None } else { std::thread::Builder::new().name("tenet-session".into()).spawn(move || preload(&paths)).ok() };
+        let indexer = Indexer::default();
+        indexer.start(None, root, settings, true);
+        let git_wake: Wake = Default::default();
+        let git = git_status_wake(git_wake.clone(), root);
+        Self { docs, indexer, git, git_wake, lsp }
+    }
 }
 
 /// Vérification SQL en cours : (fichier, version, génération du catalogue, résultat).
@@ -137,6 +185,9 @@ enum Tab {
     Log(Box<crate::logview::LogTab>),
     Merge(Box<crate::mergeview::MergeTab>),
     Folder(Box<crate::folderview::FolderTab>),
+    /// Un tableau, ou un fichier trop gros pour l'éditeur : lu par le moteur de la grille, sans
+    /// analyse (ni coloration, ni linter, ni serveur de langage, ni index, ni historique local).
+    Sheet(Box<crate::sheet::Sheet>),
 }
 
 /// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
@@ -168,48 +219,45 @@ struct GitStatus {
 type GitSlot = Arc<Mutex<Option<GitStatus>>>;
 
 fn git_toplevel(root: &Path) -> Option<PathBuf> {
-    let o = std::process::Command::new("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let o = crate::platform::command("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok()?;
     o.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
 }
 
+/// L'interface à réveiller quand un travail d'arrière-plan finit ; vide tant que la fenêtre
+/// n'existe pas (travail lancé dès le démarrage, voir `Early`).
+type Wake = crate::lsp::Wake;
+
 /// `git status` dans un fil ; l'interface se redessine quand il a fini.
 fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
+    git_status_wake(Arc::new(Mutex::new(Some(ctx.clone()))), root)
+}
+
+/// Un seul processus git : `status --porcelain=v2 --branch` donne aussi HEAD, l'avance et le
+/// retard sur la branche amont. La racine du dépôt est cherchée sans git (dossier `.git`).
+fn git_status_wake(wake: Wake, root: &Path) -> GitSlot {
     let slot: GitSlot = Arc::new(Mutex::new(None));
-    let (s, ctx, root) = (slot.clone(), ctx.clone(), root.to_path_buf());
+    let (s, root) = (slot.clone(), root.to_path_buf());
     std::thread::spawn(move || {
-        let status = match git_toplevel(&root) {
+        let status = match crate::git::find_top(&root).or_else(|| git_toplevel(&root)) {
             None => GitStatus { error: Some(t("Pas un dépôt git").into()), ..Default::default() },
             Some(top) => {
-                let out = std::process::Command::new("git").arg("-C").arg(&top).args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output();
+                let out = crate::platform::command("git").arg("-C").arg(&top).args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]).output();
                 match out {
                     Ok(o) if o.status.success() => {
-                        let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                        let mut files = Vec::new();
-                        let mut parts = text.split('\0');
-                        while let Some(entry) = parts.next() {
-                            if entry.len() < 4 {
-                                continue;
-                            }
-                            let (code, path) = entry.split_at(3);
-                            let code = code.trim_end().to_string();
-                            if code.starts_with('R') || code.starts_with('C') {
-                                parts.next(); // l'ancien nom
-                            }
-                            files.push((code, PathBuf::from(path)));
-                        }
-                        // Fichiers suivis d'abord, puis les non suivis ; par chemin.
-                        files.sort_by(|a, b| (a.0 == "??", &a.1).cmp(&(b.0 == "??", &b.1)));
-                        let head = std::process::Command::new("git").arg("-C").arg(&top).args(["rev-parse", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-                        let (ahead, behind) = crate::git::ahead_behind(&top);
-                        GitStatus { top, head, files, error: None, ahead, behind }
+                        let st = crate::git::parse_status_v2(&String::from_utf8_lossy(&o.stdout));
+                        GitStatus { top, head: st.head, files: st.files, error: None, ahead: st.ahead, behind: st.behind }
                     }
                     Ok(o) => GitStatus { top, error: Some(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or(t("git a échoué")).to_string()), ..Default::default() },
                     Err(e) => GitStatus { top, error: Some(tr!("git introuvable : {}", e)), ..Default::default() },
                 }
             }
         };
+        crate::prof::startup("git status : reçu");
         *s.lock().unwrap() = Some(status);
-        ctx.request_repaint();
+        let ctx = wake.lock().unwrap().clone();
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
     });
     slot
 }
@@ -397,6 +445,7 @@ impl Tab {
             Tab::Log(l) => l.title.clone(),
             Tab::Merge(m) => m.title.clone(),
             Tab::Folder(f) => f.title(),
+            Tab::Sheet(s) => s.title(),
         }
     }
 }
@@ -412,6 +461,8 @@ struct PickRow {
     group: &'static str,
     right: String,
     indent: usize,
+    /// Couleur de la ligne : pastille de l'icône, groupe, sélection.
+    tint: Option<Color32>,
 }
 
 /// Ce qu'on fait avec un déploiement.
@@ -426,6 +477,9 @@ enum Overlay {
     None,
     /// Mettre à la corbeille ces fichiers et dossiers de l'explorateur ?
     DeleteFiles { paths: Vec<PathBuf> },
+    /// Ctrl-D : que faire avec le serveur ? Puis U envoie, D compare, R récupère, A envoie les
+    /// fichiers non commités (avec ou sans Ctrl).
+    DeployMenu { selected: usize },
     /// Le projet a plusieurs déploiements : lequel ?
     DeployPick {
         op: DeployOp,
@@ -464,7 +518,11 @@ enum Overlay {
         at: egui::Pos2,
         /// Code de l'inspection sous le curseur, à désactiver partout.
         disable: Option<String>,
+        /// Problème de la ligne (ligne, message) : « Corriger avec l'IA ».
+        ai: Option<(usize, String)>,
     },
+    /// Correction proposée par l'IA : avant / après, à appliquer ou rejeter.
+    AiFix(Box<aifix::AiFix>),
     /// Alt-M : manipulation de texte, opérations filtrées au fil de la frappe.
     Strings {
         query: String,
@@ -607,6 +665,8 @@ pub struct App {
     linter: Linter,
     /// Autocomplétion par l'IA locale (créée à la première demande).
     ai: Option<crate::ai::Ai>,
+    /// Carte des demandes à l'IA locale (correction, explication, failles).
+    ai_panel: Option<crate::aiview::Panel>,
     /// Tailles des panneaux (gardées dans la session).
     tree_width: f32,
     problems_height: f32,
@@ -639,6 +699,8 @@ pub struct App {
     deploys: crate::deploy::Config,
     deploy_win: crate::deployview::DeployWindow,
     about: crate::aboutview::About,
+    /// Outils externes : la fenêtre, les propositions et les téléchargements.
+    tools_win: crate::toolsview::ToolsView,
     deploy_worker: Option<crate::deploy::Worker>,
     /// Dernier transfert : (texte, erreur ?).
     deploy_last: Option<(String, bool)>,
@@ -656,8 +718,8 @@ pub struct App {
     lsp: crate::lsp::Lsp,
     /// La base qui valide les requêtes SQL du code (choisie par projet).
     sql_db: Option<crate::sqlcheck::SqlDb>,
-    /// biodb dans la fenêtre : créé au premier affichage (connexions, trousseau), puis gardé.
-    biodb: Option<Box<biodb_app::app::App>>,
+    /// le module base de données dans la fenêtre : créé au premier affichage (connexions, trousseau), puis gardé.
+    db_ui: Option<Box<tenet_dbui::app::App>>,
     /// Le mode Bases de données occupe la place de l'explorateur et de l'éditeur.
     db_mode: bool,
     /// Fichiers déjà vérifiés : (version du document, génération du catalogue).
@@ -720,6 +782,8 @@ pub struct App {
     /// Branche git du projet, et quand elle a été lue.
     git: (Option<Instant>, Option<String>),
     started: bool,
+    /// Images dessinées (la 1re est vide, la 2e est la première utile).
+    frame_nr: u32,
     frame_us: u64,
     test_search_done: bool,
     /// Documents déjà lus et analysés (en parallèle, au rétablissement de la session), que
@@ -736,12 +800,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, message: Option<String>) -> Self {
+    pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, state: State, early: Early, message: Option<String>) -> Self {
         let mut app = Self {
             root: root.clone(),
             base_code_size: settings.code_font_size,
             settings,
-            state: State::load(),
+            state,
             message: message.map(|e| (e, true)),
             tree: Tree::default(),
             show_tree: true,
@@ -753,6 +817,7 @@ impl App {
             find: FindBar::default(),
             linter: Linter::default(),
             ai: None,
+            ai_panel: None,
             tree_width: 290.0,
             problems_height: 180.0,
             quiet_open: false,
@@ -769,17 +834,18 @@ impl App {
             numbered: Vec::new(),
             excluded: Vec::new(),
             sql_db: None,
-            biodb: None,
+            db_ui: None,
             db_mode: false,
             sql_checked: HashMap::new(),
             sql_pending: None,
             sql_job: None,
-            indexer: Indexer::default(),
+            indexer: early.indexer,
             inspector: Default::default(),
             magod: Default::default(),
             deploys: crate::deploy::Config::load(),
             deploy_win: Default::default(),
             about: Default::default(),
+            tools_win: Default::default(),
             deploy_worker: None,
             deploy_last: None,
             deploy_request: None,
@@ -825,6 +891,7 @@ impl App {
             disk_checked: Instant::now(),
             git: (None, None),
             started: false,
+            frame_nr: 0,
             frame_us: 0,
             test_search_done: false,
             preloaded: HashMap::new(),
@@ -834,14 +901,28 @@ impl App {
             hier: None,
             todo: Default::default(),
         };
+        crate::prof::startup("App : état lu");
         app.tree.expanded.insert(root.clone());
         app.state.touch_project(&root);
-        app.indexer.start(ctx, &root, &app.settings);
-        app.lsp = crate::lsp::Lsp::new(&root, &app.settings.lsp);
+        crate::prof::startup("App : projet récent enregistré");
+        app.indexer.attach(ctx);
+        // git status, lancé au démarrage : le suivant dans 5 s.
+        *early.git_wake.lock().unwrap() = Some(ctx.clone());
+        app.git_status = early.git;
+        app.git_checked = Instant::now();
+        app.lsp = early.lsp.and_then(|h| h.join().ok()).unwrap_or_else(|| crate::lsp::Lsp::new(&root, &app.settings.lsp));
+        app.lsp.attach(ctx);
+        // Lus et analysés depuis le lancement : il ne reste, au pire, qu'à attendre la fin.
+        if let Some(docs) = early.docs {
+            app.preloaded = crate::prof::time("session : fin de la lecture anticipée", || docs.join().unwrap_or_default());
+        }
+        crate::prof::startup("App : fichiers de la session prêts");
         app.restore_session(ctx);
+        crate::prof::startup("App : session rétablie");
         if let Some(path) = open {
             app.open(ctx, &path, None);
         }
+        app.preloaded.clear();
         app
     }
 
@@ -859,25 +940,24 @@ impl App {
         // Un fichier ouvert (Ctrl-P, recherche…) ramène au code.
         self.db_mode = false;
         let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
-        let existing = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_deref() == Some(&path)));
-        // Un tableur s'ouvre dans csvfab, à part : pas au rétablissement de la session, ni pour
-        // aller à une ligne précise (résultat de recherche), ni s'il est déjà en onglet.
-        if existing.is_none()
-            && at.is_none()
-            && !self.quiet_open
-            && !std::mem::take(&mut self.open_as_text)
-            && crate::spreadsheet::is_spreadsheet(&path)
-            && let Some(bin) = crate::spreadsheet::app(&self.settings.spreadsheet_app)
-        {
-            match crate::spreadsheet::launch(&bin, &path) {
-                Ok(()) => self.message = Some((tr!("{} ouvert dans {}", path.file_name().unwrap_or_default().to_string_lossy(), bin.file_name().unwrap_or_default().to_string_lossy()), false)),
-                Err(e) => self.message = Some((format!("{} : {e}", bin.display()), true)),
-            }
-            return;
-        }
-        self.open_as_text = false;
+        // Un tableau, ou un fichier au-delà de `sheet::BIG_FILE` : un onglet de données, lu par le
+        // moteur (jamais chargé en entier) et pas analysé. « Ouvrir comme texte » : l'éditeur,
+        // sauf pour un gros fichier (le texte brut du moteur, alors).
+        let as_text = std::mem::take(&mut self.open_as_text);
+        let route = crate::sheet::route(&path, as_text);
+        let canon = route.map(|_| std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+        let existing = self.tabs.iter().position(|t| match t {
+            Tab::Editor(e) => route.is_none() && e.doc.path.as_deref() == Some(&path),
+            Tab::Sheet(s) => route.is_some() && s.big_text == (route == Some(true)) && s.path() == canon.as_deref(),
+            _ => false,
+        });
         let index = match existing {
             Some(i) => i,
+            None if let Some(text) = route => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Sheet(Box::new(crate::sheet::Sheet::open(path.clone(), text, ctx))));
+                at
+            }
             None => match self.preloaded.remove(&path).map_or_else(|| crate::prof::time("Document::open", || Document::open(&path)), Ok) {
                 Ok(doc) => {
                     let text = doc.rope.to_string();
@@ -900,6 +980,11 @@ impl App {
             },
         };
         self.active = index;
+        if let Some(Tab::Sheet(s)) = self.tabs.get_mut(index)
+            && let Some((line, _)) = at
+        {
+            s.go_to_line(line);
+        }
         if let Some(Tab::Editor(t)) = self.tabs.get_mut(index) {
             t.view.focus();
             if let Some((line, col)) = at {
@@ -970,6 +1055,16 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        // Un onglet de données modifié s'enregistre d'abord (en fond) ; il se ferme ensuite.
+        if let Tab::Sheet(s) = &mut self.tabs[index] {
+            if !s.close(ctx) {
+                self.active = index;
+                return;
+            }
+            if let Some(p) = s.path() {
+                self.closed.push(p.to_path_buf());
+            }
+        }
         if let Tab::Editor(t) = &self.tabs[index] {
             // Comme IntelliJ : un fichier modifié est enregistré, jamais perdu.
             if t.doc.is_dirty() && t.doc.path.is_some() && !self.save_tab(ctx, index) {
@@ -998,6 +1093,18 @@ impl App {
         let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line)) && !d.breaks_syntax()).collect();
         here.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
+        // Le problème le plus grave de la ligne, pour « Corriger avec l'IA ».
+        let ai = here.iter().find(|d| d.severity >= Severity::Warning || crate::suppress::code_of(d).is_some()).map(|d| {
+            let p = crate::diagview::parts(&d.message);
+            let mut text = p.text.to_string();
+            if let Some(c) = p.code {
+                text = format!("{text} [{} {c}]", d.source);
+            }
+            for n in p.notes.iter().take(2) {
+                text = format!("{text} ; {n}");
+            }
+            (d.line, text)
+        });
         if let Some(t) = self.editor() {
             let mut items = t.doc.intentions();
             if let Some(d) = here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
@@ -1017,7 +1124,7 @@ impl App {
             }
             let version = t.doc.version();
             let at = at.unwrap_or(t.view.caret_screen);
-            self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code };
+            self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code, ai };
         }
     }
 
@@ -1078,9 +1185,13 @@ impl App {
         if disabled_changed {
             self.refilter_all();
         }
+        if !self.settings.ai_completion {
+            self.stop_ai();
+        }
         if linters_changed {
             self.drop_disabled_linters();
         }
+        theme::set_palette(&self.settings.syntax_theme);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
             crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -1108,11 +1219,15 @@ impl App {
                 if disabled_changed {
                     self.refilter_all();
                 }
+                if !self.settings.ai_completion {
+                    self.stop_ai();
+                }
                 if linters_changed {
                     self.drop_disabled_linters();
                 }
+                theme::set_palette(&self.settings.syntax_theme);
                 if size_changed {
-                    theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
+        theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
                 if font_changed {
                     crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -1152,11 +1267,12 @@ impl App {
         self.root = root.clone();
         self.state.touch_project(&root);
         self.indexer = Indexer::default();
-        self.indexer.start(ctx, &root, &self.settings);
+        self.indexer.start(Some(ctx), &root, &self.settings, true);
         self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())));
         self.message = Some((tr!("Projet : {}", root.display()), false));
         self.restore_session(ctx);
+        self.preloaded.clear();
     }
 
     /// Recherche dans le projet, dans un nouvel onglet de résultats.
@@ -1378,11 +1494,13 @@ impl App {
                     scroll: t.view.scroll_y(),
                     folds: t.doc.folds.iter().map(|f| f.0).collect(),
                 }),
+                Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new() }),
                 _ => None,
             })
             .collect();
         let active = match self.tabs.get(self.active) {
             Some(Tab::Editor(t)) => t.doc.path.clone(),
+            Some(Tab::Sheet(s)) if !s.big_text => s.path().map(Path::to_path_buf),
             _ => None,
         };
         let mut expanded: Vec<PathBuf> = self.tree.expanded.iter().filter(|p| p.starts_with(&self.root) && **p != self.root).cloned().collect();
@@ -1401,6 +1519,10 @@ impl App {
             numbered: self.numbered.clone(),
             excluded: self.excluded.clone(),
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
+            php: match self.indexer.current() {
+                Some(i) => i.has_php(),
+                None => self.state.sessions.get(&self.root).is_some_and(|s| s.php),
+            },
         }
     }
 
@@ -1430,9 +1552,14 @@ impl App {
                 self.tree.expanded.insert(d);
             }
         }
-        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre.
-        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| p.is_file()).collect();
-        self.preloaded = crate::prof::time("session : lecture et analyse", || preload(&paths));
+        // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre. Au
+        // lancement, c'est déjà fait (voir `Early`). Les tableaux et les gros fichiers ne passent
+        // pas par l'éditeur : rien à lire d'avance.
+        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file() && crate::sheet::route(p, false).is_none()).collect();
+        if !paths.is_empty() {
+            let more = crate::prof::time("session : lecture et analyse", || preload(&paths));
+            self.preloaded.extend(more);
+        }
         crate::docpop::warm(self.preloaded.values().map(|d| d.language).collect());
         // Sans analyse : seul l'onglet affiché sera analysé (et les autres en y arrivant).
         self.quiet_open = true;
@@ -1454,9 +1581,12 @@ impl App {
             }
         }
         self.quiet_open = false;
-        self.preloaded.clear();
         if let Some(a) = &sess.active
-            && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(a)))
+            && let Some(i) = self.tabs.iter().position(|t| match t {
+                Tab::Editor(e) => e.doc.path.as_ref() == Some(a),
+                Tab::Sheet(s) => s.path().is_some_and(|p| p == a.as_path() || std::fs::canonicalize(a).is_ok_and(|c| c == p)),
+                _ => false,
+            })
         {
             self.active = i;
         }
@@ -1604,6 +1734,16 @@ impl App {
     /// Autocomplétion par l'IA : une demande part après une courte pause de frappe, quand le
     /// curseur est en fin de ligne (ou seulement suivi de fermetures) ; la proposition arrive
     /// au fil de l'eau et s'affiche en texte fantôme.
+    /// Autocomplétion par l'IA désactivée : plus de proposition affichée, serveur arrêté.
+    fn stop_ai(&mut self) {
+        self.ai = None;
+        for t in &mut self.tabs {
+            if let Tab::Editor(t) = t {
+                t.view.ghost = None;
+            }
+        }
+    }
+
     fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings) {
         let (version, head) = (t.doc.version(), t.doc.primary().head);
         // Réception
@@ -1685,8 +1825,21 @@ impl App {
         t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover });
     }
 
+    /// Un outil vient d'être installé (fenêtre des outils) : ce qui en dépend repart.
+    fn tool_installed(&mut self, id: &str) {
+        match id {
+            // L'autocomplétion relance son serveur avec le nouveau programme ou modèle.
+            "llama" | "model-fim" | "model-instruct" => self.ai = None,
+            "node" | "lsp-servers" => {
+                crate::lint::forget_tools();
+                self.lsp.restart(&self.settings.lsp);
+            }
+            _ => crate::lint::forget_tools(),
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.deploy_win.open || self.about.open {
+        if self.deploy_win.open || self.about.open || self.tools_win.open {
             return;
         }
         // Signets numérotés : Ctrl-Maj-chiffre pose, Ctrl-chiffre y va. La touche physique
@@ -1717,20 +1870,27 @@ impl App {
             }
         }
         let mut run = Vec::new();
+        let sheet_mode = !self.term_focused && !self.db_mode && matches!(self.tabs.get(self.active), Some(Tab::Sheet(_)));
         ctx.input_mut(|i| {
             // Les plus précis d'abord : egui ignore Maj et Alt quand un raccourci ne les nomme
             // pas, et Ctrl-P répondrait aussi à Ctrl-Maj-P.
             let mut entries: Vec<&commands::Entry> = commands::ENTRIES.iter().collect();
             entries.sort_by_key(|e| e.key.map_or(0, |(m, _)| -(m.shift as i32 + m.alt as i32)));
             let term_focused = self.term_focused;
-            // Bases de données : biodb garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
+            // Bases de données : le module base de données garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
             // commandes de la fenêtre restent à tenet.
             let db_mode = self.db_mode;
+            // Onglet de données : il garde ses touches (Ctrl-S, Ctrl-Z, Ctrl-F, Ctrl-G, F2, F3,
+            // Ctrl-D, Ctrl-E, Ctrl-B…) ; à tenet, celles de la fenêtre, des onglets et du projet.
+            let sheet_mode = sheet_mode;
             for e in entries {
                 if term_focused && e.cmd != Cmd::Terminal {
                     continue;
                 }
                 if db_mode && !matches!(e.cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::FindInProject) {
+                    continue;
+                }
+                if sheet_mode && !SHEET_KEEPS.contains(&e.cmd) {
                     continue;
                 }
                 if let Some((m, k)) = e.key
@@ -1763,10 +1923,15 @@ impl App {
                 if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
                     run.push(Cmd::NavForward);
                 }
+                // L'ancien raccourci des réglages (F1 désormais) reste valable.
+                if i.consume_key(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::S) {
+                    run.push(Cmd::Settings);
+                }
             }
         });
-        // F3 / Maj-F3 : occurrence suivante / précédente de la recherche.
-        let (f3, sf3) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::SHIFT, Key::F3)));
+        // F3 / Maj-F3 : occurrence suivante / précédente de la recherche (celle de la grille
+        // dans un onglet de données).
+        let (f3, sf3) = if sheet_mode { (false, false) } else { ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::SHIFT, Key::F3))) };
         for cmd in run {
             self.run(ctx, cmd);
         }
@@ -1840,6 +2005,26 @@ impl App {
     }
 
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        // Les commandes que l'onglet de données reprend (menus, palette).
+        if let Some(Tab::Sheet(s)) = self.tabs.get_mut(self.active) {
+            use crate::sheet::app::Command as S;
+            let c = match cmd {
+                Cmd::Save => Some(S::Save),
+                Cmd::SaveAs => Some(S::SaveAs),
+                Cmd::Undo => Some(S::Undo),
+                Cmd::Redo => Some(S::Redo),
+                Cmd::Find | Cmd::Replace => Some(S::Find),
+                Cmd::GotoLine => Some(S::GoTo),
+                _ => None,
+            };
+            if let Some(c) = c {
+                s.command(c, ctx);
+                if cmd == Cmd::Save {
+                    self.save_all(ctx);
+                }
+                return;
+            }
+        }
         if self.run_edit(ctx, cmd) {
             return;
         }
@@ -1940,6 +2125,9 @@ impl App {
             Cmd::Reformat => self.reformat(),
             Cmd::StringManipulation => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
             Cmd::ShowIntentions => self.show_intentions(None),
+            Cmd::AiExplain => self.ai_query(ctx, aifix::Query::Explain),
+            Cmd::AiFixSelection => self.ai_query(ctx, aifix::Query::FixSelection),
+            Cmd::AiSecurity => self.ai_query(ctx, aifix::Query::Security),
             Cmd::ToggleNameStyle => self.string_op(tenet_core::strmanip::Op::ToggleStyle),
             Cmd::FindUsages => {
                 if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
@@ -2100,8 +2288,15 @@ impl App {
                 self.magod.text(&path, &text);
                 }
             }
-            Cmd::InstallServers => self.start_git(crate::lsp::install(ctx)),
+            Cmd::InstallServers => self.tools_win.install(ctx, "lsp-servers"),
+            Cmd::Tools => self.tools_win.show_tools(ctx, None),
             Cmd::Deployments => self.deploy_win.open(&self.root),
+            // Ctrl-D deux fois : comparer.
+            Cmd::DeployMenu if matches!(self.overlay, Overlay::DeployMenu { .. }) => {
+                self.overlay = Overlay::None;
+                self.run(ctx, Cmd::DeployCompare);
+            }
+            Cmd::DeployMenu => self.overlay = Overlay::DeployMenu { selected: 0 },
             Cmd::DeployUploadChanged => {
                 let files = self.uncommitted_files();
                 if files.is_empty() {
@@ -2123,8 +2318,8 @@ impl App {
             }
             Cmd::Databases => {
                 self.db_mode = !self.db_mode;
-                if self.db_mode && self.biodb.is_none() {
-                    self.biodb = Some(Box::new(biodb_app::app::App::embedded(ctx)));
+                if self.db_mode && self.db_ui.is_none() {
+                    self.db_ui = Some(Box::new(tenet_dbui::app::App::embedded(ctx)));
                 }
                 if !self.db_mode
                     && let Some(t) = self.editor()
@@ -2136,7 +2331,7 @@ impl App {
                 let mut items: Vec<(String, String, String)> = vec![(String::new(), t("Aucune : seulement les erreurs visibles sans serveur").to_string(), String::new())];
                 items.extend(crate::sqlcheck::choices());
                 if items.len() == 1 {
-                    self.message = Some((t("Aucune connexion MySQL dans biodb (~/.config/biodb/biodb.json)").into(), true));
+                    self.message = Some((t("Aucune connexion MySQL enregistrée (~/.config/tenet/db/connections.json)").into(), true));
                 } else {
                     let selected = self.sql_db.as_ref().and_then(|d| items.iter().position(|i| i.0 == d.conn_id && i.2 == d.database)).unwrap_or(0);
                     self.overlay = Overlay::SqlDb { items, selected };
@@ -2144,7 +2339,7 @@ impl App {
             }
             Cmd::Reindex => {
                 self.tree.children.clear();
-                self.indexer.start(ctx, &self.root, &self.settings);
+                self.indexer.start(Some(ctx), &self.root, &self.settings, false);
             }
             Cmd::Settings => {
                 if let Some(p) = crate::settings::path() {
@@ -2358,6 +2553,7 @@ impl App {
                 out.extend(list.iter().cloned());
             }
         }
+        dedupe_db_row(&mut out);
         out.sort_by_key(|d| (d.line, d.col));
         out
     }
@@ -2977,6 +3173,7 @@ impl App {
         let y2 = bar.min.y + 38.0;
         let mut edit: Option<(std::ops::Range<usize>, String)> = None;
         let mut rx = bar.max.x - 10.0;
+        let mut hovered_palette: Option<String> = None;
 
         // « Ajouter une clé » : celles qui manquent au fichier.
         let missing: Vec<&help::KeyDoc> = help::keys().iter().filter(|k| !present.contains(&k.key)).collect();
@@ -3043,6 +3240,9 @@ impl App {
                     let fill = if on { theme::ACCENT } else { theme::mix(theme::RAISE, theme::RAISE_2, h) };
                     pt.rect(r, 6.0, fill, Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER_STRONG }), egui::StrokeKind::Inside);
                     pt.galley(pos2(r.min.x + 8.0, y1 - g.size().y / 2.0), g, if on { Color32::WHITE } else { theme::TEXT });
+                    if resp.hovered() && k.key == "syntax_theme" {
+                        hovered_palette = Some(c.trim_matches('"').to_string());
+                    }
                     if resp.clicked()
                         && !on
                         && let Some((a, b)) = help::value_span(&line_text)
@@ -3067,6 +3267,16 @@ impl App {
                 let g = pt.layout_no_wrap(hint, FontId::proportional(12.0), theme::FAINT);
                 pt.galley(pos2(bar.min.x + 34.0, y2 - g.size().y / 2.0), g, theme::FAINT);
             }
+        }
+        // Couleurs du code : la palette survolée s'applique tout de suite (aperçu), sinon celle du
+        // fichier ; un exemple de code la montre tant que le curseur est sur la clé.
+        let want = hovered_palette.clone().unwrap_or_else(|| self.settings.syntax_theme.clone());
+        if theme::palette().name != want {
+            theme::set_palette(&want);
+            ctx.request_repaint();
+        }
+        if key.is_some_and(|k| k.key == "syntax_theme") {
+            palette_sample(ctx, pos2(bar.max.x - 16.0, bar.max.y + 10.0), hovered_palette.is_some());
         }
         if let Some((range, text)) = edit
             && let Some(Tab::Editor(tab)) = self.tabs.get_mut(self.active)
@@ -3608,7 +3818,24 @@ impl App {
 
     /// Mago résident : lancé pour un projet PHP, ses constats couvrent tout le projet.
     fn poll_magod(&mut self, ctx: &egui::Context) {
-        let has_php = self.indexer.current().is_some_and(|i| i.has_php());
+        // Un onglet PHP suffit : inutile d'attendre la fin de l'index pour lancer Mago. Jamais
+        // pendant la première image utile (lancer un programme prend 1 à 2 ms).
+        // Avant l'index, la session dit si le projet a du PHP (lancement précédent).
+        let php_project = match self.indexer.current() {
+            Some(i) => {
+                // Retenu tout de suite (pas seulement à la fermeture) : le prochain lancement le saura.
+                let php = i.has_php();
+                if let Some(s) = self.state.sessions.get_mut(&self.root)
+                    && s.php != php
+                {
+                    s.php = php;
+                    self.state.save();
+                }
+                php
+            }
+            None => self.state.sessions.get(&self.root).is_some_and(|s| s.php),
+        };
+        let has_php = self.frame_nr > 2 && (php_project || self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)));
         self.magod.ensure(ctx, &self.root, &self.settings, has_php);
         let events = self.magod.poll();
         // Prêt : les résultats de Mago lancé par fichier, d'avant, ne font plus foi.
@@ -3669,6 +3896,10 @@ impl App {
     }
 
     fn poll_lsp(&mut self, ctx: &egui::Context) {
+        // Le serveur de langage se lance après la première image utile, pas pendant.
+        if self.frame_nr <= 2 {
+            return;
+        }
         let docs: Vec<(&Path, &Document)> = self
             .tabs
             .iter()
@@ -4242,7 +4473,7 @@ impl App {
         let _ = ctx;
         let top = git_toplevel(&self.root).unwrap_or_else(|| self.root.clone());
         let rel = path.strip_prefix(&top).unwrap_or(path).to_path_buf();
-        let head = std::process::Command::new("git")
+        let head = crate::platform::command("git")
             .arg("-C")
             .arg(&top)
             .arg("show")
@@ -4598,17 +4829,13 @@ impl App {
                     self.save_session();
                 }
             }
-            let sheet = !is_dir && crate::spreadsheet::is_spreadsheet(&path);
+            let sheet = !is_dir && crate::sheet::is_table(&path);
             let deployable = !is_dir && self.deploys.of_project(&self.root).iter().any(|d| d.covers(&path));
             if !is_dir {
                 let mut pick = None;
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
                     widgets::width(ui, 300.0);
-                    if sheet && crate::spreadsheet::app(&self.settings.spreadsheet_app).is_some() && widgets::Item::new(t("Ouvrir dans csvfab")).icon(Some(Icon::FileText)).show(ui).clicked() {
-                        pick = Some(false);
-                        ui.close();
-                    }
                     if sheet && widgets::Item::new(t("Ouvrir comme texte")).icon(Some(Icon::File)).show(ui).clicked() {
                         pick = Some(true);
                         ui.close();
@@ -4662,7 +4889,11 @@ impl App {
                 ui.add_space(6.0);
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let active = i == self.active;
-                    let dirty = matches!(tab, Tab::Editor(t) if t.doc.is_dirty());
+                    let dirty = match tab {
+                        Tab::Editor(t) => t.doc.is_dirty(),
+                        Tab::Sheet(s) => s.dirty(),
+                        _ => false,
+                    };
                     // Nombre d'erreurs et d'avertissements (pour la bulle de l'onglet).
                     let (n_err, n_warn) = match tab {
                         Tab::Editor(t) => {
@@ -4675,7 +4906,7 @@ impl App {
                     let _ = n_warn;
                     let title = tab.title();
                     let icon = match tab {
-                        Tab::Editor(_) => icons::file_icon(&title),
+                        Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
                         Tab::Search(_) => Icon::IjFind,
                         Tab::Diff(_) => Icon::IjVcsDiff,
                         Tab::History(_) => Icon::History,
@@ -4749,6 +4980,7 @@ impl App {
                         Tab::History(h) => h.path.display().to_string(),
                         Tab::Merge(m) => m.path.display().to_string(),
                         Tab::Folder(f) => f.tooltip(),
+                        Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                     });
                 }
@@ -4811,7 +5043,7 @@ impl App {
                     }
                 }
             }
-            // Bases de données (biodb) : l'icône bascule entre le code et les bases.
+            // Bases de données (le module base de données) : l'icône bascule entre le code et les bases.
             {
                 let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
                 let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
@@ -5145,23 +5377,7 @@ impl App {
         let card = shown.response.rect;
         let top = Rect::from_min_size(pos2(card.left(), card.bottom() - 1.0), vec2(card.width(), 1.5));
         let tints = if self.find.show_replace { [findui::FIND_TINT, findui::REPLACE_TINT] } else { [findui::FIND_TINT, findui::MASK_TINT] };
-        let mut mesh = egui::Mesh::default();
-        let n = 24;
-        for k in 0..=n {
-            let f = k as f32 / n as f32;
-            let x = top.left() + top.width() * f;
-            // Fondu vers la droite.
-            let a = (1.0 - f * 0.85).clamp(0.0, 1.0) * 0.8;
-            let c = widgets::alpha(theme::mix(tints[0], tints[1], f), a);
-            mesh.colored_vertex(pos2(x, top.top()), c);
-            mesh.colored_vertex(pos2(x, top.bottom()), c);
-            if k > 0 {
-                let i = (2 * k) as u32;
-                mesh.add_triangle(i - 2, i - 1, i);
-                mesh.add_triangle(i - 1, i + 1, i);
-            }
-        }
-        ui.painter().add(egui::Shape::mesh(mesh));
+        widgets::gradient_rule(ui.painter(), top, tints[0], tints[1]);
         if let Some((replace, at)) = help_at {
             self.find.help = if self.find.help.is_some() { None } else { Some((replace, at)) };
         }
@@ -5293,7 +5509,9 @@ impl App {
                 // Ligne de saisie, 52 de haut.
                 let (row, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
                 let pt = ui.painter().clone();
-                icons::paint(&pt, Icon::Magnifier, Rect::from_center_size(pos2(row.min.x + 25.0, row.center().y), vec2(18.0, 18.0)), if query.is_empty() { theme::FAINT } else { theme::ACCENT_TEXT });
+                let badge = Rect::from_center_size(pos2(row.min.x + 26.0, row.center().y), vec2(28.0, 28.0));
+                pt.rect_filled(badge, 8.0, widgets::alpha(findui::FIND_TINT, if query.is_empty() { 0.10 } else { 0.18 }));
+                icons::paint(&pt, Icon::Magnifier, Rect::from_center_size(badge.center(), vec2(16.0, 16.0)), findui::FIND_TINT);
                 let esc = widgets::key_cap(&pt, row.max.x - 16.0, row.center().y, "Échap");
                 let mut right = esc.min.x - 12.0;
                 if !title.is_empty() {
@@ -5317,6 +5535,7 @@ impl App {
                 keep_focus(&edit);
                 changed = edit.changed();
                 pt.hline(row.x_range(), pt.round_to_pixel_center(row.max.y - 0.5), Stroke::new(1.0, theme::BORDER));
+                widgets::gradient_rule(&pt, Rect::from_min_size(pos2(row.min.x, row.max.y - 1.5), vec2(row.width(), 1.5)), findui::FIND_TINT, findui::MASK_TINT);
                 Frame::new().inner_margin(6).show(ui, |ui| {
                     let w = width - 12.0;
                     ui.set_width(w);
@@ -5334,14 +5553,23 @@ impl App {
                         let sel = i == *selected;
                         let h = widgets::ease(ctx, resp.id, resp.hovered() && !sel);
                         let pt = ui.painter();
+                        let tint = row.tint;
                         if sel {
-                            pt.rect_filled(r, 8.0, theme::mix(theme::SOLID, theme::ACCENT, 0.2));
+                            let c = tint.unwrap_or(theme::ACCENT);
+                            pt.rect(r, 8.0, theme::mix(theme::SOLID, c, 0.2), Stroke::new(1.0, widgets::alpha(c, 0.55)), egui::StrokeKind::Inside);
+                            pt.rect_filled(Rect::from_min_size(pos2(r.min.x + 1.0, r.min.y + 8.0), vec2(3.0, r.height() - 16.0)), 1.5, c);
                         } else if h > 0.0 {
                             pt.rect_filled(r, 8.0, theme::RAISE_2.gamma_multiply(0.7 * h));
                         }
                         let cy = r.center().y;
                         let mut x = r.min.x + 12.0 + row.indent as f32 * 18.0;
-                        if let Some((icon, c)) = row.icon {
+                        if let (Some((icon, _)), Some(tc)) = (row.icon, tint) {
+                            let br = Rect::from_center_size(pos2(x + 9.0, cy), vec2(24.0, 24.0));
+                            pt.rect_filled(br, 7.0, widgets::alpha(tc, if sel { 0.32 } else { 0.18 }));
+                            let ic = if icon.colored() { Color32::WHITE } else { tc };
+                            icons::paint(pt, icon, Rect::from_center_size(br.center(), vec2(15.0, 15.0)), ic);
+                            x += 30.0;
+                        } else if let Some((icon, c)) = row.icon {
                             let c = if icon.colored() {
                                 Color32::WHITE
                             } else if sel {
@@ -5371,8 +5599,12 @@ impl App {
                         if !row.group.is_empty() {
                             let g = pt.layout_no_wrap(row.group.to_string(), FontId::proportional(11.0), theme::MUTED);
                             let gr = Rect::from_min_size(pos2(rx - g.size().x - 14.0, cy - 9.0), vec2(g.size().x + 14.0, 18.0));
-                            pt.rect_filled(gr, 9.0, theme::RAISE_2);
-                            pt.galley(pos2(gr.min.x + 7.0, widgets::snap(ctx, cy - g.size().y / 2.0)), g, theme::MUTED);
+                            let (gb, gt) = match tint {
+                                Some(c) => (widgets::alpha(c, 0.17), theme::mix(c, theme::TEXT, 0.1)),
+                                None => (theme::RAISE_2, theme::MUTED),
+                            };
+                            pt.rect_filled(gr, 9.0, gb);
+                            pt.galley(pos2(gr.min.x + 7.0, widgets::snap(ctx, cy - g.size().y / 2.0)), g, gt);
                             rx = gr.min.x - 10.0;
                         }
                         let base = if sel { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.7) };
@@ -5469,6 +5701,17 @@ impl App {
                     action = Some(Action::Open(shown[i].clone(), None, None));
                 }
             }
+            Overlay::AiFix(f) => match f.hunk.show(ctx) {
+                crate::hunkview::HunkAction::Revert => action = Some(Action::AiApply),
+                crate::hunkview::HunkAction::Close => {
+                    self.overlay = Overlay::None;
+                    if let Some(p) = &mut self.ai_panel {
+                        p.outcome = crate::aiview::Outcome::Error(t("Correction rejetée.").into());
+                    }
+                    return;
+                }
+                _ => {}
+            },
             Overlay::GitHunk(h) => match h.show(ctx) {
                 crate::hunkview::HunkAction::None => {}
                 crate::hunkview::HunkAction::Close => {
@@ -5533,6 +5776,87 @@ impl App {
                     return;
                 }
             }
+            Overlay::DeployMenu { selected } => {
+                const ITEMS: [(Cmd, &str, Key); 5] = [
+                    (Cmd::DeployUploadFile, "U", Key::U),
+                    (Cmd::DeployCompare, "D", Key::D),
+                    (Cmd::DeployDownloadFile, "R", Key::R),
+                    (Cmd::DeployUploadChanged, "A", Key::A),
+                    (Cmd::Deployments, "S", Key::S),
+                ];
+                let n = ITEMS.len();
+                let mut chosen = None;
+                let (up, down, enter) = ctx.input_mut(|i| {
+                    for (k, (cmd, _, key)) in ITEMS.iter().enumerate() {
+                        if i.consume_key(Modifiers::NONE, *key) || i.consume_key(Modifiers::COMMAND, *key) {
+                            chosen = Some(*cmd);
+                            *selected = k;
+                        }
+                    }
+                    // Les lettres ne doivent pas arriver dans l'éditeur.
+                    if chosen.is_some() {
+                        i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                    }
+                    (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter))
+                });
+                if down {
+                    *selected = (*selected + 1) % n;
+                }
+                if up {
+                    *selected = (*selected + n - 1) % n;
+                }
+                let file = match self.tabs.get(self.active) {
+                    Some(Tab::Editor(t)) => t.doc.path.as_ref().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().into_owned()),
+                    _ => None,
+                };
+                let screen = ctx.content_rect();
+                let resp = egui::Area::new(egui::Id::unique("deploy-menu")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.18)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().inner_margin(6).show(ui, |ui| {
+                        ui.set_min_width(440.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        ui.add_space(4.0);
+                        let head = match &file {
+                            Some(f) => tr!("Déploiement · {}", f),
+                            None => t("Déploiement").to_string(),
+                        };
+                        ui.label(RichText::new(format!("  {head}")).color(theme::MUTED).size(12.5));
+                        ui.add_space(4.0);
+                        for (k, (cmd, letter, _)) in ITEMS.iter().enumerate() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(440.0), 38.0), Sense::click());
+                            if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
+                                *selected = k;
+                            }
+                            if k == *selected {
+                                ui.painter().rect_filled(r, 7.0, theme::PAIR_FILL);
+                            }
+                            icons::paint(ui.painter(), commands::icon(*cmd).unwrap_or(Icon::Push), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(15.0, 15.0)), theme::ACCENT_TEXT);
+                            let label = match cmd {
+                                Cmd::DeployUploadFile => t("Envoyer le fichier sur le serveur"),
+                                Cmd::DeployCompare => t("Comparer avec la version du serveur"),
+                                Cmd::DeployDownloadFile => t("Récupérer le fichier du serveur"),
+                                Cmd::DeployUploadChanged => t("Envoyer les fichiers non commités"),
+                                _ => t("Déploiements…"),
+                            };
+                            ui.painter().text(pos2(r.left() + 40.0, r.center().y), egui::Align2::LEFT_CENTER, label, widgets::medium(13.5), theme::TEXT);
+                            let keys = if k < 2 { format!("Ctrl-{letter}  ·  {letter}") } else { letter.to_string() };
+                            ui.painter().text(pos2(r.right() - 14.0, r.center().y), egui::Align2::RIGHT_CENTER, keys, FontId::monospace(12.0), theme::MUTED);
+                            if resp.clicked() {
+                                chosen = Some(*cmd);
+                            }
+                        }
+                    });
+                });
+                let outside = ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
+                let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                if let Some(cmd) = chosen.or(enter.then(|| ITEMS[*selected].0)) {
+                    self.overlay = Overlay::None;
+                    self.run(ctx, cmd);
+                    return;
+                } else if outside || escape {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+            }
             Overlay::DeployPick { op, paths, ids, selected } => {
                 let n = ids.len();
                 let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
@@ -5588,9 +5912,11 @@ impl App {
                     return;
                 }
             }
-            Overlay::Intentions { items, version, selected, at, disable } => {
-                let extra = usize::from(disable.is_some());
-                let n = items.len() + extra + 1; // + « Désactiver partout », « Manipulation de texte… »
+            Overlay::Intentions { items, version, selected, at, disable, ai } => {
+                // Après les intentions : « Corriger avec l'IA », « Désactiver partout », « Manipulation de texte… ».
+                let with_ai = usize::from(ai.is_some());
+                let extra = with_ai + usize::from(disable.is_some());
+                let n = items.len() + extra + 1;
                 let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
                 if down {
                     *selected = (*selected + 1) % n;
@@ -5608,6 +5934,7 @@ impl App {
                         let labels: Vec<String> = items
                             .iter()
                             .map(|i| t(i.title).to_string())
+                            .chain(ai.iter().map(|_| t("Corriger avec l'IA").to_string()))
                             .chain(disable.iter().map(|c| tr!("Désactiver « {} » partout", c)))
                             .chain(std::iter::once(t("Manipulation de texte…").to_string()))
                             .collect();
@@ -5638,6 +5965,9 @@ impl App {
                 if let Some(i) = choice {
                     action = Some(if i < items.len() {
                         Action::Intention(items[i].clone(), *version)
+                    } else if i < items.len() + with_ai {
+                        let (line, problem) = ai.clone().unwrap_or_default();
+                        Action::AiFix(line, problem)
                     } else if i < items.len() + extra {
                         Action::DisableInspection(disable.clone().unwrap_or_default())
                     } else {
@@ -5792,7 +6122,7 @@ impl App {
                     .iter()
                     .map(|e| {
                         let row =
-                            PickRow { main: e.label().to_string(), icon: commands::icon(e.cmd).map(|i| (i, theme::MUTED)), keys: e.shortcut, group: commands::group(e.cmd), ..Default::default() };
+                            PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.shortcut, group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() };
                         (row, Action::Run(e.cmd))
                     })
                     .collect();
@@ -5800,7 +6130,7 @@ impl App {
                 for (i, t) in self.tabs.iter().enumerate() {
                     let title = t.title();
                     let icon = match t {
-                        Tab::Editor(_) => icons::file_icon(&title),
+                        Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
                         Tab::Search(_) => Icon::IjFind,
                         Tab::Diff(_) => Icon::IjVcsDiff,
                         Tab::History(_) => Icon::History,
@@ -5808,12 +6138,12 @@ impl App {
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
                     };
-                    all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), ..Default::default() }, Action::Tab(i)));
+                    all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
                 }
                 for p in &self.state.recent_projects {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let detail = p.parent().map(short_home).unwrap_or_default();
-                    all.push((PickRow { main: name, detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), ..Default::default() }, Action::Project(p.clone(), false)));
+                    all.push((PickRow { main: name, detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), tint: Some(findui::REPLACE_TINT), ..Default::default() }, Action::Project(p.clone(), false)));
                 }
                 let mut scored: Vec<(i32, usize)> = if q.is_empty() {
                     (0..all.len()).map(|i| (0, i)).collect()
@@ -5895,7 +6225,7 @@ impl App {
                     .map(|(id, name, db)| if id.is_empty() { PickRow { main: name.clone(), ..Default::default() } } else { PickRow { main: db.clone(), detail: name.clone(), ..Default::default() } })
                     .collect();
                 let mut q = String::new();
-                if let Some((i, _)) = Self::picker(ctx, t("Base qui valide les requêtes SQL du projet"), "", &mut q, &rows, selected, t("Tables et colonnes inconnues signalées dans le code ; connexions de biodb"), 620.0) {
+                if let Some((i, _)) = Self::picker(ctx, t("Base qui valide les requêtes SQL du projet"), "", &mut q, &rows, selected, t("Tables et colonnes inconnues signalées dans le code ; connexions enregistrées"), 620.0) {
                     let (id, _, db) = items[i].clone();
                     action = Some(Action::SqlDb(id, db));
                 }
@@ -5974,7 +6304,7 @@ impl App {
             }
         }
         let Some(action) = action else { return };
-        self.overlay = Overlay::None;
+        let closed = std::mem::replace(&mut self.overlay, Overlay::None);
         match action {
             Action::SqlDb(id, db) => {
                 self.sql_db = (!id.is_empty()).then(|| crate::sqlcheck::SqlDb::open(ctx, &id, &db));
@@ -6062,6 +6392,15 @@ impl App {
                 };
                 self.start_git(job);
             }
+            Action::AiFix(line, problem) => {
+                self.overlay = Overlay::None;
+                self.ai_fix(ctx, line, problem);
+            }
+            Action::AiApply => {
+                if let Overlay::AiFix(f) = closed {
+                    self.ai_apply(&f);
+                }
+            }
             Action::StringsMenu => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
             Action::Intention(it, version) => {
                 if let Some(cmd) = refactor::command_of(&it) {
@@ -6115,7 +6454,7 @@ impl App {
             Action::Project(path, new_window) => {
                 if new_window {
                     if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).arg(&path).spawn();
+                        let _ = crate::platform::command(exe).arg(&path).spawn();
                     }
                 } else if path != self.root {
                     self.switch_project(ctx, path);
@@ -6142,6 +6481,10 @@ enum Action {
     Intention(tenet_core::intentions::Intention, u64),
     /// Ajoute un code d'inspection au réglage `disabled_inspections`.
     DisableInspection(String),
+    /// Demande à l'IA de corriger le problème (ligne, message).
+    AiFix(usize, String),
+    /// Applique la correction proposée par l'IA.
+    AiApply,
     StringsMenu,
     RevertHunk(tenet_core::diff::LineChange, Vec<String>, u64),
     Git(GitPick, bool),
@@ -6172,7 +6515,7 @@ fn symbol_icon(kind: SymbolKind) -> Icon {
     }
 }
 
-/// Faux pour la pré-édition vide d'une méthode de saisie qui ne compose rien (repris de biodb).
+/// Faux pour la pré-édition vide d'une méthode de saisie qui ne compose rien (repris du module base de données).
 /// Le compositeur en renvoie une à chaque zone de curseur qu'egui lui signale, et egui la
 /// resignale à chaque événement : une image sans fin à la fréquence de l'écran tant qu'un champ
 /// texte a le focus, et des caractères déplacés dans ce champ. Une pré-édition vide ne compte
@@ -6214,6 +6557,38 @@ fn open_hunk(t: &EditorTab, i: usize, at: egui::Pos2) -> Option<crate::hunkview:
 }
 
 static TEST_HUNK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Les raccourcis de tenet qui restent les siens sur un onglet de données : la fenêtre, les
+/// onglets, le projet, git. Les autres touches vont à la grille.
+const SHEET_KEEPS: &[Cmd] = &[
+    Cmd::NewFile,
+    Cmd::OpenFile,
+    Cmd::OpenProject,
+    Cmd::CloseTab,
+    Cmd::ReopenTab,
+    Cmd::Quit,
+    Cmd::CopyPath,
+    Cmd::FindInProject,
+    Cmd::ReplaceInProject,
+    Cmd::ToggleTree,
+    Cmd::ToggleProblems,
+    Cmd::Palette,
+    Cmd::GotoFile,
+    Cmd::GotoSymbol,
+    Cmd::NavBack,
+    Cmd::NavForward,
+    Cmd::NextTab,
+    Cmd::PrevTab,
+    Cmd::Terminal,
+    Cmd::ShowChanges,
+    Cmd::GitCommit,
+    Cmd::GitPush,
+    Cmd::GitPull,
+    Cmd::GitLog,
+    Cmd::GitOperations,
+    Cmd::Databases,
+    Cmd::Settings,
+];
 
 /// Remet un bloc tel qu'il est dans HEAD (une seule étape d'annulation).
 fn revert_hunk(doc: &mut Document, change: &tenet_core::diff::LineChange, old: &[String]) {
@@ -6273,6 +6648,11 @@ fn short_home(p: &Path) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Première image : la taille et l'échelle de la fenêtre ne sont pas encore connues.
+        self.frame_nr = self.frame_nr.saturating_add(1);
+        let frame_nr = self.frame_nr;
+        if frame_nr <= 80 && crate::prof::startup_enabled() {
+            crate::prof::startup(&format!("image {frame_nr} : début ({:?}, échelle {})", ui.ctx().content_rect().size(), ui.ctx().pixels_per_point()));
+        }
         if !std::mem::replace(&mut self.started, true) {
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BG);
             ui.ctx().request_repaint();
@@ -6303,7 +6683,11 @@ impl eframe::App for App {
         }
         // Diagnostic : TENET_TEST_CMD=git|commit lance une commande au démarrage.
         // « diagclick » attend que les diagnostics de la ligne soient arrivés.
-        let waiting = std::env::var("TENET_TEST_CMD").is_ok_and(|c| c == "diagclick") && self.active_diagnostics().is_empty();
+        let waiting = match std::env::var("TENET_TEST_CMD").as_deref() {
+            Ok("diagclick") => self.active_diagnostics().is_empty(),
+            Ok("aisecurity") => !self.active_diagnostics().iter().any(|d| d.source == crate::inspect::SOURCE),
+            _ => false,
+        };
         if waiting {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
@@ -6314,7 +6698,11 @@ impl eframe::App for App {
                 "git" => self.run(&ctx, Cmd::GitOperations),
                 "commit" => self.run(&ctx, Cmd::GitCommit),
                 "deploy" => self.run(&ctx, Cmd::Deployments),
+                "databases" => self.run(&ctx, Cmd::Databases),
                 "about" => self.run(&ctx, Cmd::About),
+                "tools" => self.run(&ctx, Cmd::Tools),
+                "tools-offer" => crate::tools::want("ruff", crate::i18n::t("Analyse du code")),
+                c if c.starts_with("install:") => self.tools_win.install(&ctx, &c["install:".len()..]),
                 "bookmark" => self.toggle_numbered(3),
                 "select" => {
                     if let Some(t) = self.editor() {
@@ -6364,6 +6752,9 @@ impl eframe::App for App {
                 "terminal" => self.run(&ctx, Cmd::Terminal),
                 "claude" => self.run(&ctx, Cmd::ClaudeCode),
                 "http" => self.run(&ctx, Cmd::HttpRun),
+                "aiexplain" => self.run(&ctx, Cmd::AiExplain),
+                "aisecurity" => self.run(&ctx, Cmd::AiSecurity),
+                "aifixsel" => self.run(&ctx, Cmd::AiFixSelection),
                 c if c.starts_with("merge=") => self.open_merge(Path::new(&c[6..])),
                 _ => {}
             }
@@ -6419,8 +6810,13 @@ impl eframe::App for App {
         }
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
+        self.ai_poll(&ctx);
         self.poll_deploy(&ctx);
         self.about.show(&ctx);
+        self.tools_win.show(&ctx);
+        for id in self.tools_win.take_installed() {
+            self.tool_installed(id);
+        }
         for req in self.deploy_win.show(&ctx, &self.root.clone()) {
             match req {
                 crate::deployview::Request::Test(d) => self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(&ctx)).start(&d, crate::deploy::Op::Test),
@@ -6449,7 +6845,7 @@ impl eframe::App for App {
             self.term_focused = false;
         }
         if self.db_mode
-            && let Some(db) = self.biodb.as_mut()
+            && let Some(db) = self.db_ui.as_mut()
         {
             egui::CentralPanel::default().frame(Frame::new().fill(theme::BG)).show(ui, |ui| db.show(ui));
             self.track_locations();
@@ -6578,7 +6974,7 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) => t.git_changes.1.clone(),
                 _ => Vec::new(),
             };
-            let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open;
+            let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open;
             self.update_inherit();
             self.track_edits();
             let inherit_marks = match self.tabs.get(self.active) {
@@ -6632,7 +7028,12 @@ impl eframe::App for App {
                     }
                     let index = self.indexer.current();
                     Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
-                    if self.settings.ai_completion {
+                    // Pas dans settings.json : les propositions gênent la saisie des clés.
+                    let in_settings = t.doc.path.is_some() && t.doc.path.as_deref() == crate::settings::path().as_deref();
+                    if in_settings {
+                        t.view.ghost = None;
+                    }
+                    if self.settings.ai_completion && !in_settings {
                         let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings.ai_server, &self.settings.ai_model));
                         Self::update_ai(&ctx, ai, t, &self.settings);
                         if let Some(p) = ai.problem.take() {
@@ -6680,6 +7081,7 @@ impl eframe::App for App {
                 Some(Tab::Log(l)) => l.show(ui),
                 Some(Tab::Merge(m)) => m.show(ui, &metrics),
                 Some(Tab::Folder(f)) => f.show(ui),
+                Some(Tab::Sheet(s)) => s.show(ui),
                 Some(Tab::History(h)) => {
                     // L'entrée « actuelle » suit le tampon de l'éditeur.
                     let path = h.path.clone();
@@ -6700,7 +7102,7 @@ impl eframe::App for App {
                     }
                 }
                 Some(Tab::Diff(d)) => {
-                    if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed) {
+                    if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed, self.settings.trackpad_speed.clamp(0.2, 10.0)) {
                         self.state.diff_framed = !self.state.diff_framed;
                         self.state.save();
                     }
@@ -6764,6 +7166,22 @@ impl eframe::App for App {
                         t.git_changes.0 = u64::MAX;
                     }
                 }
+            }
+        }
+        // Onglet de données : un fichier à ouvrir (le CSV d'un export…), ou la fermeture
+        // demandée, une fois ses modifications enregistrées.
+        let sheet = match self.tabs.get_mut(self.active) {
+            Some(Tab::Sheet(s)) => Some((std::mem::take(&mut s.requests), s.closable())),
+            _ => None,
+        };
+        if let Some((requests, close)) = sheet {
+            for r in requests {
+                match r {
+                    crate::sheet::app::Request::Open(p) => self.open(&ctx, &p, None),
+                }
+            }
+            if close && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Sheet(s) if !s.dirty() && !s.saving())).filter(|&i| i == self.active) {
+                self.close(&ctx, i);
             }
         }
         // Comparaison de dossiers : une paire de fichiers à comparer, ou un fichier à ouvrir.
@@ -6879,6 +7297,14 @@ impl eframe::App for App {
             let i = self.active;
             self.take_block_left(&ctx, i, b);
         }
+        // Menu du clic droit de l'éditeur.
+        let menu = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => t.view.menu_request.take(),
+            _ => None,
+        };
+        if let Some(cmd) = menu {
+            self.run(&ctx, cmd);
+        }
         // Survol : la documentation du nom sous la souris.
         let hover = match self.tabs.get_mut(self.active) {
             Some(Tab::Editor(t)) => t.view.hover_request.take(),
@@ -6912,7 +7338,16 @@ impl eframe::App for App {
         if self.view_key() != drawn {
             ctx.request_repaint();
         }
+        // Première image utile : les serveurs (langage, Mago) se lancent à la suivante, et
+        // l'index passe à pleine puissance.
+        if frame_nr == 2 {
+            crate::project::ui_ready();
+            ctx.request_repaint();
+        }
         self.frame_us = started.elapsed().as_micros() as u64;
+        if frame_nr <= 80 && crate::prof::startup_enabled() {
+            crate::prof::startup(&format!("image {frame_nr} : fin de ui ({:.2} ms)", self.frame_us as f64 / 1000.0));
+        }
         if let Some(p) = prof {
             p.finish("image");
         }
@@ -6955,6 +7390,9 @@ impl eframe::App for App {
                 let button = if k == 'r' { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
                 raw.events.push(egui::Event::PointerButton { pos: p, button, pressed: false, modifiers: Default::default() });
             }
+            // Un compositeur sans clavier (sway sans écran) ne donne jamais le focus à la
+            // fenêtre : sans lui, aucun widget n'a le clavier (`Response::has_focus`).
+            raw.focused = true;
             let i = STEP.load(Ordering::Relaxed);
             if i < steps.len() && time > 2.0 + 0.7 * i as f64 {
                 STEP.store(i + 1, Ordering::Relaxed);
@@ -7021,11 +7459,14 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_session();
-        if let Some(db) = &self.biodb {
+        if let Some(db) = &self.db_ui {
             db.save_state();
         }
         // Comme IntelliJ : rien n'est perdu en quittant, les fichiers modifiés sont enregistrés.
         for tab in &mut self.tabs {
+            if let Tab::Sheet(s) = tab {
+                s.save_on_exit();
+            }
             if let Tab::Editor(t) = tab
                 && t.doc.is_dirty()
                 && t.doc.path.is_some()
@@ -7152,7 +7593,7 @@ fn word_regex(word: &str) -> regex::Regex {
 /// ou échoue.
 fn run_filter(prog: &str, args: &[String], input: &str) -> Option<String> {
     use std::io::Write;
-    let mut child = std::process::Command::new(prog).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut child = crate::platform::command(prog).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let text = input.to_string();
     let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
@@ -7408,4 +7849,58 @@ mod suppress_tests {
             assert!(crate::suppress::filter(Some(&text), Language::Php, vec![d], &[]).is_empty(), "choix {pick}");
         }
     }
+}
+
+/// Un petit fichier PHP coloré avec la palette en cours, sous la barre de settings.json.
+fn palette_sample(ctx: &egui::Context, right_top: egui::Pos2, preview: bool) {
+    const SAMPLE: &str = "<?php\n\nnamespace App\\Stock;\n\n/** Les produits en stock, par entrepôt. */\nfinal class Inventory extends Model\n{\n    private const LIMIT = 50;\n\n    public function where(int $min = 0): string\n    {\n        $where = $this->filters_where();\n        if ($min > 0) $where[] = \"qty > {$min}\";\n        return $where ? 'WHERE ' . implode(' AND ', $where) : '';\n    }\n\n    public static function load(): ?array\n    {\n        // Requête préparée, 50 lignes au plus.\n        return db::row(\"SELECT id, name FROM vc_stocks LIMIT \" . self::LIMIT);\n    }\n}\n";
+    let doc = tenet_core::Document::new(SAMPLE, tenet_core::Language::Php);
+    let n = doc.rope.len_lines();
+    let spans = doc.highlight_lines(0..n);
+    let font = FontId::monospace(13.0);
+    let mut job = egui::text::LayoutJob::default();
+    for (i, line) in SAMPLE.lines().enumerate() {
+        let line_spans = spans.get(i).map_or(&[][..], |v| v.as_slice());
+        let chars: Vec<char> = line.chars().collect();
+        let mut col = 0;
+        while col < chars.len() {
+            let hl = line_spans.iter().find(|s| s.0 <= col && col < s.1).map(|s| s.2);
+            let mut end = col + 1;
+            while end < chars.len() && line_spans.iter().find(|s| s.0 <= end && end < s.1).map(|s| s.2) == hl {
+                end += 1;
+            }
+            let (color, italic) = hl.map_or((theme::code_text(), false), theme::syntax);
+            let piece: String = chars[col..end].iter().collect();
+            job.append(&piece, 0.0, egui::TextFormat { font_id: font.clone(), color, italics: italic, ..Default::default() });
+            col = end;
+        }
+        job.append("\n", 0.0, egui::TextFormat { font_id: font.clone(), ..Default::default() });
+    }
+    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+    let size = galley.size() + vec2(36.0, 52.0);
+    egui::Area::new(egui::Id::unique("palette-sample"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(right_top - vec2(size.x, 0.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            let pt = ui.painter();
+            pt.rect(r, 10.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+            let title = if preview { tr!("Aperçu : {}", theme::palette().name) } else { tr!("Palette : {}", theme::palette().name) };
+            pt.text(r.min + vec2(18.0, 14.0), egui::Align2::LEFT_TOP, title, widgets::semibold(12.0), theme::MUTED);
+            pt.galley(r.min + vec2(18.0, 38.0), galley, theme::code_text());
+        });
+}
+
+/// `db::row()` lu sans vérification : tenet le dit clairement (`unchecked-db-row`), les constats
+/// plus vagues de Mago sur la même ligne (valeur peut-être null ou false, clé peut-être absente)
+/// sont retirés.
+fn dedupe_db_row(list: &mut Vec<Diagnostic>) {
+    let lines: HashSet<usize> = list.iter().filter(|d| crate::suppress::code_of(d) == Some("unchecked-db-row")).map(|d| d.line).collect();
+    if lines.is_empty() {
+        return;
+    }
+    list.retain(|d| {
+        !(d.source == "Mago" && lines.contains(&d.line) && crate::suppress::code_of(d).is_some_and(|c| matches!(c, "possibly-null-array-access" | "possibly-false-array-access" | "possibly-undefined-string-array-index" | "possibly-undefined-int-array-index")))
+    });
 }

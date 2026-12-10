@@ -37,7 +37,7 @@ impl Family {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypeKind {
     #[default]
     Class,
@@ -47,7 +47,7 @@ pub enum TypeKind {
 }
 
 /// Lien vers un type parent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Rel {
     Extends,
     Implements,
@@ -55,7 +55,7 @@ pub enum Rel {
     Uses,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MethodDecl {
     pub name: String,
     /// Ligne du nom.
@@ -66,7 +66,7 @@ pub struct MethodDecl {
     pub ret: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TypeDecl {
     pub name: String,
     pub kind: TypeKind,

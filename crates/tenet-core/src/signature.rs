@@ -11,7 +11,7 @@ use tree_sitter::Node;
 use crate::Language;
 use crate::syntax::Syntax;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SigKind {
     #[default]
     Function,
@@ -22,7 +22,7 @@ pub enum SigKind {
     Class,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Param {
     pub name: String,
     pub ty: String,
@@ -32,7 +32,7 @@ pub struct Param {
     pub optional: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Signature {
     pub kind: SigKind,
     /// Classe, interface ou élément HTML qui contient le membre ; vide pour une fonction.

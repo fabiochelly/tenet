@@ -17,8 +17,7 @@ const PARTS: &[(&str, &str, &str)] = &[
     ("Ropey", "Texte des documents", "MIT"),
     ("Alacritty", "Terminal intégré", "Apache-2.0"),
     ("russh · russh-sftp", "SSH des bases et des déploiements", "Apache-2.0"),
-    ("biodb", "Bases de données, SQL", "MIT"),
-    ("IntelliJ (icônes)", "Icônes de fichiers et de symboles", "Apache-2.0"),
+        ("IntelliJ (icônes)", "Icônes de fichiers et de symboles", "Apache-2.0"),
     ("vscode-icons", "Icône PHP", "MIT"),
 ];
 
@@ -51,8 +50,6 @@ impl About {
             return;
         }
         let screen = ctx.content_rect();
-        let veil = egui::LayerId::new(egui::Order::Foreground, Id::unique("about-veil"));
-        ctx.layer_painter(veil).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
         let logo = self
             .logo
             .get_or_insert_with(|| {
@@ -66,6 +63,8 @@ impl About {
         let rect = Rect::from_center_size(screen.center(), size);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let resp = egui::Area::new(Id::unique("about-window")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            // Voile derrière la fenêtre, dans son calque : toujours dessous, jamais par-dessus.
+            ui.ctx().layer_painter(ui.layer_id()).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
             egui::Frame::new()
                 .fill(theme::SOLID)
                 .stroke(Stroke::new(1.0, theme::BORDER_STRONG))

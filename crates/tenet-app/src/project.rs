@@ -2,15 +2,20 @@
 //! Python et JavaScript, analysés en parallèle par Tree-sitter (Ctrl-N, aller à la déclaration,
 //! complétion). Il produit aussi le dossier caché .tenet/ pour PHPStan : les constantes
 //! define() que PHPStan ne sait pas découvrir (valeur calculée), déclarées pour lui.
+//!
+//! L'analyse de chaque fichier est gardée sur disque (voir `tenet_core::index_cache`), dans le
+//! dossier d'état de Tenet : au lancement, seuls les fichiers nouveaux ou modifiés sont
+//! réanalysés.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tenet_core::Language;
 use tenet_core::index::{FileIndex, SymbolKind, index_text};
+use tenet_core::index_cache::{self, Stamp};
 
 use crate::settings::Settings;
 
@@ -41,45 +46,67 @@ pub struct ProjectIndex {
     refs: HashMap<Box<str>, u32>,
     /// Classes, interfaces et traits du projet, reliés (marques d'héritage, hiérarchies).
     pub hierarchy: Arc<tenet_core::hierarchy::Hierarchy>,
+    /// Date et taille de chaque fichier au moment de son analyse (cache sur disque).
+    stamps: HashMap<PathBuf, Stamp>,
 }
 
 impl ProjectIndex {
+    /// Les tables de recherche, recalculées depuis `files` : quatre parties indépendantes, sur
+    /// quatre fils (une centaine de ms sur un seul pour un gros projet).
     fn rebuild(&mut self) {
-        let mut symbols = Vec::new();
-        for (path, f) in &self.files {
-            for s in &f.symbols {
-                symbols.push(SymbolRef { name: s.name.clone(), kind: s.kind, path: path.clone(), line: s.line, container: s.container.clone() });
+        let files = &self.files;
+        let (symbols, sig_names, (fns, classes), refs) = std::thread::scope(|scope| {
+            let symbols = scope.spawn(|| {
+                let mut symbols = Vec::new();
+                for (path, f) in files {
+                    for s in &f.symbols {
+                        symbols.push(SymbolRef { name: s.name.clone(), kind: s.kind, path: path.clone(), line: s.line, container: s.container.clone() });
+                    }
+                }
+                symbols.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
+                symbols
+            });
+            let sig_names = scope.spawn(|| {
+                let mut sig_names: HashMap<String, Vec<(PathBuf, u32)>> = HashMap::new();
+                for (path, f) in files {
+                    for (i, s) in f.sigs.iter().enumerate() {
+                        sig_names.entry(s.name.to_ascii_lowercase()).or_default().push((path.clone(), i as u32));
+                    }
+                }
+                sig_names
+            });
+            let php = scope.spawn(|| {
+                let (mut fns, mut classes): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>) = Default::default();
+                for (path, f) in files {
+                    for (i, x) in f.php.functions.iter().enumerate() {
+                        fns.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
+                    }
+                    for (i, x) in f.php.classes.iter().enumerate() {
+                        classes.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
+                    }
+                }
+                (fns, classes)
+            });
+            let mut refs: HashMap<Box<str>, u32> = HashMap::new();
+            for f in files.values() {
+                for (name, n) in &f.refs {
+                    match refs.get_mut(name) {
+                        Some(c) => *c += n,
+                        None => {
+                            refs.insert(name.clone(), *n);
+                        }
+                    }
+                }
             }
-        }
-        symbols.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
+            (symbols.join().unwrap_or_default(), sig_names.join().unwrap_or_default(), php.join().unwrap_or_default(), refs)
+        });
         let mut names: Vec<String> = symbols.iter().map(|s| s.name.clone()).collect();
         names.dedup();
         self.symbols = symbols;
         self.names = Arc::new(names);
-        let mut sig_names: HashMap<String, Vec<(PathBuf, u32)>> = HashMap::new();
-        for (path, f) in &self.files {
-            for (i, s) in f.sigs.iter().enumerate() {
-                sig_names.entry(s.name.to_ascii_lowercase()).or_default().push((path.clone(), i as u32));
-            }
-        }
         self.sig_names = sig_names;
-        let (mut fns, mut classes): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>) = Default::default();
-        for (path, f) in &self.files {
-            for (i, x) in f.php.functions.iter().enumerate() {
-                fns.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
-            }
-            for (i, x) in f.php.classes.iter().enumerate() {
-                classes.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
-            }
-        }
         self.php_fns = fns;
         self.php_classes = classes;
-        let mut refs: HashMap<Box<str>, u32> = HashMap::new();
-        for f in self.files.values() {
-            for (name, n) in &f.refs {
-                *refs.entry(name.clone()).or_default() += n;
-            }
-        }
         self.refs = refs;
         let types = self.files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
         self.hierarchy = Arc::new(tenet_core::hierarchy::Hierarchy::build(types));
@@ -124,10 +151,28 @@ impl ProjectIndex {
 
 const INDEXED: &[&str] = &["php", "phtml", "inc", "py", "pyi", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts"];
 
+/// La première image utile est-elle affichée ? Avant, l'index ne tourne qu'à deux fils : le
+/// reste de la machine est à l'interface (contexte graphique, onglets, première image).
+static UI_READY: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// La première image utile est affichée : l'index passe à pleine puissance.
+pub fn ui_ready() {
+    *UI_READY.0.lock().unwrap() = true;
+    UI_READY.1.notify_all();
+}
+
+/// Attend la première image utile (au plus 2 s : l'index n'en dépend pas pour finir).
+fn wait_ui_ready() {
+    let ready = UI_READY.0.lock().unwrap();
+    let _ = UI_READY.1.wait_timeout_while(ready, std::time::Duration::from_secs(2), |r| !*r);
+}
+
 #[derive(Default)]
 pub struct Indexer {
     pub index: Arc<Mutex<Option<Arc<ProjectIndex>>>>,
     pub busy: Arc<Mutex<bool>>,
+    /// L'interface à réveiller à la fin (absente tant que la fenêtre n'existe pas).
+    wake: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl Indexer {
@@ -139,24 +184,110 @@ impl Indexer {
         self.busy.lock().map(|b| *b).unwrap_or(false)
     }
 
-    /// Indexe tout le projet en arrière-plan.
-    pub fn start(&self, ctx: &egui::Context, root: &Path, settings: &Settings) {
+    /// L'interface existe : l'index la réveillera en finissant.
+    pub fn attach(&self, ctx: &egui::Context) {
+        *self.wake.lock().unwrap() = Some(ctx.clone());
+    }
+
+    /// Indexe tout le projet en arrière-plan. Sans `ctx` (au lancement, avant la fenêtre),
+    /// [`Self::attach`] le donnera. `use_cache` : reprendre les analyses gardées sur disque des
+    /// fichiers inchangés (faux : tout réanalyser, « Réindexer »).
+    pub fn start(&self, ctx: Option<&egui::Context>, root: &Path, settings: &Settings, use_cache: bool) {
         *self.busy.lock().unwrap() = true;
-        let (slot, busy, ctx, root, settings) = (self.index.clone(), self.busy.clone(), ctx.clone(), root.to_path_buf(), settings.clone());
+        if let Some(ctx) = ctx {
+            self.attach(ctx);
+        }
+        let (slot, busy, wake, root, settings) = (self.index.clone(), self.busy.clone(), self.wake.clone(), root.to_path_buf(), settings.clone());
         std::thread::Builder::new()
             .name("tenet-index".into())
             .spawn(move || {
-                let index = build(&root, &settings);
+                let started = Instant::now();
+                let cache_file = cache_file(&root);
+                // Le cache se lit pendant que les fichiers se listent.
+                let cached = cache_file.clone().filter(|_| use_cache).and_then(|f| {
+                    std::thread::Builder::new()
+                        .name("tenet-index-cache".into())
+                        .spawn(move || {
+                            let t = Instant::now();
+                            let c = index_cache::load(&f, &index_cache::Key::current());
+                            crate::prof::startup(&format!("index : cache lu ({} entrées, {:.1} ms)", c.as_ref().map_or(0, |c| c.len()), t.elapsed().as_secs_f64() * 1000.0));
+                            c
+                        })
+                        .ok()
+                });
+                let listed = list_code_files(&root, &settings);
+                crate::prof::startup(&format!("index : {} fichiers listés", listed.len()));
+                let cached = cached.and_then(|h| h.join().ok()).flatten();
+                let had_cache = cached.is_some();
+                let cached_len = cached.as_ref().map_or(0, |c| c.len());
+                // Les fichiers trop gros ne sont jamais analysés : ni repris, ni à analyser.
+                let stamped: Vec<(PathBuf, Option<Stamp>)> = listed
+                    .into_iter()
+                    .map(|rel| {
+                        let stamp = std::fs::metadata(root.join(&rel)).ok().and_then(|m| Stamp::of(&m));
+                        (rel, stamp)
+                    })
+                    .filter(|(_, s)| s.is_none_or(|s| s.size <= MAX_SIZE))
+                    .collect();
+                let (reused, files) = index_cache::split(cached.unwrap_or_default(), stamped);
+                crate::prof::startup(&format!("index : {} fichiers repris du cache, {} à analyser", reused.len(), files.len()));
+                // À réécrire : des fichiers analysés, ou supprimés depuis.
+                let changed = !had_cache || !files.is_empty() || reused.len() != cached_len;
+                let next = AtomicUsize::new(0);
+                let results = Mutex::new(Vec::with_capacity(files.len()));
+                // Pas plus de fils que de travail (8 fichiers chacun au moins) : avec le cache, il
+                // reste souvent un ou deux fichiers, et l'index n'attend pas la première image.
+                let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(files.len().div_ceil(8)).max(1);
+                std::thread::scope(|s| {
+                    for worker in 0..workers {
+                        let (next, files, results, root) = (&next, &files, &results, &root);
+                        s.spawn(move || {
+                            // Au lancement, deux fils seulement tant que la première image
+                            // n'est pas affichée ; les autres attendent.
+                            if worker >= 2 {
+                                wait_ui_ready();
+                            }
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(rel) = files.get(i) else { break };
+                                if let Some((stamp, idx)) = index_file(&root.join(rel)) {
+                                    local.push((rel.clone(), stamp, idx));
+                                }
+                            }
+                            results.lock().unwrap().extend(local);
+                        });
+                    }
+                });
+                let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
+                let mut index = ProjectIndex { vendor, ..Default::default() };
+                for (rel, stamp, idx) in reused.into_iter().chain(results.into_inner().unwrap()) {
+                    index.stamps.insert(rel.clone(), stamp);
+                    index.files.insert(rel, idx);
+                }
+                index.rebuild();
+                index.ms = started.elapsed().as_millis() as u64;
+                crate::prof::startup(&format!("index : analysé et assemblé ({} ms)", index.ms));
                 write_phpstan_bootstrap(&root, &index);
-                *slot.lock().unwrap() = Some(Arc::new(index));
+                crate::prof::startup("index : prêt (amorce PHPStan écrite)");
+                let index = Arc::new(index);
+                *slot.lock().unwrap() = Some(index.clone());
                 *busy.lock().unwrap() = false;
-                ctx.request_repaint();
+                let ctx = wake.lock().unwrap().clone();
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+                if changed && let Some(f) = cache_file {
+                    save_cache(&f, &index);
+                    crate::prof::startup("index : cache écrit");
+                }
             })
             .ok();
     }
 }
 
-/// Indexe tout le projet (sur les cœurs disponibles).
+/// Indexe tout le projet sans cache (mesures).
+#[cfg(test)]
 pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
     let started = Instant::now();
     let files = list_code_files(root, settings);
@@ -170,7 +301,7 @@ pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(rel) = files.get(i) else { break };
-                    if let Some(idx) = index_file(&root.join(rel)) {
+                    if let Some((_, idx)) = index_file(&root.join(rel)) {
                         local.push((rel.clone(), idx));
                     }
                 }
@@ -200,26 +331,79 @@ impl Indexer {
         let Some(current) = self.current() else {
             return;
         };
-        let Some(idx) = index_file(path) else { return };
+        let Some((stamp, idx)) = index_file(path) else { return };
         let defines_changed = current.files.get(rel).map(|f| f.defines.len()) != Some(idx.defines.len()) || !idx.defines.is_empty();
-        let mut next = ProjectIndex { files: current.files.clone(), ms: current.ms, vendor: current.vendor.clone(), ..Default::default() };
+        let mut next = ProjectIndex { files: current.files.clone(), stamps: current.stamps.clone(), ms: current.ms, vendor: current.vendor.clone(), ..Default::default() };
         next.files.insert(rel.to_path_buf(), idx);
+        next.stamps.insert(rel.to_path_buf(), stamp);
         next.rebuild();
         if defines_changed {
             write_phpstan_bootstrap(root, &next);
         }
-        *self.index.lock().unwrap() = Some(Arc::new(next));
+        let next = Arc::new(next);
+        *self.index.lock().unwrap() = Some(next.clone());
+        if let Some(f) = cache_file(root) {
+            save_cache_later(f, next);
+        }
     }
 }
 
-fn index_file(path: &Path) -> Option<FileIndex> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 3 << 20 {
-        return None; // fichiers générés ou minifiés
+/// Le fichier de cache de l'index d'un projet : `<état>/tenet/index/<empreinte de la racine>.bin`
+/// (~/.local/state sous Linux), jamais dans le projet.
+fn cache_file(root: &Path) -> Option<PathBuf> {
+    Some(index_cache::file_for(&crate::platform::state_dir()?.join("tenet").join("index"), root))
+}
+
+fn save_cache(file: &Path, index: &ProjectIndex) {
+    let entries = index.files.iter().filter_map(|(p, f)| Some((p.as_path(), *index.stamps.get(p)?, f)));
+    if let Err(e) = index_cache::save(file, &index_cache::Key::current(), entries) {
+        crate::prof::startup(&format!("index : cache non écrit ({e})"));
     }
+}
+
+/// Réécrit le cache après des enregistrements, une fois le calme revenu (3 s sans nouvel
+/// enregistrement), sur un fil à part. Un cache en retard n'est jamais faux : chaque entrée
+/// garde la date du fichier analysé, un fichier plus récent est réanalysé au lancement.
+fn save_cache_later(file: PathBuf, index: Arc<ProjectIndex>) {
+    type Job = (PathBuf, Arc<ProjectIndex>);
+    static TX: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+    let mut tx = TX.lock().unwrap_or_else(|e| e.into_inner());
+    if tx.is_none() {
+        let (sender, rx) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("tenet-index-save".into()).spawn(move || {
+            while let Ok(mut job) = rx.recv() {
+                while let Ok(newer) = rx.recv_timeout(Duration::from_secs(3)) {
+                    if newer.0 != job.0 {
+                        save_cache(&job.0, &job.1);
+                    }
+                    job = newer;
+                }
+                save_cache(&job.0, &job.1);
+            }
+        });
+        if spawned.is_ok() {
+            *tx = Some(sender);
+        }
+    }
+    if let Some(tx) = tx.as_ref() {
+        let _ = tx.send((file, index));
+    }
+}
+
+/// Au-delà, un fichier n'est pas analysé : généré ou minifié.
+const MAX_SIZE: u64 = 3 << 20;
+
+/// L'analyse d'un fichier, avec sa date et sa taille relevées avant la lecture (modifié
+/// pendant, il sera réanalysé au prochain lancement).
+fn index_file(path: &Path) -> Option<(Stamp, FileIndex)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_SIZE {
+        return None;
+    }
+    let stamp = Stamp::of(&meta)?;
     let bytes = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    Some(index_text(Language::from_path(path), &text))
+    Some((stamp, index_text(Language::from_path(path), &text)))
 }
 
 fn list_code_files(root: &Path, settings: &Settings) -> Vec<PathBuf> {
@@ -296,7 +480,7 @@ fn write_phpstan_bootstrap(root: &Path, index: &ProjectIndex) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let _ = std::fs::write(dir.join(".gitignore"), "# Dossier de travail de tenet, jamais versionné.\n*\n");
+    write_if_changed(&dir.join(".gitignore"), "# Dossier de travail de tenet, jamais versionné.\n*\n".as_bytes());
     let mut php = String::from("<?php\n// Généré par tenet à chaque indexation : ne pas modifier.\n// Les constantes define() du projet, déclarées pour PHPStan.\n\n");
     let mut dynamic = String::new();
     for (name, (lit, ty)) in &consts {
@@ -324,6 +508,15 @@ fn write_phpstan_bootstrap(root: &Path, index: &ProjectIndex) {
         neon.push_str("    dynamicConstantNames:\n");
         neon.push_str(&dynamic);
     }
-    let _ = std::fs::write(dir.join("constants.php"), php);
-    let _ = std::fs::write(dir.join("phpstan.neon"), neon);
+    write_if_changed(&dir.join("constants.php"), php.as_bytes());
+    write_if_changed(&dir.join("phpstan.neon"), neon.as_bytes());
+}
+
+/// Écrit un fichier, sauf s'il a déjà ce contenu (sa date ne bouge pas pour rien à chaque
+/// lancement : PHPStan et les observateurs de fichiers n'ont rien à refaire).
+fn write_if_changed(path: &Path, content: &[u8]) {
+    if std::fs::read(path).is_ok_and(|old| old == content) {
+        return;
+    }
+    let _ = std::fs::write(path, content);
 }

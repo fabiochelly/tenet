@@ -1,0 +1,125 @@
+//! Tokyo Night, as in biomerge: the interface colours, egui's style, and the SQL colours.
+
+use egui::epaint::FontColorTransferFunction;
+use egui::{Color32, CornerRadius, Stroke, TextStyle};
+
+use tenet_db::sql::lexer::Kind;
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+pub const BG: Color32 = rgb(0x1a1b26);
+pub const PANEL: Color32 = rgb(0x16161e);
+pub const RAISED: Color32 = rgb(0x1f2335);
+pub const INPUT: Color32 = rgb(0x14141b);
+pub const HOVER: Color32 = rgb(0x292e42);
+pub const BORDER: Color32 = rgb(0x2a2e42);
+pub const TEXT: Color32 = rgb(0xc0caf5);
+pub const TEXT_DIM: Color32 = rgb(0x8089b3);
+pub const FAINT: Color32 = rgb(0x565f89);
+pub const ACCENT: Color32 = rgb(0x7aa2f7);
+pub const CYAN: Color32 = rgb(0x7dcfff);
+pub const TEAL: Color32 = rgb(0x2ac3de);
+pub const GREEN: Color32 = rgb(0x9ece6a);
+pub const ORANGE: Color32 = rgb(0xff9e64);
+pub const PURPLE: Color32 = rgb(0xbb9af7);
+pub const YELLOW: Color32 = rgb(0xe0af68);
+pub const ERROR: Color32 = rgb(0xf7768e);
+pub const PINK: Color32 = rgb(0xff007c);
+pub const OPERATOR: Color32 = rgb(0x89ddff);
+pub const SELECTION: Color32 = rgb(0x283457);
+pub const CURRENT_LINE: Color32 = rgb(0x1e2030);
+
+pub fn mix(base: Color32, over: Color32, amount: f32) -> Color32 {
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
+    Color32::from_rgba_premultiplied(lerp(base.r(), over.r()), lerp(base.g(), over.g()), lerp(base.b(), over.b()), lerp(base.a(), over.a()))
+}
+
+/// The colour and slant of a SQL token.
+pub fn syntax(kind: Kind) -> (Color32, bool) {
+    match kind {
+        Kind::Keyword => (PURPLE, false),
+        Kind::Type => (TEAL, false),
+        Kind::Function => (ACCENT, false),
+        Kind::String => (GREEN, false),
+        Kind::Number => (ORANGE, false),
+        Kind::Comment => (FAINT, true),
+        Kind::QuotedIdent => (CYAN, false),
+        Kind::Variable => (YELLOW, false),
+        Kind::Placeholder => (ORANGE, false),
+        Kind::Operator => (OPERATOR, false),
+        Kind::Punct => (TEXT_DIM, false),
+        Kind::Ident | Kind::Space => (TEXT, false),
+    }
+}
+
+pub fn apply_style(ctx: &egui::Context, font_size: f32) {
+    ctx.set_theme(egui::Theme::Dark);
+    let radius = 10;
+    ctx.all_styles_mut(|style| {
+        let mut visuals = egui::Visuals::dark();
+        visuals.text_options.font_hinting = false;
+        visuals.text_options.subpixel_binning = true;
+        visuals.text_options.color_transfer_function = FontColorTransferFunction::Gamma(1.0 / 2.2);
+        visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+        visuals.panel_fill = PANEL;
+        visuals.window_fill = RAISED;
+        visuals.window_stroke = Stroke::new(1.0, BORDER);
+        visuals.window_corner_radius = CornerRadius::same(radius);
+        visuals.menu_corner_radius = CornerRadius::same(radius - 1);
+        visuals.window_shadow = egui::Shadow { offset: [0, 18], blur: 50, spread: 0, color: Color32::from_black_alpha(100) };
+        visuals.popup_shadow = egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(100) };
+        visuals.extreme_bg_color = INPUT;
+        visuals.faint_bg_color = mix(BG, RAISED, 0.55);
+        visuals.text_edit_bg_color = Some(INPUT);
+        visuals.weak_text_color = Some(TEXT_DIM);
+        visuals.selection.bg_fill = SELECTION;
+        visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+        visuals.text_cursor.stroke = Stroke::new(2.0, ACCENT);
+        visuals.error_fg_color = ERROR;
+        visuals.warn_fg_color = YELLOW;
+        visuals.hyperlink_color = ACCENT;
+        let widgets = &mut visuals.widgets;
+        widgets.noninteractive.bg_fill = RAISED;
+        widgets.noninteractive.weak_bg_fill = RAISED;
+        widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+            state.corner_radius = CornerRadius::same(6);
+            state.expansion = 0.0;
+            state.bg_fill = HOVER;
+            state.weak_bg_fill = HOVER;
+            state.bg_stroke = Stroke::new(1.0, BORDER);
+            state.fg_stroke = Stroke::new(1.0, TEXT);
+        }
+        widgets.inactive.weak_bg_fill = RAISED;
+        widgets.hovered.bg_stroke = Stroke::new(1.0, mix(BORDER, ACCENT, 0.5));
+        widgets.active.fg_stroke = Stroke::new(1.0, ACCENT);
+        style.visuals = visuals;
+        style.animation_time = 0.08;
+        style.interaction.show_tooltips_only_when_still = true;
+        let spacing = &mut style.spacing;
+        spacing.item_spacing = egui::vec2(8.0, 6.0);
+        spacing.button_padding = egui::vec2(12.0, 5.0);
+        spacing.interact_size = egui::vec2(24.0, 28.0);
+        spacing.menu_margin = egui::Margin::same(6);
+        spacing.window_margin = egui::Margin::same(20);
+        spacing.icon_width = 16.0;
+        spacing.icon_spacing = 8.0;
+        spacing.scroll.bar_width = 8.0;
+        spacing.scroll.floating = true;
+        let ui = (font_size - 1.0).max(11.0);
+        for (text_style, size) in [
+            (TextStyle::Small, ui - 2.0),
+            (TextStyle::Body, ui),
+            (TextStyle::Button, ui),
+            (TextStyle::Heading, ui + 4.0),
+            (TextStyle::Monospace, font_size),
+        ] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = size;
+            }
+        }
+    });
+}

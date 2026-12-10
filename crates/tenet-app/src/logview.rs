@@ -93,7 +93,7 @@ pub fn graph(commits: &[Commit]) -> Vec<GraphRow> {
 }
 
 fn git(top: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = crate::platform::command("git");
     c.arg("-C").arg(top).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
     c
 }
