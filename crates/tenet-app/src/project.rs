@@ -115,10 +115,28 @@ impl ProjectIndex {
 
 const INDEXED: &[&str] = &["php", "phtml", "inc", "py", "pyi", "js", "mjs", "cjs", "jsx"];
 
+/// La première image utile est-elle affichée ? Avant, l'index ne tourne qu'à deux fils : le
+/// reste de la machine est à l'interface (contexte graphique, onglets, première image).
+static UI_READY: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// La première image utile est affichée : l'index passe à pleine puissance.
+pub fn ui_ready() {
+    *UI_READY.0.lock().unwrap() = true;
+    UI_READY.1.notify_all();
+}
+
+/// Attend la première image utile (au plus 2 s : l'index n'en dépend pas pour finir).
+fn wait_ui_ready() {
+    let ready = UI_READY.0.lock().unwrap();
+    let _ = UI_READY.1.wait_timeout_while(ready, std::time::Duration::from_secs(2), |r| !*r);
+}
+
 #[derive(Default)]
 pub struct Indexer {
     pub index: Arc<Mutex<Option<Arc<ProjectIndex>>>>,
     pub busy: Arc<Mutex<bool>>,
+    /// L'interface à réveiller à la fin (absente tant que la fenêtre n'existe pas).
+    wake: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl Indexer {
@@ -130,21 +148,37 @@ impl Indexer {
         self.busy.lock().map(|b| *b).unwrap_or(false)
     }
 
-    /// Indexe tout le projet en arrière-plan.
-    pub fn start(&self, ctx: &egui::Context, root: &Path, settings: &Settings) {
+    /// L'interface existe : l'index la réveillera en finissant.
+    pub fn attach(&self, ctx: &egui::Context) {
+        *self.wake.lock().unwrap() = Some(ctx.clone());
+    }
+
+    /// Indexe tout le projet en arrière-plan. Sans `ctx` (au lancement, avant la fenêtre),
+    /// [`Self::attach`] le donnera.
+    pub fn start(&self, ctx: Option<&egui::Context>, root: &Path, settings: &Settings) {
         *self.busy.lock().unwrap() = true;
-        let (slot, busy, ctx, root, settings) = (self.index.clone(), self.busy.clone(), ctx.clone(), root.to_path_buf(), settings.clone());
+        if let Some(ctx) = ctx {
+            self.attach(ctx);
+        }
+        let (slot, busy, wake, root, settings) = (self.index.clone(), self.busy.clone(), self.wake.clone(), root.to_path_buf(), settings.clone());
         std::thread::Builder::new()
             .name("tenet-index".into())
             .spawn(move || {
                 let started = Instant::now();
                 let files = list_code_files(&root, &settings);
+                crate::prof::startup(&format!("index : {} fichiers listés", files.len()));
                 let next = AtomicUsize::new(0);
                 let results = Mutex::new(Vec::with_capacity(files.len()));
                 let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
                 std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        s.spawn(|| {
+                    for worker in 0..workers {
+                        let (next, files, results, root) = (&next, &files, &results, &root);
+                        s.spawn(move || {
+                            // Au lancement, deux fils seulement tant que la première image
+                            // n'est pas affichée ; les autres attendent.
+                            if worker >= 2 {
+                                wait_ui_ready();
+                            }
                             let mut local = Vec::new();
                             loop {
                                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -161,10 +195,15 @@ impl Indexer {
                 let mut index = ProjectIndex { files: results.into_inner().unwrap().into_iter().collect(), vendor, ..Default::default() };
                 index.rebuild();
                 index.ms = started.elapsed().as_millis() as u64;
+                crate::prof::startup(&format!("index : analysé et assemblé ({} ms)", index.ms));
                 write_phpstan_bootstrap(&root, &index);
+                crate::prof::startup("index : prêt (amorce PHPStan écrite)");
                 *slot.lock().unwrap() = Some(Arc::new(index));
                 *busy.lock().unwrap() = false;
-                ctx.request_repaint();
+                let ctx = wake.lock().unwrap().clone();
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
             })
             .ok();
     }

@@ -196,6 +196,9 @@ impl Linter {
     pub fn poll(&mut self, ctx: &egui::Context, root: &Path, settings: &Settings) -> Vec<LintResult> {
         let results: Vec<LintResult> = self.rx.try_iter().collect();
         for r in &results {
+            crate::prof::startup(&format!("analyse {} : résultat ({} ms)", r.source, r.ms));
+        }
+        for r in &results {
             let key = (r.path.clone(), r.source);
             self.running.remove(&key);
             if let Some(text) = self.pending.remove(&key) {
