@@ -36,7 +36,7 @@ impl App {
             Ok(j) => (Some(j), Outcome::Waiting),
             Err(e) => (None, Outcome::Error(e)),
         };
-        self.ai_panel = Some(Panel { title, file, purpose, region, version, job, outcome, tenet: Vec::new(), timing: (0, 0) });
+        self.ai_panel = Some(Panel { title, file, purpose, region, version, job, outcome, tenet: Vec::new(), timing: (0, 0), drawn: 0 });
     }
 
     /// Demande la correction du problème `problem` de la ligne `line` du fichier actif.
@@ -121,7 +121,7 @@ impl App {
             let outcome = match error {
                 Some(e) => Outcome::Error(e),
                 None => match &p.purpose {
-                    Purpose::Explain => Outcome::Text(text.trim().to_string()),
+                    Purpose::Explain => Outcome::Text(text.trim().replace("**", "").replace("### ", "").replace("## ", "")),
                     Purpose::Security { .. } => Outcome::Findings(aiask::parse_findings(&text, &p.region)),
                     _ => Outcome::Waiting,
                 },

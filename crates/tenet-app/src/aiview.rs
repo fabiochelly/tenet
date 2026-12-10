@@ -45,6 +45,8 @@ pub struct Panel {
     pub tenet: Vec<Finding>,
     /// Durées de la dernière réponse (chargement, génération), en ms.
     pub timing: (u64, u64),
+    /// Empreinte du contenu affiché à l'image précédente (voir `show`).
+    pub drawn: u64,
 }
 
 pub enum PanelAction {
@@ -67,6 +69,25 @@ impl Panel {
         let width = 470.0_f32.min(screen.width() - 40.0);
         let pos = pos2(screen.right() - width - 18.0, screen.top() + 56.0);
         let running = self.job.as_ref().is_some_and(|j| !j.done());
+        // Une zone défilante se dimensionne d'après le contenu de l'image précédente : quand
+        // le contenu change, une seconde image le montre en entier (une seule, pas en boucle).
+        let drawn = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            running.hash(&mut h);
+            std::mem::discriminant(&self.outcome).hash(&mut h);
+            match &self.outcome {
+                Outcome::Text(t) | Outcome::Error(t) => t.len().hash(&mut h),
+                Outcome::Findings(f) => f.len().hash(&mut h),
+                _ => {}
+            }
+            self.tenet.len().hash(&mut h);
+            h.finish()
+        };
+        if drawn != self.drawn {
+            self.drawn = drawn;
+            ctx.request_repaint();
+        }
         let resp = egui::Area::new(egui::Id::unique("ai-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::new()
                 .fill(theme::SOLID)
@@ -99,6 +120,9 @@ impl Panel {
                     let region = tr!("lignes {}–{}", self.region.start + 1, self.region.end);
                     let file = self.file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                        // Une zone (Area) borne son contenu à sa taille de l'image précédente :
+                        // sans cela, la liste resterait aussi basse que le message d'attente.
+                        ui.set_max_height(screen.height() * 0.75);
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                         ui.label(egui::RichText::new(format!("{file} · {region}")).size(11.5).color(theme::FAINT));
                         if running {
@@ -148,7 +172,8 @@ impl Panel {
                                 });
                             }
                             Outcome::Findings(list) => {
-                                let all: Vec<&Finding> = self.tenet.iter().chain(list.iter()).collect();
+                                // Les constats sûrs de tenet d'abord ; ceux du modèle sur les mêmes lignes en double.
+                                let all: Vec<&Finding> = self.tenet.iter().chain(list.iter().filter(|f| !self.tenet.iter().any(|t| t.line == f.line))).collect();
                                 if all.is_empty() {
                                     ui.label(egui::RichText::new(t("Aucune faille trouvée.")).size(13.0).color(theme::SUCCESS));
                                 }
