@@ -123,11 +123,25 @@ fn civil(days: i64) -> (i64, u32, u32) {
 /// pour les lignes pas encore validées. Calculées en tâche de fond.
 pub type Blame = Arc<Mutex<Option<Result<Arc<Vec<String>>, String>>>>;
 
-pub fn blame(ctx: &egui::Context, root: &Path, path: &Path) -> Blame {
+/// `contents` : le texte en cours d'édition (pas encore enregistré), annoté à la place du fichier
+/// sur le disque ; ses lignes nouvelles restent sans étiquette.
+pub fn blame(ctx: &egui::Context, root: &Path, path: &Path, contents: Option<String>) -> Blame {
     let slot: Blame = Arc::new(Mutex::new(None));
     let (s, ctx, root, path) = (slot.clone(), ctx.clone(), root.to_path_buf(), path.to_path_buf());
     std::thread::spawn(move || {
-        let out = crate::platform::command("git").arg("-C").arg(&root).args(["blame", "--line-porcelain", "--"]).arg(&path).output();
+        use std::io::Write;
+        let mut cmd = crate::platform::command("git");
+        cmd.arg("-C").arg(&root).args(["blame", "--line-porcelain"]);
+        if contents.is_some() {
+            cmd.args(["--contents", "-"]);
+        }
+        cmd.arg("--").arg(&path).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let out = cmd.spawn().and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(contents.unwrap_or_default().as_bytes());
+            }
+            child.wait_with_output()
+        });
         let res = match out {
             Ok(o) if o.status.success() => Ok(Arc::new(parse_blame(&String::from_utf8_lossy(&o.stdout)))),
             Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("git blame").to_string()),
