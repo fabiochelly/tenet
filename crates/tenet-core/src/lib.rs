@@ -14,6 +14,7 @@ pub mod language;
 pub mod locals;
 pub mod outline;
 pub mod phpcheck;
+pub mod phpflow;
 pub mod selection;
 pub mod intentions;
 pub mod refactor;

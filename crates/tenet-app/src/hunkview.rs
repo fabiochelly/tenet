@@ -46,6 +46,9 @@ pub struct Hunk {
     lines: Vec<Line>,
     removed: usize,
     added: usize,
+    /// Correction proposée par l'IA (et non bloc git) : « Appliquer » au lieu d'« Annuler », et
+    /// le problème corrigé en pied.
+    pub ai: Option<String>,
 }
 
 pub enum HunkAction {
@@ -120,14 +123,15 @@ impl Hunk {
         flush(&mut lines, &mut pending_old, &mut pending_new);
         // Une ligne entière ajoutée ou retirée n'a pas de mots « changés » : tout l'est déjà.
         let _ = diff_tokens;
-        Self { change, old, version, at, index, count, lines, removed, added }
+        Self { change, old, version, at, index, count, lines, removed, added, ai: None }
     }
 
     /// Dessine la fenêtre ; renvoie ce que l'utilisateur a demandé.
     pub fn show(&self, ctx: &egui::Context) -> HunkAction {
         let mut action = HunkAction::None;
         let (revert_key, up, down) = ctx.input_mut(|i| {
-            (i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Z), i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown))
+            let apply = if self.ai.is_some() { i.consume_key(Modifiers::COMMAND, Key::Enter) } else { i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Z) };
+            (apply, i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown))
         });
         if revert_key {
             action = HunkAction::Revert;
@@ -149,6 +153,7 @@ impl Hunk {
         let y = if self.at.y + 4.0 + est_h > screen.bottom() - 8.0 { (self.at.y - est_h - 28.0).max(screen.top() + 40.0) } else { self.at.y + 4.0 };
         let pos = pos2((self.at.x + 14.0).min(screen.right() - width - 8.0).max(screen.left() + 4.0), y);
         let (kind_label, kind_color) = match self.change.kind {
+            _ if self.ai.is_some() => (t("Correction proposée"), theme::ACCENT_TEXT),
             ChangeKind::Added => (t("Ajout"), theme::GIT_ADDED),
             ChangeKind::Deleted => (t("Suppression"), theme::GIT_DELETED),
             ChangeKind::Modified => (t("Modification"), theme::GIT_MODIFIED),
@@ -205,16 +210,22 @@ impl Hunk {
                     action = HunkAction::Close;
                 }
                 rx = close.min.x - 8.0;
-                let rg = pt.layout_no_wrap(t("Annuler la modification").to_string(), widgets::semibold(12.0), theme::TEXT);
+                let (rlabel, rtip) = if self.ai.is_some() { (t("Appliquer"), t("Remplacer ces lignes par la correction (Ctrl-Entrée) ; Ctrl-Z l'annule")) } else { (t("Annuler la modification"), t("Remettre ces lignes comme dans HEAD (Ctrl-Alt-Z)")) };
+                let rg = pt.layout_no_wrap(rlabel.to_string(), widgets::semibold(12.0), theme::TEXT);
                 let rb = Rect::from_min_max(pos2(rx - rg.size().x - 34.0, cy - 13.0), pos2(rx, cy + 13.0));
-                let rresp = ui.interact(rb, egui::Id::unique("hunk-revert"), Sense::click()).on_hover_text(t("Remettre ces lignes comme dans HEAD (Ctrl-Alt-Z)"));
+                let rresp = ui.interact(rb, egui::Id::unique("hunk-revert"), Sense::click()).on_hover_text(rtip);
                 pt.rect(rb, 7.0, if rresp.hovered() { theme::RAISE_2 } else { theme::RAISE }, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
-                // Flèche « retour ».
                 let ic = pos2(rb.min.x + 14.0, cy);
                 let st = Stroke::new(1.5, theme::ACCENT_TEXT);
-                pt.add(egui::Shape::line(vec![ic + vec2(5.0, 4.0), ic + vec2(5.0, 0.0), ic + vec2(-4.0, 0.0)], st));
-                pt.line_segment([ic + vec2(-4.0, 0.0), ic + vec2(-1.0, -3.0)], st);
-                pt.line_segment([ic + vec2(-4.0, 0.0), ic + vec2(-1.0, 3.0)], st);
+                if self.ai.is_some() {
+                    // Coche « appliquer ».
+                    pt.add(egui::Shape::line(vec![ic + vec2(-4.0, 0.0), ic + vec2(-1.0, 3.0), ic + vec2(4.5, -3.5)], Stroke::new(1.6, theme::SUCCESS)));
+                } else {
+                    // Flèche « retour ».
+                    pt.add(egui::Shape::line(vec![ic + vec2(5.0, 4.0), ic + vec2(5.0, 0.0), ic + vec2(-4.0, 0.0)], st));
+                    pt.line_segment([ic + vec2(-4.0, 0.0), ic + vec2(-1.0, -3.0)], st);
+                    pt.line_segment([ic + vec2(-4.0, 0.0), ic + vec2(-1.0, 3.0)], st);
+                }
                 pt.galley(pos2(rb.min.x + 26.0, cy - rg.size().y / 2.0), rg, theme::TEXT);
                 if rresp.clicked() {
                     action = HunkAction::Revert;
@@ -280,11 +291,14 @@ impl Hunk {
                 let (foot, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
                 let pt = ui.painter();
                 pt.hline(foot.x_range(), pt.round_to_pixel_center(foot.min.y + 0.5), Stroke::new(1.0, theme::BORDER));
-                let hint = if self.count > 1 { t("↑ ↓ : autres blocs   ·   Ctrl-Alt-Z : annuler la modification   ·   Échap : fermer") } else { t("Ctrl-Alt-Z : annuler la modification   ·   Échap : fermer") };
+                let hint = if let Some(problem) = &self.ai {
+                    let p: String = problem.lines().next().unwrap_or("").chars().take(90).collect();
+                    tr!("{}   ·   Ctrl-Entrée : appliquer   ·   Échap : rejeter", p)
+                } else if self.count > 1 { t("↑ ↓ : autres blocs   ·   Ctrl-Alt-Z : annuler la modification   ·   Échap : fermer").to_string() } else { t("Ctrl-Alt-Z : annuler la modification   ·   Échap : fermer").to_string() };
                 pt.text(pos2(foot.min.x + 14.0, foot.center().y), egui::Align2::LEFT_CENTER, hint, FontId::proportional(11.0), theme::FAINT);
             });
         });
-        if matches!(action, HunkAction::None) && ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() {
+        if matches!(action, HunkAction::None) && self.ai.is_none() && ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() {
             action = HunkAction::Close;
         }
         action

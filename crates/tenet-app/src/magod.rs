@@ -58,7 +58,7 @@ impl Drop for Daemon {
 
 /// Codes que Mago classe en erreur et qui le sont sûrement à l'exécution. Le reste (types déduits,
 /// valeurs peut-être nulles…) n'est qu'un avertissement.
-const SURE_ERRORS: &[&str] = &[
+pub const SURE_ERRORS: &[&str] = &[
     "syntax",
     "parse",
     "non-existent-function",
@@ -138,26 +138,41 @@ fn project_args(root: &Path) -> Vec<String> {
 }
 
 fn diagnostics(issues: &[Value]) -> Vec<Diagnostic> {
-    issues
+    let mut out: Vec<Diagnostic> = issues
         .iter()
-        .map(|d| {
+        .filter_map(|d| {
             let n = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
             let code = d.get("code").and_then(Value::as_str).unwrap_or("");
-            let severity = match d.get("level").and_then(Value::as_str) {
-                Some("error") if SURE_ERRORS.contains(&code) => Severity::Error,
-                Some("error" | "warning") => Severity::Warning,
-                _ => Severity::Info,
-            };
-            let mut message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
-            for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
-                message = format!("{message}\n→ {n}");
-            }
-            if let Some(h) = d.get("help").and_then(Value::as_str) {
-                message = format!("{message}\n→ {h}");
-            }
-            Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL }
+            let (severity, message) = message(d, code, SURE_ERRORS.contains(&code))?;
+            Some(Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL })
         })
-        .collect()
+        .collect();
+    crate::phpmsg::mago_dedupe(&mut out);
+    out
+}
+
+/// Gravité et texte d'un constat de Mago (`None` : bruit écarté). La phrase claire remplace le
+/// message anglais et ses notes, gardé en dernière note.
+pub fn message(d: &Value, code: &str, sure_error: bool) -> Option<(Severity, String)> {
+    let original = d.get("message").and_then(Value::as_str).unwrap_or("");
+    let crate::phpmsg::MagoVerdict::Keep { clear, info } = crate::phpmsg::mago(code, original) else { return None };
+    let severity = match d.get("level").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+        _ if info => Severity::Info,
+        Some("error") if sure_error => Severity::Error,
+        Some("error" | "warning") => Severity::Warning,
+        _ => Severity::Info,
+    };
+    if let Some(c) = clear {
+        return Some((severity, format!("{c} [{code}]\n→ Mago : {original}")));
+    }
+    let mut message = format!("{original} [{code}]");
+    for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
+        message = format!("{message}\n→ {n}");
+    }
+    if let Some(h) = d.get("help").and_then(Value::as_str) {
+        message = format!("{message}\n→ {h}");
+    }
+    Some((severity, message))
 }
 
 fn hash(text: &str) -> u64 {

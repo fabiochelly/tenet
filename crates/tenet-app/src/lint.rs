@@ -392,8 +392,17 @@ fn parse_ruff(v: &Value) -> Vec<Diagnostic> {
             let (line, col) = pos(d.get("location"));
             let (end_line, end_col) = pos(d.get("end_location"));
             let code = d.get("code").and_then(Value::as_str).unwrap_or("");
-            let severity = if code.is_empty() || code.starts_with("E9") || code.starts_with("F8") || code.starts_with("F6") { Severity::Error } else { Severity::Warning };
-            let message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
+            // Seuls la syntaxe et les noms inconnus plantent ; le style n'est qu'une remarque.
+            let severity = match crate::phpmsg::ruff_level(code) {
+                crate::phpmsg::RuffLevel::Error => Severity::Error,
+                crate::phpmsg::RuffLevel::Warning => Severity::Warning,
+                crate::phpmsg::RuffLevel::Info => Severity::Info,
+            };
+            let original = d.get("message").and_then(Value::as_str).unwrap_or("");
+            let message = match crate::phpmsg::humanize_ruff(code, original) {
+                Some(clear) => format!("{clear} [{code}]\n→ ruff : {original}"),
+                None => format!("{original} [{code}]"),
+            };
             Diagnostic { line, col, end_line, end_col, severity, message, source: "ruff" }
         })
         .collect()
@@ -407,7 +416,8 @@ fn parse_mago(v: &Value, text: &str) -> Vec<Diagnostic> {
         let line = starts.partition_point(|&s| s <= b) - 1;
         (line, text.get(starts[line]..b).map_or(0, |t| t.chars().count()))
     };
-    v.get("issues")
+    let mut out: Vec<Diagnostic> = v
+        .get("issues")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -419,21 +429,13 @@ fn parse_mago(v: &Value, text: &str) -> Vec<Diagnostic> {
             let (line, col) = pos(a);
             let (end_line, end_col) = pos(z.max(a + 1));
             let code = d.get("code").and_then(Value::as_str).unwrap_or("");
-            let severity = match d.get("level").and_then(Value::as_str) {
-                Some("Error") => Severity::Error,
-                Some("Warning") => Severity::Warning,
-                _ => Severity::Info,
-            };
-            let mut message = format!("{} [{code}]", d.get("message").and_then(Value::as_str).unwrap_or(""));
-            for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
-                message = format!("{message}\n→ {n}");
-            }
-            if let Some(h) = d.get("help").and_then(Value::as_str) {
-                message = format!("{message}\n→ {h}");
-            }
+            // Mêmes règles que le Mago résident : seules les erreurs sûres restent rouges.
+            let (severity, message) = crate::magod::message(d, code, crate::magod::SURE_ERRORS.contains(&code))?;
             Some(Diagnostic { line, col, end_line, end_col, severity, message, source: "Mago" })
         })
-        .collect()
+        .collect();
+    crate::phpmsg::mago_dedupe(&mut out);
+    out
 }
 
 /// ty (Astral) : format « gitlab », lignes et colonnes à partir de 1.
@@ -453,14 +455,18 @@ fn parse_ty(v: &Value) -> Vec<Diagnostic> {
             let code = d.get("check_name").and_then(Value::as_str).unwrap_or("");
             let text = d.get("description").and_then(Value::as_str).unwrap_or("");
             let text = text.strip_prefix(&format!("{code}: ")).unwrap_or(text);
-            // Un module introuvable dépend de l'environnement (venv), pas du code.
+            // Seul ce qui plante sûrement est une erreur : les types déduits, les valeurs
+            // peut-être None et les modules introuvables (le venv) sont des avertissements.
             let severity = match d.get("severity").and_then(Value::as_str) {
-                _ if code.starts_with("unresolved-import") || code == "import-not-found" => Severity::Warning,
-                Some("major" | "critical" | "blocker") => Severity::Error,
-                Some("minor") => Severity::Warning,
+                Some("major" | "critical" | "blocker") if crate::phpmsg::ty_sure_error(code) => Severity::Error,
+                Some("major" | "critical" | "blocker" | "minor") => Severity::Warning,
                 _ => Severity::Info,
             };
-            Diagnostic { line, col, end_line, end_col, severity, message: format!("{text} [{code}]"), source: "ty" }
+            let message = match crate::phpmsg::humanize_ty(text) {
+                Some(clear) => format!("{clear} [{code}]\n→ ty : {text}"),
+                None => format!("{text} [{code}]"),
+            };
+            Diagnostic { line, col, end_line, end_col, severity, message, source: "ty" }
         })
         .collect()
 }
