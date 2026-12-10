@@ -86,6 +86,14 @@ pub struct Settings {
     /// fichier dont le nom contient « instruct » dans ~/.local/share/tenet/models, sinon le
     /// modèle de l'autocomplétion (plus sommaire).
     pub commit_model: String,
+    /// Qui rédige les textes (PHPDoc, message de commit, corriger, expliquer, failles) :
+    /// « local » (le modèle instruct ci-dessus, rien ne sort de la machine) ou « gemini »
+    /// (Google : seul le code concerné par la demande est envoyé). L'autocomplétion reste locale.
+    pub text_ai: String,
+    /// Clé de l'API Gemini (aistudio.google.com). Vide : la variable d'environnement GEMINI_API_KEY.
+    pub gemini_key: String,
+    /// Modèle Gemini. Vide : « gemini-2.5-flash ».
+    pub gemini_model: String,
     /// Met en valeur la méthode où se trouve le curseur.
     pub highlight_current_method: bool,
     /// Fond de la méthode mise en valeur : « glass » (carte vitrée), « raised » (carte pleine un rien plus claire), « dark », « tint », « none ».
@@ -142,6 +150,9 @@ impl Default for Settings {
             ai_server: String::new(),
             ai_model: String::new(),
             commit_model: String::new(),
+            text_ai: "local".into(),
+            gemini_key: String::new(),
+            gemini_model: String::new(),
             ai_max_lines: 15,
             ai_delay_ms: 150,
             highlight_current_method: true,

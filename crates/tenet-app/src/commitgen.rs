@@ -222,6 +222,14 @@ fn style_of(recent: &[String]) -> String {
     if conventional { format!("{lang}, au format « type(portée): résumé » (feat, fix, refactor, chore…)") } else { lang.to_string() }
 }
 
+/// La consigne du message de commit (système, utilisateur), pour le modèle local comme pour Gemini.
+fn commit_prompt(style: &str, facts: &str) -> (String, String) {
+    (
+        format!("Tu écris le message de commit git qui résume des modifications. On te donne, pour chaque fichier, les fonctions et classes ajoutées, modifiées ou supprimées, et quelques lignes changées (+ ajoutée, - retirée). Déduis-en l'intention du changement et écris-la. Une seule ligne, moins de 90 caractères, {style}. Ne cite pas de noms de fichiers sauf s'ils sont le sujet ; n'invente rien. Si plusieurs fichiers changent, résume le point commun. Réponds par le message seul, sans guillemets."),
+        format!("Modifications :\n{facts}\nMessage de commit :"),
+    )
+}
+
 /// Le message reprend-il un ancien sujet ? Plus des deux tiers des mots en commun.
 fn copied(msg: &str, old: &str) -> bool {
     let words = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2).map(str::to_string).collect::<std::collections::HashSet<_>>();
@@ -289,6 +297,16 @@ pub fn start(ctx: &egui::Context, top: &Path, files: Vec<(String, PathBuf)>, com
 fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, warm: Option<SocketAddr>, base_model: &Path, ai_addr: &str, cancel: &AtomicBool, phase: &dyn Fn(&str), piece: &dyn Fn(&str)) -> Result<(), String> {
     let recent: Vec<String> = git(top, &["log", "--format=%s", "-8"]).lines().map(|l| l.chars().take(160).collect()).collect();
     let cancelled = || cancel.load(Ordering::SeqCst);
+    if let Some(cfg) = crate::gemini::active() {
+        let facts = summary(top, files, 12_000);
+        if facts.trim().is_empty() {
+            return Err(t("aucune modification dans les fichiers cochés").into());
+        }
+        phase(t("Gemini…"));
+        let (system, user) = commit_prompt(&style_of(&recent), &facts);
+        crate::gemini::stream(&cfg, &system, &user, 120, cancel, &mut |p| piece(p))?;
+        return Ok(());
+    }
     if let Some(model) = instruct {
         let facts = summary(top, files, 6_000);
         if facts.trim().is_empty() {
@@ -314,11 +332,11 @@ fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, warm: O
         phase(t("rédaction…"));
         // Le style du dépôt, décrit plutôt que montré : avec des exemples sous les yeux, le
         // petit modèle en recopiait un, sans rapport avec les modifications.
-        let style = style_of(&recent);
+        let (system, user) = commit_prompt(&style_of(&recent), &facts);
         let body = serde_json::json!({
             "messages": [
-                {"role": "system", "content": format!("Tu écris le message de commit git qui résume des modifications. On te donne, pour chaque fichier, les fonctions et classes ajoutées, modifiées ou supprimées, et quelques lignes changées (+ ajoutée, - retirée). Déduis-en l'intention du changement et écris-la. Une seule ligne, moins de 90 caractères, {style}. Ne cite pas de noms de fichiers sauf s'ils sont le sujet ; n'invente rien. Si plusieurs fichiers changent, résume le point commun. Réponds par le message seul.")},
-                {"role": "user", "content": format!("Modifications :\n{facts}\nMessage de commit :")},
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
             ],
             "temperature": 0.2,
             "max_tokens": 80,

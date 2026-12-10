@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod emoji;
+mod gemini;
 mod findfiles;
 mod findui;
 mod ai;
@@ -129,6 +130,7 @@ fn main() -> eframe::Result {
             prof::startup("fenêtre et contexte GL prêts (créateur appelé)");
             fonts::install(&cc.egui_ctx, settings.code_font.as_deref());
             theme::set_palette(&settings.syntax_theme);
+            gemini::configure(&settings);
             // Essais : TENET_SYNTAX=<palette> l'emporte au lancement.
             if let Ok(p) = std::env::var("TENET_SYNTAX") {
                 theme::set_palette(&p);
