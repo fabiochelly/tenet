@@ -12,7 +12,79 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+// ---- Traces de llama-server ------------------------------------------------------------------
+// Le serveur a planté plusieurs fois (SIGSEGV) à des endroits différents. Tout est consigné dans
+// ~/.local/state/tenet/llama-server.log : la sortie du serveur (horodatée), chaque demande de
+// Tenet (point d'accès, tailles, durée, issue) et l'arrêt du serveur avec son signal. La dernière
+// demande envoyée est gardée telle quelle (llama-last-request.json) ; après un plantage, elle
+// est copiée dans llama-crash-<heure>.json pour pouvoir la rejouer avec curl.
+
+fn trace_dir() -> Option<PathBuf> {
+    let d = crate::platform::state_dir()?.join("tenet");
+    let _ = std::fs::create_dir_all(&d);
+    Some(d)
+}
+
+pub fn trace_path() -> Option<PathBuf> {
+    trace_dir().map(|d| d.join("llama-server.log"))
+}
+
+/// L'heure locale, « 2026-12-10 01:12:45.123 ».
+fn now_text() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    #[cfg(unix)]
+    {
+        let secs = now.as_secs() as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&secs, &mut tm) };
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, now.subsec_millis())
+    }
+    #[cfg(not(unix))]
+    format!("{}.{:03}", now.as_secs(), now.subsec_millis())
+}
+
+/// Une ligne dans le journal (ajout atomique : plusieurs fils, plusieurs Tenet).
+pub fn trace(msg: &str) {
+    let Some(p) = trace_path() else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{} [tenet {}] {msg}", now_text(), std::process::id());
+    }
+}
+
+fn keep_last_request(path: &str, body: &str) {
+    if let Some(d) = trace_dir() {
+        let _ = std::fs::write(d.join("llama-last-request.json"), format!("{{\"endpoint\":\"{path}\",\"at\":\"{}\",\"body\":{body}}}", now_text()));
+    }
+}
+
+/// Le serveur s'est arrêté : son code ou son signal, et la demande en cours gardée à part.
+fn trace_exit(status: std::process::ExitStatus) {
+    #[cfg(unix)]
+    let how = {
+        use std::os::unix::process::ExitStatusExt;
+        match (status.code(), status.signal()) {
+            (_, Some(11)) => "signal 11 (SIGSEGV, plantage mémoire)".to_string(),
+            (_, Some(6)) => "signal 6 (SIGABRT)".to_string(),
+            (_, Some(9)) => "signal 9 (SIGKILL : tué, manque de mémoire ?)".to_string(),
+            (_, Some(n)) => format!("signal {n}"),
+            (Some(c), None) => format!("code {c}"),
+            _ => "inconnu".to_string(),
+        }
+    };
+    #[cfg(not(unix))]
+    let how = format!("{status}");
+    let crash = !status.success();
+    let mut kept = String::new();
+    if crash && let Some(d) = trace_dir() {
+        let name = format!("llama-crash-{}.json", now_text().replace([' ', ':'], "-"));
+        if std::fs::copy(d.join("llama-last-request.json"), d.join(&name)).is_ok() {
+            kept = format!(" ; dernière demande gardée dans {name}");
+        }
+    }
+    trace(&format!("llama-server arrêté : {how}{kept} (pile : coredumpctl info llama-server)"));
+}
 
 pub struct Request {
     pub id: u64,
@@ -67,8 +139,9 @@ impl Ai {
     fn ensure_server(&mut self) {
         // Notre serveur s'est arrêté : on le relancera.
         if let Some(c) = &mut self.server
-            && c.try_wait().ok().flatten().is_some()
+            && let Some(status) = c.try_wait().ok().flatten()
         {
+            trace_exit(status);
             self.server = None;
             self.started = false;
         }
@@ -92,9 +165,24 @@ impl Ai {
             // envoyé n'est jamais tronqué par le serveur, son cache resservant d'une frappe
             // à l'autre.
             .args(["-ngl", "99", "-fa", "off", "-c", "8192", "-b", "4096", "-ub", "1024", "--cache-reuse", "256", "--no-webui"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .args(["--log-timestamps", "--log-prefix", "--log-colors", "off"])
+            .stdin(Stdio::null());
+        // Sa sortie va dans le journal (remis à zéro au-delà de 8 Mo, l'ancien gardé en .old).
+        let log = trace_path().and_then(|p| {
+            if std::fs::metadata(&p).is_ok_and(|m| m.len() > 8 << 20) {
+                let _ = std::fs::rename(&p, p.with_extension("log.old"));
+            }
+            std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+        });
+        match log.as_ref().and_then(|f| Some((f.try_clone().ok()?, f.try_clone().ok()?))) {
+            Some((out, err)) => {
+                cmd.stdout(out).stderr(err);
+            }
+            None => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
+        trace(&format!("lancement de llama-server ({}, port {port})", self.model.display()));
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -107,7 +195,10 @@ impl Ai {
             }
         }
         match cmd.spawn() {
-            Ok(child) => self.server = Some(child),
+            Ok(child) => {
+                trace(&format!("llama-server démarré, pid {}", child.id()));
+                self.server = Some(child);
+            }
             Err(e) => {
                 self.problem = Some(format!("llama-server : {e}"));
                 self.failed = true;
@@ -245,7 +336,17 @@ fn stream(addr: SocketAddr, prefix: &str, suffix: &str, n_predict: usize, on_pie
 /// Une demande POST au serveur, réponse en flux d'événements `data: {…}` : chacun est passé à
 /// `on_event`, qui renvoie faux pour arrêter. `[DONE]` termine.
 pub fn post_sse(addr: SocketAddr, path: &str, body: &serde_json::Value, timeout: Duration, on_event: &mut dyn FnMut(&serde_json::Value) -> bool) -> Option<()> {
+    let sizes = ["input_prefix", "input_suffix", "prompt"].iter().filter_map(|k| body[*k].as_str().map(|v| format!("{k}={}", v.len()))).collect::<Vec<_>>().join(" ");
     let body = body.to_string();
+    keep_last_request(path, &body);
+    let started = Instant::now();
+    let mut outcome = "erreur";
+    let r = post_sse_inner(addr, path, &body, timeout, on_event, &mut outcome);
+    trace(&format!("{path} {sizes} octets={} → {} en {} ms", body.len(), if r.is_some() { outcome } else { "échec (connexion, lecture ou réponse)" }, started.elapsed().as_millis()));
+    r
+}
+
+fn post_sse_inner(addr: SocketAddr, path: &str, body: &str, timeout: Duration, on_event: &mut dyn FnMut(&serde_json::Value) -> bool, outcome: &mut &'static str) -> Option<()> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(timeout));
@@ -253,6 +354,11 @@ pub fn post_sse(addr: SocketAddr, path: &str, body: &serde_json::Value, timeout:
     s.write_all(head.as_bytes()).ok()?;
     s.write_all(body.as_bytes()).ok()?;
     let mut r = BufReader::new(s);
+    let mut status = String::new();
+    r.read_line(&mut status).ok()?;
+    if !status.contains(" 200") {
+        trace(&format!("{path} : réponse {}", status.trim()));
+    }
     // En-têtes
     let mut chunked = false;
     let mut line = String::new();
@@ -278,10 +384,12 @@ pub fn post_sse(addr: SocketAddr, path: &str, body: &serde_json::Value, timeout:
             let ev = String::from_utf8_lossy(&ev);
             let Some(json) = ev.trim().strip_prefix("data:").map(str::trim) else { continue };
             if json == "[DONE]" {
+                *outcome = "terminée";
                 return Some(false);
             }
             let v: serde_json::Value = serde_json::from_str(json).ok()?;
             if !on_event(&v) {
+                *outcome = "abandonnée (plus utile)";
                 return Some(false);
             }
         }
@@ -311,6 +419,9 @@ pub fn post_sse(addr: SocketAddr, path: &str, body: &serde_json::Value, timeout:
                 break;
             }
         }
+    }
+    if *outcome == "erreur" {
+        *outcome = "terminée";
     }
     Some(())
 }
