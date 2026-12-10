@@ -222,7 +222,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(name: &str, cmd: &Path, args: &[String], root: &Path, ctx: &egui::Context) -> std::io::Result<Self> {
+    fn start(name: &str, cmd: &Path, args: &[String], root: &Path, wake: &Wake) -> std::io::Result<Self> {
         let mut child = crate::platform::command(cmd).args(args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let mut stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
@@ -237,7 +237,13 @@ impl Server {
             }
         })?;
         let (rtx, rx) = channel();
-        let ctx = ctx.clone();
+        let wake = wake.clone();
+        let repaint = move || {
+            let ctx = wake.lock().unwrap().clone();
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        };
         std::thread::Builder::new().name(format!("lsp-in-{name}")).spawn(move || {
             let mut r = BufReader::new(stdout);
             loop {
@@ -248,7 +254,7 @@ impl Server {
                     match r.read_line(&mut line) {
                         Ok(0) | Err(_) => {
                             let _ = rtx.send(None);
-                            ctx.request_repaint();
+                            repaint();
                             return;
                         }
                         Ok(_) => {}
@@ -265,14 +271,14 @@ impl Server {
                 let mut buf = vec![0; len];
                 if r.read_exact(&mut buf).is_err() {
                     let _ = rtx.send(None);
-                    ctx.request_repaint();
+                    repaint();
                     return;
                 }
                 if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
                     if rtx.send(Some(v)).is_err() {
                         return;
                     }
-                    ctx.request_repaint();
+                    repaint();
                 }
             }
         })?;
@@ -594,14 +600,41 @@ pub struct Lsp {
     servers: HashMap<Family, Server>,
     /// Familles sans serveur (absent, désactivé, ou arrêté).
     missing: HashSet<Family>,
+    /// L'interface, réveillée à chaque message des serveurs (vide avant la fenêtre).
+    wake: Wake,
 }
+
+/// L'interface à réveiller ; vide tant que la fenêtre n'existe pas.
+pub type Wake = std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>;
 
 impl Lsp {
     pub fn new(root: &Path, overrides: &BTreeMap<String, Vec<String>>) -> Self {
         Self { root: root.to_path_buf(), overrides: overrides.clone(), ..Default::default() }
     }
 
+    /// L'interface existe : les serveurs déjà lancés la réveilleront.
+    pub fn attach(&self, ctx: &egui::Context) {
+        let mut w = self.wake.lock().unwrap();
+        if w.is_none() {
+            *w = Some(ctx.clone());
+        }
+    }
+
+    /// Lance tout de suite les serveurs de ces langages (au démarrage, avant la fenêtre : ceux
+    /// des onglets de la session), sans attendre qu'un document leur soit envoyé.
+    pub fn prestart(&mut self, langs: impl IntoIterator<Item = Language>) {
+        let families: HashSet<Family> = langs.into_iter().filter_map(Family::of).collect();
+        for f in families {
+            self.server_for_family(f);
+        }
+    }
+
     fn server_for(&mut self, ctx: &egui::Context, family: Family) -> Option<&mut Server> {
+        self.attach(ctx);
+        self.server_for_family(family)
+    }
+
+    fn server_for_family(&mut self, family: Family) -> Option<&mut Server> {
         if self.missing.contains(&family) || self.root.as_os_str().is_empty() {
             return None;
         }
@@ -622,7 +655,7 @@ impl Lsp {
                 self.missing.insert(family);
                 return None;
             };
-            match Server::start(&name, &exe, &args, &self.root, ctx) {
+            match Server::start(&name, &exe, &args, &self.root, &self.wake) {
                 Ok(s) => {
                     self.servers.insert(family, s);
                 }
