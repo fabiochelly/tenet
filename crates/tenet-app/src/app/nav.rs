@@ -154,7 +154,7 @@ impl App {
             }
             _ => {
                 let at = at.or_else(|| self.editor().map(|t| t.view.caret_screen)).unwrap_or(pos2(200.0, 200.0));
-                self.overlay = Overlay::Targets { title, items, selected: 0, at };
+                self.overlay = Overlay::Targets { title, items, selected: 0, at, since: ctx.cumulative_frame_nr() };
             }
         }
     }
@@ -326,7 +326,7 @@ impl App {
 }
 
 /// La liste des cibles, sous l'endroit cliqué : flèches, Entrée, clic ; un clic ailleurs ferme.
-pub(super) fn targets_ui(ctx: &egui::Context, title: &str, items: &[Target], selected: &mut usize, at: egui::Pos2) -> TargetsOutcome {
+pub(super) fn targets_ui(ctx: &egui::Context, title: &str, items: &[Target], selected: &mut usize, at: egui::Pos2, since: u64) -> TargetsOutcome {
     const ROW: f32 = 28.0;
     let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
     let n = items.len();
@@ -380,7 +380,8 @@ pub(super) fn targets_ui(ctx: &egui::Context, title: &str, items: &[Target], sel
     if enter && n > 0 {
         out = TargetsOutcome::Open(*selected);
     }
-    let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !resp.response.rect.contains(p)));
+    // Le clic qui a ouvert la liste ne la referme pas.
+    let outside = ctx.cumulative_frame_nr() > since && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !resp.response.rect.contains(p)));
     if outside && matches!(out, TargetsOutcome::None) {
         out = TargetsOutcome::Close;
     }

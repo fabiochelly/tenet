@@ -398,6 +398,10 @@ fn rows(ctx: &egui::Context, ui: &mut Ui, n: &mut Node, depth: usize, index: &Ar
         n.children = Some(v.into_iter().map(Node::new).collect());
         n.job = None;
     }
+    // Types : les enfants coûtent peu, on les connaît d'avance (pas de chevron sur une feuille).
+    if n.children.is_none() && matches!(n.data.expand, Expand::Supers(_) | Expand::Subs(_)) {
+        n.children = children_now(root, &index.hierarchy, &n.data.expand).map(|v| v.into_iter().map(Node::new).collect());
+    }
     let leaf = matches!(n.data.expand, Expand::None) || n.children.as_ref().is_some_and(|c| c.is_empty());
     let indent = depth as f32 * 16.0 + 14.0;
     let active = selected.as_ref() == Some(&(n.data.path.clone(), n.data.line));
