@@ -612,6 +612,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     (" · tarifs du {}", " · prices as of {}", " · tarifas del {}"),
     ("Gemini…", "Gemini…", "Gemini…"),
     ("Ajouter au .gitignore", "Add to .gitignore", "Añadir a .gitignore"),
+    ("Masquer les dossiers exclus", "Hide excluded folders", "Ocultar las carpetas excluidas"),
+    ("Afficher les dossiers exclus", "Show excluded folders", "Mostrar las carpetas excluidas"),
     ("Ajouter (git add)", "Add (git add)", "Añadir (git add)"),
     ("Historique (git)", "History (git)", "Historial (git)"),
     ("Annoter (git blame)", "Annotate (git blame)", "Anotar (git blame)"),

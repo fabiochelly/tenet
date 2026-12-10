@@ -262,11 +262,13 @@ pub struct ProjectSession {
     /// Le projet a du PHP (vu par l'index) : Mago se lance au démarrage suivant sans attendre
     /// l'index ni un onglet PHP.
     pub php: bool,
+    /// Explorateur : les dossiers exclus sont masqués.
+    pub hide_excluded: bool,
 }
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None, php: false }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false }
     }
 }
 
