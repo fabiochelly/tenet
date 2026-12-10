@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -67,7 +66,7 @@ fn parse_face(line: &str) -> Option<Face> {
 /// Linux : les polices de fontconfig, plus celles que Tenet a téléchargées.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn catalogue() -> Vec<Face> {
-    let output = Command::new("fc-list").args(["--format", "%{family[0]}\t%{file}\t%{index}\t%{weight}\t%{slant}\t%{spacing}\n"]).output();
+    let output = std::process::Command::new("fc-list").args(["--format", "%{family[0]}\t%{file}\t%{index}\t%{weight}\t%{slant}\t%{spacing}\n"]).output();
     let mut faces: Vec<Face> = output.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(parse_face).collect()).unwrap_or_default();
     faces.extend(scan_dirs(vec![crate::tools::fonts_dir()]));
     faces

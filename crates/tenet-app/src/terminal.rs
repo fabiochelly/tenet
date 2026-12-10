@@ -125,7 +125,7 @@ impl Terminal {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "tenet".to_string());
-        let options = tty::Options { shell: Some(tty::Shell::new(shell, Vec::new())), working_directory: Some(dir.to_path_buf()), drain_on_exit: true, env };
+        let options = tty::Options { shell: Some(tty::Shell::new(shell, Vec::new())), working_directory: Some(dir.to_path_buf()), drain_on_exit: true, env, ..Default::default() };
         let (cols, lines) = (100usize, 24usize);
         let window = WindowSize { num_lines: lines as u16, num_cols: cols as u16, cell_width: 8, cell_height: 16 };
         let pty = tty::new(&options, window, id)?;
