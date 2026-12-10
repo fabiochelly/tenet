@@ -449,8 +449,10 @@ pub fn spawn_server(model: &std::path::Path, ctx_size: usize) -> Result<(Child, 
     {
         use std::os::unix::process::CommandExt;
         unsafe {
+            // SIGKILL, pas SIGTERM : l'arrêt « propre » de llama-server reste parfois bloqué
+            // (pilote GPU), et le serveur survivait alors à tenet en gardant sa mémoire.
             cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
             });
         }
