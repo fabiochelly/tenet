@@ -1,5 +1,5 @@
 //! Les commandes de tenet : une seule table, d'où viennent les menus, la palette (Ctrl-P) et
-//! les raccourcis de l'application. Les raccourcis d'édition (Ctrl-D, F4…) sont traités par
+//! les raccourcis de l'application. Les raccourcis d'édition (Ctrl-Maj-D, F4…) sont traités par
 //! l'éditeur lui-même ; la table ne fait que les afficher.
 
 use egui::{Key, Modifiers};
@@ -120,6 +120,7 @@ pub enum Cmd {
     DeployUploadFile,
     DeployDownloadFile,
     DeployCompare,
+    DeployMenu,
     Settings,
     PhpstanBootstrap,
     HttpRun,
@@ -175,7 +176,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ShrinkSelection, "Réduire la sélection", "Ctrl-Maj-W", Some((CS, Key::W))),
     e(Cmd::JoinLines, "Joindre les lignes", "Ctrl-Maj-J", Some((CS, Key::J))),
     e(Cmd::ToggleCase, "Majuscules / minuscules", "Ctrl-Maj-U", Some((CS, Key::U))),
-    e(Cmd::Duplicate, "Dupliquer la ligne ou la sélection", "Ctrl-D", None),
+    e(Cmd::Duplicate, "Dupliquer la ligne ou la sélection", "Ctrl-Maj-D", Some((CS, Key::D))),
     e(Cmd::DeleteLine, "Supprimer la ligne", "Ctrl-Y", None),
     e(Cmd::ToggleComment, "Commenter / décommenter", "Ctrl-/", None),
     e(Cmd::Find, "Rechercher…", "Ctrl-F", Some((C, Key::F))),
@@ -253,6 +254,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::Reindex, "Réindexer le projet", "", None),
     e(Cmd::InstallServers, "Installer les serveurs de langage (LSP)", "", None),
     e(Cmd::Databases, "Bases de données", "Alt-8", Some((A, Key::Num8))),
+    e(Cmd::DeployMenu, "Menu de déploiement (puis Ctrl-U envoyer, Ctrl-D comparer)", "Ctrl-D", Some((C, Key::D))),
     e(Cmd::Deployments, "Déploiements…", "", None),
     e(Cmd::DeployUploadChanged, "Envoyer les fichiers non commités", "", None),
     e(Cmd::DeployUploadFile, "Envoyer le fichier sur le serveur", "Ctrl-Alt-Maj-X", Some((Modifiers { shift: true, ..CA }, Key::X))),
@@ -381,7 +383,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
         &[Some(Cmd::Rename), Some(Cmd::ChangeSignature), None, Some(Cmd::ExtractVariable), Some(Cmd::ExtractConstant), Some(Cmd::ExtractMethod), Some(Cmd::InlineVariable), None, Some(Cmd::MoveClass)],
     ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
-    ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::Deployments)]),
+    ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
     ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Palette), Some(Cmd::About)]),
 ];
@@ -459,7 +461,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::InstallServers => I::Pull,
         Cmd::SqlDatabase => I::IjSql,
         Cmd::Databases => I::Database,
-        Cmd::Deployments | Cmd::DeployUploadChanged | Cmd::DeployUploadFile => I::Push,
+        Cmd::Deployments | Cmd::DeployMenu | Cmd::DeployUploadChanged | Cmd::DeployUploadFile => I::Push,
         Cmd::DeployDownloadFile => I::Pull,
         Cmd::DeployCompare => I::Compare,
         Cmd::Settings => I::Settings,
@@ -479,6 +481,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
     match cmd {
         Cmd::DiffHead => "diff git head compare différences",
         Cmd::InstallServers => "lsp language server intelephense typescript pyright npm installer serveur",
+        Cmd::DeployMenu => "deploy deployment déploiement menu envoyer comparer upload compare serveur",
         Cmd::Deployments => "deploy deployment déploiement ssh sftp serveur server upload download",
         Cmd::DeployUploadChanged => "deploy upload envoyer non commités modifiés changed sftp serveur",
         Cmd::DeployUploadFile => "deploy upload envoyer fichier sftp serveur",

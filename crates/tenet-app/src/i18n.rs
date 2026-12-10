@@ -575,6 +575,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("le modèle n'a rien proposé", "the model proposed nothing", "el modelo no propuso nada"),
     ("Bases de données", "Databases", "Bases de datos"),
     ("Aperçu : {}", "Preview: {}", "Vista previa: {}"),
+    ("Menu de déploiement (puis Ctrl-U envoyer, Ctrl-D comparer)", "Deployment menu (then Ctrl-U upload, Ctrl-D compare)", "Menú de despliegue (luego Ctrl-U subir, Ctrl-D comparar)"),
+    ("Déploiement · {}", "Deployment · {}", "Despliegue · {}"),
     ("Palette : {}", "Palette: {}", "Paleta: {}"),
     ("Retour au code (Alt-8)", "Back to the code (Alt-8)", "Volver al código (Alt-8)"),
     ("Bases de données (Alt-8)", "Databases (Alt-8)", "Bases de datos (Alt-8)"),
