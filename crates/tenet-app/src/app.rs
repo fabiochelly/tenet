@@ -35,6 +35,7 @@ mod refactor;
 mod todo;
 mod aifix;
 mod aidoc;
+mod keymapbar;
 
 struct EditorTab {
     doc: Document,
@@ -807,6 +808,8 @@ pub struct App {
     http: crate::httpview::HttpClient,
     /// Version de settings.json déjà vérifiée.
     settings_checked: u64,
+    /// Version de keymap.json déjà vérifiée.
+    keymap_checked: u64,
     /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q).
     hover_pending: bool,
     /// Diagnostics des outils, par fichier puis par outil.
@@ -940,6 +943,7 @@ impl App {
             docker: None,
             http: Default::default(),
             settings_checked: u64::MAX,
+            keymap_checked: u64::MAX,
             hover_pending: false,
             tool_diags: HashMap::new(),
             raw_diags: HashMap::new(),
@@ -1007,6 +1011,7 @@ impl App {
             app.open(ctx, &path, None);
         }
         app.preloaded.clear();
+        app.reload_keymap(false);
         app
     }
 
@@ -1117,6 +1122,9 @@ impl App {
                 self.git_status = git_status(ctx, &self.root, &self.git_status);
                 if crate::settings::path().as_deref() == Some(path.as_path()) {
                     self.reload_settings(ctx);
+                }
+                if crate::keymap::path().as_deref() == Some(path.as_path()) {
+                    self.reload_keymap(true);
                 }
                 true
             }
@@ -1256,6 +1264,29 @@ impl App {
             (tr!("Corbeille impossible : {}", errors.join(", ")), true)
         });
         ctx.request_repaint();
+    }
+
+    /// Relit keymap.json : les raccourcis changent tout de suite ; ses problèmes vont dans le
+    /// panneau des problèmes et, résumés, en bas de la fenêtre. `announce` : dire aussi quand
+    /// tout va bien (à l'enregistrement).
+    fn reload_keymap(&mut self, announce: bool) {
+        let problems = crate::keymap::load();
+        let Some(path) = crate::keymap::path() else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let diags = crate::keymap::diagnostics(&text, &problems);
+        if diags.is_empty() {
+            if let Some(d) = self.tool_diags.get_mut(&path) {
+                d.remove("keymap.json");
+            }
+        } else {
+            self.tool_diags.entry(path.clone()).or_default().insert("keymap.json", diags);
+        }
+        self.message = match problems.first() {
+            Some(p) if problems.len() == 1 => Some((tr!("keymap.json : {}", p.message), true)),
+            Some(_) => Some((tr!("keymap.json : {} problèmes (voir Problèmes)", problems.len()), true)),
+            None if announce => Some((t("Raccourcis clavier appliqués").into(), false)),
+            None => self.message.take(),
+        };
     }
 
     fn reload_settings(&mut self, ctx: &egui::Context) {
@@ -1974,39 +2005,34 @@ impl App {
         let mut run = Vec::new();
         let sheet_mode = !self.term_focused && !self.db_mode && matches!(self.tabs.get(self.active), Some(Tab::Sheet(_)));
         ctx.input_mut(|i| {
-            // Les plus précis d'abord : egui ignore Maj et Alt quand un raccourci ne les nomme
-            // pas, et Ctrl-P répondrait aussi à Ctrl-Maj-P.
-            let mut entries: Vec<&commands::Entry> = commands::ENTRIES.iter().collect();
-            entries.sort_by_key(|e| e.key.map_or(0, |(m, _)| -(m.shift as i32 + m.alt as i32)));
+            // Ceux de keymap.json appliqué, à la combinaison exacte.
+            let keymap = crate::keymap::current();
             let term_focused = self.term_focused;
             // Bases de données : le module base de données garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
             // commandes de la fenêtre restent à tenet.
             let db_mode = self.db_mode;
             // Onglet de données : il garde ses touches (Ctrl-S, Ctrl-Z, Ctrl-F, Ctrl-G, F2, F3,
             // Ctrl-D, Ctrl-E, Ctrl-B…) ; à tenet, celles de la fenêtre, des onglets et du projet.
-            let sheet_mode = sheet_mode;
-            for e in entries {
-                if term_focused && e.cmd != Cmd::Terminal {
-                    continue;
+            let allow = |cmd: Cmd| {
+                !(term_focused && cmd != Cmd::Terminal)
+                    && !(db_mode && !matches!(cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::Keymap | Cmd::FindInProject))
+                    && !(sheet_mode && !SHEET_KEEPS.contains(&cmd))
+            };
+            let mut alt_text: Vec<char> = Vec::new();
+            i.events.retain(|ev| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else { return true };
+                let Some(cmd) = keymap.command(commands::Scope::App, *key, *modifiers, allow) else { return true };
+                run.push(cmd);
+                // Alt-0, Alt-1… : la touche arrive aussi en texte, qu'aucun champ ne doit recevoir.
+                if modifiers.alt {
+                    alt_text.extend(key.symbol_or_name().chars().next());
                 }
-                if db_mode && !matches!(e.cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::FindInProject) {
-                    continue;
-                }
-                if sheet_mode && !SHEET_KEEPS.contains(&e.cmd) {
-                    continue;
-                }
-                if let Some((m, k)) = e.key
-                    && i.consume_key(m, k)
-                {
-                    run.push(e.cmd);
-                    // Alt-0, Alt-1… : la touche arrive aussi en texte, qu'aucun champ ne doit recevoir.
-                    if let Some(c) = k.symbol_or_name().chars().next().filter(|_| m.alt && !m.ctrl) {
-                        i.events.retain(|ev| !matches!(ev, egui::Event::Text(t) if t.chars().eq(std::iter::once(c))));
-                    }
-                }
+                false
+            });
+            for c in alt_text {
+                i.events.retain(|ev| !matches!(ev, egui::Event::Text(t) if t.chars().eq(std::iter::once(c))));
             }
-            // Alt-← / Alt-→ aussi, comme dans un navigateur (le raccourci de la table est Ctrl-Alt) ;
-            // et les boutons « précédent » et « suivant » de la souris.
+            // Les boutons « précédent » et « suivant » de la souris.
             if !db_mode {
                 for ev in &i.events {
                     if let egui::Event::PointerButton { button, pressed: true, .. } = ev {
@@ -2018,30 +2044,9 @@ impl App {
                     }
                 }
             }
-            if !term_focused && !db_mode {
-                if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
-                    run.push(Cmd::NavBack);
-                }
-                if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
-                    run.push(Cmd::NavForward);
-                }
-                // L'ancien raccourci des réglages (F1 désormais) reste valable.
-                if i.consume_key(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::S) {
-                    run.push(Cmd::Settings);
-                }
-            }
         });
-        // F3 / Maj-F3 : occurrence suivante / précédente de la recherche (celle de la grille
-        // dans un onglet de données).
-        let (f3, sf3) = if sheet_mode { (false, false) } else { ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::SHIFT, Key::F3))) };
         for cmd in run {
             self.run(ctx, cmd);
-        }
-        if f3 {
-            self.find_step(true);
-        }
-        if sf3 {
-            self.find_step(false);
         }
     }
 
@@ -2467,6 +2472,14 @@ impl App {
                     self.open(ctx, &p, None);
                 }
             }
+            Cmd::Keymap => match crate::keymap::ensure_file() {
+                Some(p) => self.open(ctx, &p, None),
+                None => self.message = Some((t("Impossible de créer keymap.json").into(), true)),
+            },
+            // Occurrence suivante / précédente de la recherche (la grille d'un onglet de données
+            // garde F3 : la commande n'y est pas transmise).
+            Cmd::FindNext => self.find_step(true),
+            Cmd::FindPrev => self.find_step(false),
             Cmd::PhpstanBootstrap => {
                 let p = self.root.join(".tenet/constants.php");
                 if p.exists() {
@@ -3004,7 +3017,7 @@ impl App {
         let name = self.root.file_name().map_or(self.root.display().to_string(), |n| n.to_string_lossy().into_owned());
         let g = pt.layout_no_wrap(name, widgets::semibold(13.5), theme::TEXT);
         let pr = at(x, 16.0 + 8.0 + g.size().x + 12.0 + 10.0 + 12.0, 30.0);
-        let presp = ui.interact(pr, egui::Id::unique("top-project"), Sense::click()).on_hover_text(tr!("{}\nChanger de projet (Ctrl-Maj-O)", self.root.display()));
+        let presp = ui.interact(pr, egui::Id::unique("top-project"), Sense::click()).on_hover_text(format!("{}\n{}", self.root.display(), commands::with_keys(t("Changer de projet"), Cmd::OpenProject)));
         let h = widgets::ease(&ctx, presp.id, presp.hovered());
         if h > 0.0 {
             pt.rect_filled(pr, 7.0, theme::RAISE_2.gamma_multiply(h));
@@ -3026,7 +3039,7 @@ impl App {
             pt.rect(br, 12.0, theme::RAISE, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
             icons::paint(&pt, Icon::GitBranch, Rect::from_min_size(pos2(br.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::SUCCESS);
             pt.galley(pos2(br.min.x + 30.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::MUTED);
-            if ui.interact(br, egui::Id::unique("top-branch"), Sense::click()).on_hover_text(tr!("Branche git : {} — branches et opérations (Alt-`)", branch)).clicked() {
+            if ui.interact(br, egui::Id::unique("top-branch"), Sense::click()).on_hover_text(format!("{} — {}", tr!("Branche git : {}", branch), commands::with_keys(t("branches et opérations"), Cmd::GitOperations))).clicked() {
                 chosen = Some(Cmd::GitOperations);
             }
             x = br.max.x + 16.0;
@@ -3039,7 +3052,8 @@ impl App {
         let h = widgets::ease(&ctx, sresp.id, sresp.hovered());
         pt.rect(sr, 8.0, theme::mix(theme::FIELD, theme::RAISE, h), Stroke::new(1.0, theme::mix(theme::BORDER, theme::BORDER_STRONG, h)), egui::StrokeKind::Inside);
         icons::paint(&pt, Icon::Magnifier, Rect::from_min_size(pos2(sr.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::FAINT);
-        let caps_left = widgets::key_caps(&pt, sr.max.x - 7.0, cy, "Ctrl-P");
+        let palette_keys = commands::entry(Cmd::Palette).keys();
+        let caps_left = if palette_keys.is_empty() { sr.max.x - 7.0 } else { widgets::key_caps(&pt, sr.max.x - 7.0, cy, palette_keys) };
         let hint = pt.layout_job({
             let mut j = egui::text::LayoutJob::simple_singleline(t("Commandes, onglets, projets…").into(), FontId::proportional(12.5), theme::FAINT);
             j.wrap = egui::text::TextWrapping { max_width: caps_left - sr.min.x - 40.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -3089,7 +3103,7 @@ impl App {
         widgets::width(ui, 300.0);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
@@ -3138,7 +3152,7 @@ impl App {
                         _ => None,
                     };
                     let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
-                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.shortcut).show(ui).clicked() {
+                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.keys()).show(ui).clicked() {
                         *chosen = Some(*cmd);
                         ui.close();
                     }
@@ -3148,7 +3162,7 @@ impl App {
         widgets::sep(ui);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
@@ -3836,7 +3850,8 @@ impl App {
         };
         let new_shell = button(x + 14.0, Icon::Plus, t("Nouveau terminal"), "term-new");
         let claude = button(x + 42.0, Icon::Sparkle, t("Claude Code dans le projet"), "term-claude");
-        let hide = button(bar.max.x - 18.0, Icon::ChevronDown, t("Masquer (Alt-F12)"), "term-hide");
+        let hide_tip = commands::with_keys(t("Masquer"), Cmd::Terminal);
+        let hide = button(bar.max.x - 18.0, Icon::ChevronDown, &hide_tip, "term-hide");
         if let Some(i) = select {
             self.term_active = i;
             self.term_focus_request = true;
@@ -4508,9 +4523,9 @@ impl App {
     fn changes_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let status = self.git_status.lock().unwrap().clone();
         let (ahead, behind) = status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
-        let pull_tip = if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer — Ctrl-T", behind) } else { t("Mettre à jour (pull) — Ctrl-T").to_string() };
-        let push_tip = if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer — Ctrl-Maj-K", ahead) } else { t("Pousser (push) — Ctrl-Maj-K").to_string() };
-        let ops_tip = t("Branches, mises de côté… (Alt-`)");
+        let pull_tip = commands::with_keys(&if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer", behind) } else { t("Mettre à jour (pull)").to_string() }, Cmd::GitPull);
+        let push_tip = commands::with_keys(&if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer", ahead) } else { t("Pousser (push)").to_string() }, Cmd::GitPush);
+        let ops_tip = &commands::with_keys(t("Branches, mises de côté…"), Cmd::GitOperations);
         match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip)]) {
             Some(0) => self.refresh_git(ctx),
             Some(1) => self.run(ctx, Cmd::GitPush),
@@ -5570,10 +5585,10 @@ impl App {
                 let ctx = ui.ctx().clone();
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let views = [
-                    (SideView::Project, Icon::IjProject, t("Projet (Alt-1)")),
-                    (SideView::Changes, Icon::IjGit, t("Fichiers modifiés, git (Alt-0)")),
-                    (SideView::Structure, Icon::IjStructure, t("Structure du fichier (Alt-7)")),
-                    (SideView::Problems, Icon::IjProblems, t("Problèmes du projet")),
+                    (SideView::Project, Icon::IjProject, commands::with_keys(t("Projet"), Cmd::ToggleTree)),
+                    (SideView::Changes, Icon::IjGit, commands::with_keys(t("Fichiers modifiés, git"), Cmd::ShowChanges)),
+                    (SideView::Structure, Icon::IjStructure, commands::with_keys(t("Structure du fichier"), Cmd::ShowStructure)),
+                    (SideView::Problems, Icon::IjProblems, t("Problèmes du projet").to_string()),
                 ];
                 // Des modifications de fichiers suivis (les non suivis ne comptent pas).
                 let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| g.files.iter().any(|(c, _)| c.trim() != "??"));
@@ -5612,7 +5627,7 @@ impl App {
                 }
                 let color = if self.db_mode { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
                 icons::paint(ui.painter(), Icon::Database, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
-                if resp.on_hover_text(if self.db_mode { t("Retour au code (Alt-8)") } else { t("Bases de données (Alt-8)") }).clicked() {
+                if resp.on_hover_text(commands::with_keys(if self.db_mode { t("Retour au code") } else { t("Bases de données") }, Cmd::Databases)).clicked() {
                     let ctx = ui.ctx().clone();
                     self.run(&ctx, Cmd::Databases);
                 }
@@ -5627,7 +5642,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 20.0;
             }
-            if crate::diagview::counters(ui, errors, warnings).on_hover_text(t("Problèmes (Alt-6)")).clicked() {
+            if crate::diagview::counters(ui, errors, warnings).on_hover_text(commands::with_keys(t("Problèmes"), Cmd::ToggleProblems)).clicked() {
                 self.show_problems = !self.show_problems;
             }
             let running: std::collections::BTreeSet<&str> = self.linter.running.keys().map(|(_, t)| *t).collect();
@@ -5841,7 +5856,7 @@ impl App {
                 // Déplier le remplacement, comme VS Code.
                 let chevron = if self.find.show_replace { Icon::ChevronDown } else { Icon::ChevronRight };
                 let left = ui.cursor().left();
-                if findui::tool(ui, egui::Id::unique("find-toggle-replace"), Glyph::Icon(chevron), t("Remplacer (Ctrl-R)"), true) {
+                if findui::tool(ui, egui::Id::unique("find-toggle-replace"), Glyph::Icon(chevron), &commands::with_keys(t("Remplacer"), Cmd::Replace), true) {
                     self.find.show_replace = !self.find.show_replace;
                 }
                 ui.add_space(left + chevron_w + gap - ui.cursor().left());
@@ -6726,7 +6741,7 @@ impl App {
                     .iter()
                     .map(|e| {
                         let row =
-                            PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.shortcut, group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() };
+                            PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.keys(), group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() };
                         (row, Action::Run(e.cmd))
                     })
                     .collect();
@@ -7527,6 +7542,7 @@ impl eframe::App for App {
                 self.breadcrumbs(ui);
                 self.docker_bar(&ctx, ui);
                 self.settings_bar(&ctx, ui);
+                self.keymap_bar(&ctx, ui);
                 if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
                     && t.doc.language == Language::Http
                 {
@@ -7757,7 +7773,17 @@ impl eframe::App for App {
                 None => {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new(t("Ctrl-Maj-N : fichier   ·   Ctrl-N : symbole   ·   Ctrl-Maj-F : chercher dans le projet   ·   Ctrl-Maj-O : projet   ·   Ctrl-P : commandes"))
+                            RichText::new(
+                                // Les raccourcis en vigueur (keymap.json) ; une commande sans raccourci n'y figure pas.
+                                [(Cmd::GotoFile, t("fichier")), (Cmd::GotoSymbol, t("symbole")), (Cmd::FindInProject, t("chercher dans le projet")), (Cmd::OpenProject, t("projet")), (Cmd::Palette, t("commandes"))]
+                                    .iter()
+                                    .filter_map(|(c, what)| {
+                                        let k = commands::entry(*c).keys().split(" · ").next().unwrap_or("");
+                                        (!k.is_empty()).then(|| format!("{} : {}", crate::i18n::shortcut(k), what))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("   ·   "),
+                            )
                                 .color(theme::FAINT),
                         );
                     });

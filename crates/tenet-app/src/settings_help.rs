@@ -116,7 +116,7 @@ pub fn value_span(line: &str) -> Option<(usize, usize)> {
     (end > start).then_some((line[..start].chars().count(), line[..end].chars().count()))
 }
 
-fn distance(a: &str, b: &str) -> usize {
+pub fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.chars().enumerate() {
