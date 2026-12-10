@@ -6565,6 +6565,7 @@ dependencies = [
 name = "tenet-app"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "alacritty_terminal",
  "arboard",
  "eframe",

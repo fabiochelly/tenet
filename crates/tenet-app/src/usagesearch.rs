@@ -149,7 +149,8 @@ pub fn group_label(kind: UsageKind, m: Match) -> &'static str {
     }
 }
 
-/// Le nom cherché figure-t-il dans le texte (sans casse pour PHP) ?
+/// Le nom cherché figure-t-il dans le texte (sans casse pour PHP) ? (Référence de [`Mentions`].)
+#[cfg(test)]
 fn mentions(text: &str, name: &str, family: Family) -> bool {
     if family == Family::Php {
         let lower = name.to_ascii_lowercase();
@@ -159,9 +160,35 @@ fn mentions(text: &str, name: &str, family: Family) -> bool {
     }
 }
 
+/// Plusieurs noms cherchés d'un coup : [`mentions`] pour chacun, en un passage.
+struct Mentions {
+    /// Un nom vide est dans tout texte (hors PHP, comme `str::contains`).
+    all: bool,
+    finder: Option<aho_corasick::AhoCorasick>,
+}
+
+impl Mentions {
+    fn new(names: &[&str], family: Family) -> Self {
+        let php = family == Family::Php;
+        // PHP : un nom vide ne correspond à rien (fenêtres d'un octet comparées à rien).
+        let all = !php && names.iter().any(|n| n.is_empty());
+        let patterns: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
+        let finder = (!patterns.is_empty()).then(|| aho_corasick::AhoCorasick::builder().ascii_case_insensitive(php).build(&patterns).ok()).flatten();
+        Self { all, finder }
+    }
+
+    fn any(&self, text: &str) -> bool {
+        self.all || self.finder.as_ref().is_some_and(|f| f.is_match(text))
+    }
+}
+
 /// Les fichiers du projet de cette famille de langages, et leur texte (onglets modifiés
 /// compris : `dirty`, chemins relatifs).
 pub(crate) fn candidates(index: &ProjectIndex, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
+    // Tous les noms d'un seul passage sur le texte (les compteurs d'usages cherchent les
+    // ~200 déclarations d'un fichier dans chacun des fichiers du projet) : même réponse que
+    // `mentions` pour chaque nom.
+    let any_name = Mentions::new(names, family);
     let mut out = Vec::new();
     for rel in index.files.keys() {
         if Family::of(Language::from_path(rel)) != Some(family) {
@@ -174,7 +201,7 @@ pub(crate) fn candidates(index: &ProjectIndex, root: &Path, family: Family, name
                 Err(_) => continue,
             },
         };
-        if names.iter().any(|n| mentions(&text, n, family)) {
+        if any_name.any(&text) {
             out.push((rel.clone(), dirty.contains_key(rel).then_some(text)));
         }
     }
@@ -285,6 +312,20 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentions_all_at_once_same_as_one_by_one() {
+        let texts = ["<?php $x->Load(); ", "class Foo extends BarBaz {}", "", "function été() { return dÉjà; }", "x"];
+        let names: [&[&str]; 6] = [&["load"], &["LOAD", "nothing"], &["barbaz", ""], &[""], &["été"], &["DÉJÀ", "zz"]];
+        for family in [Family::Php, Family::Js] {
+            for ns in names {
+                let m = Mentions::new(ns, family);
+                for t in texts {
+                    assert_eq!(m.any(t), ns.iter().any(|n| mentions(t, n, family)), "{ns:?} / {t:?} / {family:?}");
+                }
+            }
+        }
+    }
 
     /// Après un enregistrement qui ne change aucun type, seules les références du fichier
     /// enregistré sont oubliées ; un type changé (ou ajouté) les oublie toutes.
