@@ -5929,7 +5929,7 @@ impl App {
             }
         }
         let Some(action) = action else { return };
-        self.overlay = Overlay::None;
+        let closed = std::mem::replace(&mut self.overlay, Overlay::None);
         match action {
             Action::SqlDb(id, db) => {
                 self.sql_db = (!id.is_empty()).then(|| crate::sqlcheck::SqlDb::open(ctx, &id, &db));
@@ -6013,7 +6013,7 @@ impl App {
                 self.ai_fix(ctx, line, problem);
             }
             Action::AiApply => {
-                if let Overlay::AiFix(f) = std::mem::replace(&mut self.overlay, Overlay::None) {
+                if let Overlay::AiFix(f) = closed {
                     self.ai_apply(&f);
                 }
             }
@@ -6260,7 +6260,11 @@ impl eframe::App for App {
         }
         // Diagnostic : TENET_TEST_CMD=git|commit lance une commande au démarrage.
         // « diagclick » attend que les diagnostics de la ligne soient arrivés.
-        let waiting = std::env::var("TENET_TEST_CMD").is_ok_and(|c| c == "diagclick") && self.active_diagnostics().is_empty();
+        let waiting = match std::env::var("TENET_TEST_CMD").as_deref() {
+            Ok("diagclick") => self.active_diagnostics().is_empty(),
+            Ok("aisecurity") => !self.active_diagnostics().iter().any(|d| d.source == crate::inspect::SOURCE),
+            _ => false,
+        };
         if waiting {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
