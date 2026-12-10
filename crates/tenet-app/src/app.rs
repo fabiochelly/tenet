@@ -799,7 +799,7 @@ impl App {
         let started = crate::prof::enabled().then(Instant::now);
         self.open_inner(ctx, path, at);
         if let Some(t) = started {
-            eprintln!("[profil] ouverture de {} : {:.2} ms", path.display(), t.elapsed().as_secs_f64() * 1000.0);
+            crate::prof::log(&format!("ouverture de {} : {:.2} ms", path.display(), t.elapsed().as_secs_f64() * 1000.0));
         }
     }
 
@@ -2171,11 +2171,25 @@ impl App {
 
     /// Aller à la déclaration par l'index du projet.
     fn goto_index(&mut self, ctx: &egui::Context, word: &str, current: Option<PathBuf>, here: usize) {
-        let root = self.root.clone();
-        let Some(index) = self.indexer.current() else {
+        let Some(found) = self.index_candidates(word, current, here) else {
             self.message = Some((crate::i18n::t("Index du projet en cours de construction…").into(), false));
             return;
         };
+        match found.len() {
+            0 => self.message = Some((tr!("Aucune déclaration trouvée pour « {} »", word), false)),
+            1 => {
+                let (_, _, path, line) = found.into_iter().next().unwrap();
+                self.open_at_name(ctx, &path, line, word);
+            }
+            _ => self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items: found, selected: 0 },
+        }
+    }
+
+    /// Les déclarations de `word` selon l'index (libellé, emplacement, fichier, ligne), hors
+    /// celle de la ligne `here` de `current` ; None tant que l'index n'est pas prêt.
+    fn index_candidates(&self, word: &str, current: Option<PathBuf>, here: usize) -> Option<Vec<(String, String, PathBuf, usize)>> {
+        let root = self.root.clone();
+        let index = self.indexer.current()?;
         let excluded = &self.excluded;
         let mut found: Vec<(String, String, PathBuf, usize)> = index
             .lookup(word)
@@ -2193,13 +2207,38 @@ impl App {
         if found.iter().any(|f| !excluded.iter().any(|d| f.2.starts_with(d))) {
             found.retain(|f| !excluded.iter().any(|d| f.2.starts_with(d)));
         }
-        match found.len() {
-            0 => self.message = Some((tr!("Aucune déclaration trouvée pour « {} »", word), false)),
-            1 => {
-                let (_, _, path, line) = found.into_iter().next().unwrap();
-                self.open_at_name(ctx, &path, line, word);
-            }
-            _ => self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items: found, selected: 0 },
+        Some(found)
+    }
+
+    /// Ctrl-clic en attente du serveur de langage (occupé : indexation, gros projet) : passé
+    /// un court délai, une déclaration unique dans l'index est prise sans attendre (la réponse
+    /// tardive du serveur est ignorée). Sinon on attend la réponse ou le délai de 2,5 s.
+    /// Sans événement d'entrée, une image est demandée à chaque échéance.
+    fn race_definition(&mut self, ctx: &egui::Context) {
+        const RACE: Duration = Duration::from_millis(500);
+        const GIVE_UP: Duration = Duration::from_millis(2600);
+        let Some((age, path, pos, word)) = self.lsp.definition_pending() else { return };
+        if age < RACE {
+            ctx.request_repaint_after(RACE - age);
+            return;
+        }
+        if age < GIVE_UP {
+            ctx.request_repaint_after(GIVE_UP - age);
+        }
+        let here = self
+            .tabs
+            .iter()
+            .find_map(|t| match t {
+                Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e.doc.line_of(pos.min(e.doc.rope.len_chars()))),
+                _ => None,
+            })
+            .unwrap_or(usize::MAX);
+        if let Some(found) = self.index_candidates(&word, Some(path), here)
+            && found.len() == 1
+        {
+            self.lsp.cancel_definitions();
+            let (_, _, path, line) = found.into_iter().next().unwrap();
+            self.open_at_name(ctx, &path, line, &word);
         }
     }
 
@@ -3600,6 +3639,7 @@ impl App {
                 }
             }
         }
+        self.race_definition(ctx);
     }
 
     /// Les fichiers ouverts qui ont changé sur le disque (git, autre éditeur, Claude Code…)
