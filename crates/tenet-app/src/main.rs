@@ -63,6 +63,8 @@ fn tune_allocator() {
 
 fn main() -> eframe::Result {
     tune_allocator();
+    prof::startup("main");
+    prof::startup_logger();
     if std::env::args().any(|a| a == "--version") {
         println!("tenet {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -76,7 +78,9 @@ fn main() -> eframe::Result {
     let last = if launcher { settings::State::load().recent_projects.into_iter().find(|p| p.is_dir()) } else { None };
     let target = arg.map(|p| if p.is_absolute() { p } else { cwd.join(p) }).or(last).unwrap_or(cwd.clone());
     let target = target.canonicalize().unwrap_or(target);
+    prof::startup("cible résolue");
     let (settings, mut message) = settings::Settings::load();
+    prof::startup("réglages lus");
     i18n::set(&settings.language);
     // Un fichier ouvre son projet : le dossier git qui le contient, sinon son dossier.
     let (root, open) = if target.is_file() {
@@ -95,13 +99,19 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]).with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).unwrap_or_default())),
         ..Default::default()
     };
+    prof::startup("avant run_native");
     eframe::run_native(
         "tenet",
         options,
         Box::new(move |cc| {
+            prof::startup("fenêtre et contexte GL prêts (créateur appelé)");
             fonts::install(&cc.egui_ctx, settings.code_font.as_deref());
+            prof::startup("polices installées");
             theme::apply_style(&cc.egui_ctx, settings.ui_font_size, settings.code_font_size);
-            Ok(Box::new(app::App::new(&cc.egui_ctx, root, open, settings, message)))
+            prof::startup("style appliqué");
+            let app = app::App::new(&cc.egui_ctx, root, open, settings, message);
+            prof::startup("App::new terminé");
+            Ok(Box::new(app))
         }),
     )
 }

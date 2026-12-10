@@ -198,6 +198,7 @@ fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
                 }
             }
         };
+        crate::prof::startup("git status : reçu");
         *s.lock().unwrap() = Some(status);
         ctx.request_repaint();
     });
@@ -793,11 +794,15 @@ impl App {
             ime_composing: false,
             modifiers: Modifiers::NONE,
         };
+        crate::prof::startup("App : état lu");
         app.tree.expanded.insert(root.clone());
         app.state.touch_project(&root);
+        crate::prof::startup("App : projet récent enregistré");
         app.indexer.start(ctx, &root, &app.settings);
         app.lsp = crate::lsp::Lsp::new(&root, &app.settings.lsp);
+        crate::prof::startup("App : indexation lancée");
         app.restore_session(ctx);
+        crate::prof::startup("App : session rétablie");
         if let Some(path) = open {
             app.open(ctx, &path, None);
         }
@@ -6176,6 +6181,11 @@ fn short_home(p: &Path) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Première image : la taille et l'échelle de la fenêtre ne sont pas encore connues.
+        static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let frame_nr = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if frame_nr <= 80 && crate::prof::startup_enabled() {
+            crate::prof::startup(&format!("image {frame_nr} : début ({:?}, échelle {})", ui.ctx().content_rect().size(), ui.ctx().pixels_per_point()));
+        }
         if !std::mem::replace(&mut self.started, true) {
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BG);
             ui.ctx().request_repaint();
@@ -6796,6 +6806,9 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.frame_us = started.elapsed().as_micros() as u64;
+        if frame_nr <= 80 && crate::prof::startup_enabled() {
+            crate::prof::startup(&format!("image {frame_nr} : fin de ui ({:.2} ms)", self.frame_us as f64 / 1000.0));
+        }
         if let Some(p) = prof {
             p.finish("image");
         }

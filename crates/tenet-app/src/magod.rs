@@ -211,6 +211,7 @@ impl Daemon {
                     eprintln!("magod ← {} {}", v.get("path").and_then(Value::as_str).map_or_else(|| line.chars().take(80).collect(), String::from), codes.join(" "));
                 }
                 let event = if let Some(n) = v.get("ready").and_then(Value::as_u64) {
+                    crate::prof::startup("mago résident : prêt");
                     Event::Ready(n as usize, v.get("ms").and_then(Value::as_u64).unwrap_or(0))
                 } else if let Some(p) = v.get("path").and_then(Value::as_str) {
                     Event::File(PathBuf::from(p), diagnostics(v.get("issues").and_then(Value::as_array).map_or(&[][..], Vec::as_slice)))

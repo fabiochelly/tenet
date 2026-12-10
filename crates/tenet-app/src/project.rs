@@ -139,6 +139,7 @@ impl Indexer {
             .spawn(move || {
                 let started = Instant::now();
                 let files = list_code_files(&root, &settings);
+                crate::prof::startup(&format!("index : {} fichiers listés", files.len()));
                 let next = AtomicUsize::new(0);
                 let results = Mutex::new(Vec::with_capacity(files.len()));
                 let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
@@ -161,7 +162,9 @@ impl Indexer {
                 let mut index = ProjectIndex { files: results.into_inner().unwrap().into_iter().collect(), vendor, ..Default::default() };
                 index.rebuild();
                 index.ms = started.elapsed().as_millis() as u64;
+                crate::prof::startup(&format!("index : analysé et assemblé ({} ms)", index.ms));
                 write_phpstan_bootstrap(&root, &index);
+                crate::prof::startup("index : prêt (amorce PHPStan écrite)");
                 *slot.lock().unwrap() = Some(Arc::new(index));
                 *busy.lock().unwrap() = false;
                 ctx.request_repaint();
