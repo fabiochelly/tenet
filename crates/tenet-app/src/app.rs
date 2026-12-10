@@ -715,6 +715,8 @@ pub struct App {
     tree: Tree,
     show_tree: bool,
     show_problems: bool,
+    /// Les tests : dernière exécution, panneau des résultats, marques de la gouttière.
+    tests: crate::testrun::Tests,
     tabs: Vec<Tab>,
     active: usize,
     closed: Vec<PathBuf>,
@@ -882,6 +884,7 @@ impl App {
             tree: Tree::default(),
             show_tree: true,
             show_problems: false,
+            tests: crate::testrun::Tests::default(),
             tabs: Vec::new(),
             active: 0,
             closed: Vec::new(),
@@ -2356,6 +2359,28 @@ impl App {
                 None => self.message = Some((t("Aucun fichier à comparer").into(), false)),
             },
             Cmd::ToggleProblems => self.show_problems = !self.show_problems,
+            Cmd::RunTestsFile => {
+                let file = match self.tabs.get(self.active) {
+                    Some(Tab::Editor(t)) => t.doc.path.clone(),
+                    _ => None,
+                };
+                match file {
+                    Some(f) => self.run_tests(ctx, f, crate::testrun::Scope::File),
+                    None => self.message = Some((t("Ouvrez un fichier de tests").into(), false)),
+                }
+            }
+            Cmd::RerunTests => match self.tests.last.clone() {
+                Some(req) => self.run_tests(ctx, req.file, req.scope),
+                None => self.message = Some((t("Aucun test lancé — Ctrl-Maj-F10 lance ceux du fichier").into(), false)),
+            },
+            Cmd::RerunFailedTests => {
+                let failed = self.tests.failed();
+                match (self.tests.last.clone(), failed.is_empty()) {
+                    (Some(req), false) => self.run_tests(ctx, req.file, crate::testrun::Scope::Failed(failed)),
+                    _ => self.message = Some((t("Aucun test en échec à relancer").into(), false)),
+                }
+            }
+            Cmd::ToggleTests => self.tests.panel = !self.tests.panel,
             Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
             Cmd::ZoomIn => self.zoom(ctx, 1.0),
             Cmd::ZoomOut => self.zoom(ctx, -1.0),
@@ -3134,6 +3159,7 @@ impl App {
                     let checked = match cmd {
                         Cmd::ToggleTree => Some(self.show_tree),
                         Cmd::ToggleProblems => Some(self.show_problems),
+                        Cmd::ToggleTests => Some(self.tests.panel),
                         Cmd::ToggleSeparators => Some(self.settings.method_separators),
                         _ => None,
                     };
@@ -3584,6 +3610,29 @@ impl App {
     }
 
     /// Ce que demande le client HTTP (barre ou panneau de réponse).
+    /// Lance des tests sur un fil à part ; le fichier est d'abord enregistré (le lanceur lit le
+    /// disque).
+    fn run_tests(&mut self, ctx: &egui::Context, file: PathBuf, scope: crate::testrun::Scope) {
+        let dirty = self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.is_dirty() && e.doc.path.as_deref() == Some(file.as_path())));
+        if dirty {
+            self.save_all(ctx);
+        }
+        let command = self.settings.test_command(&self.root);
+        let req = crate::testrun::Request { root: self.root.clone(), file, scope, command };
+        self.tests.start(ctx, req);
+    }
+
+    fn tests_action(&mut self, ctx: &egui::Context, action: crate::testrun::Action) {
+        use crate::testrun::Action as A;
+        match action {
+            A::Open(p, line) => self.open(ctx, &p, Some((line, 0))),
+            A::Rerun => self.run(ctx, Cmd::RerunTests),
+            A::RerunFailed => self.run(ctx, Cmd::RerunFailedTests),
+            A::Stop => self.tests.stop(),
+            A::Close => self.tests.panel = false,
+        }
+    }
+
     fn http_action(&mut self, ctx: &egui::Context, action: Option<crate::httpview::Action>) {
         use crate::httpview::Action;
         match action {
@@ -5632,6 +5681,11 @@ impl App {
             if crate::diagview::counters(ui, errors, warnings).on_hover_text(t("Problèmes (Alt-6)")).clicked() {
                 self.show_problems = !self.show_problems;
             }
+            if let Some((text, color)) = self.tests.status()
+                && ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click())).on_hover_text(t("Résultats des tests")).clicked()
+            {
+                self.tests.panel = !self.tests.panel;
+            }
             let running: std::collections::BTreeSet<&str> = self.linter.running.keys().map(|(_, t)| *t).collect();
             if !running.is_empty() {
                 ui.label(RichText::new(format!("{}…", running.into_iter().collect::<Vec<_>>().join(", "))).size(12.0).color(theme::ACCENT_TEXT));
@@ -7381,6 +7435,7 @@ impl eframe::App for App {
                 "terminal" => self.run(&ctx, Cmd::Terminal),
                 "claude" => self.run(&ctx, Cmd::ClaudeCode),
                 "http" => self.run(&ctx, Cmd::HttpRun),
+                "runtests" => self.run(&ctx, Cmd::RunTestsFile),
                 "aiexplain" => self.run(&ctx, Cmd::AiExplain),
                 "aisecurity" => self.run(&ctx, Cmd::AiSecurity),
                 "aifixsel" => self.run(&ctx, Cmd::AiFixSelection),
@@ -7466,6 +7521,20 @@ impl eframe::App for App {
                 .size_range(80.0..=600.0)
                 .show(ui, |ui| self.problems_ui(ui));
             self.problems_height = r.response.rect.height();
+        }
+        if self.tests.panel {
+            let height = if self.tests.height < 80.0 { 260.0 } else { self.tests.height };
+            let root = self.root.clone();
+            let r = Panel::bottom("tests")
+                .frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(10, 6)))
+                .resizable(true)
+                .default_size(height)
+                .size_range(100.0..=700.0)
+                .show(ui, |ui| self.tests.panel_ui(ui, &root));
+            self.tests.height = r.response.rect.height();
+            if let Some(a) = r.inner {
+                self.tests_action(&ctx, a);
+            }
         }
         if self.show_terminal && !self.terminals.is_empty() {
             let height = self.terminal_height;
@@ -7634,7 +7703,18 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
                 _ => Vec::new(),
             };
+            // Tests : ▶ / ✓ / ✗ des classes et méthodes de test (texte relu au plus toutes les 300 ms).
+            let (test_marks, test_states) = match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) if t.doc.path.as_deref().is_some_and(crate::testrun::candidate) => {
+                    let path = t.doc.path.clone().unwrap_or_default();
+                    let marks = self.tests.marks(&ctx, &path, t.doc.version(), || t.doc.rope.to_string());
+                    let states = self.tests.states(&path, &marks);
+                    (marks, states)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
             let opts = ViewOptions {
+                tests: &test_states,
                 blocked,
                 git_changes: &git_changes,
                 separators: self.settings.method_separators,
@@ -7702,6 +7782,11 @@ impl eframe::App for App {
                     // Fichier .http : ▶ de la gouttière ou Ctrl-Entrée.
                     if let Some((line, at)) = t.view.diag_click.take() {
                         diag_click = Some((line, at));
+                    }
+                    if let Some((line, at)) = t.view.test_click.take()
+                        && let (Some(path), Some(mark)) = (t.doc.path.clone(), test_marks.iter().find(|m| m.line == line))
+                    {
+                        self.tests.open_menu(&ctx, path, mark.clone(), at);
                     }
                     if let Some(line) = t.view.http_run.take()
                         && let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root)
@@ -7782,6 +7867,11 @@ impl eframe::App for App {
         if let Some((line, up, at)) = inherit_wanted {
             self.inherit_click(&ctx, line, up, at);
         }
+        if let Some((file, scope)) = self.tests.menu_ui(&ctx) {
+            self.run_tests(&ctx, file, scope);
+        }
+        // Fin d'une exécution : le premier échec est choisi (le compte est dans la barre d'état).
+        self.tests.poll();
         if let Some(pos) = usages_wanted {
             self.find_usages(&ctx, pos);
         }
