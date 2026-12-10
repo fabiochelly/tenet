@@ -755,6 +755,7 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         let mut c = n.walk();
         stack.extend(n.named_children(&mut c));
     }
+    crate::phpflow::check(root, src, &mut cx.out);
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }
@@ -780,7 +781,7 @@ pub fn check_all<P: AsRef<std::path::Path> + Sync>(files: &[P], look: &dyn Looku
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[derive(Default)]
@@ -800,7 +801,7 @@ mod tests {
         }
     }
 
-    pub(super) fn run(code: &str) -> Vec<(&'static str, String)> {
+    pub(crate) fn run(code: &str) -> Vec<(&'static str, String)> {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&crate::syntax::php_language()).unwrap();
         let tree = parser.parse(code, None).unwrap();
@@ -851,7 +852,7 @@ nofunc(); if (function_exists('maybe')) { maybe(); }
 new Base(); new Unknown(); new Thing(); new TCPDF(); new DateTime(); new I();
 Base::inst(); Base::hidden(); Base::A; Base::Z; Base::class; Ghost::x();
 ";
-        let r: Vec<String> = run(src).iter().map(|(c, t)| format!("{c}:{t}")).collect();
+        let r: Vec<String> = run(src).iter().filter(|(c, _)| *c != "unused-private").map(|(c, t)| format!("{c}:{t}")).collect();
         assert_eq!(r, vec![
             "unknown-method:nope",
             "unknown-constant:B",

@@ -318,6 +318,8 @@ pub struct EditorView {
     hover: Option<(usize, Instant, bool)>,
     /// Position survolée assez longtemps : l'application cherche sa documentation.
     pub hover_request: Option<usize>,
+    /// Commande choisie dans le menu du clic droit, pour l'application.
+    pub menu_request: Option<crate::commands::Cmd>,
     /// Place occupée par la bulle de documentation (la souris peut y aller sans la fermer).
     doc_rect: Rect,
     /// Pavé tactile : vitesse du geste en cours (points par seconde, lissée), heure du dernier
@@ -363,6 +365,7 @@ impl Default for EditorView {
             param_dismissed: None,
             hover: None,
             hover_request: None,
+            menu_request: None,
             doc_rect: Rect::NOTHING,
             pad_velocity: Vec2::ZERO,
             pad_last: None,
@@ -987,6 +990,27 @@ impl EditorView {
         let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
         let response = ui.interact(rect, ui.scope_id().with("editor"), Sense::click_and_drag());
         let id = response.id;
+        // Clic droit : édition, actions et demandes à l'IA locale.
+        if !opts.blocked {
+            response.context_menu(|ui| {
+                use crate::commands::{Cmd, entry};
+                ui.set_min_width(240.0);
+                for c in [Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::ShowIntentions), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)] {
+                    match c {
+                        None => {
+                            ui.separator();
+                        }
+                        Some(c) => {
+                            let e = entry(c);
+                            if ui.add(egui::Button::new(e.label()).shortcut_text(crate::i18n::shortcut(e.shortcut))).clicked() {
+                                self.menu_request = Some(c);
+                                ui.close();
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let text_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.top()), rect.max);
         let gutter = Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom()));
         let fold_zone = Rect::from_min_max(pos2(gutter.right() - m.char_w * 1.8, gutter.top()), gutter.max);

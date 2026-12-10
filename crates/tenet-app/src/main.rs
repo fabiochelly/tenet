@@ -4,6 +4,8 @@ mod emoji;
 mod findfiles;
 mod findui;
 mod ai;
+mod aiask;
+mod aiview;
 mod app;
 mod commands;
 mod commitgen;
