@@ -72,6 +72,41 @@ pub(super) fn fill(block: &[String], d: &Described) -> Vec<String> {
     out
 }
 
+/// Les lignes de la fonction à partir de son en-tête : jusqu'à l'accolade qui ferme son corps
+/// (comptage simple, chaînes et commentaires compris : assez juste pour une consigne).
+pub(super) fn function_text(lines: &[String]) -> String {
+    let mut depth = 0i32;
+    let mut opened = false;
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+        for c in l.chars() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if (opened && depth <= 0) || (!opened && l.trim_end().ends_with(';')) {
+            break;
+        }
+    }
+    out
+}
+
+/// La consigne (système, utilisateur) pour décrire la fonction `code`.
+pub(super) fn prompt(code: &str, tags: &str) -> (String, String) {
+    let system = format!(
+        "Tu documentes une fonction PHP. Lis son code et réponds uniquement par un objet JSON : {{\"summary\": \"une phrase qui dit ce que fait la fonction\", \"params\": {{\"$nom\": \"ce que représente ce paramètre, en quelques mots\"}}, \"return\": \"ce que la fonction renvoie, en quelques mots\"}}. Sois précis et concret, sans répéter le type ni le nom. {}",
+        aiask::answer_language()
+    );
+    (system, format!("```php\n{code}```\nÉtiquettes à décrire :\n{tags}"))
+}
+
 impl App {
     /// Après l'ajout d'un PHPDoc : demande sa description au modèle (rien sans modèle).
     pub(super) fn doc_fill_start(&mut self, ctx: &egui::Context) {
@@ -89,16 +124,18 @@ impl App {
             return;
         }
         let header = doc.line_text(header_line).trim_end().to_string();
-        let Some((a, b)) = aiask::enclosing_function(doc, header_line, 200) else { return };
-        let a = a.max(header_line);
-        let code: String = (a..b.min(a + 150)).map(|l| doc.line_text(l).trim_end().to_string() + "\n").collect();
+        // La fonction lue dans le texte (l'arbre syntaxique n'a pas encore vu le bloc ajouté).
+        let lines: Vec<String> = (header_line..(header_line + 150).min(doc.len_lines())).map(|l| doc.line_text(l).trim_end().to_string()).collect();
+        let code = function_text(&lines);
         let tags: String = (caret_line..close).map(|l| doc.line_text(l).trim().to_string()).filter(|l| l.starts_with("* @")).map(|l| l + "\n").collect();
-        let system = format!(
-            "Tu documentes une fonction PHP. Lis son code et réponds uniquement par un objet JSON : {{\"summary\": \"une phrase qui dit ce que fait la fonction et pourquoi\", \"params\": {{\"$nom\": \"ce que représente ce paramètre, en quelques mots\"}}, \"return\": \"ce que la fonction renvoie, en quelques mots\"}}. Sois précis et concret, sans répéter le type ni le nom. {}",
-            aiask::answer_language()
-        );
-        let user = format!("```php\n{code}```\nÉtiquettes à décrire :\n{tags}");
-        let Ok(job) = aiask::ask(ctx, &model, system, user, 400) else { return };
+        let (system, user) = prompt(&code, &tags);
+        let job = match aiask::ask(ctx, &model, system, user, 400) {
+            Ok(j) => j,
+            Err(e) => {
+                self.message = Some((e, true));
+                return;
+            }
+        };
         let path = doc.path.clone();
         self.doc_fill = Some(DocFill { job, path, header, near: header_line });
         self.message = Some((t("Rédaction du PHPDoc par l'IA…").into(), false));
@@ -150,6 +187,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Avec le vrai modèle : `cargo test -p tenet-app real_model_describes -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_model_describes() {
+        let src = "private function calculate_income_level($zip, $income, $people): int {\n    $d = (int)substr($zip, 0, 2);\n    $idf = $d === 75 || $d === 77 || $d === 78 || $d === 91 || $d === 92 || $d === 93 || $d === 94 || $d === 95;\n    $rows = $this->income_tables_2026($idf);\n    $people = max((int)$people, 1);\n    $plus = $people > 5 ? $people - 5 : 0;\n    [$v1, $v2, $v3] = $rows[min($people, 5)];\n    if ($income <= $v1 + $plus * 5000) return 1;\n    if ($income <= $v2 + $plus * 6000) return 2;\n    if ($income <= $v3 + $plus * 8000) return 3;\n    return 4;\n}\n";
+        let lines: Vec<String> = src.lines().map(String::from).collect();
+        let code = function_text(&lines);
+        let (system, user) = prompt(&code, "* @param mixed $zip\n* @param mixed $income\n* @param mixed $people\n* @return int\n");
+        let ctx = egui::Context::default();
+        let t0 = std::time::Instant::now();
+        let job = aiask::ask(&ctx, "", system, user, 400).unwrap();
+        while !job.done() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let s = job.shared.lock().unwrap();
+        println!("{:?} en {:?}\n{}\n{:?}", s.error, t0.elapsed(), s.text, parse(&s.text));
+    }
+
+    #[test]
+    fn function_text_stops_at_its_brace() {
+        let l: Vec<String> = ["function f() {", "  if (x) { y(); }", "}", "function g() {}"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(function_text(&l), "function f() {\n  if (x) { y(); }\n}\n");
+    }
 
     #[test]
     fn fills_empty_doc_lines_only() {
