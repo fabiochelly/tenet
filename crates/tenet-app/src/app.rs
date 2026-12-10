@@ -4887,8 +4887,9 @@ impl App {
                 theme::GIT_MODIFIED
             };
             let abs = st.top.join(rel);
-            // Les dossiers parents (jusqu'au projet) : modifiés.
-            let mut dir = abs.parent();
+            // Les dossiers parents (jusqu'au projet) : modifiés. Un fichier non suivi ne colore
+            // que lui-même (sinon des dossiers restaient bleus après avoir tout validé).
+            let mut dir = if c == "??" { None } else { abs.parent() };
             while let Some(d) = dir {
                 if !d.starts_with(&self.root) || marks.contains_key(d) {
                     break;
