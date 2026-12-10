@@ -1297,7 +1297,8 @@ impl EditorView {
                     doc.toggle_fold(line);
                 } else {
                     let end = if line + 1 < doc.len_lines() { doc.line_start(line + 1) } else { doc.line_end(line) };
-                    doc.sels = vec![Selection::new(doc.line_start(line), end)];
+                    // Toute la ligne, curseur à son début : il reste sur la ligne cliquée.
+                    doc.sels = vec![Selection::new(end, doc.line_start(line))];
                     doc.primary = 0;
                 }
             } else {
