@@ -32,6 +32,7 @@ memmap2 = "0.9"
 # Aperçu Markdown.
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1.13.2"
+regex-syntax = "0.8.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["rt-multi-thread", "io-util"] }

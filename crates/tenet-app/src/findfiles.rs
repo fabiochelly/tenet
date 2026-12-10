@@ -216,7 +216,9 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                     ui.painter().rect(b, 8.0, widgets::alpha(tint, 0.18), Stroke::new(1.0, widgets::alpha(tint, 0.45)), egui::StrokeKind::Inside);
                     icons::paint(ui.painter(), icon, b.shrink(6.0), tint);
                     ui.label(egui::RichText::new(title).font(widgets::medium(15.0)).color(theme::TEXT));
-                    let summary = if let Some(e) = &error {
+                    let summary = if let Some((msg, _)) = st.q.regex.then(|| findui::regex_problem(&st.q.text)).flatten() {
+                        (format!("{} : {msg}", t("Regex invalide")), theme::DANGER)
+                    } else if let Some(e) = &error {
                         (e.clone(), theme::DANGER)
                     } else if st.q.text.is_empty() {
                         (String::new(), theme::FAINT)
@@ -269,7 +271,8 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                 // Champs.
                 let fw = w;
                 let bad = error.is_some() && st.q.regex;
-                let f = findui::field(ui, qid, &mut st.q.text, t("Texte à chercher"), Icon::Magnifier, fw, bad, Some(findui::Opts { case: &mut st.q.case, word: &mut st.q.word, regex: &mut st.q.regex }));
+                let syntax = if st.q.regex { findui::Syntax::Regex } else { findui::Syntax::Plain };
+                let f = findui::field_ex(ui, qid, &mut st.q.text, t("Texte à chercher"), Icon::Magnifier, fw, bad, Some(findui::Opts { case: &mut st.q.case, word: &mut st.q.word, regex: &mut st.q.regex }), syntax);
                 if f.resp.changed() || f.toggled {
                     st.edited = Instant::now();
                 }
@@ -282,7 +285,8 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                 let regex = st.q.regex;
                 if let Some(r) = &mut st.replace {
                     let hint = if regex { t("Remplacer par ($1, ${nom}…)") } else { t("Remplacer par") };
-                    let f = findui::field(ui, rid, r, hint, Icon::Edit, fw, false, None);
+                    let syntax = if regex { findui::Syntax::Replace } else { findui::Syntax::Plain };
+                    let f = findui::field_ex(ui, rid, r, hint, Icon::Edit, fw, false, None, syntax);
                     if f.resp.changed() {
                         st.edited = Instant::now();
                     }
