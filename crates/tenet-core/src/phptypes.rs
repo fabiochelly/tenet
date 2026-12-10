@@ -1112,6 +1112,9 @@ pub struct Infer<'a> {
     /// Le fichier en cours (texte tel qu'analysé).
     src: &'a [u8],
     root: Node<'a>,
+    /// Types de variables déjà calculés : (nom, octet, fonction) → type. Une chaîne
+    /// d'affectations (`$x = $x->suivant()`) ne se recalcule pas à chaque maillon.
+    memo: std::cell::RefCell<std::collections::HashMap<(String, usize, usize), String>>,
 }
 
 /// Ce qu'on sait d'une variable à un endroit.
@@ -1124,7 +1127,7 @@ enum Fact<'t> {
 
 impl<'a> Infer<'a> {
     pub fn new(db: Db<'a>, src: &'a [u8], root: Node<'a>) -> Self {
-        Self { db, src, root }
+        Self { db, src, root, memo: Default::default() }
     }
 
     fn t(&self, n: Node) -> &'a str {
@@ -1271,6 +1274,18 @@ impl<'a> Infer<'a> {
         if depth > 14 {
             return String::new();
         }
+        let key = (name.to_string(), at, scope.id());
+        if let Some(t) = self.memo.borrow().get(&key) {
+            return t.clone();
+        }
+        // Une variable définie par elle-même ne boucle pas : vide pendant le calcul.
+        self.memo.borrow_mut().insert(key.clone(), String::new());
+        let t = self.var_type_uncached(name, at, scope, depth);
+        self.memo.borrow_mut().insert(key, t.clone());
+        t
+    }
+
+    fn var_type_uncached(&self, name: &str, at: usize, scope: Node<'a>, depth: u32) -> String {
         let mut facts: Vec<(usize, Fact<'a>)> = Vec::new();
         let body = if scope.kind() == "program" { Some(scope) } else { scope.child_by_field_name("body") };
         if let Some(body) = body {
