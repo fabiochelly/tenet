@@ -172,6 +172,31 @@ impl Editor {
         self.request_focus = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> Id {
+        self.id
+    }
+
+    /// Replaces `range` with `s` as one step of the field's undo (Ctrl+Z gives the text back),
+    /// the cursor after it.
+    pub fn replace_range(&mut self, ctx: &egui::Context, range: std::ops::Range<usize>, s: &str) {
+        let mut state = egui::text_edit::TextEditState::load(ctx, self.id).unwrap_or_default();
+        let mut undoer = state.undoer();
+        let before = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(char_of(&self.text, self.cursor))));
+        undoer.add_undo(&(before, self.text.clone()));
+        self.text.replace_range(range.clone(), s);
+        let end = range.start + s.len();
+        let after = CCursorRange::one(CCursor::new(char_of(&self.text, end)));
+        undoer.add_undo(&(after, self.text.clone()));
+        state.set_undoer(undoer);
+        state.cursor.set_char_range(Some(after));
+        state.store(ctx, self.id);
+        self.cursor = end;
+        self.selection = None;
+        self.changed = true;
+        self.request_focus = true;
+    }
+
     pub(crate) fn set_cursor(&mut self, ctx: &egui::Context, byte: usize) {
         let mut state = egui::text_edit::TextEditState::load(ctx, self.id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(char_of(&self.text, byte)))));

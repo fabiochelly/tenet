@@ -32,6 +32,8 @@ enum Msg {
     Key(u64, usize, Result<crate::edit::Target, String>),
     Plan(u64, Result<tenet_db::explain::Plan, String>),
     Applied(Result<String, String>),
+    /// The structure for « Corriger avec l'IA »: (its epoch, outcome).
+    AiSchema(u64, Result<crate::aifix::Schema, String>),
 }
 
 /// A SELECT the grid can sort and page: the statement split, and the page shown.
@@ -112,6 +114,8 @@ pub struct LogLine {
     pub ok: bool,
     pub text: String,
     pub sql: String,
+    /// A statement that failed: what « Corriger avec l'IA » sends.
+    pub failed: Option<Arc<crate::aifix::Failed>>,
 }
 
 pub struct Run {
@@ -167,6 +171,9 @@ pub struct Session {
     plan_epoch: u64,
     /// Changes being applied.
     pub applying: bool,
+    /// « Corriger avec l'IA »: the card of the last failed statement asked about.
+    pub ai: Option<crate::aifix::AiFix>,
+    ai_epoch: u64,
     rt: Handle,
     ctx: egui::Context,
 }
@@ -229,6 +236,8 @@ impl Session {
             plan: None,
             plan_epoch: 0,
             applying: false,
+            ai: None,
+            ai_epoch: 0,
             rt,
             ctx,
         };
@@ -465,7 +474,7 @@ impl Session {
                         self.load_tables(&db);
                     }
                 }
-                Msg::Databases(Err(e)) => self.log.push(LogLine { ok: false, text: e, sql: "SHOW DATABASES".into() }),
+                Msg::Databases(Err(e)) => self.log.push(LogLine { failed: None, ok: false, text: e, sql: "SHOW DATABASES".into() }),
                 Msg::Tables(db, r) => {
                     self.loading.remove(&db);
                     match r {
@@ -473,7 +482,7 @@ impl Session {
                             self.catalog.set_tables(&db, t);
                             self.schema_epoch += 1;
                         }
-                        Err(e) => self.log.push(LogLine { ok: false, text: e, sql: format!("schéma de {db}") }),
+                        Err(e) => self.log.push(LogLine { failed: None, ok: false, text: e, sql: format!("schéma de {db}") }),
                     }
                 }
                 Msg::Count(epoch, r) => {
@@ -512,18 +521,27 @@ impl Session {
                     self.applying = false;
                     match r {
                         Ok(text) => {
-                            self.log.push(LogLine { ok: true, text, sql: "modifications de la grille".into() });
+                            self.log.push(LogLine { failed: None, ok: true, text, sql: "modifications de la grille".into() });
                             // Read again, as the server has it now.
                             if let Some(q) = self.results.get(self.shown).and_then(|s| s.query.clone()) {
                                 self.rerun(q);
                             }
                         }
-                        Err(e) => self.log.push(LogLine { ok: false, text: format!("modifications annulées (ROLLBACK) : {e}"), sql: "modifications de la grille".into() }),
+                        Err(e) => self.log.push(LogLine { failed: None, ok: false, text: format!("modifications annulées (ROLLBACK) : {e}"), sql: "modifications de la grille".into() }),
+                    }
+                }
+                Msg::AiSchema(epoch, r) => {
+                    let known = self.known_tables();
+                    if let Some(fix) = self.ai.as_mut().filter(|f| f.epoch == epoch && matches!(f.stage, crate::aifix::Stage::Schema)) {
+                        match r {
+                            Ok(schema) => fix.ask(&self.ctx, schema, known),
+                            Err(e) => fix.stage = crate::aifix::Stage::Failed(e),
+                        }
                     }
                 }
                 Msg::Used(db, r) => match r {
                     Ok(()) => self.catalog.current = Some(db),
-                    Err(e) => self.log.push(LogLine { ok: false, text: e, sql: format!("USE {db}") }),
+                    Err(e) => self.log.push(LogLine { failed: None, ok: false, text: e, sql: format!("USE {db}") }),
                 },
             }
         }
@@ -569,7 +587,7 @@ impl Session {
                             if warnings > 0 {
                                 text.push_str(&format!(" · {warnings} avertissement(s)"));
                             }
-                            self.log.push(LogLine { ok: true, text, sql: short(&run.sql) });
+                            self.log.push(LogLine { failed: None, ok: true, text, sql: short(&run.sql) });
                         }
                     }
                     Event::Error(e) => {
@@ -578,7 +596,10 @@ impl Session {
                         if let Some(rec) = run.record.as_mut() {
                             rec.error = Some(e.clone());
                         }
-                        self.log.push(LogLine { ok: false, text: e, sql: short(&run.sql) });
+                        // The statement as typed (not with the LIMIT of a page), for the AI.
+                        let typed = run.record.as_ref().map_or_else(|| run.sql.clone(), |r| r.sql.clone());
+                        let failed = Arc::new(crate::aifix::Failed { sql: typed, error: e.clone(), db: self.catalog.current.clone() });
+                        self.log.push(LogLine { failed: Some(failed), ok: false, text: e, sql: short(&run.sql) });
                     }
                     Event::Finished { elapsed, cancelled } => {
                         self.last_elapsed = Some(elapsed);
@@ -591,7 +612,7 @@ impl Session {
                             self.history.insert(0, tenet_db::history::sanitize(&rec));
                         }
                         if cancelled {
-                            self.log.push(LogLine { ok: false, text: "arrêté".into(), sql: short(&run.sql) });
+                            self.log.push(LogLine { failed: None, ok: false, text: "arrêté".into(), sql: short(&run.sql) });
                         }
                         // Its ▶: green, red, or grey if stopped; those not run after it, grey.
                         if let Some(i) = run.mark {
@@ -621,6 +642,57 @@ impl Session {
             }
         }
         changed
+    }
+
+    /// « Corriger avec l'IA »: reads the structure of the tables the statement names (SHOW
+    /// CREATE TABLE, on a side connection), then asks the AI.
+    pub fn ask_ai(&mut self, failed: Arc<crate::aifix::Failed>) {
+        if let Some(old) = self.ai.as_mut() {
+            old.stop();
+        }
+        self.ai_epoch += 1;
+        let epoch = self.ai_epoch;
+        self.ai = Some(crate::aifix::AiFix::new(failed.clone(), epoch));
+        let Some(server) = self.server.clone() else {
+            self.ai.as_mut().unwrap().stage = crate::aifix::Stage::Failed(crate::host::t("pas connecté").into());
+            return;
+        };
+        let current = failed.db.clone().or_else(|| self.catalog.current.clone());
+        // At most a dozen tables: the prompt stays short.
+        let tables: Vec<(Option<String>, String)> = tenet_db::ai::referenced_tables(&failed.sql).into_iter().take(12).collect();
+        self.spawn(async move {
+            use tenet_db::sql::complete::quote_ident;
+            let r = async {
+                let mut schema = crate::aifix::Schema { version: server.version.clone(), ..Default::default() };
+                if tables.is_empty() {
+                    return Ok(schema);
+                }
+                let mut c = server.pooled().await?;
+                for (db, table) in tables {
+                    let Some(db) = db.or_else(|| current.clone()) else {
+                        schema.missing = true;
+                        continue;
+                    };
+                    let q = format!("SHOW CREATE TABLE {}.{}", quote_ident(&db), quote_ident(&table));
+                    match c.query_first::<mysql_async::Row, _>(q).await {
+                        Ok(Some(row)) => match row.get_opt::<String, usize>(1) {
+                            Some(Ok(create)) => schema.ddl.push((table, create)),
+                            _ => schema.missing = true,
+                        },
+                        _ => schema.missing = true,
+                    }
+                }
+                Ok::<_, String>(schema)
+            }
+            .await;
+            Msg::AiSchema(epoch, r)
+        });
+    }
+
+    /// The names of the current database's tables, as the tree knows them.
+    fn known_tables(&self) -> Vec<String> {
+        let db = self.ai.as_ref().and_then(|f| f.failed.db.clone()).or_else(|| self.catalog.current.clone());
+        self.catalog.tables_of(db.as_deref()).iter().map(|t| t.name.clone()).collect()
     }
 
     fn load_history(&mut self) {

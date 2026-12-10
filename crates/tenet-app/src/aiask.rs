@@ -6,7 +6,9 @@
 //! demande sur un port libre par un fil qui vit autant que tenet (le serveur meurt avec lui),
 //! et arrêté après 10 minutes sans demande. Les demandes passent une par une.
 //!
-//! L'interface n'est redessinée qu'aux changements d'étape et à la fin (pas à chaque mot).
+//! L'interface n'est redessinée qu'aux changements d'étape et à la fin (pas à chaque mot) ;
+//! `ask_streaming` montre en plus la réponse au fil de l'eau, une image au plus toutes les
+//! 100 ms.
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -62,9 +64,19 @@ struct Request {
     system: String,
     user: String,
     max_tokens: usize,
+    /// La réponse paraît au fil de l'eau dans `State::text`.
+    stream: bool,
     shared: Arc<Mutex<State>>,
     cancel: Arc<AtomicBool>,
     ctx: egui::Context,
+}
+
+/// Le texte reçu jusqu'ici, montré sans redessiner à chaque mot.
+fn stream_piece(shared: &Mutex<State>, ctx: &egui::Context, piece: &str) {
+    if let Ok(mut s) = shared.lock() {
+        s.text.push_str(piece);
+    }
+    ctx.request_repaint_after(Duration::from_millis(100));
 }
 
 /// Le fil du serveur : il le lance, le garde, l'arrête quand il ne sert plus.
@@ -180,6 +192,9 @@ fn run(req: &Request, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)
     let r = crate::ai::post_sse(*addr, "/v1/chat/completions", &body, Duration::from_secs(180), &mut |v| {
         if let Some(c) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
             all.push_str(c);
+            if req.stream {
+                stream_piece(&req.shared, &req.ctx, c);
+            }
         }
         !req.cancel.load(Ordering::SeqCst)
     });
@@ -215,8 +230,17 @@ fn largest_instruct(setting: &str) -> Option<PathBuf> {
 
 /// Envoie une demande ; `Err` si aucun modèle instruct n'est installé.
 pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: String, max_tokens: usize) -> Result<Job, String> {
+    ask_with(ctx, model_setting, system, user, max_tokens, false)
+}
+
+/// `ask`, la réponse paraissant au fil de l'eau dans `State::text`.
+pub fn ask_streaming(ctx: &egui::Context, model_setting: &str, system: String, user: String, max_tokens: usize) -> Result<Job, String> {
+    ask_with(ctx, model_setting, system, user, max_tokens, true)
+}
+
+fn ask_with(ctx: &egui::Context, model_setting: &str, system: String, user: String, max_tokens: usize, stream: bool) -> Result<Job, String> {
     if let Some(remote) = crate::textai::active(crate::textai::Use::Doc) {
-        return Ok(ask_remote(ctx, remote, system, user, max_tokens));
+        return Ok(ask_remote(ctx, remote, system, user, max_tokens, stream));
     }
     let model = largest_instruct(model_setting).ok_or_else(|| {
         let dir = crate::ai::default_model().parent().map(|d| d.display().to_string()).unwrap_or_default();
@@ -224,13 +248,13 @@ pub fn ask(ctx: &egui::Context, model_setting: &str, system: String, user: Strin
     })?;
     let shared = Arc::new(Mutex::new(State { phase: t("en attente…").into(), ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
-    let req = Request { model, system, user, max_tokens, shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone() };
+    let req = Request { model, system, user, max_tokens, stream, shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone() };
     worker().lock().map_err(|e| e.to_string())?.send(req).map_err(|e| e.to_string())?;
     Ok(Job { shared, cancel, started: Instant::now() })
 }
 
 /// La même demande, envoyée à Gemini ou Claude sur un fil à part.
-fn ask_remote(ctx: &egui::Context, remote: crate::textai::Remote, system: String, user: String, max_tokens: usize) -> Job {
+fn ask_remote(ctx: &egui::Context, remote: crate::textai::Remote, system: String, user: String, max_tokens: usize, stream: bool) -> Job {
     let shared = Arc::new(Mutex::new(State { phase: t(remote.phase()).into(), ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
     let (sh, cn, ctx) = (shared.clone(), cancel.clone(), ctx.clone());
@@ -239,7 +263,12 @@ fn ask_remote(ctx: &egui::Context, remote: crate::textai::Remote, system: String
         .spawn(move || {
             let start = Instant::now();
             let mut all = String::new();
-            let r = remote.run(&system, &user, max_tokens, &cn, &mut |p| all.push_str(p));
+            let r = remote.run(&system, &user, max_tokens, &cn, &mut |p| {
+                all.push_str(p);
+                if stream {
+                    stream_piece(&sh, &ctx, p);
+                }
+            });
             if let Ok(mut s) = sh.lock() {
                 s.text = all;
                 s.gen_ms = start.elapsed().as_millis() as u64;

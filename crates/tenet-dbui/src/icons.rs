@@ -62,6 +62,7 @@ icons! {
     Save = "save",
     Shield = "shield",
     Sliders = "sliders",
+    Sparkles = "sparkles",
     Star = "star",
     Stop = "stop",
     Table = "table",
