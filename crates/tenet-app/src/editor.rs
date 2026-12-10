@@ -105,6 +105,8 @@ pub struct ViewOptions<'a> {
     pub numbered: &'a [(usize, u8)],
     /// Fichiers .http : lignes des requêtes, marquées ▶ dans la gouttière (clic : `http_run`).
     pub run_lines: &'a [usize],
+    /// Classes et méthodes de test : ▶, ✓ ou ✗ dans la gouttière (clic : `test_click`).
+    pub tests: &'a [(usize, crate::testrun::TestState)],
     /// Une fenêtre est ouverte par-dessus : l'éditeur ignore le survol et les clics.
     pub blocked: bool,
     /// Lignes modifiées par rapport à git HEAD : barres et triangles dans la gouttière.
@@ -423,6 +425,8 @@ pub struct EditorView {
     pub git_click: Option<(usize, Pos2)>,
     /// Requête HTTP à exécuter (ligne) : clic sur ▶ ou Ctrl-Entrée dans un fichier .http.
     pub http_run: Option<usize>,
+    /// Clic sur la marque d'un test dans la gouttière : (ligne, position à l'écran du menu).
+    pub test_click: Option<(usize, Pos2)>,
     /// Clic sur la pastille d'un diagnostic dans la marge : (ligne, position à l'écran) pour
     /// ouvrir le menu Alt-Entrée (ignorer…).
     pub diag_click: Option<(usize, Pos2)>,
@@ -488,6 +492,7 @@ impl Default for EditorView {
             caret_screen: Pos2::ZERO,
             git_click: None,
             http_run: None,
+            test_click: None,
             diag_click: None,
             param_dismissed: None,
             hover: None,
@@ -1195,7 +1200,7 @@ impl EditorView {
         ui.allocate_rect(full, Sense::hover());
         let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
         let blame_w = if opts.blame.is_some() { (16.0 * m.char_w * 0.82).round() + 10.0 } else { 0.0 };
-        let run_w = if opts.run_lines.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
+        let run_w = if opts.run_lines.is_empty() && opts.tests.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
         let mark_w = if opts.inherit.is_empty() { 0.0 } else { (m.char_w * 2.6).round().max(22.0) };
         let gutter_w = (digits + 4.0) * m.char_w + blame_w + run_w + mark_w;
         let content_w = (self.max_width + m.char_w * 8.0).max(0.0);
@@ -1371,7 +1376,7 @@ impl EditorView {
             let git_hit = git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y);
             // La ligne sous la souris, sans le décalage de la proposition (comme la gouttière).
             let click_line = doc.vrow_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
-            let run_hit = run_zone.contains(p).then_some(click_line).filter(|l| opts.run_lines.contains(l));
+            let run_hit = run_zone.contains(p).then_some(click_line).filter(|l| opts.run_lines.contains(l) || opts.tests.iter().any(|t| t.0 == *l));
             // La pastille d'un diagnostic : toute la hauteur de la ligne, un peu de marge.
             let dot_x = rect.left() + blame_w + run_w + m.char_w * 0.7;
             let diag_hit = ((p.x - dot_x).abs() <= m.char_w.max(6.0))
@@ -1387,7 +1392,12 @@ impl EditorView {
                 self.inherit_click = Some((line, up, pos2(p.x - 8.0, rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
             } else if let Some(line) = run_hit {
                 gutter_click = true;
-                self.http_run = Some(line);
+                if opts.tests.iter().any(|t| t.0 == line) {
+                    let row = doc.line_to_row(line);
+                    self.test_click = Some((line, pos2(run_zone.left(), rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
+                } else {
+                    self.http_run = Some(line);
+                }
             } else if let Some(line) = diag_hit {
                 gutter_click = true;
                 let row = doc.line_to_vrow(line);
@@ -2302,6 +2312,16 @@ impl EditorView {
                 let h = (m.line_h * 0.24).min(run_w * 0.3);
                 let color = if hot { theme::mix(theme::SUCCESS, theme::TEXT, 0.25) } else { theme::SUCCESS };
                 painter.add(Shape::convex_polygon(vec![pos2(c.x - h * 0.75, c.y - h), pos2(c.x + h, c.y), pos2(c.x - h * 0.75, c.y + h)], color, Stroke::NONE));
+            }
+            // Test : ▶ pas encore lancé, ✓ réussi, ✗ en échec ; fond au survol.
+            if let Some(&(_, state)) = opts.tests.iter().find(|t| t.0 == line) {
+                let c = pos2(run_zone.center().x, y + m.line_h / 2.0);
+                let hot = hover_p.is_some_and(|p| run_zone.contains(p) && p.y >= y && p.y < y + m.line_h);
+                if hot {
+                    painter.rect_filled(Rect::from_center_size(c, vec2(run_w - 2.0, m.line_h - 2.0)), CornerRadius::same(4), theme::SUCCESS.gamma_multiply(0.18));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                crate::testrun::paint_state(&painter, c, (m.line_h * 0.26).min(run_w * 0.34), state);
             }
             // git blame : date et auteur, en petit, à gauche de la gouttière.
             if let Some(label) = opts.blame.and_then(|b| b.get(line)).filter(|l| !l.is_empty()) {

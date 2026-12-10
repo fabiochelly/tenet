@@ -155,6 +155,44 @@ pub fn shortcut(s: &str) -> String {
 const TABLE: &[(&str, &str, &str)] = &[
     // Menus
     ("Fichier", "File", "Archivo"),
+    ("Attendu", "Expected", "Esperado"),
+    ("Obtenu", "Actual", "Obtenido"),
+    ("Aucun résultat : le lanceur n'a pas écrit son rapport (voir la sortie brute)", "No results: the runner did not write its report (see the raw output)", "Sin resultados: el ejecutor no escribió su informe (ver la salida sin procesar)"),
+    ("Aucun test lancé — Ctrl-Maj-F10 lance ceux du fichier", "No tests run yet — Ctrl-Shift-F10 runs those of the file", "Ninguna prueba ejecutada — Ctrl-Mayús-F10 ejecuta las del archivo"),
+    ("Aucun test trouvé", "No tests found", "No se encontraron pruebas"),
+    ("Aucun test en échec à relancer", "No failed tests to rerun", "Ninguna prueba fallida que volver a ejecutar"),
+    ("Choisissez un test pour voir son détail (double clic : aller au test)", "Pick a test to see its details (double-click: go to the test)", "Elija una prueba para ver su detalle (doble clic: ir a la prueba)"),
+    ("Échec du lanceur de tests", "Test runner failed", "Falló el ejecutor de pruebas"),
+    ("En cours…", "Running…", "En curso…"),
+    ("en échec", "failed", "fallidas"),
+    ("réussis", "passed", "superadas"),
+    ("Lancer les tests du fichier", "Run the file's tests", "Ejecutar las pruebas del archivo"),
+    ("Relancer les derniers tests", "Rerun the last tests", "Volver a ejecutar las últimas pruebas"),
+    ("Relancer les échecs", "Rerun failed tests", "Volver a ejecutar las fallidas"),
+    ("Relancer (Maj-F10)", "Rerun (Shift-F10)", "Volver a ejecutar (Mayús-F10)"),
+    ("Résultats des tests", "Test results", "Resultados de las pruebas"),
+    ("Ni Jest ni Vitest dans package.json", "Neither Jest nor Vitest in package.json", "Ni Jest ni Vitest en package.json"),
+    ("Pas de Cargo.toml au-dessus du fichier", "No Cargo.toml above the file", "No hay Cargo.toml por encima del archivo"),
+    ("Pas de package.json au-dessus du fichier", "No package.json above the file", "No hay package.json por encima del archivo"),
+    ("PHPUnit introuvable : pas de vendor/bin/phpunit ni de vendor/bin/pest (composer install), ni de réglage test_command pour ce projet", "PHPUnit not found: no vendor/bin/phpunit or vendor/bin/pest (composer install), and no test_command setting for this project", "PHPUnit no encontrado: no hay vendor/bin/phpunit ni vendor/bin/pest (composer install), ni ajuste test_command para este proyecto"),
+    ("Pile d'appels", "Stack trace", "Pila de llamadas"),
+    ("Sortie brute", "Raw output", "Salida sin procesar"),
+    ("TESTS", "TESTS", "PRUEBAS"),
+    ("Tests : erreur", "Tests: error", "Pruebas: error"),
+    ("Ouvrez un fichier de tests", "Open a test file", "Abra un archivo de pruebas"),
+    ("{} : {} échec(s)", "{}: {} failure(s)", "{}: {} fallo(s)"),
+    ("{} / {} en échec", "{} / {} failed", "{} / {} fallidas"),
+    ("{} ignoré(s)", "{} skipped", "{} omitida(s)"),
+    ("Lancement impossible : {}", "Cannot start: {}", "No se puede iniciar: {}"),
+    ("Lancer seulement « {} »", "Run only “{}”", "Ejecutar solo «{}»"),
+    ("Lancer seulement ce test : {}", "Run only this test: {}", "Ejecutar solo esta prueba: {}"),
+    ("{} n'est pas installé : node_modules/.bin/{} absent (npm install)", "{} is not installed: node_modules/.bin/{} missing (npm install)", "{} no está instalado: falta node_modules/.bin/{} (npm install)"),
+    ("Résultats illisibles : {}", "Unreadable results: {}", "Resultados ilegibles: {}"),
+    ("{} tests", "{} tests", "{} pruebas"),
+    ("Tests : {} ✓ {} ✗", "Tests: {} ✓ {} ✗", "Pruebas: {} ✓ {} ✗"),
+    ("Tests : {} ✓", "Tests: {} ✓", "Pruebas: {} ✓"),
+    ("Tests : {}/{}…", "Tests: {}/{}…", "Pruebas: {}/{}…"),
+    ("Tests : {}…", "Tests: {}…", "Pruebas: {}…"),
     ("Édition", "Edit", "Edición"),
     ("Sélection", "Selection", "Selección"),
     ("Affichage", "View", "Ver"),
@@ -2612,7 +2650,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("testrun.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.
