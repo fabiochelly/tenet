@@ -3,7 +3,7 @@
 //! style et la langue. Le texte arrive au fil de la génération dans la zone du message.
 //!
 //! Un modèle « instruct » (un .gguf dont le nom contient « instruct », dans le dossier des
-//! modèles, ou le réglage `commit_model`) résume vraiment ; à défaut, le modèle de
+//! modèles, ou le réglage `local_model`) résume vraiment ; à défaut, le modèle de
 //! l'autocomplétion continue un `git commit -m "` après le diff, plus sommaire.
 
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -297,14 +297,14 @@ pub fn start(ctx: &egui::Context, top: &Path, files: Vec<(String, PathBuf)>, com
 fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, warm: Option<SocketAddr>, base_model: &Path, ai_addr: &str, cancel: &AtomicBool, phase: &dyn Fn(&str), piece: &dyn Fn(&str)) -> Result<(), String> {
     let recent: Vec<String> = git(top, &["log", "--format=%s", "-8"]).lines().map(|l| l.chars().take(160).collect()).collect();
     let cancelled = || cancel.load(Ordering::SeqCst);
-    if let Some(cfg) = crate::gemini::active(crate::gemini::Use::Commit) {
+    if let Some(remote) = crate::textai::active(crate::textai::Use::Commit) {
         let facts = summary(top, files, 12_000);
         if facts.trim().is_empty() {
             return Err(t("aucune modification dans les fichiers cochés").into());
         }
-        phase(t("Gemini…"));
+        phase(t(remote.phase()));
         let (system, user) = commit_prompt(&style_of(&recent), &facts);
-        crate::gemini::stream(&cfg, &system, &user, 120, cancel, &mut |p| piece(p))?;
+        remote.run(&system, &user, 120, cancel, &mut |p| piece(p))?;
         return Ok(());
     }
     if let Some(model) = instruct {

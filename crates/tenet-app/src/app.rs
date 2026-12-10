@@ -1244,7 +1244,7 @@ impl App {
             self.drop_disabled_linters();
         }
         theme::set_palette(&self.settings.syntax_theme);
-        crate::gemini::configure(&self.settings);
+        crate::textai::configure(&self.settings);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
             crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -1279,7 +1279,7 @@ impl App {
                     self.drop_disabled_linters();
                 }
                 theme::set_palette(&self.settings.syntax_theme);
-                crate::gemini::configure(&self.settings);
+                crate::textai::configure(&self.settings);
                 if size_changed {
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
@@ -4330,12 +4330,12 @@ impl App {
     /// Le modèle des messages de commit suit le panneau des modifications : chargé à son
     /// ouverture, arrêté à sa fermeture.
     fn keep_commit_model(&mut self) {
-        let open = self.show_tree && self.side_view == SideView::Changes && !self.db_mode && crate::gemini::active(crate::gemini::Use::Commit).is_none();
+        let open = self.show_tree && self.side_view == SideView::Changes && !self.db_mode && crate::textai::active(crate::textai::Use::Commit).is_none();
         if !open {
             self.commit_warm = None;
             self.commit_warm_failed = false;
         } else if self.commit_warm.is_none() && !self.commit_warm_failed {
-            self.commit_warm = crate::commitgen::Warm::start(&self.settings.commit_model);
+            self.commit_warm = crate::commitgen::Warm::start(&self.settings.local_model);
             self.commit_warm_failed = self.commit_warm.is_none();
         }
     }
@@ -4514,7 +4514,7 @@ impl App {
                             icons::paint(pt, Icon::Sparkle, Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(14.0, 14.0)), if can { theme::ACCENT_TEXT } else { theme::FAINT });
                             pt.galley(pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g, if can { theme::TEXT } else { theme::FAINT });
                             if resp.on_hover_text(t("Le modèle local résume les fichiers cochés, dans le style des derniers commits")).clicked() {
-                                self.commit_gen = Some(crate::commitgen::start(ctx, &status.top, chosen_codes.clone(), &self.settings.commit_model, &self.settings.ai_server, &self.settings.ai_model, self.commit_warm.as_ref().map(|w| w.addr)));
+                                self.commit_gen = Some(crate::commitgen::start(ctx, &status.top, chosen_codes.clone(), &self.settings.local_model, &self.settings.ai_server, &self.settings.ai_model, self.commit_warm.as_ref().map(|w| w.addr)));
                             }
                         }
                     }
