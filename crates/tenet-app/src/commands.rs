@@ -112,6 +112,7 @@ pub enum Cmd {
     // Outils
     Reindex,
     InstallServers,
+    Tools,
     SqlDatabase,
     Databases,
     // Déploiement
@@ -253,6 +254,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ShowStructure, "Structure du fichier", "Alt-7", Some((A, Key::Num7))),
     e(Cmd::Reindex, "Réindexer le projet", "", None),
     e(Cmd::InstallServers, "Installer les serveurs de langage (LSP)", "", None),
+    e(Cmd::Tools, "Outils externes (télécharger ruff, llama-server…)", "", None),
     e(Cmd::Databases, "Bases de données", "Alt-8", Some((A, Key::Num8))),
     e(Cmd::DeployMenu, "Menu de déploiement (puis Ctrl-U envoyer, Ctrl-D comparer)", "Ctrl-D", Some((C, Key::D))),
     e(Cmd::Deployments, "Déploiements…", "", None),
@@ -384,7 +386,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
-    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
+    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Palette), Some(Cmd::About)]),
 ];
 
@@ -458,7 +460,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::ShowChanges => I::IjChanges,
         Cmd::ShowStructure => I::IjStructure,
         Cmd::Reindex => I::Revert,
-        Cmd::InstallServers => I::Pull,
+        Cmd::InstallServers | Cmd::Tools => I::Pull,
         Cmd::SqlDatabase => I::IjSql,
         Cmd::Databases => I::Database,
         Cmd::Deployments | Cmd::DeployMenu | Cmd::DeployUploadChanged | Cmd::DeployUploadFile => I::Push,
@@ -480,7 +482,8 @@ pub fn group(cmd: Cmd) -> &'static str {
 pub fn keywords(cmd: Cmd) -> &'static str {
     match cmd {
         Cmd::DiffHead => "diff git head compare différences",
-        Cmd::InstallServers => "lsp language server intelephense typescript pyright npm installer serveur",
+        Cmd::InstallServers => "lsp language server intelephense typescript pyright basedpyright npm node installer serveur",
+        Cmd::Tools => "outils tools dépendances dependencies télécharger download installer install llama llama-server modèle model gguf ruff ty oxlint node npm police font emoji git",
         Cmd::DeployMenu => "deploy deployment déploiement menu envoyer comparer upload compare serveur",
         Cmd::Deployments => "deploy deployment déploiement ssh sftp serveur server upload download",
         Cmd::DeployUploadChanged => "deploy upload envoyer non commités modifiés changed sftp serveur",

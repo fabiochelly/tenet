@@ -317,7 +317,7 @@ impl App {
         }
         if save {
             let d = self.export.as_ref().unwrap();
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home = tenet_db::config::home_dir().to_string_lossy().into_owned();
             let picked = rfd::FileDialog::new().set_directory(&home).set_file_name(d.file_name()).add_filter(d.format.label(), &[d.format.extension()]).save_file();
             let Some(path) = picked else { return };
             let d = self.export.take().unwrap();

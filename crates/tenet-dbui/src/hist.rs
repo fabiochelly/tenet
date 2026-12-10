@@ -96,16 +96,7 @@ pub fn relative(started_ms: i64, now_ms: i64) -> String {
 }
 
 fn local_offset_secs() -> i64 {
-    #[cfg(unix)]
-    // SAFETY: localtime_r writes into the tm given; time_t from the current time.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if !libc::localtime_r(&now, &mut tm).is_null() {
-            return tm.tm_gmtoff;
-        }
-    }
-    0
+    tenet_db::config::local_offset_secs()
 }
 
 #[cfg(test)]

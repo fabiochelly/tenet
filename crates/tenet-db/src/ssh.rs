@@ -61,7 +61,7 @@ impl Drop for Tunnel {
 
 fn expand(path: &str) -> String {
     match path.strip_prefix("~/") {
-        Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
+        Some(rest) => crate::config::home_dir().join(rest).to_string_lossy().into_owned(),
         None => path.to_string(),
     }
 }
@@ -79,22 +79,36 @@ async fn authenticate(session: &mut Handle<Client>, ssh: &Ssh, secrets: &SshSecr
             session.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await.map_err(|e| e.to_string())?.success()
         }
         SshAuth::Agent => {
-            let mut agent = russh::keys::agent::client::AgentClient::connect_env().await.map_err(|e| format!("agent SSH : {e}"))?;
-            let ids = agent.request_identities().await.map_err(|e| format!("agent SSH : {e}"))?;
-            let hash = session.best_supported_rsa_hash().await.map_err(|e| e.to_string())?.flatten();
-            let mut ok = false;
-            for id in ids {
-                if let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id
-                    && session.authenticate_publickey_with(user.clone(), key, hash, &mut agent).await.map_err(|e| e.to_string())?.success()
-                {
-                    ok = true;
-                    break;
-                }
-            }
-            ok
+            use russh::keys::agent::client::AgentClient;
+            // Unix : $SSH_AUTH_SOCK. Windows : l'agent d'OpenSSH (tube nommé), sinon Pageant.
+            #[cfg(unix)]
+            let agent = AgentClient::connect_env().await.map_err(|e| format!("agent SSH : {e}"))?;
+            #[cfg(windows)]
+            let agent = match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+                Ok(a) => a.dynamic(),
+                Err(_) => AgentClient::connect_pageant().await.map_err(|e| format!("agent SSH : {e}"))?.dynamic(),
+            };
+            with_agent(session, user, agent).await?
         }
     };
     if ok { Ok(()) } else { Err(format!("SSH {}@{} : authentification refusée", ssh.user, ssh.host)) }
+}
+
+/// Essaie chaque clé de l'agent.
+async fn with_agent<S>(session: &mut Handle<Client>, user: String, mut agent: russh::keys::agent::client::AgentClient<S>) -> Result<bool, String>
+where
+    S: russh::keys::agent::client::AgentStream + Send + Unpin + 'static,
+{
+    let ids = agent.request_identities().await.map_err(|e| format!("agent SSH : {e}"))?;
+    let hash = session.best_supported_rsa_hash().await.map_err(|e| e.to_string())?.flatten();
+    for id in ids {
+        if let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id
+            && session.authenticate_publickey_with(user.clone(), key, hash, &mut agent).await.map_err(|e| e.to_string())?.success()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An authenticated SSH session.

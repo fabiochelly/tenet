@@ -3,7 +3,6 @@
 //! fichiers non enregistrés n'en souffrent pas.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 const EXTENSIONS: &[&str] = &["csv", "tsv", "tab", "psv", "xlsx", "xlsm", "xlsb", "xls", "ods", "parquet"];
 
@@ -18,34 +17,26 @@ pub fn app(setting: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
-    let runnable = |p: &Path| {
-        use std::os::unix::fs::PermissionsExt;
-        p.is_file() && p.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-    };
-    if name.contains('/') {
+    let runnable = crate::platform::is_executable;
+    if name.contains(['/', '\\']) {
         let p = PathBuf::from(shellexpand(name));
         return runnable(&p).then_some(p);
     }
-    let in_path = std::env::var_os("PATH").into_iter().flat_map(|v| std::env::split_paths(&v).collect::<Vec<_>>()).map(|d| d.join(name));
-    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name)));
-    in_path.chain(beside).find(|p| runnable(p))
+    let in_path = std::env::var_os("PATH").into_iter().flat_map(|v| std::env::split_paths(&v).collect::<Vec<_>>());
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    crate::platform::find_in(in_path.chain(beside), name)
 }
 
 fn shellexpand(s: &str) -> String {
-    match (s.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => Path::new(&home).join(rest).to_string_lossy().into_owned(),
+    match (s.strip_prefix("~/"), crate::platform::home()) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => s.to_string(),
     }
 }
 
 /// Lance le programme, détaché : il survit à l'IDE, et son attente se fait à part (pas de zombie).
 pub fn launch(bin: &Path, file: &Path) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-    let mut child = Command::new(bin).arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    crate::platform::spawn_detached(crate::platform::command(bin).arg(file))
 }
 
 #[cfg(test)]
@@ -59,6 +50,7 @@ mod tests {
         assert!(!is_spreadsheet(Path::new("x.php")));
         assert!(app("").is_none());
         assert!(app("/nonexistent/csvfab").is_none());
+        #[cfg(unix)]
         assert!(app("sh").is_some());
     }
 }

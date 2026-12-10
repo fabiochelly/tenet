@@ -120,7 +120,7 @@ pub struct Terminal {
 impl Terminal {
     /// Un shell dans `dir` ; `command` est tapé dedans au démarrage (le shell reste ensuite).
     pub fn spawn(ctx: &egui::Context, id: u64, dir: &Path, name: &str, command: Option<&str>) -> std::io::Result<Self> {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+        let shell = crate::platform::default_shell();
         let mut env = HashMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
@@ -130,7 +130,7 @@ impl Terminal {
         if let Some(lang) = utf8_locale() {
             env.insert("LANG".to_string(), lang);
         }
-        let options = tty::Options { shell: Some(tty::Shell::new(shell, Vec::new())), working_directory: Some(dir.to_path_buf()), drain_on_exit: true, env };
+        let options = tty::Options { shell: Some(tty::Shell::new(shell, Vec::new())), working_directory: Some(dir.to_path_buf()), drain_on_exit: true, env, ..Default::default() };
         let (cols, lines) = (100usize, 24usize);
         let window = WindowSize { num_lines: lines as u16, num_cols: cols as u16, cell_width: 8, cell_height: 16 };
         let pty = tty::new(&options, window, id)?;
@@ -460,14 +460,17 @@ impl Terminal {
                         ui.ctx().copy_text(s);
                         term.selection = None;
                     }
-                    None => {
+                    // Ctrl-C sans sélection : interrompre. (macOS : Cmd-C ne fait que copier,
+                    // Ctrl-C arrive comme une touche.)
+                    None if !cfg!(target_os = "macos") => {
                         drop(term);
                         self.to_bottom();
                         self.write(vec![3]);
                     }
+                    None => {}
                 }
             }
-            Event::Cut => self.write(vec![0x18]),
+            Event::Cut if !cfg!(target_os = "macos") => self.write(vec![0x18]),
             Event::Key { key, pressed: true, modifiers, .. } => {
                 // Ctrl-Maj-C : copier.
                 if modifiers.ctrl && modifiers.shift && *key == Key::C {
