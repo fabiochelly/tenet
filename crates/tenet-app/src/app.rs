@@ -229,14 +229,22 @@ fn git_toplevel(root: &Path) -> Option<PathBuf> {
 type Wake = crate::lsp::Wake;
 
 /// `git status` dans un fil ; l'interface se redessine quand il a fini.
-fn git_status(ctx: &egui::Context, root: &Path) -> GitSlot {
-    git_status_wake(Arc::new(Mutex::new(Some(ctx.clone()))), root)
+/// Relit l'état git. `prev` (l'état connu) reste visible jusqu'au nouveau : sans lui, la vue des
+/// modifications disparaissait quelques images à chaque relecture (toutes les 5 s), et egui
+/// retirait le focus au champ du message de commit.
+fn git_status(ctx: &egui::Context, root: &Path, prev: &GitSlot) -> GitSlot {
+    let known = prev.lock().unwrap().clone();
+    git_status_from(Arc::new(Mutex::new(Some(ctx.clone()))), root, known)
 }
 
 /// Un seul processus git : `status --porcelain=v2 --branch` donne aussi HEAD, l'avance et le
 /// retard sur la branche amont. La racine du dépôt est cherchée sans git (dossier `.git`).
 fn git_status_wake(wake: Wake, root: &Path) -> GitSlot {
-    let slot: GitSlot = Arc::new(Mutex::new(None));
+    git_status_from(wake, root, None)
+}
+
+fn git_status_from(wake: Wake, root: &Path, known: Option<GitStatus>) -> GitSlot {
+    let slot: GitSlot = Arc::new(Mutex::new(known));
     let (s, root) = (slot.clone(), root.to_path_buf());
     std::thread::spawn(move || {
         let status = match crate::git::find_top(&root).or_else(|| git_toplevel(&root)) {
@@ -652,6 +660,14 @@ impl Tree {
 use crate::platform::{DialogKind, DialogSlot};
 
 pub struct App {
+    /// Les onglets débordent la barre (bouton du menu des onglets à droite).
+    tabs_overflow: bool,
+    /// Le dernier onglet actif amené dans la partie visible de la barre.
+    tabs_revealed: usize,
+    /// Le menu vertical de tous les onglets est ouvert.
+    tab_menu: bool,
+    /// Le menu vient de s'ouvrir : il défile jusqu'à l'onglet actif.
+    tab_menu_scroll: bool,
     /// Look des onglets survolé dans la barre de settings.json (aperçu).
     tab_style_preview: Option<String>,
     root: PathBuf,
@@ -895,6 +911,10 @@ impl App {
             commit_gen: None,
             commit_amend: false,
             tab_style_preview: None,
+            tabs_overflow: false,
+            tabs_revealed: usize::MAX,
+            tab_menu: false,
+            tab_menu_scroll: false,
             commit_box_h: 210.0,
             commit_below_h: 70.0,
             commit_excluded: HashSet::new(),
@@ -1042,7 +1062,7 @@ impl App {
                 self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
                 self.magod.text(&path, &text);
                 self.indexer.update_file(&self.root, &path);
-                self.git_status = git_status(ctx, &self.root);
+                self.git_status = git_status(ctx, &self.root, &self.git_status);
                 if crate::settings::path().as_deref() == Some(path.as_path()) {
                     self.reload_settings(ctx);
                 }
@@ -3090,7 +3110,7 @@ impl App {
     }
 
     fn refresh_git(&mut self, ctx: &egui::Context) {
-        self.git_status = git_status(ctx, &self.root);
+        self.git_status = git_status(ctx, &self.root, &self.git_status);
     }
 
     /// Le dossier du dépôt (celui de `git status`), sinon la racine du projet.
@@ -4953,7 +4973,11 @@ impl App {
         let bar = ui.max_rect();
         let style = TabStyle::parse(self.tab_style_preview.as_deref().unwrap_or(&self.settings.tab_style));
         let cy = bar.center().y.round();
-        egui::ScrollArea::horizontal().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        // Trop d'onglets : la barre défile, et un bouton à droite ouvre la liste de tous.
+        let menu_w = if self.tabs_overflow { 44.0 } else { 0.0 };
+        let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(bar.with_max_x(bar.max.x - menu_w)));
+        let reveal = self.tabs_revealed != self.active;
+        let scroll = egui::ScrollArea::horizontal().id_salt("tab-strip").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut strip, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = match style {
                     TabStyle::Chrome => 0.0,
@@ -4987,15 +5011,7 @@ impl App {
                     };
                     let _ = n_warn;
                     let title = tab.title();
-                    let icon = match tab {
-                        Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
-                        Tab::Search(_) => Icon::IjFind,
-                        Tab::Diff(_) => Icon::IjVcsDiff,
-                        Tab::History(_) => Icon::History,
-                        Tab::Log(_) => Icon::IjCommit,
-                        Tab::Merge(_) => Icon::IjVcsMerge,
-                        Tab::Folder(_) => Icon::IjFolder,
-                    };
+                    let icon = tab_icon(tab, &title);
                     let layout = |font: FontId| {
                         let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font, theme::TEXT);
                         job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -5014,6 +5030,9 @@ impl App {
                         _ => Rect::from_min_size(pos2(r.min.x, cy - tab_h / 2.0), r.size()),
                     };
                     span = Some(span.map_or(r, |s| s.union(r)));
+                    if active && reveal {
+                        ui.scroll_to_rect(r.expand2(vec2(24.0, 0.0)), None);
+                    }
                     let cy = r.center().y.round();
                     let h = widgets::ease(ctx, resp.id, resp.hovered() && !active);
                     let pt = ui.painter();
@@ -5110,6 +5129,85 @@ impl App {
                 }
             });
         });
+        self.tabs_revealed = self.active;
+        let overflow = scroll.content_size.x > scroll.inner_rect.width() + 1.0;
+        if overflow != self.tabs_overflow {
+            self.tabs_overflow = overflow;
+            ctx.request_repaint();
+        }
+        if !self.tabs_overflow {
+            self.tab_menu = false;
+        } else {
+            // Le bouton : chevron et nombre d'onglets.
+            let btn = Rect::from_center_size(pos2(bar.max.x - 24.0, bar.center().y), vec2(36.0, 26.0));
+            let resp = ui.interact(btn, ui.scope_id().with("tab-menu-btn"), Sense::click());
+            let h = widgets::ease(ctx, resp.id, resp.hovered() || self.tab_menu);
+            let pt = ui.painter();
+            pt.vline(btn.min.x.round() - 4.5, (btn.top() + 4.0)..=(btn.bottom() - 4.0), Stroke::new(1.0, theme::BORDER));
+            pt.rect(btn, 7.0, theme::RAISE.gamma_multiply(0.4 + 0.6 * h), Stroke::new(1.0, theme::BORDER_STRONG.gamma_multiply(0.5 + 0.5 * h)), egui::StrokeKind::Inside);
+            pt.text(pos2(btn.min.x + 9.0, btn.center().y), egui::Align2::LEFT_CENTER, self.tabs.len().to_string(), widgets::semibold(11.0), theme::mix(theme::MUTED, theme::TEXT, h));
+            icons::paint(pt, Icon::ChevronDown, Rect::from_center_size(pos2(btn.max.x - 11.0, btn.center().y), vec2(12.0, 12.0)), theme::mix(theme::MUTED, theme::TEXT, h));
+            if resp.on_hover_text(t("Tous les onglets")).clicked() {
+                self.tab_menu = !self.tab_menu;
+                self.tab_menu_scroll = self.tab_menu;
+            }
+            if self.tab_menu {
+                let mut pick = None;
+                let area = egui::Area::new(egui::Id::unique("tenet-tab-menu"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos2(btn.max.x - 300.0, bar.max.y + 4.0))
+                    .show(ctx, |ui| {
+                        Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(10.0).inner_margin(Margin::same(6)).shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(120) }).show(ui, |ui| {
+                            ui.set_width(288.0);
+                            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - bar.max.y - 40.0).clamp(120.0, 520.0)).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                for (i, tab) in self.tabs.iter().enumerate() {
+                                    let title = tab.title();
+                                    let (r, resp) = ui.allocate_exact_size(vec2(288.0, 28.0), Sense::click());
+                                    let on = i == self.active;
+                                    let h = widgets::ease(ctx, resp.id, resp.hovered());
+                                    let pt = ui.painter();
+                                    if on {
+                                        pt.rect_filled(r, 6.0, theme::mix(theme::SOLID, theme::ACCENT, 0.22));
+                                        pt.rect_filled(Rect::from_min_size(pos2(r.min.x, r.min.y + 6.0), vec2(2.5, r.height() - 12.0)), 1.5, theme::ACCENT_TEXT);
+                                    } else if h > 0.0 {
+                                        pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(h));
+                                    }
+                                    let icon = tab_icon(tab, &title);
+                                    icons::paint(pt, icon, Rect::from_center_size(pos2(r.min.x + 18.0, r.center().y), vec2(15.0, 15.0)), if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT });
+                                    let mut job = egui::text::LayoutJob::simple_singleline(title, if on { widgets::medium(12.5) } else { FontId::proportional(12.5) }, if on { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) });
+                                    job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                                    let g = pt.layout_job(job);
+                                    pt.galley(pos2(r.min.x + 32.0, r.center().y - g.size().y / 2.0), g, theme::TEXT);
+                                    let dirty = match tab {
+                                        Tab::Editor(t) => t.doc.is_dirty(),
+                                        Tab::Sheet(s) => s.dirty(),
+                                        _ => false,
+                                    };
+                                    if dirty {
+                                        pt.circle_filled(pos2(r.max.x - 14.0, r.center().y), 3.5, theme::ACCENT_TEXT);
+                                    }
+                                    if on && self.tab_menu_scroll {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if resp.clicked() {
+                                        pick = Some(i);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                self.tab_menu_scroll = false;
+                if let Some(i) = pick {
+                    focus_tab = Some(i);
+                    self.tab_menu = false;
+                }
+                let outside = ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !btn.contains(p)));
+                if outside || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    self.tab_menu = false;
+                }
+            }
+        }
         if let Some(i) = focus_tab {
             self.active = i;
             if let Some(Tab::Editor(t)) = self.tabs.get_mut(i) {
@@ -7266,7 +7364,7 @@ impl eframe::App for App {
         // (commit, checkout), les marques de la gouttière repartent de la nouvelle version.
         if self.git_checked.elapsed() > Duration::from_secs(5) {
             self.git_checked = Instant::now();
-            self.git_status = git_status(&ctx, &self.root);
+            self.git_status = git_status(&ctx, &self.root, &self.git_status);
         }
         let head = self.git_status.lock().unwrap().as_ref().map(|g| g.head.clone());
         if let Some(head) = head.filter(|h| !h.is_empty() && *h != self.git_head) {
@@ -8211,5 +8309,18 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 pt.rect_filled(r, 6.0, theme::RAISE.gamma_multiply(0.45 * h));
             }
         }
+    }
+}
+
+/// L'icône d'un onglet (barre et menu des onglets).
+fn tab_icon(tab: &Tab, title: &str) -> Icon {
+    match tab {
+        Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(title),
+        Tab::Search(_) => Icon::IjFind,
+        Tab::Diff(_) => Icon::IjVcsDiff,
+        Tab::History(_) => Icon::History,
+        Tab::Log(_) => Icon::IjCommit,
+        Tab::Merge(_) => Icon::IjVcsMerge,
+        Tab::Folder(_) => Icon::IjFolder,
     }
 }
