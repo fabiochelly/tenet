@@ -856,7 +856,7 @@ mod tests {
         write(l, "z/inner.txt", b"");
         write(r, "m/inner.txt", b"");
         let entries = run(l, r, ScanOptions::default());
-        let order: Vec<_> = entries.iter().map(|e| e.rel.to_str().unwrap()).collect();
+        let order: Vec<String> = entries.iter().map(|e| e.rel.to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(order, ["m", "m/inner.txt", "z", "z/inner.txt", "A.txt", "b.txt"]);
         let z = entries.iter().position(|e| e.rel == Path::new("z")).unwrap();
         assert_eq!(entries[z].subtree_end as usize, z + 2);
@@ -928,7 +928,7 @@ mod tests {
         let mut updates = recheck(&roots, &targets, &AtomicBool::new(false));
         updates.push(EntryUpdate { index: 0, rel: PathBuf::from("not/the/entry"), left: None, right: None, status: Status::Error });
         assert_eq!(apply_updates(&mut entries, &updates), [gone, gone + 1]);
-        let order: Vec<_> = entries.iter().map(|e| e.rel.to_str().unwrap()).collect();
+        let order: Vec<String> = entries.iter().map(|e| e.rel.to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(order, ["d", "d/a.txt", "z.txt"]);
         assert_eq!(status(&entries, "d/a.txt"), Status::Same);
         assert_eq!(status(&entries, "d"), Status::Same);
@@ -950,7 +950,8 @@ mod tests {
         let mut entries = run(l, r, ScanOptions::default());
         let all: Vec<u32> = (0..entries.len() as u32).filter(|&i| entries[i as usize].parent.is_none()).collect();
         let plan = plan_copy(&entries, &all, 0);
-        let rels: Vec<(&str, bool)> = plan.iter().map(|i| (i.rel.to_str().unwrap(), i.overwrite)).collect();
+        let rels: Vec<(String, bool)> = plan.iter().map(|i| (i.rel.to_string_lossy().replace('\\', "/"), i.overwrite)).collect();
+        let rels: Vec<(&str, bool)> = rels.iter().map(|(r, o)| (r.as_str(), *o)).collect();
         assert_eq!(rels, [("new", false), ("new/deep", false), ("new/deep/file.txt", false), ("changed.txt", true)]);
 
         let outcome = copy_items(&roots, 0, &plan, &AtomicBool::new(false));
