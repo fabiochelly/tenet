@@ -214,11 +214,14 @@ pub struct ProjectSession {
     /// La base qui valide les requêtes SQL : (connexion le module base de données, base).
     #[serde(default)]
     pub sql_db: Option<(String, String)>,
+    /// Le projet a du PHP (vu par l'index) : Mago se lance au démarrage suivant sans attendre
+    /// l'index ni un onglet PHP.
+    pub php: bool,
 }
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None, php: false }
     }
 }
 

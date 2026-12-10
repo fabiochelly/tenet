@@ -211,6 +211,21 @@ pub fn has_family(family: &str) -> bool {
     FAMILIES.lock().ok().and_then(|f| f.as_ref().map(|s| s.contains(&family.to_lowercase()))).unwrap_or(false)
 }
 
+/// La police d'emoji en couleur trouvée dans le catalogue (None : pas encore lu, ou absente).
+static COLOR_EMOJI: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+/// La police d'emoji en couleur du catalogue lu par [`install`] : `Some(None)` si le catalogue
+/// n'en a pas, `None` s'il n'est pas encore lu.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+pub fn color_emoji_file() -> Option<Option<PathBuf>> {
+    COLOR_EMOJI.lock().ok()?.clone()
+}
+
+fn is_color_emoji(path: &std::path::Path) -> bool {
+    let l = path.to_string_lossy().to_ascii_lowercase();
+    l.contains("coloremoji") || l.contains("color emoji")
+}
+
 /// The catalogue asked for by [`prefetch`], when it was.
 static PREFETCHED: Mutex<Option<JoinHandle<Vec<Face>>>> = Mutex::new(None);
 
@@ -229,6 +244,9 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
     let faces = prefetched.unwrap_or_else(catalogue);
     if let Ok(mut f) = FAMILIES.lock() {
         *f = Some(faces.iter().map(|face| face.family.to_lowercase()).collect());
+    }
+    if let Ok(mut e) = COLOR_EMOJI.lock() {
+        *e = Some(faces.iter().find(|f| is_color_emoji(&f.path)).map(|f| f.path.clone()));
     }
     let mut definitions = FontDefinitions::default();
     let mut files = BTreeMap::new();
