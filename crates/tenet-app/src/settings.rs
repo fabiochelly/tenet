@@ -56,13 +56,12 @@ pub struct Settings {
     /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
     /// en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.
     pub breadcrumbs: bool,
-    /// Look des onglets : « pill » (boutons), « underline » (trait dégradé sous l'actif), « neon »
-    /// (sans fond, ligne néon bleue sous l'actif),
-    /// « chrome » (onglet actif fondu dans l'éditeur), « folder » (intercalaires en trapèze),
-    /// « segmented » (contrôle segmenté, carte en relief), « capsule » (gélule d'accent),
-    /// « card » (cartes flottantes), « spotlight » (lumière montante), « aurora » (bande
-    /// cyan-violet-rose), « hud » (coins néon), « glass » (verre teinté lumineux), « minimal »
-    /// (texte seul). Survoler une valeur au-dessus de settings.json montre un aperçu.
+    /// Look des onglets : « pill » (boutons), « neon » (ligne néon bleue sous l'actif),
+    /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté),
+    /// « spotlight » (lumière montante), « hud » (coins néon), « glass » (verre : reflet, arêtes
+    /// de lumière), « minimal » (texte seul, barre dégradée sous le nom), « beam » (faisceau
+    /// lumineux au sommet), « prism » (contour dégradé cyan-violet-rose), « lift » (surface
+    /// soulevée, trait d'accent au pied). Survoler une valeur au-dessus de settings.json montre un aperçu.
     pub tab_style: String,
     /// Occurrences du nom sous le curseur : « fill », « underline », « halo », « frame », « brackets »,
     /// ou une forme et une couleur : « brackets-white » « brackets-pink » « brackets-gold »
