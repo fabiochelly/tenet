@@ -13,6 +13,10 @@ pub enum ItemKind {
     Class,
     Method,
     Function,
+    /// CSS : une règle (ses sélecteurs).
+    Selector,
+    /// CSS : une règle @ (@media, @keyframes, @supports…).
+    AtRule,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +133,13 @@ const REUSE_MIN_NODES: usize = 48;
 
 /// Comme `outline`, en reprenant le travail du parcours précédent (`reuse`, mis à jour).
 pub fn outline_reusing(syntax: &Syntax, rope: &Rope, reuse: &mut Option<Reuse>) -> Vec<OutlineItem> {
+    if syntax.language == Language::Css {
+        *reuse = None;
+        let Some(tree) = syntax.tree() else { return Vec::new() };
+        let mut items = Vec::new();
+        css_walk(tree.root_node(), 0, rope, &mut items);
+        return items;
+    }
     let (Some(query), Some(tree)) = (&syntax.config.outline, syntax.tree()) else {
         *reuse = None;
         return Vec::new();
@@ -273,5 +284,58 @@ mod tests {
                 same(lang, &std::fs::read_to_string(path).unwrap());
             }
         }
+    }
+}
+
+/// La structure d'une feuille CSS : chaque règle sous ses sélecteurs (`.btn, .btn:hover`), et
+/// les règles @ (`@media (max-width: 600px)`) avec les règles qu'elles contiennent en dessous.
+fn css_walk(node: Node, depth: usize, rope: &Rope, out: &mut Vec<OutlineItem>) {
+    let text = |n: Node| {
+        let r = n.byte_range();
+        let raw = rope.byte_slice(r.start..r.end.min(rope.len_bytes())).to_string();
+        let one: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.chars().count() > 90 { format!("{}…", one.chars().take(90).collect::<String>()) } else { one }
+    };
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        let kind = child.kind();
+        let (name, item_kind) = match kind {
+            "rule_set" => match child.child_by_field_name("selectors").or_else(|| child.named_child(0).filter(|c| c.kind() == "selectors")) {
+                Some(sel) => (text(sel), ItemKind::Selector),
+                None => continue,
+            },
+            "media_statement" | "keyframes_statement" | "supports_statement" | "scope_statement" | "at_rule" | "postcss_statement" => {
+                // L'en-tête, sans le bloc : « @media (max-width: 600px) ».
+                let end = child.named_children(&mut child.walk()).find(|c| matches!(c.kind(), "block" | "keyframe_block_list")).map(|b| b.start_byte()).unwrap_or(child.end_byte());
+                let head = rope.byte_slice(child.start_byte()..end.min(rope.len_bytes())).to_string();
+                let one: String = head.split_whitespace().collect::<Vec<_>>().join(" ");
+                (one.trim_end_matches(';').to_string(), ItemKind::AtRule)
+            }
+            _ => continue,
+        };
+        if name.is_empty() {
+            continue;
+        }
+        out.push(OutlineItem { kind: item_kind, name, line: child.start_position().row, top_line: child.start_position().row, end_line: child.end_position().row, depth: depth.min(8) });
+        // Règles imbriquées (@media, CSS imbriqué) : un cran plus bas.
+        let mut c2 = child.walk();
+        for b in child.named_children(&mut c2).filter(|c| c.kind() == "block") {
+            css_walk(b, depth + 1, rope, out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod css_tests {
+    use super::*;
+
+    #[test]
+    fn css_selectors_and_media() {
+        let src = ".btn, .btn:hover {\n  color: red;\n}\n#main > p { margin: 0 }\n@media (max-width: 600px) {\n  .btn { color: blue }\n}\n@keyframes spin { from { opacity: 0 } to { opacity: 1 } }\n";
+        let rope = Rope::from_str(src);
+        let syn = Syntax::new(Language::Css, &rope).unwrap();
+        let items = outline(&syn, &rope);
+        let names: Vec<(&str, usize)> = items.iter().map(|i| (i.name.as_str(), i.depth)).collect();
+        assert_eq!(names, vec![(".btn, .btn:hover", 0), ("#main > p", 0), ("@media (max-width: 600px)", 0), (".btn", 1), ("@keyframes spin", 0)], "{names:?}");
     }
 }

@@ -779,6 +779,8 @@ pub struct App {
     commit_amend: bool,
     /// Hauteur de la zone de validation (message, boutons), réglable à la poignée.
     commit_box_h: f32,
+    /// Hauteur de ce qui suit le message (case, boutons), mesurée.
+    commit_below_h: f32,
     commit_excluded: HashSet<PathBuf>,
     commit_included: HashSet<PathBuf>,
     focus_commit: bool,
@@ -891,6 +893,7 @@ impl App {
             commit_gen: None,
             commit_amend: false,
             commit_box_h: 210.0,
+            commit_below_h: 70.0,
             commit_excluded: HashSet::new(),
             commit_included: HashSet::new(),
             focus_commit: false,
@@ -4330,7 +4333,9 @@ impl App {
         ui.add_space(4.0);
         let mut commit: Option<bool> = None;
         // Le message défile dans sa zone : boutons et case restent toujours visibles.
-        let msg_h = (box_h - 9.0 - 4.0 - 28.0 - 4.0 - 4.0 - 22.0 - 4.0 - 26.0 - 10.0).max(44.0);
+        // Le bas du panneau : les boutons y restent collés, le message prend tout l'espace entre
+        // eux et la poignée (glisser la poignée agrandit donc le message, rien d'autre).
+        let panel_bottom = ui.max_rect().bottom();
         ui.horizontal(|ui| {
             ui.add_space(10.0);
             ui.vertical(|ui| {
@@ -4366,8 +4371,22 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
-                let te = egui::TextEdit::multiline(&mut self.commit_msg).hint_text(t("Message du commit (Ctrl-Entrée : valider)")).desired_rows(2).desired_width(w - 8.0).min_size(vec2(0.0, msg_h)).font(FontId::proportional(13.0)).margin(vec2(8.0, 6.0));
-                let resp = egui::ScrollArea::vertical().id_salt("commit-msg").max_height(msg_h).auto_shrink([false, false]).show(ui, |ui| ui.add(te)).inner;
+                // Sous le message : espace, case, espace, boutons, marge du bas (et l'écart entre
+                // ces éléments).
+                // (hauteur mesurée à l'image précédente : elle dépend de la police et des écarts)
+                let below = self.commit_below_h + 10.0;
+                let msg_h = (panel_bottom - ui.cursor().top() - below).max(44.0);
+                // Identifiant fixe : le champ garde le focus quoi que la liste au-dessus devienne.
+                let te = egui::TextEdit::multiline(&mut self.commit_msg).id(egui::Id::unique("tenet-commit-message")).hint_text(t("Message du commit (Ctrl-Entrée : valider)")).desired_rows(2).desired_width(w - 8.0).min_size(vec2(0.0, msg_h)).font(FontId::proportional(13.0)).margin(vec2(8.0, 6.0));
+                // La zone prend exactement la hauteur choisie à la poignée : c'est elle qui
+                // grandit, et les boutons restent collés en bas.
+                let resp = ui
+                    .allocate_ui(vec2(w, msg_h), |ui| {
+                        ui.set_min_size(vec2(w, msg_h));
+                        egui::ScrollArea::vertical().id_salt("commit-msg").min_scrolled_height(msg_h).max_height(msg_h).auto_shrink([false, false]).show(ui, |ui| ui.add(te)).inner
+                    })
+                    .inner;
+                let below_top = ui.cursor().top();
                 if std::mem::take(&mut self.focus_commit) {
                     resp.request_focus();
                 }
@@ -4399,6 +4418,11 @@ impl App {
                         commit = Some(true);
                     }
                 });
+                let h = ui.min_rect().bottom() - below_top;
+                if (h - self.commit_below_h).abs() > 0.5 {
+                    self.commit_below_h = h;
+                    ctx.request_repaint();
+                }
             });
         });
         if let Some(push) = commit {
@@ -4432,6 +4456,8 @@ impl App {
                     ItemKind::Class => Icon::IjClass,
                     ItemKind::Method => Icon::IjMethod,
                     ItemKind::Function => Icon::IjFunction,
+                    ItemKind::Selector => Icon::IjCss,
+                    ItemKind::AtRule => Icon::IjModule,
                 };
                 if Self::side_row(ctx, ui, *depth as f32 * 16.0, Some(icon), name, &format!("{}", line + 1), None, current == Some(k)).clicked() {
                     goto = Some((*line, name.clone()));
@@ -4478,8 +4504,9 @@ impl App {
                 for d in sorted.iter().take(50) {
                     let msg = d.message.lines().next().unwrap_or("");
                     let icon = if d.severity == Severity::Error { Icon::IjProblems } else { Icon::Warning };
-                    let resp = Self::side_row(ctx, ui, 18.0, None, msg, &format!("{}", d.line + 1), None, false);
-                    let p = pos2(resp.rect.min.x + 26.0, resp.rect.center().y);
+                    // La pastille dans le retrait, le texte 6 px après elle.
+                    let resp = Self::side_row(ctx, ui, 36.0, None, msg, &format!("{}", d.line + 1), None, false);
+                    let p = pos2(resp.rect.min.x + 37.0, resp.rect.center().y);
                     crate::diagview::badge(ui.painter(), p, 10.0, d.severity);
                     let _ = icon;
                     if resp.clicked() {
@@ -5038,14 +5065,12 @@ impl App {
             // fenêtres d'outils d'IntelliJ, sans prendre de hauteur au panneau.
             {
                 let ctx = ui.ctx().clone();
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let views = [
                     (SideView::Project, Icon::IjProject, t("Projet (Alt-1)")),
                     (SideView::Changes, Icon::IjChanges, t("Fichiers modifiés, git (Alt-0)")),
                     (SideView::Structure, Icon::IjStructure, t("Structure du fichier (Alt-7)")),
                     (SideView::Problems, Icon::IjProblems, t("Problèmes du projet")),
-                    (SideView::Hierarchy, Icon::IjClassAbstract, t("Hiérarchie des types et des appels (Ctrl-H, Ctrl-Alt-H)")),
-                    (SideView::Todo, Icon::Check, t("TODO et FIXME du projet")),
                 ];
                 let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| !g.files.is_empty());
                 for (view, icon, tip) in views {
@@ -5087,36 +5112,16 @@ impl App {
                     let ctx = ui.ctx().clone();
                     self.run(&ctx, Cmd::Databases);
                 }
-                // Déploiements : ouvre la fenêtre ; un point dit comment s'est passé le dernier transfert.
-                if !self.deploys.deployments.is_empty() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
-                    let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
-                    let busy = self.deploy_worker.as_ref().is_some_and(|w| w.busy > 0);
-                    if h > 0.0 {
-                        ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
-                    }
-                    let color = if busy { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
-                    icons::paint(ui.painter(), Icon::Push, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
-                    if let Some((_, err)) = &self.deploy_last {
-                        ui.painter().circle_filled(pos2(r.max.x - 4.0, r.min.y + 4.0), 3.0, if *err { theme::DANGER } else { theme::SUCCESS });
-                    }
-                    let names: Vec<String> = self.deploys.of_project(&self.root).iter().map(|d| d.name.clone()).collect();
-                    let mut tip = if names.is_empty() { t("Déploiements — aucun pour ce projet").to_string() } else { tr!("Déploiements du projet : {}", names.join(", ")) };
-                    if let Some((m, _)) = &self.deploy_last {
-                        tip.push_str(&format!("\n{m}"));
-                    }
-                    if resp.on_hover_text(tip).clicked() {
-                        self.deploy_win.open(&self.root);
-                    }
-                    if let Some((_, done, total)) = self.deploy_worker.as_ref().and_then(|w| w.progress.clone()) {
-                        ui.label(RichText::new(format!("{done}/{total}")).size(11.5).color(theme::ACCENT_TEXT));
-                    }
+                // Déploiements (Ctrl-D, palette) : seulement l'avancement d'un transfert en cours.
+                if let Some((_, done, total)) = self.deploy_worker.as_ref().filter(|w| w.busy > 0).and_then(|w| w.progress.clone()) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("{done}/{total}")).size(11.5).color(theme::ACCENT_TEXT)).on_hover_text(t("Déploiement en cours"));
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 let x = ui.cursor().min.x;
                 ui.painter().vline(x.round() + 0.5, (r.top() + 2.0)..=(r.bottom() - 2.0), Stroke::new(1.0, theme::BORDER));
-                ui.add_space(6.0);
-                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.add_space(10.0);
+                ui.spacing_mut().item_spacing.x = 20.0;
             }
             if crate::diagview::counters(ui, errors, warnings).on_hover_text(t("Problèmes (Alt-6)")).clicked() {
                 self.show_problems = !self.show_problems;
@@ -6132,6 +6137,8 @@ impl App {
                             ItemKind::Class => Icon::IjClass,
                             ItemKind::Method => Icon::IjMethod,
                             ItemKind::Function => Icon::IjFunction,
+                            ItemKind::Selector => Icon::IjCss,
+                            ItemKind::AtRule => Icon::IjModule,
                         };
                         PickRow {
                             main: name.clone(),
@@ -6866,7 +6873,7 @@ impl eframe::App for App {
 
         crate::prof::mark(&mut prof, "raccourcis+fenêtres");
         Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
-        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(12, 3))).exact_size(24.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
+        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(16, 4))).exact_size(30.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
         if self.show_problems {
             let height = self.problems_height;
             let r = Panel::bottom("problems")
@@ -7477,6 +7484,11 @@ impl eframe::App for App {
                         let button = if k == 'r' { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
                         raw.events.push(egui::Event::PointerButton { pos: p, button, pressed: true, modifiers: Default::default() });
                         RELEASE.store(true, Ordering::Relaxed);
+                    } else if k == 'p' {
+                        // p:x,y : bouton enfoncé ici, relâché à l'étape « u:x,y » (glisser).
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    } else if k == 'u' {
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
                     } else if k == 'b' {
                         // b:x,y : bouton « précédent » de la souris (Extra1).
                         for pressed in [true, false] {

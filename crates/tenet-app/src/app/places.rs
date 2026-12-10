@@ -146,6 +146,8 @@ impl App {
                 ItemKind::Class => Icon::IjClass,
                 ItemKind::Method => Icon::IjMethod,
                 ItemKind::Function => Icon::IjFunction,
+                ItemKind::Selector => Icon::IjCss,
+                ItemKind::AtRule => Icon::IjModule,
             };
             segs.push((Some(icon), n, Some(l)));
         }

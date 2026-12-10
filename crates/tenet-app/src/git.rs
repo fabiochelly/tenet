@@ -71,8 +71,37 @@ pub fn spawn(ctx: &egui::Context, kind: JobKind, label: String, f: impl FnOnce()
 /// Pousse la branche courante ; sans branche amont, la crée sur `origin`.
 fn push_now(top: &Path) -> Result<String, String> {
     let has_upstream = run(top, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok();
-    let r = if has_upstream { run(top, &["push"]) } else { run(top, &["push", "-u", "origin", "HEAD"]) };
-    r.map(|_| t("Poussé vers le dépôt distant").to_string())
+    let args: &[&str] = if has_upstream { &["push"] } else { &["push", "-u", "origin", "HEAD"] };
+    let out = git(top).args(args).output().map_err(|e| tr!("git introuvable : {}", e))?;
+    if out.status.success() {
+        return Ok(t("Poussé vers le dépôt distant").to_string());
+    }
+    Err(push_error(&String::from_utf8_lossy(&out.stderr)))
+}
+
+/// L'échec d'un push, en clair : la cause plutôt que « failed to push some refs ».
+fn push_error(stderr: &str) -> String {
+    let low = stderr.to_ascii_lowercase();
+    if low.contains("non-fast-forward") || low.contains("fetch first") || low.contains("updates were rejected") {
+        return t("le dépôt distant a des commits que vous n'avez pas : récupérez-les d'abord (pull), puis poussez").to_string();
+    }
+    if low.contains("could not read username") || low.contains("authentication failed") || low.contains("permission denied") || low.contains("403") {
+        return t("authentification refusée par le dépôt distant (identifiants ou clé SSH)").to_string();
+    }
+    if low.contains("could not resolve host") || low.contains("unable to access") || low.contains("connection timed out") {
+        return t("dépôt distant injoignable (réseau)").to_string();
+    }
+    if low.contains("pre-push hook") || low.contains("hook declined") {
+        return t("refusé par un hook pre-push").to_string();
+    }
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("! [") || l.starts_with("remote: error") || l.starts_with("fatal:"))
+        .or_else(|| stderr.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("git a échoué")
+        .trim_start_matches("fatal: ")
+        .to_string()
 }
 
 /// Valide les fichiers donnés (chemins relatifs à `top`), puis pousse si demandé.
@@ -99,7 +128,8 @@ pub fn commit(ctx: &egui::Context, top: &Path, files: Vec<PathBuf>, message: Str
         let head = out.lines().next().unwrap_or("").trim().to_string();
         let done = tr!("Validé : {}", head);
         if push {
-            push_now(&top).map(|p| format!("{done}  ·  {p}"))
+            // Le commit est fait même si l'envoi échoue : on le dit.
+            push_now(&top).map(|p| format!("{done}  ·  {p}")).map_err(|e| tr!("commit fait, mais l'envoi a échoué : {}", e))
         } else {
             Ok(done)
         }

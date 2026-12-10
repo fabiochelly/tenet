@@ -58,7 +58,7 @@ pub(super) fn outline_items(outline: &[tenet_core::outline::OutlineItem]) -> Vec
                 classes.push((it.name.clone(), it.depth));
             }
             ItemKind::Method => out.push((false, it.name.clone(), it.line, container)),
-            ItemKind::Function => {}
+            ItemKind::Function | ItemKind::Selector | ItemKind::AtRule => {}
         }
     }
     out
