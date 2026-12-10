@@ -66,6 +66,7 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
             ItemKind::Class => SymbolKind::Class,
             ItemKind::Method => SymbolKind::Method,
             ItemKind::Function => SymbolKind::Function,
+            ItemKind::Selector | ItemKind::AtRule => SymbolKind::Class,
         };
         if kind == SymbolKind::Class {
             class = Some((item.name.clone(), item.depth));

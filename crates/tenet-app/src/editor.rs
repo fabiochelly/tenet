@@ -1489,7 +1489,8 @@ impl EditorView {
             self.fold_marks = (doc.version(), HashMap::new());
         }
         if opts.usage_count.is_some() && self.decls.0 != doc.version() {
-            let items: Vec<(usize, String)> = doc.outline().iter().map(|i| (i.line, i.name.clone())).collect();
+            // Pas de compteur pour les règles CSS : un sélecteur n'a pas d'« usages » dans le code.
+            let items: Vec<(usize, String)> = doc.outline().iter().filter(|i| !matches!(i.kind, tenet_core::outline::ItemKind::Selector | tenet_core::outline::ItemKind::AtRule)).map(|i| (i.line, i.name.clone())).collect();
             let mut map = HashMap::new();
             for (line, name) in items {
                 let text = doc.line_text(line);
