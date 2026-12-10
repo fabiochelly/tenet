@@ -72,12 +72,35 @@ fn main() {
         }
     }
     eprintln!("{} fichiers, extraction {} ms", paths.len(), started.elapsed().as_millis());
+    if std::env::var("PROFILE").is_ok() {
+        let mut worst: Vec<(u128, u128, &Path)> = texts
+            .iter()
+            .zip(&paths)
+            .map(|(t, p)| {
+                let t0 = Instant::now();
+                let tree = phptypes::parse(t).unwrap();
+                let a = t0.elapsed().as_micros();
+                let t1 = Instant::now();
+                let _ = phptypes::extract(tree.root_node(), t.as_bytes());
+                (t1.elapsed().as_micros(), a, p.as_path())
+            })
+            .collect();
+        worst.sort_by_key(|w| std::cmp::Reverse(w.0));
+        for w in worst.iter().take(8) {
+            eprintln!("extraction {} µs, analyse {} µs : {}", w.0, w.1, w.2.display());
+        }
+        return;
+    }
     let (mut this, mut other, mut stat) = (Stats::default(), Stats::default(), Stats::default());
     let mut times: Vec<u128> = Vec::new();
     let mut misses: HashMap<String, usize> = HashMap::new();
     let mut unknowns: HashMap<String, usize> = HashMap::new();
     let verbose = std::env::var_os("VERBOSE").is_some();
+    let only = std::env::var("ONLY").ok();
     for (pi, text) in texts.iter().enumerate() {
+        if only.as_ref().is_some_and(|o| !paths[pi].to_string_lossy().contains(o.as_str())) {
+            continue;
+        }
         let Some(tree) = phptypes::parse(text) else { continue };
         let mut sites = Vec::new();
         let mut stack = vec![tree.root_node()];
@@ -115,7 +138,7 @@ fn main() {
             let res = phptypes::complete_with(&cut, start, &project, Some(&cut_tree));
             let us = t0.elapsed().as_micros();
             times.push(us);
-            if us > 200_000 {
+            if us > 200_000 || std::env::var("PROF").is_ok() && us > 100_000 {
                 let line = text[..start].matches('\n').count() + 1;
                 eprintln!("LENT {us} µs {}:{line} {recv}->{name}", paths[pi].display());
             }
