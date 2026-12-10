@@ -1,0 +1,601 @@
+//! Inspections PHP qui suivent le code d'une fonction dans l'ordre où il s'écrit :
+//!
+//! - `unchecked-db-row` : le résultat de `db::row()` (false quand la requête ne trouve rien)
+//!   lu comme un tableau avant toute vérification ;
+//! - `unreachable` : instruction placée après un `return`, `throw`, `exit`, `break`… ;
+//! - `unused-private` : méthode ou propriété privée que la classe n'utilise jamais ;
+//! - `loose-numeric-string` : `==` avec une chaîne comme '0123', que PHP compare en nombre ;
+//! - `sql-injection`, `xss`, `command-injection`, `path-injection` : une donnée de la requête
+//!   HTTP (`$_GET`, `$_POST`…) qui arrive telle quelle dans une requête SQL, un `echo`, une
+//!   commande système ou un chemin de fichier.
+//!
+//! Même principe que le reste des inspections : dans le doute, ne rien dire. Une donnée qui
+//! passe par une fonction inconnue, un cast numérique ou une condition (`if`, `preg_match`…)
+//! est considérée comme vérifiée.
+
+use std::collections::HashSet;
+
+use tree_sitter::Node;
+
+use crate::phpcheck::{Finding, Level};
+
+fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
+}
+
+fn is_function(n: Node) -> bool {
+    matches!(n.kind(), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+}
+
+fn is_class(n: Node) -> bool {
+    matches!(n.kind(), "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration" | "anonymous_class")
+}
+
+/// Les nœuds d'une portée (corps d'une fonction, ou le fichier hors fonctions et classes), dans
+/// l'ordre du texte. Les fonctions imbriquées n'y sont pas, sauf leur clause `use (…)`.
+fn scope_nodes<'t>(scope: Node<'t>) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    let mut stack = vec![scope];
+    while let Some(n) = stack.pop() {
+        if n.id() != scope.id() && (is_function(n) || is_class(n)) {
+            if n.kind() == "anonymous_function" {
+                let mut c = n.walk();
+                for u in n.named_children(&mut c).filter(|u| u.kind() == "anonymous_function_use_clause") {
+                    out.push(u);
+                    let mut cc = u.walk();
+                    out.extend(u.named_children(&mut cc));
+                }
+            }
+            continue;
+        }
+        out.push(n);
+        let mut c = n.walk();
+        let kids: Vec<Node> = n.named_children(&mut c).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+/// Toutes les portées d'un fichier : le fichier lui-même, puis chaque fonction et méthode.
+fn scopes<'t>(root: Node<'t>) -> Vec<Node<'t>> {
+    let mut out = vec![root];
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.id() != root.id() && is_function(n) {
+            out.push(n);
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out
+}
+
+pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
+    for scope in scopes(root) {
+        let nodes = scope_nodes(scope);
+        db_row(&nodes, src, out);
+        taint(&nodes, src, out);
+    }
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "compound_statement" | "case_statement" | "default_statement" | "colon_block" | "program" => unreachable(n, src, out),
+            "class_declaration" | "enum_declaration" => unused_private(n, src, out),
+            "binary_expression" => loose_numeric(n, src, out),
+            _ => {}
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+}
+
+// ---------------------------------------------------------------- db::row non vérifié
+
+/// `SELECT COUNT(*)…` sans GROUP BY : toujours une ligne.
+fn always_one_row(sql: &str) -> bool {
+    let s = sql.to_ascii_uppercase();
+    let aggregate = ["COUNT(", "SUM(", "MAX(", "MIN(", "AVG(", "GROUP_CONCAT("].iter().any(|a| s.contains(a));
+    aggregate && !s.contains("GROUP BY")
+}
+
+fn is_db_call(n: Node, src: &[u8], names: &[&str]) -> bool {
+    n.kind() == "scoped_call_expression"
+        && n.child_by_field_name("scope").is_some_and(|s| text(s, src).trim_start_matches('\\').eq_ignore_ascii_case("db"))
+        && n.child_by_field_name("name").is_some_and(|m| names.iter().any(|x| text(m, src).eq_ignore_ascii_case(x)))
+}
+
+fn first_arg<'t>(call: Node<'t>) -> Option<Node<'t>> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let a = args.named_children(&mut c).find(|a| a.kind() == "argument")?;
+    a.named_child(a.named_child_count().saturating_sub(1) as u32)
+}
+
+/// La lecture est-elle sans danger sur false ? Sous `isset`, `empty`, à gauche de `??`, ou `@`.
+fn guarded_read(mut n: Node, src: &[u8]) -> bool {
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "function_call_expression" if p.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
+            "binary_expression" if p.child_by_field_name("left").is_some_and(|l| l.id() == n.id()) && op(p, src) == "??" => return true,
+            "error_suppression_expression" => return true,
+            "expression_statement" | "compound_statement" | "return_statement" | "echo_statement" => return false,
+            _ => {}
+        }
+        n = p;
+    }
+    false
+}
+
+fn op<'a>(n: Node, src: &'a [u8]) -> &'a str {
+    match (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+        (Some(l), Some(r)) => std::str::from_utf8(&src[l.end_byte()..r.start_byte()]).unwrap_or("").trim(),
+        _ => "",
+    }
+}
+
+fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
+    for (i, a) in nodes.iter().enumerate() {
+        if a.kind() != "assignment_expression" || a.parent().is_none_or(|p| p.kind() != "expression_statement") {
+            continue;
+        }
+        let (Some(left), Some(right)) = (a.child_by_field_name("left"), a.child_by_field_name("right")) else { continue };
+        if left.kind() != "variable_name" || !is_db_call(right, src, &["row"]) {
+            continue;
+        }
+        let var = text(left, src);
+        // La requête : en clair, ou dans une variable affectée plus haut.
+        if let Some(arg) = first_arg(right) {
+            let sql = if arg.kind() == "variable_name" {
+                let name = text(arg, src);
+                nodes[..i]
+                    .iter()
+                    .rev()
+                    .find(|n| n.kind() == "assignment_expression" && n.child_by_field_name("left").is_some_and(|l| text(l, src) == name))
+                    .and_then(|n| n.child_by_field_name("right"))
+                    .map_or("", |r| text(r, src))
+            } else {
+                text(arg, src)
+            };
+            if always_one_row(sql) {
+                continue;
+            }
+        }
+        // La première mention de la variable après l'affectation.
+        let Some(next) = nodes[i + 1..].iter().find(|n| n.kind() == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
+        let Some(sub) = next.parent().filter(|p| p.kind() == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == next.id())) else { continue };
+        // Une écriture ($row['x'] = …) n'est pas une lecture.
+        if sub.parent().is_some_and(|p| matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && p.child_by_field_name("left").is_some_and(|l| l.id() == sub.id())) {
+            continue;
+        }
+        if guarded_read(sub, src) {
+            continue;
+        }
+        out.push(Finding { range: sub.byte_range(), level: Level::Warning, code: "unchecked-db-row", args: vec![var.to_string(), text(sub, src).to_string()] });
+    }
+}
+
+// ---------------------------------------------------------------- code jamais atteint
+
+fn terminates(n: Node, src: &[u8]) -> bool {
+    match n.kind() {
+        "return_statement" | "break_statement" | "continue_statement" | "exit_statement" | "goto_statement" => true,
+        "expression_statement" => n.named_child(0).is_some_and(|e| {
+            matches!(e.kind(), "throw_expression" | "exit_statement")
+                || (e.kind() == "function_call_expression" && e.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "exit" | "die")))
+        }),
+        _ => false,
+    }
+}
+
+fn unreachable(block: Node, src: &[u8], out: &mut Vec<Finding>) {
+    let mut c = block.walk();
+    let stmts: Vec<Node> = block.named_children(&mut c).filter(|s| !matches!(s.kind(), "comment" | "empty_statement")).collect();
+    let skip = usize::from(matches!(block.kind(), "case_statement" | "default_statement")); // la valeur du case
+    for (i, s) in stmts.iter().enumerate().skip(skip) {
+        if !terminates(*s, src) {
+            continue;
+        }
+        let Some(next) = stmts.get(i + 1) else { break };
+        // Déclarations (connues avant l'exécution), étiquettes de goto, HTML après `?>`.
+        if is_function(*next) || is_class(*next) || matches!(next.kind(), "named_label_statement" | "text_interpolation" | "text" | "php_tag" | "const_declaration" | "namespace_definition" | "namespace_use_declaration") {
+            break;
+        }
+        // `return …; break;` dans un case : une habitude sans conséquence.
+        if skip == 1 && next.kind() == "break_statement" && stmts.len() == i + 2 {
+            break;
+        }
+        if s.kind() == "break_statement" && next.kind() == "break_statement" {
+            break;
+        }
+        let what = text(*s, src).split(['(', ';', ' ']).next().unwrap_or("").to_string();
+        let first_line = text(*next, src).lines().next().unwrap_or("");
+        out.push(Finding { range: next.start_byte()..next.start_byte() + first_line.len(), level: Level::Warning, code: "unreachable", args: vec![what] });
+        break;
+    }
+}
+
+// ---------------------------------------------------------------- privés inutilisés
+
+fn word_count(hay: &str, word: &str) -> usize {
+    let hb = hay.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let lower = hay.to_ascii_lowercase();
+    let w = word.to_ascii_lowercase();
+    lower
+        .match_indices(&w)
+        .filter(|(i, _)| {
+            let before = *i == 0 || !is_id(hb[i - 1]);
+            let after = i + w.len() >= hb.len() || !is_id(hb[i + w.len()]);
+            before && after
+        })
+        .count()
+}
+
+fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
+    let Some(body) = class.child_by_field_name("body") else { return };
+    let all = text(class, src);
+    // Appels et accès dynamiques : `$this->$m()`, `[$this, $m]`, `call_user_func`… on ne sait pas.
+    let dynamic_calls = all.contains("->$") || all.contains("->{") || all.contains("::$$") || all.contains("call_user_func") || all.contains("__call");
+    let dynamic_props = all.contains("->$") || all.contains("->{") || ["get_object_vars", "__get", "__set", "(array)", "serialize", "var_export", "json_encode", "property_exists", "Reflection", "__sleep", "__serialize", "foreach ($this"].iter().any(|w| all.contains(w));
+    let mut c = body.walk();
+    for m in body.named_children(&mut c) {
+        let mut cc = m.walk();
+        let private = m.named_children(&mut cc).any(|x| x.kind() == "visibility_modifier" && text(x, src) == "private");
+        if !private {
+            continue;
+        }
+        match m.kind() {
+            "method_declaration" if !dynamic_calls => {
+                let Some(name) = m.child_by_field_name("name") else { continue };
+                let n = text(name, src);
+                if n.starts_with("__") {
+                    continue;
+                }
+                if word_count(all, n) <= 1 {
+                    out.push(Finding { range: name.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("{n}()")] });
+                }
+            }
+            "property_declaration" if !dynamic_props => {
+                let mut ec = m.walk();
+                for el in m.named_children(&mut ec).filter(|e| e.kind() == "property_element") {
+                    let Some(v) = el.named_child(0).filter(|v| v.kind() == "variable_name") else { continue };
+                    let n = text(v, src).trim_start_matches('$');
+                    if word_count(all, n) <= 1 {
+                        out.push(Finding { range: v.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("${n}")] });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- == et chaînes numériques
+
+fn loose_numeric(n: Node, src: &[u8], out: &mut Vec<Finding>) {
+    let o = op(n, src);
+    if !matches!(o, "==" | "!=" | "<>") {
+        return;
+    }
+    let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+    for (lit, other) in [(l, r), (r, l)] {
+        if !matches!(lit.kind(), "string" | "encapsed_string") || matches!(other.kind(), "string" | "encapsed_string") {
+            continue;
+        }
+        let raw = text(lit, src);
+        let inner = raw.trim_matches(['\'', '"']);
+        let digits = inner.len() >= 2 && inner.bytes().all(|b| b.is_ascii_digit());
+        // '0123' == '123', '1e3' == '1000' : comparés comme des nombres.
+        let leading_zero = digits && inner.starts_with('0');
+        let exponent = {
+            let (a, b) = inner.split_once(['e', 'E']).unwrap_or(("", ""));
+            !a.is_empty() && !b.is_empty() && a.bytes().all(|x| x.is_ascii_digit()) && b.bytes().all(|x| x.is_ascii_digit())
+        };
+        if leading_zero || exponent {
+            out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "loose-numeric-string", args: vec![raw.to_string(), o.to_string()] });
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- données de la requête HTTP
+
+/// Fonctions qui rendent leur argument presque tel quel : la donnée reste dangereuse.
+const TRANSPARENT: &[&str] = &[
+    "trim", "ltrim", "rtrim", "strtolower", "strtoupper", "ucfirst", "lcfirst", "ucwords", "sprintf", "vsprintf", "implode", "join", "str_replace", "str_ireplace", "substr", "mb_substr", "urldecode",
+    "rawurldecode", "stripslashes", "base64_decode", "html_entity_decode", "strrev", "str_pad", "mb_strtolower", "mb_strtoupper", "nl2br", "strval", "preg_replace", "str_repeat",
+];
+
+const SOURCES: &[&str] = &["$_GET", "$_POST", "$_REQUEST", "$_COOKIE"];
+
+struct Taint<'s> {
+    src: &'s [u8],
+    vars: HashSet<String>,
+}
+
+impl Taint<'_> {
+    /// L'expression porte-t-elle une donnée de la requête non vérifiée ? Rend le nom de la source.
+    fn of(&self, n: Node) -> Option<String> {
+        let src = self.src;
+        match n.kind() {
+            "variable_name" => {
+                let v = text(n, src);
+                (SOURCES.contains(&v) || self.vars.contains(v)).then(|| v.to_string())
+            }
+            "subscript_expression" => {
+                let obj = n.named_child(0)?;
+                if text(obj, src) == "$_SERVER" {
+                    let k = n.named_child(1).map_or("", |k| text(k, src));
+                    let k = k.trim_matches(['\'', '"']);
+                    return (k.starts_with("HTTP_") || matches!(k, "REQUEST_URI" | "QUERY_STRING" | "PHP_SELF" | "PATH_INFO")).then(|| format!("$_SERVER['{k}']"));
+                }
+                self.of(obj)
+            }
+            "parenthesized_expression" => self.of(n.named_child(0)?),
+            "binary_expression" => {
+                let o = op(n, src);
+                if matches!(o, "." | "??") {
+                    self.of(n.child_by_field_name("left")?).or_else(|| self.of(n.child_by_field_name("right")?))
+                } else {
+                    None // calculs et comparaisons : un nombre ou un booléen
+                }
+            }
+            "conditional_expression" => n.child_by_field_name("body").and_then(|b| self.of(b)).or_else(|| self.of(n.child_by_field_name("alternative")?)),
+            "assignment_expression" => self.of(n.child_by_field_name("right")?),
+            "cast_expression" => {
+                let ty = n.child_by_field_name("type").map_or("", |t| text(t, src)).to_ascii_lowercase();
+                if ty.contains("string") { self.of(n.child_by_field_name("value")?) } else { None }
+            }
+            "encapsed_string" | "heredoc" | "heredoc_body" | "array_creation_expression" | "array_element_initializer" | "argument" | "arguments" | "sequence_expression" => {
+                let mut c = n.walk();
+                let kids: Vec<Node> = n.named_children(&mut c).collect();
+                kids.into_iter().find_map(|k| self.of(k))
+            }
+            "function_call_expression" => {
+                let f = n.child_by_field_name("function")?;
+                if TRANSPARENT.contains(&text(f, src).to_ascii_lowercase().as_str()) { self.of(n.child_by_field_name("arguments")?) } else { None }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Fonctions qui vérifient une donnée : passée par l'une d'elles, elle est considérée sûre.
+fn validates(n: Node, src: &[u8]) -> bool {
+    match n.kind() {
+        "function_call_expression" => n.child_by_field_name("function").is_some_and(|f| {
+            let f = text(f, src).to_ascii_lowercase();
+            f.starts_with("is_") || f.starts_with("ctype_") || matches!(f.as_str(), "preg_match" | "in_array" | "array_key_exists" | "filter_var" | "checkdate" | "strlen" | "mb_strlen" | "settype")
+        }),
+        "scoped_call_expression" => n.child_by_field_name("name").is_some_and(|m| text(m, src).to_ascii_lowercase().starts_with("is_")),
+        _ => false,
+    }
+}
+
+fn condition_of(n: Node) -> Option<Node> {
+    match n.kind() {
+        "if_statement" | "while_statement" | "else_if_clause" | "do_statement" | "switch_statement" | "match_expression" | "conditional_expression" => n.child_by_field_name("condition"),
+        _ => None,
+    }
+}
+
+fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
+    if n.kind() == "variable_name" {
+        out.push(text(n, src));
+    }
+    let mut c = n.walk();
+    for k in n.named_children(&mut c) {
+        vars_in(k, src, out);
+    }
+}
+
+fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
+    let mut t = Taint { src, vars: HashSet::new() };
+    // Rien à suivre dans une portée qui ne lit pas la requête.
+    if !nodes.iter().any(|n| n.kind() == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
+        return;
+    }
+    let mut reported: HashSet<usize> = HashSet::new();
+    let mut report = |out: &mut Vec<Finding>, node: Node, code: &'static str, what: String| {
+        if reported.insert(node.start_byte()) {
+            out.push(Finding { range: node.byte_range(), level: Level::Warning, code, args: vec![what] });
+        }
+    };
+    for &n in nodes {
+        // Une variable testée (if, preg_match, in_array, is_numeric…) est considérée vérifiée.
+        if let Some(c) = condition_of(n).or_else(|| validates(n, src).then_some(n)) {
+            let mut vs = Vec::new();
+            vars_in(c, src, &mut vs);
+            for v in vs {
+                t.vars.remove(v);
+            }
+            continue;
+        }
+        match n.kind() {
+            "assignment_expression" | "augmented_assignment_expression" => {
+                let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { continue };
+                if l.kind() != "variable_name" {
+                    continue;
+                }
+                let name = text(l, src).to_string();
+                let dirty = t.of(r).is_some();
+                if dirty {
+                    t.vars.insert(name);
+                } else if n.kind() == "assignment_expression" {
+                    t.vars.remove(&name);
+                }
+            }
+            "foreach_statement" => {
+                // foreach ($_POST as $k => $v)
+                let mut c = n.walk();
+                let kids: Vec<Node> = n.named_children(&mut c).collect();
+                if let Some(first) = kids.first()
+                    && t.of(*first).is_some()
+                {
+                    for k in kids.iter().skip(1).take(2) {
+                        let mut vs = Vec::new();
+                        if k.kind() != "compound_statement" {
+                            vars_in(*k, src, &mut vs);
+                        }
+                        t.vars.extend(vs.into_iter().map(String::from));
+                    }
+                }
+            }
+            "scoped_call_expression" if is_db_call(n, src, &["query", "row", "rows", "val", "vals", "ival", "ivals", "dict", "real_query", "query_in"]) => {
+                if let Some(a) = first_arg(n)
+                    && let Some(s) = t.of(a)
+                {
+                    report(out, a, "sql-injection", s);
+                }
+            }
+            "member_call_expression" if n.child_by_field_name("name").is_some_and(|m| matches!(text(m, src).to_ascii_lowercase().as_str(), "query" | "real_query" | "multi_query" | "exec")) => {
+                if let Some(a) = first_arg(n)
+                    && let Some(s) = t.of(a)
+                {
+                    report(out, a, "sql-injection", s);
+                }
+            }
+            "echo_statement" | "print_intrinsic" => {
+                let mut c = n.walk();
+                let kids: Vec<Node> = n.named_children(&mut c).collect();
+                for k in kids {
+                    if let Some(s) = t.of(k) {
+                        report(out, k, "xss", s);
+                    }
+                }
+            }
+            "shell_command_expression" => {
+                if let Some(s) = t.of_shell(n) {
+                    report(out, n, "command-injection", s);
+                }
+            }
+            "include_expression" | "include_once_expression" | "require_expression" | "require_once_expression" => {
+                if let Some(a) = n.named_child(0)
+                    && let Some(s) = t.of(a)
+                {
+                    report(out, a, "path-injection", s);
+                }
+            }
+            "function_call_expression" => {
+                let Some(f) = n.child_by_field_name("function") else { continue };
+                let f = text(f, src).to_ascii_lowercase();
+                let code = match f.as_str() {
+                    "exec" | "system" | "passthru" | "shell_exec" | "popen" | "proc_open" | "pcntl_exec" => "command-injection",
+                    "file_get_contents" | "readfile" | "fopen" | "unlink" | "file" | "file_put_contents" | "copy" | "rename" | "mkdir" | "rmdir" | "opendir" | "scandir" => "path-injection",
+                    "mysqli_query" => "sql-injection",
+                    "eval" => "code-injection",
+                    _ => continue,
+                };
+                let Some(args) = n.child_by_field_name("arguments") else { continue };
+                let mut c = args.walk();
+                let list: Vec<Node> = args.named_children(&mut c).filter(|a| a.kind() == "argument").collect();
+                let target = if f == "mysqli_query" { list.get(1) } else { list.first() };
+                if let Some(a) = target
+                    && let Some(s) = t.of(*a)
+                {
+                    report(out, *a, code, s);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Taint<'_> {
+    fn of_shell(&self, n: Node) -> Option<String> {
+        let mut c = n.walk();
+        let kids: Vec<Node> = n.named_children(&mut c).collect();
+        kids.into_iter().find_map(|k| self.of(k))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::phpcheck::tests::run;
+
+    fn hits(code: &str, which: &str) -> Vec<String> {
+        run(code).into_iter().filter(|(c, _)| *c == which).map(|(_, t)| t).collect()
+    }
+
+    #[test]
+    fn db_row_used_without_check() {
+        let src = "<?php
+function a($id) { $r = db::row(\"SELECT * FROM t WHERE id=$id\"); return $r['name']; }
+function b($id) { $r = db::row('x'); if (!$r) return ''; return $r['name']; }
+function c() { $r = db::row('SELECT COUNT(*) n FROM t'); return $r['n']; }
+function d() { $r = db::row('x'); return $r['n'] ?? 0; }
+function e() { $r = db::row('x'); $r['y'] = 1; return isset($r['n']); }
+function f() { if ($r = db::row('x')) { echo $r['a']; } }
+function g() { $sql = 'SELECT MAX(id) m FROM t'; $r = db::row($sql); return $r['m']; }
+function h() { $r = db::row('x'); $f = function () use ($r) { return $r['a']; }; echo $r['b']; }
+";
+        assert_eq!(hits(src, "unchecked-db-row"), vec!["$r['name']"]);
+    }
+
+    #[test]
+    fn unreachable_statements() {
+        let src = "<?php
+function a() { return 1; echo 'x'; }
+function b($v) { switch ($v) { case 1: return 'a'; break; case 2: throw new E(); } }
+function c() { if (1) { exit; } foo(); return 2; function inner() {} }
+function d() { die('x'); $y = 1; $z = 2; }
+function e() { foreach ([] as $x) { continue; break; } }
+";
+        assert_eq!(hits(src, "unreachable"), vec!["echo 'x';", "$y = 1;", "break;"]);
+    }
+
+    #[test]
+    fn unused_private_members() {
+        let src = "<?php
+class A {
+    private $used = 1; private $unused = 2; private static $st = 0;
+    private function helper() { return $this->used + self::$st; }
+    private function dead() {}
+    private function cb() {}
+    private function __construct() {}
+    public function run() { return array_map([$this, 'cb'], [$this->helper()]); }
+}
+class B { private function x() {} public function y() { $m = 'x'; return $this->$m(); } }
+";
+        assert_eq!(hits(src, "unused-private"), vec!["$unused", "dead"]);
+    }
+
+    #[test]
+    fn loose_comparison_with_numeric_strings() {
+        let src = "<?php
+if ($code == '0123') {} if ($a != \"1e3\") {} if ($a === '0123') {} if ($a == '123') {} if ('01' == '1') {} if ($a == '0') {}
+";
+        assert_eq!(hits(src, "loose-numeric-string").len(), 2);
+    }
+
+    #[test]
+    fn request_data_reaching_sinks() {
+        let src = "<?php
+$id = $_GET['id'] ?? '';
+db::query(\"DELETE FROM t WHERE id=$id\");
+$n = (int)$_GET['n'];
+db::query(\"DELETE FROM t WHERE id=$n\");
+$name = $_POST['name'];
+echo 'Bonjour ' . $name;
+echo htmlspecialchars($_POST['x']);
+$ok = $_GET['k'];
+if (!preg_match('/^\\w+$/', $ok)) die();
+include \"pages/$ok.php\";
+$f = $_GET['f'];
+readfile('/data/' . $f);
+system('ls ' . escapeshellarg($_GET['d']));
+shell_exec('ls ' . $_GET['d']);
+$e = db::esc($_GET['e']);
+db::row(\"SELECT * FROM t WHERE e='$e'\");
+function inner() { echo $_GET['q']; }
+";
+        let r: Vec<String> = crate::phpcheck::tests::run(src).into_iter().filter(|(c, _)| c.contains("injection") || *c == "xss").map(|(c, t)| format!("{c}:{t}")).collect();
+        assert_eq!(r, vec![
+            "sql-injection:\"DELETE FROM t WHERE id=$id\"",
+            "xss:'Bonjour ' . $name",
+            "path-injection:'/data/' . $f",
+            "command-injection:'ls ' . $_GET['d']",
+            "xss:$_GET['q']",
+        ]);
+    }
+}

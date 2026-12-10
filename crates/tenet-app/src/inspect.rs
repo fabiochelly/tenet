@@ -68,6 +68,15 @@ pub fn message(f: &Finding) -> String {
         "duplicate-case" => tr!("case {} en double : jamais atteint", a(0)),
         "self-compare" => tr!("Expression comparée à elle-même : `{}`", a(0)),
         "optional-before-required" => tr!("Paramètre `{}` optionnel avant un obligatoire : sa valeur par défaut ne sert jamais", a(0)),
+        "unchecked-db-row" => tr!("`{}` vaut false quand db::row() ne trouve aucune ligne : `{}` est lu sans vérification (ajoutez `if (!{}) …` avant)", a(0), a(1), a(0)),
+        "unreachable" => tr!("Code jamais exécuté : il suit un `{}`", a(0)),
+        "unused-private" => tr!("`{}` est privée et la classe ne s'en sert jamais : à supprimer ?", a(0)),
+        "loose-numeric-string" => tr!("`{}` compare {} comme un nombre ('0123' == '123', '1e3' == '1000') : utilisez `===`", a(1), a(0)),
+        "sql-injection" => tr!("Injection SQL possible : `{}` vient de la requête HTTP et entre dans le SQL sans db::esc() ni (int)", a(0)),
+        "xss" => tr!("Faille XSS : `{}` vient de la requête HTTP et est affiché sans htmlspecialchars()", a(0)),
+        "command-injection" => tr!("Injection de commande : `{}` vient de la requête HTTP ; passez-le par escapeshellarg()", a(0)),
+        "path-injection" => tr!("Chemin de fichier venu de la requête HTTP (`{}`) : « ../ » permet d'en sortir ; basename() ou une liste de valeurs permises", a(0)),
+        "code-injection" => tr!("eval() d'une donnée de la requête HTTP (`{}`)", a(0)),
         other => other.to_string(),
     };
     format!("{m} [{}]", f.code)
