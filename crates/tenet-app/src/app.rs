@@ -1708,6 +1708,10 @@ impl App {
                 if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
                     run.push(Cmd::NavForward);
                 }
+                // L'ancien raccourci des réglages (F1 désormais) reste valable.
+                if i.consume_key(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::S) {
+                    run.push(Cmd::Settings);
+                }
             }
         });
         // F3 / Maj-F3 : occurrence suivante / précédente de la recherche.
