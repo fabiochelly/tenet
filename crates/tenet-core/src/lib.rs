@@ -36,7 +36,7 @@ pub mod wrap;
 
 pub use document::Document;
 pub use language::Language;
-pub use ropey::Rope;
+pub use ropey::{Rope, RopeSlice};
 pub use tree_sitter;
 pub use selection::Selection;
 pub use syntax::Highlight;

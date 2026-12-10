@@ -47,6 +47,8 @@ struct EditorTab {
     lint_due: Option<Instant>,
     /// Signatures du fichier (pour l'aide aux paramètres), par version.
     sigs: (u64, std::sync::Arc<Vec<tenet_core::signature::Signature>>),
+    /// Heure du dernier calcul de `sigs` (les indications le limitent pendant la frappe).
+    sigs_at: Instant,
     /// (version, curseur) de la dernière recherche d'appel.
     param_key: (u64, usize),
     /// IA : dernière version vue, demande programmée (échéance, version, curseur), demande
@@ -70,6 +72,9 @@ struct EditorTab {
     disk: Option<(std::time::SystemTime, u64)>,
     /// Navigation : marques d'héritage de la gouttière, compteurs d'usages.
     nav: nav::TabNav,
+    /// Commentaires `@noinspection` du texte, pour la version notée : recalculés seulement quand
+    /// le texte change (chaque résultat d'analyseur les relisait).
+    scopes: (u64, Option<Arc<crate::suppress::Scopes>>),
 }
 
 type GitBase = Arc<Mutex<Option<Option<Arc<Vec<String>>>>>>;
@@ -164,7 +169,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default() }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
     }
 }
 
@@ -820,6 +825,9 @@ pub struct App {
     tool_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
     /// Les mêmes, avant le retrait des inspections désactivées (réglage, `@noinspection`).
     raw_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
+    /// Commentaires `@noinspection` des fichiers non ouverts, par (date, taille) : un balayage
+    /// du projet (inspections, Mago) ne relit pas chaque fichier sur le fil de l'interface.
+    disk_scopes: HashMap<PathBuf, ((std::time::SystemTime, u64), Arc<crate::suppress::Scopes>)>,
     tool_errors: BTreeMap<&'static str, String>,
     /// Durée de la dernière analyse de chaque outil, en ms.
     tool_ms: BTreeMap<&'static str, u64>,
@@ -953,6 +961,7 @@ impl App {
             hover_pending: false,
             tool_diags: HashMap::new(),
             raw_diags: HashMap::new(),
+            disk_scopes: HashMap::new(),
             tool_errors: BTreeMap::new(),
             tool_ms: BTreeMap::new(),
             dialog: None,
@@ -1829,8 +1838,22 @@ impl App {
         let v = t.doc.version();
         if t.sigs.0 != v {
             t.sigs = (v, std::sync::Arc::new(t.doc.signatures()));
+            t.sigs_at = Instant::now();
         }
         t.sigs.1.clone()
+    }
+
+    /// Les signatures pour les indications de paramètres, à chaque image : pendant la frappe,
+    /// recalculées au plus toutes les 300 ms (un parcours de tout le fichier à chaque lettre
+    /// sinon), et à jour 300 ms après la dernière.
+    fn tab_sigs_relaxed(t: &mut EditorTab, ctx: &egui::Context) -> std::sync::Arc<Vec<tenet_core::signature::Signature>> {
+        const EVERY: Duration = Duration::from_millis(300);
+        let age = t.sigs_at.elapsed();
+        if t.sigs.0 != t.doc.version() && t.sigs.0 != u64::MAX && age < EVERY {
+            ctx.request_repaint_after(EVERY - age);
+            return t.sigs.1.clone();
+        }
+        Self::tab_sigs(t)
     }
 
     fn rel_path(root: &Path, t: &EditorTab) -> String {
@@ -2966,7 +2989,6 @@ impl App {
         }
         let names = self.indexer.current().map(|i| i.names.clone());
         let now = Instant::now();
-        let (root, settings) = (self.root.clone(), self.settings.clone());
         let mut lint = Vec::new();
         let mut live_settings = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -3019,13 +3041,16 @@ impl App {
         if let Some(text) = live_settings {
             self.apply_settings_text(ctx, &text);
         }
+        // Copiés seulement quand une analyse part (pas à chaque image).
+        let (root, settings) = if lint.is_empty() { (PathBuf::new(), None) } else { (self.root.clone(), Some(self.settings.clone())) };
         for (p, lang, text) in lint {
+            let Some(settings) = settings.as_ref() else { break };
             if lang == Language::Php {
                 self.magod.text(&p, &text);
             }
             // Un commentaire @noinspection ajouté ou retiré.
             self.refilter(&p, None);
-            self.linter.request(ctx, &root, &p, lang, &text, Trigger::Edit, &settings);
+            self.linter.request(ctx, &root, &p, lang, &text, Trigger::Edit, settings);
         }
     }
 
@@ -4153,16 +4178,38 @@ impl App {
         let sources: Vec<&'static str> = raw.keys().copied().filter(|s| only.is_none_or(|o| o == *s)).collect();
         let any = sources.iter().any(|s| raw.get(s).is_some_and(|l| !l.is_empty()));
         // Le texte : celui de l'onglet ouvert, sinon le disque (seulement s'il y a des résultats).
-        let open = self.tabs.iter().find_map(|t| match t {
-            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some((e.doc.rope.to_string(), e.doc.language)),
+        let open = self.tabs.iter_mut().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => {
+                let v = e.doc.version();
+                if e.scopes.0 != v || e.scopes.1.is_none() {
+                    let t = std::time::Instant::now();
+                    e.scopes = (v, Some(Arc::new(crate::suppress::scopes(&e.doc.rope.to_string(), e.doc.language))));
+                    if crate::prof::enabled() {
+                        crate::prof::log(&format!("noinspection : {} en {:.2} ms", path.display(), t.elapsed().as_secs_f64() * 1000.0));
+                    }
+                }
+                e.scopes.1.clone()
+            }
             _ => None,
         });
-        let (text, lang) = match open {
-            Some((t, l)) => (Some(t), l),
-            None => ((any).then(|| std::fs::read_to_string(path).ok()).flatten(), Language::from_path(path)),
-        };
         // Les commentaires du texte, une fois pour tous les analyseurs.
-        let scopes = text.as_deref().map(|t| crate::suppress::scopes(t, lang)).unwrap_or_default();
+        let scopes: Arc<crate::suppress::Scopes> = match open {
+            Some(sc) => sc,
+            None if !any => Default::default(),
+            None => {
+                let stamp = std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+                match (stamp, self.disk_scopes.get(path)) {
+                    (Some(st), Some((k, sc))) if *k == st => sc.clone(),
+                    _ => {
+                        let sc = Arc::new(std::fs::read_to_string(path).map(|t| crate::suppress::scopes(&t, Language::from_path(path))).unwrap_or_default());
+                        if let Some(st) = stamp {
+                            self.disk_scopes.insert(path.to_path_buf(), (st, sc.clone()));
+                        }
+                        sc
+                    }
+                }
+            }
+        };
         for source in sources {
             let list = self.raw_diags.get(path).and_then(|m| m.get(source)).cloned().unwrap_or_default();
             let kept = crate::suppress::filter_with(&scopes, list, &self.settings.disabled_inspections);
@@ -4268,7 +4315,11 @@ impl App {
             Some(Tab::Editor(t)) if t.doc.language == Language::Php => t.doc.path.as_deref().map(|p| (p, t.doc.version(), &t.doc)),
             _ => None,
         };
+        let t0 = Instant::now();
         let updates = self.inspector.poll(ctx, &self.root, index, active);
+        let t1 = Instant::now();
+        let (n, nd) = (updates.len(), updates.iter().map(|u| u.1.len()).sum::<usize>());
+        let _guard = crate::prof::enabled().then(|| DropLog(format!("inspections : poll {:.1} ms, {n} fichiers, {nd} constats", (t1 - t0).as_secs_f64() * 1000.0), t1));
         for (path, diags, sweep) in updates {
             // Un fichier ouvert et modifié garde le résultat de son texte en cours.
             let open_dirty = self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(&path) && e.doc.is_dirty()));
@@ -5172,8 +5223,16 @@ impl App {
             let expanded = is_dir && self.tree.expanded.contains(&path);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             self.tree_order.push(path.clone());
+            // Hors de la vue : ni dessin, ni bulle, ni menu (une ligne cachée ne se clique pas) ;
+            // restent l'ordre des lignes (clavier) et les dossiers dépliés dessous.
+            if !ui.is_rect_visible(rect) {
+                if expanded {
+                    self.tree_rows(ui, &path, depth + 1, active, open);
+                }
+                continue;
+            }
             let selected = self.tree_sel.contains(&path);
-            if ui.is_rect_visible(rect) {
+            {
                 let painter = ui.painter();
                 let is_active = active == Some(path.as_path());
                 let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
@@ -6738,25 +6797,34 @@ impl App {
                     return;
                 };
                 if cache.0 != *query {
+                    let started = crate::prof::enabled().then(Instant::now);
                     let q = query.trim().to_string();
                     let recent_rel: Vec<&Path> = recent_files.iter().take(20).filter_map(|p| p.strip_prefix(&root).ok()).collect();
                     let mut scored: Vec<(i64, usize)> = if q.is_empty() {
                         Vec::new()
                     } else {
+                        // Le score d'abord : il écarte presque tous les symboles avant les
+                        // comparaisons de chemins (dossiers exclus, fichiers récents).
                         index
                             .symbols
                             .iter()
                             .enumerate()
-                            .filter(|(_, s)| !excluded_rel.iter().any(|d| s.path.starts_with(d)))
                             .filter_map(|(i, s)| {
+                                let sc = search::symbol_score(&s.name, &q)?;
+                                if excluded_rel.iter().any(|d| s.path.starts_with(d)) {
+                                    return None;
+                                }
                                 // Les fichiers ouverts récemment d'abord, à pertinence voisine.
                                 let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
-                                search::symbol_score(&s.name, &q).map(|sc| (sc + recent, i))
+                                Some((sc + recent, i))
                             })
                             .collect()
                     };
                     scored.sort_by(|a, b| b.0.cmp(&a.0));
                     *cache = (query.clone(), scored.into_iter().take(200).map(|(_, i)| i).collect());
+                    if let Some(t) = started {
+                        crate::prof::log(&format!("Ctrl-N « {q} » : {} symboles, {:.2} ms", index.symbols.len(), t.elapsed().as_secs_f64() * 1000.0));
+                    }
                 }
                 let rows: Vec<PickRow> = cache
                     .1
@@ -7344,6 +7412,15 @@ fn read_git_branch(root: &Path) -> Option<String> {
     }
 }
 
+struct DropLog(String, Instant);
+impl Drop for DropLog {
+    fn drop(&mut self) {
+        if self.1.elapsed() > Duration::from_millis(2) {
+            crate::prof::log(&format!("{} ; put_diags {:.1} ms", self.0, self.1.elapsed().as_secs_f64() * 1000.0));
+        }
+    }
+}
+
 /// Un dossier, ~ pour le dossier personnel.
 fn short_home(p: &Path) -> String {
     match crate::platform::home() {
@@ -7644,13 +7721,15 @@ impl eframe::App for App {
                     self.http_action(&ctx, action);
                 }
             }
+            crate::prof::mark(&mut prof, "fil d'Ariane+barres");
             let matches = if self.find.open { self.find.cache.as_ref().map(|c| c.2.clone()) } else { None };
             // Noms des paramètres pour les indications : mêmes sources que l'aide aux paramètres,
             // et rien quand plusieurs signatures possibles ne s'accordent pas.
             let names_ctx = match self.tabs.get_mut(self.active) {
-                Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs(t), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
+                Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs_relaxed(t, &ctx), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
                 _ => None,
             };
+            crate::prof::mark(&mut prof, "signatures");
             let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
@@ -7669,6 +7748,7 @@ impl eframe::App for App {
                 let same = |e: &crate::docpop::Entry| e.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$')).eq(names.iter().map(String::as_str));
                 (!names.is_empty() && it.all(same)).then_some(names)
             };
+            crate::prof::mark(&mut prof, "contexte des indications");
             let (bookmark_lines, blame_lines) = match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
                     let marks = Self::bookmark_lines(&mut self.bookmarks, &mut self.numbered, t);
@@ -7685,8 +7765,21 @@ impl eframe::App for App {
                             // Recalcul à chaque modification, espacé sur les gros fichiers.
                             let big = t.doc.len_lines() > 4000;
                             if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
-                                let lines: Vec<String> = t.doc.rope.lines().map(|l| l.to_string().trim_end_matches('\n').to_string()).collect();
-                                t.git_changes = (t.doc.version(), tenet_core::diff::line_changes(&base, &lines), Some(Instant::now()));
+                                // Les lignes empruntées au texte (une copie seulement pour celles à cheval
+                                // sur deux morceaux de la corde).
+                                let changes = crate::prof::time("gouttière git : différences", || {
+                                    let lines: Vec<std::borrow::Cow<str>> = t
+                                        .doc
+                                        .rope
+                                        .lines()
+                                        .map(|l| match l.as_str() {
+                                            Some(s) => std::borrow::Cow::Borrowed(s.trim_end_matches('\n')),
+                                            None => std::borrow::Cow::Owned(l.to_string().trim_end_matches('\n').to_string()),
+                                        })
+                                        .collect();
+                                    tenet_core::diff::line_changes(&base, &lines)
+                                });
+                                t.git_changes = (t.doc.version(), changes, Some(Instant::now()));
                             } else {
                                 ctx.request_repaint_after(Duration::from_millis(260));
                             }
@@ -7727,6 +7820,7 @@ impl eframe::App for App {
                 }
                 _ => ((Vec::new(), Vec::new()), None),
             };
+            crate::prof::mark(&mut prof, "gouttière git+blame");
             let git_changes: Vec<tenet_core::diff::LineChange> = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => t.git_changes.1.clone(),
                 _ => Vec::new(),
@@ -7734,6 +7828,7 @@ impl eframe::App for App {
             let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open;
             self.update_inherit();
             self.track_edits();
+            crate::prof::mark(&mut prof, "héritage+suivi");
             let inherit_marks = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => t.nav.inherit.2.clone(),
                 _ => Default::default(),
@@ -7948,7 +8043,9 @@ impl eframe::App for App {
         self.poll_lsp(&ctx);
         crate::prof::mark(&mut prof, "lsp");
         self.poll_sql(&ctx);
+        crate::prof::mark(&mut prof, "sql");
         self.poll_inspect(&ctx);
+        crate::prof::mark(&mut prof, "inspections");
         // git status régulier (toutes les 5 s) : explorateur à jour, et si HEAD a changé
         // (commit, checkout), les marques de la gouttière repartent de la nouvelle version.
         if self.git_checked.elapsed() > Duration::from_secs(5) {
@@ -8197,7 +8294,9 @@ impl eframe::App for App {
             // fenêtre : sans lui, aucun widget n'a le clavier (`Response::has_focus`).
             raw.focused = true;
             let i = STEP.load(Ordering::Relaxed);
-            if i < steps.len() && time > 2.0 + 0.7 * i as f64 {
+            // TENET_TEST_STEP_MS : l'écart entre deux étapes (700 ms par défaut).
+            let step = std::env::var("TENET_TEST_STEP_MS").ok().and_then(|v| v.parse::<f64>().ok()).map_or(0.7, |ms| ms / 1000.0);
+            if i < steps.len() && time > 2.0 + step * i as f64 {
                 STEP.store(i + 1, Ordering::Relaxed);
                 // w:dx,dy : molette (crans) ; z:dx,dy : la même avec Ctrl ; s:dx,dy : avec Maj.
                 if let Some((k @ ('w' | 'z' | 's'), d)) = parse(steps[i]).filter(|(k, _)| matches!(k, 'w' | 'z' | 's')) {

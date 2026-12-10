@@ -370,6 +370,9 @@ pub struct EditorView {
     fold_marks: (u64, HashMap<usize, bool>),
     /// Lignes visibles où commence un `return` : (version, première, dernière ligne, lignes).
     return_marks: (u64, usize, usize, HashSet<usize>),
+    /// Bloc du curseur (guide mis en évidence) : (version, ligne, résultat), recalculé quand l'un
+    /// des deux change.
+    block: (u64, usize, Option<(usize, usize, usize)>),
     /// Déclarations (classes, fonctions, méthodes) : ligne → (nom, colonne du nom).
     decls: (u64, HashMap<usize, (String, usize)>),
     /// Clic sur un compteur d'usages : la position du nom, pour rechercher ses usages.
@@ -523,6 +526,7 @@ impl Default for EditorView {
             separators: (u64::MAX, HashSet::new()),
             fold_marks: (u64::MAX, HashMap::new()),
             return_marks: (u64::MAX, 0, 0, HashSet::new()),
+            block: (u64::MAX, 0, None),
             decls: (u64::MAX, HashMap::new()),
             usages_click: None,
             inherit_click: None,
@@ -1201,6 +1205,7 @@ impl EditorView {
 
     pub fn show(&mut self, ui: &mut Ui, doc: &mut Document, m: &Metrics, opts: &ViewOptions) {
         let started = Instant::now();
+        let mut sp = crate::prof::Frame::new();
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
@@ -1268,6 +1273,7 @@ impl EditorView {
                 self.param_dismissed = p.arg.map(|_| p.anchor);
             }
         }
+        crate::prof::mark(&mut sp, "bulles");
         // ---- survol : la documentation du nom sous la souris, après un court arrêt.
         let pointer = hover_p.filter(|p| text_rect.contains(*p));
         let over_doc = ui.ctx().pointer_hover_pos().is_some_and(|p| self.doc_rect.expand(6.0).contains(p));
@@ -1312,6 +1318,7 @@ impl EditorView {
             ui.ctx().set_cursor_icon(if ui.input(|i| i.modifiers.command) { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
         }
 
+        crate::prof::mark(&mut sp, "survol");
         // ---- molette : lignes (molette) animées, points (pavé tactile) directs, Ctrl = zoom
         if ui.rect_contains_pointer(full) {
             let events = ui.input(|i| i.events.clone());
@@ -1366,6 +1373,7 @@ impl EditorView {
             }
         }
 
+        crate::prof::mark(&mut sp, "molette");
         // ---- souris dans le texte et la marge
         let (pressed, modifiers, pointer) = ui.input(|i| (i.pointer.primary_pressed() && !opts.blocked, i.modifiers, i.pointer.interact_pos()));
         let mut gutter_click = false;
@@ -1525,6 +1533,7 @@ impl EditorView {
             ui.memory_mut(|mem| mem.request_focus(id));
         }
 
+        crate::prof::mark(&mut sp, "souris");
         // ---- clavier
         let focused = ui.memory(|mem| mem.has_focus(id));
         self.had_focus = focused;
@@ -1601,6 +1610,7 @@ impl EditorView {
             self.ghost = None;
         }
 
+        crate::prof::mark(&mut sp, "clavier");
         // ---- défilement : curseur principal visible, bornes, animation
         let rows = doc.visible_vrows();
         let content_h = rows as f32 * m.line_h;
@@ -1661,6 +1671,7 @@ impl EditorView {
         self.scroll.y = self.scroll.y.clamp(0.0, max_y);
         self.scroll.x = self.scroll.x.clamp(0.0, max_x);
 
+        crate::prof::mark(&mut sp, "défilement");
         // ---- lignes visibles
         let painter = ui.painter_at(full);
         painter.rect_filled(full, CornerRadius::ZERO, theme::EDITOR_BG);
@@ -1681,13 +1692,16 @@ impl EditorView {
             }
         }
         self.ensure_highlights(doc, &lines);
+        crate::prof::mark(&mut sp, "coloration");
         // Marques sémantiques (variables inutilisées…) : voir update_marks.
         if opts.semantic_marks && self.marks.0 != doc.version() {
             self.update_marks(ui.ctx(), doc);
+            crate::prof::mark(&mut sp, "marques");
         }
         if opts.separators && self.separators.0 != doc.version() {
             self.separators = (doc.version(), doc.separator_lines().into_iter().collect());
         }
+        crate::prof::mark(&mut sp, "séparateurs");
         if self.fold_marks.0 != doc.version() {
             self.fold_marks = (doc.version(), HashMap::new());
         }
@@ -1704,6 +1718,7 @@ impl EditorView {
             }
             self.decls = (doc.version(), map);
         }
+        crate::prof::mark(&mut sp, "déclarations");
         for &l in &lines {
             if !self.fold_marks.1.contains_key(&l) {
                 let foldable = doc.fold_range(l).is_some();
@@ -1715,8 +1730,10 @@ impl EditorView {
         {
             self.return_marks = (doc.version(), first, last, return_lines(doc, first, last));
         }
+        crate::prof::mark(&mut sp, "replis+retours");
         let cursor_lines: HashSet<usize> = doc.sels.iter().map(|s| doc.line_of(s.head)).collect();
         let member = if opts.current_member { doc.member_at(doc.line_of(doc.primary().head)) } else { None };
+        crate::prof::mark(&mut sp, "méthode courante");
         let text_painter = ui.painter_at(text_rect);
         let pad = m.char_w * 0.5;
         let gutter_hovered = hover_p.is_some_and(|p| gutter.contains(p));
@@ -1737,6 +1754,7 @@ impl EditorView {
             }
             out
         };
+        crate::prof::mark(&mut sp, "guides");
         // Couple touché par le curseur : ses deux délimiteurs s'allument, et le guide du bloc
         // qu'ils encadrent aussi ; sinon, le guide du bloc qui contient le curseur.
         let pair = if doc.primary().is_empty() { doc.matching_pair(doc.primary().head) } else { None };
@@ -1745,8 +1763,15 @@ impl EditorView {
                 let open_line = doc.line_of(a);
                 indent_of(&doc.line_text(open_line)).map(|v| (v / tab, open_line, doc.line_of(b)))
             }
-            _ => active_block(doc, doc.line_of(doc.primary().head)),
+            _ => {
+                let line = doc.line_of(doc.primary().head);
+                if (self.block.0, self.block.1) != (doc.version(), line) {
+                    self.block = (doc.version(), line, active_block(doc, line));
+                }
+                self.block.2
+            }
         };
+        crate::prof::mark(&mut sp, "bloc du curseur");
         let ghost = self.ghost_parts(doc);
         let guide_x = |level: usize| text_rect.left() + pad - self.scroll.x + (level * tab) as f32 * m.char_w;
         let hover_pos = hover_p.filter(|p| text_rect.contains(*p));
@@ -1781,6 +1806,7 @@ impl EditorView {
             }
         }
 
+        crate::prof::mark(&mut sp, "lignes: préparation");
         // ---- marques sémantiques, indications, occurrences (calculées une fois par image)
         let marks = if opts.semantic_marks { Some(self.marks.1.clone()) } else { None };
         match (opts.param_names, lines.first(), lines.last()) {
@@ -2547,6 +2573,7 @@ impl EditorView {
             }
         }
 
+        crate::prof::mark(&mut sp, "lignes: dessin");
         // ---- bulles d'aide (paramètres au-dessus de l'appel, documentation sous le nom)
         let char_pos = |pos: usize| {
             let (row, scol) = screen_of(doc, pos);
@@ -2580,6 +2607,7 @@ impl EditorView {
             self.doc_rect = crate::docpop::draw(ui, dp, at, above, &m.font, bounds);
         }
 
+        crate::prof::mark(&mut sp, "bulles d'aide");
         // ---- barres de défilement
         self.vertical_scrollbar(ui, doc, full, rect, m, opts, max_y, content_h);
         if hbar {
@@ -2589,6 +2617,10 @@ impl EditorView {
             ui.ctx().request_repaint();
         }
         self.frame_us = started.elapsed().as_micros() as u64;
+        crate::prof::mark(&mut sp, "barres");
+        if let Some(p) = sp {
+            p.finish("  éditeur");
+        }
     }
 
     /// Barre verticale à la csvfab : glisser le pouce défile sans délai, un clic dans la bande y
@@ -3391,6 +3423,42 @@ fn indent_of(text: &str) -> Option<usize> {
 fn active_block(doc: &Document, line: usize) -> Option<(usize, usize, usize)> {
     let tab = tenet_core::document::TAB;
     const SCAN: usize = 3000;
+    let n = doc.len_lines();
+    if line >= n {
+        return None;
+    }
+    // Les lignes se lisent à la suite dans la corde (sans rechercher chacune) : au niveau 0,
+    // aucune ligne moins indentée n'existe et les 3000 lignes d'avant étaient parcourues à
+    // chaque image.
+    let mut fwd = doc.rope.lines_at(line);
+    let here = (line..(line + 50).min(n)).find_map(|_| fwd.next().and_then(slice_indent))?;
+    let mut back = doc.rope.lines_at(line);
+    let (start, open) = (line.saturating_sub(SCAN)..line).rev().map_while(|l| back.prev().map(|s| (l, slice_indent(s)))).find_map(|(l, v)| v.filter(|&v| v < here).map(|v| (l, v)))?;
+    let level = open / tab;
+    let mut fwd = doc.rope.lines_at(line + 1);
+    let end = (line + 1..(line + SCAN).min(n)).find(|_| fwd.next().and_then(slice_indent).is_some_and(|v| v <= open)).unwrap_or(n);
+    Some((level, start, end))
+}
+
+/// [`indent_of`] d'une ligne de la corde, sans la copier.
+fn slice_indent(line: tenet_core::RopeSlice) -> Option<usize> {
+    let mut v = 0;
+    for c in line.chars() {
+        match c {
+            ' ' => v += 1,
+            '\t' => v += tenet_core::document::TAB - v % tenet_core::document::TAB,
+            '\n' | '\r' => return None,
+            _ => return Some(v),
+        }
+    }
+    None
+}
+
+/// L'ancienne version, ligne par ligne (référence des tests).
+#[cfg(test)]
+fn active_block_slow(doc: &Document, line: usize) -> Option<(usize, usize, usize)> {
+    let tab = tenet_core::document::TAB;
+    const SCAN: usize = 3000;
     let indent = |l: usize| indent_of(&doc.line_text(l));
     let here = (line..(line + 50).min(doc.len_lines())).find_map(indent)?;
     let start = (line.saturating_sub(SCAN)..line).rev().find(|&l| indent(l).is_some_and(|v| v < here))?;
@@ -3398,6 +3466,25 @@ fn active_block(doc: &Document, line: usize) -> Option<(usize, usize, usize)> {
     let level = open / tab;
     let end = (line + 1..(line + SCAN).min(doc.len_lines())).find(|&l| indent(l).is_some_and(|v| v <= open)).unwrap_or(doc.len_lines());
     Some((level, start, end))
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    #[test]
+    fn active_block_same_as_line_by_line() {
+        let text = "<?php\nclass A {\n    function f() {\n        if (x) {\n\t\t\ty();\n\n        }\n    }\n\n    function g() { }\n}\n\nf();\n   \n";
+        let doc = Document::new(text, tenet_core::Language::Php);
+        for line in 0..doc.len_lines() + 2 {
+            assert_eq!(active_block(&doc, line), active_block_slow(&doc, line), "ligne {line}");
+        }
+        let big: String = (0..5000).map(|i| if i % 7 == 0 { "x\n".to_string() } else { format!("{}y\n", " ".repeat(i % 13)) }).collect();
+        let doc = Document::new(&big, tenet_core::Language::Php);
+        for line in (0..doc.len_lines()).step_by(97) {
+            assert_eq!(active_block(&doc, line), active_block_slow(&doc, line), "ligne {line}");
+        }
+    }
 }
 
 #[cfg(test)]

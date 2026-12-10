@@ -30,6 +30,8 @@ pub fn enabled() -> bool {
 /// Les étapes d'une image.
 pub struct Frame {
     start: Instant,
+    /// Temps de processeur du fil au début (une machine chargée allonge l'heure, pas lui).
+    cpu: f64,
     last: Instant,
     steps: Vec<(&'static str, u64)>,
 }
@@ -38,7 +40,7 @@ impl Frame {
     pub fn new() -> Option<Self> {
         enabled().then(|| {
             let now = Instant::now();
-            Self { start: now, last: now, steps: Vec::new() }
+            Self { start: now, cpu: thread_cpu_ms(), last: now, steps: Vec::new() }
         })
     }
 
@@ -53,7 +55,7 @@ impl Frame {
         let total = self.start.elapsed().as_micros() as u64;
         if threshold().is_some_and(|t| total >= t) {
             let detail: Vec<String> = self.steps.iter().filter(|s| s.1 >= 100).map(|(l, us)| format!("{l} {:.1}", *us as f64 / 1000.0)).collect();
-            crate::prof::log(&format!("{what} {:.1} ms : {}", total as f64 / 1000.0, detail.join(", ")));
+            crate::prof::log(&format!("{what} {:.1} ms (processeur {:.1} ms) : {}", total as f64 / 1000.0, thread_cpu_ms() - self.cpu, detail.join(", ")));
         }
     }
 }

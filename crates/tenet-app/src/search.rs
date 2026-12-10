@@ -405,6 +405,15 @@ pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
     }
+    // Le cas courant (chemins et noms ASCII) sans aucune allocation : appelé pour chacun des
+    // dizaines de milliers de symboles du projet à chaque lettre tapée (Ctrl-N).
+    if path.is_ascii() && query.is_ascii() {
+        return fuzzy_score_ascii(path.as_bytes(), query.as_bytes());
+    }
+    fuzzy_score_unicode(path, query)
+}
+
+fn fuzzy_score_unicode(path: &str, query: &str) -> Option<i64> {
     let lower = path.to_lowercase();
     let name_start = lower.rfind(['/', '\\']).map_or(0, |i| i + 1);
     let mut score: i64 = 0;
@@ -421,6 +430,27 @@ pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
         }
         prev = Some(found);
         from = found + q.len_utf8();
+    }
+    Some(score * 10 - path.len() as i64)
+}
+
+/// [`fuzzy_score`] sur de l'ASCII, comparaisons sans casse octet par octet : même résultat.
+fn fuzzy_score_ascii(path: &[u8], query: &[u8]) -> Option<i64> {
+    let name_start = path.iter().rposition(|&b| b == b'/' || b == b'\\').map_or(0, |i| i + 1);
+    let mut score: i64 = 0;
+    let mut from = 0;
+    let mut prev: Option<usize> = None;
+    for q in query.iter().filter(|&&b| !(b as char).is_whitespace()).map(|b| b.to_ascii_lowercase()) {
+        let found = path[from..].iter().position(|b| b.to_ascii_lowercase() == q)? + from;
+        score += if found >= name_start { 10 } else { 2 };
+        if prev == Some(found.wrapping_sub(1)) {
+            score += 8;
+        }
+        if found == name_start || found > 0 && matches!(path[found - 1], b'/' | b'\\' | b'_' | b'-' | b'.') {
+            score += 6;
+        }
+        prev = Some(found);
+        from = found + 1;
     }
     Some(score * 10 - path.len() as i64)
 }
@@ -475,19 +505,32 @@ pub fn symbol_score(name: &str, query: &str) -> Option<i64> {
     let base = fuzzy_score(name, q)?;
     let bonus = if name.eq_ignore_ascii_case(q) {
         10_000
-    } else if name.to_lowercase().starts_with(&q.to_lowercase()) {
+    } else if if name.is_ascii() && q.is_ascii() { name.len() >= q.len() && name.as_bytes()[..q.len()].eq_ignore_ascii_case(q.as_bytes()) } else { name.to_lowercase().starts_with(&q.to_lowercase()) } {
         5_000
     } else if camel_match(name, q) {
         3_000
     } else {
         0
     };
-    Some(base + bonus - name.chars().count() as i64 * 4)
+    let len = if name.is_ascii() { name.len() } else { name.chars().count() };
+    Some(base + bonus - len as i64 * 4)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_fuzzy_score_matches_unicode_version() {
+        let paths = ["classes/clients.php", "src/App/ProjectIndex.rs", "a_b-c.d/E", "getPhpCache", "x", "files-en\\Form.PHP", ""];
+        let queries = ["cli", "CLI", "pi", "p i", "abcd", "php", "zz", "e", "s/a", "\x0bx"];
+        for p in paths {
+            for q in queries {
+                assert_eq!(fuzzy_score(p, q), fuzzy_score_unicode(p, q), "{p} / {q}");
+                assert_eq!(symbol_score(p, q).is_some(), fuzzy_score_unicode(p, q.trim()).is_some() || q.trim().is_empty(), "{p} / {q}");
+            }
+        }
+    }
 
     #[test]
     fn camel_humps() {
