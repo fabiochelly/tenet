@@ -82,7 +82,7 @@ fn quoted(doc: &str) -> Vec<String> {
         let after = &rest[a + '«'.len_utf8()..];
         let Some(b) = after.find('»') else { break };
         let w = after[..b].trim();
-        if !w.is_empty() && !w.contains(' ') {
+        if !w.is_empty() && !w.contains(' ') && !v.iter().any(|x| x == w) {
             v.push(w.to_string());
         }
         rest = &after[b..];
