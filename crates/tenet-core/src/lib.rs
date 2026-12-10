@@ -32,6 +32,7 @@ pub mod syntax;
 pub mod todo;
 pub mod typeinfer;
 pub mod usages;
+pub mod wrap;
 
 pub use document::Document;
 pub use language::Language;
