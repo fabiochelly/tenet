@@ -4,8 +4,8 @@
 
 use super::edit_kit::{self as form, Btn, Live, Snap, Td, Th};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::tab::Tab;
-use tenet_grid_engine::edit::not_saved;
 use tenet_grid_engine::noise::{self, Noise, Opts, PRESETS};
 use eframe::egui::Id;
 use std::cell::RefCell;
@@ -91,11 +91,11 @@ impl Tool for NoiseTool {
         let filtered = form::filtered(cx.tab);
         let fresh = self.scan.fresh(&key).is_some();
         let (mut go, mut cancel) = (false, false);
-        let mut opts = vec!["All columns".to_string()];
+        let mut opts = vec![t("Toutes les colonnes").to_string()];
         opts.extend(heads.iter().cloned());
-        let open = form::modal(cx.ctx, p, m, "noise", 560.0, "Remove noise words", |ui| {
-            form::label(ui, p, "Words or phrases to remove — one per line, or separated by commas", 0.0);
-            let r = form::text_area(ui, p, Id::unique("nz-words"), &mut self.words, "e.g.  SARL, Monsieur, et Fils", 4);
+        let open = form::modal(cx.ctx, p, m, "noise", 560.0, t("Retirer des mots parasites"), |ui| {
+            form::label(ui, p, t("Mots ou expressions à retirer — un par ligne, ou séparés par des virgules"), 0.0);
+            let r = form::text_area(ui, p, Id::unique("nz-words"), &mut self.words, t("ex.  SARL, Monsieur, et Fils"), 4);
             if !self.focused {
                 self.focused = true;
                 r.request_focus();
@@ -106,26 +106,29 @@ impl Tool for NoiseTool {
                 let cur = self.words.trim_end().to_string();
                 self.words = if cur.is_empty() { PRESETS[k].1.to_string() } else { format!("{cur}\n{}", PRESETS[k].1) };
             }
-            form::label(ui, p, "From", 12.0);
+            form::label(ui, p, t("Dans"), 12.0);
             form::select(ui, p, m, Id::unique("nz-col"), &mut self.from, &opts, f32::INFINITY);
             form::opts(ui, 10.0, |ui| {
-                form::checkbox(ui, p, &mut self.o.whole, "Whole words only — \"SA\" leaves \"SARLAT\" alone");
-                form::checkbox(ui, p, &mut self.o.caseless, "Ignore case");
-                form::checkbox(ui, p, &mut self.o.accents, "Ignore accents — \"societe\" removes \"Société\"");
-                form::checkbox(ui, p, &mut self.o.tidy, "Tidy the gaps left behind")
-                    .on_hover_text("Doubled spaces, a comma or dash left dangling, empty brackets — only where a word was removed");
+                form::checkbox(ui, p, &mut self.o.whole, t("Mots entiers seulement — « SA » laisse « SARLAT » intact"));
+                form::checkbox(ui, p, &mut self.o.caseless, t("Ignorer la casse"));
+                form::checkbox(ui, p, &mut self.o.accents, t("Ignorer les accents — « societe » retire « Société »"));
+                form::checkbox(ui, p, &mut self.o.tidy, t("Nettoyer les vides laissés"))
+                    .on_hover_text(t("Espaces doublés, virgule ou tiret laissés en suspens, parenthèses vides — seulement là où un mot a été retiré"));
             });
             ui.add_space(10.0);
             let n = words.len();
-            let rows = format!("{} {}rows", form::n(shown), if filtered { "filtered " } else { "" });
+            let rows = if filtered { tr!("{} lignes filtrées", form::n(shown)) } else { tr!("{} lignes", form::n(shown)) };
             let res = self.scan.val.as_ref().filter(|_| n > 0);
             let stat = match res {
-                _ if n == 0 => "Type the words to remove, or add a list below.".to_string(),
-                Some((_, s)) if s.cells > 0 => format!(
-                    "{} cell{} will change, in {} row{} — {} word{}, in the {rows}.",
-                    form::n(s.cells), if s.cells == 1 { "" } else { "s" }, form::n(s.rows), if s.rows == 1 { "" } else { "s" }, form::n(n), if n == 1 { "" } else { "s" }
+                _ if n == 0 => t("Tapez les mots à retirer, ou ajoutez une liste ci-dessous.").to_string(),
+                Some((_, s)) if s.cells > 0 => tr!(
+                    "{}, dans {} — {}, dans les {}.",
+                    if s.cells == 1 { tr!("{} cellule va changer", form::n(s.cells)) } else { tr!("{} cellules vont changer", form::n(s.cells)) },
+                    if s.rows == 1 { tr!("{} ligne", form::n(s.rows)) } else { tr!("{} lignes", form::n(s.rows)) },
+                    if n == 1 { tr!("{} mot", form::n(n)) } else { tr!("{} mots", form::n(n)) },
+                    rows
                 ),
-                _ => format!("No cell would change — {} word{}, in the {rows}.", form::n(n), if n == 1 { "" } else { "s" }),
+                _ => tr!("Aucune cellule ne changerait — {}, dans les {}.", if n == 1 { tr!("{} mot", form::n(n)) } else { tr!("{} mots", form::n(n)) }, rows),
             };
             form::stat(ui, p, &stat, p.txt_hi);
             let all = col.is_none();
@@ -133,37 +136,38 @@ impl Tool for NoiseTool {
                 Some((nz, s)) if !s.examples.is_empty() => {
                     let mut head = Vec::new();
                     if all {
-                        head.push(Th::Text("column".into()));
+                        head.push(Th::Text(t("colonne").into()));
                     }
-                    head.push(Th::Text(if all { "before".into() } else { heads.get(col.unwrap_or(0)).cloned().unwrap_or_default() }));
-                    head.push(Th::New("after".into()));
+                    head.push(Th::Text(if all { t("avant").into() } else { heads.get(col.unwrap_or(0)).cloned().unwrap_or_default() }));
+                    head.push(Th::New(t("après").into()));
                     let body = s.examples.iter().map(|(c, old, new)| {
                         let mut r = Vec::new();
                         if all {
                             r.push(Td::Src(heads.get(*c).cloned().unwrap_or_default()));
                         }
                         r.push(Td::Marked(old.clone(), nz.find(old)));
-                        r.push(if new.is_empty() { Td::Empty("(empty)".into()) } else { Td::Text(new.clone()) });
+                        r.push(if new.is_empty() { Td::Empty(t("(vide)").into()) } else { Td::Text(new.clone()) });
                         r
                     }).collect();
                     (head, body)
                 }
-                _ => (vec![], vec![vec![Td::Empty(if n > 0 { "Nothing to remove with these settings." } else { "The cells that change will show here." }.into())]]),
+                _ => (vec![], vec![vec![Td::Empty(if n > 0 { t("Rien à retirer avec ces réglages.") } else { t("Les cellules qui changent s'afficheront ici.") }.into())]]),
             };
             form::table(ui, p, Id::unique("nz-pv"), &head, &body, &mut []);
             ui.add_space(16.0);
             form::actions(ui, |ui| {
-                go = form::button(ui, p, Btn::Prim, "Remove", fresh && res.is_some_and(|(_, s)| s.cells > 0)).clicked();
-                cancel = form::button(ui, p, Btn::Outline, "Cancel", true).clicked();
+                go = form::button(ui, p, Btn::Prim, t("Retirer"), fresh && res.is_some_and(|(_, s)| s.cells > 0)).clicked();
+                cancel = form::button(ui, p, Btn::Outline, t("Ne rien changer"), true).clicked();
             });
         });
         keep_draft(&self.words);
         LAST.set(Some((self.from, self.o)));
         if go {
             if let Some((_, s)) = self.scan.val.take() {
-                let where_ = col.and_then(|c| heads.get(c).cloned()).unwrap_or_else(|| "every column".into());
+                let where_ = col.and_then(|c| heads.get(c).cloned()).unwrap_or_else(|| t("toutes les colonnes").into());
                 cx.tab.apply_changes(&s.changes, cx.ctx);
-                cx.toast(not_saved(&format!("Noise words removed from {} cell{} in {where_}", form::n(s.cells), if s.cells == 1 { "" } else { "s" })));
+                let what = if s.cells == 1 { tr!("Mots parasites retirés de {} cellule dans {}", form::n(s.cells), where_) } else { tr!("Mots parasites retirés de {} cellules dans {}", form::n(s.cells), where_) };
+                cx.toast(tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", what));
             }
             return false;
         }

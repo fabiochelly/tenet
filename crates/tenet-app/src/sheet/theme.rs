@@ -404,7 +404,7 @@ pub struct Metrics {
 }
 
 /// The rows' densities: (name, row height), the setting's order.
-pub const DENSITIES: [(&str, f32); 3] = [("Compact", 28.0), ("Normal", 32.0), ("Airy", 38.0)];
+pub const DENSITIES: [(&str, f32); 3] = [("Compacte", 28.0), ("Normale", 32.0), ("Aérée", 38.0)];
 pub const DEFAULT_DENSITY: usize = 1;
 
 impl Default for Metrics {

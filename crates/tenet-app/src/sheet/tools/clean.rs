@@ -5,6 +5,7 @@
 
 use super::edit_kit::{self as form, Btn, Snap};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::t;
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
 use tenet_grid_engine::edit::clean::{self, CleanOp, CleanPlan, CleanScan, CLEAN_OPS};
@@ -72,8 +73,8 @@ impl Tool for CleanTool {
         let (mut go, mut cancel) = (false, false);
         let ticked = self.ticked();
         let any = self.counts.as_ref().is_some_and(|s| ticked.iter().any(|&o| s.count(o) > 0));
-        let open = form::modal(cx.ctx, p, m, "clean", 520.0, "Clean up", |ui| {
-            form::label(ui, p, "Every row, filtered or not, and the header line.", 0.0);
+        let open = form::modal(cx.ctx, p, m, "clean", 520.0, t("Nettoyer"), |ui| {
+            form::label(ui, p, t("Toutes les lignes, filtrées ou non, et la ligne de titres."), 0.0);
             for (k, (op, label, _)) in CLEAN_OPS.iter().enumerate() {
                 let n = self.counts.as_ref().map(|s| s.count(*op));
                 let none = n == Some(0);
@@ -96,12 +97,12 @@ impl Tool for CleanTool {
                 ui.add_space(6.0);
             }
             ui.add_space(6.0);
-            let note = match &self.counts { Some(s) => clean::scan_note(s, &ticked), None => "Counting…" };
+            let note = match &self.counts { Some(s) => clean::scan_note(s, &ticked), None => t("Comptage…") };
             form::stat(ui, p, note, p.txt_hi);
             ui.add_space(16.0);
             form::actions(ui, |ui| {
-                go = form::button(ui, p, Btn::Prim, "Clean", any && self.apply.is_none()).clicked();
-                cancel = form::button(ui, p, Btn::Outline, "Cancel", true).clicked();
+                go = form::button(ui, p, Btn::Prim, t("Nettoyer"), any && self.apply.is_none()).clicked();
+                cancel = form::button(ui, p, Btn::Outline, t("Ne rien changer"), true).clicked();
             });
         });
         if go {

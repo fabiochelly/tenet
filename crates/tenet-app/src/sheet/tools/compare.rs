@@ -5,8 +5,9 @@
 //! differing cells tinted, the other file's value on hover, only those rows
 //! shown), a status column, or the rows only the other file has, appended.
 
-use super::form::{self, b, plural, warn, Alert, Btn, PvCell, PvRow, Sty};
+use super::form::{self, b, warn, Alert, Btn, PvCell, PvRow, Sty};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Marks;
 use tenet_grid_engine::base::{Base, OpenOptions};
@@ -91,7 +92,7 @@ impl Cmp {
                     let st = Table::new(Arc::new(base), None).st;
                     self.set_other(cx, name, st, None);
                 }
-                Err(e) => self.alert = Some(Alert::new(format!("Cannot read {name}.\n\n{e}"))),
+                Err(e) => self.alert = Some(Alert::new(tr!("Impossible de lire {}.\n\n{}", name, e))),
             }
         }
         if let Some(r) = self.run.as_mut().and_then(|j| j.poll()) {
@@ -109,12 +110,14 @@ impl Cmp {
         m.rows.extend(res.only_here.iter().copied());
         for c in &res.changed {
             m.rows.insert(c.id);
-            for (col, v) in &c.cells { m.cells.insert((c.id, *col), format!("In {}: {}", o.name, if v.is_empty() { "(empty)" } else { v })); }
+            for (col, v) in &c.cells { m.cells.insert((c.id, *col), tr!("Dans {} : {}", o.name, if v.is_empty() { t("(vide)") } else { v.as_str() })); }
         }
         let ids: Vec<RowId> = st.in_order(&m.rows);
         cx.tab.marks = Arc::new(m);
-        cx.tab.restrict_to(format!("differences with {}", o.name), ids, cx.ctx);
-        cx.toast(format!("{} | {} and {} only here, marked — hover a tinted cell to see the value in {}.", cx.tab.name, plural(res.changed.len(), "changed row"), plural(res.only_here.len(), "row"), o.name));
+        cx.tab.restrict_to(tr!("différences avec {}", o.name), ids, cx.ctx);
+        let changed = res.changed.len();
+        let changed = if changed == 1 { tr!("{} ligne modifiée", form::n(changed)) } else { tr!("{} lignes modifiées", form::n(changed)) };
+        cx.toast(tr!("{} | {} et {} seulement ici, marquées — survolez une cellule teintée pour voir la valeur dans {}.", cx.tab.name, changed, rows_n(res.only_here.len()), o.name));
     }
 
     /// One column at the end: "changed: A, B", "same", "only here" (empty without a key).
@@ -130,7 +133,7 @@ impl Cmp {
             t.set_cells(&changes);
         });
         cx.tab.after_edit(true, cx.ctx);
-        cx.toast(format!("{} | column \"{name}\" added — not written yet, use Save.", cx.tab.name));
+        cx.toast(format!("{} | {}", cx.tab.name, tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", tr!("colonne « {} » ajoutée", name))));
     }
 
     /// The rows only the other file has, their columns matched by name.
@@ -145,15 +148,21 @@ impl Cmp {
             t.set_cells(&changes);
         });
         cx.tab.after_edit(true, cx.ctx);
-        let left = if res.only_there_cols.is_empty() { String::new() } else { format!(" (its columns {} have no match here and were left out)", res.only_there_cols.join(", ")) };
-        cx.toast(format!("{} | {} only in {} appended at the end{left} — not written yet, use Save.", cx.tab.name, plural(k, "row"), o.name));
+        let left = if res.only_there_cols.is_empty() { String::new() } else { format!(" ({})", tr!("ses colonnes {} n'ont pas d'équivalent ici et ont été laissées de côté", res.only_there_cols.join(", "))) };
+        let what = if k == 1 { tr!("{} seulement dans {} ajoutée à la fin{}", rows_n(k), o.name, left) } else { tr!("{} seulement dans {} ajoutées à la fin{}", rows_n(k), o.name, left) };
+        cx.toast(format!("{} | {}", cx.tab.name, tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", what)));
     }
+}
+
+/// "1 row" / "3 rows".
+fn rows_n(n: usize) -> String {
+    if n == 1 { tr!("{} ligne", form::n(n)) } else { tr!("{} lignes", form::n(n)) }
 }
 
 fn pick(cx: &Cx, dir: Option<PathBuf>) -> Job<Option<PathBuf>> {
     let ctx = cx.ctx.clone();
     Job::spawn(&ctx, move |_, _| {
-        let mut d = rfd::FileDialog::new().set_title("Compare with…").add_filter("CSV and text", &["csv", "tsv", "txt", "tab", "psv", "dat", "z64"]).add_filter("All files", &["*"]);
+        let mut d = rfd::FileDialog::new().set_title(t("Comparer avec…")).add_filter(t("CSV et texte"), &["csv", "tsv", "txt", "tab", "psv", "dat", "z64"]).add_filter(t("Tous les fichiers"), &["*"]);
         if let Some(dir) = dir { d = d.set_directory(dir); }
         d.pick_file()
     })
@@ -183,82 +192,82 @@ impl Tool for Cmp {
         let cur_tab = self.other.as_ref().and_then(|o| o.tab);
         let mut srcs: Vec<String> = tabs.iter().map(|t| t.1.clone()).collect();
         let file_slot = (cur_tab.is_none() && !oname.is_empty()).then(|| { srcs.push(oname.clone()); srcs.len() - 1 });
-        srcs.push("Another file…".into());
+        srcs.push(t("Un autre fichier…").into());
         let mut src_k = cur_tab.and_then(|id| tabs.iter().position(|t| t.0 == id)).or(file_slot).unwrap_or(0);
         let mut src_pick = None;
-        let (_, close) = form::modal(cx, "compare", 560.0, "Compare with another tab or file", |ui, _| {
+        let (_, close) = form::modal(cx, "compare", 560.0, t("Comparer avec un autre onglet ou fichier"), |ui, _| {
             // Three columns: the key here, the other file, its key.
             let w = (ui.available_width() - 20.0) / 3.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.vertical(|ui| {
                     ui.set_width(w);
-                    form::label(ui, &p, "Key in this tab", 0.0);
+                    form::label(ui, &p, t("Clé dans cet onglet"), 0.0);
                     if form::select(ui, &p, "cmp-key", w, 31.0, 14.0, &mut self.key, &heads) { self.user_key = true; changed = true; }
                 });
                 ui.vertical(|ui| {
                     ui.set_width(w);
-                    form::label(ui, &p, "Compare with", 0.0);
+                    form::label(ui, &p, t("Comparer avec"), 0.0);
                     if form::select(ui, &p, "cmp-src", w, 31.0, 14.0, &mut src_k, &srcs) {
                         if src_k + 1 == srcs.len() { repick = true; } else if src_k < tabs.len() { src_pick = Some(src_k); }
                     }
                 });
                 ui.vertical(|ui| {
                     ui.set_width(w);
-                    form::label(ui, &p, "…on its column", 0.0);
+                    form::label(ui, &p, t("…sur sa colonne"), 0.0);
                     if form::select(ui, &p, "cmp-skey", w, 31.0, 14.0, &mut self.skey, &oheads) { changed = true; }
                 });
             });
             form::opts(ui, |ui| {
-                for (m, l) in [(Match::Exact, "Exact"), (Match::Loose, "Ignoring case and surrounding spaces"), (Match::Slug, "Slugified")] {
+                for (m, l) in [(Match::Exact, t("Exacte")), (Match::Loose, t("Sans tenir compte de la casse ni des espaces autour")), (Match::Slug, t("En slug"))] {
                     if form::radio(ui, &p, self.how == m, l) && self.how != m { self.how = m; changed = true; }
                 }
             });
             let res = self.res.clone();
             match &res {
-                None => form::stat(ui, &p, &format!("Reading {oname}…")),
+                None => form::stat(ui, &p, &tr!("Lecture de {}…", oname)),
                 Some(r) => {
                     let mut s = [
-                        format!("{} changed", b(form::n(r.changed.len()))),
-                        format!("{} identical", b(form::n(r.same))),
-                        format!("{} only here", b(form::n(r.only_here.len()))),
-                        format!("{} only in {oname}", b(form::n(r.only_there.len()))),
+                        if r.changed.len() == 1 { tr!("{} modifiée", b(form::n(r.changed.len()))) } else { tr!("{} modifiées", b(form::n(r.changed.len()))) },
+                        if r.same == 1 { tr!("{} identique", b(form::n(r.same))) } else { tr!("{} identiques", b(form::n(r.same))) },
+                        tr!("{} seulement ici", b(form::n(r.only_here.len()))),
+                        tr!("{} seulement dans {}", b(form::n(r.only_there.len())), oname),
                     ].join(" · ");
-                    s += &format!("\nCompared on {} common column{}", r.pairs.len(), if r.pairs.len() == 1 { "" } else { "s" });
+                    s += &format!("\n{}", if r.pairs.len() == 1 { tr!("Comparées sur {} colonne commune", r.pairs.len()) } else { tr!("Comparées sur {} colonnes communes", r.pairs.len()) });
                     // The columns left out, named (a few inline, all in the tooltip).
                     let names = |v: &[String]| {
                         let mut t = v.iter().take(3).map(|h| form::value_part(h, form::Sty::Txt, 24).0).collect::<Vec<_>>().join(", ");
                         if v.len() > 3 { t += ", …"; }
                         t
                     };
-                    if !r.only_here_cols.is_empty() { s += &format!(" · {} only here ({})", r.only_here_cols.len(), names(&r.only_here_cols)); }
-                    if !r.only_there_cols.is_empty() { s += &format!(" · {} only in {oname} ({})", r.only_there_cols.len(), names(&r.only_there_cols)); }
-                    if r.no_key > 0 { s += &format!(" · {}", warn(format!("{} without a key", plural(r.no_key, "row")))); }
-                    if r.dup_there > 0 { s += &format!(" · {}", warn(format!("{} in {oname}", plural(r.dup_there, "repeated key")))); }
-                    if r.pairs.is_empty() && r.only_here.is_empty() && r.only_there.is_empty() { s += &format!("\n{}", warn("No column in common besides the key.")); }
+                    if !r.only_here_cols.is_empty() { s += &format!(" · {}", tr!("{} seulement ici ({})", r.only_here_cols.len(), names(&r.only_here_cols))); }
+                    if !r.only_there_cols.is_empty() { s += &format!(" · {}", tr!("{} seulement dans {} ({})", r.only_there_cols.len(), oname, names(&r.only_there_cols))); }
+                    if r.no_key > 0 { s += &format!(" · {}", warn(if r.no_key == 1 { tr!("{} ligne sans clé", form::n(r.no_key)) } else { tr!("{} lignes sans clé", form::n(r.no_key)) })); }
+                    if r.dup_there > 0 { s += &format!(" · {}", warn(if r.dup_there == 1 { tr!("{} clé répétée dans {}", form::n(r.dup_there), oname) } else { tr!("{} clés répétées dans {}", form::n(r.dup_there), oname) })); }
+                    if r.pairs.is_empty() && r.only_here.is_empty() && r.only_there.is_empty() { s += &format!("\n{}", warn(t("Aucune colonne en commun à part la clé."))); }
                     let resp = form::stat_at(ui, &p, &s, 10.0);
                     let mut tip = Vec::new();
-                    if r.only_here_cols.len() > 3 || r.only_here_cols.iter().any(|h| h.chars().count() > 24) { tip.push(format!("Only here: {}", r.only_here_cols.join(", "))); }
-                    if r.only_there_cols.len() > 3 || r.only_there_cols.iter().any(|h| h.chars().count() > 24) { tip.push(format!("Only in {oname}: {}", r.only_there_cols.join(", "))); }
-                    if r.dup_there > 0 { tip.push(format!("A key repeated in {oname}: its first row is used.")); }
+                    if r.only_here_cols.len() > 3 || r.only_here_cols.iter().any(|h| h.chars().count() > 24) { tip.push(tr!("Seulement ici : {}", r.only_here_cols.join(", "))); }
+                    if r.only_there_cols.len() > 3 || r.only_there_cols.iter().any(|h| h.chars().count() > 24) { tip.push(tr!("Seulement dans {} : {}", oname, r.only_there_cols.join(", "))); }
+                    if r.dup_there > 0 { tip.push(tr!("Une clé répétée dans {} : sa première ligne est utilisée.", oname)); }
                     if !tip.is_empty() { resp.on_hover_text(tip.join("\n")); }
                     let mut rows = Vec::new();
                     for c in r.changed.iter().take(60) {
                         let mut d = PvCell::default();
                         for (k, (col, other)) in c.cells.iter().enumerate() {
                             if k > 0 { d.parts.push((" · ".into(), Sty::Txt)); }
-                            d.parts.push((format!("{}: ", heads.get(*col).map_or("", |s| s.as_str())), Sty::Txt));
+                            d.parts.push((tr!("{} : ", heads.get(*col).map_or("", |s| s.as_str())), Sty::Txt));
                             d.parts.push(form::value_part(&here.cell(c.id, *col), Sty::New, 60));
                             d.parts.push((" / ".into(), Sty::Faint));
                             d.parts.push(form::value_part(other, Sty::Old, 60));
                         }
-                        rows.push(PvRow::new(vec![PvCell::new("changed", Sty::Chg), PvCell::value(&here.cell(c.id, r.key), Sty::Txt, 60), d]));
+                        rows.push(PvRow::new(vec![PvCell::new(t("modifiée"), Sty::Chg), PvCell::value(&here.cell(c.id, r.key), Sty::Txt, 60), d]));
                     }
-                    for &id in r.only_here.iter().take(20) { rows.push(PvRow::new(vec![PvCell::new("only here", Sty::Add), PvCell::value(&here.cell(id, r.key), Sty::Txt, 60), PvCell::txt("")])); }
+                    for &id in r.only_here.iter().take(20) { rows.push(PvRow::new(vec![PvCell::new(t("seulement ici"), Sty::Add), PvCell::value(&here.cell(id, r.key), Sty::Txt, 60), PvCell::txt("")])); }
                     if let Some(o) = &self.other {
-                        for &id in r.only_there.iter().take(20) { rows.push(PvRow::new(vec![PvCell::new("only there", Sty::Del), PvCell::value(&o.st.cell(id, r.other_key), Sty::Txt, 60), PvCell::txt("")])); }
+                        for &id in r.only_there.iter().take(20) { rows.push(PvRow::new(vec![PvCell::new(t("seulement là-bas"), Sty::Del), PvCell::value(&o.st.cell(id, r.other_key), Sty::Txt, 60), PvCell::txt("")])); }
                     }
-                    form::pv(ui, &p, "cmp-pv", &[PvCell::txt(""), PvCell::txt(heads.get(r.key).cloned().unwrap_or_default()), PvCell::txt("Differences")], &rows, 220.0, 260.0);
+                    form::pv(ui, &p, "cmp-pv", &[PvCell::txt(""), PvCell::txt(heads.get(r.key).cloned().unwrap_or_default()), PvCell::txt(t("Différences"))], &rows, 220.0, 260.0);
                 }
             }
             ui.add_space(16.0);
@@ -266,12 +275,12 @@ impl Tool for Cmp {
                 Some(r) => (!r.changed.is_empty() || !r.only_here.is_empty(), true, !r.only_there.is_empty()),
                 None => (false, false, false),
             };
-            let add_label = match &res { Some(r) if !r.only_there.is_empty() => format!("Append the {} only there", plural(r.only_there.len(), "row")), _ => "Append the rows only there".into() };
+            let add_label = match &res { Some(r) if r.only_there.len() == 1 => tr!("Ajouter {} ligne seulement là-bas", form::n(1)), Some(r) if !r.only_there.is_empty() => tr!("Ajouter les {} lignes seulement là-bas", form::n(r.only_there.len())), _ => t("Ajouter les lignes seulement là-bas").into() };
             act = form::actions(ui, &p, &[
-                Btn::outline("Cancel"),
+                Btn::outline(t("Ne rien changer")),
                 Btn::outline(&add_label).enabled(add),
-                Btn::outline("Add a status column").enabled(col).tip("changed / same / only here"),
-                Btn::primary("Mark the differences").enabled(go).tip("Tint the differing cells, show only those rows"),
+                Btn::outline(t("Ajouter une colonne d'état")).enabled(col).tip("changed / same / only here"),
+                Btn::primary(t("Marquer les différences")).enabled(go).tip(t("Teinter les cellules différentes, n'afficher que ces lignes")),
             ]);
         });
         if let Some(i) = src_pick {

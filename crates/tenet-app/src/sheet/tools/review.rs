@@ -6,6 +6,7 @@
 
 use super::form::{self, b, muted, Btn, PvCell, PvRow, Sty};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::job::Job;
 use crate::sheet::tab::{Marks, Tab};
 use tenet_grid_engine::review::{self, Changes};
@@ -61,13 +62,13 @@ fn mark(tab: &mut Tab, st: &State, res: &Changes, ctx: &eframe::egui::Context) {
     for c in &res.changed {
         m.rows.insert(c.id);
         for (col, before) in &c.cells {
-            m.cells.insert((c.id, *col), format!("Before: {}", if before.is_empty() { "(empty)" } else { before }));
+            m.cells.insert((c.id, *col), tr!("Avant : {}", if before.is_empty() { t("(vide)") } else { before.as_str() }));
         }
     }
     // In the table's order.
     let ids: Vec<RowId> = st.in_order(&m.rows);
     tab.marks = Arc::new(m);
-    tab.restrict_to("changed rows", ids, ctx);
+    tab.restrict_to(t("lignes modifiées"), ids, ctx);
 }
 
 /// Selects a cell of the rows shown and scrolls to it; false if the row is not shown.
@@ -101,41 +102,47 @@ impl Tool for Review {
         let mut go = None;
         let mut do_mark = false;
         let mut cancel = false;
-        let (_, close) = form::modal(cx, "review", 640.0, "Pending changes", |ui, _| {
+        let (_, close) = form::modal(cx, "review", 640.0, t("Modifications en attente"), |ui, _| {
             let Some(res) = &self.res else {
-                form::para(ui, &p, "Comparing with the file as it was read…", 12.0, p.txt_mut);
+                form::para(ui, &p, t("Comparaison avec le fichier tel qu'il a été lu…"), 12.0, p.txt_mut);
                 ui.add_space(16.0);
-                if form::actions(ui, &p, &[Btn::outline("Close")]).is_some() { cancel = true; }
+                if form::actions(ui, &p, &[Btn::outline(t("Fermer"))]).is_some() { cancel = true; }
                 return;
             };
             let c = &res.cols;
-            let nb = |k: usize, w: &str| format!("{} {w}{}", b(form::n(k)), if k == 1 { "" } else { "s" });
+            let cells = |k: usize| if k == 1 { tr!("{} cellule", b(form::n(k))) } else { tr!("{} cellules", b(form::n(k))) };
+            let rows_n = |k: usize| if k == 1 { tr!("{} ligne", b(form::n(k))) } else { tr!("{} lignes", b(form::n(k))) };
+            let cols_n = |k: usize| if k == 1 { tr!("{} colonne", b(form::n(k))) } else { tr!("{} colonnes", b(form::n(k))) };
+            // Rows and columns alike: "3 rows added", "1 column added".
+            let added = |k: usize, w: String| if k == 1 { tr!("{} ajoutée", w) } else { tr!("{} ajoutées", w) };
+            let deleted = |k: usize, w: String| if k == 1 { tr!("{} supprimée", w) } else { tr!("{} supprimées", w) };
             let mut parts = Vec::new();
-            if res.cells > 0 { parts.push(format!("{} changed in {}", nb(res.cells, "cell"), nb(res.changed.len(), "row"))); }
-            if !res.added.is_empty() { parts.push(format!("{} added", nb(res.added.len(), "row"))); }
-            if !res.deleted.is_empty() { parts.push(format!("{} deleted", nb(res.deleted.len(), "row"))); }
-            if res.reordered { parts.push("rows reordered".into()); }
-            if !c.added.is_empty() { parts.push(format!("{} added", nb(c.added.len(), "column"))); }
-            if !c.deleted.is_empty() { parts.push(format!("{} deleted", nb(c.deleted.len(), "column"))); }
-            if !c.renamed.is_empty() { parts.push(format!("{} renamed", nb(c.renamed.len(), "column"))); }
-            if c.moved { parts.push("columns moved".into()); }
-            let sum = if parts.is_empty() { "The rows are the same as in the file.".to_string() } else { parts.join(" · ") };
+            if res.cells > 0 { parts.push(if res.cells == 1 { tr!("{} modifiée dans {}", cells(res.cells), rows_n(res.changed.len())) } else { tr!("{} modifiées dans {}", cells(res.cells), rows_n(res.changed.len())) }); }
+            if !res.added.is_empty() { parts.push(added(res.added.len(), rows_n(res.added.len()))); }
+            if !res.deleted.is_empty() { parts.push(deleted(res.deleted.len(), rows_n(res.deleted.len()))); }
+            if res.reordered { parts.push(t("lignes réordonnées").into()); }
+            if !c.added.is_empty() { parts.push(added(c.added.len(), cols_n(c.added.len()))); }
+            if !c.deleted.is_empty() { parts.push(deleted(c.deleted.len(), cols_n(c.deleted.len()))); }
+            if !c.renamed.is_empty() { parts.push(if c.renamed.len() == 1 { tr!("{} renommée", cols_n(1)) } else { tr!("{} renommées", cols_n(c.renamed.len())) }); }
+            if c.moved { parts.push(t("colonnes déplacées").into()); }
+            let sum = if parts.is_empty() { t("Les lignes sont les mêmes que dans le fichier.").to_string() } else { parts.join(" · ") };
             let pending = cx_edits;
-            let against = if self.changed_since { format!("compared with {name} as it was read: another program changed it since") } else { format!("compared with {name}") };
-            form::stat_at(ui, &p, &format!("{sum}\n{}", muted(format!("{} edit{} pending — {against}.", form::n(pending), if pending == 1 { "" } else { "s" }))), 0.0);
+            let against = if self.changed_since { tr!("comparé avec {} tel qu'il a été lu : un autre programme l'a modifié depuis", name) } else { tr!("comparé avec {}", name) };
+            let edits = if pending == 1 { tr!("{} modification en attente — {}.", form::n(pending), against) } else { tr!("{} modifications en attente — {}.", form::n(pending), against) };
+            form::stat_at(ui, &p, &format!("{sum}\n{}", muted(edits)), 0.0);
 
             let mut rows: Vec<PvRow> = Vec::new();
             let mut targets: Vec<Option<(RowId, usize)>> = Vec::new();
             let mut push = |r: PvRow, t: Option<(RowId, usize)>| { rows.push(r); targets.push(t); };
-            let more = |k: usize, shown: usize| PvRow::new(vec![PvCell::new(format!("…and {} more", form::n(k - shown)), Sty::Faint).span(4)]);
+            let more = |k: usize, shown: usize| PvRow::new(vec![PvCell::new(tr!("…et {} de plus", form::n(k - shown)), Sty::Faint).span(4)]);
             if !c.added.is_empty() || !c.deleted.is_empty() || !c.renamed.is_empty() {
-                push(PvRow::sec(vec![PvCell::txt("Columns").span(4)]), None);
-                for h in &c.added { push(PvRow::new(vec![PvCell::new("added", Sty::Add), PvCell::txt(h).span(3)]), None); }
-                for h in &c.deleted { push(PvRow::new(vec![PvCell::new("deleted", Sty::Del), PvCell::txt(h).span(3)]), None); }
-                for (a, bb) in &c.renamed { push(PvRow::new(vec![PvCell::new("renamed", Sty::Chg), PvCell::new(a, Sty::Old).and(" → ", Sty::Txt).and(bb, Sty::Txt).span(3)]), None); }
+                push(PvRow::sec(vec![PvCell::txt(t("Colonnes")).span(4)]), None);
+                for h in &c.added { push(PvRow::new(vec![PvCell::new(t("ajoutée"), Sty::Add), PvCell::txt(h).span(3)]), None); }
+                for h in &c.deleted { push(PvRow::new(vec![PvCell::new(t("supprimée"), Sty::Del), PvCell::txt(h).span(3)]), None); }
+                for (a, bb) in &c.renamed { push(PvRow::new(vec![PvCell::new(t("renommée"), Sty::Chg), PvCell::new(a, Sty::Old).and(" → ", Sty::Txt).and(bb, Sty::Txt).span(3)]), None); }
             }
             if !res.changed.is_empty() {
-                push(PvRow::sec(vec![PvCell::txt("Row"), PvCell::txt("Column"), PvCell::txt("Before"), PvCell::txt("After")]), None);
+                push(PvRow::sec(vec![PvCell::txt(t("Ligne")), PvCell::txt(t("Colonne")), PvCell::txt(t("Avant")), PvCell::txt(t("Après"))]), None);
                 let mut shown = 0;
                 'outer: for ch in &res.changed {
                     for (col, before) in &ch.cells {
@@ -161,30 +168,30 @@ impl Tool for Review {
                 cell.span(3)
             };
             if !res.added.is_empty() {
-                push(PvRow::sec(vec![PvCell::txt("Rows added").span(4)]), None);
+                push(PvRow::sec(vec![PvCell::txt(t("Lignes ajoutées")).span(4)]), None);
                 let mut row = Vec::new();
                 for &id in res.added.iter().take(ROWS_MAX) {
                     st.row(id, &mut row);
-                    push(PvRow::new(vec![PvCell::new(format!("row {}", form::n(rec(&st, id))), Sty::Add), preview(&row, Sty::Txt)]).go(), Some((id, 0)));
+                    push(PvRow::new(vec![PvCell::new(tr!("ligne {}", form::n(rec(&st, id))), Sty::Add), preview(&row, Sty::Txt)]).go(), Some((id, 0)));
                 }
                 if res.added.len() > ROWS_MAX { push(more(res.added.len(), ROWS_MAX), None); }
             }
             if !res.deleted.is_empty() {
-                push(PvRow::sec(vec![PvCell::txt("Rows deleted").span(4)]), None);
+                push(PvRow::sec(vec![PvCell::txt(t("Lignes supprimées")).span(4)]), None);
                 let mut f = Vec::new();
                 for &i in res.deleted.iter().take(ROWS_MAX) {
                     st.base.fields(i, &mut f);
-                    push(PvRow::new(vec![PvCell::new(format!("line {}", form::n(i + 1)), Sty::Del), preview(&f, Sty::Old)]), None);
+                    push(PvRow::new(vec![PvCell::new(tr!("ligne {}", form::n(i + 1)), Sty::Del), preview(&f, Sty::Old)]), None);
                 }
                 if res.deleted.len() > ROWS_MAX { push(more(res.deleted.len(), ROWS_MAX), None); }
             }
             // The edits themselves, as Undo will take them back.
             if !self.log.is_empty() {
-                push(PvRow::sec(vec![PvCell::txt("Edits, most recent first (Ctrl+Z takes them back in this order)").span(4)]), None);
+                push(PvRow::sec(vec![PvCell::txt(t("Modifications, les plus récentes d'abord (Ctrl-Z les annule dans cet ordre)")).span(4)]), None);
                 let mut typed = 0;
                 let flush = |typed: &mut usize, push: &mut dyn FnMut(PvRow, Option<(RowId, usize)>)| {
                     if *typed > 0 {
-                        push(PvRow::new(vec![PvCell::new(if *typed == 1 { "a cell typed".to_string() } else { format!("{} cells typed", form::n(*typed)) }, Sty::Sub).span(4)]), None);
+                        push(PvRow::new(vec![PvCell::new(if *typed == 1 { t("une cellule saisie").to_string() } else { tr!("{} cellules saisies", form::n(*typed)) }, Sty::Sub).span(4)]), None);
                         *typed = 0;
                     }
                 };
@@ -205,7 +212,7 @@ impl Tool for Review {
             }
             ui.add_space(16.0);
             let any = !res.changed.is_empty() || !res.added.is_empty();
-            match form::actions(ui, &p, &[Btn::outline("Close"), Btn::primary("Show changed rows").enabled(any)]) {
+            match form::actions(ui, &p, &[Btn::outline(t("Fermer")), Btn::primary(t("Afficher les lignes modifiées")).enabled(any)]) {
                 Some(0) => cancel = true,
                 Some(_) => do_mark = true,
                 None => {}

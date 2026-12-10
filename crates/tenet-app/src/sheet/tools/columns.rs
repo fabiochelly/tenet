@@ -3,6 +3,7 @@
 
 use super::edit_kit::{self as form, Btn, Live, Snap, Td, Th};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::t;
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
 use tenet_grid_engine::edit::columns::{self as cols, MergePlan, SplitPlan, SplitStats, Splitter, MERGE_CHIPS, SPLIT_CHIPS};
@@ -125,15 +126,15 @@ impl Tool for SplitTool {
         let mut col = self.col;
         let mut edits: Vec<String> = self.names.iter().take(n).map(|x| x.0.clone()).collect();
         let ana = self.ana.val.as_ref().filter(|_| matches!(sp, Ok(Some(_))));
-        let open = form::modal(cx.ctx, p, m, "split", 560.0, "Split a column", |ui| {
-            form::label(ui, p, "Column", 0.0);
+        let open = form::modal(cx.ctx, p, m, "split", 560.0, t("Scinder une colonne"), |ui| {
+            form::label(ui, p, t("Colonne"), 0.0);
             form::select(ui, p, m, Id::unique("split-col"), &mut col, &heads, f32::INFINITY);
-            form::label(ui, p, "Separator — a character, a string, or a regular expression", 12.0);
+            form::label(ui, p, t("Séparateur — un caractère, une chaîne ou une expression régulière"), 12.0);
             let w = ui.available_width();
             ui.allocate_ui_with_layout(vec2(w, 31.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let rw = ui.painter().layout_no_wrap("Regex".into(), form::ui_font(13.0), p.txt_hi).size().x + 24.0;
-                let r = form::field(ui, p, Id::unique("split-sep"), &mut self.sep, "e.g.  ;  or  -  or  \\t  for a tab", ui.available_width() - rw - 10.0, matches!(sp, Err(_)));
+                let r = form::field(ui, p, Id::unique("split-sep"), &mut self.sep, t("ex.  ;  ou  -  ou  \\t  pour une tabulation"), ui.available_width() - rw - 10.0, matches!(sp, Err(_)));
                 if !self.focused {
                     self.focused = true;
                     r.request_focus();
@@ -141,22 +142,22 @@ impl Tool for SplitTool {
                 form::checkbox(ui, p, &mut self.regex, "Regex");
             });
             let labels: Vec<String> = SPLIT_CHIPS.iter().map(|c| c.1.to_string()).collect();
-            let tips: Vec<&str> = SPLIT_CHIPS.iter().map(|c| if c.2 { "Regex: any run of spaces" } else { "" }).collect();
+            let tips: Vec<&str> = SPLIT_CHIPS.iter().map(|c| if c.2 { t("Regex : toute suite d'espaces") } else { "" }).collect();
             if let Some(k) = form::chips(ui, p, &labels, &tips) {
                 self.sep = SPLIT_CHIPS[k].0.to_string();
                 self.regex = SPLIT_CHIPS[k].2;
             }
             form::opts(ui, 10.0, |ui| {
-                form::checkbox(ui, p, &mut self.collapse, "Consecutive separators count as one");
-                form::checkbox(ui, p, &mut self.trim, "Trim the parts");
-                form::checkbox(ui, p, &mut self.keep, "Keep the original column");
+                form::checkbox(ui, p, &mut self.collapse, t("Des séparateurs consécutifs comptent pour un seul"));
+                form::checkbox(ui, p, &mut self.trim, t("Retirer les espaces autour des morceaux"));
+                form::checkbox(ui, p, &mut self.keep, t("Garder la colonne d'origine"));
             });
             ui.add_space(10.0);
             let (stats, note) = match (&sp, ana) {
                 (Err(e), _) => (Err(e.clone()), String::new()),
                 (Ok(None), _) => (Ok(cols::TYPE_SEPARATOR.to_string()), String::new()),
-                (Ok(Some(_)), None) => (Ok("Counting…".into()), String::new()),
-                (Ok(Some(_)), Some((s, _))) if s.filled == 0 => (Err("This column is empty.".into()), String::new()),
+                (Ok(Some(_)), None) => (Ok(t("Comptage…").into()), String::new()),
+                (Ok(Some(_)), Some((s, _))) if s.filled == 0 => (Err(t("Cette colonne est vide.").into()), String::new()),
                 (Ok(Some(_)), Some((s, _))) => {
                     let (a, b) = cols::split_notes(s, typed);
                     (Ok(a), b)
@@ -169,7 +170,7 @@ impl Tool for SplitTool {
             ui.add_space(10.0);
             ui.allocate_ui_with_layout(vec2(w, 31.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                ui.label(RichText::new("Columns to create").font(form::ui_font(13.0)).color(p.txt_hi));
+                ui.label(RichText::new(t("Colonnes à créer")).font(form::ui_font(13.0)).color(p.txt_hi));
                 if form::field(ui, p, Id::unique("split-n"), &mut self.n_text, "", 70.0, false).changed() {
                     self.user_n = true;
                 }
@@ -188,7 +189,7 @@ impl Tool for SplitTool {
                     if self.keep {
                         r.push(Td::Src(v.clone()));
                     }
-                    r.extend(s.parts(v, n).into_iter().map(|x| if x.is_empty() { Td::Empty("empty".into()) } else { Td::Text(x) }));
+                    r.extend(s.parts(v, n).into_iter().map(|x| if x.is_empty() { Td::Empty(t("vide").into()) } else { Td::Text(x) }));
                     r
                 }).collect();
                 form::table(ui, p, Id::unique("split-pv"), &head, &rows, &mut edits);
@@ -196,8 +197,8 @@ impl Tool for SplitTool {
             ui.add_space(16.0);
             form::actions(ui, |ui| {
                 let ready = fresh && ana.is_some_and(|a| a.0.ready()) && self.apply.is_none();
-                go = form::button(ui, p, Btn::Prim, "Split", ready).clicked();
-                cancel = form::button(ui, p, Btn::Outline, "Cancel", true).clicked();
+                go = form::button(ui, p, Btn::Prim, t("Scinder"), ready).clicked();
+                cancel = form::button(ui, p, Btn::Outline, t("Ne rien changer"), true).clicked();
             });
         });
         if col != self.col {
@@ -285,21 +286,21 @@ impl Tool for MergeTool {
         }
         let (p, m) = (cx.p, cx.m);
         let (mut go, mut cancel) = (false, false);
-        let open = form::modal(cx.ctx, p, m, "merge", 560.0, "Merge columns", |ui| {
-            form::label(ui, p, "Columns — tick them in the order they are joined", 0.0);
+        let open = form::modal(cx.ctx, p, m, "merge", 560.0, t("Fusionner des colonnes"), |ui| {
+            form::label(ui, p, t("Colonnes — cochez-les dans l'ordre où elles sont jointes"), 0.0);
             let items: Vec<(usize, String)> = heads.iter().cloned().enumerate().collect();
             form::ordered_list(ui, p, Id::unique("merge-cols"), &items, &mut self.order);
-            form::label(ui, p, "Separator", 12.0);
+            form::label(ui, p, t("Séparateur"), 12.0);
             form::field(ui, p, Id::unique("merge-sep"), &mut self.sep, "", f32::INFINITY, false);
             let labels: Vec<String> = MERGE_CHIPS.iter().map(|c| c.1.to_string()).collect();
             if let Some(k) = form::chips(ui, p, &labels, &[]) {
                 self.sep = MERGE_CHIPS[k].0.to_string();
             }
             form::opts(ui, 10.0, |ui| {
-                form::checkbox(ui, p, &mut self.skip, "Skip empty values");
-                form::checkbox(ui, p, &mut self.keep, "Keep the original columns");
+                form::checkbox(ui, p, &mut self.skip, t("Ignorer les valeurs vides"));
+                form::checkbox(ui, p, &mut self.keep, t("Garder les colonnes d'origine"));
             });
-            form::label(ui, p, "Name of the new column", 12.0);
+            form::label(ui, p, t("Nom de la nouvelle colonne"), 12.0);
             if form::field(ui, p, Id::unique("merge-name"), &mut self.name, "", f32::INFINITY, false).changed() {
                 self.user_name = true;
             }
@@ -308,7 +309,7 @@ impl Tool for MergeTool {
             } else {
                 let ids: Vec<_> = (0..snap.st.len().min(6)).map(|k| snap.st.data_id(k)).collect();
                 let mut head: Vec<Th> = self.order.iter().map(|&c| Th::Text(heads[c].clone())).collect();
-                head.push(Th::New(if self.name.is_empty() { "merged".into() } else { self.name.clone() }));
+                head.push(Th::New(if self.name.is_empty() { t("fusionnée").into() } else { self.name.clone() }));
                 let rows: Vec<Vec<Td>> = cols::merge_preview(&snap.st, &ids, &self.order, &self.sep, self.skip, 6)
                     .into_iter()
                     .map(|(vals, merged)| vals.into_iter().map(Td::Src).chain([Td::Text(merged)]).collect())
@@ -317,8 +318,8 @@ impl Tool for MergeTool {
             }
             ui.add_space(16.0);
             form::actions(ui, |ui| {
-                go = form::button(ui, p, Btn::Prim, "Merge", self.order.len() >= 2 && self.apply.is_none()).clicked();
-                cancel = form::button(ui, p, Btn::Outline, "Cancel", true).clicked();
+                go = form::button(ui, p, Btn::Prim, t("Fusionner"), self.order.len() >= 2 && self.apply.is_none()).clicked();
+                cancel = form::button(ui, p, Btn::Outline, t("Ne rien changer"), true).clicked();
             });
             let _ = ui.allocate_exact_size(vec2(0.0, 0.0), Sense::hover());
         });

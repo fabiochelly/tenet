@@ -3,6 +3,7 @@
 
 use super::edit_kit::{self as form, Btn, Live, Snap};
 use super::{has_table, Cmd, Command, Cx, Tool};
+use crate::i18n::t;
 use crate::sheet::job::Job;
 use tenet_grid_engine::edit::replace::{bulk_done, bulk_note, Bulk};
 use tenet_grid_engine::edit::{self, Change};
@@ -12,7 +13,7 @@ pub fn commands() -> Vec<Command> {
     vec![Command { name: "Edit filtered rows…", group: "Rows", keys: None, enabled: has_table, run: |cx| cx.out.push(Cmd::Tool(Box::new(BulkEdit::new(cx.tab)))) }]
 }
 
-const OPS: [&str; 6] = ["Set to", "Clear", "Trim, and collapse repeated spaces", "UPPER CASE", "lower case", "Capitalized Words"];
+const OPS: [&str; 6] = ["Mettre à", "Vider", "Retirer les espaces autour et réduire les espaces répétés", "MAJUSCULES", "minuscules", "Majuscule À Chaque Mot"];
 
 pub struct BulkEdit {
     col: usize,
@@ -66,22 +67,22 @@ impl Tool for BulkEdit {
         let fresh = self.count.fresh(&key).copied();
         let mut go = false;
         let mut cancel = false;
-        let open = form::modal(cx.ctx, p, m, "bulk", 380.0, "Edit filtered rows", |ui| {
-            form::label(ui, p, "Column", 0.0);
+        let open = form::modal(cx.ctx, p, m, "bulk", 380.0, t("Modifier les lignes filtrées"), |ui| {
+            form::label(ui, p, t("Colonne"), 0.0);
             form::select(ui, p, m, Id::unique("bulk-col"), &mut self.col, &heads, f32::INFINITY);
-            form::label(ui, p, "Change", 12.0);
-            for (k, t) in OPS.iter().enumerate() {
+            form::label(ui, p, t("Changement"), 12.0);
+            for (k, label) in OPS.iter().enumerate() {
                 let w = ui.available_width();
                 ui.allocate_ui_with_layout(vec2(w, 30.0), Layout::left_to_right(Align::Center), |ui| {
-                    if form::radio(ui, p, self.op == k, t) {
+                    if form::radio(ui, p, self.op == k, t(*label)) {
                         self.op = k;
                     }
                     if k == 0 {
-                        // The value field fills the line, 8 px after "Set to".
+                        // The value field fills the line, 8 px after "Mettre à".
                         let x = ui.cursor().min.x + 8.0;
                         let r = Rect::from_min_max(egui_pos(x, ui.max_rect().center().y - 13.0), egui_pos(ui.max_rect().max.x, ui.max_rect().center().y + 13.0));
                         ui.allocate_rect(r, Sense::hover());
-                        if form::field_at(ui, p, Id::unique("bulk-val"), r, &mut self.value, "value", form::ui_font(13.0), 8.0, false).changed() {
+                        if form::field_at(ui, p, Id::unique("bulk-val"), r, &mut self.value, t("valeur"), form::ui_font(13.0), 8.0, false).changed() {
                             self.op = 0;
                         }
                     }
@@ -93,8 +94,8 @@ impl Tool for BulkEdit {
             form::stat(ui, p, &note, p.warn);
             ui.add_space(16.0);
             form::actions(ui, |ui| {
-                go = form::button(ui, p, Btn::Prim, "Apply", fresh.is_some_and(|n| n > 0) && self.apply.is_none()).clicked();
-                cancel = form::button(ui, p, Btn::Outline, "Cancel", true).clicked();
+                go = form::button(ui, p, Btn::Prim, t("Appliquer"), fresh.is_some_and(|n| n > 0) && self.apply.is_none()).clicked();
+                cancel = form::button(ui, p, Btn::Outline, t("Ne rien changer"), true).clicked();
             });
         });
         if go {

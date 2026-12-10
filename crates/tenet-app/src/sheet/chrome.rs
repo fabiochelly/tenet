@@ -5,6 +5,7 @@
 //! Motion: hover fills ease in, chips and the Save badge pop, the counts run to their new
 //! values, toasts rise and slide away. Each asks for frames only while it moves.
 
+use crate::i18n::{t, tr};
 use crate::sheet::app::{Dialog, Sheet as App};
 use crate::sheet::grid::{fmt_int, semibold};
 use crate::sheet::icons::{self, Icon};
@@ -77,10 +78,10 @@ fn medium(size: f32) -> FontId {
 
 pub fn fmt_size(b: u64) -> String {
     match b {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.0} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.0),
-        b => format!("{b} B"),
+        b if b >= 1 << 30 => tr!("{} Go", format!("{:.1}", b as f64 / (1u64 << 30) as f64)),
+        b if b >= 1 << 20 => tr!("{} Mo", format!("{:.0}", b as f64 / (1u64 << 20) as f64)),
+        b if b >= 1 << 10 => tr!("{} Ko", format!("{:.0}", b as f64 / 1024.0)),
+        b => tr!("{} o", b),
     }
 }
 
@@ -130,7 +131,7 @@ fn chip_value(v: &str) -> String {
 fn filter_chips(tab: &crate::sheet::tab::Tab) -> Vec<Chip> {
     let mut chips: Vec<Chip> = Vec::new();
     if !tab.filter.global.is_empty() {
-        chips.push((if tab.expr_mode { "Expression".into() } else { "Search".into() }, tab.filter.global.clone(), 0, 0));
+        chips.push((if tab.expr_mode { t("Expression").into() } else { t("Recherche").into() }, tab.filter.global.clone(), 0, 0));
     }
     let heads = tab.heads();
     for (c, f) in tab.col_filters.iter().enumerate() {
@@ -142,19 +143,19 @@ fn filter_chips(tab: &crate::sheet::tab::Tab) -> Vec<Chip> {
     for (c, set) in &tab.filter.hidden {
         if set.is_empty() { continue; }
         let what = match (set.len(), set.iter().next()) {
-            (1, Some(v)) if v.is_empty() => "not empty".to_string(),
+            (1, Some(v)) if v.is_empty() => t("non vide").to_string(),
             (1, Some(v)) => format!("≠ {v}"),
-            (n, _) => format!("{} values hidden", fmt_int(n)),
+            (n, _) => tr!("{} valeurs masquées", fmt_int(n)),
         };
         chips.push((heads.get(*c).cloned().unwrap_or_default(), what, 3, *c));
     }
     // Values kept: a chart's part, a cell's value.
     for pk in &tab.filter.picks {
         let what = match &pk.keep {
-            tenet_grid_engine::view::Keeps::Values(v) if v.len() == 1 => match v.iter().next().map(String::as_str) { Some("") => "empty".to_string(), Some(v) => format!("= {v}"), None => String::new() },
-            tenet_grid_engine::view::Keeps::Values(v) => format!("{} values", fmt_int(v.len())),
+            tenet_grid_engine::view::Keeps::Values(v) if v.len() == 1 => match v.iter().next().map(String::as_str) { Some("") => t("vide").to_string(), Some(v) => format!("= {v}"), None => String::new() },
+            tenet_grid_engine::view::Keeps::Values(v) => tr!("{} valeurs", fmt_int(v.len())),
             tenet_grid_engine::view::Keeps::Range { label, .. } => label.to_string(),
-            tenet_grid_engine::view::Keeps::Part(..) => "a chart's part".to_string(),
+            tenet_grid_engine::view::Keeps::Part(..) => t("une part de graphique").to_string(),
         };
         chips.push((heads.get(pk.col).cloned().unwrap_or_default(), what, 3, pk.col));
     }
@@ -226,7 +227,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         let badge = (dirty && n > 0).then(|| fmt_int(n));
         let label_w = |s: &str| pt.layout_no_wrap(s.to_string(), medium(13.0), p.txt).size().x;
         let bw = badge.as_ref().map_or(0.0, |b| pt.layout_no_wrap(b.clone(), semibold(11.0), p.on_warn).size().x + 12.0 + 8.0);
-        let save_full = (36.0 + label_w("Save") + bw + 14.0).round();
+        let save_full = (36.0 + label_w(t("Enregistrer")) + bw + 14.0).round();
         let discard_w = if dirty { 34.0 + 10.0 } else { 0.0 };
         let right_w = |compact: bool| discard_w + if compact { 34.0 + 30.0 - 1.0 } else { save_full + 30.0 - 1.0 };
         let field_pref = if tab.expr_mode { m.search_expr_w } else { m.search_w };
@@ -265,7 +266,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
                 ui.painter().rect_filled(fr.shrink(1.0), CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }, alpha(p.accent, 0.1 * fh));
             }
             icons::fx(ui.painter(), Rect::from_center_size(fr.center(), vec2(22.0, 19.0)), 1.8, mix(p.txt_hi, p.txt_mut, fh));
-            if fx.on_hover_text("Insert a function: filter with a formula").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if fx.on_hover_text(t("Insérer une fonction : filtrer avec une formule")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 menu_run = Some(crate::sheet::tools::fx_picker::open_search);
             }
         }
@@ -275,7 +276,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
             .id(id)
             .font(font.clone())
             .text_color(p.txt_hi)
-            .hint_text(RichText::new(if tab.expr_mode { "num({Amount}) > 1000" } else { "Filter..." }).font(font).color(p.txt_sub))
+            .hint_text(RichText::new(if tab.expr_mode { "num({Amount}) > 1000" } else { t("Filtrer…") }).font(font).color(p.txt_sub))
             .frame(egui::Frame::NONE);
         let r = crate::sheet::widgets::centered_edit(ui, sr.with_min_x(sr.min.x + if tab.expr_mode { 2.0 } else { 12.0 }).with_max_x(sr.max.x - 6.0), te);
         crate::sheet::tools::formula::search_assist(ui, tab, &r, &p, &m);
@@ -292,10 +293,10 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         // Toggles: ignore accents, regex, invert, expression (no transition: they switch at once).
         let tr = at(sr.max.x, tgl_w, 26.0);
         let toggles: [(&str, bool, Color32); 4] = [
-            ("Match accents and case", tab.filter.match_case, p.accent_2),
-            ("Regular expression", tab.filter.regex, p.accent_2),
-            ("Invert: the rows that do NOT match", tab.filter.invert, p.orange_txt),
-            ("Expression: num({Amount}) > 1000 && contains({City}, \"lyon\")", tab.expr_mode, p.accent_2),
+            (t("Respecter les accents et la casse"), tab.filter.match_case, p.accent_2),
+            (t("Expression régulière"), tab.filter.regex, p.accent_2),
+            (t("Inverser : les lignes qui NE correspondent PAS"), tab.filter.invert, p.orange_txt),
+            (t("Expression : num({Amount}) > 1000 && contains({City}, \"lyon\")"), tab.expr_mode, p.accent_2),
         ];
         for (k, (tip, on, oncol)) in toggles.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(tr.min.x + k as f32 * 26.0, tr.min.y), vec2(26.0, 26.0));
@@ -348,7 +349,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         let icon_at = |r: Rect| if compact { Rect::from_center_size(r.center(), vec2(16.0, 16.0)) } else { Rect::from_min_size(pos2(r.min.x + 14.0, r.center().y - 8.0), vec2(16.0, 16.0)) };
         icons::paint(&pt, Icon::Save, icon_at(save_r), warn);
         if !compact {
-            pt.text(pos2(save_r.min.x + 36.0, save_r.center().y), Align2::LEFT_CENTER, "Save", medium(13.0), warn);
+            pt.text(pos2(save_r.min.x + 36.0, save_r.center().y), Align2::LEFT_CENTER, t("Enregistrer"), medium(13.0), warn);
         }
         if let Some(b) = &badge {
             let s = 1.0 + 0.18 * (1.0 - egui::emath::easing::cubic_out(pop));
@@ -356,7 +357,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
             let gb = pt.layout_no_wrap(fmt_int(shown_n), font.clone(), p.on_warn);
             let full_w = (pt.layout_no_wrap(b.clone(), font, p.on_warn).size().x + if compact { 8.0 } else { 12.0 }).max(h);
             // Beside "Save"; compact, on the icon's top-right corner, ringed with the band.
-            let c = if compact { pos2(save_r.center().x + 7.0 + full_w / 2.0 - 4.0, save_r.min.y + 6.0) } else { pos2(save_r.min.x + 36.0 + label_w("Save") + 8.0 + full_w / 2.0, save_r.center().y) };
+            let c = if compact { pos2(save_r.center().x + 7.0 + full_w / 2.0 - 4.0, save_r.min.y + 6.0) } else { pos2(save_r.min.x + 36.0 + label_w(t("Enregistrer")) + 8.0 + full_w / 2.0, save_r.center().y) };
             let br = Rect::from_center_size(c, vec2(full_w, h) * s);
             if compact {
                 pt.rect_filled(br.expand(1.5), h / 2.0 + 1.5, p.bg_deep);
@@ -367,7 +368,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         icons::paint(&pt, Icon::ChevronDownWide, Rect::from_center_size(more_r.center(), vec2(16.0, 12.0)), warn);
         egui::Popup::menu(&more).frame(crate::sheet::theme::menu_frame(&p, &m)).show(|ui| {
             crate::sheet::widgets::width(ui, 230.0);
-            if crate::sheet::widgets::Item::new("Save as…").icon(Icon::Save).keys("Ctrl+Shift+S").show(ui, &p).clicked() {
+            if crate::sheet::widgets::Item::new(t("Enregistrer sous…")).icon(Icon::Save).keys("Ctrl+Shift+S").show(ui, &p).clicked() {
                 cmd = Some("save_as");
                 ui.close();
             }
@@ -379,8 +380,8 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
             }
         });
         let save_tip = match (&badge, compact) {
-            (Some(b), _) => format!("Save {b} edit{} (Ctrl+S)", if n == 1 { "" } else { "s" }),
-            _ => "Save (Ctrl+S)".to_string(),
+            (Some(b), _) => if n == 1 { tr!("Enregistrer {} modification (Ctrl-S)", b) } else { tr!("Enregistrer {} modifications (Ctrl-S)", b) },
+            _ => t("Enregistrer (Ctrl-S)").to_string(),
         };
         // Labelled, it says it all; compact (the icon alone), the tip names it.
         let save = if compact { save.on_hover_text(save_tip) } else { save };
@@ -393,7 +394,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
             let h = ease(&ctx, d.id, d.hovered());
             pt.rect(r, 6.0, alpha(p.danger, 0.12 * h), Stroke::new(1.0, mix(p.danger, alpha(p.danger, 0.5), h)), StrokeKind::Inside);
             icons::paint(&pt, Icon::Discard, Rect::from_center_size(r.center(), vec2(16.0, 16.0)), p.danger);
-            if d.on_hover_text("Discard the edits: read the file again").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if d.on_hover_text(t("Abandonner les modifications : relire le fichier")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 cmd = Some("discard");
             }
         }
@@ -439,13 +440,13 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
     // What each one keeps, said in full on hover when the chip cuts it short.
     // The search's options said too (as the web's chips): regex, case and accents, inverted.
     let f = &tab.filter;
-    let opts: String = [(f.regex, "regular expression"), (f.match_case, "accents and case matched"), (f.invert, "inverted: the rows that do NOT match")].iter().filter(|o| o.0).map(|o| format!(" · {}", o.1)).collect();
+    let opts: String = [(f.regex, t("expression régulière")), (f.match_case, t("accents et casse respectés")), (f.invert, t("inversé : les lignes qui NE correspondent PAS"))].iter().filter(|o| o.0).map(|o| format!(" · {}", o.1)).collect();
     let tips: Vec<String> = chips.iter().map(|(what, value, kind, _)| match kind {
-        0 if tab.expr_mode => format!("Rows where: {value}{}", if f.invert { " · inverted" } else { "" }),
-        0 => format!("Rows holding: {value}{opts}"),
-        1 => format!("Column \"{what}\" holds: {value}{opts}"),
-        3 => format!("Column \"{what}\": {value} — set in its panel or a chart"),
-        _ => format!("Only the rows: {what}"),
+        0 if tab.expr_mode => tr!("Lignes où : {}{}", value, if f.invert { format!(" · {}", t("inversé")) } else { String::new() }),
+        0 => tr!("Lignes contenant : {}{}", value, opts),
+        1 => tr!("La colonne « {} » contient : {}{}", what, value, opts),
+        3 => tr!("Colonne « {} » : {} — défini dans son panneau ou un graphique", what, value),
+        _ => tr!("Seulement les lignes : {}", what),
     }).collect();
     let frame = egui::Frame::new().fill(mix(p.accent, p.surf, 0.05)).inner_margin(egui::Margin::symmetric(m.band_pad_x as i8, 0));
     egui::Panel::top("chips").exact_size(m.chips_h).frame(frame).show_separator_line(false).show(ui, |ui| {
@@ -503,7 +504,7 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
                 pt.circle_filled(xr.center(), 9.0, alpha(p.danger, 0.15 * xh));
             }
             icons::cross(&pt, xr.shrink(3.0), 2.0, fade(mix(p.danger_txt, p.txt_mut, xh)));
-            if xresp.on_hover_text("Remove this filter").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if xresp.on_hover_text(t("Retirer ce filtre")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 remove = Some((*kind, *c));
             }
         }
@@ -518,7 +519,7 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             egui::Popup::menu(&resp).frame(crate::sheet::theme::menu_frame(p, m)).show(|ui| {
                 crate::sheet::widgets::width(ui, 260.0);
-                crate::sheet::widgets::head(ui, p, "Filters · click to remove");
+                crate::sheet::widgets::head(ui, p, t("Filtres · cliquer pour retirer"));
                 for (what, value, kind, c) in chips.iter().skip(fits) {
                     let label = if value.is_empty() { what.clone() } else { format!("{what}  {}", chip_value(value)) };
                     if crate::sheet::widgets::Item::new(&label).icon(Icon::Cross).show(ui, p).clicked() {
@@ -534,7 +535,7 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
         }
         if chips.len() >= 2 {
             let r = at(x, 24.0, 24.0);
-            let resp = icon_button_at(ui, r, Id::unique("chip-clear"), "Remove every filter", |pt, r, h| {
+            let resp = icon_button_at(ui, r, Id::unique("chip-clear"), t("Retirer tous les filtres"), |pt, r, h| {
                 icons::paint(pt, Icon::FunnelX, Rect::from_center_size(r.center(), vec2(16.0, 16.0)), mix(p.danger_txt, p.txt_mut, h));
             });
             if resp.clicked() {
@@ -628,7 +629,7 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
             *run = Some(c.run);
         }
     };
-    match crate::sheet::widgets::row_buttons(ui, p, Some(Icon::Row), "Row", &[(Some(Icon::Goto), "Go to…", has), (Some(Icon::Card), "Card", has)]) {
+    match crate::sheet::widgets::row_buttons(ui, p, Some(Icon::Row), t("Ligne"), &[(Some(Icon::Goto), t("Aller à…"), has), (Some(Icon::Card), t("Fiche"), has)]) {
         Some(0) => {
             *dialog = Some(Dialog::GoTo(String::new()));
             ui.close();
@@ -640,7 +641,7 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
         None => {}
     }
     let (u, r) = (table.is_some_and(|t| t.can_undo()), table.is_some_and(|t| t.can_redo()));
-    match crate::sheet::widgets::row_buttons(ui, p, Some(Icon::History), "Edit", &[(Some(Icon::Undo), "Undo", u), (Some(Icon::Redo), "Redo", r)]) {
+    match crate::sheet::widgets::row_buttons(ui, p, Some(Icon::History), t("Édition"), &[(Some(Icon::Undo), t("Annuler"), u), (Some(Icon::Redo), t("Rétablir"), r)]) {
         Some(0) => {
             *cmd = Some("undo");
             ui.close();
@@ -651,11 +652,11 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
         }
         None => {}
     }
-    if Item::new("Review changes…").icon(Icon::FileDiff).enabled(ok("Review changes…")).show(ui, p).clicked() {
+    if Item::new(tools::label("Review changes…")).icon(Icon::FileDiff).enabled(ok("Review changes…")).show(ui, p).clicked() {
         go("Review changes…");
         ui.close();
     }
-    if Item::new("Find & replace").icon(Icon::Find).keys("Ctrl+F").enabled(ok("Find & replace")).show(ui, p).clicked() {
+    if Item::new(tools::label("Find & replace")).icon(Icon::Find).keys("Ctrl+F").enabled(ok("Find & replace")).show(ui, p).clicked() {
         go("Find & replace");
         ui.close();
     }
@@ -668,7 +669,7 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
             "View" => Icon::Eye,
             _ => Icon::File,
         };
-        let resp = Item::new(g).icon(icon).submenu().show(ui, p);
+        let resp = Item::new(tools::label(g)).icon(icon).submenu().show(ui, p);
         egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
             width(ui, 260.0);
             for c in all.iter().filter(|c| c.group == g) {
@@ -681,7 +682,7 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
             // The bands, on and off (also in the status bar).
             if g == "Columns" {
                 sep(ui, p);
-                for (label, on, key) in [("Filter row", tab.show_filters, "filters"), ("Totals row", tab.show_totals, "totals")] {
+                for (label, on, key) in [(t("Ligne des filtres"), tab.show_filters, "filters"), (t("Ligne des totaux"), tab.show_totals, "totals")] {
                     if Item::new(label).checked(on).show(ui, p).clicked() {
                         *cmd = Some(key);
                         ui.close();
@@ -691,17 +692,17 @@ fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &m
         });
     }
     sep(ui, p);
-    let resp = Item::new("Density").icon(Icon::Rows).submenu().show(ui, p);
+    let resp = Item::new(t("Densité")).icon(Icon::Rows).submenu().show(ui, p);
     egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
         width(ui, 200.0);
         for (k, (name, _)) in crate::sheet::theme::DENSITIES.iter().enumerate() {
-            if Item::new(name).checked(k == app.m.density()).show(ui, p).clicked() {
+            if Item::new(t(*name)).checked(k == app.m.density()).show(ui, p).clicked() {
                 *cmd = Some(*name);
                 ui.close();
             }
         }
     });
-    if Item::new("Keyboard shortcuts").icon(Icon::Keyboard).keys("F1").show(ui, p).clicked() {
+    if Item::new(t("Raccourcis clavier")).icon(Icon::Keyboard).keys("F1").show(ui, p).clicked() {
         *cmd = Some("shortcuts");
         ui.close();
     }
@@ -818,7 +819,7 @@ fn look_switch(pt: &egui::Painter, r: Rect, level: u8, p: &Colors) {
         }
         _ => {
             pt.circle_filled(c, rad, p.gray);
-            pt.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "raw", semibold(r.width() * 0.4), Color32::WHITE);
+            pt.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, t("brut"), semibold(r.width() * 0.4), Color32::WHITE);
         }
     }
     pt.circle_stroke(c, rad, Stroke::new(1.0, alpha(p.hi, 0.3)));
@@ -831,7 +832,7 @@ const DENSITY_ROOM: f32 = 900.0;
 /// The density's segmented control: its names side by side, the one in force lit. Returns the one clicked.
 fn density_seg(ui: &mut Ui, p: &Colors, on: usize) -> Option<usize> {
     let font = medium(11.5);
-    let ws = crate::sheet::theme::DENSITIES.map(|d| (ui.painter().layout_no_wrap(d.0.to_string(), font.clone(), p.txt).size().x + 16.0).round());
+    let ws = crate::sheet::theme::DENSITIES.map(|d| (ui.painter().layout_no_wrap(t(d.0).to_string(), font.clone(), p.txt).size().x + 16.0).round());
     let (r, _) = ui.allocate_exact_size(vec2(ws.iter().sum::<f32>() + 2.0 * 2.0 + 2.0, 24.0), Sense::hover());
     ui.painter().rect_filled(r, 7.0, alpha(p.gray, 0.12));
     let mut x = r.min.x + 2.0;
@@ -841,7 +842,7 @@ fn density_seg(ui: &mut Ui, p: &Colors, on: usize) -> Option<usize> {
         x = b.max.x + 1.0;
         let resp = ui.interact(b, Id::unique(("density", k)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if k == on { ui.painter().rect_filled(b, 5.0, p.surf_3); }
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, *name, font.clone(), if k == on { p.txt_hi } else if resp.hovered() { p.txt } else { p.txt_mut });
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, t(*name), font.clone(), if k == on { p.txt_hi } else if resp.hovered() { p.txt } else { p.txt_mut });
         if resp.clicked() && k != on { pick = Some(k); }
     }
     pick
@@ -877,9 +878,9 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
             let tab = &mut app.tab;
             let Some(t) = &tab.table else {
                 let line = match &tab.error {
-                    Some(e) => format!("Cannot read {} ({e})", tab.name),
+                    Some(e) => tr!("Impossible de lire {} ({})", tab.name, e),
                     None if tab.path.is_none() => String::new(),
-                    None => format!("Reading {}…", tab.name),
+                    None => tr!("Lecture de {}…", tab.name),
                 };
                 ui.label(RichText::new(line).color(if tab.error.is_some() { p.danger_txt } else { p.status_fg }));
                 return;
@@ -901,12 +902,12 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                         let before: String = e.text.chars().take(a).collect();
                         let extra = before.matches('\n').count();
                         let col = before.rsplit('\n').next().unwrap_or("").chars().fold(0, |c, ch| if ch == '\t' { (c / 4 + 1) * 4 } else { c + 1 });
-                        format!("Ln {}, Col {}{}", fmt_int(line_of(e.id) + extra), fmt_int(col + 1), if b > a { format!(" ({} selected)", fmt_int(b - a)) } else { String::new() })
+                        tr!("Ligne {}, col. {}{}", fmt_int(line_of(e.id) + extra), fmt_int(col + 1), if b > a { format!(" ({})", tr!("{} sélectionnés", fmt_int(b - a))) } else { String::new() })
                     })
                 } else {
                     tab.grid.range().filter(|(r, _)| *r.start() < tab.shown()).map(|(r, _)| {
                         let n = r.end() - r.start() + 1;
-                        format!("Ln {}, Col 1{}", fmt_int(line_of(tab.shown_id(*r.start()))), if n > 1 { format!(" ({} lines selected)", fmt_int(n)) } else { String::new() })
+                        tr!("Ligne {}, col. 1{}", fmt_int(line_of(tab.shown_id(*r.start()))), if n > 1 { format!(" ({})", tr!("{} lignes sélectionnées", fmt_int(n))) } else { String::new() })
                     })
                 };
                 if let Some(pos) = pos {
@@ -925,9 +926,9 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 // Typing in a cell: what the keys do (as the web's hint).
                 let n = tab.grid.range().map_or(1, |(r, c)| (r.end() - r.start() + 1) * (c.end() - c.start() + 1));
                 let hint = if n > 1 {
-                    format!("Enter: this value in the {} selected cells · Ctrl+Enter: a series · Shift+Enter: a line break · Esc: cancel", fmt_int(n))
+                    tr!("Entrée : cette valeur dans les {} cellules sélectionnées · Ctrl-Entrée : une série · Maj-Entrée : un retour à la ligne · Échap : annuler", fmt_int(n))
                 } else {
-                    if st.base.dialect.lines { "Enter: keep · Shift+Enter: a line break · Tab: a tab · Esc: cancel" } else { "Enter: keep · Shift+Enter: a line break · Esc: cancel" }.to_string()
+                    if st.base.dialect.lines { crate::i18n::t("Entrée : garder · Maj-Entrée : un retour à la ligne · Tab : une tabulation · Échap : annuler") } else { crate::i18n::t("Entrée : garder · Maj-Entrée : un retour à la ligne · Échap : annuler") }.to_string()
                 };
                 msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
                 msg.append(&hint, 0.0, tf(p.status_fg, ui_font(12.0)));
@@ -937,35 +938,35 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 if nr * nc > 1 {
                     msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
                     msg.append(&format!("{} × {}", fmt_int(nr), fmt_int(nc)), 0.0, tf(p.txt_hi, semibold(12.0)));
-                    msg.append(" selected", 0.0, tf(p.status_fg, ui_font(12.0)));
+                    msg.append(&format!(" {}", crate::i18n::t("sélectionnées")), 0.0, tf(p.status_fg, ui_font(12.0)));
                     // Worked out in the background (a million cells at most), as the web's.
                     if let Some((sum, n)) = tab.selection_numbers(&ctx) {
                         {
-                            for (k, v) in [("Sum", tenet_grid_engine::stats::fmt_num(sum, 0, 2, true)), ("Avg", tenet_grid_engine::stats::fmt_num(sum / n as f64, 0, 2, true))] {
+                            for (k, v) in [(crate::i18n::t("Somme"), tenet_grid_engine::stats::fmt_num(sum, 0, 2, true)), (crate::i18n::t("Moyenne"), tenet_grid_engine::stats::fmt_num(sum / n as f64, 0, 2, true))] {
                                 msg.append("  ·  ", 0.0, tf(sepc, ui_font(12.0)));
                                 msg.append(&format!("{k} "), 0.0, tf(p.txt_dim, ui_font(12.0)));
                                 msg.append(&v, 0.0, tf(p.num_txt, semibold(12.0)));
                             }
                             msg.append("  ·  ", 0.0, tf(sepc, ui_font(12.0)));
-                            msg.append(&format!("{} numbers", fmt_int(n)), 0.0, tf(p.status_fg, ui_font(12.0)));
+                            msg.append(&tr!("{} nombres", fmt_int(n)), 0.0, tf(p.status_fg, ui_font(12.0)));
                         }
                     }
                 }
             } else if let Some(e) = &tab.filter_error {
                 // A filter that does not compile: the rows of the last one that did stay; said.
                 msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
-                msg.append(&format!("Filter not applied — {e}"), 0.0, tf(p.danger_txt, ui_font(12.0)));
+                msg.append(&tr!("Filtre non appliqué — {}", e), 0.0, tf(p.danger_txt, ui_font(12.0)));
             } else if tab.narrowed() {
                 msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
-                msg.append("filtered", 0.0, tf(p.stat_filt, ui_font(12.0)));
+                msg.append(crate::i18n::t("filtré"), 0.0, tf(p.stat_filt, ui_font(12.0)));
             } else if !tab.sort.is_empty() {
                 msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
-                msg.append("sorted", 0.0, tf(p.stat_filt, ui_font(12.0)));
+                msg.append(crate::i18n::t("trié"), 0.0, tf(p.stat_filt, ui_font(12.0)));
             }
             // The expression filter's rows in error: hidden, and said (as the web's).
             if let Some((n, first)) = tab.expr_errors.lock().ok().and_then(|e| e.clone()).filter(|_| tab.expr_mode) {
                 msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
-                msg.append(&format!("{} {} hidden ({first})", fmt_int(n), if n > 1 { "rows raise an error and are" } else { "row raises an error and is" }), 0.0, tf(p.warn, ui_font(12.0)));
+                msg.append(&if n > 1 { tr!("{} lignes en erreur, masquées ({})", fmt_int(n), first) } else { tr!("{} ligne en erreur, masquée ({})", fmt_int(n), first) }, 0.0, tf(p.warn, ui_font(12.0)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Switches, right to left: theme, type colours, charts, filter row, totals, spaced
@@ -983,20 +984,20 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 // disc reading "raw").
                 let lv = crate::sheet::theme::look();
                 let tip = match lv {
-                    crate::sheet::theme::ALL => "All colours · click: no type colours",
-                    crate::sheet::theme::NO_TYPES => "No type colours · click: raw values",
-                    _ => "Raw values: no colours, dots, links nor scales · click: all colours",
+                    crate::sheet::theme::ALL => crate::i18n::t("Toutes les couleurs · clic : sans les couleurs des types"),
+                    crate::sheet::theme::NO_TYPES => crate::i18n::t("Sans les couleurs des types · clic : valeurs brutes"),
+                    _ => crate::i18n::t("Valeurs brutes : ni couleurs, ni points, ni liens, ni échelles · clic : toutes les couleurs"),
                 };
                 if switch(ui, 18.0, 0.1, true, tip, &|pt, r, _| look_switch(pt, r, lv, &p)) {
                     let next = if lv == crate::sheet::theme::RAW { crate::sheet::theme::ALL } else { lv - 1 };
                     crate::sheet::theme::set_look(next);
                 }
                 ui.add_space(14.0);
-                if switch(ui, 15.0, 0.12, tab.show_filters, "Filter row", &|pt, r, c| icons::funnel(pt, r, true, if c == Color32::WHITE { p.accent_2 } else { c })) {
+                if switch(ui, 15.0, 0.12, tab.show_filters, crate::i18n::t("Ligne des filtres"), &|pt, r, c| icons::funnel(pt, r, true, if c == Color32::WHITE { p.accent_2 } else { c })) {
                     tab.show_filters = !tab.show_filters;
                 }
                 ui.add_space(14.0);
-                if switch(ui, 15.0, 0.12, tab.show_totals, "Totals row", &|pt, r, c| icons::sigma(pt, r, if c == Color32::WHITE { p.orange_txt } else { c })) {
+                if switch(ui, 15.0, 0.12, tab.show_totals, crate::i18n::t("Ligne des totaux"), &|pt, r, c| icons::sigma(pt, r, if c == Color32::WHITE { p.orange_txt } else { c })) {
                     tab.show_totals = !tab.show_totals;
                 }
                 ui.add_space(14.0);
@@ -1019,9 +1020,9 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 };
                 let next: &'static [u8] = if cur == b"\r\n" { b"\n" } else { b"\r\n" };
                 let er = pill(ui, "eol", None, eol, false, gray.0, gray.1, gray.2, m.sb_pill_h)
-                    .on_hover_text(format!("Line endings · click: switch to {}", if next == b"\n" { "LF" } else { "CRLF" }));
+                    .on_hover_text(tr!("Fins de ligne · clic : passer en {}", if next == b"\n" { "LF" } else { "CRLF" }));
                 let toggle_eol = er.clicked().then_some(next);
-                let head = if st.header { "Titles on line 1" } else { "No titles" };
+                let head = if st.header { crate::i18n::t("Titres sur la ligne 1") } else { crate::i18n::t("Sans titres") };
                 let detected = tenet_grid_engine::table::detected_header(&st.base);
                 // Auto, titles, numbered: as the web's menu (a text file has no titles: no pill).
                 let mut set_header: Option<bool> = None;
@@ -1029,11 +1030,11 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 let hr = pill(ui, "head", None, head, st.header == detected, gray.0, gray.1, gray.2, m.sb_pill_h);
                 egui::Popup::menu(&hr).frame(crate::sheet::theme::menu_frame(&p, &m)).show(|ui| {
                     crate::sheet::widgets::width(ui, 240.0);
-                    crate::sheet::widgets::head(ui, &p, "Line 1");
-                    let auto = format!("Auto (detected: {})", if detected { "titles" } else { "data" });
+                    crate::sheet::widgets::head(ui, &p, crate::i18n::t("Ligne 1"));
+                    let auto = tr!("Auto (détecté : {})", if detected { crate::i18n::t("titres") } else { crate::i18n::t("données") });
                     if crate::sheet::widgets::Item::new(&auto).checked(st.header == detected).show(ui, &p).clicked() { set_header = Some(detected); ui.close(); }
-                    if crate::sheet::widgets::Item::new("Titles on line 1").checked(st.header).show(ui, &p).clicked() { set_header = Some(true); ui.close(); }
-                    if crate::sheet::widgets::Item::new("No titles (columns numbered)").checked(!st.header).show(ui, &p).clicked() { set_header = Some(false); ui.close(); }
+                    if crate::sheet::widgets::Item::new(crate::i18n::t("Titres sur la ligne 1")).checked(st.header).show(ui, &p).clicked() { set_header = Some(true); ui.close(); }
+                    if crate::sheet::widgets::Item::new(crate::i18n::t("Sans titres (colonnes numérotées)")).checked(!st.header).show(ui, &p).clicked() { set_header = Some(false); ui.close(); }
                 });
                 }
                 let toggle_header = set_header.is_some_and(|h| h != st.header);
@@ -1051,9 +1052,9 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 let enc_auto = tab.open_opts.enc.is_none();
                 egui::Popup::menu(&er).frame(crate::sheet::theme::menu_frame(&p, &m)).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     crate::sheet::widgets::width(ui, 230.0);
-                    crate::sheet::widgets::head(ui, &p, "Read as");
+                    crate::sheet::widgets::head(ui, &p, crate::i18n::t("Lire comme"));
                     // What was detected, named (as the web's "Auto (UTF-8 BOM)") while it is in force.
-                    let auto_l = if enc_auto { format!("Auto ({etext})") } else { "Auto (detected)".to_string() };
+                    let auto_l = if enc_auto { tr!("Auto ({})", etext) } else { crate::i18n::t("Auto (détecté)").to_string() };
                     if crate::sheet::widgets::Item::new(&auto_l).checked(enc_auto).show(ui, &p).clicked() {
                         if !enc_auto { reopen.0 = Some(None); }
                         ui.close();
@@ -1065,27 +1066,27 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 });
                 let d = if st.base.dialect.lines { 0 } else { st.base.dialect.delim };
                 let (cap, name, fg, bg) = match d {
-                    b',' => (",", "Comma", p.cyan_txt, p.cyan),
-                    b';' => (";", "Semicolon", p.violet_txt, p.violet),
-                    b'\t' => ("⇥", "Tab", p.orange_txt, p.orange),
-                    0 => ("¶", "Raw text", p.ok_txt, p.ok_rgb),
-                    b'|' => ("|", "Pipe", p.pink_txt, p.pink),
-                    _ => ("?", "Other", p.pink_txt, p.pink),
+                    b',' => (",", crate::i18n::t("Virgule"), p.cyan_txt, p.cyan),
+                    b';' => (";", crate::i18n::t("Point-virgule"), p.violet_txt, p.violet),
+                    b'\t' => ("⇥", crate::i18n::t("Tabulation"), p.orange_txt, p.orange),
+                    0 => ("¶", crate::i18n::t("Texte brut"), p.ok_txt, p.ok_rgb),
+                    b'|' => ("|", crate::i18n::t("Barre verticale"), p.pink_txt, p.pink),
+                    _ => ("?", crate::i18n::t("Autre"), p.pink_txt, p.pink),
                 };
                 // Raw text says its language (as the web's "Raw text · Python").
                 let lang = crate::sheet::syntax::lang_of(&tab.name).label;
-                let shown = if d == 0 && lang != "Text" { format!("{name} · {lang}") } else { name.to_string() };
+                let shown = if d == 0 && lang != "Text" { format!("{name} · {}", if lang == "Log" { crate::i18n::t("Journal") } else { lang }) } else { name.to_string() };
                 let dr = pill(ui, "delim", Some(cap), &shown, tab.open_opts.delim.is_none(), fg, alpha(bg, 0.13), alpha(bg, 0.4), m.sb_pill_h);
                 egui::Popup::menu(&dr).frame(crate::sheet::theme::menu_frame(&p, &m)).show(|ui| {
                     crate::sheet::widgets::width(ui, 210.0);
-                    crate::sheet::widgets::head(ui, &p, "Split on");
+                    crate::sheet::widgets::head(ui, &p, crate::i18n::t("Séparer sur"));
                     let auto = tab.open_opts.delim.is_none();
-                    let auto_l = if auto { format!("Auto ({})", name.to_lowercase()) } else { "Auto (detected)".to_string() };
+                    let auto_l = if auto { tr!("Auto ({})", name.to_lowercase()) } else { crate::i18n::t("Auto (détecté)").to_string() };
                     if crate::sheet::widgets::Item::new(&auto_l).checked(auto).show(ui, &p).clicked() {
                         if !auto { reopen.1 = Some(None); }
                         ui.close();
                     }
-                    for (b, l) in [(b',', "Comma ,"), (b';', "Semicolon ;"), (b'\t', "Tab ⇥"), (b'|', "Pipe |"), (0u8, "Raw text ¶")] {
+                    for (b, l) in [(b',', crate::i18n::t("Virgule ,")), (b';', crate::i18n::t("Point-virgule ;")), (b'\t', crate::i18n::t("Tabulation ⇥")), (b'|', crate::i18n::t("Barre verticale |")), (0u8, crate::i18n::t("Texte brut ¶"))] {
                         if crate::sheet::widgets::Item::new(l).checked(!auto && b == d).show(ui, &p).clicked() {
                             reopen.1 = Some(Some(b));
                             ui.close();
@@ -1108,18 +1109,18 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                     job.append(" / ", 0.0, tf(sepc, ui_font(12.0)));
                 }
                 job.append(&fmt_int(total_a), 0.0, tf(p.stat_total, semibold(12.0)));
-                job.append(" rows  ·  ", 0.0, tf(p.status_fg, ui_font(12.0)));
+                job.append(&format!(" {}  ·  ", crate::i18n::t("lignes")), 0.0, tf(p.status_fg, ui_font(12.0)));
                 job.append(&st.ncols.to_string(), 0.0, tf(p.txt_hi, semibold(12.0)));
-                job.append(" columns", 0.0, tf(p.status_fg, ui_font(12.0)));
+                job.append(&format!(" {}", crate::i18n::t("colonnes")), 0.0, tf(p.status_fg, ui_font(12.0)));
                 let hidden = hidden_columns(tab);
                 if hidden > 0 {
-                    job.append(&format!(" ({} hidden)", fmt_int(hidden)), 0.0, tf(p.txt_dim, ui_font(12.0)));
+                    job.append(&format!(" ({})", tr!("{} masquées", fmt_int(hidden))), 0.0, tf(p.txt_dim, ui_font(12.0)));
                 }
-                ui.label(job).on_hover_text(format!(
-                    "{} · read in {:.0} ms{} · index {} · edits {}",
+                ui.label(job).on_hover_text(tr!(
+                    "{} · lu en {} ms{} · index {} · modifications {}",
                     fmt_size(st.base.size),
-                    st.base.load_time.as_secs_f64() * 1e3,
-                    tab.view_time.map_or(String::new(), |v| format!(" · view in {:.0} ms", v.as_secs_f64() * 1e3)),
+                    format!("{:.0}", st.base.load_time.as_secs_f64() * 1e3),
+                    tab.view_time.map_or(String::new(), |v| format!(" · {}", tr!("vue en {} ms", format!("{:.0}", v.as_secs_f64() * 1e3)))),
                     fmt_size(st.base.heap_bytes() as u64),
                     fmt_size(st.edit_bytes() as u64),
                 ));
@@ -1131,9 +1132,9 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 }
                 if let Some(c) = tab.grid.cursor {
                     let mut job = egui::text::LayoutJob::default();
-                    job.append("Row ", 0.0, tf(p.txt_dim, ui_font(12.0)));
+                    job.append(&format!("{} ", crate::i18n::t("Ligne")), 0.0, tf(p.txt_dim, ui_font(12.0)));
                     job.append(&fmt_int(c.row + 1), 0.0, tf(p.status_fg, medium(12.0)));
-                    job.append("  Col ", 0.0, tf(p.txt_dim, ui_font(12.0)));
+                    job.append(&format!("  {} ", crate::i18n::t("Col.")), 0.0, tf(p.txt_dim, ui_font(12.0)));
                     job.append(&(c.col + 1).to_string(), 0.0, tf(p.status_fg, medium(12.0)));
                     ui.label(job);
                 }
@@ -1146,15 +1147,16 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 // the rest of the file into one field.
                 if !st.base.odd.is_empty() || st.base.qerr > 0 {
                     let n = st.base.odd.len();
-                    let on = tab.restrict.as_ref().is_some_and(|r| r.label.starts_with("Irregular"));
+                    let on = tab.restrict.as_ref().is_some_and(|r| r.label == crate::i18n::t("Lignes irrégulières"));
                     let q = st.base.qerr as usize;
-                    let qs = format!("{} quote error{}", fmt_int(q), if q > 1 { "s" } else { "" });
+                    let qs = if q > 1 { tr!("{} erreurs de guillemets", fmt_int(q)) } else { tr!("{} erreur de guillemets", fmt_int(q)) };
+                    let irr = if n > 1 { tr!("{} lignes irrégulières", fmt_int(n)) } else { tr!("{} ligne irrégulière", fmt_int(n)) };
                     let text = match (n, q) {
                         (0, _) => qs,
-                        (_, 0) => format!("{} irregular row{}", fmt_int(n), if n > 1 { "s" } else { "" }),
-                        _ => format!("{} irregular row{} · {qs}", fmt_int(n), if n > 1 { "s" } else { "" }),
+                        (_, 0) => irr,
+                        _ => format!("{irr} · {qs}"),
                     };
-                    let tip = if n == 0 { "A quote opened in a field is not closed where it should be: what follows it, up to the next quote, is read as one field." } else { "Rows whose field count differs from the titles'. Click to show only them." };
+                    let tip = if n == 0 { crate::i18n::t("Un guillemet ouvert dans un champ n'est pas fermé là où il devrait l'être : ce qui le suit, jusqu'au guillemet suivant, est lu comme un seul champ.") } else { crate::i18n::t("Les lignes dont le nombre de champs diffère de celui des titres. Cliquer pour n'afficher qu'elles.") };
                     let r = pill(ui, "irr", None, &text, false, if on { p.on_warn } else { p.warn }, if on { p.warn } else { alpha(p.warn_rgb, 0.08) }, alpha(p.warn_rgb, 0.45), 20.0)
                         .on_hover_text(tip);
                     if r.clicked() && n > 0 {
@@ -1164,21 +1166,21 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                         } else {
                             let h = st.header as RowId;
                             let ids: Vec<RowId> = st.base.odd.iter().map(|&(r, _)| r).filter(|&r| r >= h).collect();
-                            tab.restrict_to("Irregular rows", ids, &ctx);
+                            tab.restrict_to(crate::i18n::t("Lignes irrégulières"), ids, &ctx);
                         }
                     }
                 }
                 // A log (raw text): following it is offered here, as the web's pill.
                 if crate::sheet::tools::tail::state(tab.uid).is_none() && st.base.dialect.lines && tab.path.is_some() {
-                    if pill(ui, "follow-offer", None, "Follow", false, p.txt_mut, alpha(p.hi, 0.04), alpha(p.hi, 0.15), 20.0).on_hover_text("Follow the end of the file (tail -f): new lines as they are written").clicked() {
+                    if pill(ui, "follow-offer", None, crate::i18n::t("Suivre"), false, p.txt_mut, alpha(p.hi, 0.04), alpha(p.hi, 0.15), 20.0).on_hover_text(crate::i18n::t("Suivre la fin du fichier (tail -f) : les nouvelles lignes à mesure qu'elles sont écrites")).clicked() {
                         follow_toggle = true;
                     }
                 }
                 if let Some(f) = crate::sheet::tools::tail::state(tab.uid) {
                     let (text, fg, bg) = match f {
-                        crate::sheet::tools::tail::Follow::On => ("Following", p.ok_txt, p.ok_rgb),
-                        crate::sheet::tools::tail::Follow::Paused => ("Following: paused", p.warn, p.warn_rgb),
-                        _ => ("Following: error", p.danger_txt, p.danger),
+                        crate::sheet::tools::tail::Follow::On => (crate::i18n::t("Suivi en cours"), p.ok_txt, p.ok_rgb),
+                        crate::sheet::tools::tail::Follow::Paused => (crate::i18n::t("Suivi : en pause"), p.warn, p.warn_rgb),
+                        _ => (crate::i18n::t("Suivi : erreur"), p.danger_txt, p.danger),
                     };
                     if pill(ui, "follow", None, text, false, fg, alpha(bg, 0.12), alpha(bg, 0.4), 20.0).clicked() {
                         follow_toggle = true;
@@ -1191,26 +1193,26 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 }
                 // Garbled accents: a chip, a click opens Clean up (as the web's).
                 if tab.garbled(&ctx) {
-                    let r = pill(ui, "moji", None, "⚠ Garbled accents", false, p.warn, alpha(p.warn_rgb, 0.12), alpha(p.warn_rgb, 0.4), 20.0).on_hover_text("Ã© for é: click to repair (Clean up)");
+                    let r = pill(ui, "moji", None, crate::i18n::t("⚠ Accents abîmés"), false, p.warn, alpha(p.warn_rgb, 0.12), alpha(p.warn_rgb, 0.4), 20.0).on_hover_text(crate::i18n::t("Ã© au lieu de é : cliquer pour réparer (Nettoyer)"));
                     if r.clicked() { open_clean = true; }
                 }
                 // Rows a tool marked (review, compare, schema, Insights): only them or all rows,
                 // the tints kept; right-click drops the marks (as the web's ◆ chip).
                 let marked = tab.marks.rows.len();
                 if marked > 0 {
-                    let label = if tab.marks_label.is_empty() { "marked rows".to_string() } else { tab.marks_label.clone() };
+                    let label = if tab.marks_label.is_empty() { crate::i18n::t("lignes marquées").to_string() } else { tab.marks_label.clone() };
                     // Their view: named after them (with their count, from Insights).
                     let only = tab.restrict.as_ref().is_some_and(|r| r.label.eq_ignore_ascii_case(&label) || r.label.ends_with(&format!(" {label}")));
                     let text = format!("◆ {} {label}", fmt_int(marked));
                     let r = pill(ui, "marks", None, &text, false, if only { p.txt_strong } else { p.accent_2 }, if only { alpha(p.prim, 0.3) } else { alpha(p.prim, 0.08) }, alpha(p.prim, 0.45), 20.0)
-                        .on_hover_text(format!("Click: {} · right-click: remove the marks", if only { "every row again, the tints kept" } else { "only these rows" }));
+                        .on_hover_text(tr!("Clic : {} · clic droit : retirer les marques", if only { crate::i18n::t("de nouveau toutes les lignes, teintes conservées") } else { crate::i18n::t("seulement ces lignes") }));
                     if r.clicked() {
                         if only {
                             tab.restrict = None;
                             tab.refresh(&ctx);
                         } else if let Some(st) = tab.st().cloned() {
                             let ids: Vec<RowId> = st.in_order(&tab.marks.rows);
-                            let l = if tab.marks_label.is_empty() { "Marked rows".to_string() } else { tab.marks_label.clone() };
+                            let l = if tab.marks_label.is_empty() { crate::i18n::t("Lignes marquées").to_string() } else { tab.marks_label.clone() };
                             tab.restrict_to(l, ids, &ctx);
                         }
                     }
@@ -1223,7 +1225,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 // The start row (Ctrl+B): a click shows it, the cursor left where it is; right-click removes it.
                 if let Some(text) = crate::sheet::tools::range::status(tab) {
                     let r = pill(ui, "start-row", None, &text, false, p.accent_2, alpha(p.accent, 0.08), alpha(p.accent, 0.45), 20.0)
-                        .on_hover_text("Click: show the start row · right-click: remove it · Ctrl+Shift+B: select from it to the cursor");
+                        .on_hover_text(crate::i18n::t("Clic : aller à la ligne de départ · clic droit : la retirer · Ctrl-Maj-B : sélectionner d'elle jusqu'au curseur"));
                     if r.clicked() { if let Err(e) = crate::sheet::tools::range::show_mark(tab) { tab.grid.notice = Some(e); } }
                     if r.secondary_clicked() { tab.grid.mark = None; }
                 }
@@ -1245,7 +1247,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 if let Some(e) = toggle_eol {
                     if let Some(t) = &mut tab.table { t.set_eol(e); }
                     tab.after_edit(false, &ctx);
-                    tab.grid.notice = Some(format!("Line endings set to {} — written at the next Save.", if e == b"\r\n" { "CRLF" } else { "LF" }));
+                    tab.grid.notice = Some(tr!("Fins de ligne réglées sur {} — écrites au prochain enregistrement.", if e == b"\r\n" { "CRLF" } else { "LF" }));
                 }
                 if reopen.0.is_some() || reopen.1.is_some() {
                     if tab.dirty() { reread_ask = Some(reopen); } else { tab.reopen_with(reopen.0, reopen.1, &ctx); }
@@ -1285,13 +1287,14 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
 /// A toast's kind, read from its words (the app passes plain text).
 fn toast_kind(text: &str, p: &Colors) -> (Color32, Icon) {
     let t = text.to_lowercase();
-    if ["could not", "cannot", "can't", "error", "failed", "invalid"].iter().any(|w| t.contains(w)) {
+    // Les mots de la phrase disent sa couleur, en anglais, en français et en espagnol.
+    if ["could not", "cannot", "can't", "error", "failed", "invalid", "impossible", "erreur", "échec", "échoué", "invalide", "no se pudo", "no se puede", "fall", "inválid"].iter().any(|w| t.contains(w)) {
         (p.danger, Icon::Warning)
-    } else if ["deleted", "removed"].iter().any(|w| t.contains(w)) {
+    } else if ["deleted", "removed", "supprimé", "retiré", "eliminad", "quitad"].iter().any(|w| t.contains(w)) {
         (p.danger, Icon::ToastDanger)
-    } else if ["warning", "nothing", "no ", "skipped", "irregular", "written in utf-8"].iter().any(|w| t.starts_with(w) || t.contains(&format!(" {w}"))) {
+    } else if ["warning", "nothing", "no ", "skipped", "irregular", "written in utf-8", "attention", "rien", "aucun", "ignoré", "irrégul", "aviso", "nada", "ningún", "ninguna", "omitid"].iter().any(|w| t.starts_with(w) || t.contains(&format!(" {w}"))) {
         (p.warn, Icon::ToastWarn)
-    } else if ["saved", "written", "copied", "done", "added", "created", "replaced", "merged", "split", "filled"].iter().any(|w| t.contains(w)) {
+    } else if ["saved", "written", "copied", "done", "added", "created", "replaced", "merged", "split", "filled", "enregistré", "écrit", "copié", "fait", "ajouté", "créé", "remplacé", "fusionné", "scindé", "découpé", "rempli", "guardad", "escrit", "copiad", "hecho", "añadid", "cread", "reemplazad", "combinad", "dividid", "rellenad"].iter().any(|w| t.contains(w)) {
         (p.ok, Icon::ToastOk)
     } else {
         (p.prim, Icon::ToastInfo)
@@ -1375,7 +1378,7 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
                 let uresp = ui.interact(ur, Id::unique(("toast-undo", key(t))), Sense::click());
                 let uh = ease(ctx, uresp.id, uresp.hovered());
                 ui.painter().rect(ur, 6.0, mix(p.surf, p.surf_2, uh), Stroke::new(1.0, mix(p.brd_2, p.prim, uh)), StrokeKind::Inside);
-                ui.painter().text(ur.center(), egui::Align2::CENTER_CENTER, "Undo", ui_font(12.5), mix(p.accent_2, p.txt_hi, uh));
+                ui.painter().text(ur.center(), egui::Align2::CENTER_CENTER, crate::i18n::t("Annuler"), ui_font(12.5), mix(p.accent_2, p.txt_hi, uh));
                 if uresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     undo = Some(k);
                 }

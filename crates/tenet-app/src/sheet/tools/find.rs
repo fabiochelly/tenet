@@ -6,6 +6,7 @@
 
 use super::edit_kit::{self as form, n, Btn, Snap};
 use super::{has_table, Command, Cx};
+use crate::i18n::{t, tr};
 use crate::sheet::app::Sheet as App;
 use crate::sheet::grid::Cell;
 use crate::sheet::icons::Icon;
@@ -238,8 +239,8 @@ fn step(tab: &mut Tab, dir: i32, ctx: &egui::Context, m: &Metrics) -> Option<&'s
     };
     // Round the end: past the last match forwards, before the first backwards.
     let wrapped = at.and_then(|a| match dir > 0 {
-        true if list.partition_point(|&x| x <= a) == list.len() => Some("Wrapped to the top of the rows shown"),
-        false if list.partition_point(|&x| x < a) == 0 => Some("Wrapped to the bottom of the rows shown"),
+        true if list.partition_point(|&x| x <= a) == list.len() => Some(t("Retour au début des lignes affichées")),
+        false if list.partition_point(|&x| x < a) == 0 => Some(t("Retour à la fin des lignes affichées")),
         _ => None,
     });
     let (row, col) = list[k];
@@ -279,14 +280,14 @@ fn position(tab: &Tab, w: &Work) -> (String, bool) {
         return (String::new(), false);
     }
     if w.error.is_some() {
-        return ("invalid".into(), true);
+        return (t("invalide").into(), true);
     }
     if w.count.is_some() {
         return (format!("{}…", n(w.found.load(Ordering::Relaxed))), false);
     }
     let total = w.total;
     if total == 0 {
-        return ("No match".into(), true);
+        return (t("Aucune occurrence").into(), true);
     }
     let list = &tab.find.matches;
     if let Some(c) = tab.grid.cursor {
@@ -294,7 +295,8 @@ fn position(tab: &Tab, w: &Work) -> (String, bool) {
             return (format!("{} / {}", n(k + 1), n(total)), false);
         }
     }
-    (format!("{}{} match{}", n(total), if total > list.len() { "+" } else { "" }, if total == 1 { "" } else { "es" }), false)
+    let more = if total > list.len() { "+" } else { "" };
+    (if total == 1 { tr!("{}{} occurrence", n(total), more) } else { tr!("{}{} occurrences", n(total), more) }, false)
 }
 
 fn show(ui: &mut Ui, tab: &mut Tab, w: &mut Work, p: &Palette, m: &Metrics, ctx: &egui::Context) {
@@ -311,15 +313,15 @@ fn show(ui: &mut Ui, tab: &mut Tab, w: &mut Work, p: &Palette, m: &Metrics, ctx:
             // "Find & replace in the rows shown:"
             let mut job = egui::text::LayoutJob::default();
             let f = |font| egui::TextFormat { font_id: font, color: p.txt, ..Default::default() };
-            job.append("Find & replace in the ", 0.0, f(form::ui_font(13.0)));
-            job.append("rows shown", 0.0, f(form::semibold(13.0)));
-            job.append(":", 0.0, f(form::ui_font(13.0)));
+            job.append(t("Rechercher et remplacer dans les "), 0.0, f(form::ui_font(13.0)));
+            job.append(t("lignes affichées"), 0.0, f(form::semibold(13.0)));
+            job.append(t(" :"), 0.0, f(form::ui_font(13.0)));
             let g = ui.painter().layout_job(job);
             let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
             ui.painter().galley(r.min, g, p.txt);
 
             let fid = Id::unique(("find-field", tab.uid));
-            let fr = form::field(ui, p, fid, &mut tab.find.text, "Find text...", 240.0, w.error.is_some());
+            let fr = form::field(ui, p, fid, &mut tab.find.text, t("Texte à chercher…"), 240.0, w.error.is_some());
             if std::mem::take(&mut tab.find.focus) {
                 fr.request_focus();
                 if let Some(mut s) = egui::TextEdit::load_state(ctx, fid) {
@@ -347,23 +349,23 @@ fn show(ui: &mut Ui, tab: &mut Tab, w: &mut Work, p: &Palette, m: &Metrics, ctx:
             let g = ui.painter().layout_no_wrap(pos, form::ui_font(12.0), col);
             let (r, _) = ui.allocate_exact_size(vec2(g.size().x.max(56.0), 26.0), Sense::hover());
             ui.painter().galley(pos2((r.center().x - g.size().x / 2.0).round(), (r.center().y - g.size().y / 2.0).round()), g, col);
-            if arrow(ui, p, "›").on_hover_text("Next match (Enter, F3)").clicked() {
+            if arrow(ui, p, "›").on_hover_text(t("Occurrence suivante (Entrée, F3)")).clicked() {
                 go = Some(1);
             }
             ui.spacing_mut().item_spacing.x = 15.0;
             ui.add_space(13.0);
 
-            let rr = form::field(ui, p, Id::unique(("replace-field", tab.uid)), &mut tab.find.replace, "Replace with...", 240.0, false);
-            let mut opts = vec!["All columns".to_string()];
+            let rr = form::field(ui, p, Id::unique(("replace-field", tab.uid)), &mut tab.find.replace, t("Remplacer par…"), 240.0, false);
+            let mut opts = vec![t("Toutes les colonnes").to_string()];
             opts.extend(form::headers(tab));
             let mut sel = tab.find.col.map_or(0, |c| c + 1);
             if form::select(ui, p, m, Id::unique(("find-col", tab.uid)), &mut sel, &opts, 220.0) {
                 tab.find.col = sel.checked_sub(1);
             }
-            form::checkbox_with(ui, p, &mut tab.find.regex, "Regex", p.txt, 6.0).on_hover_text("$1, $2… in the replacement");
-            form::checkbox_with(ui, p, &mut tab.find.match_case, "Match case", p.txt, 6.0);
+            form::checkbox_with(ui, p, &mut tab.find.regex, "Regex", p.txt, 6.0).on_hover_text(t("$1, $2… dans le remplacement"));
+            form::checkbox_with(ui, p, &mut tab.find.match_case, t("Respecter la casse"), p.txt, 6.0);
             let can = !tab.find.text.is_empty() && w.error.is_none() && w.replace.is_none();
-            apply = form::button_icon(ui, p, Btn::Warn, Some(Icon::Bolt), "Apply", can).clicked();
+            apply = form::button_icon(ui, p, Btn::Warn, Some(Icon::Bolt), t("Appliquer"), can).clicked();
             // A pattern that does not compile: why, where the count of the last replace goes.
             let (note, col) = match &w.error {
                 Some(e) => (e.as_str(), p.warn),

@@ -171,6 +171,7 @@ pub fn code_files(root: &Path, settings: &Settings, extensions: &[&str]) -> Vec<
             if let Ok(e) = entry
                 && e.file_type().is_some_and(|t| t.is_file())
                 && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| extensions.iter().any(|w| x.eq_ignore_ascii_case(w)))
+                && !e.metadata().is_ok_and(|m| m.len() > crate::sheet::BIG_FILE)
             {
                 local.1.push(e.into_path());
                 if local.1.len() >= 256 {
@@ -345,7 +346,8 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
                 let Ok(e) = entry else {
                     return WalkState::Continue;
                 };
-                if !e.file_type().is_some_and(|t| t.is_file()) {
+                // Un fichier au-delà de `sheet::BIG_FILE` n'est pas fouillé : il ralentirait toute la recherche.
+                if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().is_ok_and(|m| m.len() > crate::sheet::BIG_FILE) {
                     return WalkState::Continue;
                 }
                 let rel = PathBuf::from(relative(&root, e.path()));

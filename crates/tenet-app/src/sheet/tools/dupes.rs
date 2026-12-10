@@ -26,6 +26,7 @@
 
 use super::analysis_kit::{self as kit, Btn};
 use super::{Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::icons::{self, Icon};
 use crate::sheet::job::Job;
 use crate::sheet::tab::{Restrict, Tab};
@@ -42,17 +43,17 @@ use std::time::{Duration, Instant};
 
 /// The cleanings a field can go through: (key, label).
 const FNS: [(&str, &str); 8] = [
-    ("loose", "Ignore case and spaces"),
-    ("exact", "Exactly as written"),
-    ("slug", "Slug: no case, accents, symbols"),
-    ("digits", "Digits only"),
-    ("phone", "Phone number"),
+    ("loose", "Ignorer la casse et les espaces"),
+    ("exact", "Exactement comme écrit"),
+    ("slug", "Slug : sans casse, accents ni symboles"),
+    ("digits", "Chiffres seulement"),
+    ("phone", "Numéro de téléphone"),
     ("email", "E-mail"),
-    ("sound", "Sounds like"),
-    ("fx", "Formula on v…"),
+    ("sound", "Se prononce comme"),
+    ("fx", "Formule sur v…"),
 ];
 /// "Sounds like": how close the spellings must be once the sounds match.
-const TOL: [(f64, &str); 3] = [(0.9, "Very close"), (0.8, "Close"), (0.7, "Loose")];
+const TOL: [(f64, &str); 3] = [(0.9, "Très proche"), (0.8, "Proche"), (0.7, "Large")];
 const SOUND: usize = 6;
 const FX: usize = 7;
 
@@ -70,9 +71,9 @@ impl CrossKind {
     /// As the column select lists it, above the columns.
     fn label(self) -> &'static str {
         match self {
-            CrossKind::Name => "Person's name (any order)",
-            CrossKind::Phone => "Any phone column",
-            CrossKind::Email => "Any e-mail column",
+            CrossKind::Name => t("Nom de la personne (dans n'importe quel ordre)"),
+            CrossKind::Phone => t("N'importe quelle colonne de téléphone"),
+            CrossKind::Email => t("N'importe quelle colonne d'e-mail"),
         }
     }
 }
@@ -92,20 +93,20 @@ pub struct Cross {
     pub country: Option<String>,
 }
 
-const NAME_MODES: [&str; 4] = ["Same words, any order", "Or sounding alike", "Or an initial (J. Dupont)", "Or sounding alike, or an initial"];
-const MAIL_MODES: [&str; 2] = ["Ignore case", "Ignore case, +tags, gmail dots"];
+const NAME_MODES: [&str; 4] = ["Mêmes mots, dans n'importe quel ordre", "Ou qui se prononcent pareil", "Ou une initiale (J. Dupont)", "Ou qui se prononcent pareil, ou une initiale"];
+const MAIL_MODES: [&str; 2] = ["Ignorer la casse", "Ignorer la casse, les +étiquettes, les points gmail"];
 /// The countries a phone cross-check reads national numbers in.
-const CCS: [(u16, &str); 12] = [(33, "France"), (32, "Belgium"), (41, "Switzerland"), (352, "Luxembourg"), (1, "US, Canada"), (44, "United Kingdom"), (49, "Germany"), (34, "Spain"), (39, "Italy"), (351, "Portugal"), (31, "Netherlands"), (212, "Morocco")];
+const CCS: [(u16, &str); 12] = [(33, "France"), (32, "Belgique"), (41, "Suisse"), (352, "Luxembourg"), (1, "États-Unis, Canada"), (44, "Royaume-Uni"), (49, "Allemagne"), (34, "Espagne"), (39, "Italie"), (351, "Portugal"), (31, "Pays-Bas"), (212, "Maroc")];
 
 impl Cross {
     /// The mode select's options and the current one.
     fn modes(&self) -> (Vec<String>, usize) {
         match self.kind {
-            CrossKind::Name => (NAME_MODES.iter().map(|s| s.to_string()).collect(), self.sound as usize + 2 * self.initials as usize),
-            CrossKind::Email => (MAIL_MODES.iter().map(|s| s.to_string()).collect(), self.canon as usize),
+            CrossKind::Name => (NAME_MODES.iter().map(|&s| t(s).to_string()).collect(), self.sound as usize + 2 * self.initials as usize),
+            CrossKind::Email => (MAIL_MODES.iter().map(|&s| t(s).to_string()).collect(), self.canon as usize),
             CrossKind::Phone => {
-                let mut o: Vec<(u16, String)> = CCS.iter().map(|&(cc, n)| (cc, format!("Numbers of {n} (+{cc})"))).collect();
-                if !o.iter().any(|x| x.0 == self.cc) { o.push((self.cc, format!("Numbers of +{}", self.cc))) }
+                let mut o: Vec<(u16, String)> = CCS.iter().map(|&(cc, n)| (cc, tr!("Numéros de {} (+{})", t(n), cc))).collect();
+                if !o.iter().any(|x| x.0 == self.cc) { o.push((self.cc, tr!("Numéros du +{}", self.cc))) }
                 let sel = o.iter().position(|x| x.0 == self.cc).unwrap_or(0);
                 (o.into_iter().map(|x| x.1).collect(), sel)
             }
@@ -123,9 +124,9 @@ impl Cross {
     /// In words: "name (or sounding alike)", "any phone (+33)".
     fn text(&self) -> String {
         match self.kind {
-            CrossKind::Name => format!("name{}", match (self.sound, self.initials) { (false, false) => "", (true, false) => " (or sounding alike)", (false, true) => " (or an initial)", _ => " (or sounding alike, or an initial)" }),
-            CrossKind::Phone => format!("any phone (+{})", self.cc),
-            CrossKind::Email => format!("any e-mail{}", if self.canon { " (+tags ignored)" } else { "" }),
+            CrossKind::Name => t(match (self.sound, self.initials) { (false, false) => "nom", (true, false) => "nom (ou qui se prononce pareil)", (false, true) => "nom (ou une initiale)", _ => "nom (ou qui se prononce pareil, ou une initiale)" }).to_string(),
+            CrossKind::Phone => tr!("n'importe quel téléphone (+{})", self.cc),
+            CrossKind::Email => t(if self.canon { "n'importe quel e-mail (+étiquettes ignorées)" } else { "n'importe quel e-mail" }).to_string(),
         }
     }
 }
@@ -164,7 +165,7 @@ pub struct DupMarks {
     shown: Mutex<Option<(std::sync::Weak<Vec<RowId>>, usize, Arc<Vec<u64>>)>>,
 }
 
-pub const VIEW_LABEL: &str = "Duplicates only";
+pub const VIEW_LABEL: &str = "Doublons seulement";
 
 #[cfg(test)]
 impl KeyDraft {
@@ -201,12 +202,12 @@ impl DupMarks {
 
     /// The spec in words: `Email OR Last name + First name (slug)`.
     pub fn spec_text(&self) -> String {
-        if self.exact { format!("{} (exact comparison)", spec_text(&self.keys)) } else { spec_text(&self.keys) }
+        if self.exact { tr!("{} (comparaison exacte)", spec_text(&self.keys)) } else { spec_text(&self.keys) }
     }
 
     /// Why group g's rows are duplicates, and how sure: "97 % — same e-mail · same phone".
     pub fn why(&self, g: u32) -> String {
-        format!("{} % sure — {}", self.dupes.confidence(g), self.dupes.reason(g))
+        tr!("{} % sûr — {}", self.dupes.confidence(g), self.dupes.reason(g))
     }
 }
 
@@ -226,7 +227,7 @@ fn spec_text(keys: &[KeyDraft]) -> String {
         let how = if f.func == 0 { String::new() } else if f.func == FX { format!(" ({})", f.expr) } else { format!(" ({})", FNS[f.func].0) };
         format!("{}{how}", f.col)
     }).collect::<Vec<_>>().join(" + ")).filter(|s| !s.is_empty()).collect();
-    if ks.is_empty() { "the whole row".into() } else { ks.join(" OR ") }
+    if ks.is_empty() { t("toute la ligne").into() } else { ks.join(format!(" {} ", t("OU")).as_str()) }
 }
 
 /// `compile`, the rules reading values as they are when `exact`.
@@ -560,7 +561,7 @@ impl Dialog {
         self.changed = None;
         match rules_of(&headers, &self.keys, self.exact) {
             Err(e) => { self.error = Some(e); self.count = None; }
-            Ok(None) => { self.error = Some("A column of the keys is gone.".into()); self.count = None; }
+            Ok(None) => { self.error = Some(t("Une colonne des clés n'existe plus.").into()); self.count = None; }
             Ok(Some(rules)) => {
                 self.error = None;
                 if self.current().is_some() { self.count = None; return; }
@@ -589,21 +590,21 @@ impl Dialog {
             // Head: "Key 1  every field must match  ×".
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                ui.label(egui::RichText::new(format!("Key {}", ki + 1)).font(crate::sheet::grid::semibold(12.5)).color(p.txt_hi));
-                ui.label(egui::RichText::new(if key.fields.len() > 1 { "every field must match" } else { "this field must match" }).font(kit::ui(12.5)).color(p.txt_dim));
+                ui.label(egui::RichText::new(tr!("Clé {}", ki + 1)).font(crate::sheet::grid::semibold(12.5)).color(p.txt_hi));
+                ui.label(egui::RichText::new(if key.fields.len() > 1 { t("chaque champ doit correspondre") } else { t("ce champ doit correspondre") }).font(kit::ui(12.5)).color(p.txt_dim));
                 if nkeys > 1 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::x_button(ui, p).on_hover_text("Remove this key").clicked() { *edit = Some(Edit::DropKey(ki)); }
+                        if kit::x_button(ui, p).on_hover_text(t("Retirer cette clé")).clicked() { *edit = Some(Edit::DropKey(ki)); }
                     });
                 }
             });
             ui.add_space(6.0);
             // The column select: the cross-checks first, then the columns.
-            let mut cols = vec!["Column…".to_string()];
+            let mut cols = vec![t("Colonne…").to_string()];
             cols.extend(CrossKind::ALL.iter().map(|k| k.label().to_string()));
             cols.extend(headers.iter().cloned());
-            let fns: Vec<String> = FNS.iter().map(|f| f.1.to_string()).collect();
-            let tols: Vec<String> = TOL.iter().map(|t| t.1.to_string()).collect();
+            let fns: Vec<String> = FNS.iter().map(|f| t(f.1).to_string()).collect();
+            let tols: Vec<String> = TOL.iter().map(|x| t(x.1).to_string()).collect();
             let nx = CrossKind::ALL.len();
             for (fi, f) in key.fields.iter_mut().enumerate() {
                 let id = ui.scope_id().with(("dk", ki, fi));
@@ -632,11 +633,11 @@ impl Dialog {
                         } else if f.func == FX {
                             let bad = error.as_deref().is_some_and(|e| e.starts_with(&format!("{}:", f.col)));
                             let r = kit::text_field(ui, p, id.with("expr"), vec2(unit, 28.0), &mut f.expr, "firstNumber(v)", kit::mono(12.5), bad)
-                                .on_hover_text("v is the cell's text, e.g. left(slug(v), 5)");
+                                .on_hover_text(t("v est le texte de la cellule, p. ex. left(slug(v), 5)"));
                             if r.changed() { *edit = Some(Edit::Touch); }
                         }
                     }
-                    if kit::x_button(ui, p).on_hover_text("Remove this field").clicked() { *edit = Some(Edit::DropField(ki, fi)); }
+                    if kit::x_button(ui, p).on_hover_text(t("Retirer ce champ")).clicked() { *edit = Some(Edit::DropField(ki, fi)); }
                 });
                 if let Some(c) = &mut f.cross {
                     ui.add_space(5.0);
@@ -644,7 +645,7 @@ impl Dialog {
                 }
                 ui.add_space(5.0);
             }
-            if kit::link(ui, p, "+ Field", 12.5).clicked() { *edit = Some(Edit::AddField(ki)); }
+            if kit::link(ui, p, t("+ Champ"), 12.5).clicked() { *edit = Some(Edit::AddField(ki)); }
         });
     }
 
@@ -652,14 +653,14 @@ impl Dialog {
     fn smart_list(&mut self, ui: &mut Ui, p: &Palette, edit: &mut Option<Edit>) {
         let s = self.smart.lock().unwrap();
         if s.roles.is_none() {
-            kit::progress(ui, p, None, "Looking at the columns…");
+            kit::progress(ui, p, None, t("Examen des colonnes…"));
             return;
         }
         if s.items.is_empty() {
-            kit::note_colored(ui, p, "No name, e-mail or phone column recognised: build the keys below.", p.txt_dim, p.txt_hi, 12.0);
+            kit::note_colored(ui, p, t("Aucune colonne de nom, d'e-mail ou de téléphone reconnue : construisez les clés ci-dessous."), p.txt_dim, p.txt_hi, 12.0);
             return;
         }
-        kit::label(ui, p, "Suggested cross-checks");
+        kit::label(ui, p, t("Vérifications croisées suggérées"));
         let w = ui.available_width();
         for (k, it) in s.items.iter().enumerate() {
             let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
@@ -672,9 +673,9 @@ impl Dialog {
                 pt.rect_filled(r, 5.0, alpha(p.hi, 0.06));
             }
             let (count, ccolor) = match it.count {
-                None => ("counting…".to_string(), p.txt_dim),
-                Some((_, 0, _)) => ("no duplicate".to_string(), p.txt_dim),
-                Some((rows, groups, sure)) => (format!("{} · {}{}", super::form::plural(rows, "row"), super::form::plural(groups, "group"), if it.review || sure == groups || sure == 0 { String::new() } else { format!(" · {} sure", kit::n(sure)) }), p.txt_mut),
+                None => (t("décompte…").to_string(), p.txt_dim),
+                Some((_, 0, _)) => (t("aucun doublon").to_string(), p.txt_dim),
+                Some((rows, groups, sure)) => (format!("{} · {}{}", rows_n(rows), groups_n(groups), if it.review || sure == groups || sure == 0 { String::new() } else { format!(" · {}", tier(0, sure)) }), p.txt_mut),
             };
             let cg = pt.layout_no_wrap(count, kit::ui(12.0), ccolor);
             let tw = (w - 20.0 - cg.size().x - 16.0).max(40.0);
@@ -697,17 +698,17 @@ impl Dialog {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(egui::RichText::new("Groups").font(kit::ui(12.0)).color(p.txt_mut));
+            ui.label(egui::RichText::new(t("Groupes")).font(kit::ui(12.0)).color(p.txt_mut));
             let (sure, likely, review) = (d.count_scored(90, 101), d.count_scored(70, 90), d.count_scored(0, 70));
             let mut job = egui::text::LayoutJob::default();
-            for (k, (n, what, c)) in [(sure, "sure", p.ok_txt), (likely, "likely", p.accent_2), (review, "to review", p.warn)].into_iter().enumerate() {
+            for (k, (n, c)) in [(sure, p.ok_txt), (likely, p.accent_2), (review, p.warn)].into_iter().enumerate() {
                 if n == 0 { continue }
                 if k > 0 && !job.text.is_empty() { job.append(" · ", 0.0, egui::TextFormat::simple(kit::ui(12.0), p.txt_dim)); }
-                job.append(&format!("{} {what}", kit::n(n)), 0.0, egui::TextFormat::simple(kit::ui(12.0), c));
+                job.append(&tier(k, n), 0.0, egui::TextFormat::simple(kit::ui(12.0), c));
             }
             ui.label(job);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let opts: Vec<String> = ["Least sure first", "Surest first", "In file order"].iter().map(|s| s.to_string()).collect();
+                let opts: Vec<String> = [t("Les moins sûrs d'abord"), t("Les plus sûrs d'abord"), t("Dans l'ordre du fichier")].iter().map(|s| s.to_string()).collect();
                 let mut k = match self.order { Order::LeastSure => 0, Order::SurestFirst => 1, Order::File => 2 };
                 if kit::select(ui, p, ui.scope_id().with("dk-order"), vec2(170.0, 24.0), &mut k, &opts) {
                     self.order = [Order::LeastSure, Order::SurestFirst, Order::File][k];
@@ -739,7 +740,7 @@ impl Dialog {
         show.truncate(5);
         let w = ui.available_width();
         let rest = ((w - 52.0 - 250.0 - 58.0) / show.len().max(1) as f32).max(110.0);
-        let mut cols = vec![("Sure".to_string(), 52.0, true), ("Why".to_string(), 250.0, false), ("Row".to_string(), 58.0, true)];
+        let mut cols = vec![(t("Sûr").to_string(), 52.0, true), (t("Pourquoi").to_string(), 250.0, false), (t("Ligne").to_string(), 58.0, true)];
         cols.extend(show.iter().map(|&c| (headers.get(c).cloned().unwrap_or_default(), rest, false)));
         let mut tmp = Vec::new();
         let mut cell = |r: usize, c: usize| -> (String, Color32) {
@@ -748,13 +749,34 @@ impl Dialog {
             match (c, id) {
                 (0, _) if first => { let s = d.confidence(g); (format!("{s} %"), tier_color(p, s)) }
                 (1, _) if first => (d.reason(g), p.txt),
-                (1, None) => (format!("+{} more rows", kit::n(d.members(g).len() - PREVIEW_ROWS)), p.txt_dim),
+                (1, None) => (tr!("+{} lignes de plus", kit::n(d.members(g).len() - PREVIEW_ROWS)), p.txt_dim),
                 (2, Some(id)) => (kit::n(file_number(st, id)), p.txt_dim),
                 (c, Some(id)) if c >= 3 => (st.with_cell(id, show[c - 3], &mut tmp, |v| v.to_string()), if first { p.txt_hi } else { p.txt }),
                 _ => (String::new(), p.txt),
             }
         };
         kit::Table { id: ui.scope_id().with("dk-preview"), cols, rows: lines.len(), max_h: 230.0, row_h: 24.0, cell: &mut cell }.show(ui, p);
+    }
+}
+
+/// "1 row" / "3 rows".
+fn rows_n(n: usize) -> String {
+    if n == 1 { tr!("{} ligne", kit::n(n)) } else { tr!("{} lignes", kit::n(n)) }
+}
+
+/// "1 group" / "3 groups".
+fn groups_n(n: usize) -> String {
+    if n == 1 { tr!("{} groupe", kit::n(n)) } else { tr!("{} groupes", kit::n(n)) }
+}
+
+/// n groups of a tier: 0 sure, 1 likely, 2 to review.
+fn tier(k: usize, n: usize) -> String {
+    match (k, n == 1) {
+        (0, true) => tr!("{} sûr", kit::n(n)),
+        (0, false) => tr!("{} sûrs", kit::n(n)),
+        (1, true) => tr!("{} probable", kit::n(n)),
+        (1, false) => tr!("{} probables", kit::n(n)),
+        _ => tr!("{} à revoir", kit::n(n)),
     }
 }
 
@@ -775,9 +797,9 @@ fn cross_columns(ui: &mut Ui, p: &Palette, id: egui::Id, c: &mut Cross, headers:
         }
         if let Some(k) = drop { c.cols.remove(k); *edit = Some(Edit::Touch); }
         if c.cols.is_empty() {
-            ui.label(egui::RichText::new("no column yet").font(kit::ui(12.0)).color(p.warn));
+            ui.label(egui::RichText::new(t("pas encore de colonne")).font(kit::ui(12.0)).color(p.warn));
         }
-        let mut add = vec!["+ Column…".to_string()];
+        let mut add = vec![t("+ Colonne…").to_string()];
         let left: Vec<&String> = headers.iter().filter(|h| !c.cols.contains(h)).collect();
         add.extend(left.iter().map(|h| h.to_string()));
         let mut k = 0;
@@ -786,8 +808,8 @@ fn cross_columns(ui: &mut Ui, p: &Palette, id: egui::Id, c: &mut Cross, headers:
             *edit = Some(Edit::Touch);
         }
         if c.kind == CrossKind::Phone {
-            let mut opts = vec!["Country column: none".to_string()];
-            opts.extend(headers.iter().map(|h| format!("Country: {h}")));
+            let mut opts = vec![t("Colonne pays : aucune").to_string()];
+            opts.extend(headers.iter().map(|h| tr!("Pays : {}", h)));
             let mut k = c.country.as_ref().and_then(|n| headers.iter().position(|h| h == n)).map_or(0, |i| i + 1);
             if kit::select(ui, p, id.with("country"), vec2(170.0, 24.0), &mut k, &opts) {
                 c.country = k.checked_sub(1).map(|i| headers[i].clone());
@@ -805,7 +827,7 @@ fn col_chip(ui: &mut Ui, p: &Palette, text: &str) -> bool {
     pt.rect(r, 12.0, alpha(p.gray, 0.12), Stroke::new(1.0, p.brd), StrokeKind::Inside);
     pt.galley(pos2(r.min.x + 10.0, kit::snap(ui, r.center().y - g.size().y / 2.0)), g, p.txt_hi);
     let xr = Rect::from_center_size(pos2(r.max.x - 12.0, r.center().y), vec2(18.0, 18.0));
-    let resp = ui.interact(xr, ui.scope_id().with(("chip-x", text)), Sense::click()).on_hover_text("Leave this column out");
+    let resp = ui.interact(xr, ui.scope_id().with(("chip-x", text)), Sense::click()).on_hover_text(t("Laisser cette colonne de côté"));
     let hot = resp.hovered();
     if hot { pt.rect_filled(xr, 9.0, alpha(p.danger, 0.2)); }
     icons::cross(pt, Rect::from_center_size(xr.center(), vec2(8.0, 8.0)), 1.4, if hot { p.danger_txt } else { p.txt_dim });
@@ -862,8 +884,8 @@ impl Tool for Dialog {
         let mut go: Option<bool> = None; // Some(true): delete, Some(false): mark
         let mut cancel = false;
         let (_, open) = kit::modal(cx, "dedupe", 760.0, |ui, cx| {
-            kit::title(ui, p, "Duplicates");
-            kit::note_colored(ui, p, "Rows are duplicates when **any** key matches; within a key, **every** field must match once cleaned. A key whose fields are not all filled is ignored for that row. Groups chain: rows sharing an e-mail with one and a phone with another are one group. No field: the whole row. A **cross-check** reads several columns alike (a name in any order, any phone or e-mail column); each group says how sure it is.", p.txt_mut, p.txt_hi, 12.0);
+            kit::title(ui, p, t("Doublons"));
+            kit::note_colored(ui, p, t("Des lignes sont en double quand **une** clé correspond ; dans une clé, **chaque** champ doit correspondre une fois nettoyé. Une clé dont les champs ne sont pas tous remplis est ignorée pour cette ligne. Les groupes s'enchaînent : des lignes qui partagent un e-mail avec l'une et un téléphone avec une autre forment un seul groupe. Aucun champ : toute la ligne. Une **vérification croisée** lit plusieurs colonnes de la même façon (un nom dans n'importe quel ordre, n'importe quelle colonne de téléphone ou d'e-mail) ; chaque groupe dit à quel point il est sûr."), p.txt_mut, p.txt_hi, 12.0);
             ui.add_space(14.0);
             // The keys: the suggestions, the keys themselves. In the dialog's own scroll.
             self.smart_list(ui, p, &mut edit);
@@ -872,7 +894,7 @@ impl Tool for Dialog {
                 if ki > 0 {
                     ui.add_space(4.0);
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "OR", crate::sheet::grid::semibold(11.0), p.accent_2);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, t("OU"), crate::sheet::grid::semibold(11.0), p.accent_2);
                     ui.add_space(4.0);
                 }
                 self.key_box(ui, cx, ki, &mut edit);
@@ -880,25 +902,25 @@ impl Tool for Dialog {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if kit::button(ui, p, "+ Key (or)", Btn::Outline, true).clicked() { edit = Some(Edit::AddKey); }
-                if kit::button(ui, p, "Suggest keys", Btn::Outline, true).clicked() { edit = Some(Edit::Suggest); }
+                if kit::button(ui, p, t("+ Clé (ou)"), Btn::Outline, true).clicked() { edit = Some(Edit::AddKey); }
+                if kit::button(ui, p, t("Suggérer des clés"), Btn::Outline, true).clicked() { edit = Some(Edit::Suggest); }
             });
             group_rule(ui, p);
             // The options.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(egui::RichText::new("Delete keeps, in each group:").font(kit::ui(12.0)).color(p.txt_mut));
-                if kit::radio(ui, p, !self.keep_last, "Its first row").clicked() { self.keep_last = false; }
-                if kit::radio(ui, p, self.keep_last, "Its last row").clicked() { self.keep_last = true; }
+                ui.label(egui::RichText::new(t("La suppression garde, dans chaque groupe :")).font(kit::ui(12.0)).color(p.txt_mut));
+                if kit::radio(ui, p, !self.keep_last, t("Sa première ligne")).clicked() { self.keep_last = false; }
+                if kit::radio(ui, p, self.keep_last, t("Sa dernière ligne")).clicked() { self.keep_last = true; }
             });
             ui.add_space(8.0);
-            if kit::checkbox(ui, p, &mut self.exact, "Exact comparison (case and spaces count)").on_hover_text("Every value as it is written: no cleaning. Rows differing by a capital or a space are not duplicates").clicked() { edit = Some(Edit::Touch); }
+            if kit::checkbox(ui, p, &mut self.exact, t("Comparaison exacte (la casse et les espaces comptent)")).on_hover_text(t("Chaque valeur telle qu'elle est écrite : aucun nettoyage. Des lignes qui diffèrent d'une majuscule ou d'un espace ne sont pas des doublons")).clicked() { edit = Some(Edit::Touch); }
             group_rule(ui, p);
             // The result.
             let total = kit::n(self.rows);
             let mut ready = false;
             if self.cutting.is_some() {
-                kit::progress(ui, p, None, "Deleting the duplicates…");
+                kit::progress(ui, p, None, t("Suppression des doublons…"));
             } else if let Some(e) = &self.error {
                 kit::note_colored(ui, p, e, p.warn, p.warn, 12.0);
             } else if let Some(f) = self.current() {
@@ -906,26 +928,32 @@ impl Tool for Dialog {
                 let (dup, groups) = (d.removable(), d.groups());
                 let text = if dup > 0 {
                     let per = if f.rules.len() > 1 {
-                        format!(" — {}", d.hits.iter().enumerate().map(|(i, h)| format!("key {}: {} rows", i + 1, kit::n(*h))).collect::<Vec<_>>().join(" · "))
+                        format!(" — {}", d.hits.iter().enumerate().map(|(i, h)| tr!("clé {} : {} lignes", i + 1, kit::n(*h))).collect::<Vec<_>>().join(" · "))
                     } else { String::new() };
-                    format!("**{}** rows in **{}** group{}{per}. Delete keeps one row per group: **{}** deleted (all {total} rows are checked, filtered or not).", kit::n(d.rows()), kit::n(groups), if groups == 1 { "" } else { "s" }, kit::n(dup))
+                    if groups == 1 {
+                        tr!("**{}** lignes dans **{}** groupe{}. La suppression garde une ligne par groupe : **{}** supprimées (les {} lignes sont toutes examinées, filtrées ou non).", kit::n(d.rows()), kit::n(groups), per, kit::n(dup), total)
+                    } else {
+                        tr!("**{}** lignes dans **{}** groupes{}. La suppression garde une ligne par groupe : **{}** supprimées (les {} lignes sont toutes examinées, filtrées ou non).", kit::n(d.rows()), kit::n(groups), per, kit::n(dup), total)
+                    }
+                } else if f.rules.is_empty() {
+                    tr!("Aucun doublon parmi les {} lignes (comparées sur toute la ligne).", total)
                 } else {
-                    format!("No duplicate among the {total} rows{}.", if f.rules.is_empty() { " (compared on the whole row)" } else { "" })
+                    tr!("Aucun doublon parmi les {} lignes.", total)
                 };
                 kit::note(ui, p, &text);
                 ready = dup > 0;
             } else if let Some(c) = &self.count {
                 let done = c.job.progress.load(Ordering::Relaxed) as f32 / c.units.max(1) as f32;
-                kit::progress(ui, p, Some(done), &format!("Looking for duplicates among the {total} rows…"));
+                kit::progress(ui, p, Some(done), &tr!("Recherche des doublons parmi les {} lignes…", total));
             } else {
-                kit::progress(ui, p, None, "Looking for duplicates…");
+                kit::progress(ui, p, None, t("Recherche des doublons…"));
             }
             self.preview(ui, cx);
             group_rule(ui, p);
             kit::actions(ui, 0.0, |ui| {
-                if kit::button(ui, p, "Delete duplicates", Btn::Primary, ready).clicked() { go = Some(true); }
-                if kit::button(ui, p, "Mark them", Btn::Outline, ready).on_hover_text("Group the duplicates, differences in red, how sure on each; nothing is deleted").clicked() { go = Some(false); }
-                if kit::button(ui, p, "Cancel", Btn::Outline, true).clicked() { cancel = true; }
+                if kit::button(ui, p, t("Supprimer les doublons"), Btn::Primary, ready).clicked() { go = Some(true); }
+                if kit::button(ui, p, t("Les marquer"), Btn::Outline, ready).on_hover_text(t("Regrouper les doublons, différences en rouge, degré de certitude sur chacun ; rien n'est supprimé")).clicked() { go = Some(false); }
+                if kit::button(ui, p, t("Ne rien changer"), Btn::Outline, true).clicked() { cancel = true; }
             });
         });
         if let Some(e) = edit { self.edit(e, cx); }
@@ -982,7 +1010,7 @@ impl Dialog {
             Edit::AddKey => self.keys.push(KeyDraft { fields: vec![new_field(None, None)] }),
             Edit::Suggest => {
                 let keys = st.map(suggest).unwrap_or_default();
-                if keys.is_empty() { cx.toast("No name, e-mail or phone column recognised: build the keys by hand."); return; }
+                if keys.is_empty() { cx.toast(t("Aucune colonne de nom, d'e-mail ou de téléphone reconnue : construisez les clés à la main.")); return; }
                 self.keys = keys;
             }
             Edit::Smart(i) => {
@@ -1002,7 +1030,7 @@ fn remove(cx: &mut Cx, c: Cut) {
     if let (Some(r), Some(v)) = (&mut cx.tab.restrict, c.view) { r.ids = Arc::new(v); }
     cx.tab.marks_mut_dups(None);
     cx.tab.after_edit(true, cx.ctx);
-    cx.toast(format!("{} duplicate rows deleted — not written yet, use Save.", kit::n(c.deleted)));
+    cx.toast(tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", tr!("{} lignes en double supprimées", kit::n(c.deleted))));
 }
 
 /// Rows deleted leave the rows a tool restricted the view to.
@@ -1025,20 +1053,21 @@ fn mark(cx: &mut Cx, f: Found, order: Order) {
     let d = f.dupes;
     if d.groups() == 0 {
         cx.tab.marks_mut_dups(None);
-        cx.toast("No duplicate rows.");
+        cx.toast(t("Aucune ligne en double."));
         return;
     }
     let (rows, groups, review) = (d.rows(), d.groups(), d.count_scored(0, 70));
     let ids = d.side_by_side(order);
     cx.tab.marks_mut_dups(Some(Arc::new(DupMarks { keys: f.keys, rules: f.rules, names: f.names, dupes: d, exact: f.exact, order, diff: Default::default(), shown: Default::default() })));
-    cx.tab.restrict_to(VIEW_LABEL, ids, cx.ctx);
-    let first = match order { Order::LeastSure if review > 0 => format!(", the {} to review first", kit::n(review)), Order::LeastSure => ", least sure first".into(), Order::SurestFirst => ", surest first".into(), Order::File => String::new() };
-    cx.toast(format!("{} rows in {}, side by side{first} — hover a row to see how sure, delete it or merge it with the next; differing values in red.", kit::n(rows), super::form::plural(groups, "duplicate group")));
+    cx.tab.restrict_to(t(VIEW_LABEL), ids, cx.ctx);
+    let first = match order { Order::LeastSure if review > 0 => tr!(", les {} à revoir d'abord", kit::n(review)), Order::LeastSure => t(", les moins sûrs d'abord").into(), Order::SurestFirst => t(", les plus sûrs d'abord").into(), Order::File => String::new() };
+    let groups = if groups == 1 { tr!("{} groupe de doublons", kit::n(groups)) } else { tr!("{} groupes de doublons", kit::n(groups)) };
+    cx.toast(tr!("{} lignes dans {}, côte à côte{} — survolez une ligne pour voir le degré de certitude, la supprimer ou la fusionner avec la suivante ; valeurs différentes en rouge.", kit::n(rows), groups, first));
 }
 
 /// Whether the duplicates view is on.
 pub fn in_view(tab: &Tab) -> bool {
-    tab.marks.dups.is_some() && tab.restrict.as_ref().is_some_and(|r| r.label == VIEW_LABEL)
+    tab.marks.dups.is_some() && tab.restrict.as_ref().is_some_and(|r| r.label == t(VIEW_LABEL))
 }
 
 /// The status bar's chip (`12 duplicates · 5 groups ×`): its text, whether
@@ -1050,18 +1079,18 @@ pub fn chip(tab: &Tab) -> Option<(String, bool, String)> {
     let g = m.dupes.groups();
     let d = &m.dupes;
     let (sure, likely, review) = (d.count_scored(90, 101), d.count_scored(70, 90), d.count_scored(0, 70));
-    let tiers: Vec<String> = [(sure, "sure"), (likely, "likely"), (review, "to review")].iter().filter(|x| x.0 > 0).map(|(n, w)| format!("{} {w}", kit::n(*n))).collect();
+    let tiers: Vec<String> = [sure, likely, review].into_iter().enumerate().filter(|x| x.1 > 0).map(|(k, n)| tier(k, n)).collect();
     Some((
-        format!("{} duplicates · {} group{}", kit::n(m.dupes.rows()), kit::n(g), if g == 1 { "" } else { "s" }),
+        if g == 1 { tr!("{} doublons · {} groupe", kit::n(m.dupes.rows()), kit::n(g)) } else { tr!("{} doublons · {} groupes", kit::n(m.dupes.rows()), kit::n(g)) },
         on,
-        format!("On {} — {}{}", m.spec_text(), tiers.join(" · "), if on { " · click: show all" } else { " · click: show only these" }),
+        if on { tr!("Sur {} — {} · clic : tout afficher", m.spec_text(), tiers.join(" · ")) } else { tr!("Sur {} — {} · clic : n'afficher que ceux-ci", m.spec_text(), tiers.join(" · ")) },
     ))
 }
 
 /// The chip clicked: the duplicates view on or off.
 pub fn toggle_view(tab: &mut Tab, ctx: &egui::Context) {
     let Some(m) = tab.marks.dups.clone() else { return };
-    if in_view(tab) { tab.restrict = None; tab.refresh(ctx); } else { tab.restrict_to(VIEW_LABEL, m.dupes.side_by_side(m.order), ctx); }
+    if in_view(tab) { tab.restrict = None; tab.refresh(ctx); } else { tab.restrict_to(t(VIEW_LABEL), m.dupes.side_by_side(m.order), ctx); }
 }
 
 /// The duplicates view's groups in another order (the view shown again if on).
@@ -1071,7 +1100,7 @@ pub fn reorder(tab: &mut Tab, ctx: &egui::Context, order: Order) {
     let view = in_view(tab);
     tab.marks_mut_dups(Some(Arc::new(DupMarks { keys: m.keys.clone(), rules: m.rules.clone(), names: m.names.clone(), exact: m.exact, dupes: m.dupes.clone(), order, diff: Default::default(), shown: Default::default() })));
     DRAFTS.with(|d| if let Some(x) = d.borrow_mut().get_mut(&tab.uid) { x.2 = order });
-    if view { tab.restrict_to(VIEW_LABEL, m.dupes.side_by_side(order), ctx); }
+    if view { tab.restrict_to(t(VIEW_LABEL), m.dupes.side_by_side(order), ctx); }
 }
 
 /// The chip's ×: the marks gone (and their view).
@@ -1098,7 +1127,7 @@ pub fn bar(ui: &mut Ui, p: &Palette, tab: &Tab, id: RowId, left: f32, row: Rect)
     let painter = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("dup-bar")));
     // Delete.
     let dr = Rect::from_min_size(pos2(left, y - 12.0), vec2(24.0, 24.0));
-    let dresp = ui.interact(dr, ui.scope_id().with(("dup-del", id)), Sense::click()).on_hover_text("Delete this row");
+    let dresp = ui.interact(dr, ui.scope_id().with(("dup-del", id)), Sense::click()).on_hover_text(t("Supprimer cette ligne"));
     let hot = dresp.hovered();
     shadow(&painter, dr);
     painter.rect(dr, 6.0, if hot { p.danger } else { p.surf_3 }, Stroke::new(1.0, if hot { p.danger } else { p.brd_2 }), StrokeKind::Inside);
@@ -1108,7 +1137,7 @@ pub fn bar(ui: &mut Ui, p: &Palette, tab: &Tab, id: RowId, left: f32, row: Rect)
     let mut hint = false;
     let mut x = dr.max.x;
     if others > 0 {
-        let g = painter.layout_no_wrap("Merge".into(), font, p.txt_hi);
+        let g = painter.layout_no_wrap(t("Fusionner").into(), font, p.txt_hi);
         let mr = Rect::from_min_size(pos2(dr.max.x + 4.0, y - 12.0), vec2(8.0 + 13.0 + 5.0 + g.size().x + 8.0, 24.0));
         let mresp = ui.interact(mr, ui.scope_id().with(("dup-merge", id)), Sense::click());
         let hot = mresp.hovered();
@@ -1119,7 +1148,7 @@ pub fn bar(ui: &mut Ui, p: &Palette, tab: &Tab, id: RowId, left: f32, row: Rect)
         icons::paint(&painter, Icon::DupMerge, Rect::from_min_size(pos2(mr.min.x + 8.0, y - 6.5), vec2(13.0, 13.0)), fg);
         painter.galley_with_override_text_color(pos2(mr.min.x + 26.0, kit::snap(ui, y - g.size().y / 2.0)), g, fg);
         if hot {
-            let tip = if others == 1 { "Keep this row, fill its empty cells from the other, delete the other".to_string() } else { format!("Keep this row, fill its empty cells from the {others} others, delete them") };
+            let tip = if others == 1 { t("Garder cette ligne, remplir ses cellules vides avec l'autre, supprimer l'autre").to_string() } else { tr!("Garder cette ligne, remplir ses cellules vides avec les {} autres, les supprimer", others) };
             egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), ui.scope_id().with("dup-tip"), egui::PopupAnchor::Position(pos2(mr.min.x, row.max.y + 10.0)))
                 .gap(0.0).show(|ui| { ui.label(egui::RichText::new(tip).font(kit::ui(12.0)).color(p.txt_hi)); });
         }
@@ -1137,7 +1166,7 @@ pub fn bar(ui: &mut Ui, p: &Palette, tab: &Tab, id: RowId, left: f32, row: Rect)
     painter.galley(pos2(sr.min.x + 8.0, kit::snap(ui, y - tg.size().y / 2.0)), tg, c);
     if sresp.hovered() {
         let n = m.dupes.members(g).len();
-        let tip = format!("{}\nGroup of {} rows", m.why(g), kit::n(n));
+        let tip = tr!("{}\nGroupe de {} lignes", m.why(g), kit::n(n));
         egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), ui.scope_id().with("dup-sure-tip"), egui::PopupAnchor::Position(pos2(sr.min.x, row.max.y + 10.0)))
             .gap(0.0).show(|ui| { ui.label(egui::RichText::new(tip).font(kit::ui(12.0)).color(p.txt_hi)); });
     }
@@ -1213,15 +1242,16 @@ pub fn apply(cx: &mut Cx, act: DupAct) {
             drop_from_view(cx.tab, &del);
             let n = others.len() + 1;
             let row = cx.tab.st().map_or(0, |s| file_number(s, id));
-            Some(format!("{n} rows merged into row {}: {} empty cell{} filled, {} differing value{} kept from it — not written yet, use Save.",
-                kit::n(row), kit::n(merged.filled), if merged.filled == 1 { "" } else { "s" }, kit::n(merged.kept), if merged.kept == 1 { "" } else { "s" }))
+            let filled = if merged.filled == 1 { tr!("{} cellule vide remplie", kit::n(merged.filled)) } else { tr!("{} cellules vides remplies", kit::n(merged.filled)) };
+            let kept = if merged.kept == 1 { tr!("{} valeur divergente gardée de celle-ci", kit::n(merged.kept)) } else { tr!("{} valeurs divergentes gardées de celle-ci", kit::n(merged.kept)) };
+            Some(tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", tr!("{} lignes fusionnées dans la ligne {} : {}, {}", n, kit::n(row), filled, kept)))
         }
         DupAct::Copy { from, to, col } => {
             let st = cx.tab.st().unwrap();
             let (v, old) = (st.cell(from, col), st.cell(to, col));
             if v == old { return; }
             cx.tab.table.as_mut().unwrap().set_cells(&[(to, col, v.clone())]);
-            Some(format!("\"{v}\" copied into row {}, column {} — not written yet, use Save.", kit::n(cx.tab.st().map_or(0, |s| file_number(s, to))), cx.tab.st().map(|s| s.headers()).and_then(|h| h.get(col).cloned()).unwrap_or_default()))
+            Some(tr!("{} — pas encore écrit dans le fichier, utilisez Enregistrer.", tr!("« {} » copié dans la ligne {}, colonne {}", v, kit::n(cx.tab.st().map_or(0, |s| file_number(s, to))), cx.tab.st().map(|s| s.headers()).and_then(|h| h.get(col).cloned()).unwrap_or_default())))
         }
     };
     // The rows stay where they are on screen: the view is recomputed in place.
@@ -1276,7 +1306,7 @@ pub fn poll_refresh(tab: &mut Tab, ctx: &egui::Context) {
     let current = tab.marks.dups.as_ref().or(held.as_ref());
     if !current.is_some_and(|c| Arc::ptr_eq(c, &m)) { return; }
     let Some((d, rules)) = r else { return };
-    let view = in_view(tab) || (held.is_some() && tab.restrict.as_ref().is_some_and(|r| r.label == VIEW_LABEL));
+    let view = in_view(tab) || (held.is_some() && tab.restrict.as_ref().is_some_and(|r| r.label == t(VIEW_LABEL)));
     if d.groups() == 0 {
         if view { tab.restrict = None; tab.refresh(ctx); }
         tab.marks_mut_dups(None);
@@ -1287,7 +1317,7 @@ pub fn poll_refresh(tab: &mut Tab, ctx: &egui::Context) {
     // Counted on that table: changed since, it is counted again.
     tab.dups_seen = key;
     if view {
-        tab.restrict = Some(Restrict { label: VIEW_LABEL.into(), ids: Arc::new(ids) });
+        tab.restrict = Some(Restrict { label: t(VIEW_LABEL).into(), ids: Arc::new(ids) });
         let scroll = tab.grid.scroll;
         tab.refresh(ctx);
         tab.grid.scroll = scroll;
@@ -1349,7 +1379,7 @@ mod tests {
         let d = find(&t, &rules);
         assert_eq!((d.groups(), d.rows(), d.removable()), (2, 4, 2));
         assert_eq!(d.side_by_side(Order::File).len(), 4);
-        assert_eq!(spec_text(&keys), "Email (email) OR Last (slug) + First (slug)");
+        assert_eq!(spec_text(&keys), "Email (email) OU Last (slug) + First (slug)");
         assert_eq!(d.reason(0), "same Email · same Last + First");
         assert_eq!(d.reason(1), "same Last + First");
         // A column gone, a formula that does not compile.
@@ -1372,7 +1402,7 @@ mod tests {
         let d = find(&t, &rules);
         assert_eq!(d.members(0).len(), 2);
         assert_eq!(d.groups(), 1, "Ana Lopez has no phone");
-        assert_eq!(spec_text(&keys), "name + any phone (+33)");
+        assert_eq!(spec_text(&keys), "nom + n'importe quel téléphone (+33)");
         // Round trip through the engine's rules.
         assert_eq!(drafts_of(&rules, &h), keys);
         // A cross column gone.
@@ -1399,7 +1429,7 @@ mod tests {
         assert_eq!(titles[0], "Same person: name + phone OR name + e-mail");
         assert!(titles.contains(&"Same phone number") && titles.contains(&"Same name + Ville"), "{titles:?}");
         let keys = drafts_of(&sugg[0].rules, &h);
-        assert_eq!(spec_text(&keys), "name + any phone (+33) OR name + any e-mail");
+        assert_eq!(spec_text(&keys), "nom + n'importe quel téléphone (+33) OU nom + n'importe quel e-mail");
         let rules = compile(&h, &keys).unwrap().unwrap();
         let d = find(&t, &rules);
         assert_eq!((d.groups(), d.rows()), (2, 4));

@@ -99,7 +99,7 @@ impl Loader {
                 }
                 if let Some(j) = journal {
                     let base = Arc::new(Base::open(&path, opts, Some(&p)).map_err(|e| e.to_string())?);
-                    let t = tenet_grid_engine::journal::replay(base, &j).map_err(|e| format!("The unsaved edits could not be restored: {e}."))?;
+                    let t = tenet_grid_engine::journal::replay(base, &j).map_err(|e| crate::i18n::tr!("Les modifications non enregistrées n'ont pas pu être restaurées : {}.", e))?;
                     return Ok(Load::Full(Box::new(Ready::of(t))));
                 }
                 if let Some(b) = from.and_then(|b| b.reopen(opts, Some(&p))) {
@@ -119,7 +119,7 @@ impl Loader {
                 if c.load(Ordering::Relaxed) { return Err(String::new()); }
                 Ok(Load::Full(Box::new(Ready::new(base.complete(opts, Some(&p)).map_err(|e| e.to_string())?, header))))
             };
-            match crate::sheet::job::guarded(read).unwrap_or_else(|m| Err(format!("internal error: {m}"))) {
+            match crate::sheet::job::guarded(read).unwrap_or_else(|m| Err(crate::i18n::tr!("erreur interne : {}", m))) {
                 Ok(m) => send(m),
                 Err(e) if !e.is_empty() => send(Load::Failed(e)),
                 Err(_) => {}
@@ -531,9 +531,9 @@ impl Tab {
                 self.loading = None;
                 if r.table.st.base.unfinished() {
                     self.note = Some(if r.table.st.base.path.as_deref().and_then(tenet_grid_engine::packfile::kind) == Some(tenet_grid_engine::packfile::Kind::Gz) {
-                        format!("{} | This gz file is cut short: its writing or its copy stopped before the end. Everything it holds up to the cut is shown; saving writes a complete file.", self.name)
+                        crate::i18n::tr!("{} | Ce fichier gz est tronqué : son écriture ou sa copie s'est arrêtée avant la fin. Tout ce qu'il contient jusqu'à la coupure est affiché ; l'enregistrer écrit un fichier complet.", self.name)
                     } else {
-                        format!("{} | This z64 file has no end marker: its writing stopped before the end. All its complete blocks are shown; saving writes a complete file.", self.name)
+                        crate::i18n::tr!("{} | Ce fichier z64 n'a pas de marque de fin : son écriture s'est arrêtée avant la fin. Tous ses blocs complets sont affichés ; l'enregistrer écrit un fichier complet.", self.name)
                     });
                 }
                 self.install(*r, ctx, m);
@@ -956,7 +956,7 @@ impl Tab {
         let expr = if self.expr_mode && !spec.global.trim().is_empty() {
             match tenet_grid_engine::formula::compile(&spec.global, &t.st.headers()) {
                 Ok(mut e) => { e.set_decimal_comma(tenet_grid_engine::formula::decimal_comma(&t.st)); Some(e) }
-                Err(e) => return Err((format!("expression: {}", e.msg), None)),
+                Err(e) => return Err((crate::i18n::tr!("expression : {}", e.msg), None)),
             }
         } else { None };
         let expr_text = expr.as_ref().map(|_| spec.global.clone());
@@ -969,8 +969,8 @@ impl Tab {
             // Said with the column it is in.
             let bad = spec.cols.iter().find(|(_, t)| view::Filter::compile(&FilterSpec { cols: vec![(0, t.clone())], regex: spec.regex, match_case: spec.match_case, ..Default::default() }).is_err());
             match bad {
-                Some((c, _)) => (format!("column \"{}\": {e}", t.st.headers().get(*c).map_or("", |h| h.as_str())), Some(*c)),
-                None if spec.regex => (format!("regex: {e}"), None),
+                Some((c, _)) => (crate::i18n::tr!("colonne « {} » : {}", t.st.headers().get(*c).map_or("", |h| h.as_str()), e), Some(*c)),
+                None if spec.regex => (crate::i18n::tr!("expression régulière : {}", e), None),
                 None => (e, None),
             }
         });

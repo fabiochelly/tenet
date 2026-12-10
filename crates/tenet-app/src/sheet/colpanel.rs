@@ -8,6 +8,7 @@
 //! the column's structure instead (`title_menu`). The column inspector (inspector.rs)
 //! docks the same count, histogram and tools (named, `tools_named`).
 
+use crate::i18n::{t, tr};
 use crate::sheet::grid::{self, Action};
 use crate::sheet::icons::{self, Icon};
 use crate::sheet::job::Job;
@@ -244,32 +245,32 @@ impl T {
     /// Its tooltip without a label.
     fn tip(self, frozen: bool) -> &'static str {
         match self {
-            T::Left => "Move left",
-            T::Right => "Move right",
-            T::Split => "Split",
-            T::Merge => "Merge",
-            T::Convert => "Convert: rewrite its dates, numbers or phones into one format (the values change)",
-            T::Asc => "Sort ascending",
-            T::Desc => "Sort descending",
-            T::Freeze if frozen => "Unfreeze the columns",
-            T::Freeze => "Freeze up to this column: it stays in view when scrolling sideways",
-            T::Add => "Insert a column",
-            T::Del => "Delete this column",
+            T::Left => t("Déplacer à gauche"),
+            T::Right => t("Déplacer à droite"),
+            T::Split => t("Scinder"),
+            T::Merge => t("Fusionner"),
+            T::Convert => t("Convertir : réécrire ses dates, nombres ou téléphones dans un même format (les valeurs changent)"),
+            T::Asc => t("Trier par ordre croissant"),
+            T::Desc => t("Trier par ordre décroissant"),
+            T::Freeze if frozen => t("Libérer les colonnes"),
+            T::Freeze => t("Figer jusqu'à cette colonne : elle reste visible au défilement horizontal"),
+            T::Add => t("Insérer une colonne"),
+            T::Del => t("Supprimer cette colonne"),
         }
     }
 
     /// Its label where there is room, and what a tooltip adds to it.
     fn named(self, frozen: bool) -> (&'static str, &'static str) {
         match self {
-            T::Convert => ("Convert…", "Rewrite its dates, numbers or phones into one format (the values change)"),
-            T::Asc => ("Ascending", ""),
-            T::Desc => ("Descending", ""),
-            T::Split => ("Split…", ""),
-            T::Merge => ("Merge…", ""),
-            T::Freeze if frozen => ("Unfreeze", ""),
-            T::Freeze => ("Freeze", "Up to this column: it stays in view when scrolling sideways"),
-            T::Add => ("Insert…", ""),
-            T::Del => ("Delete", ""),
+            T::Convert => (t("Convertir…"), t("Réécrire ses dates, nombres ou téléphones dans un même format (les valeurs changent)")),
+            T::Asc => (t("Croissant"), ""),
+            T::Desc => (t("Décroissant"), ""),
+            T::Split => (t("Scinder…"), ""),
+            T::Merge => (t("Fusionner…"), ""),
+            T::Freeze if frozen => (t("Libérer"), ""),
+            T::Freeze => (t("Figer"), t("Jusqu'à cette colonne : elle reste visible au défilement horizontal")),
+            T::Add => (t("Insérer…"), ""),
+            T::Del => (t("Supprimer"), ""),
             T::Left | T::Right => ("", self.tip(false)),
         }
     }
@@ -319,8 +320,8 @@ fn add_menu(ui: &mut Ui, at: Pos2, up: bool, button: Rect, col: usize, p: &Palet
         crate::sheet::theme::menu_frame(p, &Metrics::default()).inner_margin(4).show(ui, |ui| {
             width(ui, 210.0);
             let close = |ui: &Ui| if popup { ui.close(); };
-            if Item::new("Insert a column before").icon(Icon::InsertBefore).show(ui, p).clicked() { actions.push(Action::InsertColumn(col)); *add_open = false; close(ui); }
-            if Item::new("Insert a column after").icon(Icon::InsertAfter).show(ui, p).clicked() { actions.push(Action::InsertColumn(col + 1)); *add_open = false; close(ui); }
+            if Item::new(t("Insérer une colonne avant")).icon(Icon::InsertBefore).show(ui, p).clicked() { actions.push(Action::InsertColumn(col)); *add_open = false; close(ui); }
+            if Item::new(t("Insérer une colonne après")).icon(Icon::InsertAfter).show(ui, p).clicked() { actions.push(Action::InsertColumn(col + 1)); *add_open = false; close(ui); }
         });
     });
     let away = ctx.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|q| !area.response.rect.contains(q) && !button.contains(q)));
@@ -385,13 +386,13 @@ fn profile(ui: &mut Ui, c: &Counted, p: &Palette) -> Option<f64> {
                 rows.push(vec![("max".into(), hi.1.clone(), None)]);
             }
             Kind::Text => {
-                let chars = |n: f64| format!("({} char{})", grid::fmt_int(n as usize), if n == 1.0 { "" } else { "s" });
+                let chars = |n: f64| if n == 1.0 { tr!("({} caractère)", grid::fmt_int(n as usize)) } else { tr!("({} caractères)", grid::fmt_int(n as usize)) };
                 rows.push(vec![("min".into(), lo.1.clone(), Some(chars(lo.0)))]);
                 rows.push(vec![("max".into(), hi.1.clone(), Some(chars(hi.0)))]);
             }
         }
     }
-    let note = (c.scope != c.total).then(|| format!("{} of {} rows (filtered)", grid::fmt_int(c.scope), grid::fmt_int(c.total)));
+    let note = (c.scope != c.total).then(|| tr!("{} lignes sur {} (filtrées)", grid::fmt_int(c.scope), grid::fmt_int(c.total)));
     let h = 8.0 + 20.0 + 4.0 + note.as_ref().map_or(0.0, |_| 18.0) + rows.len() as f32 * line_h + 8.0;
     let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let pt = ui.painter();
@@ -402,9 +403,9 @@ fn profile(ui: &mut Ui, c: &Counted, p: &Palette) -> Option<f64> {
     let mut y = r.min.y + 8.0;
     // The badge and "5 distinct values on 8 261".
     let (label, fg, base) = match kind {
-        Kind::Number => ("Numbers", p.ok_txt, p.ok_rgb),
-        Kind::Date => ("Dates", p.accent_2, p.accent),
-        Kind::Text => ("Text", p.violet_txt, p.violet),
+        Kind::Number => (t("Nombres"), p.ok_txt, p.ok_rgb),
+        Kind::Date => (t("Dates"), p.accent_2, p.accent),
+        Kind::Text => (t("Texte"), p.violet_txt, p.violet),
     };
     let bg = pt.layout_no_wrap(label.into(), grid::semibold(11.0), fg);
     let br = Rect::from_min_size(pos2(x0, y), vec2(bg.size().x + 16.0, 20.0));
@@ -413,7 +414,7 @@ fn profile(ui: &mut Ui, c: &Counted, p: &Palette) -> Option<f64> {
     let mut job = egui::text::LayoutJob::default();
     let fmt = |f: &FontId, c: Color32| egui::TextFormat::simple(f.clone(), c);
     job.append(&grid::fmt_int(pr.distinct), 0.0, fmt(&b12, p.txt_hi));
-    job.append(&format!(" distinct value{} on ", if pr.distinct == 1 { "" } else { "s" }), 0.0, fmt(&ui12, p.txt_mut));
+    job.append(&format!(" {} ", if pr.distinct == 1 { t("valeur distincte sur") } else { t("valeurs distinctes sur") }), 0.0, fmt(&ui12, p.txt_mut));
     job.append(&grid::fmt_int(pr.filled as usize), 0.0, fmt(&b12, p.txt_hi));
     job.wrap = egui::text::TextWrapping { max_width: inner_w - br.width() - 8.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let g = pt.layout_job(job);
@@ -430,12 +431,13 @@ fn profile(ui: &mut Ui, c: &Counted, p: &Palette) -> Option<f64> {
             let lr = Rect::from_min_size(pos2(x0 - 4.0, y), vec2(inner_w + 8.0, line_h));
             let resp = ui.interact(lr, ui.scope_id().with("cp-median"), Sense::click());
             if resp.hovered() { ui.painter().rect_filled(lr, 4.0, alpha(p.hi, 0.06)); }
-            if resp.on_hover_text("Go to the row closest to the median").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { go = Some(med); }
+            if resp.on_hover_text(t("Aller à la ligne la plus proche de la médiane")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { go = Some(med); }
         }
         let pt = ui.painter();
         for (k, (key, val, after)) in line.iter().enumerate() {
             let kx = x0 + k as f32 * (col_w + 12.0);
             let cy = snap(y + line_h / 2.0);
+            let key = match key.as_str() { "sum" => t("somme"), "avg" => t("moy."), "med" => t("méd."), "min" => t("min"), "max" => t("max"), other => other };
             pt.text(pos2(kx, cy), Align2::LEFT_CENTER, key, ui12.clone(), p.txt_dim);
             let after_g = after.as_ref().map(|a| pt.layout_no_wrap(a.clone(), ui12.clone(), p.txt_dim));
             let aw = after_g.as_ref().map_or(0.0, |g| g.size().x + 6.0);
@@ -503,7 +505,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: &mut V
     }
     let Some(c) = pn.counted.clone() else {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::hover());
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Counting…", FontId::proportional(12.0), p.txt_dim);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, t("Comptage…"), FontId::proportional(12.0), p.txt_dim);
         return;
     };
     if let Some(x) = profile(ui, &c, p) {
@@ -523,7 +525,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: &mut V
     ui.painter().rect(field, 6.0, p.bg_deep, Stroke::new(1.0, if focused { p.prim } else { p.brd }), StrokeKind::Inside);
     let te = egui::TextEdit::singleline(&mut pn.query)
         .id(fid)
-        .hint_text(egui::RichText::new("Search values…").font(FontId::proportional(13.0)).color(p.txt_sub))
+        .hint_text(egui::RichText::new(t("Rechercher des valeurs…")).font(FontId::proportional(13.0)).color(p.txt_sub))
         .font(FontId::proportional(13.0))
         .text_color(p.txt_hi)
         .frame(egui::Frame::NONE);
@@ -542,7 +544,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: &mut V
     let q = !pn.query.trim().is_empty();
     if pn.matching.is_empty() {
         let (r, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
-        ui.painter().text(pos2(r.min.x + 6.0, r.center().y), Align2::LEFT_CENTER, "No value matches.", cnt_font.clone(), p.txt_dim);
+        ui.painter().text(pos2(r.min.x + 6.0, r.center().y), Align2::LEFT_CENTER, t("Aucune valeur ne correspond."), cnt_font.clone(), p.txt_dim);
     } else {
         let mut toggle: Option<(Option<u32>, bool)> = None;
         egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show_rows(ui, row_h, n + 1 + (more > 0) as usize, |ui, range| {
@@ -550,12 +552,12 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: &mut V
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 let pt = ui.painter();
                 if k == n + 1 {
-                    pt.text(pos2(r.min.x + 6.0, r.center().y), Align2::LEFT_CENTER, format!("{} more values — search to reach them.", grid::fmt_int(more)), cnt_font.clone(), p.txt_dim);
+                    pt.text(pos2(r.min.x + 6.0, r.center().y), Align2::LEFT_CENTER, tr!("{} valeurs de plus — les chercher pour les atteindre.", grid::fmt_int(more)), cnt_font.clone(), p.txt_dim);
                     continue;
                 }
                 let (value, count, on, label_color, italic) = if k == 0 {
                     // Not known yet (looked at among millions): drawn as it was.
-                    (if q { "(Select all matches)".to_string() } else { "(Select all)".to_string() }, pn.matching.len(), all_on.unwrap_or(true), p.txt_hi, false)
+                    (if q { t("(Sélectionner toutes les correspondances)").to_string() } else { t("(Tout sélectionner)").to_string() }, pn.matching.len(), all_on.unwrap_or(true), p.txt_hi, false)
                 } else {
                     let i = pn.matching[k - 1] as usize;
                     let v = c.vc.value(i);
@@ -563,7 +565,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: &mut V
                     // The share of the most frequent value, behind the row.
                     let fw = (r.width() * n as f32 / max_count).max(1.0);
                     pt.rect_filled(Rect::from_min_size(r.min, vec2(fw, r.height())), 4.0, alpha(p.accent, 0.11));
-                    let shown = if v.trim().is_empty() { if v.is_empty() { "(Empty)".to_string() } else { "(Blank)".to_string() } } else { grid::display(v).into_owned() };
+                    let shown = if v.trim().is_empty() { if v.is_empty() { t("(Vide)").to_string() } else { t("(Blancs)").to_string() } } else { grid::display(v).into_owned() };
                     let on = pn.toggling.as_ref().map_or_else(|| !pn.excluded.contains(v), |t| t.0);
                     (shown, n, on, if v.trim().is_empty() { p.txt_mut } else { p.txt_hi }, v.trim().is_empty())
                 };
@@ -605,10 +607,10 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: &mut V
     let bfont = FontId::new(13.0, egui::FontFamily::Name(crate::fonts::UI_MEDIUM.into()));
     let cr = ui.interact(clear, ui.scope_id().with("cp-clear"), Sense::click());
     ui.painter().rect(clear, 6.0, if cr.hovered() { p.surf_2 } else { Color32::TRANSPARENT }, Stroke::new(1.0, if cr.hovered() { p.brd_2 } else { p.brd }), StrokeKind::Inside);
-    ui.painter().text(clear.center(), Align2::CENTER_CENTER, "Clear", bfont.clone(), p.txt);
+    ui.painter().text(clear.center(), Align2::CENTER_CENTER, t("Effacer"), bfont.clone(), p.txt);
     let ar = ui.interact(apply, ui.scope_id().with("cp-apply"), Sense::click());
     ui.painter().rect_filled(apply, 6.0, if ar.hovered() { p.prim_hover } else { p.prim });
-    ui.painter().text(apply.center(), Align2::CENTER_CENTER, "Apply", bfont, p.on_prim);
+    ui.painter().text(apply.center(), Align2::CENTER_CENTER, t("Appliquer"), bfont, p.on_prim);
     let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     // Not while "(Select all)" is being worked out: Apply would hide what was there before.
     let ready = tab.grid.panel.as_ref().is_some_and(|x| x.toggling.is_none());
@@ -629,20 +631,20 @@ pub fn title_menu(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: 
     width(ui, 230.0);
     let title = tab.st().and_then(|s| s.headers().get(col).cloned()).unwrap_or_default();
     head(ui, p, &title);
-    if Item::new("Split the column…").icon(Icon::Split).show(ui, p).clicked() { actions.push(Action::SplitColumn(col)); ui.close(); }
-    if Item::new("Merge columns…").icon(Icon::Merge).show(ui, p).clicked() { actions.push(Action::MergeColumns(col)); ui.close(); }
+    if Item::new(t("Scinder la colonne…")).icon(Icon::Split).show(ui, p).clicked() { actions.push(Action::SplitColumn(col)); ui.close(); }
+    if Item::new(t("Fusionner des colonnes…")).icon(Icon::Merge).show(ui, p).clicked() { actions.push(Action::MergeColumns(col)); ui.close(); }
     sep(ui, p);
-    if Item::new("Rename…").icon(Icon::Edit).show(ui, p).clicked() { actions.push(Action::RenameColumn(col)); ui.close(); }
-    if Item::new("Insert a column before").icon(Icon::InsertBefore).show(ui, p).clicked() { actions.push(Action::InsertColumn(col)); ui.close(); }
-    if Item::new("Insert a column after").icon(Icon::InsertAfter).show(ui, p).clicked() { actions.push(Action::InsertColumn(col + 1)); ui.close(); }
-    if Item::new("Fit the width").show(ui, p).clicked() { actions.push(Action::FitWidth(col)); ui.close(); }
+    if Item::new(t("Renommer…")).icon(Icon::Edit).show(ui, p).clicked() { actions.push(Action::RenameColumn(col)); ui.close(); }
+    if Item::new(t("Insérer une colonne avant")).icon(Icon::InsertBefore).show(ui, p).clicked() { actions.push(Action::InsertColumn(col)); ui.close(); }
+    if Item::new(t("Insérer une colonne après")).icon(Icon::InsertAfter).show(ui, p).clicked() { actions.push(Action::InsertColumn(col + 1)); ui.close(); }
+    if Item::new(t("Ajuster la largeur")).show(ui, p).clicked() { actions.push(Action::FitWidth(col)); ui.close(); }
     sep(ui, p);
     let on = tab.grid.frozen == col + 1;
-    let label = if on { "Unfreeze the columns" } else if col > 0 { "Freeze up to this column" } else { "Freeze this column" };
+    let label = if on { t("Libérer les colonnes") } else if col > 0 { t("Figer jusqu'à cette colonne") } else { t("Figer cette colonne") };
     if Item::new(label).icon(Icon::FreezeColumn).show(ui, p).clicked() { grid::freeze_to(tab, col); ui.close(); }
-    if tab.grid.frozen > 0 && !on && Item::new("Unfreeze the columns").icon(Icon::FreezeColumn).show(ui, p).clicked() { tab.grid.frozen = 0; ui.close(); }
+    if tab.grid.frozen > 0 && !on && Item::new(t("Libérer les colonnes")).icon(Icon::FreezeColumn).show(ui, p).clicked() { tab.grid.frozen = 0; ui.close(); }
     sep(ui, p);
-    if Item::new("Delete the column").icon(Icon::Trash).danger().show(ui, p).clicked() { actions.push(Action::DeleteColumns(vec![col])); ui.close(); }
+    if Item::new(t("Supprimer la colonne")).icon(Icon::Trash).danger().show(ui, p).clicked() { actions.push(Action::DeleteColumns(vec![col])); ui.close(); }
 }
 
 /// The columns manager (the title row's ⫶ icon in the gutter): every column with a box to
@@ -672,7 +674,7 @@ pub fn manager(ui: &mut Ui, tab: &mut Tab, p: &Palette, ctx: &egui::Context) {
     let heads = st.headers();
     let mut mg = tab.grid.manager.take().unwrap_or_else(Manager::new);
     let shown = n - tab.grid.hidden.iter().filter(|&&c| c < n).count();
-    head(ui, p, &format!("Columns · {} of {} shown", grid::fmt_int(shown), grid::fmt_int(n)));
+    head(ui, p, &tr!("Colonnes · {} affichées sur {}", grid::fmt_int(shown), grid::fmt_int(n)));
     // The search.
     let w = ui.available_width();
     let (row, _) = ui.allocate_exact_size(vec2(w, 4.0 + 30.0 + 6.0), Sense::hover());
@@ -683,7 +685,7 @@ pub fn manager(ui: &mut Ui, tab: &mut Tab, p: &Palette, ctx: &egui::Context) {
     ui.painter().rect(field, 6.0, p.bg_deep, Stroke::new(1.0, if focused { p.prim } else { p.brd }), StrokeKind::Inside);
     let te = egui::TextEdit::singleline(&mut mg.query)
         .id(fid)
-        .hint_text(egui::RichText::new("Search columns…").font(FontId::proportional(13.0)).color(p.txt_sub))
+        .hint_text(egui::RichText::new(t("Rechercher des colonnes…")).font(FontId::proportional(13.0)).color(p.txt_sub))
         .font(FontId::proportional(13.0))
         .text_color(p.txt_hi)
         .frame(egui::Frame::NONE);
@@ -692,7 +694,7 @@ pub fn manager(ui: &mut Ui, tab: &mut Tab, p: &Palette, ctx: &egui::Context) {
     let q = tenet_grid_engine::text::fold(mg.query.trim());
     let matching: Vec<usize> = (0..n).filter(|&c| q.is_empty() || tenet_grid_engine::text::fold(&heads[c]).contains(&q) || c.to_string() == q).collect();
     // Show all / hide all (of the columns matching; one always stays shown).
-    match crate::sheet::widgets::row_buttons(ui, p, None, if q.is_empty() { "Every column" } else { "These columns" }, &[(Some(Icon::Eye), "Show all", true), (Some(Icon::EyeOff), "Hide all", true)]) {
+    match crate::sheet::widgets::row_buttons(ui, p, None, if q.is_empty() { t("Toutes les colonnes") } else { t("Ces colonnes") }, &[(Some(Icon::Eye), t("Tout afficher"), true), (Some(Icon::EyeOff), t("Tout masquer"), true)]) {
         Some(0) => { for c in &matching { tab.grid.hidden.remove(c); } }
         Some(1) => {
             for &c in &matching { tab.grid.hidden.insert(c); }
@@ -706,7 +708,7 @@ pub fn manager(ui: &mut Ui, tab: &mut Tab, p: &Palette, ctx: &egui::Context) {
     sep(ui, p);
     if matching.is_empty() {
         let (r, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
-        ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, "No column matches.", FontId::proportional(11.5), p.txt_dim);
+        ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, t("Aucune colonne ne correspond."), FontId::proportional(11.5), p.txt_dim);
     }
     let row_h = 28.0;
     let font = FontId::proportional(13.0);

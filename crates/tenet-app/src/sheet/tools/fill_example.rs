@@ -12,6 +12,7 @@
 
 use super::fx_picker::{mono, ui_font};
 use super::{Cmd, Command, Cx, Tool};
+use crate::i18n::{t, tr};
 use crate::sheet::icons::{self, Icon};
 use crate::sheet::job::Job;
 use crate::sheet::tab::{Ghost, Tab};
@@ -264,12 +265,12 @@ impl Tool for Offer {
             match found {
                 Found::TooFew => return false,
                 Found::NoExamples => {
-                    cx.toast(format!("Type the result you want in one or two cells of \"{}\", then Ctrl+E: the rest of the column follows.", self.name));
+                    cx.toast(tr!("Tapez le résultat voulu dans une ou deux cellules de « {} », puis Ctrl-E : le reste de la colonne suit.", self.name));
                     return false;
                 }
                 Found::NoRule(n) => {
                     if !self.auto {
-                        cx.toast(format!("No rule found that gives {} from the other columns of the row. Type one more example and try again.", if n == 1 { "this example" } else { "these examples" }));
+                        cx.toast(if n == 1 { t("Aucune règle trouvée ne donne cet exemple à partir des autres colonnes de la ligne. Tapez un exemple de plus et réessayez.") } else { t("Aucune règle trouvée ne donne ces exemples à partir des autres colonnes de la ligne. Tapez un exemple de plus et réessayez.") });
                     }
                     return false;
                 }
@@ -292,10 +293,10 @@ impl Tool for Offer {
             self.dismiss(cx);
             if let Some(ch) = r {
                 if ch.is_empty() {
-                    cx.toast("Nothing changed.");
+                    cx.toast(t("Rien n'a changé."));
                 } else {
                     cx.tab.apply_changes(&ch, &ctx);
-                    cx.toast(format!("{} cells filled by example", crate::sheet::grid::fmt_int(ch.len())));
+                    cx.toast(if ch.len() == 1 { tr!("{} cellule remplie d'après l'exemple", crate::sheet::grid::fmt_int(ch.len())) } else { tr!("{} cellules remplies d'après l'exemple", crate::sheet::grid::fmt_int(ch.len())) });
                 }
             }
             return false;
@@ -325,7 +326,7 @@ impl Tool for Offer {
                 self.count = Some(n);
                 if n == 0 {
                     if !self.auto {
-                        cx.toast(format!("The rule found gives nothing for the empty cells of \"{}\" shown.", self.name));
+                        cx.toast(tr!("La règle trouvée ne donne rien pour les cellules vides de « {} » affichées.", self.name));
                     }
                     self.clear(cx.tab);
                     return false;
@@ -376,14 +377,17 @@ impl Offer {
                         icons::paint(&pt, Icon::Sparkles, Rect::from_center_size(ir.center(), vec2(18.0, 18.0)), p.violet_txt);
                         // Fill <name> by example.
                         let mut job = egui::text::LayoutJob::default();
-                        job.append("Fill ", 0.0, egui::TextFormat::simple(ui_font(13.0), p.txt_hi));
+                        let tpl = t("Remplir {} d'après un exemple");
+                        let (before, after) = tpl.split_once("{}").unwrap_or((tpl, ""));
+                        job.append(before, 0.0, egui::TextFormat::simple(ui_font(13.0), p.txt_hi));
                         job.append(&self.name, 0.0, egui::TextFormat::simple(crate::sheet::grid::semibold(13.0), p.txt_hi));
-                        job.append(" by example", 0.0, egui::TextFormat::simple(ui_font(13.0), p.txt_hi));
+                        job.append(after, 0.0, egui::TextFormat::simple(ui_font(13.0), p.txt_hi));
                         let title = pt.layout_job(job);
                         let count = match (self.filling.as_ref(), self.count) {
-                            (Some(_), _) => "filling…".to_string(),
-                            (None, None) => "counting…".to_string(),
-                            (None, Some(n)) => format!("{} empty cell{}", crate::sheet::grid::fmt_int(n), if n == 1 { "" } else { "s" }),
+                            (Some(_), _) => t("remplissage…").to_string(),
+                            (None, None) => t("décompte…").to_string(),
+                            (None, Some(1)) => tr!("{} cellule vide", crate::sheet::grid::fmt_int(1)),
+                            (None, Some(n)) => tr!("{} cellules vides", crate::sheet::grid::fmt_int(n)),
                         };
                         let count = pt.layout_no_wrap(count, ui_font(12.0), p.txt_mut);
                         let fixed = 18.0 + title.size().x + count.size().x + 62.0 + 22.0 + 5.0 * 10.0;
@@ -405,7 +409,7 @@ impl Offer {
                         let ch = count.size().y;
                         pt.galley(pos2(cr.min.x, (cr.center().y - ch / 2.0).round()), count, p.txt_mut);
                         // Fill [Tab].
-                        let fg = pt.layout_no_wrap("Fill".into(), crate::sheet::grid::semibold(12.5), p.on_prim);
+                        let fg = pt.layout_no_wrap(t("Remplir").into(), crate::sheet::grid::semibold(12.5), p.on_prim);
                         let kg = pt.layout_no_wrap("Tab".into(), mono(10.5), p.on_prim);
                         let bw = 10.0 + fg.size().x + 6.0 + kg.size().x + 8.0 + 6.0;
                         let (br, b) = ui.allocate_exact_size(vec2(bw, 22.0), Sense::click());
@@ -424,7 +428,7 @@ impl Offer {
                             pt.rect_filled(xr, 5.0, p.surf_2);
                         }
                         pt.text(xr.center(), Align2::CENTER_CENTER, "×", ui_font(15.0), if x.hovered() { p.txt_hi } else { p.txt_dim });
-                        if x.on_hover_text("Dismiss (Esc)").clicked() {
+                        if x.on_hover_text(t("Ignorer (Échap)")).clicked() {
                             out = Some(FfKey::Dismiss);
                         }
                     });
@@ -487,11 +491,11 @@ fn run(cx: &mut Cx) {
         return;
     }
     if cx.tab.st().is_some_and(|st| st.base.dialect.lines) {
-        cx.toast("Fill by example works on the columns of a CSV file.");
+        cx.toast(t("Remplir d'après un exemple fonctionne sur les colonnes d'un fichier CSV."));
         return;
     }
     let Some(c) = cx.tab.grid.cursor else {
-        cx.toast("Select a cell of the column to fill first.");
+        cx.toast(t("Sélectionnez d'abord une cellule de la colonne à remplir."));
         return;
     };
     let o = Offer::new(cx.tab, c.col, false, cx.ctx);

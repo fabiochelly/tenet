@@ -12,6 +12,7 @@
 //! typed are told to their totals without counting again (`edited`). Until a
 //! pass ends the previous values stay, dimmed.
 
+use crate::i18n::{t, tr};
 use crate::sheet::grid::{self, Action};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
@@ -319,23 +320,23 @@ pub fn row(ui: &mut Ui, tab: &mut Tab, painter: &Painter, r: Rect, p: &Palette, 
     painter.text(gr.center(), Align2::CENTER_CENTER, "Σ", grid::semibold(15.0), p.txt_mut);
     let shown = tab.shown();
     if resp.hovered() && !egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&resp)) {
-        grid::tip(&ctx, p, m, gr, "Totals of the rows shown\nClick: sum every number column, clear, hide");
+        grid::tip(&ctx, p, m, gr, t("Totaux des lignes affichées\nClic : additionner chaque colonne de nombres, effacer, masquer"));
     }
     if resp.secondary_clicked() { egui::Popup::open_id(&ctx, egui::Popup::default_response_id(&resp)); }
     let menu = egui::Popup::menu(&resp).align(RectAlign::TOP_START).gap(4.0).frame(crate::sheet::theme::menu_frame(p, m));
     menu.show(|ui| {
         width(ui, 230.0);
-        head(ui, p, &format!("Totals · {} rows shown", grid::fmt_int(shown)));
+        head(ui, p, &tr!("Totaux · {} lignes affichées", grid::fmt_int(shown)));
         let ncols = tab.st().map_or(0, |s| s.ncols);
-        if Item::new("Sum every number column").show(ui, p).clicked() {
+        if Item::new(t("Additionner chaque colonne de nombres")).show(ui, p).clicked() {
             let kinds = tab.kinds.clone();
             tab.totals.sum_all(&kinds, ncols);
             ui.close();
         }
-        if Item::new("Back to the usual totals").show(ui, p).clicked() { tab.totals.choice.clear(); ui.close(); }
-        if Item::new("Clear every total").show(ui, p).clicked() { tab.totals.choice = (0..ncols).map(|c| (c, None)).collect(); ui.close(); }
+        if Item::new(t("Revenir aux totaux habituels")).show(ui, p).clicked() { tab.totals.choice.clear(); ui.close(); }
+        if Item::new(t("Effacer tous les totaux")).show(ui, p).clicked() { tab.totals.choice = (0..ncols).map(|c| (c, None)).collect(); ui.close(); }
         sep(ui, p);
-        if Item::new("Hide the totals row").icon(crate::sheet::icons::Icon::Totals).show(ui, p).clicked() { actions.push(Action::ToggleTotals); ui.close(); }
+        if Item::new(t("Masquer la ligne des totaux")).icon(crate::sheet::icons::Icon::Totals).show(ui, p).clicked() { actions.push(Action::ToggleTotals); ui.close(); }
     });
 }
 
@@ -370,7 +371,7 @@ pub fn cells(ui: &mut Ui, tab: &mut Tab, painter: &Painter, r: Rect, clip: Rect,
             None => {
                 if resp.hovered() {
                     pt.text(cr.center(), Align2::CENTER_CENTER, "Σ", grid::semibold(13.0), p.txt_faint);
-                    tip = "Click: a total for this column".into();
+                    tip = t("Clic : un total pour cette colonne").into();
                 }
             }
             Some(f) => {
@@ -400,7 +401,7 @@ pub fn cells(ui: &mut Ui, tab: &mut Tab, painter: &Painter, r: Rect, clip: Rect,
                 pt.galley(pos2(snap(x + w - 1.0 - m.cell_pad_x - vg.size().x), snap(cy - vg.size().y / 2.0)), vg, vc);
                 tip = match &v {
                     // The name and value when the cell only has room for the value, and what it is made of.
-                    Some(v) => [if with_label { String::new() } else { format!("{}: {}", f.labels(kind).0, v.text) }, v.tip.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" — "),
+                    Some(v) => [if with_label { String::new() } else { tr!("{} : {}", f.labels(kind).0, v.text) }, v.tip.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" — "),
                     None => String::new(),
                 };
             }
@@ -414,7 +415,7 @@ pub fn cells(ui: &mut Ui, tab: &mut Tab, painter: &Painter, r: Rect, clip: Rect,
         let menu = egui::Popup::menu(&resp).align(RectAlign::TOP_START).gap(4.0).frame(crate::sheet::theme::menu_frame(p, m));
         menu.show(|ui| {
             width(ui, 240.0);
-            head(ui, p, &format!("{} · total of the rows shown", heads.get(c).map_or("", |s| s.as_str())));
+            head(ui, p, &tr!("{} · total des lignes affichées", heads.get(c).map_or("", |s| s.as_str())));
             let t = if fresh.get(c) == Some(&true) { tab.totals.vals.get(&c).map(|t| &t.0) } else { None };
             let fns = TotalFn::for_kind(kind);
             let any_from = fns.iter().position(|f| *f == TotalFn::Filled).unwrap_or(0);
@@ -429,16 +430,16 @@ pub fn cells(ui: &mut Ui, tab: &mut Tab, painter: &Painter, r: Rect, clip: Rect,
                 }
             }
             sep(ui, p);
-            if Item::new("None").checked(f.is_none()).show(ui, p).clicked() {
+            if Item::new(crate::i18n::t("Aucun")).checked(f.is_none()).show(ui, p).clicked() {
                 tab.totals.choice.insert(c, None);
                 ui.close();
             }
             if let Some(v) = f.and_then(|f| t.and_then(|t| t.value(f))).filter(|v| !v.raw.is_empty()) {
                 sep(ui, p);
-                if Item::new("Copy the value").icon(crate::sheet::icons::Icon::Copy).keys(&v.raw).show(ui, p).clicked() {
+                if Item::new(crate::i18n::t("Copier la valeur")).icon(crate::sheet::icons::Icon::Copy).keys(&v.raw).show(ui, p).clicked() {
                     ui.ctx().copy_text(v.raw.clone());
                     let name = f.map(|f| f.labels(kind).1).unwrap_or_default();
-                    tab.grid.notice = Some(format!("{name} of \"{}\" copied: {}", heads.get(c).map_or("", |s| s.as_str()), v.raw));
+                    tab.grid.notice = Some(tr!("{} de « {} » copié : {}", name, heads.get(c).map_or("", |s| s.as_str()), v.raw));
                     ui.close();
                 }
             }

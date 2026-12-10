@@ -3,6 +3,7 @@
 //! les dialogues de l'onglet. Ce que l'onglet demande à Tenet (ouvrir un autre fichier) passe
 //! par `requests`.
 
+use crate::i18n::{t, tr};
 use crate::sheet::grid::{self, Action};
 use crate::sheet::job::Job;
 use crate::sheet::tab::Tab;
@@ -360,7 +361,7 @@ impl Sheet {
     pub fn save(&mut self, as_path: Option<PathBuf>, force: bool, ctx: &egui::Context) {
         // Save in place with nothing pending: nothing to write (as the web's).
         if as_path.is_none() && !force && self.tab.path.is_some() && self.tab.table.is_some() && !self.tab.dirty() {
-            self.status = Some(("Nothing to save.".into(), ctx.input(|i| i.time)));
+            self.status = Some((t("Rien à enregistrer.").into(), ctx.input(|i| i.time)));
             return;
         }
         self.save_checked(as_path, force, false, None, ctx);
@@ -376,13 +377,13 @@ impl Sheet {
         if let Some(p) = &as_path {
             self.note_open();
             if let Some(o) = open_elsewhere(p, self.tab.uid) {
-                self.dialog = Some(Dialog::Message(format!("{o} is open in another tab — close it first.")));
+                self.dialog = Some(Dialog::Message(tr!("{} est ouvert dans un autre onglet — fermez-le d'abord.", o)));
                 return;
             }
         }
         let tab = &mut self.tab;
         if tab.partial() {
-            self.status = Some(("The file is still loading: save once it is read whole.".into(), ctx.input(|i| i.time)));
+            self.status = Some((t("Le fichier est encore en lecture : enregistrez une fois qu'il est lu en entier.").into(), ctx.input(|i| i.time)));
             return;
         }
         let Some(table) = &tab.table else { return };
@@ -504,13 +505,12 @@ impl Sheet {
         let s = self.saving.take().unwrap();
         match r {
             Ok((stamp, sample, ready, renumber)) => {
-                let mut msg = format!("Saved {}", s.path.display());
+                let mut msg = tr!("Enregistré : {}", s.path.display());
                 let tab = &mut self.tab;
                 // As the web's: in place, how many rows, and the backup the first save keeps.
                 if s.same_file {
                     let rows = tab.st().map_or(0, |st| st.len());
-                    let bak = if tab.backed_up { "" } else { " · the original kept as a dated .bak beside it" };
-                    msg = format!("Saved in place — {} rows written{bak}", grid::fmt_int(rows));
+                    msg = if tab.backed_up { tr!("Enregistré sur place — {} lignes écrites", grid::fmt_int(rows)) } else { tr!("Enregistré sur place — {} lignes écrites · l'original est gardé en .bak daté à côté", grid::fmt_int(rows)) };
                 }
                 if let Some(t) = &mut tab.table {
                     t.mark_saved_at(s.version);
@@ -544,7 +544,7 @@ impl Sheet {
                 self.toast(msg, ctx);
             }
             Err(SaveFail::Save(SaveError::Changed)) => self.dialog = Some(Dialog::ReplaceChanged),
-            Err(SaveFail::Save(e)) => self.dialog = Some(Dialog::Message(format!("Could not write \"{}\": {e}. The original file is untouched.", s.path.display()))),
+            Err(SaveFail::Save(e)) => self.dialog = Some(Dialog::Message(tr!("Impossible d'écrire « {} » : {}. Le fichier d'origine est intact.", s.path.display(), e))),
             Err(SaveFail::Lossy(what)) => self.dialog = Some(Dialog::Lossy { what, force: s.force }),
         }
     }
@@ -555,7 +555,7 @@ impl Sheet {
             return;
         }
         if self.tab.partial() {
-            self.status = Some(("The file is still loading: save once it is read whole.".into(), ctx.input(|i| i.time)));
+            self.status = Some((t("Le fichier est encore en lecture : enregistrez une fois qu'il est lu en entier.").into(), ctx.input(|i| i.time)));
             return;
         }
         let tool = tools::export::save_as(&self.tab);
@@ -605,7 +605,7 @@ impl Sheet {
             let a = match a {
                 Action::DeleteRows(ids) if !sure && ids.len() > 1 => {
                     let n = grid::fmt_int(ids.len());
-                    self.dialog = Some(Dialog::Confirm { title: format!("Delete the {n} selected rows?"), sub: "Ctrl+Z brings them back.".into(), ok: format!("Delete {n} rows"), then: Some(Action::DeleteRows(ids)) });
+                    self.dialog = Some(Dialog::Confirm { title: tr!("Supprimer les {} lignes sélectionnées ?", n), sub: t("Ctrl+Z les ramène.").into(), ok: tr!("Supprimer {} lignes", n), then: Some(Action::DeleteRows(ids)) });
                     return;
                 }
                 Action::DeleteColumns(mut cols) if !sure => {
@@ -617,10 +617,15 @@ impl Sheet {
                         cols = cs.filter(|k| !tab.grid.hidden.contains(k)).collect();
                     }
                     let heads = table.st.headers();
-                    let names: Vec<String> = cols.iter().take(8).map(|&c| format!("\"{}\"", heads.get(c).map_or("", |s| s.as_str()))).collect();
-                    let more = if cols.len() > 8 { format!(" and {} more", cols.len() - 8) } else { String::new() };
-                    let (title, ok) = if cols.len() == 1 { (format!("Delete column {} permanently?", names[0]), "Delete column".to_string()) } else { (format!("Delete the {} selected columns?", cols.len()), format!("Delete {} columns", cols.len())) };
-                    let sub = if cols.len() == 1 { "Its values go with it; Ctrl+Z brings it back.".into() } else { format!("{}{more}. Ctrl+Z brings them back.", names.join(", ")) };
+                    let names: Vec<String> = cols.iter().take(8).map(|&c| tr!("« {} »", heads.get(c).map_or("", |s| s.as_str()))).collect();
+                    let (title, ok) = if cols.len() == 1 { (tr!("Supprimer définitivement la colonne {} ?", names[0]), t("Supprimer la colonne").to_string()) } else { (tr!("Supprimer les {} colonnes sélectionnées ?", cols.len()), tr!("Supprimer {} colonnes", cols.len())) };
+                    let sub = if cols.len() == 1 {
+                        t("Ses valeurs partent avec elle ; Ctrl+Z la ramène.").into()
+                    } else if cols.len() > 8 {
+                        tr!("{} et {} autres. Ctrl+Z les ramène.", names.join(", "), cols.len() - 8)
+                    } else {
+                        tr!("{}. Ctrl+Z les ramène.", names.join(", "))
+                    };
                     self.dialog = Some(Dialog::Confirm { title, sub, ok, then: Some(Action::DeleteColumns(cols)) });
                     return;
                 }
@@ -631,7 +636,7 @@ impl Sheet {
                     // One cell typed: no toast (one per keystroke would be noise); a block says what it did.
                     if ch.len() > 1 {
                         let n = grid::fmt_int(ch.len());
-                        self.pending.push(Cmd::Toast(if ch.iter().all(|c| c.2.is_empty()) { format!("{n} cells cleared") } else { format!("{n} cells changed") }));
+                        self.pending.push(Cmd::Toast(if ch.iter().all(|c| c.2.is_empty()) { tr!("{} cellules vidées", n) } else { tr!("{} cellules modifiées", n) }));
                     }
                     if let Some(c) = crate::sheet::tools::fill_example::typed(tab, &ch, ctx) {
                         self.pending.push(c);
@@ -643,9 +648,9 @@ impl Sheet {
                     let fmt = tenet_grid_engine::edit::fmt_int;
                     // As the changes it stands for would say it (a paste's line, a block's count).
                     let msg = if pasted {
-                        Some(if n == 0 { "Nothing changed.".to_string() } else { tenet_grid_engine::edit::not_saved(&format!("{} cells pasted", fmt(n))) })
+                        Some(if n == 0 { t("Rien n'a changé.").to_string() } else { tr!("{} cellules collées — pas encore écrites, utilisez Enregistrer.", fmt(n)) })
                     } else {
-                        (n > 1).then(|| format!("{} cells {}", grid::fmt_int(n), if patch.blank() { "cleared" } else { "changed" }))
+                        (n > 1).then(|| if patch.blank() { tr!("{} cellules vidées", grid::fmt_int(n)) } else { tr!("{} cellules modifiées", grid::fmt_int(n)) })
                     };
                     if let Some(m) = msg {
                         self.pending.push(Cmd::Toast(m));
@@ -658,12 +663,12 @@ impl Sheet {
                     // Said as the web's: by what, which way, read as what.
                     let heads = table.st.headers();
                     let kind = |c: usize| match tab.kinds.get(c) {
-                        Some(tenet_grid_engine::view::Kind::Number) => "numbers",
-                        Some(tenet_grid_engine::view::Kind::Date) => "dates",
-                        _ => "text",
+                        Some(tenet_grid_engine::view::Kind::Number) => t("nombres"),
+                        Some(tenet_grid_engine::view::Kind::Date) => t("dates"),
+                        _ => t("texte"),
                     };
                     let keys: Vec<String> = s.iter().map(|k| format!("{} {} ({})", heads.get(k.col).map_or("", |h| h.as_str()), if k.desc { "↓" } else { "↑" }, kind(k.col))).collect();
-                    let line = if keys.is_empty() { "Sort removed: the rows in the file's order.".to_string() } else { format!("Sorted by {} — the view only: Save keeps the file's order (Rows › Write the sorted order to the file).", keys.join(", then ")) };
+                    let line = if keys.is_empty() { t("Tri retiré : les lignes dans l'ordre du fichier.").to_string() } else { tr!("Trié par {} — la vue seulement : Enregistrer garde l'ordre du fichier (Lignes › Écrire l'ordre trié dans le fichier).", keys.join(format!(", {} ", t("puis")).as_str())) };
                     self.status = Some((line, ctx.input(|i| i.time)));
                     tab.sort = s;
                     tab.refresh(ctx);
@@ -697,12 +702,13 @@ impl Sheet {
                             tab.grid.anchor = Some(grid::Cell { row: to, col: 0 });
                             tab.grid.cursor = Some(grid::Cell { row: to, col: last });
                         }
-                        self.pending.push(Cmd::Toast(format!("Row {} moved to {}{} — not written yet, use Save.", grid::fmt_int(from + 1), grid::fmt_int(to + 1), if sorted { " (the sort is off)" } else { "" })));
+                        let (from, to) = (grid::fmt_int(from + 1), grid::fmt_int(to + 1));
+                        self.pending.push(Cmd::Toast(if sorted { tr!("Ligne {} déplacée en {} (le tri est retiré) — pas encore écrite, utilisez Enregistrer.", from, to) } else { tr!("Ligne {} déplacée en {} — pas encore écrite, utilisez Enregistrer.", from, to) }));
                     }
                 }
                 Action::FiltersChanged => tab.refresh(ctx),
                 Action::InsertRows { before, count } => {
-                    self.pending.push(Cmd::Toast(if count == 1 { "Row inserted".into() } else { format!("{} rows inserted", grid::fmt_int(count)) }));
+                    self.pending.push(Cmd::Toast(if count == 1 { t("Ligne insérée").into() } else { tr!("{} lignes insérées", grid::fmt_int(count)) }));
                     // Before the row shown at `before`, in file order.
                     let len = table.st.len();
                     // Unfiltered and unsorted, the row shown at `before` is the file's: no look for it.
@@ -720,7 +726,7 @@ impl Sheet {
                     tab.generation += 1;
                 }
                 Action::DeleteRows(ids) => {
-                    self.pending.push(Cmd::Toast(if ids.len() == 1 { "Row deleted".into() } else { format!("{} rows deleted", grid::fmt_int(ids.len())) }));
+                    self.pending.push(Cmd::Toast(if ids.len() == 1 { t("Ligne supprimée").into() } else { tr!("{} lignes supprimées", grid::fmt_int(ids.len())) }));
                     let mask = tenet_grid_engine::table::RowMask::new(ids.iter().copied());
                     if !ids.is_empty() {
                         table.delete_mask(&mask);
@@ -737,12 +743,12 @@ impl Sheet {
                     tab.generation += 1;
                 }
                 Action::InsertColumn(at) if !sure => {
-                    self.dialog = Some(Dialog::InsertColumn { at, text: "New_Column".into() });
+                    self.dialog = Some(Dialog::InsertColumn { at, text: t("Nouvelle_colonne").into() });
                     return;
                 }
                 Action::InsertColumn(at) => {
                     let name = tab.new_col_name.take().unwrap_or_else(|| format!("Column {}", at + 1));
-                    self.pending.push(Cmd::Toast(format!("Column \"{name}\" inserted")));
+                    self.pending.push(Cmd::Toast(tr!("Colonne « {} » insérée", name)));
                     let old_n = table.st.ncols;
                     table.insert_column(at, &name);
                     tools::edit_kit::remap_columns(tab, old_n, |c| Some(tools::edit_kit::after_insert(at, 1, c)), ctx);
@@ -750,8 +756,8 @@ impl Sheet {
                 Action::DeleteColumns(cols) => {
                     let heads = table.st.headers();
                     self.pending.push(Cmd::Toast(match cols.as_slice() {
-                        [c] => format!("Column \"{}\" deleted", heads.get(*c).map_or("", |s| s.as_str())),
-                        _ => format!("{} columns deleted", cols.len()),
+                        [c] => tr!("Colonne « {} » supprimée", heads.get(*c).map_or("", |s| s.as_str())),
+                        _ => tr!("{} colonnes supprimées", cols.len()),
                     }));
                     let old_n = table.st.ncols;
                     table.delete_columns(&cols);
@@ -775,7 +781,7 @@ impl Sheet {
                 // leaves it alone, case and accents count).
                 Action::FilterValue { col, value, keep } => {
                     let head = table.st.headers().get(col).cloned().unwrap_or_default();
-                    let shown = if value.is_empty() { "(empty)".to_string() } else { value.clone() };
+                    let shown = if value.is_empty() { t("(vide)").to_string() } else { value.clone() };
                     if keep {
                         tab.keep_values(col, Some(tenet_grid_engine::view::Keeps::Values(Arc::new([value].into_iter().collect()))), ctx);
                     } else {
@@ -783,7 +789,11 @@ impl Sheet {
                         set.insert(value);
                         tab.hide_values(col, set, ctx);
                     }
-                    let line = format!("{head}: {} “{shown}” — the column's panel or Clear all filters brings them back.", if keep { "only" } else { "without" });
+                    let line = if keep {
+                        tr!("{} : seulement « {} » — le panneau de la colonne ou Effacer tous les filtres les ramène.", head, shown)
+                    } else {
+                        tr!("{} : sans « {} » — le panneau de la colonne ou Effacer tous les filtres les ramène.", head, shown)
+                    };
                     self.status = Some((line, ctx.input(|i| i.time)));
                 }
                 Action::Copy => match copy_selection(tab, ctx) {
@@ -800,7 +810,7 @@ impl Sheet {
                 Action::RowCardRaw => self.card.open_raw(),
                 Action::RenameTo(col, text) => {
                     let old = table.st.headers().get(col).cloned().unwrap_or_default();
-                    self.pending.push(Cmd::Toast(format!("Column \"{old}\" renamed to \"{text}\"")));
+                    self.pending.push(Cmd::Toast(tr!("Colonne « {} » renommée en « {} »", old, text)));
                     tab.rename_column(col, text, ctx);
                 }
                 Action::RunCommand(name) => {
@@ -854,10 +864,11 @@ impl Sheet {
                 Some(o) => o.contains(&id),
             };
         if !exists {
-            let msg = if n > 0 && (id as usize) < st.base.n { format!("Row {} was deleted", grid::fmt_int(n)) } else { format!("No row {}: the file has {} rows", grid::fmt_int(n), grid::fmt_int(st.len())) };
+            let msg = if n > 0 && (id as usize) < st.base.n { tr!("La ligne {} a été supprimée", grid::fmt_int(n)) } else { tr!("Pas de ligne {} : le fichier a {} lignes", grid::fmt_int(n), grid::fmt_int(st.len())) };
             self.toast(msg, ctx);
         } else {
-            self.dialog = Some(Dialog::Confirm { title: format!("Row {} is hidden by the filters", grid::fmt_int(n)), sub: "Clear the filters to show it?".into(), ok: "Clear the filters".into(), then: Some(Action::GoToRow { id, clear: true }) });
+            // `t` is the tab here: the translation by its full path.
+            self.dialog = Some(Dialog::Confirm { title: tr!("La ligne {} est masquée par les filtres", grid::fmt_int(n)), sub: crate::i18n::t("Effacer les filtres pour l'afficher ?").into(), ok: crate::i18n::t("Effacer les filtres").into(), then: Some(Action::GoToRow { id, clear: true }) });
         }
     }
 
@@ -871,7 +882,7 @@ impl Sheet {
         if self.tab.uid == uid && self.tab.table.as_ref().is_some_and(|x| x.version() == version && x.can_undo()) {
             self.undo(false, ctx);
         } else {
-            self.toast("That edit is no longer the last one: use Ctrl+Z to step back to it.", ctx);
+            self.toast(t("Cette modification n'est plus la dernière : utilisez Ctrl+Z pour revenir jusqu'à elle."), ctx);
         }
     }
 
@@ -888,17 +899,16 @@ impl Sheet {
             c.next().map_or(String::new(), |f| f.to_lowercase().collect::<String>() + c.as_str())
         };
         let line = match (&r, redo) {
-            (None, false) => "Nothing to undo.".to_string(),
-            (None, true) => "Nothing to redo.".to_string(),
+            // `t` is the table here: the translation by its full path.
+            (None, false) => crate::i18n::t("Rien à annuler.").to_string(),
+            (None, true) => crate::i18n::t("Rien à rétablir.").to_string(),
             (Some(_), false) => {
-                let what = edit_what::get((uid, before)).map_or("the last edit".to_string(), |w| lower(&w));
-                let left = if t.dirty() { format!(" — {} left", grid::fmt_int(t.undo_depth())) } else { " — back to the saved file".into() };
-                format!("Undone: {what}{left}.")
+                let what = edit_what::get((uid, before)).map_or(crate::i18n::t("la dernière modification").to_string(), |w| lower(&w));
+                if t.dirty() { tr!("Annulé : {} — encore {} à annuler.", what, grid::fmt_int(t.undo_depth())) } else { tr!("Annulé : {} — retour au fichier enregistré.", what) }
             }
             (Some(_), true) => {
-                let what = edit_what::get((uid, t.version())).map_or("the edit".to_string(), |w| lower(&w));
-                let more = if t.redo_depth() > 0 { format!(" — {} more to redo", grid::fmt_int(t.redo_depth())) } else { String::new() };
-                format!("Redone: {what}{more}.")
+                let what = edit_what::get((uid, t.version())).map_or(crate::i18n::t("la modification").to_string(), |w| lower(&w));
+                if t.redo_depth() > 0 { tr!("Rétabli : {} — encore {} à rétablir.", what, grid::fmt_int(t.redo_depth())) } else { tr!("Rétabli : {}.", what) }
             }
         };
         self.status = Some((line, now));
@@ -1060,12 +1070,12 @@ impl Sheet {
             if tab.table.is_none() {
                 if let Some(e) = &tab.error {
                     ui.add_space(40.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new(format!("Could not open {}: {e}", tab.name)).color(p.danger_txt)));
+                    ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Impossible d'ouvrir {} : {}", tab.name, e)).color(p.danger_txt)));
                 } else if tab.path.is_some() {
                     let f = tab.load_progress().unwrap_or(0.0);
                     ui.add_space(ui.available_height() / 3.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(format!("Reading {}…", tab.name)).size(15.0).color(p.txt_hi));
+                        ui.label(RichText::new(tr!("Lecture de {}…", tab.name)).size(15.0).color(p.txt_hi));
                         ui.add(egui::ProgressBar::new(f.min(1.0)).desired_width(360.0));
                     });
                 }
@@ -1090,7 +1100,7 @@ impl Sheet {
         self.focus_last = ctx.memory(|m| m.focused().is_some());
         // A job that panicked was caught (job.rs): it stopped as on a failure; say so.
         for m in crate::sheet::job::take_failures() {
-            self.toast(format!("Something went wrong in a background task and it stopped ({m}). Your file and edits are intact."), &ctx);
+            self.toast(tr!("Une tâche de fond a échoué et s'est arrêtée ({}). Votre fichier et vos modifications sont intacts.", m), &ctx);
         }
         if self.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1116,7 +1126,7 @@ impl Sheet {
                     let fill = if danger { p.danger } else { p.prim };
                     let fg = if danger { p.on_danger } else { p.on_prim };
                     r.0 = ui.add(egui::Button::new(RichText::new(ok).color(fg)).fill(fill)).clicked();
-                    r.1 = ui.button("Cancel").clicked();
+                    r.1 = ui.button(t("Ne rien changer")).clicked();
                 });
                 r
             };
@@ -1138,11 +1148,11 @@ impl Sheet {
             };
             match d {
                 Dialog::GoTo(text) => {
-                    head(ui, "Go to row");
+                    head(ui, t("Aller à la ligne"));
                     let records = tab.st().map_or(0, |st| st.len());
-                    let hint = format!("Its number in the file: 1 to {}", grid::fmt_int(records));
+                    let hint = tr!("Son numéro dans le fichier : de 1 à {}", grid::fmt_int(records));
                     crate::sheet::widgets::keep_focus(&ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY)));
-                    let (ok, cancel) = buttons(ui, "Go", false);
+                    let (ok, cancel) = buttons(ui, t("Aller"), false);
                     if ok || ui.input(|i| i.key_pressed(Key::Enter)) {
                         let ctx = ctx.clone();
                         // Digits grouped as people write them: "1 234", "1,234", "1.234".
@@ -1150,7 +1160,7 @@ impl Sheet {
                             Ok(n) => after = Some(Box::new(move |s: &mut Sheet| s.go_to_number(n, &ctx))),
                             Err(_) if text.trim().is_empty() => {}
                             Err(_) => {
-                                let msg = format!("“{}” is not a row number: type its number in the file, 1 to {}.", text.trim(), grid::fmt_int(records));
+                                let msg = tr!("« {} » n'est pas un numéro de ligne : tapez son numéro dans le fichier, de 1 à {}.", text.trim(), grid::fmt_int(records));
                                 after = Some(Box::new(move |s: &mut Sheet| s.toast(msg, &ctx)));
                             }
                         }
@@ -1159,9 +1169,9 @@ impl Sheet {
                     close |= cancel;
                 }
                 Dialog::InsertColumn { at, text } => {
-                    head(ui, "Insert a column");
-                    crate::sheet::widgets::keep_focus(&ui.add(egui::TextEdit::singleline(text).hint_text("Its name").desired_width(f32::INFINITY)));
-                    let (ok, cancel) = buttons(ui, "Insert", false);
+                    head(ui, t("Insérer une colonne"));
+                    crate::sheet::widgets::keep_focus(&ui.add(egui::TextEdit::singleline(text).hint_text(t("Son nom")).desired_width(f32::INFINITY)));
+                    let (ok, cancel) = buttons(ui, t("Insérer"), false);
                     if (ok || ui.input(|i| i.key_pressed(Key::Enter))) && !text.trim().is_empty() {
                         let (at, name, ctx) = (*at, text.trim().to_string(), ctx.clone());
                         after = Some(Box::new(move |s: &mut Sheet| {
@@ -1173,15 +1183,15 @@ impl Sheet {
                     close |= cancel;
                 }
                 Dialog::Rename { col, text } => {
-                    head(ui, "Rename the column");
+                    head(ui, t("Renommer la colonne"));
                     let titled = tab.st().is_none_or(|st| st.header);
                     if !titled {
                         // Line 1 is data here: renaming must not turn it into titles.
-                        ui.label(RichText::new("This file has no title line: one is added above the first row, the other columns named Column 1, Column 2…").color(p.txt_mut));
+                        ui.label(RichText::new(t("Ce fichier n'a pas de ligne de titres : une est ajoutée au-dessus de la première ligne, les autres colonnes nommées Column 1, Column 2…")).color(p.txt_mut));
                         ui.add_space(6.0);
                     }
                     crate::sheet::widgets::keep_focus(&ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY)));
-                    let (ok, cancel) = buttons(ui, "Rename", false);
+                    let (ok, cancel) = buttons(ui, t("Renommer"), false);
                     if (ok || ui.input(|i| i.key_pressed(Key::Enter))) && !text.trim().is_empty() {
                         let (col, text) = (*col, text.clone());
                         let ctx2 = ctx.clone();
@@ -1191,9 +1201,9 @@ impl Sheet {
                     close |= cancel;
                 }
                 Dialog::ReplaceChanged => {
-                    head(ui, "The file changed on disk");
-                    ui.label(RichText::new("Another program changed this file since it was opened. Overwrite it with your version (theirs is kept as a dated .bak beside it), or reload it (your edits are dropped)?").color(p.txt_mut));
-                    let (ok, reload, cancel) = buttons3(ui, "Overwrite", true, Some("Reload"), "Cancel");
+                    head(ui, t("Le fichier a changé sur le disque"));
+                    ui.label(RichText::new(t("Un autre programme a modifié ce fichier depuis son ouverture. L'écraser avec votre version (la sienne est gardée en .bak daté à côté), ou le recharger (vos modifications sont abandonnées) ?")).color(p.txt_mut));
+                    let (ok, reload, cancel) = buttons3(ui, t("Écraser"), true, Some(t("Recharger")), t("Ne rien changer"));
                     if ok {
                         let ctx = ctx.clone();
                         // Their version is kept too: a new dated .bak before it is overwritten.
@@ -1215,18 +1225,18 @@ impl Sheet {
                     let dirty = tab.dirty();
                     let (title, text, ok, keep) = match what {
                         OnDisk::Changed => (
-                            format!("{name} changed on disk"),
-                            if dirty { "Another program changed this file while you were editing it. Reload it to see its new version (your edits are dropped), or keep yours: saving will ask before overwriting." } else { "Another program changed this file. Reload it to see its new version." },
-                            "Reload",
-                            if dirty { "Keep mine" } else { "Keep this view" },
+                            tr!("{} a changé sur le disque", name),
+                            if dirty { t("Un autre programme a modifié ce fichier pendant que vous le modifiiez. Rechargez-le pour voir sa nouvelle version (vos modifications sont abandonnées), ou gardez la vôtre : l'enregistrement demandera avant d'écraser.") } else { t("Un autre programme a modifié ce fichier. Rechargez-le pour voir sa nouvelle version.") },
+                            t("Recharger"),
+                            if dirty { t("Garder la mienne") } else { t("Garder cette vue") },
                         ),
                         OnDisk::Cut => (
-                            format!("{name} was cut short by another program"),
-                            "Part of what was read is no longer in the file: it shows as blank here and cannot be written back. Reload to see the file as it is now. Review changes… lists your edits before they go.",
-                            "Reload",
-                            "Later",
+                            tr!("{} a été raccourci par un autre programme", name),
+                            t("Une partie de ce qui a été lu n'est plus dans le fichier : elle apparaît vide ici et ne peut pas être réécrite. Rechargez pour voir le fichier tel qu'il est maintenant. Revoir les modifications… liste vos modifications avant qu'elles partent."),
+                            t("Recharger"),
+                            t("Plus tard"),
                         ),
-                        OnDisk::Gone => (format!("{name} was deleted or moved"), "Another program removed this file. Its rows stay here: Save writes it again where it was.", "", "OK"),
+                        OnDisk::Gone => (tr!("{} a été supprimé ou déplacé", name), t("Un autre programme a retiré ce fichier. Ses lignes restent ici : Enregistrer l'écrit de nouveau là où il était."), "", "OK"),
                     };
                     head(ui, &title);
                     ui.label(RichText::new(text).color(p.txt_mut));
@@ -1241,8 +1251,8 @@ impl Sheet {
                 Dialog::Lossy { what, force } => {
                     let enc = tab.st().map_or(tenet_grid_engine::Enc::Utf8, |st| st.base.enc);
                     head(ui, &what.say(enc));
-                    ui.label(RichText::new("UTF-8 holds them all. Replaced, each is written as \"?\" and is lost.").color(p.txt_mut));
-                    let (replace, utf8, cancel) = buttons3(ui, "Replace with \"?\"", true, Some("Save as UTF-8"), "Cancel");
+                    ui.label(RichText::new(t("L'UTF-8 les contient tous. Remplacé, chacun est écrit « ? » et perdu.")).color(p.txt_mut));
+                    let (replace, utf8, cancel) = buttons3(ui, t("Remplacer par « ? »"), true, Some(t("Enregistrer en UTF-8")), t("Ne rien changer"));
                     if replace || utf8 {
                         let (force, ctx) = (*force, ctx.clone());
                         after = Some(Box::new(move |s: &mut Sheet| s.save_checked(None, force, true, utf8.then_some(tenet_grid_engine::Enc::Utf8), &ctx)));
@@ -1252,17 +1262,17 @@ impl Sheet {
                 }
                 Dialog::Reread { enc, delim } => {
                     let how = match (*enc, *delim) {
-                        (Some(Some(e)), _) => format!("in {}", e.label()),
-                        (Some(None), _) => "with its encoding detected".into(),
-                        (_, Some(Some(0))) => "as raw text".into(),
-                        (_, Some(Some(b'\t'))) => "with tabs as the delimiter".into(),
-                        (_, Some(Some(d))) => format!("with \"{}\" as the delimiter", d as char),
-                        (_, Some(None)) => "with its delimiter detected".into(),
-                        _ => String::new(),
+                        (Some(Some(e)), _) => tr!("Relire le fichier en {} ?", e.label()),
+                        (Some(None), _) => t("Relire le fichier avec son encodage détecté ?").into(),
+                        (_, Some(Some(0))) => t("Relire le fichier en texte brut ?").into(),
+                        (_, Some(Some(b'\t'))) => t("Relire le fichier avec la tabulation comme séparateur ?").into(),
+                        (_, Some(Some(d))) => tr!("Relire le fichier avec « {} » comme séparateur ?", d as char),
+                        (_, Some(None)) => t("Relire le fichier avec son séparateur détecté ?").into(),
+                        _ => t("Relire le fichier ?").into(),
                     };
-                    head(ui, &format!("Read the file again {how}?"));
-                    ui.label(RichText::new("The file is read from disk again: the edits not saved yet are lost.").color(p.txt_mut));
-                    let (ok, cancel) = buttons(ui, "Discard the edits and read again", true);
+                    head(ui, &how);
+                    ui.label(RichText::new(t("Le fichier est relu depuis le disque : les modifications pas encore enregistrées sont perdues.")).color(p.txt_mut));
+                    let (ok, cancel) = buttons(ui, t("Abandonner les modifications et relire"), true);
                     if ok {
                         let (enc, delim, ctx) = (*enc, *delim, ctx.clone());
                         after = Some(Box::new(move |s: &mut Sheet| s.tab.reopen_with(enc, delim, &ctx)));
@@ -1292,7 +1302,7 @@ impl Sheet {
                     }
                 }
                 Dialog::Shortcuts => {
-                    head(ui, "Keyboard shortcuts");
+                    head(ui, t("Raccourcis clavier"));
                     ui.set_width(560.0);
                     egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
                         egui::Grid::new("keys").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
@@ -1303,7 +1313,7 @@ impl Sheet {
                             }
                         });
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Columns, with the mouse").font(grid::semibold(13.0)).color(p.txt_hi));
+                        ui.label(RichText::new(t("Colonnes, à la souris")).font(grid::semibold(13.0)).color(p.txt_hi));
                         ui.add_space(6.0);
                         egui::Grid::new("mouse").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                             for (k, what) in crate::sheet::chrome::MOUSE {
@@ -1314,7 +1324,7 @@ impl Sheet {
                         });
                     });
                     ui.add_space(12.0);
-                    if ui.button("Close").clicked() {
+                    if ui.button(t("Fermer")).clicked() {
                         close = true;
                     }
                 }
@@ -1395,7 +1405,7 @@ fn file_pos(tab: &Tab, id: RowId) -> usize {
 
 /// The copy's toast: the engine's rows and columns (a cell holding a line break is one cell).
 fn copied(c: &tenet_grid_engine::edit::clipboard::Copied) -> String {
-    if c.rows * c.cols == 1 { "Cell copied.".to_string() } else { format!("{} × {} cells copied.", grid::fmt_int(c.rows), grid::fmt_int(c.cols)) }
+    if c.rows * c.cols == 1 { t("Cellule copiée.").to_string() } else { tr!("{} × {} cellules copiées.", grid::fmt_int(c.rows), grid::fmt_int(c.cols)) }
 }
 
 /// The selection as tab-separated values, as Excel and Google Sheets paste them. A big

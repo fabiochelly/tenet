@@ -2089,7 +2089,10 @@ mod tests {
         assert_eq!(counts, vec![Some(1), Some(1), Some(1), Some(2), Some(0)]);
         let s = d.to_schema();
         let f = serde_json::to_value(&s.fields[c]).unwrap();
-        assert_eq!(f.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["constraints", "name", "type"]);
+        // Sorted: with `preserve_order` (another crate of the workspace may turn it on) keys keep their order.
+        let mut keys: Vec<_> = f.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["constraints", "name", "type"]);
         let p = s.fields[c].constraints.as_ref().unwrap().pattern.clone().unwrap();
         assert_eq!(split_pattern(&p), (r"[\s\S]{1,20}".to_string(), vec![Check::NoInvisible, Check::NoDoubleSpace, Check::NoMojibake, Check::Capitalised]));
         assert_eq!(split_pattern(r"(?![\s\S]*(?: {2}))x|y"), (r"(?![\s\S]*(?: {2}))x|y".to_string(), vec![]));
