@@ -34,6 +34,7 @@ mod codegen;
 mod refactor;
 mod todo;
 mod aifix;
+mod aidoc;
 
 struct EditorTab {
     doc: Document,
@@ -692,6 +693,8 @@ pub struct App {
     ai: Option<crate::ai::Ai>,
     /// Carte des demandes à l'IA locale (correction, explication, failles).
     ai_panel: Option<crate::aiview::Panel>,
+    /// La description d'un PHPDoc tout juste ajouté, en cours de rédaction par l'IA.
+    doc_fill: Option<aidoc::DocFill>,
     /// Tailles des panneaux (gardées dans la session).
     tree_width: f32,
     problems_height: f32,
@@ -851,6 +854,7 @@ impl App {
             linter: Linter::default(),
             ai: None,
             ai_panel: None,
+            doc_fill: None,
             tree_width: 290.0,
             problems_height: 180.0,
             quiet_open: false,
@@ -6628,7 +6632,7 @@ impl App {
             }
             Action::Rename(old, new, local) => self.rename(ctx, &old, &new, local),
             Action::Refactor(done) => self.refactor_done(ctx, done),
-            Action::Codegen(done) => self.codegen_done(done),
+            Action::Codegen(done) => self.codegen_done(ctx, done),
             Action::StringOp(op) => self.string_op(op),
             Action::RevertHunk(change, old, version) => {
                 if let Some(t) = self.editor()
@@ -6686,6 +6690,9 @@ impl App {
                     t.doc.apply_intention(&it);
                     t.view.reveal();
                     t.view.focus();
+                    if it.title == "Ajouter un PHPDoc" {
+                        self.doc_fill_start(ctx);
+                    }
                 }
             }
             Action::DisableInspection(code) => {
@@ -7087,6 +7094,7 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
         self.ai_poll(&ctx);
+        self.doc_fill_poll();
         self.poll_deploy(&ctx);
         self.about.show(&ctx);
         self.tools_win.show(&ctx);

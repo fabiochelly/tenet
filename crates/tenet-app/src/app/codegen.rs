@@ -365,14 +365,14 @@ impl App {
         }
     }
 
-    pub(super) fn codegen_done(&mut self, done: Done) {
+    pub(super) fn codegen_done(&mut self, ctx: &egui::Context, done: Done) {
         self.overlay = Overlay::None;
         let index = self.indexer.current();
         match done {
             Done::Entry(entry, version) => {
                 if entry.items.is_empty() {
                     let options: Vec<bool> = entry.options.iter().map(|o| o.1).collect();
-                    self.codegen_done(Done::Generate(entry.kind, Vec::new(), options, version));
+                    self.codegen_done(ctx, Done::Generate(entry.kind, Vec::new(), options, version));
                 } else {
                     let checks = entry.items.iter().map(|i| i.checked).collect();
                     let options = entry.options.iter().map(|o| o.1).collect();
@@ -401,6 +401,9 @@ impl App {
                     tab.doc.set_cursor(c, false);
                 }
                 tab.view.reveal();
+                if kind == generate::Kind::PhpDoc {
+                    self.doc_fill_start(ctx);
+                }
             }
             Done::Surround(i, version) => {
                 let Some(t) = self.editor() else { return };
