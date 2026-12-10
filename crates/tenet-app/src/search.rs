@@ -423,9 +423,83 @@ pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
     Some(score * 10 - path.len() as i64)
 }
 
+/// Débuts de mots d'un identifiant : la première lettre, une majuscule après une minuscule
+/// (CamelHumps), une lettre après `_`, `-`, `$` ou un chiffre.
+fn word_starts(name: &[char]) -> Vec<bool> {
+    (0..name.len())
+        .map(|i| {
+            let c = name[i];
+            i == 0 || (c.is_alphanumeric() && !name[i - 1].is_alphanumeric()) || (c.is_uppercase() && name[i - 1].is_lowercase()) || (c.is_alphabetic() && name[i - 1].is_ascii_digit())
+        })
+        .collect()
+}
+
+/// La requête suit-elle les débuts de mots du nom (« gPC », « gpc », « genPh » pour
+/// `gen_phpcache` ou `getPhpCache`) ? Chaque lettre continue le mot en cours ou commence un
+/// mot suivant ; la première est un début de mot.
+pub fn camel_match(name: &str, query: &str) -> bool {
+    let n: Vec<char> = name.chars().collect();
+    let q: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if q.is_empty() {
+        return true;
+    }
+    let starts = word_starts(&n);
+    let low: Vec<char> = n.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    // go(i, j) : q[j..] à placer, n[i] étant la position qui suit la dernière lettre placée.
+    fn go(low: &[char], starts: &[bool], q: &[char], i: usize, j: usize, depth: u32) -> bool {
+        if j == q.len() {
+            return true;
+        }
+        if depth > 400 {
+            return false;
+        }
+        // Continuer le mot en cours…
+        if i > 0 && i < low.len() && !starts[i] && low[i] == q[j] && go(low, starts, q, i + 1, j + 1, depth + 1) {
+            return true;
+        }
+        // … ou sauter au début d'un mot suivant.
+        (i..low.len()).filter(|&k| starts[k] && low[k] == q[j]).any(|k| go(low, starts, q, k + 1, j + 1, depth + 1))
+    }
+    go(&low, &starts, &q, 0, 0, 0)
+}
+
+/// Rang d'un symbole pour « Aller au symbole » : nom exact, préfixe, débuts de mots
+/// (CamelHumps), puis lettres dans l'ordre ; les noms courts d'abord à score égal.
+pub fn symbol_score(name: &str, query: &str) -> Option<i64> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let base = fuzzy_score(name, q)?;
+    let bonus = if name.eq_ignore_ascii_case(q) {
+        10_000
+    } else if name.to_lowercase().starts_with(&q.to_lowercase()) {
+        5_000
+    } else if camel_match(name, q) {
+        3_000
+    } else {
+        0
+    };
+    Some(base + bonus - name.chars().count() as i64 * 4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camel_humps() {
+        assert!(camel_match("getPhpCache", "gPC"));
+        assert!(camel_match("gen_phpcache", "gp"));
+        assert!(camel_match("gen_phpcache", "genPh"));
+        assert!(camel_match("ProjectIndex", "pi"));
+        assert!(!camel_match("ProjectIndex", "pj"));
+        assert!(!camel_match("display", "pl"));
+        let mut v = vec!["display_list", "ProjectIndex", "PickerIndex", "pi"];
+        v.sort_by_key(|n| std::cmp::Reverse(symbol_score(n, "pi").unwrap_or(i64::MIN)));
+        assert_eq!(v[0], "pi");
+        assert!(v.iter().position(|n| *n == "PickerIndex") < v.iter().position(|n| *n == "display_list"));
+    }
 
     fn wait<T>(job: &Job<T>) -> usize {
         while !job.shared.lock().unwrap().done {
