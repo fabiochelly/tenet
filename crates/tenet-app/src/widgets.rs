@@ -409,3 +409,21 @@ pub fn flash_button(ui: &Ui, resp: &Response, r: Rect, icon: Icon, size: f32) {
         icons::paint(pt, icon, Rect::from_center_size(r.center(), vec2(size, size)), theme::TEXT);
     }
 }
+
+/// Une lueur qui monte du bas : transparente en haut, et fondue sur les côtés (pas de bord net).
+pub fn glow_up(painter: &egui::Painter, r: egui::Rect, color: Color32) {
+    let xs = [0.0, 0.3, 0.7, 1.0];
+    let ax = [0.0, 1.0, 1.0, 0.0];
+    let mut mesh = egui::Mesh::default();
+    for (row, y) in [r.min.y, r.max.y].into_iter().enumerate() {
+        for (k, fx) in xs.iter().enumerate() {
+            let c = if row == 0 { Color32::TRANSPARENT } else { color.gamma_multiply(ax[k]) };
+            mesh.colored_vertex(egui::pos2(r.min.x + fx * r.width(), y), c);
+        }
+    }
+    for k in 0..3u32 {
+        mesh.add_triangle(k, k + 1, 4 + k);
+        mesh.add_triangle(k + 1, 4 + k + 1, 4 + k);
+    }
+    painter.add(mesh);
+}
