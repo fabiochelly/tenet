@@ -165,6 +165,45 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Menu", "Menu", "Menú"),
     ("Projets récents", "Recent projects", "Proyectos recientes"),
     // Commandes
+    ("symbole", "symbol", "símbolo"),
+    ("chercher dans le projet", "find in project", "buscar en el proyecto"),
+    ("projet", "project", "proyecto"),
+    ("commandes", "commands", "comandos"),
+    ("Changer de projet", "Change project", "Cambiar de proyecto"),
+    ("branches et opérations", "branches and operations", "ramas y operaciones"),
+    ("Mettre à jour (pull)", "Update (pull)", "Actualizar (pull)"),
+    ("Mettre à jour (pull) : {} commit(s) à récupérer", "Update (pull): {} commit(s) to fetch", "Actualizar (pull): {} commit(s) por recibir"),
+    ("Pousser (push) : {} commit(s) à envoyer", "Push: {} commit(s) to send", "Push: {} commit(s) por enviar"),
+    ("Branches, mises de côté…", "Branches, stashes…", "Ramas, stashes…"),
+    ("Fichiers modifiés, git", "Changed files, git", "Archivos modificados, git"),
+    ("Retour au code", "Back to code", "Volver al código"),
+    ("aucun", "none", "ninguno"),
+    ("Raccourcis clavier (keymap.json)", "Keyboard shortcuts (keymap.json)", "Atajos de teclado (keymap.json)"),
+    ("Raccourcis clavier appliqués", "Keyboard shortcuts applied", "Atajos de teclado aplicados"),
+    ("Occurrence suivante", "Next occurrence", "Siguiente coincidencia"),
+    ("Occurrence précédente", "Previous occurrence", "Coincidencia anterior"),
+    ("Impossible de créer keymap.json", "Cannot create keymap.json", "No se puede crear keymap.json"),
+    ("keymap.json : {}", "keymap.json: {}", "keymap.json: {}"),
+    ("keymap.json : {} problèmes (voir Problèmes)", "keymap.json: {} problems (see Problems)", "keymap.json: {} problemas (ver Problemas)"),
+    ("raccourci vide", "empty shortcut", "atajo vacío"),
+    ("« {} » n'est pas un modificateur (Ctrl, Alt, Maj)", "“{}” is not a modifier (Ctrl, Alt, Shift)", "«{}» no es un modificador (Ctrl, Alt, Mayús)"),
+    ("il manque la touche", "the key is missing", "falta la tecla"),
+    ("touche inconnue « {} »", "unknown key “{}”", "tecla desconocida «{}»"),
+    ("Commande inconnue « {} » : vouliez-vous dire « {} » ?", "Unknown command “{}”: did you mean “{}”?", "Comando desconocido «{}»: ¿quiso decir «{}»?"),
+    ("Commande inconnue « {} » : elle est ignorée", "Unknown command “{}”: it is ignored", "Comando desconocido «{}»: se ignora"),
+    ("« {} » n'est pas personnalisable ({})", "“{}” cannot be customized ({})", "«{}» no se puede personalizar ({})"),
+    ("« {} » attend un raccourci ({}), une liste de raccourcis, ou {} pour le retirer", "“{}” expects a shortcut ({}), a list of shortcuts, or {} to remove it", "«{}» espera un atajo ({}), una lista de atajos, o {} para quitarlo"),
+    ("Raccourci illisible « {} » : {}", "Unreadable shortcut “{}”: {}", "Atajo ilegible «{}»: {}"),
+    ("{} : déjà pris par « {} » ({}) ; un seul des deux répondra", "{}: already used by “{}” ({}); only one of them will respond", "{}: ya usado por «{}» ({}); solo uno de los dos responderá"),
+    ("Raccourcis clavier personnalisés. Seuls les changements sont écrits ici : les autres commandes gardent leur raccourci par défaut.", "Custom keyboard shortcuts. Only changes are written here: other commands keep their default shortcut.", "Atajos de teclado personalizados. Aquí solo se escriben los cambios: los demás comandos conservan su atajo por defecto."),
+    ("Forme : {}, ou une liste {}, ou {} (ou null) pour retirer le raccourci.", "Form: {}, or a list {}, or {} (or null) to remove the shortcut.", "Forma: {}, o una lista {}, o {} (o null) para quitar el atajo."),
+    ("Modificateurs : Ctrl (⌘ sous macOS ; Cmd, Meta et Super sont synonymes), Alt, Maj ou Shift. Touches : A à Z, 0 à 9, F1 à F12, Entrée, Échap, Tab, Espace, Suppr, Inser, ↑ ↓ ← → (ou Haut, Bas, Gauche, Droite), ponctuation (/ , . ; `).", "Modifiers: Ctrl (⌘ on macOS; Cmd, Meta and Super are synonyms), Alt, Shift (or Maj). Keys: A to Z, 0 to 9, F1 to F12, Enter, Esc, Tab, Space, Delete, Insert, ↑ ↓ ← → (or Up, Down, Left, Right), punctuation (/ , . ; `).", "Modificadores: Ctrl (⌘ en macOS; Cmd, Meta y Super son sinónimos), Alt, Mayús o Shift. Teclas: A a Z, 0 a 9, F1 a F12, Intro, Esc, Tab, Espacio, Supr, Insert, ↑ ↓ ← → (o Up, Down, Left, Right), puntuación (/ , . ; `)."),
+    ("Dans Tenet, la barre au-dessus de ce fichier donne pour chaque id son libellé et son raccourci par défaut, et « Ajouter un raccourci » les liste tous. Le fichier s'applique à l'enregistrement.", "In Tenet, the bar above this file shows each id's label and default shortcut, and “Add a shortcut” lists them all. The file is applied when saved.", "En Tenet, la barra sobre este archivo muestra la etiqueta y el atajo por defecto de cada id, y «Añadir un atajo» los lista todos. El archivo se aplica al guardarlo."),
+    ("Ajouter un raccourci ({})", "Add a shortcut ({})", "Añadir un atajo ({})"),
+    ("fixe, pas personnalisable", "fixed, not customizable", "fijo, no personalizable"),
+    ("Par défaut : {}   ·   en vigueur : {}   ·   {} ou null retire le raccourci ; une liste {} en donne plusieurs", "Default: {}   ·   in effect: {}   ·   {} or null removes the shortcut; a list {} gives several", "Por defecto: {}   ·   vigente: {}   ·   {} o null quita el atajo; una lista {} da varios"),
+    ("Commande inconnue : elle est ignorée (voir « Ajouter un raccourci » pour les ids)", "Unknown command: it is ignored (see “Add a shortcut” for the ids)", "Comando desconocido: se ignora (ver «Añadir un atajo» para los ids)"),
+    ("Placez le curseur sur un id pour son aide · {} commandes · appliqué à l'enregistrement · ex. {}", "Put the cursor on an id for its help · {} commands · applied on save · e.g. {}", "Ponga el cursor en un id para su ayuda · {} comandos · se aplica al guardar · p. ej. {}"),
     ("Nouveau fichier", "New file", "Nuevo archivo"),
     ("Ouvrir un fichier…", "Open file…", "Abrir archivo…"),
     ("Ouvrir un fichier", "Open file", "Abrir archivo"),
@@ -2571,7 +2610,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.
