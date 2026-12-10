@@ -7086,6 +7086,11 @@ impl eframe::App for App {
                 "commit" => self.run(&ctx, Cmd::GitCommit),
                 "filehistory" => self.run(&ctx, Cmd::FileHistory),
                 "blame" => self.run(&ctx, Cmd::ToggleBlame),
+                "phpdoc" => {
+                    if let Some(v) = self.editor().map(|t| t.doc.version()) {
+                        self.codegen_done(&ctx, codegen::Done::Generate(tenet_core::generate::Kind::PhpDoc, Vec::new(), Vec::new(), v));
+                    }
+                }
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "databases" => self.run(&ctx, Cmd::Databases),
                 "about" => self.run(&ctx, Cmd::About),
