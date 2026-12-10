@@ -537,7 +537,7 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         None => to_display(&map, col),
     };
     // Format de chaque colonne affichée (indice dans `formats`), puis atténuation.
-    let mut formats = vec![TextFormat { font_id: m.font.clone(), color: theme::CODE_TEXT, ..Default::default() }];
+    let mut formats = vec![TextFormat { font_id: m.font.clone(), color: theme::code_text(), ..Default::default() }];
     let mut of = vec![0u16; total];
     for &(s, e, hl) in spans {
         let (ds, de) = (to_display(&map, s), end_of(e).min(total));
@@ -667,7 +667,7 @@ pub(crate) fn ghost_segments(lang: tenet_core::Language, before: &str, ghost: &s
             for (i, c) in text.chars().enumerate() {
                 let col = start + i;
                 let hl = line_spans.iter().find(|s| s.0 <= col && col < s.1).map(|s| s.2);
-                let color = hl.map_or(theme::CODE_TEXT, |h| theme::syntax(h).0).gamma_multiply(theme::GHOST);
+                let color = hl.map_or(theme::code_text(), |h| theme::syntax(h).0).gamma_multiply(theme::GHOST);
                 let piece = if c == '\t' { " ".repeat(tenet_core::document::TAB) } else { c.to_string() };
                 match parts.last_mut() {
                     Some((s, cl)) if *cl == color => s.push_str(&piece),
@@ -1676,7 +1676,7 @@ impl EditorView {
                 let r = Rect::from_min_max(pos2(x0 - 1.0, y + 3.5), pos2(x1 + 1.0, y + m.line_h - 3.5));
                 text_painter.rect_filled(r, CornerRadius::same(4), theme::INLAY_BG);
             }
-            text_painter.galley(origin, laid.galley.clone(), theme::CODE_TEXT);
+            text_painter.galley(origin, laid.galley.clone(), theme::code_text());
             for &(col, c) in &laid.emoji {
                 if let Some(tex) = crate::emoji::texture(ui.ctx(), c) {
                     let a = laid.galley.pos_from_cursor(CCursor::new(col));
@@ -1719,7 +1719,7 @@ impl EditorView {
                     }
                     let g = ui.fonts_mut(|f| f.layout_job(job));
                     let gy = y + k as f32 * m.line_h;
-                    text_painter.galley(pos2(text_rect.left() + pad - self.scroll.x, gy + (m.line_h - g.size().y) / 2.0), g, theme::CODE_TEXT);
+                    text_painter.galley(pos2(text_rect.left() + pad - self.scroll.x, gy + (m.line_h - g.size().y) / 2.0), g, theme::code_text());
                 }
             }
             // Variables réaffectées : un trait fin de leur couleur, comme RustRover.
@@ -1727,7 +1727,7 @@ impl EditorView {
                 let uy = (y + m.line_h / 2.0 + m.font.size * 0.62).round() + 0.5;
                 for &(a, b) in &reassigned {
                     let hl = spans.iter().find(|sp| sp.0 <= a && a < sp.1).map(|sp| sp.2);
-                    let color = hl.map_or(theme::CODE_TEXT, |h| theme::syntax(h).0).gamma_multiply(theme::REASSIGNED);
+                    let color = hl.map_or(theme::code_text(), |h| theme::syntax(h).0).gamma_multiply(theme::REASSIGNED);
                     text_painter.hline(x_of(a)..=x_of(b), uy, Stroke::new(1.0, color));
                 }
             }
@@ -1968,7 +1968,7 @@ impl EditorView {
                 let color = match item.highlight {
                     Some(h) => theme::syntax(h).0,
                     None if k == c.selected => theme::TEXT,
-                    None => theme::CODE_TEXT,
+                    None => theme::code_text(),
                 };
                 cp.text(pos2(ir.left() + 10.0, ir.center().y), egui::Align2::LEFT_CENTER, &item.label, m.font.clone(), color);
                 if !item.detail.is_empty() {

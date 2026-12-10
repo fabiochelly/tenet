@@ -1040,6 +1040,7 @@ impl App {
         if linters_changed {
             self.drop_disabled_linters();
         }
+        theme::set_palette(&self.settings.syntax_theme);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
             crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -1071,7 +1072,8 @@ impl App {
                     self.drop_disabled_linters();
                 }
                 if size_changed {
-                    theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
+                    theme::set_palette(&self.settings.syntax_theme);
+        theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
                 if font_changed {
                     crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -2119,6 +2121,7 @@ impl App {
 
     fn zoom(&mut self, ctx: &egui::Context, delta: f32) {
         self.settings.code_font_size = (self.settings.code_font_size + delta).clamp(8.0, 40.0);
+        theme::set_palette(&self.settings.syntax_theme);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
     }
 
