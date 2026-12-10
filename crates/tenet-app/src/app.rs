@@ -6721,7 +6721,7 @@ impl eframe::App for App {
                     }
                 }
                 Some(Tab::Diff(d)) => {
-                    if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed) {
+                    if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed, self.settings.trackpad_speed.clamp(0.2, 10.0)) {
                         self.state.diff_framed = !self.state.diff_framed;
                         self.state.save();
                     }
