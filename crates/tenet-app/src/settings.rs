@@ -56,12 +56,12 @@ pub struct Settings {
     /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
     /// en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.
     pub breadcrumbs: bool,
-    /// Look des onglets : « pill » (boutons), « neon » (ligne néon bleue sous l'actif),
+    /// Look des onglets : « pill » (boutons), « neon » (lueur néon bleue montante),
     /// « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté),
     /// « spotlight » (lumière montante), « hud » (coins néon), « minimal » (texte seul, mini trait
     /// sous le nom), « beam » (faisceau au sommet), « prism » (contour dégradé), « lift »
-    /// (surface soulevée), « led » (diode bleue sous l'onglet), « led-bar » (diode allongée),
-    /// « inset » (onglet enfoncé), « notch » (encoche vers l'éditeur), « ember » (braise).
+    /// (surface soulevée), « led-bar » (diode bleue allongée sous l'onglet),
+    /// « inset » (onglet enfoncé), « ember » (braise).
     /// En verre : « glass » (teinté d'accent), « glass-smoke » (fumé), « glass-frost » (dépoli),
     /// « glass-crystal » (cristal irisé), « glass-ice » (glace), « glass-obsidian » (verre noir).
     /// Survoler une valeur au-dessus de settings.json montre un aperçu.
