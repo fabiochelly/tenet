@@ -35,6 +35,7 @@ mod mergeview;
 mod i18n;
 mod i18n_code;
 mod icons;
+mod keymap;
 mod lint;
 mod platform;
 mod prof;

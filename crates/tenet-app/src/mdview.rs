@@ -1618,7 +1618,7 @@ impl Preview {
                 if resp.clicked() {
                     chosen = Some(mode);
                 }
-                resp.on_hover_text(format!("{label}  ·  {}", crate::i18n::shortcut("Ctrl-Maj-V")));
+                resp.on_hover_text(format!("{label}  ·  {}", crate::i18n::shortcut(crate::commands::entry(crate::commands::Cmd::MarkdownPreview).keys())));
             }
         });
         if let Some(mode) = chosen
