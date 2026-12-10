@@ -47,6 +47,8 @@ pub struct FileIndex {
     /// Références à des noms (appels, `->x`, `::x`, `new X`), en minuscules, avec leur nombre :
     /// les compteurs d'usages au-dessus des méthodes.
     pub refs: Vec<(Box<str>, u32)>,
+    /// Classes, interfaces, traits : parents et méthodes (hiérarchie des types).
+    pub types: Vec<crate::hierarchy::TypeDecl>,
 }
 
 pub fn index_text(lang: Language, text: &str) -> FileIndex {
@@ -83,7 +85,11 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         }
     }
     let sigs = crate::signature::signatures(&syntax, &rope, lang);
-    FileIndex { symbols, defines, sigs, php, refs: references(text) }
+    let types = match syntax.tree() {
+        Some(tree) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
+        _ => Vec::new(),
+    };
+    FileIndex { symbols, defines, sigs, php, refs: references(text), types }
 }
 
 /// Les noms référencés dans un texte : suivis de `(`, ou précédés de `->`, `?->`, `::`, `.`

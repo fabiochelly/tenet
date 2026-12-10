@@ -1,0 +1,675 @@
+//! Inférence de types légère, pour la navigation : le type d'une variable (`new X`, `@var`,
+//! `@param`, paramètres typés, `catch`, `instanceof`, `foreach` sur une liste typée), d'une
+//! propriété, du retour d'un appel de méthode ou de fonction. PHP d'abord ; Python et
+//! JavaScript / TypeScript pour les cas simples (`X()`, `new X()`, annotations).
+//!
+//! Le principe est celui des inspections : ne rien dire quand on ne sait pas. Une variable
+//! affectée plusieurs fois prend le type de la dernière affectation dont le type est connu
+//! avant la position demandée.
+
+use std::cell::Cell;
+
+use tree_sitter::Node;
+
+use crate::Language;
+use crate::hierarchy::{class_of_type, doc_var, element_type};
+
+/// Ce que l'index du projet sait des types : retours de méthodes et de fonctions, propriétés.
+pub trait Types {
+    /// Type de retour (tel qu'écrit) de `class::method`, cherché aussi dans les ancêtres.
+    fn method_ret(&self, class: &str, method: &str) -> Option<String>;
+    /// Type (tel qu'écrit) de la propriété `class::$prop`, ancêtres compris.
+    fn prop_type(&self, class: &str, prop: &str) -> Option<String>;
+    fn function_ret(&self, name: &str) -> Option<String>;
+    /// La classe parente (`parent::`).
+    fn parent_of(&self, class: &str) -> Option<String>;
+    /// Ce nom est-il une classe du projet ?
+    fn is_class(&self, name: &str) -> bool;
+}
+
+/// Aucun index : seul le fichier compte.
+pub struct NoTypes;
+
+impl Types for NoTypes {
+    fn method_ret(&self, _: &str, _: &str) -> Option<String> {
+        None
+    }
+    fn prop_type(&self, _: &str, _: &str) -> Option<String> {
+        None
+    }
+    fn function_ret(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn parent_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn is_class(&self, name: &str) -> bool {
+        name.starts_with(|c: char| c.is_uppercase())
+    }
+}
+
+/// Ce qu'il y a sous le curseur, pour la navigation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sym {
+    /// Méthode, propriété ou constante : son nom, la classe du receveur si on la connaît.
+    Member { name: String, class: Option<String>, call: bool, decl: bool },
+    Class { name: String, decl: bool },
+    Function { name: String, decl: bool },
+    Variable { name: String },
+}
+
+impl Sym {
+    pub fn name(&self) -> &str {
+        match self {
+            Sym::Member { name, .. } | Sym::Class { name, .. } | Sym::Function { name, .. } | Sym::Variable { name } => name,
+        }
+    }
+}
+
+pub struct Infer<'a> {
+    pub lang: Language,
+    pub src: &'a [u8],
+    pub types: &'a dyn Types,
+    depth: Cell<u32>,
+}
+
+fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
+}
+
+const PHP_FUNCS: &[&str] = &["method_declaration", "function_definition", "anonymous_function", "anonymous_function_creation_expression", "arrow_function"];
+const PY_FUNCS: &[&str] = &["function_definition", "lambda"];
+const JS_FUNCS: &[&str] = &["function_declaration", "method_definition", "arrow_function", "function_expression", "function", "generator_function_declaration"];
+const CLASSES: &[&str] = &["class_declaration", "interface_declaration", "trait_declaration", "enum_declaration", "class_definition", "abstract_class_declaration", "class"];
+
+/// Le nœud nommé qui couvre l'octet `pos` (ou celui juste avant : curseur en fin de mot).
+pub fn node_at<'t>(root: Node<'t>, src: &[u8], pos: usize) -> Option<Node<'t>> {
+    let ident = |n: &Node| matches!(n.kind(), "name" | "identifier" | "property_identifier" | "type_identifier" | "variable_name" | "shorthand_property_identifier");
+    let n = root.descendant_for_byte_range(pos, pos)?;
+    if ident(&n) {
+        return Some(n);
+    }
+    if pos > 0 && pos <= src.len() {
+        let m = root.descendant_for_byte_range(pos - 1, pos - 1)?;
+        if ident(&m) {
+            return Some(m);
+        }
+    }
+    Some(n)
+}
+
+impl<'a> Infer<'a> {
+    pub fn new(lang: Language, src: &'a [u8], types: &'a dyn Types) -> Self {
+        Self { lang, src, types, depth: Cell::new(0) }
+    }
+
+    fn funcs(&self) -> &'static [&'static str] {
+        match self.lang {
+            Language::Php => PHP_FUNCS,
+            Language::Python => PY_FUNCS,
+            _ => JS_FUNCS,
+        }
+    }
+
+    fn t(&self, n: Node) -> &'a str {
+        text(n, self.src)
+    }
+
+    /// La classe qui contient un nœud.
+    pub fn enclosing_class(&self, n: Node) -> Option<String> {
+        let mut up = n.parent();
+        while let Some(p) = up {
+            if CLASSES.contains(&p.kind()) {
+                return p.child_by_field_name("name").map(|x| self.t(x).to_string());
+            }
+            up = p.parent();
+        }
+        None
+    }
+
+    /// Le type d'une expression, tel qu'écrit (« Foo », « Foo[] », « ?Foo »).
+    pub fn type_text(&self, n: Node) -> Option<String> {
+        let d = self.depth.get();
+        if d > 16 {
+            return None;
+        }
+        self.depth.set(d + 1);
+        let r = self.type_text_inner(n);
+        self.depth.set(d);
+        r
+    }
+
+    /// La classe d'une expression.
+    pub fn class_of(&self, n: Node) -> Option<String> {
+        let ty = self.type_text(n)?;
+        let c = class_of_type(&ty)?;
+        if matches!(c.as_str(), "self" | "static" | "$this") { self.enclosing_class(n) } else { Some(c) }
+    }
+
+    /// Retour d'une méthode appelée sur `class` : `static`, `self`, `$this` donnent `class`.
+    fn ret_on(&self, class: &str, method: &str) -> Option<String> {
+        let ret = self.types.method_ret(class, method)?;
+        match class_of_type(&ret).as_deref() {
+            Some("self" | "static" | "$this") => Some(class.to_string()),
+            _ => Some(ret),
+        }
+    }
+
+    fn scope_class(&self, scope: Node) -> Option<String> {
+        match scope.kind() {
+            "relative_scope" => {
+                let here = self.enclosing_class(scope)?;
+                if self.t(scope).eq_ignore_ascii_case("parent") { self.types.parent_of(&here) } else { Some(here) }
+            }
+            "name" | "qualified_name" => Some(crate::hierarchy::short_name(self.t(scope)).to_string()),
+            _ => self.class_of(scope),
+        }
+    }
+
+    fn type_text_inner(&self, n: Node) -> Option<String> {
+        let field = |f: &str| n.child_by_field_name(f);
+        match (self.lang, n.kind()) {
+            (_, "parenthesized_expression" | "clone_expression" | "await_expression" | "non_null_expression" | "await") => self.type_text(n.named_child(0)?),
+            (Language::Php, "object_creation_expression") => {
+                let mut c = n.walk();
+                let x = n.named_children(&mut c).find(|x| matches!(x.kind(), "name" | "qualified_name" | "relative_scope"))?;
+                if x.kind() == "relative_scope" { self.enclosing_class(n) } else { Some(self.t(x).to_string()) }
+            }
+            (Language::Php, "variable_name") => {
+                let v = self.t(n);
+                if v == "$this" { self.enclosing_class(n) } else { self.var_type(v, n) }
+            }
+            (Language::Php, "member_call_expression" | "nullsafe_member_call_expression") => {
+                let c = self.class_of(field("object")?)?;
+                self.ret_on(&c, self.t(field("name")?))
+            }
+            (Language::Php, "member_access_expression" | "nullsafe_member_access_expression") => {
+                let c = self.class_of(field("object")?)?;
+                self.types.prop_type(&c, self.t(field("name")?))
+            }
+            (Language::Php, "scoped_call_expression") => {
+                let c = self.scope_class(field("scope")?)?;
+                self.ret_on(&c, self.t(field("name")?))
+            }
+            (Language::Php, "function_call_expression") => self.types.function_ret(crate::hierarchy::short_name(self.t(field("function")?))),
+            (Language::Php, "assignment_expression") => self.type_text(field("right")?),
+            (Language::Php, "binary_expression") if field("operator").is_some_and(|o| self.t(o) == "??") => self.type_text(field("left")?).or_else(|| self.type_text(field("right")?)),
+            (Language::Php, "conditional_expression") => field("body").and_then(|b| self.type_text(b)).or_else(|| self.type_text(field("alternative")?)),
+            (Language::Python, "call") => {
+                let f = field("function")?;
+                match f.kind() {
+                    "identifier" => {
+                        let name = self.t(f);
+                        if self.types.is_class(name) { Some(name.to_string()) } else { self.types.function_ret(name) }
+                    }
+                    "attribute" => {
+                        let c = self.class_of(f.child_by_field_name("object")?)?;
+                        self.ret_on(&c, self.t(f.child_by_field_name("attribute")?))
+                    }
+                    _ => None,
+                }
+            }
+            (Language::Python, "identifier") => {
+                let v = self.t(n);
+                if v == "self" || v == "cls" {
+                    return self.enclosing_class(n);
+                }
+                self.var_type(v, n).or_else(|| self.types.is_class(v).then(|| v.to_string()))
+            }
+            (Language::Python, "attribute") => {
+                let c = self.class_of(field("object")?)?;
+                self.types.prop_type(&c, self.t(field("attribute")?))
+            }
+            (Language::JavaScript | Language::TypeScript | Language::Tsx, k) => match k {
+                "new_expression" => Some(self.t(field("constructor")?).to_string()),
+                "this" => self.enclosing_class(n),
+                "identifier" => {
+                    let v = self.t(n);
+                    self.var_type(v, n).or_else(|| self.types.is_class(v).then(|| v.to_string()))
+                }
+                "member_expression" => {
+                    let c = self.class_of(field("object")?)?;
+                    self.types.prop_type(&c, self.t(field("property")?))
+                }
+                "call_expression" => {
+                    let f = field("function")?;
+                    match f.kind() {
+                        "identifier" => self.types.function_ret(self.t(f)),
+                        "member_expression" => {
+                            let c = self.class_of(f.child_by_field_name("object")?)?;
+                            self.ret_on(&c, self.t(f.child_by_field_name("property")?))
+                        }
+                        _ => None,
+                    }
+                }
+                "as_expression" | "satisfies_expression" => n.named_child(1).map(|t| self.t(t).to_string()),
+                "assignment_expression" => self.type_text(field("right")?),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// La fonction (ou le fichier) où vit une variable.
+    fn scope_of<'t>(&self, n: Node<'t>) -> Node<'t> {
+        let mut up = n.parent();
+        let mut last = n;
+        while let Some(p) = up {
+            if self.funcs().contains(&p.kind()) {
+                return p;
+            }
+            last = p;
+            up = p.parent();
+        }
+        last
+    }
+
+    /// Le type d'une variable à l'endroit `at` : paramètres, affectations et commentaires de
+    /// type de sa fonction, avant `at`.
+    pub fn var_type(&self, var: &str, at: Node) -> Option<String> {
+        let scope = self.scope_of(at);
+        let pos = at.start_byte();
+        let mut best: Option<(usize, String)> = None;
+        let mut offer = |byte: usize, ty: Option<String>| {
+            if let Some(ty) = ty.filter(|t| !t.is_empty())
+                && byte <= pos
+                && best.as_ref().is_none_or(|b| byte >= b.0)
+            {
+                best = Some((byte, ty));
+            }
+        };
+        // Paramètres (et @param de la doc).
+        if self.funcs().contains(&scope.kind()) {
+            for (name, ty) in self.params(scope) {
+                if name == var {
+                    offer(scope.start_byte(), ty);
+                }
+            }
+        }
+        // Le corps, sans descendre dans les fonctions imbriquées.
+        let mut stack = vec![scope];
+        while let Some(n) = stack.pop() {
+            if n.start_byte() > pos {
+                continue;
+            }
+            if n != scope && self.funcs().contains(&n.kind()) {
+                continue;
+            }
+            if let Some((ty, byte)) = self.binding(n, var) {
+                offer(byte, ty);
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+        if let Some((_, t)) = best {
+            return Some(t);
+        }
+        // Fermeture : `function () use ($x)` et les fonctions fléchées voient la portée parente.
+        if self.funcs().contains(&scope.kind()) && scope.parent().is_some() {
+            let captures = match scope.kind() {
+                "arrow_function" => self.lang == Language::Php || !self.t(scope).is_empty(),
+                "anonymous_function" | "anonymous_function_creation_expression" => {
+                    let mut c = scope.walk();
+                    scope.named_children(&mut c).any(|u| u.kind() == "anonymous_function_use_clause" && self.t(u).split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$')).any(|w| w == var))
+                }
+                "function_expression" | "function" | "lambda" => true,
+                _ => false,
+            };
+            if captures {
+                return self.var_type(var, scope);
+            }
+        }
+        None
+    }
+
+    /// Les paramètres d'une fonction : (nom tel qu'utilisé dans le corps, type).
+    fn params(&self, f: Node) -> Vec<(String, Option<String>)> {
+        let mut out = Vec::new();
+        let doc = crate::signature::doc_comment(f, self.src).map(crate::signature::parse_docblock);
+        let Some(ps) = f.child_by_field_name("parameters") else { return out };
+        let mut c = ps.walk();
+        for p in ps.named_children(&mut c) {
+            let (name, ty) = match (self.lang, p.kind()) {
+                (Language::Php, _) => {
+                    let Some(v) = p.child_by_field_name("name") else { continue };
+                    (self.t(v).to_string(), p.child_by_field_name("type").map(|t| self.t(t).to_string()))
+                }
+                (Language::Python, "identifier") => {
+                    let v = self.t(p).to_string();
+                    let ty = if v == "self" || v == "cls" { self.enclosing_class(f) } else { None };
+                    (v, ty)
+                }
+                (Language::Python, "typed_parameter") => {
+                    let Some(v) = p.named_child(0) else { continue };
+                    (self.t(v).to_string(), p.child_by_field_name("type").map(|t| self.t(t).to_string()))
+                }
+                (Language::Python, "default_parameter" | "typed_default_parameter") => {
+                    let Some(v) = p.child_by_field_name("name") else { continue };
+                    (self.t(v).to_string(), p.child_by_field_name("type").map(|t| self.t(t).to_string()))
+                }
+                (_, "required_parameter" | "optional_parameter") => {
+                    let Some(v) = p.child_by_field_name("pattern") else { continue };
+                    (self.t(v).to_string(), p.child_by_field_name("type").map(|t| self.t(t).trim_start_matches(':').trim().to_string()))
+                }
+                _ => continue,
+            };
+            // La doc précise un type vague (array, mixed) ou absent.
+            let bare = name.trim_start_matches('$');
+            let documented = doc.as_ref().and_then(|d| d.params.iter().find(|(n, _, _)| n == bare)).map(|(_, t, _)| t.clone()).filter(|t| !t.is_empty());
+            let ty = match (ty, documented) {
+                (Some(t), Some(d)) if class_of_type(&t).is_none() => Some(d),
+                (None, d) => d,
+                (t, _) => t,
+            };
+            out.push((name, ty));
+        }
+        out
+    }
+
+    /// Ce que le nœud `n` dit du type de `var` : (type, octet où il s'applique).
+    fn binding(&self, n: Node, var: &str) -> Option<(Option<String>, usize)> {
+        let field = |f: &str| n.child_by_field_name(f);
+        match (self.lang, n.kind()) {
+            (Language::Php, "assignment_expression") => {
+                let l = field("left")?;
+                (l.kind() == "variable_name" && self.t(l) == var).then(|| (field("right").and_then(|r| self.type_text(r)), n.start_byte()))
+            }
+            (Language::Php, "comment") => {
+                let (ty, name) = doc_var(self.t(n))?;
+                let bare = var.trim_start_matches('$');
+                match name {
+                    Some(v) if v == bare => Some((Some(ty), n.start_byte())),
+                    // `/** @var Foo */` au-dessus de `$x = …`.
+                    None => {
+                        let next = n.next_named_sibling()?;
+                        let a = if next.kind() == "expression_statement" { next.named_child(0)? } else { next };
+                        let l = a.child_by_field_name("left")?;
+                        (a.kind() == "assignment_expression" && self.t(l) == var).then(|| (Some(ty), next.end_byte()))
+                    }
+                    _ => None,
+                }
+            }
+            (Language::Php, "foreach_statement") => {
+                let iter = n.named_child(0)?;
+                let target = n.named_child(1)?;
+                let value = if target.kind() == "pair" { target.named_child(1)? } else { target };
+                let value = if value.kind() == "by_ref" { value.named_child(0)? } else { value };
+                (self.t(value) == var).then(|| (self.type_text(iter).and_then(|t| element_type(&t)), value.start_byte()))
+            }
+            (Language::Php, "catch_clause") => {
+                let v = field("name")?;
+                (self.t(v) == var).then(|| (field("type").map(|t| self.t(t).split('|').next().unwrap_or("").trim().to_string()), v.start_byte()))
+            }
+            (Language::Php, "binary_expression") => {
+                let op = field("operator")?;
+                let l = field("left")?;
+                (self.t(op).eq_ignore_ascii_case("instanceof") && self.t(l) == var).then(|| (field("right").map(|r| self.t(r).to_string()), n.start_byte()))
+            }
+            (Language::Python, "assignment") => {
+                let l = field("left")?;
+                (l.kind() == "identifier" && self.t(l) == var).then(|| (field("type").map(|t| self.t(t).to_string()).or_else(|| self.type_text(field("right")?)), n.start_byte()))
+            }
+            (Language::Python, "for_statement") => {
+                let l = field("left")?;
+                (self.t(l) == var).then(|| (field("right").and_then(|r| self.type_text(r)).and_then(|t| element_type(&t)), n.start_byte()))
+            }
+            (Language::JavaScript | Language::TypeScript | Language::Tsx, "variable_declarator") => {
+                let l = field("name")?;
+                (self.t(l) == var).then(|| (field("type").map(|t| self.t(t).trim_start_matches(':').trim().to_string()).or_else(|| self.type_text(field("value")?)), n.start_byte()))
+            }
+            (Language::JavaScript | Language::TypeScript | Language::Tsx, "assignment_expression") => {
+                let l = field("left")?;
+                (l.kind() == "identifier" && self.t(l) == var).then(|| (field("right").and_then(|r| self.type_text(r)), n.start_byte()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Le symbole à l'octet `pos`.
+    pub fn symbol_at(&self, root: Node, pos: usize) -> Option<Sym> {
+        let n = node_at(root, self.src, pos)?;
+        let parent = n.parent()?;
+        let name = self.t(n).to_string();
+        let is_field = |p: Node, f: &str| p.child_by_field_name(f).is_some_and(|x| x.id() == n.id());
+        match self.lang {
+            Language::Php => {
+                if n.kind() == "variable_name" || parent.kind() == "variable_name" {
+                    let v = if n.kind() == "variable_name" { n } else { parent };
+                    // `$this->x` : le receveur ; `A::$x` : propriété statique.
+                    if let Some(pp) = v.parent()
+                        && pp.kind() == "scoped_property_access_expression"
+                        && pp.child_by_field_name("name").is_some_and(|x| x.id() == v.id())
+                    {
+                        let class = pp.child_by_field_name("scope").and_then(|s| self.scope_class(s));
+                        return Some(Sym::Member { name: self.t(v).trim_start_matches('$').to_string(), class, call: false, decl: false });
+                    }
+                    if pp_is(v, "property_element") {
+                        return Some(Sym::Member { name: self.t(v).trim_start_matches('$').to_string(), class: self.enclosing_class(v), call: false, decl: true });
+                    }
+                    return Some(Sym::Variable { name: self.t(v).to_string() });
+                }
+                if n.kind() != "name" {
+                    return None;
+                }
+                match parent.kind() {
+                    "member_call_expression" | "nullsafe_member_call_expression" | "member_access_expression" | "nullsafe_member_access_expression" if is_field(parent, "name") => {
+                        let class = parent.child_by_field_name("object").and_then(|o| self.class_of(o));
+                        Some(Sym::Member { name, class, call: parent.kind().contains("call"), decl: false })
+                    }
+                    "scoped_call_expression" if is_field(parent, "name") => {
+                        let class = parent.child_by_field_name("scope").and_then(|s| self.scope_class(s));
+                        Some(Sym::Member { name, class, call: true, decl: false })
+                    }
+                    "class_constant_access_expression" if parent.named_child(1).is_some_and(|x| x.id() == n.id()) => {
+                        let class = parent.named_child(0).and_then(|s| self.scope_class(s));
+                        Some(Sym::Member { name, class, call: false, decl: false })
+                    }
+                    "method_declaration" => Some(Sym::Member { name, class: self.enclosing_class(parent), call: true, decl: true }),
+                    "const_element" => Some(Sym::Member { name, class: self.enclosing_class(parent), call: false, decl: true }),
+                    "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => Some(Sym::Class { name, decl: true }),
+                    "function_definition" => Some(Sym::Function { name, decl: true }),
+                    "function_call_expression" => Some(Sym::Function { name, decl: false }),
+                    "qualified_name" => {
+                        let gp = parent.parent()?;
+                        if gp.kind() == "function_call_expression" { Some(Sym::Function { name, decl: false }) } else { Some(Sym::Class { name, decl: false }) }
+                    }
+                    "scoped_call_expression" | "class_constant_access_expression" | "scoped_property_access_expression" | "object_creation_expression" | "named_type" | "base_clause" | "class_interface_clause" | "use_declaration" | "binary_expression" | "type_list" | "namespace_use_clause" | "catch_clause" => {
+                        Some(Sym::Class { name, decl: false })
+                    }
+                    _ => None,
+                }
+            }
+            Language::Python => {
+                if n.kind() != "identifier" {
+                    return None;
+                }
+                match parent.kind() {
+                    "attribute" if is_field(parent, "attribute") => {
+                        let class = parent.child_by_field_name("object").and_then(|o| self.class_of(o));
+                        let call = parent.parent().is_some_and(|g| g.kind() == "call");
+                        Some(Sym::Member { name, class, call, decl: false })
+                    }
+                    "class_definition" => Some(Sym::Class { name, decl: true }),
+                    "function_definition" => match self.enclosing_class(parent) {
+                        Some(c) => Some(Sym::Member { name, class: Some(c), call: true, decl: true }),
+                        None => Some(Sym::Function { name, decl: true }),
+                    },
+                    _ if self.types.is_class(&name) => Some(Sym::Class { name, decl: false }),
+                    "call" => Some(Sym::Function { name, decl: false }),
+                    _ => Some(Sym::Variable { name }),
+                }
+            }
+            _ => match (n.kind(), parent.kind()) {
+                ("property_identifier", "member_expression") => {
+                    let class = parent.child_by_field_name("object").and_then(|o| self.class_of(o));
+                    let call = parent.parent().is_some_and(|g| g.kind() == "call_expression");
+                    Some(Sym::Member { name, class, call, decl: false })
+                }
+                ("property_identifier", "method_definition" | "method_signature" | "abstract_method_signature" | "public_field_definition" | "property_signature") => {
+                    Some(Sym::Member { name, class: self.enclosing_class(parent), call: parent.kind().starts_with("method") || parent.kind().starts_with("abstract"), decl: true })
+                }
+                ("type_identifier" | "identifier", "class_declaration" | "abstract_class_declaration" | "interface_declaration" | "class") => Some(Sym::Class { name, decl: true }),
+                ("identifier", "function_declaration" | "generator_function_declaration") => Some(Sym::Function { name, decl: true }),
+                ("type_identifier", _) => Some(Sym::Class { name, decl: false }),
+                ("identifier", "new_expression") => Some(Sym::Class { name, decl: false }),
+                ("identifier", "call_expression") => Some(Sym::Function { name, decl: false }),
+                ("identifier", _) if self.types.is_class(&name) => Some(Sym::Class { name, decl: false }),
+                ("identifier", _) => Some(Sym::Variable { name }),
+                _ => None,
+            },
+        }
+    }
+
+    /// Le type à aller voir depuis l'octet `pos` (Ctrl-Maj-B) : celui de la variable, du
+    /// retour de la méthode ou de la propriété, ou la classe nommée.
+    pub fn type_at(&self, root: Node, pos: usize) -> Option<String> {
+        let n = node_at(root, self.src, pos)?;
+        let sym = self.symbol_at(root, pos)?;
+        let ty = match sym {
+            Sym::Class { name, .. } => return Some(crate::hierarchy::short_name(&name).to_string()),
+            Sym::Variable { .. } => {
+                let v = if n.kind() == "name" && n.parent().is_some_and(|p| p.kind() == "variable_name") { n.parent()? } else { n };
+                // Un paramètre sous le curseur : son type déclaré.
+                if let Some(p) = v.parent()
+                    && let Some(t) = p.child_by_field_name("type")
+                    && p.child_by_field_name("name").or_else(|| p.child_by_field_name("pattern")).is_some_and(|x| x.id() == v.id())
+                {
+                    Some(self.t(t).trim_start_matches(':').trim().to_string())
+                } else {
+                    self.type_text(v).or_else(|| self.var_type(self.t(v), v))
+                }
+            }
+            Sym::Member { name, class, call, decl } => {
+                let class = class?;
+                if call || (decl && self.types.method_ret(&class, &name).is_some()) { self.ret_on(&class, &name) } else { self.types.prop_type(&class, &name) }
+            }
+            Sym::Function { name, .. } => self.types.function_ret(&name),
+        }?;
+        let c = class_of_type(&ty).or_else(|| element_type(&ty))?;
+        if matches!(c.as_str(), "self" | "static" | "$this") { self.enclosing_class(n) } else { Some(c) }
+    }
+}
+
+fn pp_is(n: Node, kind: &str) -> bool {
+    n.parent().is_some_and(|p| p.kind() == kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un petit index : `Repo::find(): ?User`, `User::$team: Team`, `make(): Repo`.
+    struct Fake;
+    impl Types for Fake {
+        fn method_ret(&self, class: &str, method: &str) -> Option<String> {
+            match (class, method) {
+                ("Repo", "find") => Some("?User".into()),
+                ("Repo", "all") => Some("User[]".into()),
+                ("Repo", "self") => Some("static".into()),
+                ("User", "team") => Some("Team".into()),
+                ("Base", "make") => Some("Repo".into()),
+                _ => None,
+            }
+        }
+        fn prop_type(&self, class: &str, prop: &str) -> Option<String> {
+            match (class, prop) {
+                ("User", "team") => Some("Team".into()),
+                ("Ctl", "repo") => Some("Repo".into()),
+                _ => None,
+            }
+        }
+        fn function_ret(&self, name: &str) -> Option<String> {
+            (name == "repo").then(|| "Repo".into())
+        }
+        fn parent_of(&self, class: &str) -> Option<String> {
+            (class == "Ctl").then(|| "Base".into())
+        }
+        fn is_class(&self, name: &str) -> bool {
+            name.starts_with(|c: char| c.is_uppercase())
+        }
+    }
+
+    fn type_at(lang: Language, src: &str, marker: &str) -> Option<String> {
+        let pos = src.find(marker).expect("marqueur") + marker.len() - 1;
+        let rope = ropey::Rope::from_str(src);
+        let s = crate::syntax::Syntax::new(lang, &rope).unwrap();
+        let root = s.tree().unwrap().root_node();
+        Infer::new(lang, src.as_bytes(), &Fake).type_at(root, pos)
+    }
+
+    fn sym_at(lang: Language, src: &str, marker: &str) -> Option<Sym> {
+        let pos = src.find(marker).expect("marqueur") + marker.len() - 1;
+        let rope = ropey::Rope::from_str(src);
+        let s = crate::syntax::Syntax::new(lang, &rope).unwrap();
+        let root = s.tree().unwrap().root_node();
+        Infer::new(lang, src.as_bytes(), &Fake).symbol_at(root, pos)
+    }
+
+    const PHP: &str = r#"<?php
+class Ctl extends Base {
+    private Repo $repo;
+    /**
+     * @param User[] $list
+     */
+    function run(Repo $r, $list, $plain) {
+        $u = $r->find(1);
+        $u->team;
+        $t = $this->repo->find(2)->team;
+        $m = parent::make();
+        $s = new static();
+        /** @var Team $doc */
+        $doc = something();
+        foreach ($list as $one) { $one->x(); }
+        foreach ($r->all() as $k => $two) { $two->y(); }
+        try {} catch (Oops|Other $e) { $e->z(); }
+        if ($plain instanceof User) { $plain->w(); }
+        $f = function () use ($u) { return $u->q(); };
+        $g = repo();
+        $u = 3;
+        $w = $u;
+    }
+}
+"#;
+
+    #[test]
+    fn php_variables() {
+        assert_eq!(type_at(Language::Php, PHP, "$u-"), Some("User".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$t"), Some("Team".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$m"), Some("Repo".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$s"), Some("Ctl".into()));
+        assert_eq!(type_at(Language::Php, PHP, "\n        $doc"), Some("Team".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$one-"), Some("User".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$two-"), Some("User".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$e-"), Some("Oops".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$plain-"), Some("User".into()));
+        assert_eq!(type_at(Language::Php, PHP, "return $u"), Some("User".into()));
+        assert_eq!(type_at(Language::Php, PHP, "$g"), Some("Repo".into()));
+        assert_eq!(type_at(Language::Php, PHP, "Repo $r"), Some("Repo".into()));
+        // Réaffectée à un entier : le dernier type connu reste celui de l'objet.
+        assert_eq!(type_at(Language::Php, PHP, "$w = $u"), Some("User".into()));
+        // Sur un appel : le type de retour ; sur une propriété : son type.
+        assert_eq!(type_at(Language::Php, PHP, "->find"), Some("User".into()));
+        assert_eq!(type_at(Language::Php, PHP, "u->team"), Some("Team".into()));
+    }
+
+    #[test]
+    fn php_symbols() {
+        assert_eq!(sym_at(Language::Php, PHP, "->find"), Some(Sym::Member { name: "find".into(), class: Some("Repo".into()), call: true, decl: false }));
+        assert_eq!(sym_at(Language::Php, PHP, "$one->x"), Some(Sym::Member { name: "x".into(), class: Some("User".into()), call: true, decl: false }));
+        assert_eq!(sym_at(Language::Php, PHP, "parent::make"), Some(Sym::Member { name: "make".into(), class: Some("Base".into()), call: true, decl: false }));
+        assert_eq!(sym_at(Language::Php, PHP, "function run"), Some(Sym::Member { name: "run".into(), class: Some("Ctl".into()), call: true, decl: true }));
+        assert_eq!(sym_at(Language::Php, PHP, "extends Base"), Some(Sym::Class { name: "Base".into(), decl: false }));
+        assert_eq!(sym_at(Language::Php, PHP, "$plain)"), Some(Sym::Variable { name: "$plain".into() }));
+    }
+
+    #[test]
+    fn python_and_js() {
+        let py = "class Svc:\n    def run(self, repo: Repo):\n        u = repo.find(1)\n        u.team\n        x = Repo()\n        x.all()\n        self.go()\n";
+        assert_eq!(type_at(Language::Python, py, "u."), Some("User".into()));
+        assert_eq!(type_at(Language::Python, py, "x."), Some("Repo".into()));
+        assert_eq!(sym_at(Language::Python, py, "self.go"), Some(Sym::Member { name: "go".into(), class: Some("Svc".into()), call: true, decl: false }));
+        let ts = "class Svc {\n  run(repo: Repo) {\n    const u = repo.find(1);\n    u.team;\n    let x = new Repo();\n    x.all();\n  }\n}\n";
+        assert_eq!(type_at(Language::TypeScript, ts, "u."), Some("User".into()));
+        assert_eq!(sym_at(Language::TypeScript, ts, "x.all"), Some(Sym::Member { name: "all".into(), class: Some("Repo".into()), call: true, decl: false }));
+    }
+}

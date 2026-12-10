@@ -80,8 +80,11 @@ fn simple_patterns(lang: Language) -> Option<&'static [(&'static str, &'static s
         ],
         Language::TypeScript | Language::Tsx => &[
             ("class_declaration", "type_identifier", Class),
+            ("abstract_class_declaration", "type_identifier", Class),
             ("interface_declaration", "type_identifier", Class),
             ("method_definition", "property_identifier", Method),
+            ("abstract_method_signature", "property_identifier", Method),
+            ("method_signature", "property_identifier", Method),
             ("function_declaration", "identifier", Function),
         ],
         _ => return None,
@@ -93,7 +96,7 @@ fn item(def: Node, name: Node, mut kind: ItemKind, ancestors: &[Node], rope: &Ro
     // Une fonction Python dans une classe est une méthode.
     let mut depth = 0;
     for p in ancestors.iter().rev() {
-        if matches!(p.kind(), "class_definition" | "class_declaration" | "class_body" | "declaration_list") {
+        if matches!(p.kind(), "class_definition" | "class_declaration" | "class_body" | "declaration_list" | "interface_body") {
             depth += 1;
             if kind == ItemKind::Function && p.kind() == "class_definition" {
                 kind = ItemKind::Method;
