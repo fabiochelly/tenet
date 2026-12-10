@@ -18,6 +18,7 @@ mod docpop;
 mod editor;
 #[allow(dead_code)]
 mod folderview;
+mod filemeta;
 mod fonts;
 mod git;
 mod history;
