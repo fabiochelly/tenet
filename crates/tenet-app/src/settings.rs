@@ -23,6 +23,10 @@ pub struct Settings {
     pub line_height: f32,
     /// Fine ligne entre les méthodes, comme IntelliJ.
     pub method_separators: bool,
+    /// Retour à la ligne automatique : extensions des fichiers dont les longues lignes se
+    /// coupent au bord de la fenêtre dès l'ouverture (ex. : ["md", "txt"]). Pour un onglet,
+    /// Affichage › Retour à la ligne automatique l'active ou le désactive.
+    pub soft_wrap: Vec<String>,
     /// Défilement amorti (molette, touches, sauts) ; le pavé tactile reste direct.
     pub smooth_scroll: bool,
     /// Lignes par cran de molette.
@@ -146,6 +150,7 @@ impl Default for Settings {
             ui_font_size: 14.0,
             line_height: 1.55,
             method_separators: true,
+            soft_wrap: vec!["md".into(), "txt".into()],
             smooth_scroll: true,
             wheel_lines: 5.0,
             trackpad_speed: 2.5,
@@ -220,6 +225,12 @@ impl Settings {
         }
     }
 
+    /// Retour à la ligne automatique par défaut pour ce fichier (selon son extension).
+    pub fn soft_wrap_for(&self, path: &std::path::Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        self.soft_wrap.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    }
+
     pub fn linter(&self, name: &str) -> bool {
         self.linters.iter().any(|l| l == name)
     }
@@ -279,6 +290,9 @@ pub struct FileSession {
     pub scroll: f32,
     /// Premières lignes des régions repliées.
     pub folds: Vec<usize>,
+    /// Retour à la ligne automatique changé pour cet onglet (absent : le réglage soft_wrap).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_wrap: Option<bool>,
 }
 
 fn state_path() -> Option<PathBuf> {
