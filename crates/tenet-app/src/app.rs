@@ -5132,8 +5132,16 @@ impl App {
             let expanded = is_dir && self.tree.expanded.contains(&path);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             self.tree_order.push(path.clone());
+            // Hors de la vue : ni dessin, ni bulle, ni menu (une ligne cachée ne se clique pas) ;
+            // restent l'ordre des lignes (clavier) et les dossiers dépliés dessous.
+            if !ui.is_rect_visible(rect) {
+                if expanded {
+                    self.tree_rows(ui, &path, depth + 1, active, open);
+                }
+                continue;
+            }
             let selected = self.tree_sel.contains(&path);
-            if ui.is_rect_visible(rect) {
+            {
                 let painter = ui.painter();
                 let is_active = active == Some(path.as_path());
                 let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
