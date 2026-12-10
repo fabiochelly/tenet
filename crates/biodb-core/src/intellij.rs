@@ -47,11 +47,12 @@ impl Element {
 fn parse(xml: &str) -> Result<Element, String> {
     let mut reader = Reader::from_str(xml);
     let mut stack = vec![Element::default()];
-    #[allow(deprecated)]
+    // `normalized_value` : `unescape_value` disparaît quand quick-xml a sa fonction `encoding`
+    // (que demande calamine, du moteur des tableaux).
     let attrs_of = |e: &quick_xml::events::BytesStart| -> HashMap<String, String> {
         e.attributes()
             .flatten()
-            .map(|a| (a.key.as_ref().to_string(), a.unescape_value().map(|v| v.into_owned()).unwrap_or_default()))
+            .map(|a| (a.key.as_ref().to_string(), a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.into_owned()).unwrap_or_default()))
             .collect()
     };
     loop {

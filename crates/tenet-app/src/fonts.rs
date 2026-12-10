@@ -20,6 +20,8 @@ pub const UI_SEMIBOLD: &str = "ui-semibold";
 pub const UI_BOLD: &str = "ui-bold";
 /// Italique de la police de code (commentaires), ou la police de code elle-même à défaut.
 pub const CODE_ITALIC: &str = "code-italic";
+/// Gras de la police de code (la grille de données : totaux, repères), ou la police de code.
+pub const MONO_BOLD: &str = "mono-bold";
 
 const FONTCONFIG_REGULAR: f32 = 80.0;
 const FONTCONFIG_MEDIUM: f32 = 100.0;
@@ -229,6 +231,8 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
     let has_code = add("code", code, FONTCONFIG_REGULAR);
     let code_italic = code.and_then(|face| best_slant(&faces, &face.family, FONTCONFIG_REGULAR, true));
     let has_code_italic = add("code-italic-face", code_italic, FONTCONFIG_REGULAR);
+    let code_bold = code.and_then(|face| best(&faces, &face.family, FONTCONFIG_BOLD));
+    let has_code_bold = add("code-bold-face", code_bold, FONTCONFIG_BOLD);
     let ui_face = |weight| ui_family.and_then(|family| best(&faces, family, weight));
     let has_ui = add("ui", ui_face(FONTCONFIG_REGULAR), FONTCONFIG_REGULAR);
     let has_medium = add("ui-medium-face", ui_face(FONTCONFIG_MEDIUM), FONTCONFIG_MEDIUM);
@@ -240,6 +244,7 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
         (FontFamily::Monospace, chain(&[(has_code, "code"), (has_ui, "ui")], &code_base)),
         (FontFamily::Proportional, chain(&[(has_ui, "ui"), (has_code, "code")], &ui_base)),
         (FontFamily::Name(CODE_ITALIC.into()), chain(&[(has_code_italic, "code-italic-face"), (has_code, "code")], &code_base)),
+        (FontFamily::Name(MONO_BOLD.into()), chain(&[(has_code_bold, "code-bold-face"), (has_code, "code")], &code_base)),
         (FontFamily::Name(UI_MEDIUM.into()), chain(&[(has_medium, "ui-medium-face"), (has_ui, "ui")], &ui_base)),
         (FontFamily::Name(UI_SEMIBOLD.into()), chain(&[(has_semibold, "ui-semibold-face"), (has_ui, "ui")], &ui_base)),
         (FontFamily::Name(UI_BOLD.into()), chain(&[(has_bold, "ui-bold-face"), (has_semibold, "ui-semibold-face"), (has_ui, "ui")], &ui_base)),
