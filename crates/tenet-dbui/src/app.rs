@@ -757,7 +757,12 @@ impl App {
                 }
             });
         });
-        ui.add(egui::TextEdit::singleline(&mut self.tree_filter).hint_text("Filtrer : schéma + table, en fuzzy…").desired_width(f32::INFINITY));
+        let field = ui.add(egui::TextEdit::singleline(&mut self.tree_filter).desired_width(f32::INFINITY));
+        if self.tree_filter.is_empty() {
+            // Une loupe pour seule indication.
+            let c = egui::pos2(field.rect.min.x + 14.0, field.rect.center().y);
+            icons::paint(ui.painter(), Icon::Magnifier, icons::square(c, 13.0), theme::FAINT);
+        }
         ui.add_space(4.0);
         let filter = self.tree_filter.trim().to_lowercase();
         let filtering = !filter.is_empty();
