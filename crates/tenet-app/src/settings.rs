@@ -23,6 +23,10 @@ pub struct Settings {
     pub line_height: f32,
     /// Fine ligne entre les méthodes, comme IntelliJ.
     pub method_separators: bool,
+    /// Retour à la ligne automatique : extensions des fichiers dont les longues lignes se
+    /// coupent au bord de la fenêtre dès l'ouverture (ex. : ["md", "txt"]). Pour un onglet,
+    /// Affichage › Retour à la ligne automatique l'active ou le désactive.
+    pub soft_wrap: Vec<String>,
     /// Défilement amorti (molette, touches, sauts) ; le pavé tactile reste direct.
     pub smooth_scroll: bool,
     /// Lignes par cran de molette.
@@ -135,6 +139,12 @@ pub struct Settings {
     /// Chemins des outils, quand ils ne sont ni dans le PATH ni dans les dossiers habituels
     /// (vendor/bin, node_modules/.bin, Mason, Zed). Ex. : { "phpstan": "/opt/phpstan.phar" }.
     pub tools: BTreeMap<String, String>,
+    /// Commande des tests PHP (PHPUnit, Pest) quand ils ne tournent que dans un conteneur, par
+    /// projet : clé = chemin ou nom du dossier du projet, « * » pour tous. Tenet y ajoute ses
+    /// arguments (--teamcity, --filter, le fichier relatif à ce dossier) et la lance depuis le
+    /// dossier de phpunit.xml ou de composer.json. Ex. : { "monprojet": "docker compose exec -T php vendor/bin/phpunit" }.
+    /// Absent : vendor/bin/pest ou vendor/bin/phpunit du projet.
+    pub test_command: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -146,6 +156,7 @@ impl Default for Settings {
             ui_font_size: 14.0,
             line_height: 1.55,
             method_separators: true,
+            soft_wrap: vec!["md".into(), "txt".into()],
             smooth_scroll: true,
             wheel_lines: 5.0,
             trackpad_speed: 2.5,
@@ -188,6 +199,7 @@ impl Default for Settings {
             lsp: BTreeMap::new(),
             phpstan_memory: "2G".into(),
             tools: BTreeMap::new(),
+            test_command: BTreeMap::new(),
         }
     }
 }
@@ -218,6 +230,26 @@ impl Settings {
                 (s, None)
             }
         }
+    }
+
+    /// Retour à la ligne automatique par défaut pour ce fichier (selon son extension).
+    pub fn soft_wrap_for(&self, path: &std::path::Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        self.soft_wrap.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    }
+
+    /// La commande des tests PHP du projet (réglage test_command) : son chemin, son nom, ou « * ».
+    pub fn test_command(&self, root: &std::path::Path) -> Option<String> {
+        let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let full = root.to_string_lossy();
+        let full = full.trim_end_matches('/');
+        self.test_command
+            .iter()
+            .find(|(k, _)| k.trim_end_matches('/') == full)
+            .or_else(|| self.test_command.iter().find(|(k, _)| k.as_str() == name))
+            .or_else(|| self.test_command.get_key_value("*"))
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.trim().is_empty())
     }
 
     pub fn linter(&self, name: &str) -> bool {
@@ -279,6 +311,9 @@ pub struct FileSession {
     pub scroll: f32,
     /// Premières lignes des régions repliées.
     pub folds: Vec<usize>,
+    /// Retour à la ligne automatique changé pour cet onglet (absent : le réglage soft_wrap).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_wrap: Option<bool>,
 }
 
 fn state_path() -> Option<PathBuf> {

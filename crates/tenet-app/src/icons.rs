@@ -35,7 +35,7 @@ macro_rules! icons {
 
 icons! {
     Check = "check", ChevronDown = "chevron-down", ChevronRight = "chevron-right", Code = "code", Command = "command",
-    Copy = "copy", Cross = "cross", Cut = "cut", Edit = "edit", Eye = "eye", File = "file", FileText = "file-text",
+    Copy = "copy", Cross = "cross", Cut = "cut", Edit = "edit", Eye = "eye", File = "file", FolderX = "folder-x", FileText = "file-text",
     FilePlus = "file-plus", Files = "files", Find = "find", Folder = "folder", FolderOpen = "folder-open", Fold = "fold",
     Unfold = "unfold", GitBranch = "git-branch", Push = "push", Pull = "pull", Stash = "stash", Goto = "goto", GotoLine = "goto-line", Hamburger = "hamburger",
     Help = "help", History = "history", Info = "info", Keyboard = "keyboard", Magnifier = "magnifier",

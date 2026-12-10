@@ -35,6 +35,7 @@ mod refactor;
 mod todo;
 mod aifix;
 mod aidoc;
+mod keymapbar;
 
 struct EditorTab {
     doc: Document,
@@ -715,6 +716,8 @@ pub struct App {
     tree: Tree,
     show_tree: bool,
     show_problems: bool,
+    /// Les tests : dernière exécution, panneau des résultats, marques de la gouttière.
+    tests: crate::testrun::Tests,
     tabs: Vec<Tab>,
     active: usize,
     closed: Vec<PathBuf>,
@@ -807,6 +810,8 @@ pub struct App {
     http: crate::httpview::HttpClient,
     /// Version de settings.json déjà vérifiée.
     settings_checked: u64,
+    /// Version de keymap.json déjà vérifiée.
+    keymap_checked: u64,
     /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q).
     hover_pending: bool,
     /// Diagnostics des outils, par fichier puis par outil.
@@ -882,6 +887,7 @@ impl App {
             tree: Tree::default(),
             show_tree: true,
             show_problems: false,
+            tests: crate::testrun::Tests::default(),
             tabs: Vec::new(),
             active: 0,
             closed: Vec::new(),
@@ -940,6 +946,7 @@ impl App {
             docker: None,
             http: Default::default(),
             settings_checked: u64::MAX,
+            keymap_checked: u64::MAX,
             hover_pending: false,
             tool_diags: HashMap::new(),
             raw_diags: HashMap::new(),
@@ -1007,6 +1014,7 @@ impl App {
             app.open(ctx, &path, None);
         }
         app.preloaded.clear();
+        app.reload_keymap(false);
         app
     }
 
@@ -1048,6 +1056,7 @@ impl App {
                     let lang = doc.language;
                     let at = (self.active + 1).min(self.tabs.len());
                     let mut tab = EditorTab::new(doc);
+                    tab.view.soft_wrap = self.settings.soft_wrap_for(&path);
                     tab.view.symbols = self.indexer.current().map(|i| i.names.clone()).unwrap_or_default();
                     tab.linted = !self.quiet_open;
                     self.tabs.insert(at, Tab::Editor(Box::new(tab)));
@@ -1117,6 +1126,9 @@ impl App {
                 self.git_status = git_status(ctx, &self.root, &self.git_status);
                 if crate::settings::path().as_deref() == Some(path.as_path()) {
                     self.reload_settings(ctx);
+                }
+                if crate::keymap::path().as_deref() == Some(path.as_path()) {
+                    self.reload_keymap(true);
                 }
                 true
             }
@@ -1258,6 +1270,29 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Relit keymap.json : les raccourcis changent tout de suite ; ses problèmes vont dans le
+    /// panneau des problèmes et, résumés, en bas de la fenêtre. `announce` : dire aussi quand
+    /// tout va bien (à l'enregistrement).
+    fn reload_keymap(&mut self, announce: bool) {
+        let problems = crate::keymap::load();
+        let Some(path) = crate::keymap::path() else { return };
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let diags = crate::keymap::diagnostics(&text, &problems);
+        if diags.is_empty() {
+            if let Some(d) = self.tool_diags.get_mut(&path) {
+                d.remove("keymap.json");
+            }
+        } else {
+            self.tool_diags.entry(path.clone()).or_default().insert("keymap.json", diags);
+        }
+        self.message = match problems.first() {
+            Some(p) if problems.len() == 1 => Some((tr!("keymap.json : {}", p.message), true)),
+            Some(_) => Some((tr!("keymap.json : {} problèmes (voir Problèmes)", problems.len()), true)),
+            None if announce => Some((t("Raccourcis clavier appliqués").into(), false)),
+            None => self.message.take(),
+        };
+    }
+
     fn reload_settings(&mut self, ctx: &egui::Context) {
         let (s, err) = Settings::load();
         let font_changed = s.code_font != self.settings.code_font;
@@ -1280,6 +1315,7 @@ impl App {
         }
         theme::set_palette(&self.settings.syntax_theme);
         crate::textai::configure(&self.settings);
+        crate::dbhost::install(&self.settings);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
             crate::fonts::install(ctx, self.settings.code_font.as_deref());
@@ -1315,6 +1351,7 @@ impl App {
                 }
                 theme::set_palette(&self.settings.syntax_theme);
                 crate::textai::configure(&self.settings);
+                crate::dbhost::install(&self.settings);
                 if size_changed {
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
@@ -1582,8 +1619,10 @@ impl App {
                     cursor: t.doc.primary().head,
                     scroll: t.view.scroll_y(),
                     folds: t.doc.folds.iter().map(|f| f.0).collect(),
+                    // Retenu seulement s'il diffère du réglage pour cette extension.
+                    soft_wrap: (t.view.soft_wrap != self.settings.soft_wrap_for(p)).then_some(t.view.soft_wrap),
                 }),
-                Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new() }),
+                Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }),
                 _ => None,
             })
             .collect();
@@ -1668,6 +1707,9 @@ impl App {
                     }
                 }
                 t.doc.set_cursor(f.cursor.min(t.doc.rope.len_chars()), false);
+                if let Some(w) = f.soft_wrap {
+                    t.view.soft_wrap = w;
+                }
                 t.view.restore_scroll(f.scroll);
             }
         }
@@ -1974,39 +2016,34 @@ impl App {
         let mut run = Vec::new();
         let sheet_mode = !self.term_focused && !self.db_mode && matches!(self.tabs.get(self.active), Some(Tab::Sheet(_)));
         ctx.input_mut(|i| {
-            // Les plus précis d'abord : egui ignore Maj et Alt quand un raccourci ne les nomme
-            // pas, et Ctrl-P répondrait aussi à Ctrl-Maj-P.
-            let mut entries: Vec<&commands::Entry> = commands::ENTRIES.iter().collect();
-            entries.sort_by_key(|e| e.key.map_or(0, |(m, _)| -(m.shift as i32 + m.alt as i32)));
+            // Ceux de keymap.json appliqué, à la combinaison exacte.
+            let keymap = crate::keymap::current();
             let term_focused = self.term_focused;
             // Bases de données : le module base de données garde ses touches (Ctrl-Entrée, F5, F9…) ; seules les
             // commandes de la fenêtre restent à tenet.
             let db_mode = self.db_mode;
             // Onglet de données : il garde ses touches (Ctrl-S, Ctrl-Z, Ctrl-F, Ctrl-G, F2, F3,
             // Ctrl-D, Ctrl-E, Ctrl-B…) ; à tenet, celles de la fenêtre, des onglets et du projet.
-            let sheet_mode = sheet_mode;
-            for e in entries {
-                if term_focused && e.cmd != Cmd::Terminal {
-                    continue;
+            let allow = |cmd: Cmd| {
+                !(term_focused && cmd != Cmd::Terminal)
+                    && !(db_mode && !matches!(cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::Keymap | Cmd::FindInProject))
+                    && !(sheet_mode && !SHEET_KEEPS.contains(&cmd))
+            };
+            let mut alt_text: Vec<char> = Vec::new();
+            i.events.retain(|ev| {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else { return true };
+                let Some(cmd) = keymap.command(commands::Scope::App, *key, *modifiers, allow) else { return true };
+                run.push(cmd);
+                // Alt-0, Alt-1… : la touche arrive aussi en texte, qu'aucun champ ne doit recevoir.
+                if modifiers.alt {
+                    alt_text.extend(key.symbol_or_name().chars().next());
                 }
-                if db_mode && !matches!(e.cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::FindInProject) {
-                    continue;
-                }
-                if sheet_mode && !SHEET_KEEPS.contains(&e.cmd) {
-                    continue;
-                }
-                if let Some((m, k)) = e.key
-                    && i.consume_key(m, k)
-                {
-                    run.push(e.cmd);
-                    // Alt-0, Alt-1… : la touche arrive aussi en texte, qu'aucun champ ne doit recevoir.
-                    if let Some(c) = k.symbol_or_name().chars().next().filter(|_| m.alt && !m.ctrl) {
-                        i.events.retain(|ev| !matches!(ev, egui::Event::Text(t) if t.chars().eq(std::iter::once(c))));
-                    }
-                }
+                false
+            });
+            for c in alt_text {
+                i.events.retain(|ev| !matches!(ev, egui::Event::Text(t) if t.chars().eq(std::iter::once(c))));
             }
-            // Alt-← / Alt-→ aussi, comme dans un navigateur (le raccourci de la table est Ctrl-Alt) ;
-            // et les boutons « précédent » et « suivant » de la souris.
+            // Les boutons « précédent » et « suivant » de la souris.
             if !db_mode {
                 for ev in &i.events {
                     if let egui::Event::PointerButton { button, pressed: true, .. } = ev {
@@ -2018,30 +2055,9 @@ impl App {
                     }
                 }
             }
-            if !term_focused && !db_mode {
-                if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
-                    run.push(Cmd::NavBack);
-                }
-                if i.consume_key(Modifiers::ALT, Key::ArrowRight) {
-                    run.push(Cmd::NavForward);
-                }
-                // L'ancien raccourci des réglages (F1 désormais) reste valable.
-                if i.consume_key(Modifiers { alt: true, ..Modifiers::COMMAND }, Key::S) {
-                    run.push(Cmd::Settings);
-                }
-            }
         });
-        // F3 / Maj-F3 : occurrence suivante / précédente de la recherche (celle de la grille
-        // dans un onglet de données).
-        let (f3, sf3) = if sheet_mode { (false, false) } else { ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F3), i.consume_key(Modifiers::SHIFT, Key::F3))) };
         for cmd in run {
             self.run(ctx, cmd);
-        }
-        if f3 {
-            self.find_step(true);
-        }
-        if sf3 {
-            self.find_step(false);
         }
     }
 
@@ -2088,6 +2104,8 @@ impl App {
             Cmd::AllOccurrences => doc.select_all_occurrences(),
             Cmd::CursorAbove => doc.add_cursor_vertical(false),
             Cmd::CursorBelow => doc.add_cursor_vertical(true),
+            Cmd::ColumnMode => t.view.column_mode = !t.view.column_mode,
+            Cmd::SoftWrap => t.view.soft_wrap = !t.view.soft_wrap,
             Cmd::MoveLineUp => doc.move_lines(false),
             Cmd::MoveLineDown => doc.move_lines(true),
             Cmd::Indent => doc.indent(false),
@@ -2356,6 +2374,28 @@ impl App {
                 None => self.message = Some((t("Aucun fichier à comparer").into(), false)),
             },
             Cmd::ToggleProblems => self.show_problems = !self.show_problems,
+            Cmd::RunTestsFile => {
+                let file = match self.tabs.get(self.active) {
+                    Some(Tab::Editor(t)) => t.doc.path.clone(),
+                    _ => None,
+                };
+                match file {
+                    Some(f) => self.run_tests(ctx, f, crate::testrun::Scope::File),
+                    None => self.message = Some((t("Ouvrez un fichier de tests").into(), false)),
+                }
+            }
+            Cmd::RerunTests => match self.tests.last.clone() {
+                Some(req) => self.run_tests(ctx, req.file, req.scope),
+                None => self.message = Some((t("Aucun test lancé — Ctrl-Maj-F10 lance ceux du fichier").into(), false)),
+            },
+            Cmd::RerunFailedTests => {
+                let failed = self.tests.failed();
+                match (self.tests.last.clone(), failed.is_empty()) {
+                    (Some(req), false) => self.run_tests(ctx, req.file, crate::testrun::Scope::Failed(failed)),
+                    _ => self.message = Some((t("Aucun test en échec à relancer").into(), false)),
+                }
+            }
+            Cmd::ToggleTests => self.tests.panel = !self.tests.panel,
             Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
             Cmd::ZoomIn => self.zoom(ctx, 1.0),
             Cmd::ZoomOut => self.zoom(ctx, -1.0),
@@ -2440,6 +2480,7 @@ impl App {
             Cmd::Databases => {
                 self.db_mode = !self.db_mode;
                 if self.db_mode && self.db_ui.is_none() {
+                    crate::dbhost::install(&self.settings);
                     self.db_ui = Some(Box::new(tenet_dbui::app::App::embedded(ctx)));
                 }
                 if !self.db_mode
@@ -2467,6 +2508,14 @@ impl App {
                     self.open(ctx, &p, None);
                 }
             }
+            Cmd::Keymap => match crate::keymap::ensure_file() {
+                Some(p) => self.open(ctx, &p, None),
+                None => self.message = Some((t("Impossible de créer keymap.json").into(), true)),
+            },
+            // Occurrence suivante / précédente de la recherche (la grille d'un onglet de données
+            // garde F3 : la commande n'y est pas transmise).
+            Cmd::FindNext => self.find_step(true),
+            Cmd::FindPrev => self.find_step(false),
             Cmd::PhpstanBootstrap => {
                 let p = self.root.join(".tenet/constants.php");
                 if p.exists() {
@@ -3004,7 +3053,7 @@ impl App {
         let name = self.root.file_name().map_or(self.root.display().to_string(), |n| n.to_string_lossy().into_owned());
         let g = pt.layout_no_wrap(name, widgets::semibold(13.5), theme::TEXT);
         let pr = at(x, 16.0 + 8.0 + g.size().x + 12.0 + 10.0 + 12.0, 30.0);
-        let presp = ui.interact(pr, egui::Id::unique("top-project"), Sense::click()).on_hover_text(tr!("{}\nChanger de projet (Ctrl-Maj-O)", self.root.display()));
+        let presp = ui.interact(pr, egui::Id::unique("top-project"), Sense::click()).on_hover_text(format!("{}\n{}", self.root.display(), commands::with_keys(t("Changer de projet"), Cmd::OpenProject)));
         let h = widgets::ease(&ctx, presp.id, presp.hovered());
         if h > 0.0 {
             pt.rect_filled(pr, 7.0, theme::RAISE_2.gamma_multiply(h));
@@ -3026,7 +3075,7 @@ impl App {
             pt.rect(br, 12.0, theme::RAISE, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
             icons::paint(&pt, Icon::GitBranch, Rect::from_min_size(pos2(br.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::SUCCESS);
             pt.galley(pos2(br.min.x + 30.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::MUTED);
-            if ui.interact(br, egui::Id::unique("top-branch"), Sense::click()).on_hover_text(tr!("Branche git : {} — branches et opérations (Alt-`)", branch)).clicked() {
+            if ui.interact(br, egui::Id::unique("top-branch"), Sense::click()).on_hover_text(format!("{} — {}", tr!("Branche git : {}", branch), commands::with_keys(t("branches et opérations"), Cmd::GitOperations))).clicked() {
                 chosen = Some(Cmd::GitOperations);
             }
             x = br.max.x + 16.0;
@@ -3039,7 +3088,8 @@ impl App {
         let h = widgets::ease(&ctx, sresp.id, sresp.hovered());
         pt.rect(sr, 8.0, theme::mix(theme::FIELD, theme::RAISE, h), Stroke::new(1.0, theme::mix(theme::BORDER, theme::BORDER_STRONG, h)), egui::StrokeKind::Inside);
         icons::paint(&pt, Icon::Magnifier, Rect::from_min_size(pos2(sr.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::FAINT);
-        let caps_left = widgets::key_caps(&pt, sr.max.x - 7.0, cy, "Ctrl-P");
+        let palette_keys = commands::entry(Cmd::Palette).keys();
+        let caps_left = if palette_keys.is_empty() { sr.max.x - 7.0 } else { widgets::key_caps(&pt, sr.max.x - 7.0, cy, palette_keys) };
         let hint = pt.layout_job({
             let mut j = egui::text::LayoutJob::simple_singleline(t("Commandes, onglets, projets…").into(), FontId::proportional(12.5), theme::FAINT);
             j.wrap = egui::text::TextWrapping { max_width: caps_left - sr.min.x - 40.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -3089,7 +3139,7 @@ impl App {
         widgets::width(ui, 300.0);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
@@ -3134,11 +3184,16 @@ impl App {
                     let checked = match cmd {
                         Cmd::ToggleTree => Some(self.show_tree),
                         Cmd::ToggleProblems => Some(self.show_problems),
+                        Cmd::ToggleTests => Some(self.tests.panel),
                         Cmd::ToggleSeparators => Some(self.settings.method_separators),
+                        Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
+                            Some(Tab::Editor(t)) => Some(if *cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
+                            _ => None,
+                        },
                         _ => None,
                     };
                     let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
-                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.shortcut).show(ui).clicked() {
+                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.keys()).show(ui).clicked() {
                         *chosen = Some(*cmd);
                         ui.close();
                     }
@@ -3148,7 +3203,7 @@ impl App {
         widgets::sep(ui);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.shortcut).show(ui).clicked() {
+            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
@@ -3584,6 +3639,29 @@ impl App {
     }
 
     /// Ce que demande le client HTTP (barre ou panneau de réponse).
+    /// Lance des tests sur un fil à part ; le fichier est d'abord enregistré (le lanceur lit le
+    /// disque).
+    fn run_tests(&mut self, ctx: &egui::Context, file: PathBuf, scope: crate::testrun::Scope) {
+        let dirty = self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.is_dirty() && e.doc.path.as_deref() == Some(file.as_path())));
+        if dirty {
+            self.save_all(ctx);
+        }
+        let command = self.settings.test_command(&self.root);
+        let req = crate::testrun::Request { root: self.root.clone(), file, scope, command };
+        self.tests.start(ctx, req);
+    }
+
+    fn tests_action(&mut self, ctx: &egui::Context, action: crate::testrun::Action) {
+        use crate::testrun::Action as A;
+        match action {
+            A::Open(p, line) => self.open(ctx, &p, Some((line, 0))),
+            A::Rerun => self.run(ctx, Cmd::RerunTests),
+            A::RerunFailed => self.run(ctx, Cmd::RerunFailedTests),
+            A::Stop => self.tests.stop(),
+            A::Close => self.tests.panel = false,
+        }
+    }
+
     fn http_action(&mut self, ctx: &egui::Context, action: Option<crate::httpview::Action>) {
         use crate::httpview::Action;
         match action {
@@ -3836,7 +3914,8 @@ impl App {
         };
         let new_shell = button(x + 14.0, Icon::Plus, t("Nouveau terminal"), "term-new");
         let claude = button(x + 42.0, Icon::Sparkle, t("Claude Code dans le projet"), "term-claude");
-        let hide = button(bar.max.x - 18.0, Icon::ChevronDown, t("Masquer (Alt-F12)"), "term-hide");
+        let hide_tip = commands::with_keys(t("Masquer"), Cmd::Terminal);
+        let hide = button(bar.max.x - 18.0, Icon::ChevronDown, &hide_tip, "term-hide");
         if let Some(i) = select {
             self.term_active = i;
             self.term_focus_request = true;
@@ -4364,26 +4443,27 @@ impl App {
 
     /// Tête d'une vue : titre en capitales espacées, et ses boutons à droite.
     fn side_head(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str)]) -> Option<usize> {
-        let lit: Vec<(Icon, &str, bool)> = buttons.iter().map(|(i, t)| (*i, *t, false)).collect();
+        let lit: Vec<(Icon, &str, Option<Color32>)> = buttons.iter().map(|(i, t)| (*i, *t, None)).collect();
         Self::side_head_lit(ctx, ui, title, &lit)
     }
 
-    /// Comme `side_head`, avec des boutons à bascule allumés (couleur d'accent) quand actifs.
-    fn side_head_lit(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str, bool)]) -> Option<usize> {
+    /// En-tête de panneau ; un bouton « allumé » (Some(couleur)) a seulement son icône colorée.
+    fn side_head_lit(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str, Option<Color32>)]) -> Option<usize> {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let mut job = egui::text::LayoutJob::simple_singleline(title.to_uppercase(), widgets::semibold(11.0), theme::FAINT);
         job.sections.iter_mut().for_each(|s| s.format.extra_letter_spacing = 0.6);
         let g = ui.painter().layout_job(job);
         ui.painter().galley(pos2(head.min.x + 10.0, widgets::snap(ctx, head.center().y - g.size().y / 2.0)), g, theme::FAINT);
         let mut hit = None;
-        for (k, (icon, tip, on)) in buttons.iter().enumerate() {
+        for (k, (icon, tip, lit)) in buttons.iter().enumerate() {
             let r = Rect::from_center_size(pos2(head.max.x - 16.0 - 28.0 * k as f32, head.center().y), vec2(24.0, 24.0));
-            if *on {
-                ui.painter().rect_filled(r, 7.0, theme::mix(theme::FIELD, theme::ACCENT, 0.22));
-            }
-            let resp = if *on {
+            let resp = if let Some(c) = lit {
                 let resp = ui.interact(r, egui::Id::unique(("side-head", title, k)), Sense::click());
-                icons::paint(ui.painter(), *icon, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), theme::ACCENT_TEXT);
+                let h = widgets::ease(ctx, resp.id, resp.hovered());
+                if h > 0.0 {
+                    ui.painter().rect_filled(r, 7.0, theme::RAISE_2.gamma_multiply(h));
+                }
+                icons::paint(ui.painter(), *icon, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), *c);
                 resp
             } else {
                 widgets::icon_button(ui, r, egui::Id::unique(("side-head", title, k)), *icon, 14.0, false)
@@ -4405,7 +4485,7 @@ impl App {
         let mut open = None;
         let shown = !self.hide_excluded;
         let tip = if shown { t("Masquer les dossiers exclus") } else { t("Afficher les dossiers exclus") };
-        match Self::side_head_lit(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers"), false), (Icon::IjCollapseAll, t("Tout replier"), false), (Icon::Eye, tip, shown)]) {
+        match Self::side_head_lit(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers"), None), (Icon::IjCollapseAll, t("Tout replier"), None), (Icon::FolderX, tip, shown.then_some(theme::NEON))]) {
             Some(0) => self.tree.children.clear(),
             Some(1) => {
                 self.tree.expanded.clear();
@@ -4507,9 +4587,9 @@ impl App {
     fn changes_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let status = self.git_status.lock().unwrap().clone();
         let (ahead, behind) = status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
-        let pull_tip = if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer — Ctrl-T", behind) } else { t("Mettre à jour (pull) — Ctrl-T").to_string() };
-        let push_tip = if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer — Ctrl-Maj-K", ahead) } else { t("Pousser (push) — Ctrl-Maj-K").to_string() };
-        let ops_tip = t("Branches, mises de côté… (Alt-`)");
+        let pull_tip = commands::with_keys(&if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer", behind) } else { t("Mettre à jour (pull)").to_string() }, Cmd::GitPull);
+        let push_tip = commands::with_keys(&if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer", ahead) } else { t("Pousser (push)").to_string() }, Cmd::GitPush);
+        let ops_tip = &commands::with_keys(t("Branches, mises de côté…"), Cmd::GitOperations);
         match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip)]) {
             Some(0) => self.refresh_git(ctx),
             Some(1) => self.run(ctx, Cmd::GitPush),
@@ -5569,10 +5649,10 @@ impl App {
                 let ctx = ui.ctx().clone();
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let views = [
-                    (SideView::Project, Icon::IjProject, t("Projet (Alt-1)")),
-                    (SideView::Changes, Icon::IjGit, t("Fichiers modifiés, git (Alt-0)")),
-                    (SideView::Structure, Icon::IjStructure, t("Structure du fichier (Alt-7)")),
-                    (SideView::Problems, Icon::IjProblems, t("Problèmes du projet")),
+                    (SideView::Project, Icon::IjProject, commands::with_keys(t("Projet"), Cmd::ToggleTree)),
+                    (SideView::Changes, Icon::IjGit, commands::with_keys(t("Fichiers modifiés, git"), Cmd::ShowChanges)),
+                    (SideView::Structure, Icon::IjStructure, commands::with_keys(t("Structure du fichier"), Cmd::ShowStructure)),
+                    (SideView::Problems, Icon::IjProblems, t("Problèmes du projet").to_string()),
                 ];
                 // Des modifications de fichiers suivis (les non suivis ne comptent pas).
                 let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| g.files.iter().any(|(c, _)| c.trim() != "??"));
@@ -5585,12 +5665,9 @@ impl App {
                     } else if h > 0.0 {
                         ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
                     }
-                    // Modifications en cours : l'icône git s'allume (couleur d'accent, halo doux).
+                    // Modifications en cours : seule l'icône git s'allume, en orange.
                     let lit = view == SideView::Changes && dirty;
-                    if lit && !on {
-                        ui.painter().circle_filled(r.center(), 9.0, crate::widgets::alpha(theme::ACCENT, 0.16));
-                    }
-                    let color = if on || lit { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+                    let color = if lit { theme::ORANGE } else if on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
                     icons::paint(ui.painter(), icon, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), color);
                     if resp.on_hover_text(tip).clicked() {
                         if self.db_mode {
@@ -5614,7 +5691,7 @@ impl App {
                 }
                 let color = if self.db_mode { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
                 icons::paint(ui.painter(), Icon::Database, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
-                if resp.on_hover_text(if self.db_mode { t("Retour au code (Alt-8)") } else { t("Bases de données (Alt-8)") }).clicked() {
+                if resp.on_hover_text(commands::with_keys(if self.db_mode { t("Retour au code") } else { t("Bases de données") }, Cmd::Databases)).clicked() {
                     let ctx = ui.ctx().clone();
                     self.run(&ctx, Cmd::Databases);
                 }
@@ -5629,8 +5706,13 @@ impl App {
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 20.0;
             }
-            if crate::diagview::counters(ui, errors, warnings).on_hover_text(t("Problèmes (Alt-6)")).clicked() {
+            if crate::diagview::counters(ui, errors, warnings).on_hover_text(commands::with_keys(t("Problèmes"), Cmd::ToggleProblems)).clicked() {
                 self.show_problems = !self.show_problems;
+            }
+            if let Some((text, color)) = self.tests.status()
+                && ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click())).on_hover_text(t("Résultats des tests")).clicked()
+            {
+                self.tests.panel = !self.tests.panel;
             }
             let running: std::collections::BTreeSet<&str> = self.linter.running.keys().map(|(_, t)| *t).collect();
             if !running.is_empty() {
@@ -5843,7 +5925,7 @@ impl App {
                 // Déplier le remplacement, comme VS Code.
                 let chevron = if self.find.show_replace { Icon::ChevronDown } else { Icon::ChevronRight };
                 let left = ui.cursor().left();
-                if findui::tool(ui, egui::Id::unique("find-toggle-replace"), Glyph::Icon(chevron), t("Remplacer (Ctrl-R)"), true) {
+                if findui::tool(ui, egui::Id::unique("find-toggle-replace"), Glyph::Icon(chevron), &commands::with_keys(t("Remplacer"), Cmd::Replace), true) {
                     self.find.show_replace = !self.find.show_replace;
                 }
                 ui.add_space(left + chevron_w + gap - ui.cursor().left());
@@ -6728,7 +6810,7 @@ impl App {
                     .iter()
                     .map(|e| {
                         let row =
-                            PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.shortcut, group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() };
+                            PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.keys(), group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() };
                         (row, Action::Run(e.cmd))
                     })
                     .collect();
@@ -7329,6 +7411,7 @@ impl eframe::App for App {
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "databases" => self.run(&ctx, Cmd::Databases),
                 "about" => self.run(&ctx, Cmd::About),
+                "softwrap" => self.run(&ctx, Cmd::SoftWrap),
                 "tools" => self.run(&ctx, Cmd::Tools),
                 "tools-offer" => crate::tools::want("ruff", crate::i18n::t("Analyse du code")),
                 c if c.starts_with("install:") => self.tools_win.install(&ctx, &c["install:".len()..]),
@@ -7381,6 +7464,7 @@ impl eframe::App for App {
                 "terminal" => self.run(&ctx, Cmd::Terminal),
                 "claude" => self.run(&ctx, Cmd::ClaudeCode),
                 "http" => self.run(&ctx, Cmd::HttpRun),
+                "runtests" => self.run(&ctx, Cmd::RunTestsFile),
                 "aiexplain" => self.run(&ctx, Cmd::AiExplain),
                 "aisecurity" => self.run(&ctx, Cmd::AiSecurity),
                 "aifixsel" => self.run(&ctx, Cmd::AiFixSelection),
@@ -7467,6 +7551,20 @@ impl eframe::App for App {
                 .show(ui, |ui| self.problems_ui(ui));
             self.problems_height = r.response.rect.height();
         }
+        if self.tests.panel {
+            let height = if self.tests.height < 80.0 { 260.0 } else { self.tests.height };
+            let root = self.root.clone();
+            let r = Panel::bottom("tests")
+                .frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(10, 6)))
+                .resizable(true)
+                .default_size(height)
+                .size_range(100.0..=700.0)
+                .show(ui, |ui| self.tests.panel_ui(ui, &root));
+            self.tests.height = r.response.rect.height();
+            if let Some(a) = r.inner {
+                self.tests_action(&ctx, a);
+            }
+        }
         if self.show_terminal && !self.terminals.is_empty() {
             let height = self.terminal_height;
             let r = Panel::bottom("terminal").frame(Frame::new().fill(theme::FIELD)).resizable(true).default_size(height).size_range(120.0..=900.0).show(ui, |ui| self.terminal_ui(&ctx, ui));
@@ -7529,6 +7627,7 @@ impl eframe::App for App {
                 self.breadcrumbs(ui);
                 self.docker_bar(&ctx, ui);
                 self.settings_bar(&ctx, ui);
+                self.keymap_bar(&ctx, ui);
                 if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
                     && t.doc.language == Language::Http
                 {
@@ -7634,7 +7733,18 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
                 _ => Vec::new(),
             };
+            // Tests : ▶ / ✓ / ✗ des classes et méthodes de test (texte relu au plus toutes les 300 ms).
+            let (test_marks, test_states) = match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) if t.doc.path.as_deref().is_some_and(crate::testrun::candidate) => {
+                    let path = t.doc.path.clone().unwrap_or_default();
+                    let marks = self.tests.marks(&ctx, &path, t.doc.version(), || t.doc.rope.to_string());
+                    let states = self.tests.states(&path, &marks);
+                    (marks, states)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
             let opts = ViewOptions {
+                tests: &test_states,
                 blocked,
                 git_changes: &git_changes,
                 separators: self.settings.method_separators,
@@ -7703,6 +7813,11 @@ impl eframe::App for App {
                     if let Some((line, at)) = t.view.diag_click.take() {
                         diag_click = Some((line, at));
                     }
+                    if let Some((line, at)) = t.view.test_click.take()
+                        && let (Some(path), Some(mark)) = (t.doc.path.clone(), test_marks.iter().find(|m| m.line == line))
+                    {
+                        self.tests.open_menu(&ctx, path, mark.clone(), at);
+                    }
                     if let Some(line) = t.view.http_run.take()
                         && let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root)
                     {
@@ -7759,7 +7874,17 @@ impl eframe::App for App {
                 None => {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new(t("Ctrl-Maj-N : fichier   ·   Ctrl-N : symbole   ·   Ctrl-Maj-F : chercher dans le projet   ·   Ctrl-Maj-O : projet   ·   Ctrl-P : commandes"))
+                            RichText::new(
+                                // Les raccourcis en vigueur (keymap.json) ; une commande sans raccourci n'y figure pas.
+                                [(Cmd::GotoFile, t("fichier")), (Cmd::GotoSymbol, t("symbole")), (Cmd::FindInProject, t("chercher dans le projet")), (Cmd::OpenProject, t("projet")), (Cmd::Palette, t("commandes"))]
+                                    .iter()
+                                    .filter_map(|(c, what)| {
+                                        let k = commands::entry(*c).keys().split(" · ").next().unwrap_or("");
+                                        (!k.is_empty()).then(|| format!("{} : {}", crate::i18n::shortcut(k), what))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("   ·   "),
+                            )
                                 .color(theme::FAINT),
                         );
                     });
@@ -7782,6 +7907,11 @@ impl eframe::App for App {
         if let Some((line, up, at)) = inherit_wanted {
             self.inherit_click(&ctx, line, up, at);
         }
+        if let Some((file, scope)) = self.tests.menu_ui(&ctx) {
+            self.run_tests(&ctx, file, scope);
+        }
+        // Fin d'une exécution : le premier échec est choisi (le compte est dans la barre d'état).
+        self.tests.poll();
         if let Some(pos) = usages_wanted {
             self.find_usages(&ctx, pos);
         }
@@ -8027,6 +8157,7 @@ impl eframe::App for App {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             static STEP: AtomicUsize = AtomicUsize::new(0);
             static RELEASE: AtomicBool = AtomicBool::new(false);
+            static ALT: AtomicBool = AtomicBool::new(false);
             let steps: Vec<&str> = script.split(';').filter(|s| !s.is_empty()).collect();
             let time = raw.time.unwrap_or(0.0);
             let parse = |s: &str| -> Option<(char, egui::Pos2)> {
@@ -8090,8 +8221,22 @@ impl eframe::App for App {
                     } else if k == 'p' {
                         // p:x,y : bouton enfoncé ici, relâché à l'étape « u:x,y » (glisser).
                         raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    } else if k == 'q' {
+                        // q:x,y : bouton enfoncé avec Alt (sélection en colonne), Alt tenu jusqu'à « u ».
+                        ALT.store(true, Ordering::Relaxed);
+                        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::ALT });
+                    } else if k == 'n' {
+                        // n:x,y : bouton du milieu enfoncé, relâché à l'étape « v:x,y ».
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() });
+                    } else if k == 'v' {
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() });
                     } else if k == 'u' {
-                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                        let modifiers = if ALT.swap(false, Ordering::Relaxed) { egui::Modifiers::ALT } else { Default::default() };
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers });
+                        if modifiers.alt {
+                            raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+                        }
                     } else if k == 'b' {
                         // b:x,y : bouton « précédent » de la souris (Extra1).
                         for pressed in [true, false] {

@@ -1233,7 +1233,9 @@ impl Preview {
         }
         let pts = self.sync_points(doc);
         let rows = view.scroll.y / m.line_h;
-        let editor_line = doc.row_to_line(rows.floor() as usize) as f32 + rows.fract();
+        // Rangées affichées (retour à la ligne compris) → ligne et fraction de ligne.
+        let (vl, sub) = doc.vrow_to_line(rows.floor() as usize);
+        let editor_line = vl as f32 + (sub as f32 + rows.fract()) / doc.line_rows(vl) as f32;
         let mut set = self.jump.take();
         let jumped = set.is_some();
         // Le côté qui a bougé mène : l'éditeur (défilement, saisie) ou l'aperçu (molette).
@@ -1300,8 +1302,9 @@ impl Preview {
         if (off - self.offset).abs() > 0.5 && (jumped || set.is_none()) {
             let line = interpolate(&pts.iter().map(|&(l, y)| (y, l)).collect::<Vec<_>>(), off);
             let l = line.floor().max(0.0);
-            let row = doc.line_to_row((l as usize).min(doc.len_lines().saturating_sub(1)));
-            view.restore_scroll((row as f32 + line - l) * m.line_h);
+            let li = (l as usize).min(doc.len_lines().saturating_sub(1));
+            let row = doc.line_to_vrow(li);
+            view.restore_scroll((row as f32 + (line - l) * doc.line_rows(li) as f32) * m.line_h);
         }
         self.offset = off;
         self.editor_y = view.scroll.y;
@@ -1618,7 +1621,7 @@ impl Preview {
                 if resp.clicked() {
                     chosen = Some(mode);
                 }
-                resp.on_hover_text(format!("{label}  ·  {}", crate::i18n::shortcut("Ctrl-Maj-V")));
+                resp.on_hover_text(format!("{label}  ·  {}", crate::i18n::shortcut(crate::commands::entry(crate::commands::Cmd::MarkdownPreview).keys())));
             }
         });
         if let Some(mode) = chosen
