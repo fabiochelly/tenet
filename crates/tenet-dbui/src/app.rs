@@ -402,6 +402,60 @@ impl App {
         }
     }
 
+    // ── « Corriger avec l'IA » ──────────────────────────────────────────────
+
+    fn ask_ai(&mut self, failed: Arc<crate::aifix::Failed>) {
+        let Some(s) = self.sessions.get_mut(self.active) else { return };
+        s.ask_ai(failed);
+        self.show_log = true;
+        self.show_multi = false;
+        self.side = Side::None;
+    }
+
+    /// Alt+Entrée: the failed statement under the cursor, else the last one if it is the last
+    /// thing the log says.
+    fn ask_ai_here(&mut self) {
+        let Some(s) = self.sessions.get(self.active) else { return };
+        let squash = |q: &str| q.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(';').trim_end().to_string();
+        let here = s.editor.target().map(|(_, q)| squash(&q));
+        let found = here.and_then(|h| s.log.iter().rev().filter_map(|l| l.failed.clone()).find(|f| squash(&f.sql) == h)).or_else(|| s.log.last().and_then(|l| l.failed.clone()));
+        match found {
+            Some(f) => self.ask_ai(f),
+            None => self.info(crate::host::t("Aucune requête en échec à corriger.")),
+        }
+    }
+
+    fn ai_action(&mut self, ctx: &egui::Context, a: crate::aifix::FixAction) {
+        use crate::aifix::FixAction;
+        let Some(s) = self.sessions.get_mut(self.active) else { return };
+        let Some(fix) = s.ai.as_mut() else { return };
+        match a {
+            FixAction::Stop => fix.stop(),
+            FixAction::Close => s.ai = None,
+            FixAction::Copy => {
+                if let Some(q) = &fix.proposed {
+                    ctx.copy_text(q.clone());
+                    self.info(crate::host::t("Requête corrigée copiée"));
+                }
+            }
+            FixAction::Replace | FixAction::ReplaceRun => {
+                let Some(new) = fix.proposed.clone() else { return };
+                match crate::aifix::replace_statement(&s.editor.text, s.editor.cursor, &fix.failed.sql, &new) {
+                    Some((range, text)) => {
+                        fix.applied = true;
+                        s.editor.replace_range(ctx, range, &text);
+                        if a == FixAction::ReplaceRun {
+                            // Its result in front once it comes; a new error brings the log back.
+                            self.show_log = false;
+                            self.run_list(vec![new]);
+                        }
+                    }
+                    None => self.error(crate::host::t("La requête en échec n'est plus dans l'éditeur : copiez la correction.")),
+                }
+            }
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         // A cell being edited keeps its keys; the history's search takes Ctrl+Entrée.
         let focused = ctx.memory(|m| m.focused());
@@ -412,7 +466,7 @@ impl App {
             self.history_run_selected(ctx);
             return;
         }
-        let (explain, history) = ctx.input_mut(|i| (i.consume_key(Modifiers::CTRL | Modifiers::ALT, Key::E), i.consume_key(Modifiers::CTRL, Key::H)));
+        let (explain, history, ask_ai) = ctx.input_mut(|i| (i.consume_key(Modifiers::CTRL | Modifiers::ALT, Key::E), i.consume_key(Modifiers::CTRL, Key::H), i.consume_key(Modifiers::ALT, Key::Enter)));
         let (multi, run, run_all, stop, refresh, zoom_in, zoom_out) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::CTRL | Modifiers::ALT, Key::Enter),
@@ -429,6 +483,9 @@ impl App {
         }
         if explain {
             self.explain_current(false);
+        }
+        if ask_ai {
+            self.ask_ai_here();
         }
         if history {
             self.toggle_history();
@@ -1356,11 +1413,12 @@ impl App {
         }
         let mut sort = None;
         let mut grid_action = None;
+        let mut log_action = None;
         let refusal = s.conn.read_only.then_some("connexion en lecture seule");
         egui::CentralPanel::default().frame(Frame::new().fill(theme::BG)).show(ui, |ui| {
             let show_log = self.show_log || s.results.is_empty();
             if show_log {
-                log_view(ui, s);
+                log_action = log_view(ui, s, font_size);
             } else if let Some(set) = s.results.get_mut(s.shown) {
                 if set.columns.is_empty() {
                     ui.label("Aucune colonne");
@@ -1386,6 +1444,11 @@ impl App {
                 self.grid = GridState::default();
                 s.rerun(q);
             }
+        }
+        match log_action {
+            Some(LogAction::AskAi(failed)) => self.ask_ai(failed),
+            Some(LogAction::Fix(a)) => self.ai_action(ui.ctx(), a),
+            None => {}
         }
         match grid_action {
             Some(grid::GridAction::Export) => self.open_export(false),
@@ -2459,8 +2522,18 @@ fn group_color(group: &str) -> Color32 {
     palette[h as usize % palette.len()]
 }
 
-/// The log, newest first.
-fn log_view(ui: &mut Ui, s: &Session) {
+/// What the log asks for: the AI on a failed statement, or what its card asks.
+enum LogAction {
+    AskAi(Arc<crate::aifix::Failed>),
+    Fix(crate::aifix::FixAction),
+}
+
+/// The log, newest first; under a failed statement asked about, the AI's card.
+fn log_view(ui: &mut Ui, s: &mut Session, font_size: f32) -> Option<LogAction> {
+    use crate::host::t;
+    let mut action = None;
+    let ai_failed = s.ai.as_ref().map(|f| f.failed.clone());
+    let ai_listed = ai_failed.as_ref().is_some_and(|a| s.log.iter().any(|l| l.failed.as_ref().is_some_and(|f| Arc::ptr_eq(f, a))));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(10.0);
         if s.log.is_empty() {
@@ -2469,6 +2542,27 @@ fn log_view(ui: &mut Ui, s: &Session) {
                 ui.label(RichText::new("Ctrl+Entrée exécute la requête sous le curseur, Ctrl+Maj+Entrée tout le script.").color(theme::FAINT));
             });
         }
+        // Its statement no longer in the log (cleared): the card on top.
+        if !ai_listed && let Some(fix) = s.ai.as_mut() {
+            action = crate::aifix::show(ui, fix, font_size).map(LogAction::Fix);
+        }
+        // Right click on a failed statement's texts: the AI, or copy.
+        let menu = |resp: egui::Response, failed: &Arc<crate::aifix::Failed>, action: &mut Option<LogAction>| {
+            resp.context_menu(|ui| {
+                if ui.button(t("Corriger avec l'IA")).clicked() {
+                    *action = Some(LogAction::AskAi(failed.clone()));
+                    ui.close();
+                }
+                if ui.button(t("Copier l'erreur")).clicked() {
+                    ui.ctx().copy_text(failed.error.clone());
+                    ui.close();
+                }
+                if ui.button(t("Copier la requête")).clicked() {
+                    ui.ctx().copy_text(failed.sql.clone());
+                    ui.close();
+                }
+            });
+        };
         for l in s.log.iter().rev().take(300) {
             let color = if l.ok { theme::GREEN } else { theme::ERROR };
             Frame::new().fill(color.gamma_multiply(0.05)).stroke(Stroke::new(1.0, color.gamma_multiply(0.2))).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).outer_margin(Margin { left: 14, right: 14, top: 0, bottom: 6 }).show(ui, |ui| {
@@ -2476,15 +2570,45 @@ fn log_view(ui: &mut Ui, s: &Session) {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                     icons::paint(ui.painter(), if l.ok { Icon::Check } else { Icon::Warning }, r, color);
-                    ui.add(egui::Label::new(RichText::new(&l.text).color(if l.ok { theme::TEXT } else { theme::ERROR })).wrap());
+                    // « Corriger avec l'IA » on the right of a failed statement.
+                    let asked = l.failed.as_ref().is_some_and(|f| ai_failed.as_ref().is_some_and(|a| Arc::ptr_eq(f, a)));
+                    if let Some(failed) = l.failed.as_ref().filter(|_| !asked) {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if labeled_button(ui, Icon::Sparkles, t("Corriger avec l'IA"), false).on_hover_text(t("La requête, l'erreur, la version du serveur et la structure des tables citées (jamais de données) partent à l'IA · Alt+Entrée")).clicked() {
+                                action = Some(LogAction::AskAi(failed.clone()));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                                let r = ui.add(egui::Label::new(RichText::new(&l.text).color(theme::ERROR)).wrap().sense(Sense::click()));
+                                menu(r, failed, &mut action);
+                            });
+                        });
+                    } else {
+                        let r = ui.add(egui::Label::new(RichText::new(&l.text).color(if l.ok { theme::TEXT } else { theme::ERROR })).wrap().sense(Sense::click()));
+                        if let Some(failed) = &l.failed {
+                            menu(r, failed, &mut action);
+                        }
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
-                    ui.add(egui::Label::new(RichText::new(&l.sql).font(FontId::monospace(12.0)).color(theme::TEXT_DIM)).truncate());
+                    let r = ui.add(egui::Label::new(RichText::new(&l.sql).font(FontId::monospace(12.0)).color(theme::TEXT_DIM)).truncate().sense(Sense::click()));
+                    if let Some(failed) = &l.failed {
+                        menu(r, failed, &mut action);
+                    }
                 });
             });
+            if let Some(failed) = &l.failed {
+                if ai_listed
+                    && ai_failed.as_ref().is_some_and(|a| Arc::ptr_eq(failed, a))
+                    && let Some(fix) = s.ai.as_mut()
+                    && let Some(a) = crate::aifix::show(ui, fix, font_size)
+                {
+                    action = Some(LogAction::Fix(a));
+                }
+            }
         }
     });
+    action
 }
 
 #[cfg(test)]

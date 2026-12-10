@@ -2538,6 +2538,22 @@ const TABLE: &[(&str, &str, &str)] = &[
     (" est la cellule de la ligne, en texte. Lisez-la avec ", " is the row's cell as text. Read it with ", " es la celda de la fila, como texto. Léala con "),
     (" ou ", " or ", " o "),
     (" pour calculer, ou utilisez ses méthodes de texte : ", " to compute, or use its string methods: ", " para calcular, o use sus métodos de texto: "),
+    // Module base de données : « Corriger avec l'IA » sur une requête en échec.
+    ("lecture de la structure…", "reading the structure…", "leyendo la estructura…"),
+    ("Aucune IA disponible ici : ouvrez la base de données depuis Tenet.", "No AI available here: open the database from Tenet.", "No hay IA disponible aquí: abra la base de datos desde Tenet."),
+    ("Correction par l'IA", "AI fix", "Corrección por la IA"),
+    ("Structure envoyée (sans données) : {}", "Structure sent (no data): {}", "Estructura enviada (sin datos): {}"),
+    ("La réponse ne contient pas de requête corrigée.", "The answer holds no corrected query.", "La respuesta no contiene ninguna consulta corregida."),
+    ("Requête remplacée dans l'éditeur (Ctrl+Z l'annule)", "Query replaced in the editor (Ctrl+Z undoes it)", "Consulta reemplazada en el editor (Ctrl+Z la deshace)"),
+    ("Remplacer la requête", "Replace the query", "Reemplazar la consulta"),
+    ("Remplacer et exécuter", "Replace and run", "Reemplazar y ejecutar"),
+    ("Copier l'erreur", "Copy the error", "Copiar el error"),
+    ("Copier la requête", "Copy the query", "Copiar la consulta"),
+    ("Aucune requête en échec à corriger.", "No failed query to fix.", "Ninguna consulta fallida que corregir."),
+    ("Requête corrigée copiée", "Corrected query copied", "Consulta corregida copiada"),
+    ("La requête en échec n'est plus dans l'éditeur : copiez la correction.", "The failed query is no longer in the editor: copy the fix.", "La consulta fallida ya no está en el editor: copie la corrección."),
+    ("pas connecté", "not connected", "no conectado"),
+    ("La requête, l'erreur, la version du serveur et la structure des tables citées (jamais de données) partent à l'IA · Alt+Entrée", "The query, the error, the server version and the structure of the tables it names (never data) go to the AI · Alt+Enter", "La consulta, el error, la versión del servidor y la estructura de las tablas citadas (nunca datos) se envían a la IA · Alt+Intro"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -2571,7 +2587,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.

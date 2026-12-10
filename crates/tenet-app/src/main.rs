@@ -11,6 +11,7 @@ mod findui;
 mod ai;
 mod aiask;
 mod aiview;
+mod dbhost;
 mod app;
 mod commands;
 mod commitgen;
