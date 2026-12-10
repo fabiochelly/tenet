@@ -4650,7 +4650,7 @@ impl App {
                         }
                         None => {
                             let can = !chosen_codes.is_empty();
-                            let g = ui.fonts_mut(|f| f.layout_no_wrap(t("Rédiger le message").to_string(), FontId::proportional(11.5), theme::TEXT));
+                            let g = ui.fonts_mut(|f| f.layout_no_wrap(if chosen_codes.len() == 1 { t("Message (1 fichier) :").to_string() } else { tr!("Message ({} fichiers) :", chosen_codes.len()) }, FontId::proportional(11.5), theme::TEXT));
                             let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 24.0), if can { Sense::click() } else { Sense::hover() });
                             let h = widgets::ease(ctx, resp.id, resp.hovered() && can);
                             let pt = ui.painter();
@@ -4706,8 +4706,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let bw = ((w - 6.0) / 2.0).floor();
                     let ready = (!chosen.is_empty() || self.commit_amend) && !self.commit_msg.trim().is_empty() && self.git_job.is_none();
-                    let n = chosen.len();
-                    let label = if n == 0 { t("Valider").to_string() } else { tr!("Valider {} fichier(s)", n) };
+                    let label = t("Valider").to_string();
                     let b = egui::Button::new(RichText::new(label).size(12.5).strong().color(if ready { Color32::WHITE } else { theme::FAINT })).fill(if ready { theme::ACCENT } else { theme::RAISE }).corner_radius(6.0).truncate();
                     if ui.add_enabled_ui(ready, |ui| ui.add_sized(vec2(bw, 26.0), b)).inner.clicked() {
                         commit = Some(false);
