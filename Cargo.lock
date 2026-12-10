@@ -6480,6 +6480,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "epaint_default_fonts",
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
