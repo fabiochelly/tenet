@@ -248,10 +248,10 @@ pub struct LineChange {
 
 /// Les blocs qui diffèrent entre `base` et `current`, pour les marques de la gouttière.
 /// Les fins de ligne `\r` ne comptent pas.
-pub fn line_changes<L: AsRef<str>>(base: &[L], current: &[L]) -> Vec<LineChange> {
-    let key = |l: &L| l.as_ref().trim_end_matches('\r').to_string();
-    let a: Vec<String> = base.iter().map(key).collect();
-    let b: Vec<String> = current.iter().map(key).collect();
+pub fn line_changes<A: AsRef<str>, B: AsRef<str>>(base: &[A], current: &[B]) -> Vec<LineChange> {
+    // Des tranches des lignes reçues, sans copie : appelé à chaque frappe pour la gouttière.
+    let a: Vec<&str> = base.iter().map(|l| l.as_ref().trim_end_matches('\r')).collect();
+    let b: Vec<&str> = current.iter().map(|l| l.as_ref().trim_end_matches('\r')).collect();
     line_hunks(&a, &b)
         .into_iter()
         .map(|h| {
@@ -268,21 +268,21 @@ pub fn line_changes<L: AsRef<str>>(base: &[L], current: &[L]) -> Vec<LineChange>
         .collect()
 }
 
-pub(crate) fn line_hunks(left_keys: &[String], right_keys: &[String]) -> Vec<imara_diff::Hunk> {
+pub(crate) fn line_hunks<S: AsRef<str>>(left_keys: &[S], right_keys: &[S]) -> Vec<imara_diff::Hunk> {
     let input = InternedInput::new(LineSource(left_keys), LineSource(right_keys));
     let mut diff = Diff::compute(Algorithm::Histogram, &input);
     diff.postprocess_lines(&input);
     diff.hunks().collect()
 }
 
-struct LineSource<'a>(&'a [String]);
+struct LineSource<'a, S>(&'a [S]);
 
-impl<'a> TokenSource for LineSource<'a> {
+impl<'a, S: AsRef<str>> TokenSource for LineSource<'a, S> {
     type Token = &'a str;
-    type Tokenizer = std::iter::Map<std::slice::Iter<'a, String>, fn(&'a String) -> &'a str>;
+    type Tokenizer = std::iter::Map<std::slice::Iter<'a, S>, fn(&'a S) -> &'a str>;
 
     fn tokenize(&self) -> Self::Tokenizer {
-        self.0.iter().map(String::as_str)
+        self.0.iter().map(S::as_ref)
     }
 
     fn estimate_tokens(&self) -> u32 {
