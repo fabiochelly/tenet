@@ -134,26 +134,99 @@ pub enum MemberBar {
     Dotted,
 }
 
+#[derive(Default)]
 struct Completion {
     prefix_chars: usize,
     items: Vec<CompItem>,
     selected: usize,
+    /// Type inféré du receveur (`->`, `::`), affiché sous la liste.
+    receiver: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct CompItem {
-    label: String,
-    insert: String,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompItem {
+    pub label: String,
+    pub insert: String,
     /// Type, signature ou origine (serveur de langage).
-    detail: String,
+    pub detail: String,
     /// Couleur de syntaxe selon le genre LSP (méthode, variable, classe…).
-    highlight: Option<tenet_core::Highlight>,
+    pub highlight: Option<tenet_core::Highlight>,
+    /// Paramètres d'une méthode, affichés atténués après le nom.
+    pub params: String,
+    /// Le curseur recule d'autant après l'insertion (entre les parenthèses).
+    pub back: usize,
+    /// Import à ajouter avec l'insertion.
+    pub import: Option<crate::smart::Import>,
+    pub deprecated: bool,
+    /// Classement : 0 = membre du type même, plus = hérité ou moins sûr.
+    pub depth: u32,
+    /// Usages dans le projet.
+    pub freq: u32,
+    /// Vient de l'analyse du code (pas des mots du fichier ni du serveur).
+    pub smart: bool,
+    /// Modèle de code à déployer à la place du préfixe.
+    pub template: Option<Box<tenet_core::templates::Template>>,
+    /// Postfixe (rang dans `templates::postfixes`) et début de l'expression (caractère).
+    pub postfix: Option<(usize, usize)>,
 }
 
 impl CompItem {
     fn word(w: &str) -> Self {
-        Self { label: w.to_string(), insert: w.to_string(), detail: String::new(), highlight: None }
+        Self { label: w.to_string(), insert: w.to_string(), depth: 5, ..Default::default() }
     }
+}
+
+/// Le dernier résultat de l'analyse : il sert tant que le début du mot ne bouge pas.
+struct SmartCache {
+    anchor: usize,
+    /// Le texte juste avant l'ancre (vérifie qu'elle désigne encore le même endroit).
+    before: String,
+    items: Vec<CompItem>,
+    exclusive: bool,
+    receiver: String,
+}
+
+/// Un modèle déployé : ses champs (rangs dans `doc.tracked`, groupés par champ) et le champ
+/// où l'on est. Tab passe au suivant, Maj-Tab revient, Échap arrête.
+struct Snippet {
+    groups: Vec<Vec<usize>>,
+    end: Option<usize>,
+    current: usize,
+}
+
+/// Les propositions qui gardent un préfixe, classées : casse exacte, type exact, récentes,
+/// fréquentes, courtes.
+fn rank_items(items: &[CompItem], prefix: &str) -> Vec<CompItem> {
+    let bare = prefix.trim_start_matches('$');
+    let lower = bare.to_lowercase();
+    let mut out: Vec<(bool, u32, u32, std::cmp::Reverse<u32>, usize, CompItem)> = items
+        .iter()
+        .filter(|it| {
+            let l = it.label.trim_start_matches('$');
+            lower.is_empty() || l.to_lowercase().starts_with(&lower) || camel_match(l, bare)
+        })
+        .filter(|it| it.insert != prefix)
+        .map(|it| {
+            let l = it.label.trim_start_matches('$');
+            (!l.starts_with(bare), it.depth, crate::smart::recency(&it.label), std::cmp::Reverse(it.freq), l.len(), it.clone())
+        })
+        .collect();
+    out.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)).then_with(|| a.5.label.cmp(&b.5.label)));
+    out.into_iter().map(|x| x.5).take(300).collect()
+}
+
+/// `gV` trouve `getValue` : chaque lettre tapée commence un mot (bosses du chameau, `_`).
+fn camel_match(label: &str, typed: &str) -> bool {
+    if typed.chars().count() < 2 {
+        return false;
+    }
+    let humps: Vec<char> = label
+        .char_indices()
+        .filter(|&(i, c)| i == 0 || c.is_uppercase() || label[..i].ends_with('_'))
+        .map(|(_, c)| c.to_ascii_lowercase())
+        .collect();
+    let mut it = humps.iter();
+    typed.chars().all(|t| it.any(|h| *h == t.to_ascii_lowercase()))
 }
 
 const SCROLLBAR_W: f32 = 20.0;
@@ -303,6 +376,10 @@ pub struct EditorView {
     pub doc_popup: Option<crate::docpop::Popup>,
     /// Complétion à demander au serveur de langage : position, caractère déclencheur.
     pub lsp_wanted: Option<(usize, Option<char>)>,
+    /// Complétion à demander à l'analyse du code (fil à part) : position, Ctrl-Espace.
+    pub smart_wanted: Option<(usize, bool)>,
+    smart_cache: Option<SmartCache>,
+    snippet: Option<Snippet>,
     /// Coin bas-gauche du curseur principal à l'écran (menus contextuels).
     pub caret_screen: Pos2,
     /// Clic sur une marque git de la gouttière : (indice du bloc, position à l'écran).
@@ -356,6 +433,9 @@ impl Default for EditorView {
             param_popup: None,
             doc_popup: None,
             lsp_wanted: None,
+            smart_wanted: None,
+            smart_cache: None,
+            snippet: None,
             caret_screen: Pos2::ZERO,
             git_click: None,
             http_run: None,
@@ -1224,9 +1304,21 @@ impl EditorView {
                     self.reveal_cursor = true;
                     continue;
                 }
+                if self.snippet.is_some() && self.snippet_key(doc, event) {
+                    self.reveal_cursor = true;
+                    continue;
+                }
                 let (reveal, word) = self.handle_event(ui, doc, event);
                 self.reveal_cursor |= reveal;
                 typed |= word;
+                // Guillemet après `[`, parenthèse, virgule, `/` : l'analyse a peut-être quelque
+                // chose à proposer (clés, arguments nommés, chemins).
+                if let Event::Text(t) = event
+                    && matches!(t.as_str(), "'" | "\"" | "(" | "," | "/" | " ")
+                    && doc.sels.len() == 1
+                {
+                    self.smart_wanted = Some((doc.primary().head, false));
+                }
                 // `->`, `::`, `.` : la liste des membres (serveur de langage).
                 if let Event::Text(t) = event
                     && matches!(t.as_str(), ">" | ":" | ".")
@@ -1239,6 +1331,14 @@ impl EditorView {
             }
             if typed {
                 self.update_completion(doc, false);
+            }
+        }
+        // Le modèle se termine quand le curseur quitte ses champs (ou qu'on annule).
+        if let Some(sn) = &self.snippet {
+            let head = doc.primary().head;
+            let inside = sn.groups.iter().flatten().chain(sn.end.iter()).filter_map(|&i| doc.tracked.get(i)).any(|r| r.start <= head && head <= r.end);
+            if !inside || doc.tracked.is_empty() {
+                self.end_snippet(doc);
             }
         }
         doc.reveal_cursors();
@@ -1952,11 +2052,12 @@ impl EditorView {
             const SHOWN: usize = 12;
             let first = c.selected.saturating_sub(SHOWN - 1).min(c.items.len().saturating_sub(SHOWN));
             let visible = &c.items[first..(first + SHOWN).min(c.items.len())];
-            let label_w = visible.iter().map(|s| s.label.chars().count()).max().unwrap_or(10) as f32 * m.char_w;
+            let label_w = visible.iter().map(|s| s.label.chars().count() + s.params.chars().count().min(40)).max().unwrap_or(10) as f32 * m.char_w;
             let detail_font = FontId::proportional((m.font.size - 1.5).max(10.0));
             let detail_w = visible.iter().map(|s| s.detail.chars().count().min(48)).max().unwrap_or(0) as f32 * detail_font.size * 0.55;
             let w = (label_w + if detail_w > 0.0 { detail_w + 30.0 } else { 0.0 } + 28.0).max(160.0).min(ui.ctx().content_rect().width() * 0.6);
-            let r = Rect::from_min_size(pos2(x, y + 2.0), vec2(w, row_h * visible.len() as f32 + 8.0));
+            let footer = if c.receiver.is_empty() { 0.0 } else { row_h * 0.9 };
+            let r = Rect::from_min_size(pos2(x, y + 2.0), vec2(w, row_h * visible.len() as f32 + 8.0 + footer));
             cp.add(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(170) }.as_shape(r, 7.0));
             cp.rect(r, 7.0, theme::SOLID, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
             for (k, item) in visible.iter().enumerate() {
@@ -1970,12 +2071,47 @@ impl EditorView {
                     None if k == c.selected => theme::TEXT,
                     None => theme::CODE_TEXT,
                 };
-                cp.text(pos2(ir.left() + 10.0, ir.center().y), egui::Align2::LEFT_CENTER, &item.label, m.font.clone(), color);
+                let lr = cp.text(pos2(ir.left() + 10.0, ir.center().y), egui::Align2::LEFT_CENTER, &item.label, m.font.clone(), color);
+                if item.deprecated {
+                    cp.hline(lr.x_range(), lr.center().y, Stroke::new(1.0, color));
+                }
+                if !item.params.is_empty() {
+                    let params: String = if item.params.chars().count() > 40 { item.params.chars().take(39).chain(std::iter::once('…')).collect() } else { item.params.clone() };
+                    cp.text(pos2(lr.right(), ir.center().y), egui::Align2::LEFT_CENTER, params, m.font.clone(), theme::FAINT);
+                }
                 if !item.detail.is_empty() {
                     let mut job = egui::text::LayoutJob::simple_singleline(item.detail.clone(), detail_font.clone(), theme::FAINT);
                     job.wrap = egui::text::TextWrapping { max_width: (ir.width() - label_w - 40.0).max(30.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                     let g = cp.layout_job(job);
                     cp.galley(pos2(ir.right() - 8.0 - g.size().x, ir.center().y - g.size().y / 2.0), g, theme::FAINT);
+                }
+            }
+            if footer > 0.0 {
+                let fy = r.bottom() - footer;
+                cp.hline(r.left() + 1.0..=r.right() - 1.0, fy, Stroke::new(1.0, theme::BORDER));
+                let text = tr!("Type : {}", c.receiver);
+                cp.text(pos2(r.left() + 14.0, fy + footer / 2.0), egui::Align2::LEFT_CENTER, text, detail_font.clone(), theme::FAINT);
+            }
+        }
+
+        // Champs du modèle en cours : un cadre autour de chacun, plus marqué pour l'actuel.
+        if let Some(sn) = &self.snippet {
+            let painter = ui.painter_at(text_rect);
+            for (g, group) in sn.groups.iter().enumerate() {
+                for &i in group {
+                    let Some(r) = doc.tracked.get(i) else { continue };
+                    let (l0, c0) = doc.line_col(r.start.min(doc.rope.len_chars()));
+                    let (l1, c1) = doc.line_col(r.end.min(doc.rope.len_chars()));
+                    if l0 != l1 {
+                        continue;
+                    }
+                    let row = doc.line_to_row(l0);
+                    let y = rect.top() + row as f32 * m.line_h - self.scroll.y;
+                    let x0 = text_rect.left() + pad - self.scroll.x + doc.visual_col(l0, c0) as f32 * m.char_w;
+                    let x1 = text_rect.left() + pad - self.scroll.x + doc.visual_col(l1, c1) as f32 * m.char_w;
+                    let fr = Rect::from_min_max(pos2(x0 - 2.0, y + 1.0), pos2(x1.max(x0 + 2.0) + 2.0, y + m.line_h - 1.0));
+                    let color = if g == sn.current { theme::ACCENT } else { theme::mix(theme::SOLID, theme::ACCENT, 0.45) };
+                    painter.rect_stroke(fr, 3.0, Stroke::new(1.0, color), StrokeKind::Outside);
                 }
             }
         }
@@ -2216,19 +2352,42 @@ impl EditorView {
         if forced || meaningful >= 1 || trigger.is_some() {
             self.lsp_wanted = Some((head, trigger));
         }
-        if !forced && meaningful < 2 {
+        if doc.sels.len() == 1 {
+            // Le dernier résultat de l'analyse, s'il vaut encore ici : la liste suit la frappe
+            // sans attendre.
+            let cached = self.smart_cache.as_ref().filter(|cache| {
+                cache.exclusive
+                    && cache.anchor <= head
+                    && head - cache.anchor <= 80
+                    && doc.rope.slice(cache.anchor..head).chars().all(|c| is_word_char(c) || c == '/' || c == '.' || c == '-')
+                    && Self::text_before(doc, cache.anchor) == cache.before
+            });
+            if let Some(cache) = cached {
+                let typed: String = doc.rope.slice(cache.anchor..head).to_string();
+                let items = rank_items(&cache.items, &typed);
+                let receiver = cache.receiver.clone();
+                self.completion = (!items.is_empty()).then(|| Completion { prefix_chars: typed.chars().count(), items, selected: 0, receiver });
+                return;
+            }
+            if trigger.is_some() || forced || meaningful >= 1 {
+                self.smart_wanted = Some((head, forced));
+            }
+        }
+        let postfix = self.postfix_items(doc, start, &prefix);
+        if !forced && meaningful < 2 && postfix.is_empty() {
             self.completion = None;
+            return;
+        }
+        // Membres (après -> :: .) : les mots du fichier n'ont rien à y faire, l'analyse et le
+        // serveur répondront.
+        if trigger.is_some() {
+            self.completion = (!postfix.is_empty()).then(|| Completion { prefix_chars: prefix.chars().count(), items: postfix, ..Default::default() });
             return;
         }
         let words = self.doc_words(doc);
         let lower = prefix.to_lowercase();
         let mut items: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
-        // Membres (après -> :: .) : les mots du fichier n'ont rien à y faire, le serveur répondra.
-        if trigger.is_some() {
-            self.completion = None;
-            return;
-        }
         let push = |w: &String, items: &mut Vec<String>, seen: &mut HashSet<String>| {
             if w != &prefix && seen.insert(w.clone()) {
                 items.push(w.clone());
@@ -2246,12 +2405,90 @@ impl EditorView {
         // Les mots qui commencent avec la même casse d'abord, puis les plus courts.
         items.sort_by_key(|w| (!w.starts_with(&prefix), w.len()));
         items.truncate(10);
-        if items.is_empty() {
-            self.completion = None;
-        } else {
-            let selected = 0;
-            self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: items.iter().map(|w| CompItem::word(w)).collect(), selected });
+        let mut list: Vec<CompItem> = Vec::new();
+        // Une proposition de l'analyse déjà là (classe à importer, argument nommé) reste devant.
+        if let Some(c) = &self.completion
+            && c.prefix_chars <= prefix.chars().count()
+        {
+            list = rank_items(&c.items.iter().filter(|i| i.smart).cloned().collect::<Vec<_>>(), &prefix);
         }
+        for w in &items {
+            if !list.iter().any(|k| &k.label == w) {
+                list.push(CompItem::word(w));
+            }
+        }
+        // Puis les modèles de code dont l'abréviation commence par le préfixe, et les postfixes.
+        if !variable && meaningful >= 1 && postfix.is_empty() {
+            for t in crate::snippets::for_language(doc.language).into_iter().filter(|t| t.abbr.to_lowercase().starts_with(&lower)).take(4) {
+                list.push(CompItem { label: t.abbr.clone(), insert: t.abbr.clone(), detail: t.desc.clone(), highlight: Some(Highlight::Keyword), depth: 6, template: Some(Box::new(t)), ..Default::default() });
+            }
+        }
+        list.extend(postfix);
+        self.completion = (!list.is_empty()).then(|| Completion { prefix_chars: prefix.chars().count(), items: list, ..Default::default() });
+    }
+
+    /// Les 40 caractères avant une position (clé du cache).
+    fn text_before(doc: &Document, at: usize) -> String {
+        let at = at.min(doc.rope.len_chars());
+        doc.rope.slice(at.saturating_sub(40)..at).to_string()
+    }
+
+    /// Les postfixes proposés après `expr.` (préfixe tapé après le point).
+    fn postfix_items(&self, doc: &Document, start: usize, prefix: &str) -> Vec<CompItem> {
+        let list = tenet_core::templates::postfixes(doc.language);
+        if list.is_empty() || start == 0 || doc.rope.char(start - 1) != '.' || doc.sels.len() > 1 {
+            return Vec::new();
+        }
+        // En PHP, `.` concatène : il faut au moins une lettre de la clé.
+        if doc.language == tenet_core::Language::Php && prefix.is_empty() || prefix.starts_with('$') {
+            return Vec::new();
+        }
+        let line_start = doc.line_start(doc.line_of(start));
+        let line: String = doc.rope.slice(line_start..start - 1).to_string();
+        let Some(b) = tenet_core::templates::expr_start(&line, doc.language) else { return Vec::new() };
+        let from = line_start + line[..b].chars().count();
+        if from >= start - 1 {
+            return Vec::new();
+        }
+        let lower = prefix.to_lowercase();
+        list.iter()
+            .enumerate()
+            .filter(|(_, p)| p.key.starts_with(&lower))
+            .map(|(i, p)| CompItem { label: format!(".{}", p.key), insert: p.key.to_string(), detail: p.desc.to_string(), highlight: Some(Highlight::Keyword), depth: 7, postfix: Some((i, from)), ..Default::default() })
+            .collect()
+    }
+
+    /// Réponse de l'analyse du code (fil à part).
+    pub fn smart_completion(&mut self, doc: &Document, reply: crate::smart::Reply) {
+        if doc.version() != reply.version || doc.primary().head != reply.head || doc.sels.len() > 1 || !doc.primary().is_empty() {
+            return;
+        }
+        if reply.anchor == usize::MAX || reply.anchor > reply.head {
+            self.smart_cache = None;
+            return;
+        }
+        let typed: String = doc.rope.slice(reply.anchor..reply.head).to_string();
+        let ranked = rank_items(&reply.items, &typed);
+        let receiver = tenet_core::phptypes::short_type(&reply.receiver);
+        self.smart_cache = Some(SmartCache { anchor: reply.anchor, before: Self::text_before(doc, reply.anchor), items: reply.items, exclusive: reply.exclusive, receiver: receiver.clone() });
+        let prefix_chars = typed.chars().count();
+        let mut out = ranked;
+        if let Some(c) = &self.completion
+            && c.prefix_chars == prefix_chars
+        {
+            // Le reste de la liste (serveur de langage, mots, modèles) suit, sans doublons ;
+            // seulement ce que le serveur propose quand le contexte décide (membres, clés).
+            for w in &c.items {
+                let keep = !reply.exclusive || w.highlight.is_some() && !w.smart && w.template.is_none() && w.postfix.is_none() || w.postfix.is_some();
+                if keep && !out.iter().any(|o| o.label.trim_start_matches('$') == w.label.trim_start_matches('$') || o.insert == w.insert) {
+                    out.push(w.clone());
+                }
+            }
+        }
+        if out.is_empty() {
+            return;
+        }
+        self.completion = Some(Completion { prefix_chars, items: out, selected: 0, receiver });
     }
 
     /// Réponse du serveur de langage : ses propositions d'abord, puis les mots déjà listés.
@@ -2286,13 +2523,22 @@ impl EditorView {
                     21 => Some(H::Constant),
                     _ => None,
                 };
-                CompItem { label: it.label, insert: it.insert, detail: it.detail.lines().next().unwrap_or("").to_string(), highlight }
+                CompItem { label: it.label, insert: it.insert, detail: it.detail.lines().next().unwrap_or("").to_string(), highlight, depth: 4, ..Default::default() }
             })
             .collect();
         // Les plus courts d'abord à préfixe égal, comme les mots.
         out.sort_by_key(|it| (!it.label.trim_start_matches('$').starts_with(prefix.trim_start_matches('$')), it.label.len()));
         out.truncate(60);
         if let Some(c) = &self.completion {
+            // L'analyse du code a répondu : ses propositions restent devant (le serveur ne
+            // complète que ce qu'elle n'a pas trouvé).
+            let smart: Vec<CompItem> = c.items.iter().filter(|i| i.smart).cloned().collect();
+            if !smart.is_empty() && c.prefix_chars == prefix.chars().count() {
+                out.retain(|o| !smart.iter().any(|s| s.label.trim_start_matches('$') == o.label.trim_start_matches('$')));
+                let mut merged = smart;
+                merged.extend(out);
+                out = merged;
+            }
             for w in &c.items {
                 if !out.iter().any(|o| o.insert == w.insert) {
                     out.push(w.clone());
@@ -2302,7 +2548,8 @@ impl EditorView {
         if out.is_empty() {
             return;
         }
-        self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: out, selected: 0 });
+        let receiver = self.completion.as_ref().map(|c| c.receiver.clone()).unwrap_or_default();
+        self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: out, selected: 0, receiver });
     }
 
     /// La liste de complétion est-elle ouverte ?
@@ -2379,16 +2626,168 @@ impl EditorView {
             Key::ArrowDown if modifiers.is_none() => c.selected = (c.selected + 1) % c.items.len(),
             Key::ArrowUp if modifiers.is_none() => c.selected = (c.selected + c.items.len() - 1) % c.items.len(),
             Key::Enter | Key::Tab if modifiers.is_none() => {
-                let item = c.items[c.selected].insert.clone();
+                let item = c.items[c.selected].clone();
                 let n = c.prefix_chars;
-                let edits: Vec<(Range<usize>, String)> = doc.sels.iter().filter(|s| s.is_empty() && s.head >= n).map(|s| (s.head - n..s.head, item.clone())).collect();
-                doc.seal_history();
-                doc.apply(edits, Kind::Other);
                 self.completion = None;
+                self.smart_cache = None;
+                self.accept(doc, item, n);
             }
             Key::Escape => self.completion = None,
             _ => return false,
         }
+        true
+    }
+
+    /// Insère une proposition : texte, import, modèle (ses champs ensuite parcourus avec Tab).
+    fn accept(&mut self, doc: &mut Document, item: CompItem, n: usize) {
+        crate::smart::used(&item.label);
+        let head = doc.primary().head;
+        // Modèle ou postfixe : un seul curseur.
+        let expansion = if let Some((i, from)) = item.postfix {
+            let p = &tenet_core::templates::postfixes(doc.language)[i];
+            let expr: String = doc.rope.slice(from..head.saturating_sub(n + 1).max(from)).to_string();
+            let indent = Self::indent_of(doc, from);
+            let unit = tenet_core::generate::indent_unit(&doc.rope.to_string());
+            Some((from, tenet_core::templates::expand_postfix(p, doc.language, &expr, &indent, &unit)))
+        } else if let Some(t) = &item.template {
+            let indent = Self::indent_of(doc, head);
+            let unit = tenet_core::generate::indent_unit(&doc.rope.to_string());
+            Some((head - n, tenet_core::templates::expand_template(t, &indent, &unit, None)))
+        } else {
+            None
+        };
+        if let Some((from, exp)) = expansion {
+            self.insert_expansion(doc, from..head, exp);
+            return;
+        }
+        let mut edits: Vec<(Range<usize>, String)> = doc.sels.iter().filter(|s| s.is_empty() && s.head >= n).map(|s| (s.head - n..s.head, item.insert.clone())).collect();
+        if let Some(imp) = &item.import
+            && let Some(e) = crate::smart::import_edit(doc.language, &doc.rope.to_string(), imp)
+            && !edits.iter().any(|(r, _)| r.start < e.0.end.max(e.0.start + 1) && e.0.start < r.end.max(r.start + 1))
+        {
+            edits.push(e);
+        }
+        doc.seal_history();
+        doc.apply(edits, Kind::Other);
+        if item.back > 0 {
+            for s in &mut doc.sels {
+                s.head = s.head.saturating_sub(item.back);
+                s.anchor = s.head;
+            }
+        }
+        doc.seal_history();
+    }
+
+    /// L'indentation de la ligne qui contient `pos`.
+    fn indent_of(doc: &Document, pos: usize) -> String {
+        doc.line_text(doc.line_of(pos)).chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+    }
+
+    /// Remplace `range` par un modèle déployé et sélectionne son premier champ.
+    pub fn insert_expansion(&mut self, doc: &mut Document, range: Range<usize>, exp: tenet_core::templates::Expansion) {
+        self.end_snippet(doc);
+        let from = range.start;
+        doc.seal_history();
+        doc.apply(vec![(range, exp.text.clone())], Kind::Other);
+        doc.seal_history();
+        let mut groups = Vec::new();
+        let mut tracked = Vec::new();
+        for f in &exp.fields {
+            let mut g = Vec::new();
+            for r in f {
+                g.push(tracked.len());
+                tracked.push(from + r.start..from + r.end);
+            }
+            groups.push(g);
+        }
+        let end = exp.end.map(|e| {
+            tracked.push(from + e..from + e);
+            tracked.len() - 1
+        });
+        if groups.is_empty() {
+            let at = exp.end.map_or(from + exp.text.chars().count(), |e| from + e);
+            doc.set_cursor(at, false);
+            return;
+        }
+        doc.tracked = tracked;
+        self.snippet = Some(Snippet { groups, end, current: 0 });
+        self.select_field(doc);
+    }
+
+    /// Sélectionne le champ en cours (tous ses exemplaires : un curseur chacun).
+    fn select_field(&mut self, doc: &mut Document) {
+        let Some(sn) = &self.snippet else { return };
+        let sels: Vec<Selection> = sn.groups[sn.current].iter().filter_map(|&i| doc.tracked.get(i)).map(|r| Selection::new(r.start, r.end)).collect();
+        if !sels.is_empty() {
+            doc.sels = sels;
+            doc.primary = 0;
+            doc.seal_history();
+        }
+    }
+
+    fn end_snippet(&mut self, doc: &mut Document) {
+        self.snippet = None;
+        doc.tracked.clear();
+    }
+
+    /// Touches pendant un modèle : Tab, Entrée (champ suivant), Maj-Tab, Échap.
+    fn snippet_key(&mut self, doc: &mut Document, event: &Event) -> bool {
+        let Event::Key { key, pressed: true, modifiers, .. } = event else { return false };
+        let Some(sn) = &mut self.snippet else { return false };
+        let forward = match key {
+            Key::Tab | Key::Enter if modifiers.is_none() => true,
+            Key::Tab if modifiers.shift_only() => false,
+            Key::Escape => {
+                let head = doc.primary().head;
+                self.end_snippet(doc);
+                doc.set_cursor(head, false);
+                return true;
+            }
+            _ => return false,
+        };
+        if forward {
+            if sn.current + 1 < sn.groups.len() {
+                sn.current += 1;
+            } else {
+                // Après le dernier champ : la place finale, et c'est fini.
+                let last = sn.groups.last().and_then(|g| g.last()).copied();
+                let at = sn.end.or(last).and_then(|i| doc.tracked.get(i)).map(|r| r.end);
+                self.end_snippet(doc);
+                if let Some(at) = at {
+                    doc.set_cursor(at, false);
+                }
+                return true;
+            }
+        } else if sn.current > 0 {
+            sn.current -= 1;
+        }
+        self.select_field(doc);
+        true
+    }
+
+    /// Tab après l'abréviation d'un modèle : il se déploie.
+    fn expand_template_at_cursor(&mut self, doc: &mut Document) -> bool {
+        if doc.sels.len() != 1 || !doc.primary().is_empty() {
+            return false;
+        }
+        let head = doc.primary().head;
+        let line_start = doc.line_start(doc.line_of(head));
+        let mut start = head;
+        while start > line_start && {
+            let c = doc.rope.char(start - 1);
+            c.is_alphanumeric() || c == '_'
+        } {
+            start -= 1;
+        }
+        if start == head || start > line_start && matches!(doc.rope.char(start - 1), '$' | '>' | ':' | '.') {
+            return false;
+        }
+        let word: String = doc.rope.slice(start..head).to_string();
+        let Some(t) = crate::snippets::for_language(doc.language).into_iter().find(|t| t.abbr == word) else { return false };
+        let indent = Self::indent_of(doc, head);
+        let unit = tenet_core::generate::indent_unit(&doc.rope.to_string());
+        let exp = tenet_core::templates::expand_template(&t, &indent, &unit, None);
+        self.insert_expansion(doc, start..head, exp);
         true
     }
 
@@ -2472,6 +2871,7 @@ impl EditorView {
             Key::Enter => doc.type_text("\n"),
             Key::Backspace => doc.backspace(ctrl),
             Key::Delete => doc.delete(ctrl),
+            Key::Tab if !shift && self.expand_template_at_cursor(doc) => {}
             Key::Tab => doc.indent(shift),
             Key::Z if ctrl && shift => {
                 doc.redo();

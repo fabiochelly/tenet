@@ -1756,6 +1756,69 @@ pub fn complete_with(src: &str, pos: usize, project: &dyn Classes, base: Option<
     Some(Completion { receiver: ty, items, start })
 }
 
+/// Les paramètres de l'appel dont la parenthèse ouvrante est à l'octet `open` (arguments
+/// nommés de PHP 8) : fonction, méthode (`$x->f(`, `X::f(`, `parent::f(`) ou `new X(`.
+/// `current` : les types du fichier déjà extraits (ceux de l'index suffisent : les signatures
+/// changent rarement pendant la saisie d'un appel) ; sinon, extraits ici.
+pub fn call_params(src: &str, open: usize, project: &dyn Classes, base: Option<&Tree>, current: Option<&FileTypes>) -> Option<Vec<Param>> {
+    let b = src.as_bytes();
+    if open >= b.len() || b[open] != b'(' {
+        return None;
+    }
+    let mut end = open;
+    while end > 0 && b[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (ident_byte(b[start - 1]) || b[start - 1] == b'\\') {
+        start -= 1;
+    }
+    let name = src.get(start..end)?.to_string();
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let owned;
+    let tree = match base {
+        Some(t) => t,
+        None => {
+            owned = parse(src)?;
+            &owned
+        }
+    };
+    let extracted;
+    let current = match current {
+        Some(c) => c,
+        None => {
+            extracted = extract(tree.root_node(), b);
+            &extracted
+        }
+    };
+    let infer = Infer::new(Db::new(current, project), b, tree.root_node());
+    let method_of = |class: &str, method: &str| -> Option<Vec<Param>> {
+        class_types(class).iter().find_map(|c| infer.db.members(c).into_iter().find(|f| f.member.kind == MemberKind::Method && f.member.name.eq_ignore_ascii_case(method)).map(|f| f.member.params.clone()))
+    };
+    let mut k = start;
+    while k > 0 && b[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    // `new X(`
+    if k >= 3 && &b[k - 3..k] == b"new" && (k == 3 || !ident_byte(b[k - 4])) {
+        let class = infer.class_ref(&name, start);
+        return method_of(&class, "__construct");
+    }
+    let op = if k >= 3 && &b[k - 3..k] == b"?->" { 3 } else if k >= 2 && (&b[k - 2..k] == b"->" || &b[k - 2..k] == b"::") { 2 } else { 0 };
+    if op == 0 {
+        return infer.db.function(&infer.resolve(&name)).or_else(|| infer.db.function(&name)).map(|f| f.params.clone());
+    }
+    let (recv_start, recv) = receiver_before(src, k - op)?;
+    let ty = if &b[k - 2..k] == b"::" && !recv.starts_with('$') && !recv.contains('(') && !recv.contains("->") {
+        infer.class_ref(&recv, recv_start)
+    } else {
+        expr_type(&infer, &recv, recv_start)?
+    };
+    method_of(&ty, &name)
+}
+
 /// Le type d'une expression écrite (le receveur), analysée à part, au point `at` du fichier.
 fn expr_type(infer: &Infer, expr: &str, at: usize) -> Option<String> {
     let mini = format!("<?php {expr};");
@@ -1932,5 +1995,18 @@ class tpl { public function assign(string $k, $v) {} public function render(): s
         let uses = vec![Use { alias: "C".into(), fqn: "App\\Util\\Clock".into(), kind: UseKind::Class }];
         assert_eq!(resolve_type("?C|Foo[]|array{a: Bar}", "App", &uses), "?App\\Util\\Clock|App\\Foo[]|array{a: Bar}");
         assert_eq!(short_type("App\\Util\\Clock|null"), "Clock|null");
+    }
+
+    #[test]
+    fn named_argument_targets() {
+        let src = "<?php\nclass mailer { public function __construct(string $to, bool $html = false) {} public function send(string $subject, array $files = []) {} public static function make(int $n = 1) {} }\nfunction notify(string $who, int $level = 0) {}\n$m = new mailer(to: 'a');\n$m->send(x);\nmailer::make(x);\nnotify(x);\n";
+        let names = |needle: &str| {
+            let open = src.find(needle).unwrap() + needle.len() - 1;
+            call_params(src, open, &NoClasses, None, None).map(|v| v.into_iter().map(|p| format!("{}={}", p.name, p.default)).collect::<Vec<_>>().join(",")).unwrap_or_default()
+        };
+        assert_eq!(names("new mailer("), "to=,html=false");
+        assert_eq!(names("$m->send("), "subject=,files=[]");
+        assert_eq!(names("mailer::make("), "n=1");
+        assert_eq!(names("\nnotify("), "who=,level=0");
     }
 }
