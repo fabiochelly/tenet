@@ -366,6 +366,9 @@ pub struct EditorView {
     fold_marks: (u64, HashMap<usize, bool>),
     /// Lignes visibles où commence un `return` : (version, première, dernière ligne, lignes).
     return_marks: (u64, usize, usize, HashSet<usize>),
+    /// Bloc du curseur (guide mis en évidence) : (version, ligne, résultat), recalculé quand l'un
+    /// des deux change.
+    block: (u64, usize, Option<(usize, usize, usize)>),
     /// Déclarations (classes, fonctions, méthodes) : ligne → (nom, colonne du nom).
     decls: (u64, HashMap<usize, (String, usize)>),
     /// Clic sur un compteur d'usages : la position du nom, pour rechercher ses usages.
@@ -499,6 +502,7 @@ impl Default for EditorView {
             separators: (u64::MAX, HashSet::new()),
             fold_marks: (u64::MAX, HashMap::new()),
             return_marks: (u64::MAX, 0, 0, HashSet::new()),
+            block: (u64::MAX, 0, None),
             decls: (u64::MAX, HashMap::new()),
             usages_click: None,
             inherit_click: None,
@@ -1586,7 +1590,13 @@ impl EditorView {
                 let open_line = doc.line_of(a);
                 indent_of(&doc.line_text(open_line)).map(|v| (v / tab, open_line, doc.line_of(b)))
             }
-            _ => active_block(doc, doc.line_of(doc.primary().head)),
+            _ => {
+                let line = doc.line_of(doc.primary().head);
+                if (self.block.0, self.block.1) != (doc.version(), line) {
+                    self.block = (doc.version(), line, active_block(doc, line));
+                }
+                self.block.2
+            }
         };
         crate::prof::mark(&mut sp, "bloc du curseur");
         let ghost = self.ghost_parts(doc);
@@ -3115,6 +3125,42 @@ fn indent_of(text: &str) -> Option<usize> {
 fn active_block(doc: &Document, line: usize) -> Option<(usize, usize, usize)> {
     let tab = tenet_core::document::TAB;
     const SCAN: usize = 3000;
+    let n = doc.len_lines();
+    if line >= n {
+        return None;
+    }
+    // Les lignes se lisent à la suite dans la corde (sans rechercher chacune) : au niveau 0,
+    // aucune ligne moins indentée n'existe et les 3000 lignes d'avant étaient parcourues à
+    // chaque image.
+    let mut fwd = doc.rope.lines_at(line);
+    let here = (line..(line + 50).min(n)).find_map(|_| fwd.next().and_then(slice_indent))?;
+    let mut back = doc.rope.lines_at(line);
+    let (start, open) = (line.saturating_sub(SCAN)..line).rev().map_while(|l| back.prev().map(|s| (l, slice_indent(s)))).find_map(|(l, v)| v.filter(|&v| v < here).map(|v| (l, v)))?;
+    let level = open / tab;
+    let mut fwd = doc.rope.lines_at(line + 1);
+    let end = (line + 1..(line + SCAN).min(n)).find(|_| fwd.next().and_then(slice_indent).is_some_and(|v| v <= open)).unwrap_or(n);
+    Some((level, start, end))
+}
+
+/// [`indent_of`] d'une ligne de la corde, sans la copier.
+fn slice_indent(line: tenet_core::RopeSlice) -> Option<usize> {
+    let mut v = 0;
+    for c in line.chars() {
+        match c {
+            ' ' => v += 1,
+            '\t' => v += tenet_core::document::TAB - v % tenet_core::document::TAB,
+            '\n' | '\r' => return None,
+            _ => return Some(v),
+        }
+    }
+    None
+}
+
+/// L'ancienne version, ligne par ligne (référence des tests).
+#[cfg(test)]
+fn active_block_slow(doc: &Document, line: usize) -> Option<(usize, usize, usize)> {
+    let tab = tenet_core::document::TAB;
+    const SCAN: usize = 3000;
     let indent = |l: usize| indent_of(&doc.line_text(l));
     let here = (line..(line + 50).min(doc.len_lines())).find_map(indent)?;
     let start = (line.saturating_sub(SCAN)..line).rev().find(|&l| indent(l).is_some_and(|v| v < here))?;
@@ -3122,6 +3168,25 @@ fn active_block(doc: &Document, line: usize) -> Option<(usize, usize, usize)> {
     let level = open / tab;
     let end = (line + 1..(line + SCAN).min(doc.len_lines())).find(|&l| indent(l).is_some_and(|v| v <= open)).unwrap_or(doc.len_lines());
     Some((level, start, end))
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    #[test]
+    fn active_block_same_as_line_by_line() {
+        let text = "<?php\nclass A {\n    function f() {\n        if (x) {\n\t\t\ty();\n\n        }\n    }\n\n    function g() { }\n}\n\nf();\n   \n";
+        let doc = Document::new(text, tenet_core::Language::Php);
+        for line in 0..doc.len_lines() + 2 {
+            assert_eq!(active_block(&doc, line), active_block_slow(&doc, line), "ligne {line}");
+        }
+        let big: String = (0..5000).map(|i| if i % 7 == 0 { "x\n".to_string() } else { format!("{}y\n", " ".repeat(i % 13)) }).collect();
+        let doc = Document::new(&big, tenet_core::Language::Php);
+        for line in (0..doc.len_lines()).step_by(97) {
+            assert_eq!(active_block(&doc, line), active_block_slow(&doc, line), "ligne {line}");
+        }
+    }
 }
 
 #[cfg(test)]
