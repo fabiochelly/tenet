@@ -5380,13 +5380,12 @@ impl App {
                         // lueur ; au survol, la même, courte et pâle.
                         // Un mini trait aux bouts arrondis, centré sous le nom, sur une lueur douce.
                         let a = if active { 1.0 } else { 0.35 * h };
-                        let half = if active { 8.0 } else { 5.0 };
+                        // Un trait court qui s'estompe à gauche et à droite.
+                        let half = if active { 16.0 } else { 9.0 };
                         let (lx, y) = (x + name_w / 2.0, (name_bottom + 4.0).min(r.max.y - 4.0));
-                        let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 3.0));
-                        if active {
-                            pt.rect_filled(bar_r.expand2(vec2(3.0, 2.0)), 4.0, theme::ACCENT.gamma_multiply(0.14));
-                        }
-                        pt.rect_filled(bar_r, 1.5, theme::ACCENT_TEXT.gamma_multiply(a));
+                        let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 2.0));
+                        let c = theme::ACCENT_TEXT.gamma_multiply(a);
+                        widgets::gradient_bar(pt, bar_r, &[Color32::TRANSPARENT, c, c, Color32::TRANSPARENT]);
                     }
                     // Croix (au survol ou onglet actif), sinon le point des modifications.
                     let xr = Rect::from_center_size(pos2(r.max.x - 16.0, cy), vec2(18.0, 18.0));
@@ -8646,6 +8645,10 @@ struct GlassLook {
     foot: Option<Color32>,
     /// Arêtes, fil de lumière en haut et ombre portée (faux : verre seulement suggéré).
     edges: bool,
+    /// Fil de lumière en haut (en plus de l'arête).
+    spec: bool,
+    /// Bord bas éclairé (opacité, 0 : aucun).
+    base: u8,
 }
 
 impl GlassLook {
@@ -8654,17 +8657,17 @@ impl GlassLook {
         match style {
             // Verre teinté d'accent, sombre, reflet en biais.
             // Verre à peine suggéré : un voile, et la lumière rose au pied, sans arête.
-            TabStyle::Glass => GlassLook { top: Color32::from_white_alpha(6), bottom: Color32::from_white_alpha(2), rim: 0, rim_dark: 0, sheen: 0, chroma: false, frost: false, foot: Some(pink), edges: false },
+            TabStyle::Glass => GlassLook { top: Color32::from_white_alpha(6), bottom: Color32::from_white_alpha(2), rim: 0, rim_dark: 0, sheen: 0, chroma: false, frost: false, foot: Some(pink), edges: false, spec: true, base: 0 },
             // Verre fumé neutre.
-            TabStyle::GlassSmoke => GlassLook { top: Color32::from_black_alpha(70), bottom: Color32::from_black_alpha(120), rim: 40, rim_dark: 90, sheen: 0, chroma: false, frost: false, foot: None, edges: true },
+            TabStyle::GlassSmoke => GlassLook { top: Color32::from_black_alpha(70), bottom: Color32::from_black_alpha(120), rim: 24, rim_dark: 0, sheen: 0, chroma: false, frost: false, foot: None, edges: true, spec: false, base: 44 },
             // Verre dépoli : voile laiteux, grain.
-            TabStyle::GlassFrost => GlassLook { top: Color32::from_white_alpha(20), bottom: Color32::from_white_alpha(8), rim: 36, rim_dark: 40, sheen: 0, chroma: false, frost: true, foot: None, edges: true },
+            TabStyle::GlassFrost => GlassLook { top: Color32::from_white_alpha(20), bottom: Color32::from_white_alpha(8), rim: 36, rim_dark: 40, sheen: 0, chroma: false, frost: true, foot: None, edges: true, spec: true, base: 0 },
             // Cristal : presque transparent, bords irisés, reflet vif.
-            TabStyle::GlassCrystal => GlassLook { top: Color32::from_white_alpha(7), bottom: Color32::from_white_alpha(2), rim: 60, rim_dark: 50, sheen: 0, chroma: true, frost: false, foot: Some(pink), edges: true },
+            TabStyle::GlassCrystal => GlassLook { top: Color32::from_white_alpha(7), bottom: Color32::from_white_alpha(2), rim: 60, rim_dark: 50, sheen: 0, chroma: true, frost: false, foot: Some(pink), edges: true, spec: true, base: 0 },
             // Glace : teinte cyan froide.
-            TabStyle::GlassIce => GlassLook { top: theme::NEON.gamma_multiply(0.16), bottom: theme::NEON.gamma_multiply(0.04), rim: 56, rim_dark: 60, sheen: 0, chroma: false, frost: false, foot: Some(theme::NEON), edges: true },
+            TabStyle::GlassIce => GlassLook { top: theme::NEON.gamma_multiply(0.16), bottom: theme::NEON.gamma_multiply(0.04), rim: 56, rim_dark: 60, sheen: 0, chroma: false, frost: false, foot: Some(theme::NEON), edges: true, spec: true, base: 0 },
             // Obsidienne : verre noir, lumière d'arête.
-            _ => GlassLook { top: Color32::from_black_alpha(150), bottom: Color32::from_black_alpha(200), rim: 70, rim_dark: 100, sheen: 0, chroma: false, frost: false, foot: Some(theme::ACCENT_TEXT), edges: true },
+            _ => GlassLook { top: Color32::from_black_alpha(150), bottom: Color32::from_black_alpha(200), rim: 70, rim_dark: 100, sheen: 0, chroma: false, frost: false, foot: Some(theme::ACCENT_TEXT), edges: true, spec: true, base: 0 },
         }
     }
 }
@@ -8715,12 +8718,22 @@ fn paint_glass(pt: &egui::Painter, r: Rect, a: f32, active: bool, g: &GlassLook)
     // Reflet spéculaire : un fil de lumière en haut, effacé aux bouts.
     let spec = Rect::from_min_max(pos2(r.min.x + 12.0, r.min.y + 0.5), pos2(r.max.x - 12.0, r.min.y + 1.0));
     let sa = (g.rim as f32 * 1.3 * a).min(255.0) as u8;
-    widgets::gradient_bar(pt, spec, &[Color32::TRANSPARENT, Color32::from_white_alpha(sa), Color32::from_white_alpha(sa), Color32::TRANSPARENT]);
+    if g.spec {
+        widgets::gradient_bar(pt, spec, &[Color32::TRANSPARENT, Color32::from_white_alpha(sa), Color32::from_white_alpha(sa), Color32::TRANSPARENT]);
+    }
     }
     if active && let Some(c) = g.foot {
-        let foot = Rect::from_min_max(pos2(r.min.x + 12.0, r.max.y - 1.5), pos2(r.max.x - 12.0, r.max.y - 0.5));
-        widgets::gradient_bar(pt, foot, &[Color32::TRANSPARENT, c.gamma_multiply(0.85), c.gamma_multiply(0.85), Color32::TRANSPARENT]);
-        widgets::gradient_vbar(pt, Rect::from_min_max(pos2(r.min.x + 10.0, r.max.y - 8.0), pos2(r.max.x - 10.0, r.max.y - 1.5)), Color32::TRANSPARENT, c.gamma_multiply(0.12));
+        // D'un bord à l'autre du bouton, fondue seulement dans les coins arrondis.
+        let foot = Rect::from_min_max(pos2(r.min.x + 3.0, r.max.y - 1.5), pos2(r.max.x - 3.0, r.max.y - 0.5));
+        let fc = c.gamma_multiply(0.85);
+        widgets::gradient_bar(pt, foot, &[Color32::TRANSPARENT, fc, fc, fc, fc, fc, fc, Color32::TRANSPARENT]);
+        widgets::glow_up(pt, Rect::from_min_max(pos2(r.min.x + 2.0, r.max.y - 8.0), pos2(r.max.x - 2.0, r.max.y - 1.5)), c.gamma_multiply(0.12));
+    }
+    if g.base > 0 {
+        // Le bord bas du verre, à peine éclairé, effacé aux bouts.
+        let edge = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 1.0), pos2(r.max.x - 6.0, r.max.y));
+        let w = Color32::from_white_alpha((g.base as f32 * a) as u8);
+        widgets::gradient_bar(pt, edge, &[Color32::TRANSPARENT, w, w, Color32::TRANSPARENT]);
     }
 }
 
@@ -8737,11 +8750,14 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
         }
         TabStyle::Neon => {
             // Lueur néon bleue qui monte du bas, trait néon effacé aux bouts (comme ember).
-            let a = if active { 1.0 } else { 0.4 * h };
+            // Rien au survol : seulement sous l'actif.
+            let a = if active { 1.0 } else { 0.0 };
             if a > 0.0 {
-                widgets::glow_up(pt, r.with_min_y(r.min.y + 4.0).with_max_y(bar.bottom()), theme::NEON.gamma_multiply(0.24 * a));
-                let line = Rect::from_min_max(pos2(r.min.x + 4.0, bar.bottom() - 1.5), pos2(r.max.x - 4.0, bar.bottom()));
-                widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::NEON.gamma_multiply(a), theme::mix(theme::NEON, theme::ACCENT_TEXT, 0.5).gamma_multiply(a), Color32::TRANSPARENT]);
+                // Centrée sur l'onglet, symétrique, discrète.
+                let (cx, half) = (r.center().x, r.width() * 0.32);
+                widgets::glow_up(pt, Rect::from_min_max(pos2(cx - half, bar.bottom() - 9.0), pos2(cx + half, bar.bottom())), theme::NEON.gamma_multiply(0.03 * a));
+                let line = Rect::from_min_max(pos2(cx - r.width() * 0.42, bar.bottom() - 1.5), pos2(cx + r.width() * 0.42, bar.bottom()));
+                widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::mix(theme::NEON, theme::ACCENT_TEXT, 0.5).gamma_multiply(a), theme::NEON.gamma_multiply(a), theme::mix(theme::NEON, theme::ACCENT_TEXT, 0.5).gamma_multiply(a), Color32::TRANSPARENT]);
             }
         }
         TabStyle::Chrome => {
@@ -8860,22 +8876,46 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
             }
         }
         TabStyle::Inset => {
-            // Un onglet enfoncé : creux plus sombre, ombre intérieure en haut, lumière au bas.
+            // Un creux : fond plus sombre en haut, ombre intérieure qui suit les coins, grain fin,
+            // reflet doux qui remonte du fond, et un liseré de lumière sous le bord, arrondi.
             if active {
-                pt.rect(r, 7.0, theme::mix(theme::BG, Color32::BLACK, 0.35), Stroke::new(1.0, Color32::from_black_alpha(90)), egui::StrokeKind::Inside);
-                widgets::gradient_vbar(pt, Rect::from_min_max(pos2(r.min.x + 4.0, r.min.y + 1.0), pos2(r.max.x - 4.0, r.min.y + 7.0)), Color32::from_black_alpha(80), Color32::TRANSPARENT);
-                pt.hline((r.min.x + 7.0)..=(r.max.x - 7.0), r.max.y + 0.5, Stroke::new(1.0, Color32::from_white_alpha(16)));
+                let rad = 7.0;
+                widgets::rounded_vgradient(pt, r, rad, theme::mix(theme::BG, Color32::BLACK, 0.5), theme::mix(theme::BG, Color32::BLACK, 0.22));
+                let inner = pt.with_clip_rect(r.shrink(1.5).intersect(pt.clip_rect()));
+                let mut seed: u32 = 0x2545_f491;
+                for _ in 0..((r.width() * r.height()) / 26.0) as usize {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let (fx, fy) = ((seed & 0xffff) as f32 / 65535.0, (seed >> 16) as f32 / 65535.0);
+                    let c = if seed & 1 == 0 { Color32::from_white_alpha(5) } else { Color32::from_black_alpha(40) };
+                    inner.circle_filled(pos2(r.min.x + fx * r.width(), r.min.y + fy * r.height()), 0.5, c);
+                }
+                widgets::glow_up(&inner, Rect::from_min_max(pos2(r.min.x + 6.0, r.center().y), pos2(r.max.x - 6.0, r.max.y)), Color32::from_white_alpha(7));
+                // Ombre intérieure : sombre en haut, nulle en bas.
+                widgets::gradient_ring(pt, r, rad, 1.5, |p, b| {
+                    let t = ((p.y - b.min.y) / b.height()).clamp(0.0, 1.0);
+                    Color32::from_black_alpha((150.0 * (1.0 - t)) as u8)
+                });
+                // Liseré extérieur : lumière en bas seulement, qui suit l'arrondi.
+                widgets::gradient_ring(pt, r.expand(1.0), rad + 1.0, 1.0, |p, b| {
+                    let t = ((p.y - b.min.y) / b.height()).clamp(0.0, 1.0);
+                    Color32::from_white_alpha((22.0 * ((t - 0.5) * 2.0).max(0.0)) as u8)
+                });
             } else if h > 0.0 {
                 pt.rect_filled(r, 7.0, Color32::from_black_alpha((50.0 * h) as u8));
             }
         }
         TabStyle::Ember => {
             // Une braise : lueur chaude qui monte du bas, trait orange effacé aux bouts.
-            let a = if active { 1.0 } else { 0.4 * h };
+            // Rien au survol : seulement sous l'actif.
+            let a = if active { 1.0 } else { 0.0 };
             if a > 0.0 {
-                widgets::glow_up(pt, r.with_min_y(r.min.y + 4.0).with_max_y(bar.bottom()), theme::ORANGE.gamma_multiply(0.24 * a));
-                let line = Rect::from_min_max(pos2(r.min.x + 4.0, bar.bottom() - 1.5), pos2(r.max.x - 4.0, bar.bottom()));
-                widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::ORANGE.gamma_multiply(a), theme::mix(theme::ORANGE, Color32::from_rgb(0xff, 0x5a, 0x4a), 0.5).gamma_multiply(a), Color32::TRANSPARENT]);
+                // Centrée sur l'onglet, symétrique, discrète.
+                let (cx, half) = (r.center().x, r.width() * 0.32);
+                widgets::glow_up(pt, Rect::from_min_max(pos2(cx - half, bar.bottom() - 9.0), pos2(cx + half, bar.bottom())), theme::ORANGE.gamma_multiply(0.04 * a));
+                let line = Rect::from_min_max(pos2(cx - r.width() * 0.42, bar.bottom() - 1.5), pos2(cx + r.width() * 0.42, bar.bottom()));
+                widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::mix(theme::ORANGE, Color32::from_rgb(0xff, 0x5a, 0x4a), 0.5).gamma_multiply(a), theme::ORANGE.gamma_multiply(a), theme::mix(theme::ORANGE, Color32::from_rgb(0xff, 0x5a, 0x4a), 0.5).gamma_multiply(a), Color32::TRANSPARENT]);
             }
         }
         TabStyle::Lift => {
