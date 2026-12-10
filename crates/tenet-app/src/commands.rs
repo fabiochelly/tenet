@@ -141,6 +141,11 @@ pub enum Cmd {
     Settings,
     PhpstanBootstrap,
     HttpRun,
+    // Tests
+    RunTestsFile,
+    RerunTests,
+    RerunFailedTests,
+    ToggleTests,
     // Aide
     About,
 }
@@ -299,6 +304,10 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::PhpstanBootstrap, "Constantes déclarées pour PHPStan", "", None),
     // Traité par l'éditeur (fichiers .http seulement) : Ctrl-Entrée reste libre ailleurs.
     e(Cmd::HttpRun, "Exécuter la requête HTTP", "Ctrl-Entrée", None),
+    e(Cmd::RunTestsFile, "Lancer les tests du fichier", "Ctrl-Maj-F10", Some((CS, Key::F10))),
+    e(Cmd::RerunTests, "Relancer les derniers tests", "Maj-F10", Some((S, Key::F10))),
+    e(Cmd::RerunFailedTests, "Relancer les échecs", "", None),
+    e(Cmd::ToggleTests, "Résultats des tests", "", None),
     e(Cmd::About, "À propos de tenet", "", None),
 ];
 
@@ -425,7 +434,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
-    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
+    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Settings), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Palette), Some(Cmd::About)]),
 ];
 
@@ -518,6 +527,8 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::Settings => I::Settings,
         Cmd::PhpstanBootstrap => I::Link,
         Cmd::HttpRun => I::Goto,
+        Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests => I::Bolt,
+        Cmd::ToggleTests => I::IjTestRoot,
         Cmd::About => I::Info,
     })
 }
@@ -598,6 +609,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::NavBack => "back navigate previous location retour",
         Cmd::NavForward => "forward navigate next location",
         Cmd::HttpRun => "http client rest api request requête curl run exécuter envoyer send",
+        Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests | Cmd::ToggleTests => "test tests phpunit pest jest vitest cargo run lancer exécuter unit unitaires",
         Cmd::ParameterInfo => "parameters paramètres signature arguments hint",
         Cmd::MarkdownPreview => "markdown md preview aperçu readme rendu",
         _ => "",
