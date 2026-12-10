@@ -153,7 +153,7 @@ pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: 
     let style_at = |col: usize| -> (Color32, bool) {
         match spans.iter().find(|s| s.0 <= col && col < s.1) {
             Some(s) => theme::syntax(s.2),
-            None => (theme::CODE_TEXT, false),
+            None => (theme::code_text(), false),
         }
     };
     let in_match = |col: usize| ranges.iter().position(|r| r.0 <= col && col < r.1);
@@ -534,7 +534,7 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
                     let mut job = code_job(&line, &spans, &ranges, &hit.repl, from, mark, cut);
                     job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                     let g = pt.layout_job(job);
-                    pt.with_clip_rect(r).galley(pos2(x, cy - g.size().y / 2.0), g, theme::CODE_TEXT);
+                    pt.with_clip_rect(r).galley(pos2(x, cy - g.size().y / 2.0), g, theme::code_text());
                     if resp.double_clicked() {
                         open_hit = Some(h);
                     } else if resp.clicked() {
@@ -649,7 +649,7 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
         let mut job = code_job(&text, &spans, &ranges, repl, from.min(text.chars().count()), mark, from > common);
         job.wrap = egui::text::TextWrapping { max_width: code.max.x - x0 - 8.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = pt.layout_job(job);
-        pt.galley(pos2(x0, row.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
+        pt.galley(pos2(x0, row.center().y - g.size().y / 2.0), g, theme::code_text());
         if resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|p| row.contains(p)) {
             open = Some(l);
         }

@@ -109,50 +109,109 @@ pub fn mix(base: Color32, over: Color32, amount: f32) -> Color32 {
 
 /// Couleur et italique d'une catégorie de syntaxe : Tokyo Night (VS Code, enkia), vif et
 /// contrasté, sans son rouge sur `<?php` et `self::`.
+/// Une palette de coloration du code : une couleur par rôle.
+pub struct Palette {
+    pub name: &'static str,
+    pub text: u32,
+    pub comment: u32,
+    pub keyword: u32,
+    pub string: u32,
+    pub escape: u32,
+    pub number: u32,
+    pub php_var: u32,
+    pub this: u32,
+    pub param: u32,
+    pub property: u32,
+    pub function: u32,
+    pub builtin: u32,
+    pub ty: u32,
+    pub operator: u32,
+    pub punct: u32,
+    pub bracket: u32,
+    pub tag: u32,
+    pub php_tag: u32,
+}
+
+pub const PALETTES: &[Palette] = &[
+    // Tokyo Night, la palette d'origine.
+    Palette { name: "tokyo", text: 0xc0caf5, comment: 0x565f89, keyword: 0xbb9af7, string: 0x9ece6a, escape: 0x89ddff, number: 0xff9e64, php_var: 0x7dcfff, this: 0xff9e64, param: 0xe0af68, property: 0x73daca, function: 0x7aa2f7, builtin: 0x2ac3de, ty: 0x2ac3de, operator: 0x89ddff, punct: 0x5d6a92, bracket: 0x9abdf5, tag: 0x7aa2f7, php_tag: 0x9aa5ce },
+    // Darcula modernisé : les repères d'IntelliJ (mots-clés orange, chaînes vertes, variables violettes), plus lumineux.
+    Palette { name: "darcula", text: 0xbcc6d3, comment: 0x7a7e85, keyword: 0xe08b4f, string: 0x7fb069, escape: 0xd19a66, number: 0x6aa8e0, php_var: 0xb18ad6, this: 0xe08b4f, param: 0xc9b8e8, property: 0xb18ad6, function: 0xf0c674, builtin: 0x56b6c2, ty: 0x6fb3d2, operator: 0xbcc6d3, punct: 0x7f8794, bracket: 0xa9b4c2, tag: 0xe8bf6a, php_tag: 0xe08b4f },
+    // Catppuccin Mocha : pastels doux, très lisibles.
+    Palette { name: "catppuccin", text: 0xcdd6f4, comment: 0x6c7086, keyword: 0xcba6f7, string: 0xa6e3a1, escape: 0xf5c2e7, number: 0xfab387, php_var: 0xb4befe, this: 0xf38ba8, param: 0xeba0ac, property: 0x94e2d5, function: 0x89b4fa, builtin: 0x89dceb, ty: 0xf9e2af, operator: 0x89dceb, punct: 0x7f849c, bracket: 0x9399b2, tag: 0x89b4fa, php_tag: 0xa6adc8 },
+    // Rosé Pine Moon : feutré, rose et or.
+    Palette { name: "rosepine", text: 0xe0def4, comment: 0x6e6a86, keyword: 0x3e8fb0, string: 0xf6c177, escape: 0xea9a97, number: 0xea9a97, php_var: 0xc4a7e7, this: 0xeb6f92, param: 0xc4a7e7, property: 0x9ccfd8, function: 0xea9a97, builtin: 0x9ccfd8, ty: 0x9ccfd8, operator: 0x908caa, punct: 0x6e6a86, bracket: 0x908caa, tag: 0x3e8fb0, php_tag: 0x908caa },
+    // Kanagawa : l'estampe japonaise, tons chauds et sourds.
+    Palette { name: "kanagawa", text: 0xdcd7ba, comment: 0x727169, keyword: 0x957fb8, string: 0x98bb6c, escape: 0xe6c384, number: 0xd27e99, php_var: 0xe6c384, this: 0xffa066, param: 0xb8b4d0, property: 0xe6c384, function: 0x7e9cd8, builtin: 0x7fb4ca, ty: 0x7aa89f, operator: 0xc0a36e, punct: 0x9cabca, bracket: 0x9cabca, tag: 0x7e9cd8, php_tag: 0x957fb8 },
+    // Néon : synthwave maîtrisé, rose, menthe et cyan.
+    Palette { name: "neon", text: 0xe2e4ff, comment: 0x7a7fb3, keyword: 0xff7edb, string: 0x72f1b8, escape: 0xfede5d, number: 0xf97e72, php_var: 0x36f9f6, this: 0xfe4450, param: 0xfede5d, property: 0x72f1b8, function: 0x36c5f9, builtin: 0xfede5d, ty: 0xfede5d, operator: 0xff7edb, punct: 0x6d72a8, bracket: 0xb6b1f2, tag: 0x72f1b8, php_tag: 0xff7edb },
+    // Alabaster : presque monochrome, seuls chaînes, constantes, définitions et commentaires colorés.
+    Palette { name: "alabaster", text: 0xcecece, comment: 0xdfdf8e, keyword: 0xcecece, string: 0x95cb82, escape: 0x95cb82, number: 0xcc8bc9, php_var: 0xcecece, this: 0xcecece, param: 0xcecece, property: 0xcecece, function: 0x71ade7, builtin: 0xcecece, ty: 0xcecece, operator: 0xcecece, punct: 0x708b8d, bracket: 0x9aa6a8, tag: 0x71ade7, php_tag: 0x708b8d },
+];
+
+static PALETTE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Choisit la palette (nom inconnu : la première). TENET_SYNTAX l'emporte, pour les essais.
+pub fn set_palette(name: &str) {
+    let name = std::env::var("TENET_SYNTAX").unwrap_or_else(|_| name.to_string());
+    let i = PALETTES.iter().position(|p| p.name == name).unwrap_or(0);
+    PALETTE.store(i, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn palette() -> &'static Palette {
+    &PALETTES[PALETTE.load(std::sync::atomic::Ordering::Relaxed)]
+}
+
+/// La couleur du texte ordinaire du code.
+pub fn code_text() -> Color32 {
+    rgb(palette().text)
+}
+
 pub fn syntax(hl: Highlight) -> (Color32, bool) {
+    let p = palette();
+    let c = |v: u32| rgb(v);
     match hl {
-        Highlight::Comment => (rgb(0x565f89), true),
-        Highlight::Keyword => (rgb(0xbb9af7), false),
-        Highlight::Modifier => (rgb(0xbb9af7), true),
-        Highlight::String => (rgb(0x9ece6a), false),
-        Highlight::Escape => (rgb(0x89ddff), false),
-        Highlight::Number | Highlight::Constant | Highlight::ConstantBuiltin => (rgb(0xff9e64), false),
-        Highlight::Variable => (CODE_TEXT, false),
-        // Variables PHP : cyan clair, en entier, `$` compris.
-        Highlight::PhpVariable => (rgb(0x7dcfff), false),
-        // self::, static::, $this, self (Python) : orange en italique, au lieu du rouge.
-        Highlight::VariableBuiltin => (rgb(0xff9e64), true),
-        Highlight::Parameter => (rgb(0xe0af68), true),
-        Highlight::Property => (rgb(0x73daca), false),
-        Highlight::Function | Highlight::Method => (rgb(0x7aa2f7), false),
-        Highlight::FunctionBuiltin => (rgb(0x2ac3de), false),
-        Highlight::Decorator => (rgb(0xe0af68), false),
-        Highlight::Type | Highlight::Namespace => (rgb(0x2ac3de), false),
-        Highlight::TypeBuiltin => (rgb(0x2ac3de), true),
-        Highlight::Operator => (rgb(0x89ddff), false),
+        Highlight::Comment => (c(p.comment), true),
+        Highlight::Keyword => (c(p.keyword), false),
+        Highlight::Modifier => (c(p.keyword), true),
+        Highlight::String => (c(p.string), false),
+        Highlight::Escape => (c(p.escape), false),
+        Highlight::Number | Highlight::Constant | Highlight::ConstantBuiltin => (c(p.number), false),
+        Highlight::Variable => (c(p.text), false),
+        // Variables PHP, en entier, `$` compris.
+        Highlight::PhpVariable => (c(p.php_var), false),
+        // self::, static::, $this, self (Python) : en italique.
+        Highlight::VariableBuiltin => (c(p.this), true),
+        Highlight::Parameter => (c(p.param), true),
+        Highlight::Property => (c(p.property), false),
+        Highlight::Function | Highlight::Method => (c(p.function), false),
+        Highlight::FunctionBuiltin => (c(p.builtin), false),
+        Highlight::Decorator => (c(p.param), false),
+        Highlight::Type | Highlight::Namespace => (c(p.ty), false),
+        Highlight::TypeBuiltin => (c(p.ty), true),
+        Highlight::Operator => (c(p.operator), false),
         // « ; » et « , » : présents partout, ils s'effacent pour laisser le code ressortir.
-        Highlight::Punctuation => (rgb(0x5d6a92), false),
-        Highlight::Bracket => (rgb(0x9abdf5), false),
-        Highlight::Tag => (rgb(0x7aa2f7), false),
-        Highlight::Attribute => (rgb(0xbb9af7), true),
-        // <?php : discret, sans rouge.
-        Highlight::PhpTag => (rgb(0x9aa5ce), false),
-        // Requête SQL dans une chaîne : lue comme du code, pas comme une chaîne. Les noms
-        // (tables, colonnes) en clair, les littéraux en vert.
-        Highlight::SqlKeyword => (rgb(0xbb9af7), false),
-        Highlight::SqlString => (rgb(0xc0caf5), false),
-        Highlight::SqlFunction => (rgb(0x7aa2f7), false),
-        Highlight::SqlType => (rgb(0x2ac3de), false),
-        Highlight::SqlLiteral => (rgb(0x9ece6a), false),
-        Highlight::SqlNumber => (rgb(0xff9e64), false),
-        Highlight::SqlQuoted => (rgb(0x73daca), false),
-        Highlight::SqlParam => (rgb(0xe0af68), true),
-        Highlight::SqlComment => (rgb(0x565f89), true),
-        Highlight::SqlPunct => (rgb(0x89ddff), false),
+        Highlight::Punctuation => (c(p.punct), false),
+        Highlight::Bracket => (c(p.bracket), false),
+        Highlight::Tag => (c(p.tag), false),
+        Highlight::Attribute => (c(p.keyword), true),
+        Highlight::PhpTag => (c(p.php_tag), false),
+        // Requête SQL dans une chaîne : lue comme du code, pas comme une chaîne.
+        Highlight::SqlKeyword => (c(p.keyword), false),
+        Highlight::SqlString => (c(p.text), false),
+        Highlight::SqlFunction => (c(p.function), false),
+        Highlight::SqlType => (c(p.ty), false),
+        Highlight::SqlLiteral => (c(p.string), false),
+        Highlight::SqlNumber => (c(p.number), false),
+        Highlight::SqlQuoted => (c(p.property), false),
+        Highlight::SqlParam => (c(p.param), true),
+        Highlight::SqlComment => (c(p.comment), true),
+        Highlight::SqlPunct => (c(p.operator), false),
     }
 }
 
 pub fn apply_style(ctx: &egui::Context, ui_size: f32, code_size: f32) {
+    let _ = &PALETTES;
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         let mut visuals = egui::Visuals::dark();

@@ -59,6 +59,9 @@ pub struct Settings {
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
     pub selection_style: String,
+    /// Couleurs du code : « tokyo », « darcula », « catppuccin », « rosepine », « kanagawa »,
+    /// « neon », « alabaster ».
+    pub syntax_theme: String,
     /// Autocomplétion par un modèle local (llama.cpp) : serveur (hôte:port, démarré par tenet
     /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
     /// lignes au plus, pause de frappe avant la demande.
@@ -123,6 +126,7 @@ impl Default for Settings {
             usage_counts: true,
             usage_style: "brackets-white".into(),
             selection_style: "outline".into(),
+            syntax_theme: "tokyo".into(),
             ai_completion: true,
             ai_server: String::new(),
             ai_model: String::new(),
