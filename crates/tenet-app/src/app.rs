@@ -28,6 +28,7 @@ use crate::theme;
 use crate::widgets;
 
 mod refactor;
+mod aifix;
 
 struct EditorTab {
     doc: Document,
@@ -485,7 +486,11 @@ enum Overlay {
         at: egui::Pos2,
         /// Code de l'inspection sous le curseur, à désactiver partout.
         disable: Option<String>,
+        /// Problème de la ligne (ligne, message) : « Corriger avec l'IA ».
+        ai: Option<(usize, String)>,
     },
+    /// Correction proposée par l'IA : avant / après, à appliquer ou rejeter.
+    AiFix(Box<aifix::AiFix>),
     /// Alt-M : manipulation de texte, opérations filtrées au fil de la frappe.
     Strings {
         query: String,
@@ -612,6 +617,8 @@ pub struct App {
     linter: Linter,
     /// Autocomplétion par l'IA locale (créée à la première demande).
     ai: Option<crate::ai::Ai>,
+    /// Carte des demandes à l'IA locale (correction, explication, failles).
+    ai_panel: Option<crate::aiview::Panel>,
     /// Tailles des panneaux (gardées dans la session).
     tree_width: f32,
     problems_height: f32,
@@ -752,6 +759,7 @@ impl App {
             find: FindBar::default(),
             linter: Linter::default(),
             ai: None,
+            ai_panel: None,
             tree_width: 290.0,
             problems_height: 180.0,
             quiet_open: false,
@@ -1003,6 +1011,18 @@ impl App {
         let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line)) && !d.breaks_syntax()).collect();
         here.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
+        // Le problème le plus grave de la ligne, pour « Corriger avec l'IA ».
+        let ai = here.iter().find(|d| d.severity >= Severity::Warning || crate::suppress::code_of(d).is_some()).map(|d| {
+            let p = crate::diagview::parts(&d.message);
+            let mut text = p.text.to_string();
+            if let Some(c) = p.code {
+                text = format!("{text} [{} {c}]", d.source);
+            }
+            for n in p.notes.iter().take(2) {
+                text = format!("{text} ; {n}");
+            }
+            (d.line, text)
+        });
         if let Some(t) = self.editor() {
             let mut items = t.doc.intentions();
             if let Some(d) = here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
@@ -1022,7 +1042,7 @@ impl App {
             }
             let version = t.doc.version();
             let at = at.unwrap_or(t.view.caret_screen);
-            self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code };
+            self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code, ai };
         }
     }
 
@@ -1965,6 +1985,9 @@ impl App {
             Cmd::Reformat => self.reformat(),
             Cmd::StringManipulation => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
             Cmd::ShowIntentions => self.show_intentions(None),
+            Cmd::AiExplain => self.ai_query(ctx, aifix::Query::Explain),
+            Cmd::AiFixSelection => self.ai_query(ctx, aifix::Query::FixSelection),
+            Cmd::AiSecurity => self.ai_query(ctx, aifix::Query::Security),
             Cmd::ToggleNameStyle => self.string_op(tenet_core::strmanip::Op::ToggleStyle),
             Cmd::FindUsages => {
                 if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
@@ -2377,6 +2400,7 @@ impl App {
                 out.extend(list.iter().cloned());
             }
         }
+        dedupe_db_row(&mut out);
         out.sort_by_key(|d| (d.line, d.col));
         out
     }
@@ -5502,6 +5526,17 @@ impl App {
                     action = Some(Action::Open(shown[i].clone(), None, None));
                 }
             }
+            Overlay::AiFix(f) => match f.hunk.show(ctx) {
+                crate::hunkview::HunkAction::Revert => action = Some(Action::AiApply),
+                crate::hunkview::HunkAction::Close => {
+                    self.overlay = Overlay::None;
+                    if let Some(p) = &mut self.ai_panel {
+                        p.outcome = crate::aiview::Outcome::Error(t("Correction rejetée.").into());
+                    }
+                    return;
+                }
+                _ => {}
+            },
             Overlay::GitHunk(h) => match h.show(ctx) {
                 crate::hunkview::HunkAction::None => {}
                 crate::hunkview::HunkAction::Close => {
@@ -5702,9 +5737,11 @@ impl App {
                     return;
                 }
             }
-            Overlay::Intentions { items, version, selected, at, disable } => {
-                let extra = usize::from(disable.is_some());
-                let n = items.len() + extra + 1; // + « Désactiver partout », « Manipulation de texte… »
+            Overlay::Intentions { items, version, selected, at, disable, ai } => {
+                // Après les intentions : « Corriger avec l'IA », « Désactiver partout », « Manipulation de texte… ».
+                let with_ai = usize::from(ai.is_some());
+                let extra = with_ai + usize::from(disable.is_some());
+                let n = items.len() + extra + 1;
                 let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
                 if down {
                     *selected = (*selected + 1) % n;
@@ -5722,6 +5759,7 @@ impl App {
                         let labels: Vec<String> = items
                             .iter()
                             .map(|i| t(i.title).to_string())
+                            .chain(ai.iter().map(|_| t("Corriger avec l'IA").to_string()))
                             .chain(disable.iter().map(|c| tr!("Désactiver « {} » partout", c)))
                             .chain(std::iter::once(t("Manipulation de texte…").to_string()))
                             .collect();
@@ -5752,6 +5790,9 @@ impl App {
                 if let Some(i) = choice {
                     action = Some(if i < items.len() {
                         Action::Intention(items[i].clone(), *version)
+                    } else if i < items.len() + with_ai {
+                        let (line, problem) = ai.clone().unwrap_or_default();
+                        Action::AiFix(line, problem)
                     } else if i < items.len() + extra {
                         Action::DisableInspection(disable.clone().unwrap_or_default())
                     } else {
@@ -6081,7 +6122,7 @@ impl App {
             }
         }
         let Some(action) = action else { return };
-        self.overlay = Overlay::None;
+        let closed = std::mem::replace(&mut self.overlay, Overlay::None);
         match action {
             Action::SqlDb(id, db) => {
                 self.sql_db = (!id.is_empty()).then(|| crate::sqlcheck::SqlDb::open(ctx, &id, &db));
@@ -6159,6 +6200,15 @@ impl App {
                     GitPick::Unstash(id) => crate::git::stash_apply(ctx, &top, id, !shift),
                 };
                 self.start_git(job);
+            }
+            Action::AiFix(line, problem) => {
+                self.overlay = Overlay::None;
+                self.ai_fix(ctx, line, problem);
+            }
+            Action::AiApply => {
+                if let Overlay::AiFix(f) = closed {
+                    self.ai_apply(&f);
+                }
             }
             Action::StringsMenu => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
             Action::Intention(it, version) => {
@@ -6238,6 +6288,10 @@ enum Action {
     Intention(tenet_core::intentions::Intention, u64),
     /// Ajoute un code d'inspection au réglage `disabled_inspections`.
     DisableInspection(String),
+    /// Demande à l'IA de corriger le problème (ligne, message).
+    AiFix(usize, String),
+    /// Applique la correction proposée par l'IA.
+    AiApply,
     StringsMenu,
     RevertHunk(tenet_core::diff::LineChange, Vec<String>, u64),
     Git(GitPick, bool),
@@ -6404,7 +6458,11 @@ impl eframe::App for App {
         }
         // Diagnostic : TENET_TEST_CMD=git|commit lance une commande au démarrage.
         // « diagclick » attend que les diagnostics de la ligne soient arrivés.
-        let waiting = std::env::var("TENET_TEST_CMD").is_ok_and(|c| c == "diagclick") && self.active_diagnostics().is_empty();
+        let waiting = match std::env::var("TENET_TEST_CMD").as_deref() {
+            Ok("diagclick") => self.active_diagnostics().is_empty(),
+            Ok("aisecurity") => !self.active_diagnostics().iter().any(|d| d.source == crate::inspect::SOURCE),
+            _ => false,
+        };
         if waiting {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
@@ -6469,6 +6527,9 @@ impl eframe::App for App {
                 "terminal" => self.run(&ctx, Cmd::Terminal),
                 "claude" => self.run(&ctx, Cmd::ClaudeCode),
                 "http" => self.run(&ctx, Cmd::HttpRun),
+                "aiexplain" => self.run(&ctx, Cmd::AiExplain),
+                "aisecurity" => self.run(&ctx, Cmd::AiSecurity),
+                "aifixsel" => self.run(&ctx, Cmd::AiFixSelection),
                 c if c.starts_with("merge=") => self.open_merge(Path::new(&c[6..])),
                 _ => {}
             }
@@ -6524,6 +6585,7 @@ impl eframe::App for App {
         }
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
+        self.ai_poll(&ctx);
         self.poll_deploy(&ctx);
         self.about.show(&ctx);
         self.tools_win.show(&ctx);
@@ -6973,6 +7035,14 @@ impl eframe::App for App {
             let i = self.active;
             self.take_block_left(&ctx, i, b);
         }
+        // Menu du clic droit de l'éditeur.
+        let menu = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => t.view.menu_request.take(),
+            _ => None,
+        };
+        if let Some(cmd) = menu {
+            self.run(&ctx, cmd);
+        }
         // Survol : la documentation du nom sous la souris.
         let hover = match self.tabs.get_mut(self.active) {
             Some(Tab::Editor(t)) => t.view.hover_request.take(),
@@ -7072,10 +7142,11 @@ impl eframe::App for App {
                 } else if let Some(text) = steps[i].strip_prefix("t:") {
                     raw.events.push(egui::Event::Text(text.to_string()));
                 } else if let Some(name) = steps[i].strip_prefix("k:") {
-                    // k:Escape, k:ctrl+F… : une touche, pressée puis relâchée.
-                    let (mods, name) = match name.strip_prefix("ctrl+") {
-                        Some(n) => (egui::Modifiers::COMMAND, n),
-                        None => (egui::Modifiers::NONE, name),
+                    // k:Escape, k:ctrl+F, k:alt+Enter… : une touche, pressée puis relâchée.
+                    let (mods, name) = match (name.strip_prefix("ctrl+"), name.strip_prefix("alt+")) {
+                        (Some(n), _) => (egui::Modifiers::COMMAND, n),
+                        (_, Some(n)) => (egui::Modifiers::ALT, n),
+                        _ => (egui::Modifiers::NONE, name),
                     };
                     if let Some(key) = egui::Key::from_name(name) {
                         for pressed in [true, false] {
@@ -7536,4 +7607,17 @@ fn palette_sample(ctx: &egui::Context, right_top: egui::Pos2, preview: bool) {
             pt.text(r.min + vec2(18.0, 14.0), egui::Align2::LEFT_TOP, title, widgets::semibold(12.0), theme::MUTED);
             pt.galley(r.min + vec2(18.0, 38.0), galley, theme::code_text());
         });
+}
+
+/// `db::row()` lu sans vérification : tenet le dit clairement (`unchecked-db-row`), les constats
+/// plus vagues de Mago sur la même ligne (valeur peut-être null ou false, clé peut-être absente)
+/// sont retirés.
+fn dedupe_db_row(list: &mut Vec<Diagnostic>) {
+    let lines: HashSet<usize> = list.iter().filter(|d| crate::suppress::code_of(d) == Some("unchecked-db-row")).map(|d| d.line).collect();
+    if lines.is_empty() {
+        return;
+    }
+    list.retain(|d| {
+        !(d.source == "Mago" && lines.contains(&d.line) && crate::suppress::code_of(d).is_some_and(|c| matches!(c, "possibly-null-array-access" | "possibly-false-array-access" | "possibly-undefined-string-array-index" | "possibly-undefined-int-array-index")))
+    });
 }

@@ -124,10 +124,11 @@ pub fn tie_to_parent(cmd: &mut std::process::Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: prctl seulement, permis entre fork et exec.
+        // SAFETY: prctl seulement, permis entre fork et exec. SIGKILL, pas SIGTERM : l'arrêt
+        // « propre » de llama-server reste parfois bloqué (pilote GPU), et il survivait à Tenet.
         unsafe {
             cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
             });
         }
