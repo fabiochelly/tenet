@@ -623,9 +623,35 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("{} : {e}", to.display()))
 }
 
-/// Le programme `exe` dans l'arbre dépaqueté (au plus 4 niveaux).
+/// Le programme `exe` dans l'arbre dépaqueté (au plus 4 niveaux). À défaut du nom exact, un
+/// nom suivi de sa plateforme (oxlint : « oxlint-aarch64-apple-darwin »), renommé en `exe`.
 fn find_program(root: &Path, exe: &str) -> Option<PathBuf> {
+    let found = find_named(root, exe);
+    if found.is_some() {
+        return found;
+    }
+    let suffixed = find_suffixed(root, exe)?;
+    let target = suffixed.with_file_name(&platform::exe_names(exe)[0]);
+    std::fs::rename(&suffixed, &target).ok()?;
+    Some(target)
+}
+
+fn find_named(root: &Path, exe: &str) -> Option<PathBuf> {
     let names = platform::exe_names(exe);
+    find_file(root, |n| names.iter().any(|x| x == n))
+}
+
+/// « exe-<plateforme> » (et « .exe » sous Windows), mais pas un fichier d'accompagnement
+/// (« oxlint-x.d.ts », « oxlint-x.json »).
+fn find_suffixed(root: &Path, exe: &str) -> Option<PathBuf> {
+    let prefix = format!("{exe}-");
+    find_file(root, |n| {
+        let stem = n.strip_suffix(".exe").unwrap_or(n);
+        stem.starts_with(&prefix) && !stem.contains('.') && (cfg!(windows) == n.ends_with(".exe"))
+    })
+}
+
+fn find_file(root: &Path, matches: impl Fn(&str) -> bool) -> Option<PathBuf> {
     let mut stack = vec![(root.to_path_buf(), 0)];
     let mut found = Vec::new();
     while let Some((dir, depth)) = stack.pop() {
@@ -635,7 +661,7 @@ fn find_program(root: &Path, exe: &str) -> Option<PathBuf> {
                 if depth < 4 {
                     stack.push((p, depth + 1));
                 }
-            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.iter().any(|x| x == n)) {
+            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(&matches) {
                 found.push(p);
             }
         }
@@ -742,6 +768,23 @@ pub fn npm_install(packages: &[&str], cancel: &AtomicBool) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// oxlint : l'archive porte « oxlint-<plateforme> » ; il est trouvé et renommé en « oxlint ».
+    #[test]
+    fn a_program_suffixed_by_its_platform_is_found_and_renamed() {
+        let dir = std::env::temp_dir().join(format!("tenet-find-program-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        std::fs::write(dir.join(format!("oxlint-aarch64-apple-darwin{ext}")), b"bin").unwrap();
+        std::fs::write(dir.join("oxlint-config.json"), b"{}").unwrap();
+        let found = find_program(&dir, "oxlint").unwrap();
+        assert_eq!(found, dir.join(&platform::exe_names("oxlint")[0]));
+        assert!(found.is_file());
+        // Le nom exact l'emporte.
+        assert_eq!(find_program(&dir, "oxlint"), Some(found));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn the_table_is_consistent() {

@@ -151,6 +151,7 @@ pub enum Cmd {
     RerunFailedTests,
     ToggleTests,
     // Aide
+    Guide,
     About,
 }
 
@@ -339,6 +340,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::RerunTests, "rerun_tests", "Relancer les derniers tests", "Maj-F10", App),
     e(Cmd::RerunFailedTests, "rerun_failed_tests", "Relancer les échecs", "", App),
     e(Cmd::ToggleTests, "toggle_tests", "Résultats des tests", "", App),
+    e(Cmd::Guide, "guide", "Guide interactif…", "Maj-F1", App),
     e(Cmd::About, "about", "À propos de tenet", "", App),
 ];
 
@@ -470,8 +472,18 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
     ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Settings), Some(Cmd::Keymap), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
-    ("Aide", &[Some(Cmd::Palette), Some(Cmd::About)]),
+    ("Aide", &[Some(Cmd::Guide), Some(Cmd::Palette), Some(Cmd::About)]),
 ];
+
+/// Le menu principal (hamburger) : ces commandes à plat…
+pub const MAIN_TOP: &[Cmd] = &[Cmd::Palette, Cmd::Guide, Cmd::OpenProject, Cmd::OpenFile, Cmd::NewFile, Cmd::Save, Cmd::Find, Cmd::FindInProject, Cmd::ReplaceInProject, Cmd::Settings, Cmd::About, Cmd::Quit];
+/// … et ces sous-menus (titres de `MENUS`), dans l'ordre.
+pub const MAIN_SUBMENUS: &[&str] = &["Édition", "Sélection", "Aller à", "Code", "Refactoriser", "Git", "Affichage", "Outils"];
+
+/// Le sous-menu du menu principal où se trouve la commande.
+pub fn main_submenu(cmd: Cmd) -> Option<&'static str> {
+    MAIN_SUBMENUS.iter().copied().find(|title| MENUS.iter().any(|(m, items)| m == title && items.contains(&Some(cmd))))
+}
 
 /// L'icône d'une commande, dans le menu et la palette.
 pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
@@ -566,6 +578,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::HttpRun => I::Goto,
         Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests => I::Bolt,
         Cmd::ToggleTests => I::IjTestRoot,
+        Cmd::Guide => I::Help,
         Cmd::About => I::Info,
     })
 }
@@ -623,7 +636,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::GotoTypeDeclaration => "type declaration déclaration du type class classe variable",
         Cmd::TypeHierarchy => "type hierarchy hiérarchie classes parents enfants subclasses héritage",
         Cmd::CallHierarchy => "call hierarchy hiérarchie appels callers callees appelants appelés",
-        Cmd::Rename => "rename refactor renommer",
+        Cmd::Rename => "rename refactor renommer variable méthode fonction classe symbole nom",
         Cmd::ExtractVariable => "refactor extract variable introduce extraire introduire",
         Cmd::ExtractConstant => "refactor extract constant introduce extraire const define",
         Cmd::ExtractMethod => "refactor extract method function extraire fonction",
@@ -653,6 +666,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests | Cmd::ToggleTests => "test tests phpunit pest jest vitest cargo run lancer exécuter unit unitaires",
         Cmd::ParameterInfo => "parameters paramètres signature arguments hint",
         Cmd::MarkdownPreview => "markdown md preview aperçu readme rendu",
+        Cmd::Guide => "guide aide help tutoriel tutorial comment how pas à pas didacticiel",
         _ => "",
     }
 }

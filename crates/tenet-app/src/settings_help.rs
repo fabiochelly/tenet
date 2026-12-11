@@ -19,6 +19,8 @@ pub struct KeyDoc {
     pub values: Vec<String>,
     /// Peut valoir null (Option).
     pub nullable: bool,
+    /// Un nombre (Option<f32>…) : null par défaut, mais un nombre sinon.
+    pub numeric: bool,
 }
 
 impl KeyDoc {
@@ -30,6 +32,7 @@ impl KeyDoc {
             Value::String(_) => t("texte"),
             Value::Array(_) => t("liste"),
             Value::Object(_) => t("objet"),
+            Value::Null if self.numeric => t("nombre ou null"),
             Value::Null => t("texte ou null"),
         }
     }
@@ -68,7 +71,9 @@ fn parse(src: &str) -> Vec<KeyDoc> {
             let default = defaults.get(name.trim()).cloned().unwrap_or(Value::Null);
             // Les valeurs « » ne valent liste que pour un texte.
             let values = if default.is_string() { values } else { Vec::new() };
-            out.push(KeyDoc { key: name.trim().to_string(), doc: last_doc.clone(), default, values, nullable: ty.trim().starts_with("Option<") });
+            let ty = ty.trim().trim_end_matches(',');
+            let numeric = ["f32", "f64", "u8", "u16", "u32", "u64", "usize", "i32", "i64"].iter().any(|n| ty == format!("Option<{n}>"));
+            out.push(KeyDoc { key: name.trim().to_string(), doc: last_doc.clone(), default, values, nullable: ty.starts_with("Option<"), numeric });
         }
     }
     out
@@ -162,7 +167,8 @@ pub fn validate(text: &str) -> Vec<Diagnostic> {
         };
         let same_type = match (&k.default, v) {
             (_, Value::Null) => k.nullable,
-            (Value::Null, Value::String(_)) => true,
+            (Value::Null, Value::String(_)) => !k.numeric,
+            (Value::Null, Value::Number(_)) => k.numeric,
             (Value::Bool(_), Value::Bool(_)) | (Value::String(_), Value::String(_)) | (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_)) => true,
             (Value::Number(d), Value::Number(n)) => d.is_f64() || n.is_u64() || n.is_i64(),
             _ => false,
@@ -206,5 +212,16 @@ mod tests {
         assert_eq!(validate("{ \"a\": ").len(), 1);
         assert_eq!(value_span("  \"language\": \"fr\","), Some((14, 18)));
         assert_eq!(key_on_line("  \"language\": \"fr\","), Some("language".into()));
+    }
+}
+#[cfg(test)]
+mod numeric_option {
+    #[test]
+    fn a_number_is_accepted_for_a_numeric_option() {
+        let k = super::get("terminal_font_size").unwrap();
+        assert!(k.nullable && k.numeric);
+        assert!(super::validate("{\n  \"terminal_font_size\": 13\n}").is_empty());
+        assert!(!super::validate("{\n  \"terminal_font_size\": \"13\"\n}").is_empty());
+        assert!(super::validate("{\n  \"ui_font\": \"Inter\"\n}").is_empty());
     }
 }

@@ -1049,7 +1049,8 @@ impl EditorView {
             return out;
         }
         let word: Vec<char> = doc.rope.slice(w.clone()).chars().collect();
-        if word.len() < 2 || !(word[0].is_alphabetic() || word[0] == '_' || word[0] == '$') {
+        // Une seule lettre compte aussi (`d`, `i` d'une boucle) ; un `$` seul, non.
+        if word[..] == ['$'] || !(word[0].is_alphabetic() || word[0] == '_' || word[0] == '$') {
             return out;
         }
         let skip = |line: usize, col: usize| {
@@ -3927,6 +3928,21 @@ mod completion_tests {
             view.snippet_key(&mut doc, &tab);
         }
         assert!(doc.tracked.is_empty());
+    }
+
+    #[test]
+    fn one_letter_names_have_usages() {
+        let src = "destinations.forEach((d, i) => {\n  add(d.id, i, $d, dd, 'd');\n});";
+        let mut doc = Document::new(src, Language::JavaScript);
+        doc.set_cursor(22, false);
+        let mut view = EditorView::default();
+        let lines = [0, 1, 2];
+        view.ensure_highlights(&doc, &lines);
+        let u = view.usages(&doc, &lines);
+        // `d` en paramètre et dans `d.id` ; ni `$d`, ni `dd`, ni la chaîne, ni le `d` de `add`.
+        assert_eq!(u.get(&0).map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>()), Some(vec![22]));
+        assert_eq!(u.get(&1).map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>()), Some(vec![6]));
+        assert!(!u.contains_key(&2));
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub struct Settings {
     pub code_font_size: f32,
     /// Taille de la police de l'interface, en points.
     pub ui_font_size: f32,
+    /// Taille de la police du terminal, en points ; à défaut, celle du code.
+    pub terminal_font_size: Option<f32>,
     /// Hauteur de ligne de l'éditeur, en multiple de la taille de police.
     pub line_height: f32,
     /// Fine ligne entre les méthodes, comme IntelliJ.
@@ -161,6 +163,7 @@ impl Default for Settings {
             ui_font: None,
             code_font_size: 15.0,
             ui_font_size: 14.0,
+            terminal_font_size: None,
             line_height: 1.55,
             method_separators: true,
             soft_wrap: vec!["md".into(), "txt".into()],

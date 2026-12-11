@@ -4,6 +4,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use tenet_core::{Document, Language, syntax::Highlight};
 use egui::text::{LayoutJob, TextFormat};
@@ -16,11 +18,22 @@ use crate::widgets;
 
 type Spans = Vec<(usize, usize, Highlight)>;
 
-/// Un fichier lu pour l'affichage : ses lignes et leur coloration (calculée à la demande).
+/// Coloration calculée par paquets de lignes alignés (sur les fils de lecture).
+const CHUNK: usize = 64;
+
+/// Un fichier lu pour l'affichage : ses lignes et leur coloration. La coloration est calculée
+/// par paquets sur les fils de lecture (celle d'un paquet de 64 lignes d'un fichier minifié
+/// prend des dizaines de millisecondes) ; une ligne pas encore colorée s'affiche sans couleurs.
 pub(crate) struct FileCache {
     pub(crate) lines: Vec<String>,
-    doc: Option<Document>,
+    /// Le document analysé, partagé avec les fils qui colorent (l'interface n'y touche pas).
+    doc: Option<Arc<Mutex<Document>>>,
     spans: HashMap<usize, Spans>,
+    /// Paquets demandés (ou déjà là).
+    asked: HashSet<usize>,
+    /// Où demander les paquets ; sans fils (mesures, tests), ils sont calculés sur place.
+    tx: Option<Sender<Req>>,
+    rel: PathBuf,
 }
 
 impl FileCache {
@@ -35,22 +48,184 @@ impl FileCache {
     fn from_text(path: &Path, text: &str) -> Self {
         let lines = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
         // Au-delà de 2 Mo, pas d'analyse : du texte sans couleurs.
-        let doc = (text.len() < 2 << 20).then(|| Document::new(text, Language::from_path(path)));
-        Self { lines, doc, spans: HashMap::new() }
+        let doc = (text.len() < 2 << 20).then(|| Arc::new(Mutex::new(Document::new(text, Language::from_path(path)))));
+        Self { lines, doc, spans: HashMap::new(), asked: HashSet::new(), tx: None, rel: PathBuf::new() }
     }
 
-    pub(crate) fn spans(&mut self, line: usize) -> &[(usize, usize, Highlight)] {
-        if !self.spans.contains_key(&line)
-            && let Some(doc) = &self.doc
-        {
-            // Par paquets autour de la ligne : l'aperçu en demande plusieurs à la suite.
-            let (a, b) = (line.saturating_sub(24), (line + 40).min(self.lines.len()));
-            for (k, s) in doc.highlight_lines(a..b).into_iter().enumerate() {
-                self.spans.entry(a + k).or_insert(s);
+    /// La coloration du paquet `chunk` (lignes `chunk * CHUNK..`).
+    fn chunk_spans(doc: &Mutex<Document>, chunk: usize) -> Vec<Spans> {
+        let doc = doc.lock().unwrap_or_else(|e| e.into_inner());
+        doc.highlight_lines(chunk * CHUNK..(chunk + 1) * CHUNK)
+    }
+
+    fn put_chunk(&mut self, chunk: usize, spans: Vec<Spans>) {
+        self.asked.insert(chunk);
+        for (k, s) in spans.into_iter().enumerate() {
+            self.spans.entry(chunk * CHUNK + k).or_insert(s);
+        }
+    }
+
+    /// Demande la coloration de la ligne (si elle manque).
+    fn want(&mut self, line: usize) {
+        let chunk = line / CHUNK;
+        if line >= self.lines.len() || self.asked.contains(&chunk) {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        match &self.tx {
+            Some(tx) => {
+                if tx.send(Req::Spans { rel: self.rel.clone(), doc: doc.clone(), chunk }).is_ok() {
+                    self.asked.insert(chunk);
+                }
+            }
+            None => {
+                let s = Self::chunk_spans(doc, chunk);
+                self.put_chunk(chunk, s);
             }
         }
+    }
+
+    /// La coloration de la ligne : vide tant qu'elle n'est pas calculée.
+    pub(crate) fn spans(&mut self, line: usize) -> &[(usize, usize, Highlight)] {
+        self.want(line);
         self.spans.get(&line).map_or(&[], |s| s.as_slice())
     }
+
+    /// Le texte de la ligne et sa coloration (vide tant qu'elle n'est pas calculée).
+    pub(crate) fn line(&mut self, line: usize) -> Option<(&str, &[(usize, usize, Highlight)])> {
+        self.want(line);
+        let text = self.lines.get(line)?;
+        Some((text.as_str(), self.spans.get(&line).map_or(&[], |s| s.as_slice())))
+    }
+}
+
+/// Travail des fils de lecture.
+enum Req {
+    /// Lire et analyser un fichier, et colorer le paquet de la ligne regardée.
+    Load { abs: PathBuf, rel: PathBuf, line: usize },
+    Spans { rel: PathBuf, doc: Arc<Mutex<Document>>, chunk: usize },
+}
+
+enum Done {
+    Loaded(PathBuf, Option<FileCache>),
+    Spans { rel: PathBuf, doc: Arc<Mutex<Document>>, chunk: usize, spans: Vec<Spans> },
+}
+
+/// Les fichiers des résultats, lus et analysés sur des fils à part : la liste s'affiche tout
+/// de suite (lignes sans couleurs), la coloration suit. L'analyse d'un gros fichier prend des
+/// dizaines de millisecondes : faite à l'affichage, elle figeait l'interface à chaque défilement.
+#[derive(Default)]
+pub(crate) struct Files {
+    map: HashMap<PathBuf, Option<FileCache>>,
+    lru: VecDeque<PathBuf>,
+    loading: HashSet<PathBuf>,
+    chan: Option<(Sender<Req>, Receiver<Done>)>,
+}
+
+/// Fichiers gardés : assez pour tout ce qu'un écran montre, sans relire en boucle.
+const KEPT: usize = 160;
+
+impl Files {
+    /// Le fichier `rel`, s'il est prêt ; sinon sa lecture est demandée (et l'image redessinée
+    /// à son arrivée), avec la coloration de la ligne `line`.
+    pub(crate) fn get(&mut self, ctx: &egui::Context, root: &Path, rel: &Path, line: usize) -> Option<&mut FileCache> {
+        self.receive();
+        if !self.map.contains_key(rel) && !self.loading.contains(rel) {
+            let (tx, _) = self.chan.get_or_insert_with(|| spawn_loaders(ctx));
+            if tx.send(Req::Load { abs: root.join(rel), rel: rel.to_path_buf(), line }).is_ok() {
+                self.loading.insert(rel.to_path_buf());
+            }
+        }
+        self.map.get_mut(rel).and_then(|f| f.as_mut())
+    }
+
+    pub(crate) fn is_loading(&self, rel: &Path) -> bool {
+        self.loading.contains(rel)
+    }
+
+    /// Ce que les fils ont fini.
+    fn receive(&mut self) {
+        let Some((_, rx)) = &self.chan else { return };
+        let arrived: Vec<Done> = rx.try_iter().collect();
+        for d in arrived {
+            match d {
+                Done::Loaded(rel, f) => {
+                    self.loading.remove(&rel);
+                    self.insert(rel, f);
+                }
+                Done::Spans { rel, doc, chunk, spans } => {
+                    // Seulement si le fichier n'a pas été relu entre-temps.
+                    if let Some(Some(f)) = self.map.get_mut(&rel)
+                        && f.doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, &doc))
+                    {
+                        f.put_chunk(chunk, spans);
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, rel: PathBuf, mut f: Option<FileCache>) {
+        if let Some(f) = &mut f {
+            f.rel = rel.clone();
+            f.tx = self.chan.as_ref().map(|(tx, _)| tx.clone());
+        }
+        if self.map.insert(rel.clone(), f).is_none() {
+            self.lru.push_back(rel);
+        }
+        while self.lru.len() > KEPT {
+            if let Some(old) = self.lru.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+
+    fn remove(&mut self, rel: &Path) {
+        self.map.remove(rel);
+        self.lru.retain(|p| p != rel);
+    }
+}
+
+/// Quelques fils qui lisent, analysent et colorent les fichiers demandés, les demandes les
+/// plus récentes d'abord (ce qu'on regarde, après un défilement).
+fn spawn_loaders(ctx: &egui::Context) -> (Sender<Req>, Receiver<Done>) {
+    let (req_tx, req_rx) = mpsc::channel::<Req>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let queue = Arc::new(Mutex::new(req_rx));
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+    for _ in 0..workers {
+        let (queue, done, ctx) = (queue.clone(), done_tx.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("tenet-search-files".into()).spawn(move || {
+            loop {
+                // Tout ce qui attend, le plus récent d'abord.
+                let batch: Vec<Req> = {
+                    let rx = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let Ok(first) = rx.recv() else { return };
+                    std::iter::once(first).chain(rx.try_iter().take(8)).collect()
+                };
+                for req in batch.into_iter().rev() {
+                    let d = match req {
+                        Req::Load { abs, rel, line } => {
+                            let mut f = FileCache::load(&abs);
+                            if let Some(f) = &mut f {
+                                f.want(line);
+                            }
+                            Done::Loaded(rel, f)
+                        }
+                        Req::Spans { rel, doc, chunk } => {
+                            let spans = FileCache::chunk_spans(&doc, chunk);
+                            Done::Spans { rel, doc, chunk, spans }
+                        }
+                    };
+                    if done.send(d).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+    (req_tx, done_rx)
 }
 
 /// État de l'onglet.
@@ -58,8 +233,7 @@ impl FileCache {
 pub struct View {
     pub selected: usize,
     collapsed: HashSet<PathBuf>,
-    files: HashMap<PathBuf, Option<FileCache>>,
-    lru: VecDeque<PathBuf>,
+    files: Files,
     /// Décalage de l'aperçu (en lignes) par rapport au résultat centré.
     preview_offset: f32,
     shown_selected: Option<usize>,
@@ -80,8 +254,8 @@ impl View {
             self.files.remove(rel);
         }
         for (rel, text) in texts {
-            self.files.insert(rel.clone(), Some(FileCache::from_text(&root.join(&rel), &text)));
-            self.lru.push_back(rel);
+            let f = FileCache::from_text(&root.join(&rel), &text);
+            self.files.insert(rel, Some(f));
         }
         self.applied = Some((results, with.chars().count()));
     }
@@ -94,21 +268,18 @@ impl View {
         }
     }
 
+    /// Des fichiers sont en cours de lecture.
+    #[cfg(test)]
+    pub(crate) fn loading(&self) -> bool {
+        !self.files.loading.is_empty()
+    }
+
     fn status(&self, path: &Path) -> Option<bool> {
         self.applied.as_ref().and_then(|(m, _)| m.get(path).copied())
     }
 
-    fn file(&mut self, root: &Path, rel: &Path) -> Option<&mut FileCache> {
-        if !self.files.contains_key(rel) {
-            self.files.insert(rel.to_path_buf(), FileCache::load(&root.join(rel)));
-            self.lru.push_back(rel.to_path_buf());
-            while self.lru.len() > 48 {
-                if let Some(old) = self.lru.pop_front() {
-                    self.files.remove(&old);
-                }
-            }
-        }
-        self.files.get_mut(rel).and_then(|f| f.as_mut())
+    fn file(&mut self, ctx: &egui::Context, root: &Path, rel: &Path, line: usize) -> Option<&mut FileCache> {
+        self.files.get(ctx, root, rel, line)
     }
 }
 
@@ -143,32 +314,53 @@ fn match_bg() -> Color32 {
     Color32::from_rgba_unmultiplied(0x3d, 0x59, 0xa1, 150)
 }
 
+/// Caractères mis en page au plus pour une ligne : bien plus qu'un écran n'en montre. Une
+/// ligne de fichier minifié en compte des dizaines de milliers ; la mettre en page entière à
+/// chaque image coûtait des millisecondes par ligne.
+const MAX_CHARS: usize = 600;
+
 /// Mise en page d'une ligne de code : couleurs de syntaxe, occurrences surlignées (barrées
-/// avec leur remplaçant en mode remplacement), à partir de la colonne `from`.
+/// avec leur remplaçant en mode remplacement), à partir de la colonne `from` (et pour
+/// `MAX_CHARS` caractères au plus). `spans` est trié, sans chevauchement.
 pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], repl: &[String], from: usize, mark: Mark, cut: bool) -> LayoutJob {
     let replace = if let Mark::Replace(w) = mark { Some(w) } else { None };
     let font = FontId::monospace(CODE);
     let mut job = LayoutJob::default();
-    let chars: Vec<char> = line.chars().collect();
+    // Colonnes `from..end` seulement.
+    let chars: Vec<char> = line.chars().skip(from).take(MAX_CHARS).collect();
+    let end = from + chars.len();
     if cut {
         job.append("… ", 0.0, TextFormat::simple(font.clone(), theme::FAINT));
     }
-    let style_at = |col: usize| -> (Color32, bool) {
-        match spans.iter().find(|s| s.0 <= col && col < s.1) {
-            Some(s) => theme::syntax(s.2),
-            None => (theme::code_text(), false),
+    // Les colonnes ne font qu'avancer : la tranche courante suit.
+    let mut si = spans.partition_point(|s| s.1 <= from);
+    let mut style_at = |col: usize| -> (Color32, bool) {
+        while si < spans.len() && spans[si].1 <= col {
+            si += 1;
+        }
+        match spans.get(si) {
+            Some(s) if s.0 <= col => theme::syntax(s.2),
+            _ => (theme::code_text(), false),
         }
     };
     let in_match = |col: usize| ranges.iter().position(|r| r.0 <= col && col < r.1);
     let mut i = from;
-    while i < chars.len() {
-        let (color, italic) = style_at(i);
+    let mut style = style_at(i);
+    while i < end {
+        let (color, italic) = style;
         let m = in_match(i);
         let mut j = i + 1;
-        while j < chars.len() && style_at(j) == (color, italic) && in_match(j) == m {
+        loop {
+            if j >= end {
+                break;
+            }
+            style = style_at(j);
+            if style != (color, italic) || in_match(j) != m {
+                break;
+            }
             j += 1;
         }
-        let text: String = chars[i..j].iter().map(|c| if *c == '\t' { ' ' } else { *c }).collect();
+        let text: String = chars[i - from..j - from].iter().map(|c| if *c == '\t' { ' ' } else { *c }).collect();
         let mut f = TextFormat { font_id: font.clone(), color, italics: italic, ..Default::default() };
         if let Some(k) = m {
             match replace {
@@ -246,13 +438,17 @@ pub(crate) enum Mark<'a> {
     Done,
 }
 
-/// Les occurrences d'une ligne d'un fichier (les résultats d'un fichier se suivent).
-fn hit_at(items: &[Hit], around: usize, path: &Path, line: usize) -> Option<usize> {
+/// Les résultats du fichier `path` qui entourent `around` (ceux d'un fichier se suivent).
+fn hit_run(items: &[Hit], around: usize, path: &Path) -> std::ops::Range<usize> {
     let mut a = around;
     while a > 0 && items[a - 1].path == path {
         a -= 1;
     }
-    (a..items.len()).take_while(|&i| items[i].path == path).find(|&i| items[i].line == line)
+    let mut b = around;
+    while b < items.len() && items[b].path == path {
+        b += 1;
+    }
+    a..b
 }
 
 pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut View) -> Outcome {
@@ -529,24 +725,6 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
                     }
                     let x = r.min.x + 72.0;
                     let avail = r.max.x - x - 8.0;
-                    let (line, spans): (String, Spans) = match view.file(root, &hit.path) {
-                        Some(f) if f.lines.get(hit.line).is_some() => {
-                            let l = f.lines[hit.line].clone();
-                            let s = f.spans(hit.line).to_vec();
-                            (l, s)
-                        }
-                        _ => (hit.text.clone(), Vec::new()),
-                    };
-                    // Sans le retrait ; une ligne longue commence peu avant l'occurrence.
-                    let indent = line.chars().take_while(|c| c.is_whitespace()).count();
-                    let char_w = CODE * 0.6;
-                    let fits = (avail / char_w) as usize;
-                    let mut from = indent;
-                    let col0 = view.ranges(hit).first().map_or(hit.col, |r| r.0);
-                    let cut = col0 > from + fits * 2 / 3;
-                    if cut {
-                        from = col0.saturating_sub(16);
-                    }
                     let status = view.status(&hit.path);
                     let ranges = view.ranges(hit);
                     let mark = match (status, head.replace) {
@@ -554,7 +732,21 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
                         (_, Some(w)) => Mark::Replace(w),
                         _ => Mark::Find,
                     };
-                    let mut job = code_job(&line, &spans, &ranges, &hit.repl, from, mark, cut);
+                    let (line, spans): (&str, &[(usize, usize, Highlight)]) = match view.file(ui.ctx(), root, &hit.path, hit.line).and_then(|f| f.line(hit.line)) {
+                        Some(l) => l,
+                        None => (&hit.text, &[]),
+                    };
+                    // Sans le retrait ; une ligne longue commence peu avant l'occurrence.
+                    let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+                    let char_w = CODE * 0.6;
+                    let fits = (avail / char_w) as usize;
+                    let mut from = indent;
+                    let col0 = ranges.first().map_or(hit.col, |r| r.0);
+                    let cut = col0 > from + fits * 2 / 3;
+                    if cut {
+                        from = col0.saturating_sub(16);
+                    }
+                    let mut job = code_job(line, spans, &ranges, &hit.repl, from, mark, cut);
                     job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                     let g = pt.layout_job(job);
                     pt.with_clip_rect(r).galley(pos2(x, cy - g.size().y / 2.0), g, theme::code_text());
@@ -629,8 +821,9 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
     let applied = view.applied.clone();
     let applied = applied.as_ref();
     let applied_here = applied.and_then(|(m, _)| m.get(&path).copied());
-    let Some(file) = view.file(root, &path) else {
-        pt.text(code.center(), egui::Align2::CENTER_CENTER, crate::i18n::t("Aperçu indisponible"), FontId::proportional(13.0), theme::FAINT);
+    let Some(file) = view.files.get(ui.ctx(), root, &path, sel_line) else {
+        let msg = if view.files.is_loading(&path) { crate::i18n::t("Chargement…") } else { crate::i18n::t("Aperçu indisponible") };
+        pt.text(code.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::FAINT);
         return None;
     };
     let len = file.lines.len();
@@ -649,6 +842,8 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
     let common = file.lines[first.min(len)..end].iter().filter(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0);
     let from = if sel_col.saturating_sub(common) + 8 > cols { sel_col + 12 - cols } else { common };
     pt.rect_filled(Rect::from_min_max(code.min, pos2(code.min.x + gutter, code.max.y)), 0.0, theme::EDITOR_BG);
+    // Les résultats de ce fichier autour de la sélection (ils se suivent).
+    let same = hit_run(items, sel, &path);
     let mut open = None;
     for k in 0..n.min(len - first.min(len)) {
         let l = first + k;
@@ -659,9 +854,7 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
             pt.rect_filled(Rect::from_min_size(row.min, vec2(2.5, line_h)), 0.0, theme::ACCENT);
         }
         pt.text(pos2(code.min.x + gutter, row.center().y), egui::Align2::RIGHT_CENTER, (l + 1).to_string(), FontId::monospace(11.5), if l == sel_line { theme::ACCENT_TEXT } else { theme::FAINT });
-        let text = file.lines[l].clone();
-        let spans = file.spans(l).to_vec();
-        let at = hit_at(items, sel, &path, l);
+        let at = same.clone().find(|&i| items[i].line == l);
         let ranges = at.map(|i| ranges_for(applied, &items[i])).unwrap_or_default();
         let repl: &[String] = at.map_or(&[], |i| items[i].repl.as_slice());
         let mark = match (applied_here, head.replace) {
@@ -669,7 +862,8 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
             (_, Some(w)) => Mark::Replace(w),
             _ => Mark::Find,
         };
-        let mut job = code_job(&text, &spans, &ranges, repl, from.min(text.chars().count()), mark, from > common);
+        let (text, spans) = file.line(l).unwrap_or(("", &[]));
+        let mut job = code_job(text, spans, &ranges, repl, from, mark, from > common);
         job.wrap = egui::text::TextWrapping { max_width: code.max.x - x0 - 8.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = pt.layout_job(job);
         pt.galley(pos2(x0, row.center().y - g.size().y / 2.0), g, theme::code_text());

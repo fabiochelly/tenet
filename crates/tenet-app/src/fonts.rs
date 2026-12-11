@@ -21,6 +21,16 @@ const UI_STACK: &[&str] = &[".SF NS", "System Font", "SF Pro Text", "SF Pro", "H
 const UI_STACK: &[&str] = &["Segoe UI", "Inter", "Roboto", "Noto Sans"];
 #[cfg(not(any(windows, target_os = "macos")))]
 const UI_STACK: &[&str] = &["Inter", "Roboto", "Noto Sans", "Liberation Sans", "DejaVu Sans"];
+/// Les recours pour les symboles absents des polices choisies (⏵ ✻ ◐ ❯ ⎿…, très utilisés par
+/// les programmes du terminal comme Claude Code) : toutes celles présentes, dans l'ordre, avant
+/// la police d'emoji. Chasse fixe d'abord, pour garder l'alignement des colonnes.
+#[cfg(target_os = "macos")]
+const SYMBOL_STACK: &[&str] = &["Menlo", "Apple Symbols", "STIX Two Math"];
+#[cfg(windows)]
+const SYMBOL_STACK: &[&str] = &["Cascadia Mono", "Consolas", "Segoe UI Symbol", "Cambria Math"];
+#[cfg(not(any(windows, target_os = "macos")))]
+const SYMBOL_STACK: &[&str] = &["DejaVu Sans Mono", "Adwaita Mono", "Noto Sans Symbols 2", "Noto Sans Symbols", "Noto Sans Math", "Symbola", "DejaVu Sans"];
+
 /// Taille optique des polices d'interface variables qui en ont l'axe (SF, Inter variable) :
 /// celle du texte courant, pas des titres.
 const UI_OPTICAL_SIZE: f32 = 14.0;
@@ -324,16 +334,22 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>, ui_family: Option
     // familles ; sans elle, ces caractères s'affichent en rectangles barrés. La police Noto
     // Emoji (monochrome) qu'il embarque est remise en dernier recours partout.
     definitions.font_data.insert("emoji".to_owned(), Arc::new(FontData::from_static(epaint_default_fonts::NOTO_EMOJI_REGULAR)));
-    // macOS : les touches ⌘ ⌥ ⇧ des raccourcis (absentes des polices embarquées) viennent
-    // d'Apple Symbols, police du système.
-    let symbols = cfg!(target_os = "macos")
-        && blob(std::path::Path::new("/System/Library/Fonts/Apple Symbols.ttf")).is_some_and(|b| {
-            definitions.font_data.insert("symbols".to_owned(), Arc::new(FontData::from_blob(b, 0)));
-            true
-        });
+    // Les symboles absents (touches ⌘ ⌥ ⇧ de macOS, ⏵ ✻ ◐ des programmes du terminal) : les
+    // polices de symboles du système, en recours.
+    let mut symbols: Vec<String> = Vec::new();
+    for family in SYMBOL_STACK {
+        let Some(face) = best(&faces, family, FONTCONFIG_REGULAR) else { continue };
+        let name = format!("symbols-{family}");
+        if let Some(data) = font_data(face, FONTCONFIG_REGULAR, None, &mut files) {
+            definitions.font_data.insert(name.clone(), Arc::new(data));
+            symbols.push(name);
+        }
+    }
     for (family, mut list) in families {
-        if symbols {
-            list.push("symbols".to_owned());
+        for s in &symbols {
+            if !list.contains(s) {
+                list.push(s.clone());
+            }
         }
         list.push("emoji".to_owned());
         definitions.families.insert(family, list);
