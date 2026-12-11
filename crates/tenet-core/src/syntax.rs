@@ -44,6 +44,12 @@ pub enum Highlight {
     PhpVariable,
     /// `<?php`, `?>`.
     PhpTag,
+    /// HTML : nom d'attribut (`class`, `href`).
+    HtmlAttribute,
+    /// HTML : valeur d'attribut.
+    HtmlValue,
+    /// HTML : `<`, `>`, `</`, `/>`.
+    HtmlDelimiter,
     /// Mot-clé SQL dans une chaîne qui contient une requête.
     SqlKeyword,
     /// Le reste d'une telle chaîne : noms de tables, de colonnes, alias.
@@ -69,7 +75,7 @@ impl Highlight {
 }
 
 impl Highlight {
-    const ALL: [Highlight; 37] = [
+    const ALL: [Highlight; 40] = [
         Self::Comment,
         Self::Keyword,
         Self::Modifier,
@@ -97,6 +103,9 @@ impl Highlight {
         Self::Decorator,
         Self::PhpVariable,
         Self::PhpTag,
+        Self::HtmlAttribute,
+        Self::HtmlValue,
+        Self::HtmlDelimiter,
         Self::SqlKeyword,
         Self::SqlString,
         Self::SqlFunction,
@@ -109,7 +118,7 @@ impl Highlight {
         Self::SqlPunct,
     ];
 
-    fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
         Self::ALL.get((v as usize).wrapping_sub(1)).copied()
     }
 
@@ -117,6 +126,9 @@ impl Highlight {
     fn from_capture(name: &str) -> Option<Self> {
         const TABLE: &[(&str, Highlight)] = &[
             ("comment", Highlight::Comment),
+            ("html.attribute", Highlight::HtmlAttribute),
+            ("html.value", Highlight::HtmlValue),
+            ("html.delimiter", Highlight::HtmlDelimiter),
             ("variable.php", Highlight::PhpVariable),
             ("tag.php", Highlight::PhpTag),
             ("keyword.modifier", Highlight::Modifier),
@@ -176,7 +188,7 @@ impl Highlight {
 /// Grammaire, requête de coloration et requête de structure d'un langage, compilées une fois.
 pub(crate) struct LangConfig {
     pub highlights: Query,
-    capture_map: Vec<Option<Highlight>>,
+    pub(crate) capture_map: Vec<Option<Highlight>>,
     pub outline: Option<Query>,
 }
 
@@ -221,6 +233,16 @@ fn php_highlights() -> String {
     q
 }
 
+/// La requête de HTML, avec ses propres catégories pour les attributs, leurs valeurs et les
+/// chevrons (que chaque thème peut distinguer), et les entités (`&amp;`).
+fn html_highlights() -> String {
+    let q = tree_sitter_html::HIGHLIGHTS_QUERY
+        .replace("(attribute_name) @attribute", "(attribute_name) @html.attribute")
+        .replace("(attribute_value) @string", "(attribute_value) @html.value\n(quoted_attribute_value \"\\\"\" @html.value)\n(quoted_attribute_value \"'\" @html.value)")
+        .replace("] @punctuation.bracket", "] @html.delimiter");
+    format!("{q}\n(entity) @constant\n\"=\" @html.delimiter\n")
+}
+
 /// Une chaîne qui commence par une requête SQL.
 fn sql_start() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -241,10 +263,15 @@ pub fn string_content(text: &str) -> (usize, usize) {
         return (s, e);
     }
     let mut s = b.iter().take_while(|c| c.is_ascii_alphabetic()).count();
+    // Chaîne brute de Rust : r#"…"#.
+    let hashes = b[s..].iter().take_while(|&&c| c == b'#').count();
+    s += hashes;
     let Some(&q) = b.get(s).filter(|q| matches!(q, b'"' | b'\'' | b'`')) else { return (0, text.len()) };
     let n = if b.len() >= s + 6 && b[s..s + 3] == [q, q, q] { 3 } else { 1 };
     s += n;
-    let e = if b.len() >= s + n && b[b.len() - n..].iter().all(|&c| c == q) { b.len() - n } else { b.len() };
+    let tail = n + hashes;
+    let closed = b.len() >= s + tail && b[b.len() - tail..b.len() - hashes].iter().all(|&c| c == q) && b[b.len() - hashes..].iter().all(|&c| c == b'#');
+    let e = if closed { b.len() - tail } else { b.len() };
     (s, e.max(s))
 }
 
@@ -373,7 +400,8 @@ fn build_config(lang: Language) -> Option<&'static LangConfig> {
         Language::Tsx => try_build(tree_sitter_typescript::LANGUAGE_TSX.into(), &js_ts(tree_sitter_typescript::HIGHLIGHTS_QUERY), TS_OUTLINE)
             .or_else(|| try_build(tree_sitter_typescript::LANGUAGE_TSX.into(), tree_sitter_typescript::HIGHLIGHTS_QUERY, TS_OUTLINE)),
         Language::Css => try_build(tree_sitter_css::LANGUAGE.into(), tree_sitter_css::HIGHLIGHTS_QUERY, ""),
-        Language::Html => try_build(tree_sitter_html::LANGUAGE.into(), tree_sitter_html::HIGHLIGHTS_QUERY, ""),
+        Language::Html => try_build(tree_sitter_html::LANGUAGE.into(), &html_highlights(), "")
+            .or_else(|| try_build(tree_sitter_html::LANGUAGE.into(), tree_sitter_html::HIGHLIGHTS_QUERY, "")),
         Language::Rust => try_build(tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY, RUST_OUTLINE),
         Language::Bash => try_build(tree_sitter_bash::LANGUAGE.into(), tree_sitter_bash::HIGHLIGHT_QUERY, ""),
         Language::Json => try_build(tree_sitter_json::LANGUAGE.into(), tree_sitter_json::HIGHLIGHTS_QUERY, ""),
@@ -587,7 +615,7 @@ impl Syntax {
         let mut owner: HashMap<(usize, usize), usize> = HashMap::new();
         let mut cursor = QueryCursor::new();
         cursor.set_byte_range(start_byte..end_byte);
-        let mut sql_strings: Vec<(usize, usize)> = Vec::new();
+        let mut strings: Vec<Node> = Vec::new();
         let mut captures = cursor.captures(&self.config.highlights, tree.root_node(), RopeText(rope));
         while let Some((m, index)) = captures.next() {
             let cap = m.captures()[*index];
@@ -595,8 +623,8 @@ impl Syntax {
                 continue;
             };
             let r = cap.node.byte_range();
-            if hl == Highlight::String && r.len() < 64 * 1024 && sql_strings.last().is_none_or(|l: &(usize, usize)| r.start >= l.1) {
-                sql_strings.push((r.start, r.end));
+            if hl == Highlight::String && r.len() < 64 * 1024 && strings.last().is_none_or(|l| r.start >= l.end_byte()) {
+                strings.push(cap.node);
             }
             let key = (r.start, r.end);
             if let Some(&pattern) = owner.get(&key)
@@ -610,13 +638,41 @@ impl Syntax {
                 paint[a - start_byte..b - start_byte].fill(hl as u8);
             }
         }
+        // HTML : le CSS des <style>, le JavaScript des <script>, des attributs style et on….
+        if self.language == Language::Html {
+            let text = |r: Range<usize>| rope.byte_slice(r).to_string();
+            for (r, lang) in crate::inject::html_embedded(tree.root_node(), Some(start_byte..end_byte), &text) {
+                let bytes = text(r.clone());
+                crate::inject::paint_embedded(&mut paint, start_byte, r, lang, bytes.as_bytes());
+            }
+        }
         // SQL dans les chaînes : les mots-clés des chaînes qui commencent par une requête, là où
         // rien d'autre n'est coloré (les variables interpolées gardent leur couleur).
         let string = Highlight::String as u8;
-        for (a, b) in sql_strings {
+        for node in strings {
+            // Seul le corps d'un nowdoc est coloré ; son étiquette dit le langage.
+            let node = if node.kind() == "nowdoc_body" { node.parent().unwrap_or(node) } else { node };
+            let (a, b) = (node.start_byte(), node.end_byte());
             let text = rope.byte_slice(a..b).to_string();
-            if !sql_start().is_match(&text) {
-                continue;
+            let injected = if sql_start().is_match(&text) {
+                Some(Language::Sql)
+            } else {
+                // Gabarit JavaScript étiqueté : html`…`.
+                let tag = node
+                    .parent()
+                    .filter(|p| p.kind() == "call_expression")
+                    .and_then(|p| p.child_by_field_name("function"))
+                    .filter(|f| f.kind() == "identifier" && f.byte_range().len() <= 8)
+                    .map(|f| rope.byte_slice(f.byte_range()).to_string());
+                crate::inject::injected_language(self.language, &text, tag.as_deref())
+            };
+            match injected {
+                None => continue,
+                Some(Language::Sql) => {}
+                Some(lang) => {
+                    paint_injection(&mut paint, start_byte, rope, node, &text, lang);
+                    continue;
+                }
             }
             // Toute la chaîne est du SQL : ce qui est encore « chaîne » le devient.
             let (sa, sb) = (a.max(start_byte), b.min(end_byte));
@@ -679,6 +735,44 @@ impl Syntax {
     }
 }
 
+/// Colore une chaîne qui contient un autre langage (`lang`) : ce qui y est encore « chaîne »
+/// prend les couleurs de ce langage, comme dans un fichier de ce type ; les zones interpolées
+/// gardent les leurs. `paint` couvre les octets à partir de `start_byte`.
+fn paint_injection(paint: &mut [u8], start_byte: usize, rope: &Rope, node: Node, text: &str, lang: Language) {
+    let a = node.start_byte();
+    let end_byte = start_byte + paint.len();
+    let (ca, cb) = string_content(text);
+    let holes = crate::inject::holes(node, |i| rope.get_byte(i));
+    let rel: Vec<Range<usize>> = holes.iter().filter_map(|h| {
+        let (s, e) = (h.start.max(a + ca), h.end.min(a + cb));
+        (s < e).then(|| s - a - ca..e - a - ca)
+    }).collect();
+    // Dans un nowdoc ou une chaîne entre apostrophes de PHP, `\"` n'est pas un échappement, mais
+    // l'y masquer ne change rien à l'analyse d'un balisage.
+    let masked = crate::inject::mask(&text[ca..cb], &rel, lang, !text.starts_with("<<<"));
+    let spans = crate::inject::spans(lang, &masked);
+    let string = Highlight::String as u8;
+    let in_hole = |i: usize| holes.iter().any(|h| h.contains(&i));
+    // Le texte de la chaîne devient du texte ordinaire, puis les jetons du langage s'y peignent.
+    let (sa, sb) = ((a + ca).max(start_byte), (a + cb).min(end_byte));
+    if sa >= sb {
+        return;
+    }
+    for i in sa..sb {
+        if paint[i - start_byte] == string && !in_hole(i) {
+            paint[i - start_byte] = 0;
+        }
+    }
+    for &(s, e, hl) in spans.iter() {
+        let (s, e) = ((a + ca + s as usize).max(sa), (a + ca + e as usize).min(sb));
+        for i in s..e {
+            if paint[i - start_byte] == 0 && !in_hole(i) {
+                paint[i - start_byte] = hl as u8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +786,95 @@ mod tests {
         for yes in ["'UPDATE t SET a = 1'", "\"UPDATE \"", "'update `users` set x = 2 where id = 1'", "'SELECT * FROM t'", "'DELETE FROM t'", "'SHOW TABLES'", "<<<SQL\nUPDATE t\nSET a = 1\nSQL"] {
             assert!(is_sql_string(yes), "{yes}");
         }
+    }
+
+    /// La catégorie du caractère où commence `needle` (n-ième occurrence) à la ligne `line`.
+    fn hl_at(d: &Document, line: usize, needle: &str, nth: usize) -> Option<Highlight> {
+        let text = d.line_text(line).to_string();
+        let byte = text.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("{needle} absent de {text}")).0;
+        let col = text[..byte].chars().count();
+        d.highlight_lines(line..line + 1)[0].iter().find(|s| s.0 <= col && col < s.1).map(|s| s.2)
+    }
+
+    #[test]
+    fn html_in_php_heredoc_with_interpolation() {
+        let src = "<?php\n$h = <<<HTML\n<div class=\"box\" id=\"{$a['k']}\">Bonjour $name</div>\n<!-- note -->\nHTML;\n$n = <<<'HTM'\n<p>{$x}</p>\nHTM;\n";
+        let d = Document::new(src, Language::Php);
+        assert_eq!(hl_at(&d, 2, "div", 0), Some(Highlight::Tag));
+        assert_eq!(hl_at(&d, 2, "<", 0), Some(Highlight::HtmlDelimiter));
+                assert_eq!(hl_at(&d, 2, "box", 0), Some(Highlight::HtmlValue));
+        assert_eq!(hl_at(&d, 2, "class", 0), Some(Highlight::HtmlAttribute));
+        assert_eq!(hl_at(&d, 2, "$a", 0), Some(Highlight::PhpVariable));
+        assert_eq!(hl_at(&d, 2, "'k'", 0), Some(Highlight::String), "la clé reste une chaîne PHP");
+        assert_eq!(hl_at(&d, 2, "Bonjour", 0), None, "texte ordinaire, comme dans un .html");
+        assert_eq!(hl_at(&d, 2, "$name", 0), Some(Highlight::PhpVariable));
+        assert_eq!(hl_at(&d, 2, "div", 1), Some(Highlight::Tag), "la balise fermante après une variable");
+        assert_eq!(hl_at(&d, 3, "note", 0), Some(Highlight::Comment));
+        assert_eq!(hl_at(&d, 6, "p", 0), Some(Highlight::Tag), "nowdoc <<<'HTM'");
+    }
+
+    #[test]
+    fn html_in_ordinary_strings() {
+        let d = Document::new("<?php\n$x = '<div class=\"x\">';\n$y = \"<a href=\\\"#\\\">$t</a>\";\n", Language::Php);
+        assert_eq!(hl_at(&d, 1, "div", 0), Some(Highlight::Tag));
+        assert_eq!(hl_at(&d, 1, "class", 0), Some(Highlight::HtmlAttribute));
+        assert_eq!(hl_at(&d, 1, "'", 0), Some(Highlight::String), "les guillemets restent des guillemets");
+        assert_eq!(hl_at(&d, 2, "a href", 0), Some(Highlight::Tag));
+        assert_eq!(hl_at(&d, 2, "href", 0), Some(Highlight::HtmlAttribute));
+        assert_eq!(hl_at(&d, 2, "$t", 0), Some(Highlight::PhpVariable));
+
+        let d = Document::new("const t = `<li class=\"a\">${item}</li>`;\nconst c = css`a { color: red; }`;\n", Language::JavaScript);
+        assert_eq!(hl_at(&d, 0, "li", 0), Some(Highlight::Tag));
+        assert_eq!(hl_at(&d, 0, "class", 0), Some(Highlight::HtmlAttribute));
+        assert_ne!(hl_at(&d, 0, "item", 0), Some(Highlight::Tag));
+        assert_ne!(hl_at(&d, 0, "item", 0), None);
+        assert_eq!(hl_at(&d, 0, "li", 1), Some(Highlight::Tag));
+        assert_eq!(hl_at(&d, 1, "color", 0), Some(Highlight::Property));
+
+        let d = Document::new("s = \"<p>x</p>\"\nr = r#\"<b>y</b>\"#\n", Language::Python);
+        assert_eq!(hl_at(&d, 0, "p", 0), Some(Highlight::Tag));
+        let d = Document::new("let r = r#\"<b>y</b>\"#;\n", Language::Rust);
+        assert_eq!(hl_at(&d, 0, "b>", 0), Some(Highlight::Tag));
+    }
+
+    #[test]
+    fn other_heredoc_languages() {
+        let d = Document::new("<?php\n$c = <<<CSS\nbody { color: red; }\nCSS;\n$j = <<<JSON\n{\"a\": 1}\nJSON;\n$s = <<<JS\nconst a = 1;\nJS;\n", Language::Php);
+        assert_eq!(hl_at(&d, 2, "color", 0), Some(Highlight::Property));
+        assert_eq!(hl_at(&d, 5, "1", 0), Some(Highlight::Number));
+        assert_eq!(hl_at(&d, 8, "const", 0), Some(Highlight::Keyword));
+    }
+
+    #[test]
+    fn strings_that_are_not_markup_stay_strings() {
+        let d = Document::new("<?php\n$c = 'a < b'; $d = \"<=\"; $e = 'Option<T> attendu'; $f = <<<EOT\nBonjour <\nEOT;\n", Language::Php);
+        for (line, needle) in [(1, "a <"), (1, " b'"), (1, "<="), (1, "T>"), (2, "Bonjour")] {
+            assert_eq!(hl_at(&d, line, needle, 0), Some(Highlight::String), "{needle}");
+        }
+        // Un fichier HTML ne réinjecte pas du HTML dans ses valeurs d'attribut.
+        let d = Document::new("<p title=\"<b>x</b>\">y</p>", Language::Html);
+        assert_eq!(hl_at(&d, 0, "b>", 0), Some(Highlight::HtmlValue));
+    }
+
+    #[test]
+    fn css_and_js_inside_html() {
+        let src = "<style>\nbody { color: red; }\n</style>\n<script>\nconst a = 1;\n</script>\n<p style=\"margin: 0\" onclick=\"go(1)\" title=\"x\">t</p>\n<script type=\"text/template\">const b</script>\n";
+        let d = Document::new(src, Language::Html);
+        assert_eq!(hl_at(&d, 1, "color", 0), Some(Highlight::Property));
+        assert_eq!(hl_at(&d, 4, "const", 0), Some(Highlight::Keyword));
+        assert_eq!(hl_at(&d, 4, "1", 0), Some(Highlight::Number));
+        assert_eq!(hl_at(&d, 6, "margin", 0), Some(Highlight::Property));
+        assert_eq!(hl_at(&d, 6, "go", 0), Some(Highlight::Variable), "comme dans un .js");
+        assert_eq!(hl_at(&d, 6, "1)", 0), Some(Highlight::Number));
+        assert_eq!(hl_at(&d, 6, "x\"", 0), Some(Highlight::HtmlValue), "un attribut ordinaire reste une valeur");
+        assert_ne!(hl_at(&d, 7, "const", 0), Some(Highlight::Keyword), "<script type=\"text/template\">");
+        // Même chose dans du HTML écrit dans une chaîne PHP.
+        let d = Document::new("<?php\n$h = <<<HTML\n<div style=\"color: {$c}\" onclick=\"go($id)\"></div>\n<script>let x = 2;</script>\nHTML;\n", Language::Php);
+        assert_eq!(hl_at(&d, 2, "color", 0), Some(Highlight::Property));
+        assert_eq!(hl_at(&d, 2, "$c", 0), Some(Highlight::PhpVariable));
+        assert_eq!(hl_at(&d, 2, "go", 0), Some(Highlight::Variable));
+        assert_eq!(hl_at(&d, 2, "$id", 0), Some(Highlight::PhpVariable));
+        assert_eq!(hl_at(&d, 3, "let", 0), Some(Highlight::Keyword));
     }
 
     #[test]
