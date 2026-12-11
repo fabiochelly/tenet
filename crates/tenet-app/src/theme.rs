@@ -26,7 +26,7 @@ pub const ACCENT_FILL: Color32 = rgb(0x5e6ad2);
 pub const ORANGE: Color32 = rgb(0xf0a45a);
 pub const SUCCESS: Color32 = rgb(0x4cc38a);
 pub const DANGER: Color32 = rgb(0xf06a6f);
-pub const WARNING: Color32 = rgb(0xefb44c);
+pub const WARNING: Color32 = rgb(0xd9731f);
 pub const RADIUS: u8 = 7;
 pub const RADIUS_SM: u8 = 5;
 
@@ -36,6 +36,8 @@ pub const EDITOR_BG: Color32 = rgb(0x14161d);
 pub const CURRENT_LINE: Color32 = rgb(0x07080a);
 pub const GUIDE: Color32 = rgb(0x1f222a);
 pub const GUIDE_ACTIVE: Color32 = rgb(0x4a5175);
+/// Ce que le curseur allume : coins et soulignés des occurrences du nom.
+pub const GOLD: Color32 = rgb(0xe0af68);
 /// Couple d'accolades, de parenthèses ou de guillemets sous le curseur.
 pub const PAIR_FILL: Color32 = rgb(0x262b45);
 pub const PAIR_STROKE: Color32 = rgb(0x5a63a8);
@@ -78,8 +80,6 @@ pub const SQL_SPINE_TOP: Color32 = rgb(0xbb9af7);
 pub const SQL_SPINE_BOTTOM: Color32 = rgb(0x7dcfff);
 /// Opacité du texte proposé par l'IA (en couleurs, atténué).
 pub const GHOST: f32 = 0.45;
-/// Variables réaffectées : leur couleur mêlée à moitié de ce vert (vert très pâle en sombre).
-pub const REWRITTEN: Color32 = Color32::from_rgb(0xa8, 0xf0, 0xa0);
 
 /// Marques git de la gouttière et couleurs de l'explorateur.
 pub const GIT_ADDED: Color32 = rgb(0x4f9e6c);
