@@ -26,7 +26,7 @@ pub const ACCENT_FILL: Color32 = rgb(0x5e6ad2);
 pub const ORANGE: Color32 = rgb(0xf0a45a);
 pub const SUCCESS: Color32 = rgb(0x4cc38a);
 pub const DANGER: Color32 = rgb(0xf06a6f);
-pub const WARNING: Color32 = rgb(0xd9731f);
+pub const WARNING: Color32 = rgb(0xe49435);
 pub const RADIUS: u8 = 7;
 pub const RADIUS_SM: u8 = 5;
 
