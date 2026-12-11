@@ -59,11 +59,14 @@ fn table() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
 }
 
 /// Un texte de l'interface dans la langue choisie.
+/// Un texte traduit. Une clé « texte§sens » distingue deux sens d'un même mot français
+/// (« Annuler§défaire » : Undo ; « Annuler » : Cancel) ; le français n'en affiche que le texte.
 pub fn t(fr: &'static str) -> &'static str {
+    let plain = fr.split_once('§').map_or(fr, |(text, _)| text);
     match lang() {
-        Lang::Fr => fr,
-        Lang::En => table().get(fr).map_or(fr, |p| p.0),
-        Lang::Es => table().get(fr).map_or(fr, |p| p.1),
+        Lang::Fr => plain,
+        Lang::En => table().get(fr).map_or(plain, |p| p.0),
+        Lang::Es => table().get(fr).map_or(plain, |p| p.1),
     }
 }
 
@@ -265,7 +268,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Fermer l'onglet", "Close tab", "Cerrar pestaña"),
     ("Rouvrir l'onglet fermé", "Reopen closed tab", "Reabrir pestaña cerrada"),
     ("Quitter", "Quit", "Salir"),
-    ("Annuler", "Undo", "Deshacer"),
+    ("Annuler", "Cancel", "Cancelar"),
+    ("Annuler§défaire", "Undo", "Deshacer"),
     ("Rétablir", "Redo", "Rehacer"),
     ("Couper", "Cut", "Cortar"),
     ("Copier", "Copy", "Copiar"),
@@ -1264,6 +1268,9 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("{} à droite seulement", "{} right only", "{} solo a la derecha"),
     ("{} à gauche seulement", "{} left only", "{} solo a la izquierda"),
     ("Choisissez les deux dossiers à comparer", "Choose the two folders to compare", "Elija las dos carpetas que comparar"),
+    ("Comparaison…", "Comparing…", "Comparando…"),
+    ("… {} ligne(s) de plus, dans le code", "… {} more line(s), in the source", "… {} línea(s) más, en el código"),
+    ("… (paragraphe coupé, la suite est dans le code)", "… (paragraph cut, the rest is in the source)", "… (párrafo cortado, el resto está en el código)"),
     ("Comparaison des fichiers… {} restant(s)", "Comparing files… {} left", "Comparando archivos… {} restante(s)"),
     ("Comparer les deux fichiers", "Compare the two files", "Comparar los dos archivos"),
     ("Copie en cours…", "Copying…", "Copiando…"),
@@ -1299,6 +1306,12 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Seulement les différences", "Differences only", "Solo las diferencias"),
     ("Taille", "Size", "Tamaño"),
     // Guide interactif
+    ("Parcourir le serveur", "Browse the server", "Explorar el servidor"),
+    ("Dossier parent", "Parent folder", "Carpeta superior"),
+    ("Connexion…", "Connecting…", "Conectando…"),
+    ("Connexion au serveur…", "Connecting to the server…", "Conectando al servidor…"),
+    ("Aucun sous-dossier", "No subfolders", "Sin subcarpetas"),
+    ("Choisir ce dossier", "Choose this folder", "Elegir esta carpeta"),
     ("nombre ou null", "number or null", "número o null"),
     ("le nom d'une police installée entre guillemets droits, par exemple Inter", "the name of an installed font in straight quotes, for example Inter", "el nombre de una fuente instalada entre comillas rectas, por ejemplo Inter"),
     ("le nom d'une police à chasse fixe entre guillemets droits, par exemple JetBrains Mono", "the name of a monospace font in straight quotes, for example JetBrains Mono", "el nombre de una fuente monoespaciada entre comillas rectas, por ejemplo JetBrains Mono"),
@@ -1357,6 +1370,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Entrée : montrer pas à pas", "Enter: show step by step", "Intro: mostrar paso a paso"),
     // Aperçu des images, archives et binaires
     ("Image illisible : {}", "Unreadable image: {}", "Imagen ilegible: {}"),
+    ("format inconnu", "unknown format", "formato desconocido"),
+    ("{} × {} pixels : trop grande pour être affichée", "{} × {} pixels: too large to display", "{} × {} píxeles: demasiado grande para mostrarla"),
     ("Chargement…", "Loading…", "Cargando…"),
     ("{} fichier(s)", "{} file(s)", "{} archivo(s)"),
     ("{} décompressé", "{} uncompressed", "{} descomprimido"),
@@ -1774,6 +1789,11 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Impossible de lire {} ({})", "Cannot read {} ({})", "No se puede leer {} ({})"),
     ("Lecture de {}…", "Reading {}…", "Leyendo {}…"),
     ("Ligne {}, col. {}{}", "Ln {}, Col {}{}", "Lín. {}, col. {}{}"),
+    ("Mode simplifié", "Simplified mode", "Modo simplificado"),
+    ("Lignes très longues (fichier minifié).", "Very long lines (minified file).", "Líneas muy largas (archivo minificado)."),
+    ("Imbrication très profonde.", "Extremely deep nesting.", "Anidamiento muy profundo."),
+    ("Fichier très volumineux.", "Very large file.", "Archivo muy grande."),
+    ("Ouvert en texte brut : ni coloration, ni analyse, ni structure, ni serveur de langage. L'édition reste complète.", "Opened as plain text: no highlighting, analysis, structure or language server. Editing works fully.", "Abierto como texto plano: sin coloreado, análisis, estructura ni servidor de lenguaje. La edición funciona por completo."),
     ("{} sélectionnés", "{} selected", "{} seleccionados"),
     ("Ligne {}, col. 1{}", "Ln {}, Col 1{}", "Lín. {}, col. 1{}"),
     ("{} lignes sélectionnées", "{} lines selected", "{} líneas seleccionadas"),
@@ -2316,6 +2336,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Sélectionnez d'abord la colonne à remplir : une cellule sélectionne toute sa colonne, une plage limite le remplissage à ses lignes.", "Select the column to fill first: one cell selects its whole column, a range limits the fill to its rows.", "Seleccione primero la columna que rellenar: una celda selecciona toda su columna, un rango limita el relleno a sus filas."),
     ("{} cellule vide remplie avec celle du dessus", "Filled {} empty cell from above", "{} celda vacía rellenada con la de arriba"),
     ("{} cellules vides remplies avec celle du dessus", "Filled {} empty cells from above", "{} celdas vacías rellenadas con la de arriba"),
+    ("Journal des lenteurs et des plantages", "Slowdown and crash log", "Registro de lentitudes y fallos"),
+    ("Aucune lenteur ni aucun plantage noté", "No slowdown or crash recorded", "Ninguna lentitud ni fallo registrado"),
     ("OK", "OK", "Aceptar"),
     ("Supprimer les lignes", "Delete rows", "Eliminar las filas"),
     ("Le tableau a changé pendant le tri : l'ordre n'a pas été écrit.", "The table changed while sorting: the order was not written.", "La tabla cambió durante la ordenación: el orden no se escribió."),
@@ -2709,5 +2731,16 @@ mod tests {
             assert_eq!(shortcut("Ctrl-Maj-O"), "Ctrl-Maj-O");
         }
         CURRENT.store(Lang::Fr as u8, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod sense_tests {
+    #[test]
+    fn a_sense_marker_is_hidden_in_french_and_picks_the_translation() {
+        let (en, es) = super::table().get("Annuler§défaire").copied().unwrap();
+        assert_eq!((en, es), ("Undo", "Deshacer"));
+        assert_eq!(super::table().get("Annuler").map(|p| p.0), Some("Cancel"));
+        assert_eq!("Annuler§défaire".split_once('§').map(|(t, _)| t), Some("Annuler"));
     }
 }

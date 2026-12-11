@@ -431,3 +431,23 @@ fn reserved_word_array_key_in_string_parses() {
         assert!(!tree.root_node().has_error(), "{src}\n{}", tree.root_node().to_sexp());
     }
 }
+
+#[test]
+fn deep_expressions_do_not_overflow_the_stack() {
+    const N: usize = 20_000;
+    // `$a[0][0]…` et `((((…))))` : le nom vient de l'expression au fond (suffixé : elle
+    // existe déjà).
+    for (src, want) in [(format!("<?php\nfoo(«$items{}»);", "[0]".repeat(N)), "$items2"), (format!("<?php\nfoo(«{}$user{}»);", "(".repeat(N), ")".repeat(N)), "$user2")] {
+        let name = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let (s, sel) = marked(&src);
+                let tree = parse(P, &s);
+                suggest_variable(P, tree.root_node(), s.as_bytes(), sel)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(name, want);
+    }
+}

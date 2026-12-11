@@ -315,48 +315,74 @@ struct Taint<'s> {
 
 impl Taint<'_> {
     /// L'expression porte-t-elle une donnée de la requête non vérifiée ? Rend le nom de la source.
+    ///
+    /// Sans récursion : chaque forme rend sa réponse, ou s'en remet à des sous-expressions dans
+    /// l'ordre (la première qui répond l'emporte), d'où un parcours en profondeur sur une pile.
+    /// `'a' . $x . 'b' . …` sur des milliers de termes est un arbre aussi profond.
     fn of(&self, n: Node) -> Option<String> {
         let src = self.src;
-        match n.kind() {
-            "variable_name" => {
-                let v = text(n, src);
-                (SOURCES.contains(&v) || self.vars.contains(v)).then(|| v.to_string())
-            }
-            "subscript_expression" => {
-                let obj = n.named_child(0)?;
-                if text(obj, src) == "$_SERVER" {
-                    let k = n.named_child(1).map_or("", |k| text(k, src));
-                    let k = k.trim_matches(['\'', '"']);
-                    return (k.starts_with("HTTP_") || matches!(k, "REQUEST_URI" | "QUERY_STRING" | "PHP_SELF" | "PATH_INFO")).then(|| format!("$_SERVER['{k}']"));
+        let mut stack = vec![n];
+        let mut next: Vec<Node> = Vec::new();
+        while let Some(n) = stack.pop() {
+            next.clear();
+            match n.kind() {
+                "variable_name" => {
+                    let v = text(n, src);
+                    if SOURCES.contains(&v) || self.vars.contains(v) {
+                        return Some(v.to_string());
+                    }
                 }
-                self.of(obj)
-            }
-            "parenthesized_expression" => self.of(n.named_child(0)?),
-            "binary_expression" => {
-                let o = op(n, src);
-                if matches!(o, "." | "??") {
-                    self.of(n.child_by_field_name("left")?).or_else(|| self.of(n.child_by_field_name("right")?))
-                } else {
-                    None // calculs et comparaisons : un nombre ou un booléen
+                "subscript_expression" => {
+                    if let Some(obj) = n.named_child(0) {
+                        if text(obj, src) == "$_SERVER" {
+                            let k = n.named_child(1).map_or("", |k| text(k, src));
+                            let k = k.trim_matches(['\'', '"']);
+                            if k.starts_with("HTTP_") || matches!(k, "REQUEST_URI" | "QUERY_STRING" | "PHP_SELF" | "PATH_INFO") {
+                                return Some(format!("$_SERVER['{k}']"));
+                            }
+                        } else {
+                            next.push(obj);
+                        }
+                    }
                 }
+                "parenthesized_expression" => next.extend(n.named_child(0)),
+                "binary_expression" => {
+                    // Calculs et comparaisons : un nombre ou un booléen.
+                    if matches!(op(n, src), "." | "??")
+                        && let Some(l) = n.child_by_field_name("left")
+                    {
+                        next.push(l);
+                        next.extend(n.child_by_field_name("right"));
+                    }
+                }
+                "conditional_expression" => {
+                    next.extend(n.child_by_field_name("body"));
+                    next.extend(n.child_by_field_name("alternative"));
+                }
+                "assignment_expression" => next.extend(n.child_by_field_name("right")),
+                "cast_expression" => {
+                    let ty = n.child_by_field_name("type").map_or("", |t| text(t, src)).to_ascii_lowercase();
+                    if ty.contains("string") {
+                        next.extend(n.child_by_field_name("value"));
+                    }
+                }
+                "encapsed_string" | "heredoc" | "heredoc_body" | "array_creation_expression" | "array_element_initializer" | "argument" | "arguments" | "sequence_expression" => {
+                    let mut c = n.walk();
+                    next.extend(n.named_children(&mut c));
+                }
+                "function_call_expression" => {
+                    if let Some(f) = n.child_by_field_name("function")
+                        && TRANSPARENT.contains(&text(f, src).to_ascii_lowercase().as_str())
+                    {
+                        next.extend(n.child_by_field_name("arguments"));
+                    }
+                }
+                _ => {}
             }
-            "conditional_expression" => n.child_by_field_name("body").and_then(|b| self.of(b)).or_else(|| self.of(n.child_by_field_name("alternative")?)),
-            "assignment_expression" => self.of(n.child_by_field_name("right")?),
-            "cast_expression" => {
-                let ty = n.child_by_field_name("type").map_or("", |t| text(t, src)).to_ascii_lowercase();
-                if ty.contains("string") { self.of(n.child_by_field_name("value")?) } else { None }
-            }
-            "encapsed_string" | "heredoc" | "heredoc_body" | "array_creation_expression" | "array_element_initializer" | "argument" | "arguments" | "sequence_expression" => {
-                let mut c = n.walk();
-                let kids: Vec<Node> = n.named_children(&mut c).collect();
-                kids.into_iter().find_map(|k| self.of(k))
-            }
-            "function_call_expression" => {
-                let f = n.child_by_field_name("function")?;
-                if TRANSPARENT.contains(&text(f, src).to_ascii_lowercase().as_str()) { self.of(n.child_by_field_name("arguments")?) } else { None }
-            }
-            _ => None,
+            // À l'envers sur la pile : la première sous-expression sort la première.
+            stack.extend(next.iter().rev());
         }
+        None
     }
 }
 
@@ -379,13 +405,17 @@ fn condition_of(n: Node) -> Option<Node> {
     }
 }
 
+/// Les variables sous `n`, dans l'ordre du texte. Sans récursion (une condition peut être
+/// imbriquée sur des milliers de niveaux).
 fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
-    if n.kind() == "variable_name" {
-        out.push(text(n, src));
-    }
-    let mut c = n.walk();
-    for k in n.named_children(&mut c) {
-        vars_in(k, src, out);
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "variable_name" {
+            out.push(text(n, src));
+        }
+        let mut c = n.walk();
+        let kids: Vec<Node> = n.named_children(&mut c).collect();
+        stack.extend(kids.into_iter().rev());
     }
 }
 
@@ -597,5 +627,15 @@ function inner() { echo $_GET['q']; }
             "command-injection:'ls ' . $_GET['d']",
             "xss:$_GET['q']",
         ]);
+    }
+
+    #[test]
+    fn deep_expressions_do_not_overflow_the_stack() {
+        const N: usize = 20_000;
+        // Une donnée de la requête au fond d'une longue concaténation, puis vérifiée par une
+        // condition entre des milliers de parenthèses.
+        let src = format!("<?php\n$x = $_GET['a']{};\necho $x;\n$y = $_GET['b'];\nif ({}is_numeric($y){}) {{ echo $y; }}\n", " . 'b'".repeat(N), "(".repeat(N), ")".repeat(N));
+        let xss = std::thread::Builder::new().stack_size(256 << 10).spawn(move || hits(&src, "xss")).unwrap().join().unwrap();
+        assert_eq!(xss, vec!["$x"]);
     }
 }

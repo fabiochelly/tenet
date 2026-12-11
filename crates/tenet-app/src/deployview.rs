@@ -15,6 +15,8 @@ use crate::{theme, widgets};
 /// Ce que la fenêtre demande à l'application.
 pub enum Request {
     Test(Deployment),
+    /// Lister un dossier distant (vide : le dossier de connexion).
+    Browse(Deployment, String),
     /// La configuration a été enregistrée (l'app relit la sienne).
     Saved,
 }
@@ -33,6 +35,23 @@ pub struct DeployWindow {
     /// Suppression demandée : un second clic confirme.
     confirm_delete: bool,
     dirty: bool,
+    /// Le parcours du serveur ouvert sous une correspondance.
+    browse: Option<Browse>,
+}
+
+/// Parcours des dossiers distants, pour le chemin d'une correspondance.
+struct Browse {
+    /// Déploiement et rang de la correspondance.
+    id: String,
+    mapping: usize,
+    /// Le dossier demandé, en attente de réponse.
+    pending: Option<String>,
+    /// Le dossier affiché (absolu) et ses sous-dossiers.
+    dir: String,
+    dirs: Vec<String>,
+    error: Option<String>,
+    /// Le chemin saisi n'existe pas : repartir du dossier de connexion.
+    retry_home: bool,
 }
 
 impl DeployWindow {
@@ -46,6 +65,47 @@ impl DeployWindow {
         // Le premier déploiement du projet, sinon le premier.
         let ids = self.config.projects.get(root).cloned().unwrap_or_default();
         self.selected = self.config.deployments.iter().position(|d| ids.contains(&d.id)).unwrap_or(0);
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.secrets.clear();
+        self.browse = None;
+        self.dirty = false;
+        self.confirm_delete = false;
+    }
+
+    /// La réponse du serveur à un parcours.
+    pub fn listed(&mut self, id: &str, asked: &str, result: Result<(String, Vec<String>), String>) {
+        let Some(b) = self.browse.as_mut().filter(|b| b.id == id && b.pending.as_deref() == Some(asked)) else { return };
+        b.pending = None;
+        match result {
+            Ok((dir, dirs)) => {
+                b.dir = dir;
+                b.dirs = dirs;
+                b.error = None;
+            }
+            // Le chemin saisi est introuvable : le dossier de connexion, avec l'erreur affichée.
+            Err(e) => {
+                b.retry_home = b.dir.is_empty() && !asked.is_empty();
+                b.error = Some(e);
+            }
+        }
+    }
+
+    /// La fiche telle qu'à l'écran, avec les secrets saisis (pas encore enregistrés) scellés :
+    /// pour se connecter sans attendre l'enregistrement.
+    fn with_secrets(&self, d: &Deployment) -> Result<Deployment, String> {
+        let mut out = d.clone();
+        if let Some(plain) = self.secrets.get(&d.id).filter(|s| !s.is_empty()) {
+            let s = crate::deploy::seal(plain)?;
+            match &mut out.ssh.auth {
+                SshAuth::Password { password } => *password = Some(s),
+                SshAuth::Key { passphrase, .. } => *passphrase = Some(s),
+                SshAuth::Agent => {}
+            }
+        }
+        Ok(out)
     }
 
     /// Scelle les secrets saisis et enregistre.
@@ -72,7 +132,14 @@ impl DeployWindow {
         let screen = ctx.content_rect();
         let size = vec2(980.0f32.min(screen.width() - 40.0), 640.0f32.min(screen.height() - 40.0));
         let rect = Rect::from_center_size(screen.center(), size);
+        // Échap et la croix annulent, comme le bouton Annuler (sauf Échap qui ferme d'abord le
+        // parcours du serveur).
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if close && self.browse.is_some() {
+            self.browse = None;
+            close = false;
+        }
+        let mut ok = false;
         egui::Area::new(Id::unique("deploy-window")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
             // Voile derrière la fenêtre, dans son calque : toujours dessous, jamais par-dessus.
             ui.ctx().layer_painter(ui.layer_id()).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
@@ -132,8 +199,16 @@ impl DeployWindow {
                         let g = ui.painter().layout_job(job);
                         ui.painter().galley(pos2(foot.left() + 24.0, foot.center().y - g.size().y / 2.0), g, theme::MUTED);
                     }
-                    let save_r = Rect::from_min_size(pos2(foot.right() - 140.0, foot.center().y - 15.0), vec2(120.0, 30.0));
-                    if button(ui, save_r, "deploy-save", &t("Enregistrer"), Some(Icon::Check), true).clicked() || (self.dirty && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S))) {
+                    // OK enregistre et ferme ; Annuler rend les déploiements tels qu'à l'ouverture.
+                    let ok_r = Rect::from_min_size(pos2(foot.right() - 124.0, foot.center().y - 15.0), vec2(104.0, 30.0));
+                    let cancel_r = Rect::from_min_size(pos2(ok_r.left() - 114.0, ok_r.top()), vec2(104.0, 30.0));
+                    if button(ui, ok_r, "deploy-ok", &t("OK"), Some(Icon::Check), true).clicked() {
+                        ok = true;
+                    }
+                    if button(ui, cancel_r, "deploy-cancel", &t("Annuler"), None, false).clicked() {
+                        close = true;
+                    }
+                    if self.dirty && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
                         match self.save() {
                             Ok(()) => {
                                 self.message = Some((t("Déploiements enregistrés").to_string(), false));
@@ -143,12 +218,11 @@ impl DeployWindow {
                         }
                     }
                     if self.dirty {
-                        ui.painter().text(pos2(save_r.left() - 12.0, save_r.center().y), Align2::RIGHT_CENTER, t("modifications non enregistrées"), FontId::proportional(12.0), theme::WARNING);
+                        ui.painter().text(pos2(cancel_r.left() - 12.0, cancel_r.center().y), Align2::RIGHT_CENTER, t("modifications non enregistrées"), FontId::proportional(12.0), theme::WARNING);
                     }
                 });
         });
-        if close {
-            // Fermer enregistre : rien ne se perd.
+        if ok {
             if self.dirty {
                 match self.save() {
                     Ok(()) => out.push(Request::Saved),
@@ -158,7 +232,12 @@ impl DeployWindow {
                     }
                 }
             }
-            self.open = false;
+            self.close();
+        } else if close {
+            // Annuler : la configuration enregistrée (celle de l'ouverture, ou du dernier
+            // Ctrl-S) est relue ; les modifications et secrets saisis sont oubliés.
+            self.config = Config::load();
+            self.close();
         }
         out
     }
@@ -210,6 +289,7 @@ impl DeployWindow {
 
     fn form(&mut self, ui: &mut Ui, rect: Rect, root: &Path) -> Option<Request> {
         let mut req = None;
+        let mut req_browse: Option<Request> = None;
         let Some(d) = self.config.deployments.get(self.selected).cloned() else {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, t("Choisissez ou créez un déploiement"), FontId::proportional(13.0), theme::FAINT);
             return None;
@@ -303,9 +383,11 @@ impl DeployWindow {
             section(ui, &t("Correspondances"));
             ui.label(egui::RichText::new(t("Un fichier ou un dossier local, et son chemin sur le serveur. Le plus précis l'emporte.")).color(theme::FAINT).size(12.0));
             let mut remove = None;
+            let mut browse_at: Option<(usize, String)> = None;
+            let mut browse_close = false;
             for (i, m) in d2.mappings.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    let half = (w - 70.0) / 2.0;
+                    let half = (w - 104.0) / 2.0;
                     let mut local = m.local.to_string_lossy().into_owned();
                     field(ui, &mut local, &root.to_string_lossy(), half);
                     m.local = PathBuf::from(local.trim());
@@ -315,6 +397,16 @@ impl DeployWindow {
                     if incomplete {
                         ui.painter().rect_stroke(resp.rect.expand(1.0), 6.0, Stroke::new(1.0, theme::WARNING.gamma_multiply(0.7)), egui::StrokeKind::Outside);
                     }
+                    // « … » : parcourir le serveur, depuis le chemin saisi ou le dossier de connexion.
+                    let open_here = self.browse.as_ref().is_some_and(|b| b.id == d.id && b.mapping == i);
+                    let dots = ui.add(egui::Button::new(egui::RichText::new("…").color(theme::TEXT)).min_size(vec2(28.0, 24.0)).corner_radius(6.0).selected(open_here));
+                    if dots.on_hover_text(t("Parcourir le serveur")).clicked() {
+                        if open_here {
+                            browse_close = true;
+                        } else {
+                            browse_at = Some((i, m.remote.trim().to_string()));
+                        }
+                    }
                     let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                     widgets::close_cross(ui.painter(), xr.center(), 4.0, if xresp.hovered() { theme::DANGER } else { theme::FAINT });
                     if xresp.clicked() {
@@ -323,6 +415,40 @@ impl DeployWindow {
                 });
                 if !m.local.as_os_str().is_empty() && !m.local.exists() {
                     ui.label(egui::RichText::new(tr!("introuvable en local : {}", m.local.display())).color(theme::WARNING).size(11.5));
+                }
+                if let Some(b) = self.browse.as_mut().filter(|b| b.id == d.id && b.mapping == i) {
+                    match browser(ui, b, w) {
+                        Some(BrowseAction::Go(dir)) => browse_at = Some((i, dir)),
+                        Some(BrowseAction::Choose(dir)) => {
+                            m.remote = dir;
+                            browse_close = true;
+                        }
+                        Some(BrowseAction::Close) => browse_close = true,
+                        None => {}
+                    }
+                }
+            }
+            if let Some(b) = self.browse.as_mut().filter(|b| b.id == d.id && b.retry_home) {
+                b.retry_home = false;
+                browse_at = Some((b.mapping, String::new()));
+            }
+            if browse_close || remove.is_some() {
+                self.browse = None;
+            }
+            if let Some((i, dir)) = browse_at {
+                match self.with_secrets(&d2) {
+                    Ok(conn) => {
+                        let b = self.browse.get_or_insert_with(|| Browse { id: d.id.clone(), mapping: i, pending: None, dir: String::new(), dirs: Vec::new(), error: None, retry_home: false });
+                        if b.id != d.id || b.mapping != i {
+                            *b = Browse { id: d.id.clone(), mapping: i, pending: None, dir: String::new(), dirs: Vec::new(), error: None, retry_home: false };
+                        }
+                        b.pending = Some(dir.clone());
+                        if !dir.is_empty() {
+                            b.error = None;
+                        }
+                        req_browse = Some(Request::Browse(conn, dir));
+                    }
+                    Err(e) => self.message = Some((e, true)),
                 }
             }
             if let Some(i) = remove {
@@ -379,25 +505,91 @@ impl DeployWindow {
         }
         if req.is_some() {
             // Les secrets saisis servent au test sans attendre l'enregistrement.
-            let mut test = d2.clone();
-            if let Some(plain) = self.secrets.get(&d.id).filter(|s| !s.is_empty()) {
-                match crate::deploy::seal(plain) {
-                    Ok(s) => match &mut test.ssh.auth {
-                        SshAuth::Password { password } => *password = Some(s),
-                        SshAuth::Key { passphrase, .. } => *passphrase = Some(s),
-                        SshAuth::Agent => {}
-                    },
-                    Err(e) => {
-                        self.message = Some((e, true));
-                        return None;
-                    }
+            let test = match self.with_secrets(&d2) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.message = Some((e, true));
+                    return None;
                 }
-            }
+            };
             self.tests.insert(d.id.clone(), None);
             return Some(Request::Test(test));
         }
-        None
+        req_browse
     }
+}
+
+enum BrowseAction {
+    /// Ouvrir ce dossier.
+    Go(String),
+    /// Prendre ce dossier comme chemin distant.
+    Choose(String),
+    Close,
+}
+
+/// Le dossier parent d'un chemin distant absolu (« / » reste « / »).
+fn remote_parent(dir: &str) -> String {
+    let d = dir.trim_end_matches('/');
+    match d.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => d[..i].to_string(),
+    }
+}
+
+fn remote_join(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+/// Le parcours des dossiers distants, sous la correspondance : chemin, dossier parent,
+/// sous-dossiers (un clic entre), et « Choisir ce dossier ».
+fn browser(ui: &mut Ui, b: &Browse, w: f32) -> Option<BrowseAction> {
+    let mut action = None;
+    egui::Frame::new().fill(theme::FIELD).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(8.0).inner_margin(Margin::same(8)).show(ui, |ui| {
+        ui.set_width(w - 18.0);
+        ui.horizontal(|ui| {
+            let up = ui.add_enabled(!b.dir.is_empty() && b.dir != "/" && b.pending.is_none(), egui::Button::new("↑").min_size(vec2(26.0, 22.0)).corner_radius(5.0));
+            if up.on_hover_text(t("Dossier parent")).clicked() {
+                action = Some(BrowseAction::Go(remote_parent(&b.dir)));
+            }
+            let shown = if b.dir.is_empty() { t("Connexion…").to_string() } else { b.dir.clone() };
+            ui.label(egui::RichText::new(shown).monospace().color(theme::TEXT));
+            if b.pending.is_some() && !b.dir.is_empty() {
+                ui.spinner();
+            }
+        });
+        if let Some(e) = &b.error {
+            ui.label(egui::RichText::new(format!("✕ {e}")).color(theme::DANGER).size(12.0));
+        }
+        if b.pending.is_some() && b.dir.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new(t("Connexion au serveur…")).color(theme::MUTED).size(12.5));
+            });
+        } else if !b.dir.is_empty() {
+            egui::ScrollArea::vertical().id_salt(("deploy-browse", b.id.as_str(), b.mapping)).max_height(420.0).min_scrolled_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+                if b.dirs.is_empty() {
+                    ui.label(egui::RichText::new(t("Aucun sous-dossier")).color(theme::FAINT).size(12.0));
+                }
+                for name in &b.dirs {
+                    let row = ui.add(egui::Button::new(egui::RichText::new(format!("📁  {name}")).size(13.5).color(if name.starts_with('.') { theme::MUTED } else { theme::TEXT })).frame(false).min_size(vec2(w - 40.0, 26.0)));
+                    if row.clicked() && b.pending.is_none() {
+                        action = Some(BrowseAction::Go(remote_join(&b.dir, name)));
+                    }
+                }
+            });
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let choose = ui.add_enabled(!b.dir.is_empty() && b.pending.is_none(), egui::Button::new(egui::RichText::new(t("Choisir ce dossier")).color(theme::ACCENT_TEXT)).min_size(vec2(140.0, 26.0)).corner_radius(6.0));
+            if choose.clicked() {
+                action = Some(BrowseAction::Choose(b.dir.clone()));
+            }
+            if ui.add(egui::Button::new(t("Annuler")).min_size(vec2(80.0, 26.0)).corner_radius(6.0)).clicked() {
+                action = Some(BrowseAction::Close);
+            }
+        });
+    });
+    action
 }
 
 /// La première clé privée de ~/.ssh, pour préremplir.
@@ -475,4 +667,16 @@ fn button(ui: &mut Ui, r: Rect, id: &str, text: &str, icon: Option<Icon>, primar
     ui.painter().galley(pos2(x + iw, r.center().y - g.size().y / 2.0), g, theme::TEXT);
     let _ = Margin::ZERO;
     resp
+}
+
+#[cfg(test)]
+mod browse_tests {
+    #[test]
+    fn remote_parents_and_joins() {
+        assert_eq!(super::remote_parent("/var/www/site"), "/var/www");
+        assert_eq!(super::remote_parent("/var/"), "/");
+        assert_eq!(super::remote_parent("/"), "/");
+        assert_eq!(super::remote_join("/", "home"), "/home");
+        assert_eq!(super::remote_join("/home/u/", "www"), "/home/u/www");
+    }
 }

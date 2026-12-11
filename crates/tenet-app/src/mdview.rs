@@ -4,7 +4,7 @@
 //! garde sa mise en page tant que son contenu ne change pas, et seuls les blocs visibles sont
 //! dessinés. Le code des blocs ``` est coloré par la coloration de tenet (Tree-sitter).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use pulldown_cmark as md;
 use tenet_core::{Document, Language};
 
 use crate::editor::{EditorView, Metrics, ViewOptions};
-use crate::i18n::t;
+use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
 use crate::theme;
 
@@ -94,7 +94,7 @@ pub struct Block {
 struct Parser {
     out: Vec<Block>,
     starts: Vec<usize>,
-    quote: u8,
+    quote: u32,
     callouts: Vec<Option<Callout>>,
     lists: Vec<Option<u64>>,
     footnote: u8,
@@ -113,6 +113,60 @@ struct Parser {
     html: Option<(usize, String)>,
     table: Option<(Vec<Align>, Vec<Vec<Span>>, Vec<Vec<Vec<Span>>>, bool)>,
     slugs: HashMap<String, usize>,
+}
+
+/// Au plus, par bloc de l'aperçu (sa mise en page tient alors dans une image) : cellules d'un
+/// tableau (et au moins `MIN_TABLE_ROWS` lignes), lignes d'un bloc de code, octets d'un
+/// paragraphe ou d'un titre.
+const MAX_TABLE_CELLS: usize = 240;
+const MIN_TABLE_ROWS: usize = 8;
+const MAX_CODE_LINES: usize = 150;
+const MAX_TEXT_CHARS: usize = 2000;
+
+/// Le bloc borné (voir `Parser::push`), et la note qui dit ce qui manque.
+fn bound(kind: Kind) -> (Kind, Option<String>) {
+    match kind {
+        Kind::Table { align, head, mut rows } if rows.len() > MIN_TABLE_ROWS.max(MAX_TABLE_CELLS / head.len().max(1)) => {
+            let keep = MIN_TABLE_ROWS.max(MAX_TABLE_CELLS / head.len().max(1));
+            let more = rows.len() - keep;
+            rows.truncate(keep);
+            (Kind::Table { align, head, rows }, Some(tr!("… {} ligne(s) de plus, dans le code", more)))
+        }
+        Kind::Code { lang, text } if text.len() > MAX_CODE_LINES * 8 && text.split('\n').nth(MAX_CODE_LINES).is_some() => {
+            let total = text.split('\n').count();
+            let end = text.match_indices('\n').nth(MAX_CODE_LINES - 1).map_or(text.len(), |(i, _)| i);
+            (Kind::Code { lang, text: text[..end].to_string() }, Some(tr!("… {} ligne(s) de plus, dans le code", total - MAX_CODE_LINES)))
+        }
+        Kind::Para(spans) if spans.iter().map(|s| s.text.len()).sum::<usize>() > MAX_TEXT_CHARS => (Kind::Para(cut_spans(spans)), Some(t("… (paragraphe coupé, la suite est dans le code)").to_string())),
+        Kind::Heading(l, spans) if spans.iter().map(|s| s.text.len()).sum::<usize>() > MAX_TEXT_CHARS => (Kind::Heading(l, cut_spans(spans)), None),
+        k => (k, None),
+    }
+}
+
+/// Les premiers `MAX_TEXT_CHARS` octets (environ) d'un texte en morceaux, puis « … ».
+fn cut_spans(spans: Vec<Span>) -> Vec<Span> {
+    let mut left = MAX_TEXT_CHARS;
+    let mut out = Vec::new();
+    for mut s in spans {
+        if left == 0 {
+            break;
+        }
+        if s.text.len() > left {
+            let mut end = left;
+            while !s.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.text.truncate(end);
+            s.text.push('…');
+            // Une image en ligne coupée : son texte seulement.
+            s.image = None;
+            left = 0;
+        } else {
+            left -= s.text.len();
+        }
+        out.push(s);
+    }
+    out
 }
 
 /// Analyse un texte Markdown en blocs.
@@ -178,17 +232,26 @@ impl Parser {
     }
 
     fn push(&mut self, line: usize, kind: Kind, tight: bool) {
+        // Un bloc démesuré (tableau de 20 000 lignes, bloc de code de 60 000, paragraphe d'un
+        // mégaoctet) est coupé : sa mise en page prendrait des secondes ; la suite reste dans
+        // le code. Une note le dit.
+        let (kind, cut) = bound(kind);
         let block = Block {
             line,
             kind,
-            depth: self.lists.len() as u8 + self.footnote,
-            quote: self.quote,
+            // Bornés : 5 000 niveaux d'imbrication ne poussent pas le texte hors de l'écran.
+            depth: (self.lists.len() + self.footnote as usize).min(MAX_NEST) as u8,
+            quote: (self.quote as usize).min(MAX_NEST) as u8,
             callout: self.callouts.iter().rev().find_map(|c| *c),
             marker: self.marker.take(),
             tight,
             anchor: self.anchor.take(),
         };
         self.out.push(block);
+        if let Some(note) = cut {
+            let spans = vec![Span { text: note, style: ITALIC, ..Default::default() }];
+            self.out.push(Block { line, kind: Kind::Para(spans), depth: 0, quote: 0, callout: None, marker: None, tight: true, anchor: None });
+        }
     }
 
     fn begin_inline(&mut self, line: usize, explicit: bool) {
@@ -304,7 +367,8 @@ impl Parser {
                 }
                 Tag::BlockQuote(kind) => {
                     self.flush();
-                    self.quote += 1;
+                    // Saturé : 256 citations imbriquées ne doivent pas faire paniquer.
+                    self.quote = self.quote.saturating_add(1);
                     let c = kind.map(|k| match k {
                         md::BlockQuoteKind::Note => Callout::Note,
                         md::BlockQuoteKind::Tip => Callout::Tip,
@@ -350,7 +414,7 @@ impl Parser {
                 }
                 Tag::FootnoteDefinition(label) => {
                     self.flush();
-                    self.footnote += 1;
+                    self.footnote = self.footnote.saturating_add(1);
                     self.anchor = Some(format!("fn-{label}"));
                     self.marker = Some(Marker::Footnote(label.to_string()));
                 }
@@ -712,6 +776,8 @@ enum Body {
     Rule,
     Table { cols: Vec<f32>, align: Vec<Align>, rows: Vec<(f32, Vec<(Arc<Galley>, Vec<(Range<usize>, String)>)>)> },
     Image { tex: Option<TextureHandle>, size: Vec2, alt: Arc<Galley>, link: Option<String>, center: bool },
+    /// Pas encore mis en page (voir `relayout`) : sa hauteur estimée est celle de `Laid`.
+    Pending,
 }
 
 impl Body {
@@ -723,6 +789,7 @@ impl Body {
             Body::Rule => 2.0,
             Body::Table { rows, .. } => rows.iter().map(|r| r.0).sum::<f32>() + 1.0,
             Body::Image { size, .. } => size.y,
+            Body::Pending => 0.0,
         }
     }
 }
@@ -751,8 +818,12 @@ enum Action {
 const MAX_W: f32 = 820.0;
 const PAD: f32 = 32.0;
 const QUOTE_W: f32 = 20.0;
+/// Niveaux d'imbrication (listes, citations) au plus affichés ; au-delà, au même retrait.
+const MAX_NEST: usize = 16;
 const LIST_W: f32 = 28.0;
 const CODE_PAD: f32 = 14.0;
+/// Temps de mise en page de l'aperçu au plus par image (voir `relayout`).
+const LAYOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 
 pub struct Preview {
     pub mode: Mode,
@@ -762,7 +833,7 @@ pub struct Preview {
     key: Option<(u64, u32, u32, u64)>,
     items: Vec<Laid>,
     total_h: f32,
-    cache: HashMap<u64, Arc<Body>>,
+    cache: HashMap<u64, Arc<Body>, IdBuild>,
     images: HashMap<PathBuf, Img>,
     img_gen: u64,
     /// Part de la largeur donnée au code, en mode partagé.
@@ -774,7 +845,23 @@ pub struct Preview {
     editor_y: f32,
     synced_version: u64,
     copied: Option<usize>,
+    /// Analyse d'un gros document en cours sur un autre fil : (version, résultat).
+    parsing: Option<(u64, Arc<Mutex<Option<(Vec<Block>, Vec<u64>)>>>)>,
+    /// Empreinte du contenu de chaque bloc (pour retrouver sa mise en page).
+    hashes: Vec<u64>,
+    /// Tous les blocs sont mis en page (sinon : à poursuivre aux images suivantes, à partir de
+    /// `cursor`).
+    complete: bool,
+    cursor: usize,
+    /// La clé de la mise en page de chaque bloc.
+    keys: Vec<u64>,
+    /// Les points de synchronisation (voir `sync_points`), avec le nombre de lignes du code.
+    sync: Option<(usize, Arc<Vec<(f32, f32)>>)>,
 }
+
+/// Au-delà de cette taille, le document s'analyse sur un autre fil (l'aperçu garde l'analyse
+/// précédente en attendant) : 100 000 lignes, c'est un dixième de seconde à chaque frappe.
+const PARSE_ASYNC_BYTES: usize = 256 * 1024;
 
 impl Default for Preview {
     fn default() -> Self {
@@ -792,7 +879,7 @@ impl Default for Preview {
             key: None,
             items: Vec::new(),
             total_h: 0.0,
-            cache: HashMap::new(),
+            cache: HashMap::default(),
             images: HashMap::new(),
             img_gen: 0,
             split: 0.5,
@@ -801,6 +888,12 @@ impl Default for Preview {
             editor_y: f32::NAN,
             synced_version: u64::MAX,
             copied: None,
+            parsing: None,
+            hashes: Vec::new(),
+            complete: true,
+            cursor: 0,
+            keys: Vec::new(),
+            sync: None,
         }
     }
 }
@@ -952,17 +1045,69 @@ fn file_name(src: &str) -> String {
     src.rsplit('/').next().unwrap_or(src).to_string()
 }
 
-fn hash_of(block: &Block, width: f32, bs: f32, img_gen: u64) -> u64 {
+/// L'empreinte du contenu d'un bloc, calculée une fois par analyse.
+fn content_hash(block: &Block) -> u64 {
     let mut h = DefaultHasher::new();
     block.kind.hash(&mut h);
     block.quote.hash(&mut h);
-    width.to_bits().hash(&mut h);
-    bs.to_bits().hash(&mut h);
-    if matches!(block.kind, Kind::Image { .. }) {
-        img_gen.hash(&mut h);
-    }
     h.finish()
 }
+
+/// Une hauteur probable d'un bloc pas encore mis en page.
+fn estimate(b: &Block, w: f32, st: &Style) -> f32 {
+    let bs = st.bs;
+    let lh = (bs * 1.6).round();
+    let chars = |spans: &[Span]| spans.iter().map(|s| s.text.len()).sum::<usize>() as f32;
+    let per_line = (w / (bs * 0.5)).max(10.0);
+    match &b.kind {
+        Kind::Heading(level, spans) => {
+            let scale = match level {
+                1 => 2.0,
+                2 => 1.5,
+                3 => 1.25,
+                _ => 1.0,
+            };
+            (chars(spans) * scale / per_line).ceil().max(1.0) * bs * scale * 1.3
+        }
+        Kind::Para(spans) => (chars(spans) / per_line).ceil().max(1.0) * lh,
+        Kind::Code { text, .. } => text.split('\n').count() as f32 * (st.mono * 1.5).round() + CODE_PAD * 2.0,
+        Kind::Rule => 2.0,
+        Kind::Table { rows, .. } => (rows.len() + 1) as f32 * (lh + 16.0),
+        Kind::Image { .. } => bs * 6.0,
+        Kind::CalloutTitle(_) => lh,
+    }
+}
+
+/// La clé de la mise en page d'un bloc : son contenu, sa largeur, la taille du texte (et la
+/// génération des images pour une image). Un simple mélange : elle est calculée pour chaque
+/// bloc à chaque changement.
+fn key_of(content: u64, width: f32, bs: f32, img_gen: Option<u64>) -> u64 {
+    let mut k = content ^ 0x9E37_79B9_7F4A_7C15;
+    for v in [width.to_bits() as u64, bs.to_bits() as u64, img_gen.map_or(0, |g| g ^ 0xA5A5)] {
+        k = (k ^ v).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+    }
+    k
+}
+
+/// Un « hacheur » qui garde la clé telle quelle : les clés du cache sont déjà des empreintes.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ b as u64;
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+type IdBuild = std::hash::BuildHasherDefault<IdHasher>;
 
 /// Décode une image dans un fil (SVG rastérisé à la densité de l'écran).
 fn load_image(ctx: &Context, path: PathBuf, ppp: f32) -> Img {
@@ -1025,46 +1170,114 @@ impl Preview {
         }
     }
 
-    /// Met en page tous les blocs ; ceux qui n'ont pas changé reprennent leur mise en page.
-    fn relayout(&mut self, ui: &Ui, doc: &Document, width: f32, st: &Style) {
+    /// Met en page les blocs ; ceux qui n'ont pas changé reprennent leur mise en page (`fresh` :
+    /// le texte, la largeur ou les images ont changé). Au plus `LAYOUT_BUDGET` par image, plus
+    /// ceux qui tombent dans `near` (la vue, en coordonnées du contenu) : les autres gardent une
+    /// hauteur estimée et suivent aux images suivantes (un document de 100 000 blocs ne fige pas
+    /// l'écran). Rend vrai si tout est mis en page.
+    fn relayout(&mut self, ui: &Ui, doc: &Document, width: f32, st: &Style, near: Range<f32>, fresh: bool) -> bool {
+        let started = std::time::Instant::now();
         let bs = st.bs;
-        let mut used = HashSet::new();
-        let mut items = Vec::with_capacity(self.blocks.len());
+        // Où en est la vue : le bloc en haut, et son décalage, pour l'y laisser si des blocs
+        // au-dessus passent de leur hauteur estimée à leur vraie hauteur.
+        let anchor = (!self.complete && !fresh).then(|| {
+            let i = self.items.partition_point(|it| it.y + it.h <= self.offset);
+            self.items.get(i).map(|it| (i, it.y, self.offset - it.y))
+        });
+        if fresh {
+            let pending = Arc::new(Body::Pending);
+            let mut cache: HashMap<u64, Arc<Body>, IdBuild> = HashMap::with_capacity_and_hasher(self.blocks.len(), IdBuild::default());
+            let mut items = Vec::with_capacity(self.blocks.len());
+            self.keys.clear();
+            for (bi, b) in self.blocks.iter().enumerate() {
+                let x = b.quote as f32 * QUOTE_W + b.depth as f32 * LIST_W;
+                let w = (width - x).max(80.0);
+                let image = matches!(b.kind, Kind::Image { .. });
+                if let Kind::Image { src, .. } = &b.kind
+                    && let Some(path) = Self::image_path(doc, src)
+                    && !self.images.contains_key(&path)
+                {
+                    let img = if path.is_file() { load_image(ui.ctx(), path.clone(), ui.ctx().pixels_per_point()) } else { Img::Failed };
+                    self.images.insert(path, img);
+                }
+                let key = key_of(self.hashes.get(bi).copied().unwrap_or_default(), w, bs, image.then_some(self.img_gen));
+                let found = self.cache.remove(&key).or_else(|| cache.get(&key).cloned());
+                let (body, h) = match found {
+                    Some(body) => {
+                        cache.insert(key, body.clone());
+                        let h = body.height(bs);
+                        (body, h)
+                    }
+                    None => (pending.clone(), estimate(b, w, st)),
+                };
+                items.push(Laid { y: 0.0, h, x, bar_top: 0.0, body });
+                self.keys.push(key);
+            }
+            self.cache = cache;
+            self.items = items;
+            self.cursor = 0;
+            self.place(bs);
+        }
+        let is_pending = |it: &Laid| matches!(*it.body, Body::Pending);
+        // Ce qui est à l'écran d'abord, puis la suite dans l'ordre, tant qu'il reste du temps.
+        let from = self.items.partition_point(|it| it.y + it.h < near.start);
+        let todo: Vec<usize> = (from..self.items.len()).take_while(|&i| self.items[i].y <= near.end).filter(|&i| is_pending(&self.items[i])).collect();
+        let mut changed = !todo.is_empty();
+        // Ce qui est à l'écran (au moins un bloc par image), puis la suite, une à une : le temps
+        // est vérifié entre deux mises en page.
+        let near_done = self.layout_items(ui, doc, width, st, &todo, started);
+        while near_done && self.cursor < self.items.len() && started.elapsed() < LAYOUT_BUDGET {
+            if is_pending(&self.items[self.cursor]) {
+                changed = true;
+                self.layout_items(ui, doc, width, st, &[self.cursor], started);
+            }
+            self.cursor += 1;
+        }
+        if changed {
+            self.place(bs);
+        }
+        if let Some(Some((i, old_y, delta))) = anchor
+            && let Some(it) = self.items.get(i)
+            && (old_y - it.y).abs() > 0.5
+        {
+            self.jump = Some(it.y + delta);
+        }
+        self.complete = near_done && self.cursor >= self.items.len();
+        self.complete
+    }
+
+    /// Met en page les blocs `todo` (encore en attente) : le premier toujours, les suivants tant
+    /// que l'image a du temps (`LAYOUT_BUDGET` depuis `started`). Rend vrai si tous l'ont été.
+    fn layout_items(&mut self, ui: &Ui, doc: &Document, width: f32, st: &Style, todo: &[usize], started: std::time::Instant) -> bool {
+        for (n, &i) in todo.iter().enumerate() {
+            if n > 0 && started.elapsed() >= LAYOUT_BUDGET {
+                return false;
+            }
+            if !matches!(*self.items[i].body, Body::Pending) {
+                continue;
+            }
+            let w = (width - self.items[i].x).max(80.0);
+            let body = Arc::new(self.layout_block(ui, doc, &self.blocks[i], w, st));
+            self.cache.insert(self.keys[i], body.clone());
+            self.items[i].h = body.height(st.bs);
+            self.items[i].body = body;
+        }
+        true
+    }
+
+    /// Les positions des blocs, d'après leurs hauteurs (vraies ou estimées).
+    fn place(&mut self, bs: f32) {
+        self.sync = None;
         let mut y = 0.0;
         let mut prev: Option<&Block> = None;
-        for b in &self.blocks {
-            let x = b.quote as f32 * QUOTE_W + b.depth as f32 * LIST_W;
-            let w = (width - x).max(80.0);
-            if let Kind::Image { src, .. } = &b.kind
-                && let Some(path) = Self::image_path(doc, src)
-                && !self.images.contains_key(&path)
-            {
-                let img = if path.is_file() { load_image(ui.ctx(), path.clone(), ui.ctx().pixels_per_point()) } else { Img::Failed };
-                self.images.insert(path, img);
-            }
-            let key = hash_of(b, w, bs, self.img_gen);
-            used.insert(key);
-            let body = match self.cache.get(&key) {
-                Some(body) => body.clone(),
-                None => {
-                    let body = Arc::new(self.layout_block(ui, doc, b, w, st));
-                    self.cache.insert(key, body.clone());
-                    body
-                }
-            };
-            let gap = match prev {
-                None => 0.0,
-                Some(p) => gap_between(p, b) * bs,
-            };
+        for (b, it) in self.blocks.iter().zip(self.items.iter_mut()) {
+            let gap = prev.map_or(0.0, |p| gap_between(p, b) * bs);
             y += gap;
-            let h = body.height(bs);
-            let bar_top = if prev.is_some_and(|p| p.quote >= b.quote && b.quote > 0) && !matches!(b.kind, Kind::CalloutTitle(_)) { y - gap } else { y };
-            items.push(Laid { y, h, x, bar_top, body });
-            y += h;
+            it.bar_top = if prev.is_some_and(|p| p.quote >= b.quote && b.quote > 0) && !matches!(b.kind, Kind::CalloutTitle(_)) { y - gap } else { y };
+            it.y = y;
+            y += it.h;
             prev = Some(b);
         }
-        self.cache.retain(|k, _| used.contains(k));
-        self.items = items;
         self.total_h = y;
     }
 
@@ -1197,7 +1410,33 @@ impl Preview {
     }
 
     /// Les points (ligne source, ordonnée) qui servent à synchroniser les défilements.
-    fn sync_points(&self, doc: &Document) -> Vec<(f32, f32)> {
+    fn set_blocks(&mut self, blocks: Vec<Block>, hashes: Vec<u64>, version: u64) {
+        self.hashes = hashes;
+        // Les anciens blocs sont libérés sur un autre fil (80 000 blocs : quelques millisecondes).
+        let old = std::mem::replace(&mut self.blocks, blocks);
+        if old.len() > 10_000 {
+            std::thread::spawn(move || drop(old));
+        }
+        self.sync = None;
+        self.anchors = self.blocks.iter().enumerate().filter_map(|(i, b)| b.anchor.clone().map(|a| (a.to_lowercase(), i))).collect();
+        self.version = version;
+    }
+
+    /// Les points (ligne du code, hauteur dans l'aperçu), gardés tant que la mise en page et le
+    /// nombre de lignes ne changent pas (80 000 blocs : quelques millisecondes à chaque image).
+    fn sync_points(&mut self, doc: &Document) -> Arc<Vec<(f32, f32)>> {
+        let lines = doc.len_lines();
+        if let Some((n, pts)) = &self.sync
+            && *n == lines
+        {
+            return pts.clone();
+        }
+        let pts = Arc::new(self.compute_sync_points(lines));
+        self.sync = Some((lines, pts.clone()));
+        pts
+    }
+
+    fn compute_sync_points(&self, lines: usize) -> Vec<(f32, f32)> {
         let mut pts: Vec<(f32, f32)> = Vec::with_capacity(self.items.len() + 2);
         pts.push((0.0, 0.0));
         for (b, it) in self.blocks.iter().zip(&self.items) {
@@ -1207,7 +1446,7 @@ impl Preview {
             }
             pts.push((l, it.y + PAD));
         }
-        let end = doc.len_lines() as f32;
+        let end = lines as f32;
         if pts.last().is_some_and(|p| p.0 < end) {
             pts.push((end, self.total_h + PAD * 2.0));
         }
@@ -1220,15 +1459,46 @@ impl Preview {
         self.poll_images(&ctx);
         let body_size = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(14.0, |f| f.size);
         let st = Style { bs: (body_size + 1.0).round(), mono: (m.font.size - 1.5).max(9.0), text: theme::mix(theme::MUTED, theme::TEXT, 0.82) };
+        // Une analyse finie sur l'autre fil : adoptée.
+        if let Some((v, slot)) = &self.parsing
+            && let Some((blocks, hashes)) = slot.lock().ok().and_then(|mut s| s.take())
+        {
+            let v = *v;
+            self.parsing = None;
+            self.set_blocks(blocks, hashes, v);
+        }
         if self.version != doc.version() {
-            self.blocks = parse(&doc.rope.to_string());
-            self.anchors = self.blocks.iter().enumerate().filter_map(|(i, b)| b.anchor.clone().map(|a| (a.to_lowercase(), i))).collect();
-            self.version = doc.version();
+            if doc.rope.len_bytes() <= PARSE_ASYNC_BYTES {
+                let blocks = parse(&doc.rope.to_string());
+                let hashes = blocks.iter().map(content_hash).collect();
+                self.set_blocks(blocks, hashes, doc.version());
+            } else if self.parsing.is_none() {
+                // Une à la fois : la suivante partira de la version du moment.
+                // Le texte est copié sur l'autre fil (25 Mo : 40 ms) ; la corde se clone sans frais.
+                let (rope, v) = (doc.rope.clone(), doc.version());
+                let slot: Arc<Mutex<Option<(Vec<Block>, Vec<u64>)>>> = Default::default();
+                let out = slot.clone();
+                std::thread::spawn(move || {
+                    let blocks = parse(&rope.to_string());
+                    let hashes = blocks.iter().map(content_hash).collect();
+                    if let Ok(mut s) = out.lock() {
+                        *s = Some((blocks, hashes));
+                    }
+                });
+                self.parsing = Some((v, slot));
+            }
+        }
+        if self.parsing.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         let col_w = ((rect.width() - PAD * 2.0).min(MAX_W).max(160.0) / 4.0).floor() * 4.0;
         let key = (self.version, col_w.to_bits(), st.bs.to_bits() ^ st.mono.to_bits(), self.img_gen);
-        if self.key != Some(key) {
-            self.relayout(ui, doc, col_w, &st);
+        if self.key != Some(key) || !self.complete {
+            // Ce qui est à l'écran (et un écran de part et d'autre) est mis en page d'abord.
+            let near = (self.offset - rect.height()).max(0.0)..self.offset + rect.height() * 2.0;
+            if !self.relayout(ui, doc, col_w, &st, near, self.key != Some(key)) {
+                ctx.request_repaint();
+            }
             self.key = Some(key);
         }
         let pts = self.sync_points(doc);
@@ -1412,6 +1682,8 @@ impl Preview {
                 }
             }
             match &*it.body {
+                // Pas encore mis en page : rien, il le sera à l'image suivante.
+                Body::Pending => {}
                 Body::Text { galley, links, icon } => {
                     let mut gp = pos;
                     if let Some((ic, c)) = icon {
@@ -1477,7 +1749,16 @@ impl Preview {
                     let total_w: f32 = cols.iter().sum();
                     let r = Rect::from_min_size(pos, vec2(total_w, it.h));
                     let mut y = pos.y;
+                    let clip = painter.clip_rect();
                     for (ri, (h, cells)) in rows.iter().enumerate() {
+                        // Seulement les lignes à l'écran (un tableau de mille lignes).
+                        if y > clip.bottom() {
+                            break;
+                        }
+                        if y + h < clip.top() {
+                            y += h;
+                            continue;
+                        }
                         let row_r = Rect::from_min_size(pos2(pos.x, y), vec2(total_w, *h));
                         if ri == 0 {
                             painter.rect_filled(row_r, CornerRadius { nw: theme::RADIUS_SM, ne: theme::RADIUS_SM, sw: 0, se: 0 }, theme::RAISE);
@@ -1643,6 +1924,32 @@ mod tests {
         spans.iter().map(|s| s.text.as_str()).collect()
     }
 
+    /// Un Markdown pathologique : 5 000 niveaux de citations ou de listes (retrait borné, pas
+    /// de débordement de compteur), tableau, code et paragraphe démesurés (coupés, avec une note).
+    #[test]
+    fn pathological_documents_are_bounded() {
+        let quotes = parse(&format!("{} citation\n", ">".repeat(5000)));
+        assert!(!quotes.is_empty() && quotes.iter().all(|b| b.quote as usize <= MAX_NEST));
+        let lists: String = (0..5000).map(|i| format!("{}- niveau {i}\n", "  ".repeat(i))).collect();
+        let lists = parse(&lists);
+        assert!(!lists.is_empty() && lists.iter().all(|b| b.depth as usize <= MAX_NEST));
+        let mut table = String::from("| a | b | c | d | e |\n|---|---|---|---|---|\n");
+        for i in 0..5000 {
+            table.push_str(&format!("| {i} | x | y | z | w |\n"));
+        }
+        let t = parse(&table);
+        let Kind::Table { rows, .. } = &t[0].kind else { panic!("{:?}", t[0]) };
+        assert_eq!(rows.len(), MAX_TABLE_CELLS / 5);
+        assert!(matches!(&t[1].kind, Kind::Para(s) if text(s).contains(&(5000 - MAX_TABLE_CELLS / 5).to_string())));
+        let code = parse(&format!("```rust\n{}```\n", "let a = 1;\n".repeat(10_000)));
+        let Kind::Code { text: c, .. } = &code[0].kind else { panic!() };
+        assert_eq!(c.lines().count(), MAX_CODE_LINES);
+        assert_eq!(code.len(), 2);
+        let para = parse(&"*a **b _c `d ".repeat(50_000));
+        let total: usize = para.iter().map(|b| match &b.kind { Kind::Para(s) => text(s).len(), _ => 0 }).sum();
+        assert!(total < MAX_TEXT_CHARS + 500, "{total}");
+    }
+
     #[test]
     fn headings_paragraphs_and_lines() {
         let b = parse("# Titre\n\nUn *petit* **texte**\nsur deux lignes.\n\n## Titre\n");
@@ -1739,5 +2046,36 @@ mod tests {
     #[test]
     fn strips_html() {
         assert_eq!(strip_tags("<p>a <b>b</b><!-- c --></p>\n  d&nbsp;e"), "a b d e");
+    }
+}
+
+#[cfg(test)]
+mod deep_tests {
+    /// Un Markdown imbriqué sur des milliers de niveaux (citations, listes, liens, emphases,
+    /// HTML) se lit sans faire déborder la pile, même sur un fil à la pile courte.
+    #[test]
+    fn deeply_nested_markdown_does_not_overflow_the_stack() {
+        const N: usize = 20_000;
+        let inputs = [
+            format!("{}x\n", ">".repeat(N)),
+            format!("{}x\n", "- ".repeat(N)),
+            format!("{}x{}\n", "[".repeat(N), "](u)".repeat(N)),
+            format!("{}x{}\n", "*".repeat(N), "*".repeat(N)),
+            format!("{}x{}\n", "_a ".repeat(N), " a_".repeat(N)),
+            format!("{}x{}\n", "<div>".repeat(N), "</div>".repeat(N)),
+            format!("{}x{}\n", "![".repeat(N), "](i.png)".repeat(N)),
+            format!("```json\n{}1{}\n```\n", "[".repeat(N), "]".repeat(N)),
+        ];
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                for text in &inputs {
+                    let _ = super::parse(text);
+                }
+                let _ = super::code_highlights(tenet_core::Language::Json, &format!("{}1{}", "[".repeat(N), "]".repeat(N)));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

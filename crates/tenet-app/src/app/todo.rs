@@ -75,6 +75,10 @@ impl App {
                 continue;
             }
             self.todo.seen.insert(p.clone(), e.doc.version());
+            // Comme le parcours : pas au-delà de 2 Mo (relu en entier à chaque frappe sinon).
+            if e.doc.rope.len_bytes() > 2 << 20 {
+                continue;
+            }
             let found = todos(&e.doc.rope.to_string());
             let mut files = self.todo.files.lock().unwrap();
             if found.is_empty() {
@@ -91,7 +95,10 @@ impl App {
         }
         self.todo_refresh_tabs();
         let scanning = *self.todo.scanning.lock().unwrap();
-        let files = self.todo.files.lock().unwrap().clone();
+        // Lu sous le verrou, sans copie : des dizaines de milliers de TODO à chaque image
+        // coûtaient plus que l'image entière. Le parcours ne le prend qu'un instant, à la fin.
+        let shared = self.todo.files.clone();
+        let files = shared.lock().unwrap();
         let total: usize = files.values().map(Vec::len).sum();
         let title = if scanning { t("TODO…").to_string() } else { tr!("TODO ({})", total) };
         match Self::side_head(ctx, ui, &title, &[(Icon::IjRefresh, t("Relire le projet")), (Icon::IjCollapseAll, t("Tout replier"))]) {
@@ -108,41 +115,49 @@ impl App {
         let root = self.root.clone();
         let mut open: Option<(PathBuf, usize, usize)> = None;
         let mut toggle: Option<PathBuf> = None;
-        egui::ScrollArea::vertical().id_salt("side-todo").auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for (path, list) in &files {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let dir = path.strip_prefix(&root).ok().and_then(|p| p.parent()).map(|d| d.display().to_string()).unwrap_or_default();
-                let n = list.len().to_string();
-                let collapsed = self.todo.collapsed.contains(path);
-                let resp = Self::side_row(ctx, ui, 14.0, Some(icons::file_icon(&name)), &name, &dir, Some((&n, theme::MUTED)), false);
-                icons::paint(ui.painter(), if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::from_center_size(pos2(resp.rect.min.x + 14.0, resp.rect.center().y), vec2(11.0, 11.0)), theme::FAINT);
-                if resp.clicked() {
-                    toggle = Some(path.clone());
-                }
-                if collapsed {
-                    continue;
-                }
-                for td in list {
-                    let resp = Self::side_row(ctx, ui, 74.0, None, &td.text, &format!("{}", td.line + 1), None, false);
-                    // Le mot clé en pastille, avant le texte.
-                    let color = match td.kind {
-                        "FIXME" | "BUG" => theme::DANGER,
-                        "XXX" | "HACK" => theme::WARNING,
-                        _ => theme::ACCENT_TEXT,
-                    };
-                    let pt = ui.painter();
-                    let g = pt.layout_no_wrap(td.kind.to_string(), widgets::semibold(9.5), color);
-                    let r = Rect::from_min_size(pos2(resp.rect.min.x + 40.0, resp.rect.center().y - 8.0), vec2(g.size().x + 8.0, 16.0));
-                    pt.rect_filled(r, 4.0, crate::widgets::alpha(color, 0.14));
-                    pt.galley(pos2(r.min.x + 4.0, r.center().y - g.size().y / 2.0), g, color);
+        // Les rangées à plat (fichier, puis ses TODO s'il est déplié) : seules les visibles sont
+        // dessinées.
+        let mut rows: Vec<(&PathBuf, &Vec<Todo>, Option<usize>)> = Vec::new();
+        for (path, list) in files.iter() {
+            rows.push((path, list, None));
+            if !self.todo.collapsed.contains(path) {
+                rows.extend((0..list.len()).map(|k| (path, list, Some(k))));
+            }
+        }
+        ui.spacing_mut().item_spacing.y = 1.0;
+        egui::ScrollArea::vertical().id_salt("side-todo").auto_shrink([false, false]).show_rows(ui, 26.0, rows.len(), |ui, range| {
+            for &(path, list, k) in &rows[range] {
+                let Some(k) = k else {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let dir = path.strip_prefix(&root).ok().and_then(|p| p.parent()).map(|d| d.display().to_string()).unwrap_or_default();
+                    let n = list.len().to_string();
+                    let collapsed = self.todo.collapsed.contains(path);
+                    let resp = Self::side_row(ctx, ui, 14.0, Some(icons::file_icon(&name)), &name, &dir, Some((&n, theme::MUTED)), false);
+                    icons::paint(ui.painter(), if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::from_center_size(pos2(resp.rect.min.x + 14.0, resp.rect.center().y), vec2(11.0, 11.0)), theme::FAINT);
                     if resp.clicked() {
-                        open = Some((path.clone(), td.line, td.col));
+                        toggle = Some(path.clone());
                     }
+                    continue;
+                };
+                let td = &list[k];
+                let resp = Self::side_row(ctx, ui, 74.0, None, &td.text, &format!("{}", td.line + 1), None, false);
+                // Le mot clé en pastille, avant le texte.
+                let color = match td.kind {
+                    "FIXME" | "BUG" => theme::DANGER,
+                    "XXX" | "HACK" => theme::WARNING,
+                    _ => theme::ACCENT_TEXT,
+                };
+                let pt = ui.painter();
+                let g = pt.layout_no_wrap(td.kind.to_string(), widgets::semibold(9.5), color);
+                let r = Rect::from_min_size(pos2(resp.rect.min.x + 40.0, resp.rect.center().y - 8.0), vec2(g.size().x + 8.0, 16.0));
+                pt.rect_filled(r, 4.0, crate::widgets::alpha(color, 0.14));
+                pt.galley(pos2(r.min.x + 4.0, r.center().y - g.size().y / 2.0), g, color);
+                if resp.clicked() {
+                    open = Some((path.clone(), td.line, td.col));
                 }
             }
-            ui.add_space(12.0);
         });
+        drop(files);
         if let Some(p) = toggle
             && !self.todo.collapsed.remove(&p)
         {

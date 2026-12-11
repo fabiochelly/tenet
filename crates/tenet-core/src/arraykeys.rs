@@ -77,6 +77,29 @@ pub fn select_columns(sql: &str) -> Vec<String> {
 
 /// Le contenu d'une chaîne PHP (sans guillemets), interpolations gardées telles quelles.
 fn string_content(n: Node, src: &[u8]) -> Option<String> {
+    if n.kind() != "binary_expression" {
+        return literal_content(n, src);
+    }
+    // Concaténation : les morceaux littéraux suffisent pour la liste des colonnes. Sans
+    // récursion : `'a' . 'b' . …` sur des milliers de termes donne un arbre aussi profond.
+    let mut s = String::new();
+    let mut stack = vec![n];
+    while let Some(x) = stack.pop() {
+        if x.kind() == "binary_expression" {
+            let mut c = x.walk();
+            let kids: Vec<Node> = x.named_children(&mut c).collect();
+            stack.extend(kids.into_iter().rev());
+        } else if let Some(t) = literal_content(x, src) {
+            s.push_str(&t);
+        } else {
+            s.push_str(" ? ");
+        }
+    }
+    Some(s)
+}
+
+/// Le contenu d'un littéral de chaîne (chaîne, heredoc, nowdoc).
+fn literal_content(n: Node, src: &[u8]) -> Option<String> {
     match n.kind() {
         "string" | "encapsed_string" => {
             let t = text(n, src);
@@ -86,19 +109,6 @@ fn string_content(n: Node, src: &[u8]) -> Option<String> {
             let mut c = n.walk();
             let body: Vec<String> = n.named_children(&mut c).filter(|x| x.kind().ends_with("body")).map(|x| text(x, src).to_string()).collect();
             Some(body.join(""))
-        }
-        "binary_expression" => {
-            // Concaténation : les morceaux littéraux suffisent pour la liste des colonnes.
-            let mut s = String::new();
-            let mut c = n.walk();
-            for ch in n.named_children(&mut c) {
-                if let Some(x) = string_content(ch, src) {
-                    s.push_str(&x);
-                } else {
-                    s.push_str(" ? ");
-                }
-            }
-            Some(s)
         }
         _ => None,
     }
@@ -329,6 +339,14 @@ mod tests {
         assert_eq!(keys("<?php\n$rows = db::rows('SELECT name, body FROM vc_template');\nforeach ($rows as $k => $r) { echo $r[\"|\"]; }"), vec!["name", "body"]);
         assert_eq!(keys("<?php\nfunction f() { $o = ['a' => 1, 'b' => 2]; $o['c'] = 3; return $o['|']; }"), vec!["a", "b", "c"]);
         assert!(keys("<?php\nfunction f($x) { return $x['|']; }").is_empty());
+    }
+
+    #[test]
+    fn a_long_concatenation_does_not_overflow_the_stack() {
+        // `'…' . '…' . …` : un arbre aussi profond que la chaîne est longue.
+        let src = format!("<?php\nfunction f() {{\n $sql = 'SELECT id, name FROM t'{};\n $r = db::row($sql);\n echo $r['|'];\n}}", " . ' WHERE 1'".repeat(20_000));
+        let keys = std::thread::Builder::new().stack_size(256 << 10).spawn(move || keys(&src)).unwrap().join().unwrap();
+        assert_eq!(keys, vec!["id", "name"]);
     }
 
     #[test]

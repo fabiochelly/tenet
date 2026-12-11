@@ -19,6 +19,19 @@ use crate::selection::{self, Selection};
 use crate::syntax::{Highlight, Syntax};
 
 pub const TAB: usize = 4;
+/// Au-delà (caractères), une ligne est « très longue » (minifié, journal sur une ligne) :
+/// l'éditeur n'en traite que la partie visible, et ses colonnes affichées sont ses colonnes
+/// en caractères (tabulations comptées pour un) : les convertir coûterait un parcours de la
+/// ligne entière à chaque fois.
+pub const LONG_LINE: usize = 2000;
+/// Au-delà (octets), la structure se calcule sur un autre fil (des dizaines de ms pour un
+/// minifié de plusieurs Mo) ; la précédente sert en attendant.
+pub const ASYNC_OUTLINE_BYTES: usize = 256 * 1024;
+/// Au-delà de tant de déclarations, la structure se recalcule aussi sur un autre fil.
+pub const ASYNC_OUTLINE_ITEMS: usize = 2000;
+
+/// Une structure calculée sur un autre fil, et ce que ce calcul a appris.
+type OutlineJob = std::sync::Arc<std::sync::Mutex<Option<(Vec<OutlineItem>, Option<outline::Reuse>)>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Move {
@@ -70,6 +83,10 @@ pub struct Document {
     outline: Option<(u64, Vec<OutlineItem>)>,
     /// Ce que le dernier calcul de la structure a appris (voir outline::Reuse).
     outline_reuse: Option<outline::Reuse>,
+    /// Gros fichier : la structure en cours de calcul sur un autre fil, pour cette version.
+    outline_job: Option<(u64, OutlineJob)>,
+    /// Compte des structures calculées : ce qui en dépend se recalcule quand il change.
+    outline_stamp: u64,
     /// Régions repliées (ligne d'ouverture, dernière ligne cachée), triées, disjointes.
     pub folds: Vec<(usize, usize)>,
     /// Durée de la dernière modification (texte + analyse incrémentale), en microsecondes.
@@ -82,6 +99,61 @@ pub struct Document {
     /// Retour à la ligne automatique : rangées de chaque ligne pour la largeur affichée
     /// (None : lignes non coupées, rien n'est calculé).
     wrap: Option<crate::wrap::WrapCache>,
+    /// Fichier pathologique (minifié, imbriqué à l'extrême, énorme) ouvert en mode simplifié :
+    /// texte brut, sans analyse ; l'édition reste complète.
+    pub simplified: Option<Simplified>,
+}
+
+/// Pourquoi un fichier est ouvert en mode simplifié.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Simplified {
+    /// Lignes très longues (minifié : plus de 300 octets par ligne en moyenne, ou une ligne de
+    /// plus de 10 000).
+    LongLines,
+    /// Imbrication de plus de SIMPLIFIED_DEPTH niveaux (JSON ou code généré).
+    DeepNesting,
+    /// Plus de SIMPLIFIED_BYTES.
+    Huge,
+}
+
+/// Imbrication (crochets, accolades, parenthèses) au-delà de laquelle l'analyse est évitée.
+pub const SIMPLIFIED_DEPTH: usize = 500;
+/// Taille au-delà de laquelle l'analyse est évitée.
+pub const SIMPLIFIED_BYTES: usize = 32 << 20;
+
+/// Le texte est-il pathologique pour l'éditeur (analyse, coloration, structure) ? Un passage
+/// sur les octets.
+pub fn simplified_reason(text: &str) -> Option<Simplified> {
+    if text.len() > SIMPLIFIED_BYTES {
+        return Some(Simplified::Huge);
+    }
+    if text.len() < 4096 {
+        return None;
+    }
+    let (mut lines, mut line_len, mut longest) = (1usize, 0usize, 0usize);
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    for &b in text.as_bytes() {
+        line_len += 1;
+        match b {
+            b'\n' => {
+                lines += 1;
+                longest = longest.max(line_len);
+                line_len = 0;
+            }
+            b'{' | b'[' | b'(' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    longest = longest.max(line_len);
+    // L'imbrication d'abord : même sur une ligne, l'analyse y serait trop lente.
+    if deepest > SIMPLIFIED_DEPTH {
+        return Some(Simplified::DeepNesting);
+    }
+    (text.len() / lines > 300 || longest > 10_000).then_some(Simplified::LongLines)
 }
 
 impl Document {
@@ -101,17 +173,37 @@ impl Document {
             saved_version: 0,
             outline: None,
             outline_reuse: None,
+            outline_job: None,
+            outline_stamp: 0,
             folds: Vec::new(),
             last_edit_us: 0,
             surround: true,
             tracked: Vec::new(),
             wrap: None,
+            simplified: None,
         }
+    }
+
+    /// Un fichier pathologique. Minifié : analysé (`parse`) ou à analyser ailleurs, pour la
+    /// coloration des seuls morceaux affichés ; rien d'autre (structure, replis, erreurs).
+    /// Imbriqué à l'extrême ou énorme : texte brut, l'analyse elle-même coûterait trop.
+    fn new_simplified(text: &str, path: &Path, why: Simplified, parse: bool) -> Self {
+        let lang = Language::from_path(path);
+        let mut doc = Self::new(text, if why == Simplified::LongLines && parse { lang } else { Language::Plain });
+        if why == Simplified::LongLines {
+            doc.language = lang;
+        }
+        doc.path = Some(path.to_path_buf());
+        doc.simplified = Some(why);
+        doc
     }
 
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let bytes = std::fs::read(path)?;
         let text = String::from_utf8_lossy(&bytes);
+        if let Some(why) = simplified_reason(&text) {
+            return Ok(Self::new_simplified(&text, path, why, true));
+        }
         let mut doc = Self::new(&text, Language::from_path(path));
         doc.path = Some(path.to_path_buf());
         Ok(doc)
@@ -122,6 +214,9 @@ impl Document {
     pub fn open_plain(path: &Path) -> std::io::Result<Self> {
         let bytes = std::fs::read(path)?;
         let text = String::from_utf8_lossy(&bytes);
+        if let Some(why) = simplified_reason(&text) {
+            return Ok(Self::new_simplified(&text, path, why, false));
+        }
         let mut doc = Self::new(&text, Language::Plain);
         doc.language = Language::from_path(path);
         doc.path = Some(path.to_path_buf());
@@ -184,26 +279,38 @@ impl Document {
     /// le nouveau texte. Seule la partie différente est remplacée (curseurs et repliages restent
     /// en place ailleurs), l'opération s'annule par Ctrl-Z et le document est « enregistré ».
     pub fn reload_from(&mut self, text: &str) -> bool {
-        let old = self.rope.to_string();
-        if old == text {
+        let edit = reload_edit(&self.rope, text);
+        self.apply_reload(edit)
+    }
+
+    /// Applique un changement calculé par `reload_edit` (sur un autre fil, pour une version
+    /// du document qui doit être celle-ci).
+    pub fn apply_reload(&mut self, edit: Option<(Range<usize>, String)>) -> bool {
+        let Some((range, middle)) = edit else {
             self.saved_version = self.version;
             return false;
-        }
-        let (a, b): (Vec<char>, Vec<char>) = (old.chars().collect(), text.chars().collect());
-        let mut pre = 0;
-        while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
-            pre += 1;
-        }
-        let mut suf = 0;
-        while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
-            suf += 1;
-        }
-        let middle: String = b[pre..b.len() - suf].iter().collect();
+        };
         self.seal_history();
-        self.apply(vec![(pre..a.len() - suf, middle)], crate::history::Kind::Other);
+        self.apply(vec![(range, middle)], crate::history::Kind::Other);
         self.seal_history();
         self.saved_version = self.version;
         true
+    }
+
+    /// Prend la place du document : `other` est le même fichier relu et analysé sur un autre fil
+    /// (un changement trop gros pour être appliqué et réanalysé sur place, sans figer). La
+    /// version avance (tout ce qui en dépend se recalcule), les curseurs restent où ils peuvent,
+    /// l'historique d'annulation repart de zéro ; le document est « enregistré ».
+    pub fn replace_with(&mut self, mut other: Document) {
+        let version = self.version + 1;
+        other.path = self.path.take();
+        other.sels = std::mem::take(&mut self.sels);
+        other.primary = self.primary;
+        other.surround = self.surround;
+        other.version = version;
+        other.saved_version = version;
+        *self = other;
+        self.clamp_sels();
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -269,16 +376,31 @@ impl Document {
 
     /// Colonne affichée (tabulations développées) d'une colonne en caractères.
     pub fn visual_col(&self, line: usize, col: usize) -> usize {
+        if line >= self.rope.len_lines() {
+            return 0;
+        }
+        let len = self.line_len(line);
+        if len > LONG_LINE {
+            return col.min(len);
+        }
         let mut v = 0;
-        for c in self.line_text(line).chars().take(col) {
+        // Sans copier la ligne.
+        for c in self.rope.line(line).chars().take(col.min(self.line_len(line))) {
             v = if c == '\t' { (v / TAB + 1) * TAB } else { v + 1 };
         }
         v
     }
 
     pub fn col_from_visual(&self, line: usize, visual: usize) -> usize {
+        if line >= self.rope.len_lines() {
+            return 0;
+        }
+        let len = self.line_len(line);
+        if len > LONG_LINE {
+            return visual.min(len);
+        }
         let mut v = 0;
-        for (i, c) in self.line_text(line).chars().enumerate() {
+        for (i, c) in self.rope.line(line).chars().take(self.line_len(line)).enumerate() {
             let next = if c == '\t' { (v / TAB + 1) * TAB } else { v + 1 };
             if next > visual {
                 return i;
@@ -289,7 +411,11 @@ impl Document {
     }
 
     fn indent_of(&self, line: usize) -> String {
-        self.line_text(line).chars().take_while(|c| *c == ' ' || *c == '\t').collect()
+        if line >= self.rope.len_lines() {
+            return String::new();
+        }
+        // Sans copier la ligne (elle peut faire des Mo).
+        self.rope.line(line).chars().take_while(|c| *c == ' ' || *c == '\t').collect()
     }
 
     fn char_at(&self, pos: usize) -> Option<char> {
@@ -364,6 +490,9 @@ impl Document {
 
     /// Fin de la région repliable qui commence sur `line`, si elle existe.
     pub fn fold_range(&self, line: usize) -> Option<(usize, usize)> {
+        if self.simplified.is_some() {
+            return None;
+        }
         let tree = self.syntax.as_ref()?.tree()?;
         crate::fold::fold_end(tree, line).map(|end| (line, end.min(self.len_lines().saturating_sub(1))))
     }
@@ -430,7 +559,7 @@ impl Document {
 
     /// Ctrl-Maj-moins : replie le corps de toutes les méthodes et fonctions.
     pub fn fold_all(&mut self) {
-        let lines: Vec<usize> = self.outline().iter().filter(|i| i.kind != crate::outline::ItemKind::Class).map(|i| i.line).collect();
+        let lines: Vec<usize> = self.outline_sync().iter().filter(|i| i.kind != crate::outline::ItemKind::Class).map(|i| i.line).collect();
         for l in lines {
             // La région peut commencer sur la ligne du nom ou, en style PSR, sur l'accolade.
             if self.fold_range(l).is_some() {
@@ -512,7 +641,7 @@ impl Document {
     /// Les coupures d'une ligne (aucune sans retour à la ligne).
     pub fn wrap_breaks(&self, line: usize) -> crate::wrap::Breaks {
         match &self.wrap {
-            Some(w) if w.rows(line) > 1 => crate::wrap::breaks(&self.line_text(line), w.width()),
+            Some(w) if w.rows(line) > 1 => w.breaks_of(&self.rope, line),
             _ => crate::wrap::Breaks::default(),
         }
     }
@@ -638,6 +767,9 @@ impl Document {
     }
 
     pub fn syntax_errors(&self) -> Vec<(Range<usize>, String)> {
+        if self.simplified.is_some() {
+            return Vec::new();
+        }
         let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else {
             return Vec::new();
         };
@@ -688,18 +820,132 @@ impl Document {
         }
     }
 
+    /// Coloration d'une partie d'une ligne (colonnes `cols`) : pour les lignes très longues,
+    /// seule la partie visible. Tranches en colonnes de la ligne.
+    pub fn highlight_cols(&self, line: usize, cols: Range<usize>) -> Vec<(usize, usize, Highlight)> {
+        match &self.syntax {
+            Some(s) => s.highlight_cols(&self.rope, line, cols),
+            None => {
+                let text = self.line_slice(line, cols.clone());
+                crate::simple::highlight_line(self.language, &text).into_iter().map(|(a, b, h)| (a + cols.start, b + cols.start, h)).collect()
+            }
+        }
+    }
+
+    /// Le texte des colonnes `cols` d'une ligne (bornées à la ligne), sans copier le reste de
+    /// la ligne.
+    pub fn line_slice(&self, line: usize, cols: Range<usize>) -> Cow<'_, str> {
+        if line >= self.rope.len_lines() {
+            return Cow::Borrowed("");
+        }
+        let (start, len) = (self.line_start(line), self.line_len(line));
+        let b = cols.end.min(len);
+        let a = cols.start.min(b);
+        Cow::from(self.rope.slice(start + a..start + b))
+    }
+
     /// L'aperçu déjà calculé pour cette version, sans le recalculer.
     pub fn outline_cached(&self) -> Option<&[OutlineItem]> {
         self.outline.as_ref().filter(|(v, _)| *v == self.version).map(|(_, o)| o.as_slice())
     }
 
+    /// La structure. Pour un gros fichier (ASYNC_OUTLINE_BYTES), elle se recalcule sur un autre
+    /// fil : en attendant, celle d'une version précédente (vide au tout début) ; voir
+    /// `outline_pending` et `outline_stamp`. `outline_sync` l'attend.
     pub fn outline(&mut self) -> &[OutlineItem] {
+        // Mode simplifié : pas de structure (ni séparateurs, ni fil d'Ariane, ni compteurs).
+        if self.simplified.is_some() {
+            return &[];
+        }
         let stale = self.outline.as_ref().is_none_or(|(v, _)| *v != self.version);
         if stale {
+            if self.outline_heavy() && self.syntax.is_some() {
+                self.poll_outline();
+            } else {
+                self.outline_job = None;
+                let items = self.syntax.as_ref().map(|s| outline::outline_reusing(s, &self.rope, &mut self.outline_reuse)).unwrap_or_default();
+                self.outline = Some((self.version, items));
+                self.outline_stamp += 1;
+            }
+        }
+        self.outline.as_ref().map_or(&[], |o| o.1.as_slice())
+    }
+
+    /// Gros fichier : reprend l'arbre analysé sur un autre fil après des modifications (voir
+    /// syntax::ASYNC_REPARSE_BYTES). true : l'arbre a changé, la version avance (tout ce qui en
+    /// dépend se recalcule) ; un document enregistré le reste.
+    pub fn poll_syntax(&mut self) -> bool {
+        let Some(s) = &mut self.syntax else { return false };
+        if !s.poll(&self.rope) {
+            return false;
+        }
+        let clean = !self.is_dirty();
+        self.version += 1;
+        if clean {
+            self.saved_version = self.version;
+        }
+        true
+    }
+
+    /// Une analyse se fait sur un autre fil : `poll_syntax` à rappeler bientôt.
+    pub fn syntax_pending(&self) -> bool {
+        self.syntax.as_ref().is_some_and(|s| s.pending())
+    }
+
+    /// La structure coûte trop pour la frappe : un gros fichier, ou des milliers de
+    /// déclarations (16 000 petites fonctions tiennent en 120 Ko).
+    pub fn outline_heavy(&self) -> bool {
+        self.rope.len_bytes() > ASYNC_OUTLINE_BYTES
+            || self.outline.as_ref().is_some_and(|o| o.1.len() > ASYNC_OUTLINE_ITEMS)
+            || self.tree().is_some_and(|t| t.root_node().child_count() as usize > ASYNC_OUTLINE_ITEMS)
+    }
+
+    /// La structure de cette version, calculée ici même pour un gros fichier (actions).
+    pub fn outline_sync(&mut self) -> &[OutlineItem] {
+        if self.simplified.is_some() {
+            return &[];
+        }
+        if self.outline.as_ref().is_none_or(|(v, _)| *v != self.version) {
+            self.outline_job = None;
             let items = self.syntax.as_ref().map(|s| outline::outline_reusing(s, &self.rope, &mut self.outline_reuse)).unwrap_or_default();
             self.outline = Some((self.version, items));
+            self.outline_stamp += 1;
         }
-        &self.outline.as_ref().unwrap().1
+        self.outline.as_ref().map_or(&[], |o| o.1.as_slice())
+    }
+
+    /// Une structure se calcule sur un autre fil (gros fichier) : à redemander bientôt.
+    pub fn outline_pending(&self) -> bool {
+        self.outline_job.is_some()
+    }
+
+    /// Change à chaque nouvelle structure (calculée ici ou arrivée d'un autre fil).
+    pub fn outline_stamp(&self) -> u64 {
+        self.outline_stamp
+    }
+
+    /// Reprend la structure calculée sur un autre fil, et en lance une pour cette version.
+    fn poll_outline(&mut self) {
+        if let Some((v, job)) = &self.outline_job {
+            let Some((items, reuse)) = job.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+            self.outline = Some((*v, items));
+            self.outline_reuse = reuse;
+            self.outline_stamp += 1;
+            self.outline_job = None;
+        }
+        if self.outline.as_ref().is_some_and(|(v, _)| *v == self.version) {
+            return;
+        }
+        let Some(s) = &self.syntax else { return };
+        let (config, language, tree, rope) = (s.config, s.language, s.tree().cloned(), self.rope.clone());
+        let mut reuse = self.outline_reuse.take();
+        let job: OutlineJob = Default::default();
+        let out = job.clone();
+        std::thread::spawn(move || {
+            let items = tree.map(|t| outline::outline_parts(config, language, &t, &rope, &mut reuse)).unwrap_or_default();
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((items, reuse));
+        });
+        self.outline_job = Some((self.version, job));
     }
 
     /// L'appel dont les parenthèses entourent la position (en caractères) : nom, receveur,
@@ -766,6 +1012,7 @@ impl Document {
     /// Les signatures du fichier tel qu'il est (modifications non enregistrées comprises).
     pub fn signatures(&self) -> Vec<crate::signature::Signature> {
         match &self.syntax {
+            Some(_) if self.simplified.is_some() => Vec::new(),
             Some(s) => crate::signature::signatures(s, &self.rope, self.language),
             None => Vec::new(),
         }
@@ -780,18 +1027,23 @@ impl Document {
     /// Lignes qui reçoivent un séparateur : au-dessus de chaque méthode ou fonction, sauf la
     /// première d'un bloc (juste après l'accolade ou les deux-points qui l'ouvrent).
     pub fn separator_lines(&mut self) -> Vec<usize> {
-        let tops: Vec<usize> = self.outline().iter().filter(|i| i.kind != ItemKind::Class).map(|i| i.top_line).collect();
+        let mut tops: Vec<usize> = self.outline().iter().filter(|i| i.kind != ItemKind::Class).map(|i| i.top_line).collect();
+        // Plusieurs déclarations sur une ligne (minifié) : la ligne une fois.
+        tops.sort_unstable();
+        tops.dedup();
         tops.into_iter()
             .filter(|&top| {
                 let mut l = top;
                 while l > 0 {
                     l -= 1;
-                    let text = self.line_text(l);
-                    let t = text.trim();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    return !(t.ends_with('{') || t.ends_with(':') || t.starts_with("<?php"));
+                    // Sans copier la ligne (un minifié en a de plusieurs Mo) : son premier et
+                    // son dernier caractère non blancs.
+                    let line = self.rope.line(l);
+                    let Some(first) = line.chars().position(|c| !c.is_whitespace()) else { continue };
+                    let mut back = line.chars_at(line.len_chars());
+                    let last = std::iter::from_fn(|| back.prev()).find(|c| !c.is_whitespace());
+                    let php = line.slice(first..(first + 5).min(line.len_chars())) == "<?php";
+                    return !(matches!(last, Some('{' | ':')) || php);
                 }
                 false
             })
@@ -1143,7 +1395,8 @@ impl Document {
             let line = self.line_of(s.start());
             let indent = self.indent_of(line);
             let unit = if indent.starts_with('\t') { "\t".to_string() } else { " ".repeat(TAB) };
-            let before: String = self.rope.slice(self.line_start(line)..s.start()).into();
+            // Seul le dernier caractère non blanc compte : la fin de la ligne suffit.
+            let before: String = self.rope.slice(self.line_start(line).max(s.start().saturating_sub(1024))..s.start()).into();
             let opens = self.language.opens_block(before.trim_end());
             let next = self.char_at(s.end());
             let closes = opens && matches!((before.trim_end().chars().last(), next), (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']')));
@@ -1359,24 +1612,45 @@ impl Document {
     }
 
     pub fn word_at(&self, pos: usize) -> Range<usize> {
+        self.word_at_most(pos, usize::MAX - 1).unwrap_or(pos..pos)
+    }
+
+    /// [`Self::word_at`], si le mot fait au plus `max` caractères (sinon None) : le coût reste
+    /// borné sur un « mot » de plusieurs Mo (ligne sans espace).
+    pub fn word_at_most(&self, pos: usize, max: usize) -> Option<Range<usize>> {
         let len = self.rope.len_chars();
-        let is_word = |p: usize| p < len && class_of(self.rope.char(p)) == CharClass::Word;
+        let word = |c: char| class_of(c) == CharClass::Word;
+        let at = |p: usize| p < len && word(self.rope.char(p));
         let mut start = pos;
-        let mut end = pos;
-        if !is_word(pos) && pos > 0 && is_word(pos - 1) {
+        if !at(pos) && pos > 0 && at(pos - 1) {
             start = pos - 1;
-            end = pos - 1;
         }
-        if !is_word(start) {
-            return pos..pos;
+        if !at(start) {
+            return Some(pos..pos);
         }
-        while start > 0 && is_word(start - 1) {
-            start -= 1;
+        // Vers l'arrière, puis vers l'avant, au plus `max` + 1 caractères chacun.
+        let mut back = self.rope.chars_at(start);
+        let mut a = start;
+        while let Some(c) = back.prev() {
+            if !word(c) {
+                break;
+            }
+            a -= 1;
+            if start - a > max {
+                return None;
+            }
         }
-        while is_word(end) {
-            end += 1;
+        let mut b = start;
+        for c in self.rope.chars_at(start) {
+            if !word(c) {
+                break;
+            }
+            b += 1;
+            if b - a > max {
+                return None;
+            }
         }
-        start..end
+        Some(a..b)
     }
 
     /// Alt-↑ / Alt-↓ : un curseur de plus sur la ligne au-dessus ou au-dessous.
@@ -2177,7 +2451,7 @@ impl Document {
     pub fn goto_member(&mut self, down: bool) {
         let line = self.line_of(self.primary().head);
         let target = {
-            let items = self.outline();
+            let items = self.outline_sync();
             if down { items.iter().find(|i| i.line > line).map(|i| i.line) } else { items.iter().rev().find(|i| i.line < line).map(|i| i.line) }
         };
         if let Some(l) = target {
@@ -2295,6 +2569,13 @@ impl Snapshot {
         m
     }
 
+    /// Comme `Document::signatures`.
+    pub fn signatures(&self) -> Vec<crate::signature::Signature> {
+        let Some(tree) = &self.tree else { return Vec::new() };
+        let src = self.rope.to_string();
+        crate::signature::signatures_in(self.language, tree.root_node(), src.as_bytes())
+    }
+
     /// Comme `Document::sql_strings`.
     pub fn sql_strings(&self) -> Vec<crate::syntax::SqlString> {
         match (&self.tree, crate::syntax::config(self.language)) {
@@ -2326,12 +2607,123 @@ mod tracked_tests {
     }
 }
 
+/// Ce qui change de `rope` à `text` (le fichier relu sur le disque) : la plage du document à
+/// remplacer (en caractères) et son remplaçant, préfixe et suffixe communs exclus ; None si
+/// les deux sont identiques. Sans copie du document : se calcule sur un autre fil, sur un
+/// clone de la corde (partagé, gratuit).
+pub fn reload_edit(rope: &Rope, text: &str) -> Option<(Range<usize>, String)> {
+    let pre = rope.chars().zip(text.chars()).take_while(|(a, b)| a == b).count();
+    let (na, nb) = (rope.len_chars(), text.chars().count());
+    if pre == na && pre == nb {
+        return None;
+    }
+    let suf = rope.chars_at(na).reversed().zip(text.chars().rev()).take((na - pre).min(nb - pre)).take_while(|(a, b)| a == b).count();
+    let middle: String = text.chars().skip(pre).take(nb - pre - suf).collect();
+    Some((pre..na - suf, middle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn doc(text: &str) -> Document {
         Document::new(text, Language::Php)
+    }
+
+    /// Un mot borné : le même que word_at quand il est court, None quand il est trop long.
+    #[test]
+    fn word_at_most_bounds_long_words() {
+        let d = Document::new("foo bar_baz.qux", Language::Plain);
+        for pos in 0..=d.rope.len_chars() {
+            assert_eq!(d.word_at_most(pos, 80), Some(d.word_at(pos)), "{pos}");
+        }
+        assert_eq!(d.word_at(5), 4..11);
+        assert_eq!(d.word_at(3), 0..3);
+        let long = Document::new(&"x".repeat(100_000), Language::Plain);
+        assert_eq!(long.word_at_most(50_000, 80), None);
+        assert_eq!(long.word_at(50_000), 0..100_000);
+    }
+
+    /// La coloration d'une partie de ligne est celle de la ligne entière, coupée.
+    #[test]
+    fn highlight_cols_matches_whole_line() {
+        let d = Document::new("<?php $a = \"héllo\"; /* c */ foo($a, 42); $b = 'x';", Language::Php);
+        let whole = d.highlight_lines(0..1).pop().unwrap();
+        let len = d.line_len(0);
+        for (a, b) in [(0, len), (6, 20), (13, 30), (0, 5), (len - 3, len + 10)] {
+            let part = d.highlight_cols(0, a..b);
+            let want: Vec<_> = whole.iter().filter(|s| s.1 > a && s.0 < b.min(len)).map(|s| (s.0.max(a), s.1.min(b.min(len)), s.2)).collect();
+            assert_eq!(part, want, "{a}..{b}");
+        }
+        assert_eq!(d.line_slice(0, 6..8), "$a");
+        assert_eq!(d.line_slice(0, len - 2..len + 50), "';");
+        assert_eq!(d.line_slice(9, 0..5), "");
+    }
+
+    /// Déplacements, sélection, frappe et annulation sur des lignes de graphèmes difficiles
+    /// (zalgo, droite-à-gauche, emoji composés, combinants) et sur une ligne de 2 Mo : jamais de
+    /// coupure au milieu d'un caractère.
+    #[test]
+    fn editing_odd_unicode_and_huge_lines() {
+        let zalgo = "Z\u{334}\u{321}\u{322}a\u{337}l עברית ومرحبا 👩\u{200d}👩\u{200d}👧 🇫🇷 e\u{301}\u{302} 日本 \u{200b}\u{202e}x\u{202c}\t\u{7}";
+        let text = format!("{zalgo}\n{zalgo}\r\n{}\n", "x".repeat(2 << 20));
+        let mut d = Document::new(&text, Language::Plain);
+        d.set_wrap(Some(120));
+        for line in 0..d.len_lines() {
+            let len = d.line_len(line);
+            for col in [0, 1, 2, 3, 5, 8, 13, len / 2, len.saturating_sub(1), len] {
+                let v = d.visual_col(line, col);
+                assert!(d.col_from_visual(line, v) <= len);
+                let pos = d.pos(line, col);
+                d.set_cursor(pos, false);
+                for m in [Move::Right, Move::WordRight, Move::Down, Move::End, Move::Left, Move::WordLeft, Move::Up, Move::Home] {
+                    d.move_sels(m, false);
+                    d.move_sels(m, true);
+                }
+            }
+        }
+        d.set_cursor(d.pos(0, 7), false);
+        d.type_text("é👍");
+        d.backspace(false);
+        d.set_cursor(d.pos(2, 1 << 20), false);
+        d.type_text("abc");
+        d.select_all();
+        d.type_text("z");
+        assert_eq!(d.rope.to_string(), "z");
+        while d.undo() {}
+        assert_eq!(d.rope.to_string(), text);
+    }
+
+    /// Fichier pathologique : ouvert en texte brut, sans analyse ; édition, annulation et
+    /// enregistrement rendent les octets tels quels (la coupure n'est qu'un affichage).
+    #[test]
+    fn pathological_files_open_simplified() {
+        assert_eq!(simplified_reason("short"), None);
+        let normal: String = (0..2000).map(|i| format!("function f{i}() {{ return [{i}]; }}\n")).collect();
+        assert_eq!(simplified_reason(&normal), None);
+        let minified = format!("var a={};", "x".repeat(20_000));
+        assert_eq!(simplified_reason(&minified), Some(Simplified::LongLines));
+        let deep = format!("{}{}", "[\n".repeat(3000), "]\n".repeat(3000));
+        assert_eq!(simplified_reason(&deep), Some(Simplified::DeepNesting));
+
+        let dir = std::env::temp_dir().join(format!("tenet-simplified-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.min.js");
+        let text = format!("{minified}\r\nfunction(){{}}\n");
+        std::fs::write(&path, &text).unwrap();
+        for mut d in [Document::open(&path).unwrap(), Document::open_plain(&path).unwrap()] {
+            assert_eq!(d.simplified, Some(Simplified::LongLines));
+            assert!(d.outline().is_empty() && d.fold_range(0).is_none() && d.syntax_errors().is_empty());
+            d.set_wrap(Some(120));
+            assert!(d.line_rows(0) > 100);
+            d.set_cursor(d.pos(0, 10_000), false);
+            d.type_text("ab");
+            d.move_sels(Move::Down, false);
+            d.type_text("c");
+            while d.undo() {}
+            assert_eq!(d.rope.to_string(), text);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Le texte seul, puis l'analyse faite ailleurs : même résultat qu'une ouverture complète,
@@ -2939,5 +3331,33 @@ mod reload_tests {
         assert_eq!(d.rope.to_string(), "un\nDEUX!\ntrois\n");
         assert!(!d.is_dirty());
         assert!(!d.reload_from("un\nDEUX!\ntrois\n"));
+    }
+
+    #[test]
+    fn reload_edit_bounds() {
+        let r = Rope::from_str("aéb");
+        assert_eq!(reload_edit(&r, "aéb"), None);
+        assert_eq!(reload_edit(&r, "aéXb"), Some((2..2, "X".into())));
+        assert_eq!(reload_edit(&r, "ab"), Some((1..2, String::new())));
+        assert_eq!(reload_edit(&r, ""), Some((0..3, String::new())));
+        assert_eq!(reload_edit(&Rope::from_str(""), "xy"), Some((0..0, "xy".into())));
+        // Préfixe et suffixe qui se chevaucheraient : « aa » → « aaa ».
+        assert_eq!(reload_edit(&Rope::from_str("aa"), "aaa"), Some((2..2, "a".into())));
+    }
+
+    #[test]
+    fn replace_with_keeps_cursor_and_advances_version() {
+        let mut d = Document::new("un\ndeux\ntrois\n", Language::Plain);
+        d.path = Some(PathBuf::from("/x/a.txt"));
+        d.set_cursor(9, false);
+        d.type_text("!");
+        let v = d.version();
+        d.replace_with(Document::new("court", Language::Plain));
+        assert_eq!(d.rope.to_string(), "court");
+        assert!(d.version() > v);
+        assert!(!d.is_dirty());
+        assert_eq!(d.path.as_deref(), Some(Path::new("/x/a.txt")));
+        assert!(d.primary().head <= 5);
+        assert!(!d.undo());
     }
 }

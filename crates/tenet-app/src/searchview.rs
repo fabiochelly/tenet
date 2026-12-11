@@ -47,8 +47,8 @@ impl FileCache {
 
     fn from_text(path: &Path, text: &str) -> Self {
         let lines = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
-        // Au-delà de 2 Mo, pas d'analyse : du texte sans couleurs.
-        let doc = (text.len() < 2 << 20).then(|| Arc::new(Mutex::new(Document::new(text, Language::from_path(path)))));
+        // Au-delà de 2 Mo, ou minifié, pas d'analyse : du texte sans couleurs.
+        let doc = (text.len() < 2 << 20 && !crate::usagesearch::minified(text)).then(|| Arc::new(Mutex::new(Document::new(text, Language::from_path(path)))));
         Self { lines, doc, spans: HashMap::new(), asked: HashSet::new(), tx: None, rel: PathBuf::new() }
     }
 
@@ -122,6 +122,17 @@ pub(crate) struct Files {
     chan: Option<(Sender<Req>, Receiver<Done>)>,
 }
 
+/// Fermer la fenêtre ou l'onglet ne libère pas sur le fil de l'interface des dizaines de
+/// fichiers analysés.
+impl Drop for Files {
+    fn drop(&mut self) {
+        let map = std::mem::take(&mut self.map);
+        if !map.is_empty() {
+            let _ = std::thread::Builder::new().name("tenet-drop".into()).spawn(move || drop(map));
+        }
+    }
+}
+
 /// Fichiers gardés : assez pour tout ce qu'un écran montre, sans relire en boucle.
 const KEPT: usize = 160;
 
@@ -173,10 +184,16 @@ impl Files {
         if self.map.insert(rel.clone(), f).is_none() {
             self.lru.push_back(rel);
         }
+        let mut evicted = Vec::new();
         while self.lru.len() > KEPT {
             if let Some(old) = self.lru.pop_front() {
-                self.map.remove(&old);
+                evicted.extend(self.map.remove(&old));
             }
+        }
+        // Un fichier analysé (arbre de syntaxe d'un gros fichier) se libère en des ms : pas
+        // sur le fil de l'interface.
+        if !evicted.is_empty() {
+            let _ = std::thread::Builder::new().name("tenet-drop".into()).spawn(move || drop(evicted));
         }
     }
 
@@ -228,11 +245,73 @@ fn spawn_loaders(ctx: &egui::Context) -> (Sender<Req>, Receiver<Done>) {
     (req_tx, done_rx)
 }
 
+/// Les lignes de la liste, leur haut, et les comptes de l'en-tête, pour une version des
+/// résultats (adresse, nombre, fini) et des fichiers repliés.
+#[derive(Default)]
+struct Flat {
+    key: (usize, usize, bool, Vec<PathBuf>),
+    rows: Vec<Row>,
+    ys: Vec<f32>,
+    total: f32,
+    files: usize,
+    count: usize,
+}
+
+impl Flat {
+    fn update(&mut self, items: &[Hit], done: bool, collapsed: &HashSet<PathBuf>) {
+        let key = (items.as_ptr() as usize, items.len(), done);
+        if (self.key.0, self.key.1, self.key.2) == key && self.key.3.len() == collapsed.len() && self.key.3.iter().all(|p| collapsed.contains(p)) {
+            return;
+        }
+        self.key = (key.0, key.1, key.2, collapsed.iter().cloned().collect());
+        self.files = 0;
+        let mut last: Option<&Path> = None;
+        for h in items {
+            if last != Some(h.path.as_path()) {
+                self.files += 1;
+                last = Some(&h.path);
+            }
+        }
+        // Occurrences, pas lignes : c'est ce que « Tout remplacer » remplacera.
+        self.count = items.iter().map(|h| h.ranges.len().max(1)).sum();
+        self.rows.clear();
+        let mut i = 0;
+        while i < items.len() {
+            let first = i;
+            if items[first].group.is_some() && (first == 0 || items[first - 1].group != items[first].group) {
+                let count = items[first..].iter().take_while(|h| h.group == items[first].group).count();
+                self.rows.push(Row::Group { first, count });
+            }
+            while i < items.len() && items[i].path == items[first].path && items[i].group == items[first].group {
+                i += 1;
+            }
+            self.rows.push(Row::File { first, count: i - first });
+            if !collapsed.contains(&items[first].path) {
+                self.rows.extend((first..i).map(Row::Hit));
+            }
+        }
+        self.ys.clear();
+        let mut y = 6.0;
+        for r in &self.rows {
+            self.ys.push(y);
+            y += match r {
+                Row::Group { .. } => GROUP_H,
+                Row::File { .. } => FILE_H,
+                Row::Hit(_) => HIT_H,
+            };
+        }
+        self.total = y + 10.0;
+    }
+}
+
 /// État de l'onglet.
 #[derive(Default)]
 pub struct View {
     pub selected: usize,
     collapsed: HashSet<PathBuf>,
+    /// La liste mise à plat, refaite seulement quand les résultats ou les fichiers repliés
+    /// changent (des dizaines de milliers de résultats à chaque image coûtaient des ms).
+    flat: Flat,
     files: Files,
     /// Décalage de l'aperçu (en lignes) par rapport au résultat centré.
     preview_offset: f32,
@@ -298,6 +377,7 @@ pub enum Outcome {
     Replace,
 }
 
+#[derive(Clone, Copy)]
 enum Row {
     /// Groupe d'usages (appels, instanciations…) : libellé et nombre.
     Group { first: usize, count: usize },
@@ -322,12 +402,15 @@ const MAX_CHARS: usize = 600;
 /// Mise en page d'une ligne de code : couleurs de syntaxe, occurrences surlignées (barrées
 /// avec leur remplaçant en mode remplacement), à partir de la colonne `from` (et pour
 /// `MAX_CHARS` caractères au plus). `spans` est trié, sans chevauchement.
-pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], repl: &[String], from: usize, mark: Mark, cut: bool) -> LayoutJob {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], repl: &[String], from: usize, mark: Mark, cut: bool, width: f32) -> LayoutJob {
     let replace = if let Mark::Replace(w) = mark { Some(w) } else { None };
     let font = FontId::monospace(CODE);
     let mut job = LayoutJob::default();
-    // Colonnes `from..end` seulement.
-    let chars: Vec<char> = line.chars().skip(from).take(MAX_CHARS).collect();
+    // Colonnes `from..end` seulement, et pas plus que la largeur n'en montre : mettre en page
+    // des centaines de caractères coupés ensuite coûtait des ms par ligne affichée.
+    let fits = (width.max(0.0) / (CODE * 0.5)) as usize + 4;
+    let chars: Vec<char> = skip_chars(line, from).chars().take(MAX_CHARS.min(fits)).collect();
     let end = from + chars.len();
     if cut {
         job.append("… ", 0.0, TextFormat::simple(font.clone(), theme::FAINT));
@@ -399,6 +482,15 @@ pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: 
     job
 }
 
+/// `s` sans ses `n` premiers caractères ; vite pour du texte ASCII (lignes minifiées de
+/// plusieurs Mo, occurrence loin dans la ligne).
+fn skip_chars(s: &str, n: usize) -> &str {
+    if n <= s.len() && s.as_bytes()[..n].is_ascii() {
+        return &s[n..];
+    }
+    s.char_indices().nth(n).map_or("", |(i, _)| &s[i..])
+}
+
 /// Les occurrences d'un résultat une fois remplacées : chacune par son propre texte (regex
 /// avec $1…), sinon par `n` caractères.
 fn shifted_hit(hit: &Hit, n: usize) -> Vec<(usize, usize)> {
@@ -457,19 +549,9 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
     ui.allocate_rect(full, Sense::hover());
     let painter = ui.painter_at(full);
     painter.rect_filled(full, 0.0, theme::EDITOR_BG);
-    let files = {
-        let mut n = 0;
-        let mut last: Option<&Path> = None;
-        for h in items {
-            if last != Some(h.path.as_path()) {
-                n += 1;
-                last = Some(&h.path);
-            }
-        }
-        n
-    };
-    // Occurrences, pas lignes : c'est ce que « Tout remplacer » remplacera.
-    let count: usize = items.iter().map(|h| h.ranges.len().max(1)).sum();
+    let mut flat = std::mem::take(&mut view.flat);
+    flat.update(items, head.done, &view.collapsed);
+    let (files, count) = (flat.files, flat.count);
 
     // ---- en-tête
     let header = Rect::from_min_size(full.min, vec2(full.width(), 58.0));
@@ -535,27 +617,13 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
         let msg = if head.done { crate::i18n::t("Aucun résultat").to_string() } else { crate::i18n::t("Recherche en cours…").to_string() };
         icons::paint(&painter, Icon::Magnifier, Rect::from_center_size(body.center() - vec2(0.0, 26.0), vec2(34.0, 34.0)), theme::BORDER_STRONG);
         painter.text(body.center() + vec2(0.0, 12.0), egui::Align2::CENTER_CENTER, msg, FontId::proportional(14.0), theme::FAINT);
+        view.flat = flat;
         return outcome;
     }
     view.selected = view.selected.min(items.len() - 1);
 
     // ---- lignes de la liste
-    let mut rows = Vec::with_capacity(items.len() + files);
-    let mut i = 0;
-    while i < items.len() {
-        let first = i;
-        if items[first].group.is_some() && (first == 0 || items[first - 1].group != items[first].group) {
-            let count = items[first..].iter().take_while(|h| h.group == items[first].group).count();
-            rows.push(Row::Group { first, count });
-        }
-        while i < items.len() && items[i].path == items[first].path && items[i].group == items[first].group {
-            i += 1;
-        }
-        rows.push(Row::File { first, count: i - first });
-        if !view.collapsed.contains(&items[first].path) {
-            rows.extend((first..i).map(Row::Hit));
-        }
-    }
+    let rows = &flat.rows;
 
     // ---- clavier : flèches, pages, Entrée (si aucun champ n'a le focus)
     let free = ui.ctx().memory(|m| m.focused().is_none());
@@ -571,7 +639,8 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
                 i.consume_key(Modifiers::NONE, Key::ArrowRight),
             )
         });
-        let visible: Vec<usize> = rows.iter().filter_map(|r| if let Row::Hit(h) = r { Some(*h) } else { None }).collect();
+        let moved = up || down || pgup || pgdn;
+        let visible: Vec<usize> = if moved { rows.iter().filter_map(|r| if let Row::Hit(h) = r { Some(*h) } else { None }).collect() } else { Vec::new() };
         if !visible.is_empty() {
             let at = visible.iter().position(|&h| h >= view.selected).unwrap_or(visible.len() - 1);
             let step = |d: isize| (at as isize + d).clamp(0, visible.len() as isize - 1) as usize;
@@ -613,17 +682,7 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
     }
 
     // Hauteurs cumulées.
-    let mut ys = Vec::with_capacity(rows.len() + 1);
-    let mut y = 6.0;
-    for r in &rows {
-        ys.push(y);
-        y += match r {
-            Row::Group { .. } => GROUP_H,
-            Row::File { .. } => FILE_H,
-            Row::Hit(_) => HIT_H,
-        };
-    }
-    let total = y + 10.0;
+    let (ys, total) = (&flat.ys, flat.total);
     let mut scroll = egui::ScrollArea::vertical().id_salt("search-list").auto_shrink([false, false]);
     if view.reveal {
         if let Some(k) = rows.iter().position(|r| matches!(r, Row::Hit(h) if *h == view.selected)) {
@@ -746,7 +805,7 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
                     if cut {
                         from = col0.saturating_sub(16);
                     }
-                    let mut job = code_job(line, spans, &ranges, &hit.repl, from, mark, cut);
+                    let mut job = code_job(line, spans, &ranges, &hit.repl, from, mark, cut, avail);
                     job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                     let g = pt.layout_job(job);
                     pt.with_clip_rect(r).galley(pos2(x, cy - g.size().y / 2.0), g, theme::code_text());
@@ -772,6 +831,8 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
         let hit = &items[h];
         outcome = Outcome::Open(root.join(&hit.path), hit.line, hit.col);
     }
+
+    view.flat = flat;
 
     // ---- aperçu
     if let Some(o) = preview(ui, root, head, items, view, preview_rect) {
@@ -863,7 +924,7 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
             _ => Mark::Find,
         };
         let (text, spans) = file.line(l).unwrap_or(("", &[]));
-        let mut job = code_job(text, spans, &ranges, repl, from, mark, from > common);
+        let mut job = code_job(text, spans, &ranges, repl, from, mark, from > common, code.max.x - x0 - 8.0);
         job.wrap = egui::text::TextWrapping { max_width: code.max.x - x0 - 8.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = pt.layout_job(job);
         pt.galley(pos2(x0, row.center().y - g.size().y / 2.0), g, theme::code_text());
@@ -914,12 +975,12 @@ mod tests {
 
     #[test]
     fn job_marks_matches_and_replacement() {
-        let job = code_job("  $a = foo($a);", &[], &[(2, 4), (11, 13)], &[], 2, Mark::Find, true);
+        let job = code_job("  $a = foo($a);", &[], &[(2, 4), (11, 13)], &[], 2, Mark::Find, true, 1000.0);
         let text: String = job.text.clone();
         assert_eq!(text, "… $a = foo($a);");
         let bg: Vec<&str> = job.sections.iter().filter(|s| s.format.background != Color32::TRANSPARENT).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect();
         assert_eq!(bg, ["$a", "$a"]);
-        let job = code_job("x = 1", &[], &[(0, 1)], &[], 0, Mark::Replace("y"), false);
+        let job = code_job("x = 1", &[], &[(0, 1)], &[], 0, Mark::Replace("y"), false, 1000.0);
         assert_eq!(job.text, "xy = 1");
         assert_eq!(shifted(&[(0, 2), (5, 7)], 4), [(0, 4), (7, 11)]);
     }

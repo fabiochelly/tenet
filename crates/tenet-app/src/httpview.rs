@@ -431,6 +431,12 @@ fn spinner(ui: &Ui, c: egui::Pos2, r: f32) {
 }
 
 impl HttpClient {
+    /// Une requête est en cours (banc d'essai).
+    #[cfg(test)]
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Les lignes des requêtes d'un document .http (▶ dans la gouttière), recalculées à chaque
     /// version seulement.
     pub fn run_lines(&mut self, doc: &Document) -> Vec<usize> {

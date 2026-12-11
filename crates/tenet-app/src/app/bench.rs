@@ -1,0 +1,428 @@
+//! Banc d'essai de l'application entière, sans fenêtre : un corpus de fichiers extrêmes (minifiés,
+//! énormes, binaires déguisés, UTF-8 invalide, liens en boucle, milliers de fichiers…) et des
+//! scénarios qui pilotent la vraie `App` image par image (touches, molette, commandes), en
+//! chronométrant chaque image et en rattrapant les paniques. But : aucune image au-delà du
+//! budget, aucune panique, quel que soit le contenu.
+//!
+//! Lancement (en release : les temps du débogage ne veulent rien dire) :
+//!   cargo test --release -p tenet-app bench_ -- --ignored --nocapture --test-threads=1
+//! Variables : TENET_BENCH_ONLY=nom[,nom] (scénarios à jouer), TENET_BENCH_BUDGET=ms (défaut 16),
+//! TENET_BENCH_OUT=fichier (le rapport, en plus de la sortie).
+//!
+//! Le test met HOME et les dossiers XDG dans un dossier temporaire : réglages, état, caches et
+//! journaux de l'utilisateur ne sont ni lus ni touchés ; aucun serveur de langage n'y est trouvé.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, pos2, vec2};
+
+use super::*;
+use eframe::App as _;
+
+pub(super) mod corpus;
+pub(super) mod navigation;
+pub(super) mod views;
+
+/// La taille de la fenêtre simulée.
+const SCREEN: [f32; 2] = [1500.0, 940.0];
+
+/// Les temps d'un scénario.
+#[derive(Default)]
+pub(super) struct Report {
+    pub name: String,
+    /// (étiquette de l'action, ms) pour chaque image.
+    pub frames: Vec<(String, f64)>,
+    pub panic: Option<String>,
+    /// Actions qui ne se sont pas calmées (l'app demande des images sans fin).
+    pub unsettled: Vec<String>,
+}
+
+impl Report {
+    fn max(&self) -> (f64, &str) {
+        self.frames.iter().fold((0.0, ""), |m, (l, t)| if *t > m.0 { (*t, l.as_str()) } else { m })
+    }
+    fn percentile(&self, p: f64) -> f64 {
+        let mut v: Vec<f64> = self.frames.iter().map(|f| f.1).collect();
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(f64::total_cmp);
+        v[((v.len() - 1) as f64 * p).round() as usize]
+    }
+    /// Les images au-delà du budget, groupées par action : (action, nombre, pire).
+    pub fn over(&self, budget: f64) -> Vec<(String, usize, f64)> {
+        let mut out: Vec<(String, usize, f64)> = Vec::new();
+        for (l, t) in self.frames.iter().filter(|f| f.1 > budget) {
+            match out.iter_mut().find(|o| o.0 == *l) {
+                Some(o) => {
+                    o.1 += 1;
+                    o.2 = o.2.max(*t);
+                }
+                None => out.push((l.clone(), 1, *t)),
+            }
+        }
+        out.sort_by(|a, b| b.2.total_cmp(&a.2));
+        out
+    }
+}
+
+/// L'application pilotée image par image.
+pub(super) struct Harness {
+    pub ctx: egui::Context,
+    pub app: App,
+    frame: eframe::Frame,
+    start: Instant,
+    pub report: Report,
+    /// L'action en cours, pour étiqueter les images.
+    action: String,
+    pointer: Pos2,
+}
+
+impl Harness {
+    /// L'application ouverte sur `root` (et `open`), comme au lancement.
+    pub fn new(root: &Path, open: Option<&Path>) -> Self {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None, None);
+        let settings = crate::settings::Settings { ai_completion: false, ..Default::default() };
+        theme::apply_style(&ctx, settings.ui_font_size, settings.code_font_size);
+        let state = crate::settings::State::default();
+        let early = Early::start(root, open, &state, &settings);
+        let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0) };
+        h.settle(Duration::from_secs(20));
+        h
+    }
+
+    /// Une image, avec ces événements ; renvoie (ms, une autre image est demandée tout de suite).
+    pub fn frame(&mut self, events: Vec<Event>) -> (f64, bool) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SCREEN[0], SCREEN[1]))),
+            time: Some(self.start.elapsed().as_secs_f64()),
+            predicted_dt: 1.0 / 60.0,
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let app = &mut self.app;
+        let frame = &mut self.frame;
+        let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+        // La mise en triangles fait partie du coût d'une image (le dessin GPU, non).
+        let _ = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.report.frames.push((self.action.clone(), ms));
+        let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        (ms, again)
+    }
+
+    /// Des images jusqu'au calme (plus d'image demandée, travaux de fond finis), au plus
+    /// `max` ; une image tous les 8 ms comme un écran rapide. Pas calmé : noté.
+    pub fn settle(&mut self, max: Duration) {
+        let until = Instant::now() + max;
+        let mut quiet = 0;
+        while Instant::now() < until {
+            let (_, again) = self.frame(Vec::new());
+            if again {
+                quiet = 0;
+            } else {
+                quiet += 1;
+                // Une réponse de fond peut arriver sans demande d'image immédiate : quelques
+                // images calmes de suite, espacées, avant de conclure.
+                if quiet >= 6 {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        self.report.unsettled.push(self.action.clone());
+    }
+
+    /// Nomme les images suivantes.
+    pub fn act(&mut self, label: &str) {
+        if crate::prof::enabled() {
+            eprintln!("[banc] {label}");
+        }
+        self.action = label.to_string();
+    }
+
+    pub fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        self.frame(vec![ev(true)]);
+        self.frame(vec![ev(false)]);
+    }
+
+    pub fn keys(&mut self, key: Key, modifiers: Modifiers, n: usize) {
+        for _ in 0..n {
+            self.key(key, modifiers);
+        }
+    }
+
+    pub fn text(&mut self, s: &str) {
+        for c in s.chars() {
+            self.frame(vec![Event::Text(c.to_string())]);
+        }
+    }
+
+    pub fn move_to(&mut self, p: Pos2) {
+        self.pointer = p;
+        self.frame(vec![Event::PointerMoved(p)]);
+    }
+
+    pub fn click(&mut self, p: Pos2) {
+        self.move_to(p);
+        let b = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![b(true)]);
+        self.frame(vec![b(false)]);
+    }
+
+    /// Des crans de molette à la position du pointeur (négatif : vers le bas).
+    pub fn wheel(&mut self, notches: i32) {
+        for _ in 0..notches.unsigned_abs() {
+            let dy = if notches < 0 { -1.0 } else { 1.0 };
+            self.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+        }
+    }
+
+    /// Une commande, comme depuis la palette.
+    pub fn cmd(&mut self, cmd: Cmd) {
+        let ctx = self.ctx.clone();
+        self.app.run(&ctx, cmd);
+        self.frame(Vec::new());
+    }
+
+    pub fn open(&mut self, path: &Path) {
+        let ctx = self.ctx.clone();
+        self.app.open(&ctx, path, None);
+        self.frame(Vec::new());
+    }
+
+    /// Le centre de la zone d'édition (approximatif : à droite de l'explorateur).
+    pub fn editor_point(&self) -> Pos2 {
+        pos2(SCREEN[0] * 0.6, SCREEN[1] * 0.5)
+    }
+}
+
+/// Un scénario : un nom et ce qu'il joue.
+pub(super) struct Scenario {
+    pub name: &'static str,
+    pub run: fn(&corpus::Corpus) -> Report,
+}
+
+/// Joue `f` sur une application neuve ; une panique est rattrapée et notée.
+pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(&mut Harness)) -> Report {
+    let mut report = Report { name: name.to_string(), ..Default::default() };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut h = Harness::new(root, open);
+        f(&mut h);
+        std::mem::take(&mut h.report)
+    }));
+    match result {
+        Ok(r) => {
+            report.frames = r.frames;
+            report.unsettled = r.unsettled;
+        }
+        Err(e) => report.panic = Some(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "panique".into())),
+    }
+    report
+}
+
+/// Ouvre un fichier, le parcourt de haut en bas, tape, sélectionne tout, annule.
+fn editor_walk(h: &mut Harness, path: &Path) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    h.act(&format!("ouvrir {name}"));
+    h.open(path);
+    h.settle(Duration::from_secs(15));
+    let p = h.editor_point();
+    h.move_to(p);
+    h.act(&format!("molette {name}"));
+    h.wheel(-30);
+    h.act(&format!("page bas {name}"));
+    h.keys(Key::PageDown, Modifiers::NONE, 10);
+    h.act(&format!("fin {name}"));
+    h.key(Key::End, Modifiers::COMMAND);
+    h.settle(Duration::from_secs(5));
+    h.act(&format!("frappe {name}"));
+    h.text("abc");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.act(&format!("tout sélectionner {name}"));
+    h.key(Key::A, Modifiers::COMMAND);
+    h.act(&format!("annuler {name}"));
+    h.keys(Key::Z, Modifiers::COMMAND, 3);
+    h.act(&format!("début {name}"));
+    h.key(Key::Home, Modifiers::COMMAND);
+    h.settle(Duration::from_secs(5));
+}
+
+fn scenarios() -> Vec<Scenario> {
+    let mut v = vec![
+        Scenario {
+            name: "editeur",
+            run: |c| {
+                play("editeur", &c.root, None, |h| {
+                    // TENET_BENCH_FILES=nom[,nom] : seulement ces fichiers.
+                    let files: Vec<String> = std::env::var("TENET_BENCH_FILES").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+                    for f in c.editor_files.iter().filter(|f| files.is_empty() || files.iter().any(|n| f.ends_with(n))) {
+                        editor_walk(h, f);
+                        // Un seul onglet à la fois : les suivants ne paient pas les précédents.
+                        h.act("fermer");
+                        h.key(Key::W, Modifiers::COMMAND);
+                    }
+                })
+            },
+        },
+        Scenario {
+            name: "recherche_projet",
+            run: |c| {
+                play("recherche_projet", &c.root, None, |h| {
+                    h.act("ouvrir la recherche");
+                    h.cmd(Cmd::FindInProject);
+                    h.act("taper needle");
+                    h.text("needle");
+                    h.settle(Duration::from_secs(20));
+                    h.act("parcourir les résultats");
+                    h.keys(Key::ArrowDown, Modifiers::NONE, 40);
+                    h.keys(Key::PageDown, Modifiers::NONE, 10);
+                    h.act("valider");
+                    h.key(Key::Enter, Modifiers::NONE);
+                    h.settle(Duration::from_secs(10));
+                })
+            },
+        },
+        Scenario {
+            name: "fichiers",
+            run: |c| {
+                play("fichiers", &c.root, None, |h| {
+                    h.act("ouvrir le sélecteur");
+                    // Ctrl-Maj-N (Cmd::OpenFile ouvrirait le dialogue natif, zenity).
+                    h.cmd(Cmd::GotoFile);
+                    h.act("taper");
+                    h.text("file1");
+                    h.settle(Duration::from_secs(10));
+                    h.keys(Key::ArrowDown, Modifiers::NONE, 30);
+                    h.act("fermer");
+                    h.key(Key::Escape, Modifiers::NONE);
+                })
+            },
+        },
+        Scenario {
+            name: "autres_vues",
+            run: |c| {
+                play("autres_vues", &c.root, None, |h| {
+                    for f in &c.other_files {
+                        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        h.act(&format!("ouvrir {name}"));
+                        h.open(f);
+                        h.settle(Duration::from_secs(15));
+                        let p = h.editor_point();
+                        h.act(&format!("cliquer {name}"));
+                        h.click(p);
+                        h.act(&format!("molette {name}"));
+                        h.wheel(-20);
+                        h.keys(Key::PageDown, Modifiers::NONE, 5);
+                        h.settle(Duration::from_secs(5));
+                        h.act("fermer");
+                        h.key(Key::W, Modifiers::COMMAND);
+                    }
+                })
+            },
+        },
+        Scenario {
+            name: "palette",
+            run: |c| {
+                play("palette", &c.root, None, |h| {
+                    h.act("palette");
+                    h.cmd(Cmd::Palette);
+                    h.text("ren");
+                    h.keys(Key::ArrowDown, Modifiers::NONE, 10);
+                    h.key(Key::Escape, Modifiers::NONE);
+                })
+            },
+        },
+    ];
+    v.extend(navigation::scenarios());
+    v.extend(views::scenarios());
+    v
+}
+
+/// Supprime le dossier du banc : les droits retirés par le corpus (fichier et dossier
+/// illisibles) sont d'abord rendus, sinon la suppression échoue et chaque passage laisse ~40 000
+/// fichiers dans le dossier temporaire.
+fn remove_bench_dir(base: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for locked in ["projet/weird/locked_dir", "projet/weird/locked.php"] {
+            let _ = std::fs::set_permissions(base.join(locked), std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Met HOME et les dossiers XDG dans `dir` : rien de l'utilisateur n'est lu ni écrit.
+fn isolate(dir: &Path) {
+    for (var, sub) in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"), ("APPDATA", "appdata"), ("LOCALAPPDATA", "localappdata")] {
+        let p = dir.join(sub);
+        let _ = std::fs::create_dir_all(&p);
+        // SAFETY : au début du test, seul (--test-threads=1), avant tout fil de l'application.
+        unsafe { std::env::set_var(var, &p) };
+    }
+}
+
+/// Le banc complet : corpus, scénarios, rapport. Échoue s'il y a une panique, ou une image au-
+/// delà du budget (TENET_BENCH_BUDGET, 16 ms par défaut ; 0 : seulement le rapport).
+#[test]
+#[ignore]
+fn bench_app() {
+    let base = std::env::temp_dir().join(format!("tenet-bench-{}", std::process::id()));
+    remove_bench_dir(&base);
+    isolate(&base.join("env"));
+    let t = Instant::now();
+    let corpus = corpus::build(&base.join("projet"));
+    println!("corpus : {} fichiers en {:.1} s ({})", corpus.count, t.elapsed().as_secs_f64(), corpus.root.display());
+    let only: Vec<String> = std::env::var("TENET_BENCH_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+    let budget: f64 = std::env::var("TENET_BENCH_BUDGET").ok().and_then(|b| b.parse().ok()).unwrap_or(16.0);
+    let mut out = String::new();
+    let mut failures = Vec::new();
+    for s in scenarios().into_iter().filter(|s| only.is_empty() || only.iter().any(|o| o == s.name)) {
+        let t = Instant::now();
+        let r = (s.run)(&corpus);
+        let (worst, at) = r.max();
+        out.push_str(&format!(
+            "\n== {} : {} images en {:.1} s · médiane {:.2} ms · p95 {:.2} ms · pire {:.1} ms ({at})\n",
+            r.name,
+            r.frames.len(),
+            t.elapsed().as_secs_f64(),
+            r.percentile(0.5),
+            r.percentile(0.95),
+            worst
+        ));
+        if let Some(p) = &r.panic {
+            out.push_str(&format!("   PANIQUE : {p}\n"));
+            failures.push(format!("{} : panique", r.name));
+        }
+        for u in &r.unsettled {
+            out.push_str(&format!("   jamais calme : {u}\n"));
+        }
+        let over = r.over(budget);
+        for (l, n, w) in &over {
+            out.push_str(&format!("   > {budget} ms : {l} — {n} image(s), pire {w:.1} ms\n"));
+        }
+        if budget > 0.0 && !over.is_empty() {
+            failures.push(format!("{} : {} action(s) au-delà de {budget} ms", r.name, over.len()));
+        }
+    }
+    // Ce que le chien de garde de l'application a noté pendant le banc.
+    if let Ok(slow) = std::fs::read_to_string(crate::prof::slow_log_path()) {
+        let blocked: Vec<&str> = slow.lines().filter(|l| l.contains("BLOQUÉE")).collect();
+        if !blocked.is_empty() {
+            out.push_str(&format!("\nchien de garde : {} blocage(s)\n{}\n", blocked.len(), blocked.join("\n")));
+        }
+    }
+    println!("{out}");
+    if let Ok(f) = std::env::var("TENET_BENCH_OUT") {
+        let _ = std::fs::write(f, &out);
+    }
+    remove_bench_dir(&base);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

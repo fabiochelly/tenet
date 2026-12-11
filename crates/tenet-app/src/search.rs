@@ -394,10 +394,31 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
                 WalkState::Continue
             })
         });
-        // Résultats dans l'ordre des fichiers, comme ceux de rg trié.
+        // Résultats dans l'ordre des fichiers, comme ceux de rg trié. Finie dans le même temps
+        // (sous le même verrou) : qui voit la recherche finie la voit triée, et qui la voit en
+        // cours la voit dans l'ordre d'arrivée (la fenêtre ne copie que les nouveaux).
         let mut s = out.shared.lock().unwrap();
-        s.items.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        s.items.sort_by(hit_order);
+        s.done = true;
+        s.took = Some(out.started.elapsed());
     })
+}
+
+/// L'ordre des chemins (relatifs, normalisés) : celui de `Path::cmp`, composant par composant,
+/// mais en comparant les octets (le séparateur avant tout autre caractère) : des dizaines de
+/// milliers de résultats se trient bien plus vite.
+pub fn path_order(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let key = |c: u8| if c == b'/' || (cfg!(windows) && c == b'\\') { 0 } else { c };
+    let (a, b) = (a.as_os_str().as_encoded_bytes(), b.as_os_str().as_encoded_bytes());
+    match a.iter().zip(b).find(|(x, y)| x != y) {
+        Some((x, y)) => key(*x).cmp(&key(*y)),
+        None => a.len().cmp(&b.len()),
+    }
+}
+
+/// L'ordre des résultats : fichier, puis ligne.
+pub fn hit_order(a: &Hit, b: &Hit) -> std::cmp::Ordering {
+    path_order(&a.path, &b.path).then(a.line.cmp(&b.line))
 }
 
 /// Correspondance floue (lettres dans l'ordre) ; le nom du fichier compte plus que le dossier.
@@ -530,6 +551,15 @@ mod tests {
                 assert_eq!(symbol_score(p, q).is_some(), fuzzy_score_unicode(p, q.trim()).is_some() || q.trim().is_empty(), "{p} / {q}");
             }
         }
+    }
+
+    #[test]
+    fn path_order_is_component_order() {
+        let mut v: Vec<PathBuf> = ["a.b/c", "a/b", "a/b/c", "a-b", "a", "b", "a/b.c", "ab/c"].iter().map(PathBuf::from).collect();
+        let mut by_path = v.clone();
+        by_path.sort();
+        v.sort_by(|a, b| path_order(a, b));
+        assert_eq!(v, by_path);
     }
 
     #[test]

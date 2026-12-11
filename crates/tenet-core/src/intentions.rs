@@ -29,8 +29,9 @@ impl Intention {
 struct Ctx<'a> {
     lang: Language,
     src: &'a [u8],
-    /// Nœuds de départ : celui sous le curseur et celui juste avant.
-    starts: Vec<Node<'a>>,
+    /// Nœuds de départ (celui sous le curseur et celui juste avant), chacun suivi de ses
+    /// ancêtres jusqu'à la racine, calculés une fois (voir `syntax::ancestors`).
+    starts: Vec<Vec<Node<'a>>>,
     pos: usize,
 }
 
@@ -42,19 +43,19 @@ impl<'a> Ctx<'a> {
     /// Le plus petit ancêtre (des nœuds de départ) qui vérifie `pred`.
     fn find(&self, pred: impl Fn(Node<'a>) -> bool) -> Option<Node<'a>> {
         let mut best: Option<Node<'a>> = None;
-        for &s in &self.starts {
-            let mut n = Some(s);
-            while let Some(x) = n {
-                if pred(x) {
-                    if best.is_none_or(|b| x.byte_range().len() < b.byte_range().len()) {
-                        best = Some(x);
-                    }
-                    break;
-                }
-                n = x.parent();
+        for chain in &self.starts {
+            if let Some(&x) = chain.iter().find(|&&x| pred(x))
+                && best.is_none_or(|b| x.byte_range().len() < b.byte_range().len())
+            {
+                best = Some(x);
             }
         }
         best
+    }
+
+    /// Les ancêtres de `n` (trouvé par `find`), du parent à la racine.
+    fn above(&self, n: Node<'a>) -> &[Node<'a>] {
+        self.starts.iter().find_map(|c| c.iter().position(|x| *x == n).map(|i| &c[i + 1..])).unwrap_or(&[])
     }
 
     fn php(&self) -> bool {
@@ -95,12 +96,12 @@ fn op_of<'a>(n: Node<'a>, src: &'a [u8]) -> Option<&'a str> {
 pub fn available(lang: Language, root: Node, src: &[u8], pos: usize) -> Vec<Intention> {
     let mut starts = Vec::new();
     if let Some(n) = root.descendant_for_byte_range(pos, pos) {
-        starts.push(n);
+        starts.push(crate::syntax::ancestors(root, n));
     }
     if pos > 0
         && let Some(n) = root.descendant_for_byte_range(pos - 1, pos - 1)
     {
-        starts.push(n);
+        starts.push(crate::syntax::ancestors(root, n));
     }
     let cx = Ctx { lang, src, starts, pos };
     let mut out = Vec::new();
@@ -269,15 +270,20 @@ fn is_concat(cx: &Ctx, n: Node) -> bool {
     n.kind() == "binary_expression" && op_of(n, cx.src) == Some(concat_op(cx))
 }
 
+/// Les termes d'une concaténation, de gauche à droite. Sans récursion : `a . b . c . …` sur
+/// des milliers de termes est un arbre aussi profond.
 fn flatten<'a>(cx: &Ctx<'a>, n: Node<'a>, out: &mut Vec<Node<'a>>) {
-    if is_concat(cx, n) {
-        if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
-            flatten(cx, l, out);
-            flatten(cx, r, out);
-            return;
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if is_concat(cx, n)
+            && let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+        {
+            stack.push(r);
+            stack.push(l);
+            continue;
         }
+        out.push(n);
     }
-    out.push(n);
 }
 
 fn concatenation(cx: &Ctx, out: &mut Vec<Intention>) {
@@ -286,7 +292,10 @@ fn concatenation(cx: &Ctx, out: &mut Vec<Intention>) {
     }
     // Concaténation → interpolation (ou chaînes jointes).
     if let Some(mut top) = cx.find(|n| is_concat(cx, n)) {
-        while let Some(p) = top.parent().filter(|p| is_concat(cx, *p)) {
+        for &p in cx.above(top) {
+            if !is_concat(cx, p) {
+                break;
+            }
             top = p;
         }
         let mut parts = Vec::new();
@@ -568,13 +577,15 @@ fn operators(cx: &Ctx, out: &mut Vec<Intention>) {
 
 /// Le texte de la négation d'une condition.
 fn negate(cx: &Ctx, n: Node) -> String {
+    // Les parenthèses sans récursion (`((((…))))` sur des milliers de niveaux).
+    let mut n = n;
+    while n.kind() == "parenthesized_expression"
+        && let Some(&inner) = named_children(n).first()
+    {
+        n = inner;
+    }
     let t = cx.text(n);
     match n.kind() {
-        "parenthesized_expression" => {
-            if let Some(inner) = named_children(n).first() {
-                return negate(cx, *inner);
-            }
-        }
         "unary_op_expression" | "unary_expression" if t.starts_with('!') => {
             let inner = t[1..].trim_start();
             if let Some(stripped) = inner.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -887,5 +898,24 @@ mod tests {
         assert_eq!(run(j, "f(func|tion (x) { return x * 2; });", "Convertir en fonction fléchée").unwrap(), "f((x) => x * 2);");
         assert_eq!(run(j, "f((x) =|> x * 2);", "Convertir en corps de bloc").unwrap(), "f((x) => {\n    return x * 2;\n});");
         assert!(run(j, "f(func|tion () { return this.x; });", "Convertir en fonction fléchée").is_none());
+    }
+
+    /// Sur un fil à la pile courte, comme les fils de travail.
+    fn run_small(lang: Language, src: String, title: &'static str) -> Option<String> {
+        std::thread::Builder::new().stack_size(256 << 10).spawn(move || run(lang, &src, title)).unwrap().join().unwrap()
+    }
+
+    #[test]
+    fn deep_trees_do_not_overflow_the_stack() {
+        const N: usize = 20_000;
+        // `'a' . 'b' . …` : un arbre aussi profond que la chaîne est longue.
+        let out = run_small(Language::Php, format!("<?php\n$s = '|a'{};", " . 'b'".repeat(N)), "Joindre les chaînes").unwrap();
+        assert_eq!(out, format!("<?php\n$s = 'a{}';", "b".repeat(N)));
+        let out = run_small(Language::JavaScript, format!("const s = '|a'{};", " + 'b'".repeat(N)), "Joindre les chaînes").unwrap();
+        assert_eq!(out, format!("const s = 'a{}';", "b".repeat(N)));
+        // Une condition entre des milliers de parenthèses.
+        let (open, close) = ("(".repeat(N), ")".repeat(N));
+        let out = run_small(Language::Php, format!("<?php\ni|f ({open}$a == 1{close}) {{ x(); }} else {{ y(); }}"), "Inverser la condition du if").unwrap();
+        assert_eq!(out, format!("<?php\nif ($a != 1) {{ y(); }} else {{ x(); }}"));
     }
 }
