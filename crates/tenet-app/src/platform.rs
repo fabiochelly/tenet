@@ -13,8 +13,26 @@ pub fn home() -> Option<PathBuf> {
     h.map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
 }
 
+/// Tests : jamais les dossiers de l'utilisateur. Un test qui lance l'application (ou écrit des
+/// réglages, l'état, l'historique) écrirait sinon dans ses vrais fichiers — l'état d'un projet de
+/// test a déjà écrasé ses projets récents et ses sessions. Sauf environnement isolé exprès
+/// (TENET_TEST_ISOLATED, posé par le banc d'essai avec HOME et XDG_* temporaires).
+#[cfg(test)]
+fn test_dir(kind: &str) -> Option<PathBuf> {
+    if std::env::var_os("TENET_TEST_ISOLATED").is_some() {
+        return None;
+    }
+    let d = std::env::temp_dir().join(format!("tenet-test-{}", std::process::id())).join(kind);
+    let _ = std::fs::create_dir_all(&d);
+    Some(d)
+}
+
 /// Où ranger les réglages : ~/.config (XDG) sous Linux.
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = test_dir("config") {
+        return Some(d);
+    }
     #[cfg(target_os = "macos")]
     return home().map(|h| h.join("Library/Application Support"));
     #[cfg(windows)]
@@ -25,6 +43,10 @@ pub fn config_dir() -> Option<PathBuf> {
 
 /// Où ranger l'état (projets récents…) : ~/.local/state (XDG) sous Linux.
 pub fn state_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = test_dir("state") {
+        return Some(d);
+    }
     #[cfg(target_os = "macos")]
     return home().map(|h| h.join("Library/Application Support"));
     #[cfg(windows)]
@@ -53,6 +75,10 @@ pub fn canonical(p: &std::path::Path) -> PathBuf {
 /// ~/.local/share/tenet (XDG) sous Linux, ~/Library/Application Support/tenet sous macOS,
 /// %LOCALAPPDATA%\tenet sous Windows.
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = test_dir("data") {
+        return d.join("tenet");
+    }
     #[cfg(target_os = "macos")]
     let base = home().map(|h| h.join("Library/Application Support"));
     #[cfg(windows)]

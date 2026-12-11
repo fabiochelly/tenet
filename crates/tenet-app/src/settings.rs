@@ -277,6 +277,8 @@ pub struct State {
     pub sessions: std::collections::BTreeMap<PathBuf, ProjectSession>,
     /// Comparaison : blocs encadrés reliés par un trait (Araxis Merge) au lieu de rubans.
     pub diff_framed: bool,
+    /// Icône choisie par projet : chemin de l'image, ou "" pour le dossier. Absent : détectée.
+    pub project_icons: std::collections::BTreeMap<PathBuf, String>,
 }
 
 /// Ce qu'on retrouve en rouvrant un projet : onglets (curseur, défilement, replis), onglet
@@ -337,12 +339,22 @@ impl State {
         state_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
+    /// Écrit l'état d'un coup (fichier temporaire puis renommage : jamais à moitié écrit). La
+    /// première écriture d'un lancement garde la version précédente dans state.json.bak.
     pub fn save(&self) {
-        if let Some(p) = state_path() {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
+        static BACKED_UP: std::sync::Once = std::sync::Once::new();
+        let Some(p) = state_path() else { return };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        BACKED_UP.call_once(|| {
+            if p.is_file() {
+                let _ = std::fs::copy(&p, p.with_extension("json.bak"));
             }
-            let _ = std::fs::write(p, serde_json::to_string_pretty(self).unwrap_or_default());
+        });
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 

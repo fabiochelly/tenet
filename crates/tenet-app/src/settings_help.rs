@@ -113,6 +113,51 @@ pub fn key_on_line(line: &str) -> Option<String> {
 }
 
 /// Où est la valeur sur la ligne de la clé : de après « : » jusqu'à la virgule finale.
+/// + ou − sur la valeur d'une clé : un nombre avance d'un pas (1 pour un entier ; pour un
+/// nombre à virgule, le pas qui convient à la clé), une valeur à choisir passe à la suivante ou à
+/// la précédente (en boucle), un booléen s'inverse. None : rien à faire sur cette clé.
+/// `fallback` sert à une clé numérique encore à null (la taille du code pour celle du terminal).
+pub fn step_value(k: &KeyDoc, current: &str, up: bool, fallback: f64) -> Option<String> {
+    let current = current.trim();
+    if k.default.is_boolean() {
+        return Some(if current == "true" { "false" } else { "true" }.to_string());
+    }
+    if !k.values.is_empty() {
+        let now = current.trim_matches('"');
+        let n = k.values.len();
+        let i = k.values.iter().position(|v| v == now);
+        let next = match (i, up) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        return Some(format!("\"{}\"", k.values[next]));
+    }
+    let float = k.numeric || k.default.as_f64().is_some_and(|_| !k.default.is_i64() && !k.default.is_u64());
+    let int = k.default.is_i64() || k.default.is_u64();
+    if !float && !int {
+        return None;
+    }
+    let now = if current == "null" { fallback } else { current.parse::<f64>().ok()? };
+    if float {
+        let step = match k.key.as_str() {
+            s if s.ends_with("font_size") => 0.5,
+            "line_height" => 0.05,
+            "wheel_lines" => 1.0,
+            _ if now.abs() >= 10.0 => 1.0,
+            _ => 0.1,
+        };
+        let v = ((now + if up { step } else { -step }) / step).round() * step;
+        let v = v.max(0.0);
+        let decimals = if step < 0.1 { 2 } else { 1 };
+        Some(format!("{v:.decimals$}"))
+    } else {
+        let v = now as i64 + if up { 1 } else { -1 };
+        Some(v.max(0).to_string())
+    }
+}
+
 pub fn value_span(line: &str) -> Option<(usize, usize)> {
     let colon = line.find("\":")? + 2;
     let start = colon + (line[colon..].len() - line[colon..].trim_start().len());
@@ -211,6 +256,19 @@ mod tests {
         assert!(d.iter().any(|x| x.message.contains("bold") && x.line == 3));
         assert_eq!(validate("{ \"a\": ").len(), 1);
         assert_eq!(value_span("  \"language\": \"fr\","), Some((14, 18)));
+        let k = |name: &str| get(name).unwrap();
+        assert_eq!(step_value(k("code_font_size"), "14.0", true, 0.0).as_deref(), Some("14.5"));
+        assert_eq!(step_value(k("line_height"), "1.55", false, 0.0).as_deref(), Some("1.50"));
+        assert_eq!(step_value(k("ai_delay_ms"), "150", true, 0.0).as_deref(), Some("151"));
+        assert_eq!(step_value(k("ai_max_lines"), "0", false, 0.0).as_deref(), Some("0"));
+        assert_eq!(step_value(k("terminal_font_size"), "null", true, 15.0).as_deref(), Some("15.5"));
+        assert_eq!(step_value(k("smooth_scroll"), "true", true, 0.0).as_deref(), Some("false"));
+        let theme = k("syntax_theme");
+        let first = format!("\"{}\"", theme.values[0]);
+        let last = format!("\"{}\"", theme.values[theme.values.len() - 1]);
+        assert_eq!(step_value(theme, &last, true, 0.0), Some(first.clone()));
+        assert_eq!(step_value(theme, &first, false, 0.0), Some(last));
+        assert_eq!(step_value(k("gemini_key"), "\"abc\"", true, 0.0), None);
         assert_eq!(key_on_line("  \"language\": \"fr\","), Some("language".into()));
     }
 }

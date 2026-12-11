@@ -235,7 +235,32 @@ pub fn syntax(hl: Highlight) -> (Color32, bool) {
     }
 }
 
+/// Taille de référence du texte de l'interface : `ui_font_size` à 14 laisse l'interface telle
+/// qu'elle est dessinée ; au-delà ou en deçà, toute l'interface (texte, icônes, marges) est mise
+/// à l'échelle.
+pub const UI_BASE: f32 = 14.0;
+static UI_ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// L'échelle de l'interface (ui_font_size / 14).
+pub fn ui_zoom() -> f32 {
+    f32::from_bits(UI_ZOOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Une taille de code (code_font_size, en points) ramenée à l'échelle de l'interface : le code
+/// garde sa taille quelle que soit celle de l'interface.
+pub fn code_size(size: f32) -> f32 {
+    size / ui_zoom()
+}
+
 pub fn apply_style(ctx: &egui::Context, ui_size: f32, code_size: f32) {
+    let zoom = if ui_size.is_finite() { (ui_size / UI_BASE).clamp(0.6, 2.5) } else { 1.0 };
+    UI_ZOOM.store(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
+        ctx.set_zoom_factor(zoom);
+    }
+    // Ctrl-+ et Ctrl-moins agrandissent le code (commandes de Tenet), pas toute l'interface.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    let code_size = code_size / zoom;
     let _ = &PALETTES;
     ctx.set_theme(egui::Theme::Dark);
     // Écran HiDPI : pas de hinting (il déforme les lettres) ; à l'échelle 1 (écran externe
@@ -296,7 +321,7 @@ pub fn apply_style(ctx: &egui::Context, ui_size: f32, code_size: f32) {
         spacing.window_margin = egui::Margin::same(14);
         spacing.scroll.bar_width = 8.0;
         spacing.scroll.floating = true;
-        for (text_style, size) in [(TextStyle::Small, ui_size - 2.0), (TextStyle::Body, ui_size), (TextStyle::Button, ui_size), (TextStyle::Heading, ui_size + 4.0), (TextStyle::Monospace, code_size)]
+        for (text_style, size) in [(TextStyle::Small, UI_BASE - 2.0), (TextStyle::Body, UI_BASE), (TextStyle::Button, UI_BASE), (TextStyle::Heading, UI_BASE + 4.0), (TextStyle::Monospace, code_size)]
         {
             if let Some(font) = style.text_styles.get_mut(&text_style) {
                 font.size = size;

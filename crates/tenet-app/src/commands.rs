@@ -9,6 +9,7 @@ pub enum Cmd {
     NewFile,
     OpenFile,
     OpenProject,
+    ProjectIcon,
     Save,
     SaveAs,
     SaveAll,
@@ -212,6 +213,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::NewFile, "new_file", "Nouveau fichier", "Ctrl-Alt-N", App),
     e(Cmd::OpenFile, "open_file", "Ouvrir un fichier…", "Ctrl-O", App),
     e(Cmd::OpenProject, "open_project", "Ouvrir un projet…", "Ctrl-Maj-O", App),
+    e(Cmd::ProjectIcon, "project_icon", "Icône du projet…", "", App),
     e(Cmd::Save, "save", "Enregistrer", "Ctrl-S", App),
     e(Cmd::SaveAs, "save_as", "Enregistrer sous…", "Ctrl-Maj-S", App),
     e(Cmd::SaveAll, "save_all", "Tout enregistrer", "", App),
@@ -489,6 +491,38 @@ pub const MAIN_TOP: &[Cmd] = &[Cmd::Palette, Cmd::Guide, Cmd::OpenProject, Cmd::
 /// … et ces sous-menus (titres de `MENUS`), dans l'ordre.
 pub const MAIN_SUBMENUS: &[&str] = &["Édition", "Sélection", "Aller à", "Code", "Refactoriser", "Git", "Affichage", "Outils"];
 
+/// macOS : les commandes du menu de l'application (« Tenet », dans la barre des menus du
+/// système), retirées des autres menus comme le veut l'usage.
+pub const MAC_APP_MENU: &[Cmd] = &[Cmd::About, Cmd::Settings, Cmd::Quit];
+
+/// macOS : les menus de la barre des menus native, après celui de l'application : ceux de
+/// `MENUS`, sans les commandes de `MAC_APP_MENU` (ni les séparateurs que leur départ laisse en
+/// tête, en fin ou en double). Le menu Fenêtre du système se place avant « Aide ».
+pub fn mac_menus() -> Vec<(&'static str, Vec<Option<Cmd>>)> {
+    MENUS
+        .iter()
+        .map(|(title, items)| {
+            let mut out: Vec<Option<Cmd>> = Vec::with_capacity(items.len());
+            for it in items.iter().filter(|it| !it.is_some_and(|c| MAC_APP_MENU.contains(&c))) {
+                if it.is_none() && out.last().is_none_or(Option::is_none) {
+                    continue;
+                }
+                out.push(*it);
+            }
+            if out.last().is_some_and(Option::is_none) {
+                out.pop();
+            }
+            (*title, out)
+        })
+        .collect()
+}
+
+/// macOS : le menu de la barre des menus où se trouve la commande (titre français de `MENUS`),
+/// ou None pour celles du menu de l'application.
+pub fn mac_menu_of(cmd: Cmd) -> Option<&'static str> {
+    mac_menus().into_iter().find(|(_, items)| items.contains(&Some(cmd))).map(|(t, _)| t)
+}
+
 /// Le sous-menu du menu principal où se trouve la commande.
 pub fn main_submenu(cmd: Cmd) -> Option<&'static str> {
     MAIN_SUBMENUS.iter().copied().find(|title| MENUS.iter().any(|(m, items)| m == title && items.contains(&Some(cmd))))
@@ -501,6 +535,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::NewFile => I::FilePlus,
         Cmd::OpenFile => I::FileText,
         Cmd::OpenProject => I::Open,
+        Cmd::ProjectIcon => I::IjImage,
         Cmd::Save | Cmd::SaveAs | Cmd::SaveAll => I::Save,
         Cmd::CloseTab => I::Cross,
         Cmd::ReopenTab => I::History,
@@ -630,6 +665,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::RecentLocations => "recent locations emplacements récents modifications historique navigation",
         Cmd::GotoMember => "outline méthodes fonctions",
         Cmd::GotoSymbol => "classe symbol",
+        Cmd::ProjectIcon => "project icon logo favicon image svg icône projet choisir",
         Cmd::Settings => "settings preferences options json",
         Cmd::Keymap => "keymap keybindings shortcuts raccourcis touches clavier keyboard json",
         Cmd::FindNext | Cmd::FindPrev => "find next previous suivant précédent occurrence recherche",
@@ -703,4 +739,28 @@ pub fn tint(cmd: Cmd) -> egui::Color32 {
         "Outils" => 0x7dcfff,
         _ => 0x9aa5ce,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_menus_move_app_commands_and_keep_the_rest() {
+        let menus = mac_menus();
+        assert_eq!(menus.len(), MENUS.len());
+        for ((title, items), (t2, orig)) in menus.iter().zip(MENUS) {
+            assert_eq!(title, t2);
+            // Ni séparateur en tête, en fin, ni deux de suite.
+            assert!(items.first().is_none_or(Option::is_some), "{title}");
+            assert!(items.last().is_none_or(Option::is_some), "{title}");
+            assert!(!items.windows(2).any(|w| w[0].is_none() && w[1].is_none()), "{title}");
+            for c in orig.iter().flatten() {
+                assert_eq!(items.contains(&Some(*c)), !MAC_APP_MENU.contains(c), "{title} : {c:?}");
+            }
+        }
+        assert_eq!(mac_menu_of(Cmd::Quit), None);
+        assert_eq!(mac_menu_of(Cmd::Keymap), Some("Outils"));
+        assert_eq!(mac_menu_of(Cmd::SlowLog), Some("Aide"));
+    }
 }

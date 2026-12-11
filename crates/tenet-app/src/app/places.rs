@@ -137,7 +137,24 @@ impl App {
         let mut x = bar.min.x + 8.0;
         let cy = bar.center().y;
         let mut goto: Option<usize> = None;
-        let mut segs: Vec<(Option<Icon>, String, Option<usize>)> = vec![(Some(icons::file_icon(&name)), name, None)];
+        let mut reveal: Option<PathBuf> = None;
+        // Les dossiers depuis la racine du projet, puis le fichier : un clic les montre dans
+        // l'explorateur. Ensuite, la structure : un clic y amène le curseur.
+        let file = t.doc.path.clone();
+        let mut places: Vec<Option<PathBuf>> = Vec::new();
+        let mut segs: Vec<(Option<Icon>, String, Option<usize>)> = Vec::new();
+        if let Some(f) = &file
+            && let Ok(rel) = f.strip_prefix(&self.root)
+        {
+            let mut at = self.root.clone();
+            for c in rel.parent().into_iter().flat_map(|p| p.components()) {
+                at.push(c);
+                segs.push((Some(Icon::IjFolder), c.as_os_str().to_string_lossy().into_owned(), None));
+                places.push(Some(at.clone()));
+            }
+        }
+        segs.push((Some(icons::file_icon(&name)), name, None));
+        places.push(file.clone());
         if let Some(ns) = namespace {
             segs.push((Some(Icon::IjModule), ns, None));
         }
@@ -164,8 +181,10 @@ impl App {
             if r.min.x > bar.max.x {
                 break;
             }
-            let resp = ui.interact(r, egui::Id::unique("crumb").with(k), if target.is_some() { Sense::click() } else { Sense::hover() });
-            if resp.hovered() && target.is_some() {
+            let place = places.get(k).cloned().flatten();
+            let clickable = target.is_some() || place.is_some();
+            let resp = ui.interact(r, egui::Id::unique("crumb").with(k), if clickable { Sense::click() } else { Sense::hover() });
+            if resp.hovered() && clickable {
                 pt.rect_filled(r, 4.0, theme::RAISE);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -177,7 +196,11 @@ impl App {
             x += w - if icon.is_some() { 20.0 } else { 0.0 } + 6.0;
             if resp.clicked() {
                 goto = target;
+                reveal = place;
             }
+        }
+        if let Some(p) = reveal {
+            self.reveal_in_tree(&p);
         }
         if let Some(l) = goto
             && let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)

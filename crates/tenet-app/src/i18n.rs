@@ -339,6 +339,31 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Pas maintenant", "Not now", "Ahora no"),
     ("Remis dans {} : {}", "Put back into {}: {}", "Devuelto a {}: {}"),
     ("Impossible de remettre {} dans l'archive : {}", "Cannot put {} back into the archive: {}", "No se puede devolver {} al archivo: {}"),
+    ("{} guides sur {}", "{} of {} guides", "{} de {} guías"),
+    ("Icône du projet…", "Project icon…", "Icono del proyecto…"),
+    ("Icône du projet", "Project icon", "Icono del proyecto"),
+    ("Image…", "Image…", "Imagen…"),
+    ("Automatique", "Automatic", "Automático"),
+    ("Aucune trouvée : le dossier", "None found: the folder", "Ninguna encontrada: la carpeta"),
+    ("Aucune : le dossier", "None: the folder", "Ninguno: la carpeta"),
+    ("L'icône de dossier, toujours", "Always the folder icon", "Siempre el icono de carpeta"),
+    ("Choisir une image du disque (SVG, PNG, ICO…)", "Choose an image on disk (SVG, PNG, ICO…)", "Elegir una imagen del disco (SVG, PNG, ICO…)"),
+    ("Entrée : choisir  ·  détectée : .idea/icon.svg, favicon, logo…", "Enter: choose  ·  detected: .idea/icon.svg, favicon, logo…", "Intro: elegir  ·  detectado: .idea/icon.svg, favicon, logo…"),
+    ("Icône du projet : {}", "Project icon: {}", "Icono del proyecto: {}"),
+    ("Image illisible comme icône : {}", "Image unreadable as an icon: {}", "Imagen ilegible como icono: {}"),
+    ("Montrer dans l'explorateur", "Show in the explorer", "Mostrar en el explorador"),
+    ("Toutes les clés", "All keys", "Todas las claves"),
+    ("Chercher une clé : police, défilement, IA…", "Search a key: font, scrolling, AI…", "Buscar una clave: fuente, desplazamiento, IA…"),
+    ("{} clés · {} à ajouter", "{} keys · {} to add", "{} claves · {} por añadir"),
+    ("Tout", "All", "Todo"),
+    ("Apparence", "Appearance", "Apariencia"),
+    ("Défilement", "Scrolling", "Desplazamiento"),
+    ("Intelligence artificielle", "Artificial intelligence", "Inteligencia artificial"),
+    ("Divers", "Miscellaneous", "Varios"),
+    ("Aucune clé ne correspond à « {} »", "No key matches “{}”", "Ninguna clave coincide con «{}»"),
+    ("déjà présente", "already set", "ya presente"),
+    ("ajouter", "add", "añadir"),
+    ("thème suivant", "next topic", "tema siguiente"),
     ("Scripts du projet", "Project scripts", "Scripts del proyecto"),
     ("Script…", "Script…", "Script…"),
     ("Aucun script trouvé (package.json, composer.json, Makefile).", "No script found (package.json, composer.json, Makefile).", "No se encontró ningún script (package.json, composer.json, Makefile)."),
@@ -1372,6 +1397,20 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Remplacez la valeur : {}. Enregistrez (Ctrl-S) : c'est appliqué tout de suite.", "Replace the value: {}. Save (Ctrl-S): it applies right away.", "Sustituya el valor: {}. Guarde (Ctrl-S): se aplica al instante."),
     ("Suivant ▶", "Next ▶", "Siguiente ▶"),
     ("Survolez « {} ».", "Hover over “{}”.", "Pase el ratón por «{}»."),
+    // La barre des menus de macOS (macmenu.rs) et ses guides.
+    ("Dans la barre des menus, en haut de l'écran, ouvrez le menu « {} ».", "In the menu bar at the top of the screen, open the “{}” menu.", "En la barra de menús, arriba de la pantalla, abra el menú «{}»."),
+    ("Choisissez « {} ».", "Choose “{}”.", "Elija «{}»."),
+    ("À propos de Tenet", "About Tenet", "Acerca de Tenet"),
+    ("Réglages…", "Settings…", "Ajustes…"),
+    ("Services", "Services", "Servicios"),
+    ("Masquer Tenet", "Hide Tenet", "Ocultar Tenet"),
+    ("Masquer les autres", "Hide Others", "Ocultar otros"),
+    ("Tout afficher§applications", "Show All", "Mostrar todo"),
+    ("Quitter Tenet", "Quit Tenet", "Salir de Tenet"),
+    ("Fenêtre", "Window", "Ventana"),
+    ("Placer dans le Dock", "Minimize", "Minimizar"),
+    ("Réduire/agrandir", "Zoom", "Zoom"),
+    ("Tout ramener au premier plan", "Bring All to Front", "Traer todo al frente"),
     ("Tapez « {} », puis Entrée.", "Type “{}”, then Enter.", "Escriba «{}» y pulse Intro."),
     ("Terminer", "Finish", "Terminar"),
     ("une taille en points, par exemple 15", "a size in points, for example 15", "un tamaño en puntos, por ejemplo 15"),
@@ -2700,7 +2739,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.

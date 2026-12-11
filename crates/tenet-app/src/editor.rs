@@ -1105,6 +1105,11 @@ impl EditorView {
         self.had_focus && self.completion.is_none() && self.ghost.is_none() && self.doc_popup.is_none() && self.param_popup.is_none() && doc.sels.len() == 1
     }
 
+    /// L'éditeur avait le clavier à la dernière image.
+    pub fn has_focus(&self) -> bool {
+        self.had_focus
+    }
+
     pub fn focus(&mut self) {
         self.want_focus = true;
     }

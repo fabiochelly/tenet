@@ -36,6 +36,7 @@ mod todo;
 mod aifix;
 mod aidoc;
 mod keymapbar;
+mod settingskeys;
 #[cfg(test)]
 mod bench;
 
@@ -665,6 +666,8 @@ impl Tab {
 /// Une ligne de sélecteur.
 #[derive(Default)]
 struct PickRow {
+    /// Une image (icône de projet) à la place de l'icône.
+    image: Option<PathBuf>,
     main: String,
     detail: String,
     icon: Option<(Icon, Color32)>,
@@ -817,6 +820,12 @@ enum Overlay {
     Codegen(Box<codegen::Dialog>),
     /// Un fichier extrait d'une archive vient d'être enregistré : le remettre dedans ?
     ZipPut(ZipLink),
+    /// Choisir l'icône du projet : automatique, une image trouvée, parcourir, aucune.
+    ProjectIcon {
+        query: String,
+        selected: usize,
+        items: Vec<PathBuf>,
+    },
     /// Les scripts du projet (package.json, composer.json, Makefile).
     Scripts {
         query: String,
@@ -1026,6 +1035,8 @@ pub struct App {
     recent_files: Vec<PathBuf>,
     /// Les derniers scripts lancés (dossier, nom), le plus récent en tête : en haut de la liste.
     script_recent: Vec<(PathBuf, String)>,
+    /// settings.json : le panneau « Ajouter une clé », ouvert.
+    key_picker: Option<settingskeys::KeyPicker>,
     /// Fichiers extraits d'une archive : copie temporaire → (archive, entrée, remis sans demander).
     zip_links: HashMap<PathBuf, ZipLink>,
     /// Enregistrés, en attente de la question « le remettre dans l'archive ? ».
@@ -1072,6 +1083,16 @@ pub struct App {
     deploy_request: Option<(DeployOp, PathBuf)>,
     /// Explorateur : éléments sélectionnés (Ctrl-clic, Maj-clic), point de départ d'une plage.
     tree_sel: Vec<PathBuf>,
+    /// À montrer dans l'explorateur (clic dans le fil d'Ariane) : défilé jusqu'à lui à la
+    /// prochaine image, puis mis en évidence un instant.
+    tree_reveal: Option<PathBuf>,
+    /// Icône de chaque projet (résolue une fois : choisie, détectée, ou aucune).
+    project_icons: HashMap<PathBuf, Option<PathBuf>>,
+    /// Le dialogue de fichier ouvert choisit l'icône du projet.
+    dialog_for_icon: bool,
+    /// L'icône posée sur la fenêtre (pour ne la changer qu'au besoin).
+    window_icon: Option<Option<PathBuf>>,
+    tree_flash: Option<(PathBuf, Instant)>,
     tree_anchor: Option<PathBuf>,
     tree_pending_range: Option<PathBuf>,
     /// La dernière recherche dans les fichiers (options et filtre reviennent).
@@ -1125,6 +1146,10 @@ pub struct App {
     pending_project: Option<PathBuf>,
     /// Le coin haut-gauche du sélecteur de projets quand il est ouvert depuis la barre du haut.
     projects_anchor: Option<egui::Pos2>,
+    /// Le bouton du projet, en haut : un clic dessus referme sa liste au lieu de la rouvrir.
+    projects_button: Rect,
+    /// L'image où la liste s'est ouverte (le menu qui l'a ouverte se ferme à la suivante).
+    projects_opened: u64,
     side_view: SideView,
     git_status: GitSlot,
     /// Dernier `git status` lancé, HEAD vu, et états par chemin absolu (explorateur).
@@ -1218,6 +1243,7 @@ impl App {
             session_check: Instant::now(),
             recent_files: Vec::new(),
             script_recent: Vec::new(),
+            key_picker: None,
             zip_links: HashMap::new(),
             zip_pending: Vec::new(),
             zip_jobs: std::sync::mpsc::channel(),
@@ -1251,6 +1277,11 @@ impl App {
             deploy_last: None,
             deploy_request: None,
             tree_sel: Vec::new(),
+            tree_reveal: None,
+            project_icons: HashMap::new(),
+            dialog_for_icon: false,
+            window_icon: None,
+            tree_flash: None,
             tree_anchor: None,
             tree_pending_range: None,
             last_find: None,
@@ -1276,6 +1307,8 @@ impl App {
             dialog: None,
             pending_project: None,
             projects_anchor: None,
+            projects_button: Rect::NOTHING,
+            projects_opened: 0,
             // Diagnostic : TENET_TEST_SIDE=changes ouvre la vue « Modifications ».
             side_view: if std::env::var("TENET_TEST_SIDE").is_ok_and(|v| v == "changes") { SideView::Changes } else { SideView::Project },
             git_status: Arc::new(Mutex::new(None)),
@@ -1572,6 +1605,65 @@ impl App {
                 false
             }
         }
+    }
+
+    /// L'icône d'un projet (choisie, sinon détectée), calculée une fois.
+    fn project_icon(&mut self, root: &Path) -> Option<PathBuf> {
+        if let Some(v) = self.project_icons.get(root) {
+            return v.clone();
+        }
+        let v = crate::projicon::resolve(self.state.project_icons.get(root), root);
+        self.project_icons.insert(root.to_path_buf(), v.clone());
+        v
+    }
+
+    /// Enregistre le choix pour le projet courant : un chemin, "" (le dossier), None (détectée).
+    fn set_project_icon(&mut self, ctx: &egui::Context, choice: Option<String>) {
+        if let Some(c) = choice.as_ref().filter(|c| !c.is_empty())
+            && crate::projicon::window_icon(Path::new(c)).is_none()
+        {
+            self.message = Some((tr!("Image illisible comme icône : {}", c), true));
+            return;
+        }
+        match choice {
+            Some(c) => self.state.project_icons.insert(self.root.clone(), c),
+            None => self.state.project_icons.remove(&self.root),
+        };
+        self.state.save();
+        self.project_icons.remove(&self.root.clone());
+        let now = self.project_icon(&self.root.clone());
+        self.message = Some((tr!("Icône du projet : {}", now.as_ref().map_or_else(|| t("Aucune : le dossier").to_string(), |p| p.strip_prefix(&self.root).unwrap_or(p).display().to_string())), false));
+        self.update_window_icon(ctx);
+    }
+
+    /// L'icône de la fenêtre (barre des tâches, Dock) : celle du projet, sinon celle de Tenet.
+    fn update_window_icon(&mut self, ctx: &egui::Context) {
+        let want = self.project_icon(&self.root.clone());
+        if self.window_icon.as_ref() == Some(&want) {
+            return;
+        }
+        self.window_icon = Some(want.clone());
+        let icon = want.as_deref().and_then(crate::projicon::window_icon).or_else(|| eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).ok());
+        if let Some(icon) = icon {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+        }
+    }
+
+    /// Montre un fichier ou un dossier dans l'explorateur : ses dossiers dépliés, la vue du
+    /// projet affichée, la liste défilée jusqu'à lui.
+    pub(super) fn reveal_in_tree(&mut self, path: &Path) {
+        let mut dir = if path.is_dir() { Some(path) } else { path.parent() };
+        while let Some(d) = dir {
+            if !d.starts_with(&self.root) {
+                break;
+            }
+            self.tree.expanded.insert(d.to_path_buf());
+            dir = d.parent();
+        }
+        self.show_tree = true;
+        self.side_view = SideView::Project;
+        self.tree_sel = vec![path.to_path_buf()];
+        self.tree_reveal = Some(path.to_path_buf());
     }
 
     fn save_all(&mut self, ctx: &egui::Context) {
@@ -2348,6 +2440,7 @@ impl App {
         self.dialog = None;
         let Some(path) = result else { return };
         match kind {
+            DialogKind::OpenFile if std::mem::take(&mut self.dialog_for_icon) => self.set_project_icon(ctx, Some(path.to_string_lossy().into_owned())),
             DialogKind::OpenFile => self.open(ctx, &path, None),
             DialogKind::OpenProject => self.switch_project(ctx, path),
             DialogKind::SaveAs => {
@@ -2813,6 +2906,7 @@ impl App {
             Cmd::OpenProject => {
                 let base = crate::platform::home().map(|h| h.join("Work")).filter(|p| p.is_dir()).unwrap_or_else(|| self.root.parent().unwrap_or(&self.root).to_path_buf());
                 let anchor = self.projects_anchor.take();
+                self.projects_opened = ctx.cumulative_frame_nr();
                 self.overlay = Overlay::Projects { query: String::new(), job: search::find_repos(ctx, &base), selected: 0, anchor };
             }
             Cmd::Save => {
@@ -2941,6 +3035,10 @@ impl App {
             Cmd::ImportClass => self.import_class(),
             Cmd::NavForward => self.navigate(ctx, false),
             Cmd::RunFile => self.run_file(ctx),
+            Cmd::ProjectIcon => {
+                let items = crate::projicon::candidates(&self.root);
+                self.overlay = Overlay::ProjectIcon { query: String::new(), selected: 0, items };
+            }
             Cmd::RunScript => {
                 let mut items = crate::scripts::discover(&self.root);
                 if items.is_empty() {
@@ -3411,6 +3509,7 @@ impl App {
             Overlay::Files { .. } => "fichiers",
             Overlay::Recent { .. } => "récents",
             Overlay::Scripts { .. } => "scripts",
+            Overlay::ProjectIcon { .. } => "icône",
             Overlay::ZipPut(_) => "archive",
             Overlay::Git { .. } | Overlay::GitHunk { .. } => "git",
             Overlay::Intentions { .. } | Overlay::AiFix { .. } => "intentions",
@@ -3789,18 +3888,21 @@ impl App {
         let pt = ui.painter().clone();
         let at = |x: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, (cy - h / 2.0).round()), vec2(w, h));
 
-        // Menu.
-        let mr = at(bar.min.x, 32.0, 32.0);
-        let id = egui::Id::unique("top-menu");
-        let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&ui.interact(mr, id, Sense::hover())));
-        let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
-        crate::guide::anchor(&ctx, || crate::guide::MENU_ANCHOR.into(), mr);
+        // Menu. (Sous macOS, la barre des menus du système le remplace : voir macmenu.rs.)
         let mut chosen = None;
         let mut project = None;
-        egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
+        let menu_rect = (!cfg!(target_os = "macos")).then(|| {
+            let mr = at(bar.min.x, 32.0, 32.0);
+            let id = egui::Id::unique("top-menu");
+            let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&ui.interact(mr, id, Sense::hover())));
+            let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
+            crate::guide::anchor(&ctx, || crate::guide::MENU_ANCHOR.into(), mr);
+            egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
+            mr
+        });
 
         // Projet : icône, nom, et la branche git.
-        let mut x = mr.max.x + 10.0;
+        let mut x = menu_rect.map_or(bar.min.x, |mr| mr.max.x + 10.0);
         let name = self.root.file_name().map_or(self.root.display().to_string(), |n| n.to_string_lossy().into_owned());
         let g = pt.layout_no_wrap(name, widgets::semibold(13.5), theme::TEXT);
         let pr = at(x, 16.0 + 8.0 + g.size().x + 12.0 + 10.0 + 12.0, 30.0);
@@ -3810,15 +3912,28 @@ impl App {
             pt.rect_filled(pr, 7.0, theme::RAISE_2.gamma_multiply(h));
         }
         let mut px = pr.min.x + 10.0;
-        icons::paint(&pt, Icon::Folder, Rect::from_min_size(pos2(px, cy - 8.0), vec2(16.0, 16.0)), theme::ACCENT_TEXT);
+        // L'icône du projet (choisie ou trouvée), sinon le dossier.
+        let icon_rect = Rect::from_min_size(pos2(px, cy - 8.0), vec2(16.0, 16.0));
+        let root = self.root.clone();
+        let painted = self.project_icon(&root).is_some_and(|p| crate::projicon::paint(&ctx, &pt, &p, icon_rect));
+        if !painted {
+            icons::paint(&pt, Icon::Folder, icon_rect, theme::ACCENT_TEXT);
+        }
+        self.update_window_icon(&ctx);
         px += 24.0;
         let gw = g.size().x;
         pt.galley(pos2(px, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
         px += gw + 6.0;
         icons::paint(&pt, Icon::ChevronDown, Rect::from_center_size(pos2(px + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, h));
+        self.projects_button = pr;
         if presp.clicked() {
-            chosen = Some(Cmd::OpenProject);
-            self.projects_anchor = Some(pos2(pr.min.x, pr.max.y + 4.0));
+            // Déjà déroulée : le bouton la referme, comme un menu.
+            if matches!(self.overlay, Overlay::Projects { anchor: Some(_), .. }) {
+                self.overlay = Overlay::None;
+            } else {
+                chosen = Some(Cmd::OpenProject);
+                self.projects_anchor = Some(pos2(pr.min.x, pr.max.y + 4.0));
+            }
         }
         x = pr.max.x + 6.0;
         if let Some(branch) = self.git_branch() {
@@ -3855,28 +3970,80 @@ impl App {
 
         // Le chemin du fichier actif, entre les deux.
         let crumbs_max = sr.min.x - 16.0;
-        if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
-            && let Some(path) = &t.doc.path
+        let active_path = match self.tabs.get(self.active) {
+            Some(Tab::Editor(tab)) => tab.doc.path.clone(),
+            _ => None,
+        };
+        if let Some(path) = &active_path
             && crumbs_max - x > 80.0
         {
-            let rel = path.strip_prefix(&self.root).unwrap_or(path);
-            let parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let mut job = egui::text::LayoutJob::default();
-            for (i, part) in parts.iter().enumerate() {
-                let last = i + 1 == parts.len();
-                if i > 0 {
-                    job.append("  ›  ", 0.0, egui::text::TextFormat::simple(FontId::proportional(12.5), theme::FAINT));
-                }
-                let (font, color) = if last { (widgets::medium(12.5), theme::TEXT) } else { (FontId::proportional(12.5), theme::MUTED) };
-                job.append(part, 0.0, egui::text::TextFormat::simple(font, color));
-            }
-            let room = crumbs_max - x - 26.0;
-            job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-            let g = pt.layout_job(job);
+            // Chaque dossier et le fichier : un clic les montre dans l'explorateur.
+            let rel = path.strip_prefix(&self.root).unwrap_or(path).to_path_buf();
+            let mut at = if path.starts_with(&self.root) { self.root.clone() } else { PathBuf::new() };
+            let mut parts: Vec<(String, PathBuf)> = rel
+                .iter()
+                .map(|p| {
+                    at.push(p);
+                    (p.to_string_lossy().into_owned(), at.clone())
+                })
+                .collect();
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             pt.line_segment([pos2(x - 8.0, cy - 9.0), pos2(x - 8.0, cy + 9.0)], Stroke::new(1.0, theme::BORDER));
             icons::paint_color(&pt, icons::file_icon(&name), Rect::from_min_size(pos2(x + 2.0, cy - 8.0), vec2(16.0, 16.0)));
-            pt.galley(pos2(x + 24.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+            let room = crumbs_max - x - 26.0;
+            let sep = pt.layout_no_wrap("›".to_string(), FontId::proportional(12.5), theme::FAINT);
+            const GAP: f32 = 7.0;
+            let layout = |parts: &[(String, PathBuf)], elided: bool| -> Vec<std::sync::Arc<egui::Galley>> {
+                let n = parts.len();
+                let mut v: Vec<_> = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (label, _))| {
+                        let (font, color) = if i + 1 == n { (widgets::medium(12.5), theme::TEXT) } else { (FontId::proportional(12.5), theme::MUTED) };
+                        pt.layout_no_wrap(label.clone(), font, color)
+                    })
+                    .collect();
+                if elided {
+                    v.insert(0, pt.layout_no_wrap("…".to_string(), FontId::proportional(12.5), theme::FAINT));
+                }
+                v
+            };
+            let width = |gs: &[std::sync::Arc<egui::Galley>]| gs.iter().map(|g| g.size().x + 8.0).sum::<f32>() + gs.len().saturating_sub(1) as f32 * (sep.size().x + 2.0 * GAP);
+            // Trop long : les premiers dossiers cèdent la place à « … ».
+            let mut elided = false;
+            let mut gs = layout(&parts, elided);
+            while parts.len() > 1 && width(&gs) > room {
+                parts.remove(0);
+                elided = true;
+                gs = layout(&parts, elided);
+            }
+            let mut px = x + 20.0;
+            let offset = usize::from(elided);
+            for (k, g) in gs.into_iter().enumerate() {
+                if k > 0 {
+                    px += GAP;
+                    pt.galley(pos2(px, widgets::snap(&ctx, cy - sep.size().y / 2.0)), sep.clone(), theme::FAINT);
+                    px += sep.size().x + GAP;
+                }
+                let w = (g.size().x + 8.0).min(crumbs_max - px).max(0.0);
+                let r = Rect::from_min_size(pos2(px, cy - 11.0), vec2(w, 22.0));
+                let target = k.checked_sub(offset).and_then(|i| parts.get(i)).map(|p| p.1.clone());
+                if let Some(target) = target {
+                    let resp = ui.interact(r, egui::Id::unique("top-crumb").with(k), Sense::click());
+                    let h = widgets::ease(&ctx, resp.id, resp.hovered());
+                    if h > 0.0 {
+                        pt.rect_filled(r, 5.0, theme::RAISE_2.gamma_multiply(h));
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        self.reveal_in_tree(&target);
+                    }
+                    resp.on_hover_text(t("Montrer dans l'explorateur"));
+                }
+                let clip = pt.with_clip_rect(r.intersect(Rect::everything_left_of(crumbs_max)));
+                clip.galley(pos2(px + 4.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+                px += w;
+            }
         }
 
         if project.is_some() {
@@ -3884,7 +4051,10 @@ impl App {
         }
         if let Some(cmd) = chosen {
             // « Ouvrir un projet » du menu : la liste déroulée sous le menu.
-            if cmd == Cmd::OpenProject && self.projects_anchor.is_none() {
+            if cmd == Cmd::OpenProject
+                && self.projects_anchor.is_none()
+                && let Some(mr) = menu_rect
+            {
                 self.projects_anchor = Some(pos2(mr.min.x, mr.max.y + 4.0));
             }
             self.run(&ctx, cmd);
@@ -3922,6 +4092,35 @@ impl App {
                 crate::guide::Request::Palette(text) => self.overlay = Overlay::Palette { query: text, selected: 0 },
             }
         }
+    }
+
+    /// Les commandes à cocher dans la barre des menus de macOS.
+    #[cfg(target_os = "macos")]
+    const CHECKABLE: [Cmd; 6] = [Cmd::ToggleTree, Cmd::ToggleProblems, Cmd::ToggleTests, Cmd::ToggleSeparators, Cmd::SoftWrap, Cmd::ColumnMode];
+
+    /// L'état d'une commande à cocher dans les menus ; None pour les autres, et pour celles de
+    /// l'éditeur sans onglet d'éditeur actif.
+    fn menu_checked(&self, cmd: Cmd) -> Option<bool> {
+        match cmd {
+            Cmd::ToggleTree => Some(self.show_tree),
+            Cmd::ToggleProblems => Some(self.show_problems),
+            Cmd::ToggleTests => Some(self.tests.panel),
+            Cmd::ToggleSeparators => Some(self.settings.method_separators),
+            Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) => Some(if cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// macOS : la barre des menus du système, à jour (coches, projets récents ; reconstruite si
+    /// la langue ou les raccourcis ont changé).
+    #[cfg(target_os = "macos")]
+    fn sync_mac_menu(&self, ctx: &egui::Context) {
+        let checked: Vec<(Cmd, bool)> = Self::CHECKABLE.iter().map(|&c| (c, self.menu_checked(c).unwrap_or(false))).collect();
+        let recent: Vec<&PathBuf> = self.state.recent_projects.iter().filter(|p| **p != self.root).collect();
+        crate::macmenu::sync(ctx, &checked, &recent);
     }
 
     /// Le menu unique (hamburger) : l'essentiel à plat, le reste en sous-menus.
@@ -3984,17 +4183,7 @@ impl App {
                         continue;
                     };
                     let e = commands::entry(*cmd);
-                    let checked = match cmd {
-                        Cmd::ToggleTree => Some(self.show_tree),
-                        Cmd::ToggleProblems => Some(self.show_problems),
-                        Cmd::ToggleTests => Some(self.tests.panel),
-                        Cmd::ToggleSeparators => Some(self.settings.method_separators),
-                        Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
-                            Some(Tab::Editor(t)) => Some(if *cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
+                    let checked = self.menu_checked(*cmd);
                     let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
                     let resp = widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.keys()).show(ui);
                     crate::guide::cmd_anchor(ui.ctx(), *cmd, resp.rect);
@@ -4424,35 +4613,50 @@ impl App {
         let mut hovered_tab_style: Option<String> = None;
         let mut hovered_gemini: Option<String> = None;
 
-        // « Ajouter une clé » : celles qui manquent au fichier.
-        let missing: Vec<&help::KeyDoc> = help::keys().iter().filter(|k| !present.contains(&k.key)).collect();
-        if !missing.is_empty() {
-            let label = tr!("Ajouter une clé ({})", missing.len());
+        // « Ajouter une clé » : le panneau de toutes les clés, avec leur description.
+        let missing = help::keys().iter().filter(|k| !present.contains(&k.key)).count();
+        let mut cursor_to: Option<usize> = None;
+        {
+            let label = if missing > 0 { tr!("Ajouter une clé ({})", missing) } else { t("Toutes les clés").to_string() };
             let g = pt.layout_no_wrap(label, widgets::semibold(12.0), theme::TEXT);
-            let r = Rect::from_min_max(pos2(rx - g.size().x - 20.0, y1 - 12.0), pos2(rx, y1 + 12.0));
+            let r = Rect::from_min_max(pos2(rx - g.size().x - 40.0, y1 - 12.0), pos2(rx, y1 + 12.0));
             let resp = ui.interact(r, ui.scope_id().with("settings-add"), Sense::click());
             crate::guide::anchor(ctx, || "settings:add".into(), r);
-            let h = widgets::ease(ctx, resp.id, resp.hovered());
-            pt.rect(r, 6.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
-            pt.galley(pos2(r.min.x + 10.0, y1 - g.size().y / 2.0), g, theme::TEXT);
+            let open = self.key_picker.is_some();
+            let h = widgets::ease(ctx, resp.id, resp.hovered() || open);
+            pt.rect(r, 6.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, if open { widgets::alpha(theme::ACCENT, 0.7) } else { theme::BORDER_STRONG }), egui::StrokeKind::Inside);
+            icons::paint(&pt, Icon::Plus, Rect::from_center_size(pos2(r.min.x + 15.0, y1), vec2(13.0, 13.0)), theme::ACCENT_TEXT);
+            pt.galley(pos2(r.min.x + 28.0, y1 - g.size().y / 2.0), g, theme::TEXT);
             rx = r.min.x - 10.0;
-            egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| {
-                widgets::width(ui, 420.0);
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for k in &missing {
-                        let short: String = k.doc.split(['.', ';', ':']).next().unwrap_or("").chars().take(44).collect();
-                        let resp = widgets::Item::new(&k.key).keys(&short).show(ui);
-                        crate::guide::anchor(ui.ctx(), || format!("settings:key:{}", k.key), resp.rect);
-                        if resp.clicked() {
-                            // Juste après « { », avec sa valeur par défaut.
-                            let at = text.find('{').map_or(0, |b| text[..=b].chars().count());
-                            let value = serde_json::to_string(&k.default).unwrap_or_else(|_| "null".into());
-                            edit = Some((at..at, format!("\n  \"{}\": {},", k.key, value)));
-                            ui.close();
-                        }
+            if resp.clicked() {
+                self.key_picker = if open { None } else { Some(settingskeys::KeyPicker::new(pos2(r.max.x, r.max.y + 6.0), ctx.cumulative_frame_nr())) };
+            }
+            if let Some(kp) = &mut self.key_picker {
+                let (picked, close) = settingskeys::show(ctx, kp, &present);
+                if close {
+                    self.key_picker = None;
+                }
+                match picked {
+                    Some(settingskeys::Picked::Add(k)) => {
+                        // Juste après « { », avec sa valeur par défaut ; curseur sur la valeur.
+                        let at = text.find('{').map_or(0, |b| text[..=b].chars().count());
+                        let value = serde_json::to_string(&k.default).unwrap_or_else(|_| "null".into());
+                        let insert = format!("\n  \"{}\": {},", k.key, value);
+                        cursor_to = Some(at + insert.chars().count() - 1 - value.chars().count());
+                        edit = Some((at..at, insert));
+                        self.key_picker = None;
                     }
-                });
-            });
+                    Some(settingskeys::Picked::Goto(k)) => {
+                        let needle = format!("\"{}\"", k.key);
+                        if let Some(b) = text.find(&needle) {
+                            let c = text[..b].chars().count();
+                            cursor_to = Some(c + needle.chars().count() + 2);
+                        }
+                        self.key_picker = None;
+                    }
+                    None => {}
+                }
+            }
         }
 
         match key {
@@ -4517,6 +4721,57 @@ impl App {
                         edit = Some((t.clone(), c.clone()));
                     }
                     x = r.max.x + 6.0;
+                }
+                // + ou − (clavier ou pavé numérique) sur la ligne : la valeur suivante ou
+                // précédente, le nombre augmenté ou diminué d'un pas.
+                let focused = matches!(self.tabs.get(self.active), Some(Tab::Editor(tab)) if tab.view.has_focus() && tab.doc.sels.len() == 1 && tab.doc.primary().is_empty());
+                let steppable = current.as_ref().is_some_and(|c| help::step_value(k, c, true, self.settings.code_font_size as f64).is_some());
+                if focused && steppable && matches!(self.overlay, Overlay::None) && self.key_picker.is_none() && let (Some(t_range), Some(cur)) = (&target, &current) {
+                    let steps: i32 = ctx.input_mut(|i| {
+                        if i.modifiers.command || i.modifiers.alt {
+                            return 0;
+                        }
+                        let mut n = 0;
+                        let mut texts = 0;
+                        for e in &i.events {
+                            match e {
+                                egui::Event::Text(s) if s == "+" => {
+                                    n += 1;
+                                    texts += 1;
+                                }
+                                egui::Event::Text(s) if s == "-" => {
+                                    n -= 1;
+                                    texts += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Sans texte (pavé numérique sur certains systèmes) : les touches.
+                        if texts == 0 {
+                            for e in &i.events {
+                                match e {
+                                    egui::Event::Key { key: Key::Plus, pressed: true, .. } => n += 1,
+                                    egui::Event::Key { key: Key::Minus, pressed: true, .. } => n -= 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        i.events.retain(|e| !matches!(e, egui::Event::Text(s) if s == "+" || s == "-") && !matches!(e, egui::Event::Key { key: Key::Plus | Key::Minus, .. }));
+                        n
+                    });
+                    if steps != 0 {
+                        let mut v = cur.clone();
+                        let fallback = self.settings.code_font_size as f64;
+                        for _ in 0..steps.unsigned_abs() {
+                            match help::step_value(k, &v, steps > 0, fallback) {
+                                Some(n) => v = n,
+                                None => break,
+                            }
+                        }
+                        if v != *cur {
+                            edit = Some((t_range.clone(), v));
+                        }
+                    }
                 }
                 // Les valeurs qui ne tiennent pas : dans un menu.
                 if !hidden.is_empty() {
@@ -4591,6 +4846,15 @@ impl App {
             tab.doc.seal_history();
             tab.doc.apply(vec![(range, text)], Kind::Other);
             tab.doc.seal_history();
+        }
+        if let Some(pos) = cursor_to
+            && let Some(Tab::Editor(tab)) = self.tabs.get_mut(self.active)
+        {
+            let pos = pos.min(tab.doc.rope.len_chars());
+            tab.doc.set_cursor(pos, false);
+            tab.doc.reveal_cursors();
+            tab.view.reveal();
+            tab.view.focus();
         }
     }
 
@@ -4897,7 +5161,7 @@ impl App {
             return;
         }
         let body = Rect::from_min_max(pos2(full.min.x, bar.max.y), full.max);
-        let size = self.settings.terminal_font_size.filter(|s| s.is_finite()).map_or(self.settings.code_font_size, |s| s.clamp(6.0, 40.0));
+        let size = theme::code_size(self.settings.terminal_font_size.filter(|s| s.is_finite()).map_or(self.settings.code_font_size, |s| s.clamp(6.0, 40.0)));
         let font = FontId::monospace(size);
         let focus_now = std::mem::take(&mut self.term_focus_request);
         if let Some(term) = self.terminals.get_mut(self.term_active) {
@@ -6203,6 +6467,12 @@ impl App {
             // ligne cachée ne se clique pas), et les dossiers dépliés dessous. Des dizaines de
             // milliers de lignes dépliées ne coûtent ainsi presque rien.
             if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW))) {
+                if self.tree_reveal.as_ref() == Some(path) {
+                    ui.scroll_to_rect(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW)), Some(egui::Align::Center));
+                    self.tree_reveal = None;
+                    self.tree_flash = Some((path.clone(), Instant::now()));
+                    ui.ctx().request_repaint();
+                }
                 ui.add_space(ROW + gap);
                 if expanded {
                     self.tree_rows(ui, path, depth + 1, active, open);
@@ -6212,6 +6482,25 @@ impl App {
             let path = path.clone();
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+            if self.tree_reveal.as_ref() == Some(&path) {
+                resp.scroll_to_me(Some(egui::Align::Center));
+                self.tree_reveal = None;
+                self.tree_flash = Some((path.clone(), Instant::now()));
+            }
+            // Montré depuis le fil d'Ariane : un liseré qui s'efface en une seconde et demie.
+            if let Some((p, at)) = &self.tree_flash
+                && *p == path
+            {
+                let k = 1.0 - at.elapsed().as_secs_f32() / 1.5;
+                if k > 0.0 {
+                    // Au-dessus de la ligne (son fond, celui du fichier actif, le couvrirait).
+                    let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("tree-flash"))).with_clip_rect(ui.clip_rect());
+                    top.rect(rect.shrink2(vec2(4.0, 0.0)), 6.0, widgets::alpha(theme::ACCENT, 0.18 * k), Stroke::new(1.5, widgets::alpha(theme::ACCENT_TEXT, k)), egui::StrokeKind::Inside);
+                    ui.ctx().request_repaint();
+                } else {
+                    self.tree_flash = None;
+                }
+            }
             let selected = self.tree_sel.contains(&path);
             {
                 let painter = ui.painter();
@@ -7242,6 +7531,27 @@ impl App {
                 *selected = selected.saturating_sub(SHOWN);
             }
         }
+        // La molette fait défiler la liste (la sélection suit) : au-delà des 13 lignes visibles,
+        // tout reste accessible sans le clavier.
+        // Lignes de molette, ou pixels de pavé tactile (cumulés d'une image à l'autre).
+        let rows_moved: f32 = ctx.input(|i| {
+            i.events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => -delta.y,
+                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta, .. } => -delta.y * SHOWN as f32,
+                    egui::Event::MouseWheel { delta, .. } => -delta.y / ROW,
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        if n > 0 && rows_moved != 0.0 {
+            let id = egui::Id::unique("picker-wheel");
+            let acc = ctx.data(|d| d.get_temp::<f32>(id).unwrap_or(0.0)) + rows_moved;
+            let steps = acc.trunc();
+            ctx.data_mut(|d| d.insert_temp(id, acc - steps));
+            *selected = (*selected as isize + steps as isize).clamp(0, n as isize - 1) as usize;
+        }
         *selected = (*selected).min(n.saturating_sub(1));
         let screen = ctx.content_rect();
         let width = width.min(screen.width() - 40.0);
@@ -7320,7 +7630,11 @@ impl App {
                         }
                         let cy = r.center().y;
                         let mut x = r.min.x + 12.0 + row.indent as f32 * 18.0;
-                        if let (Some((icon, _)), Some(tc)) = (row.icon, tint) {
+                        if let Some(img) = &row.image
+                            && crate::projicon::paint(ctx, pt, img, Rect::from_min_size(pos2(x, cy - 9.0), vec2(18.0, 18.0)))
+                        {
+                            x += 28.0;
+                        } else if let (Some((icon, _)), Some(tc)) = (row.icon, tint) {
                             let br = Rect::from_center_size(pos2(x + 9.0, cy), vec2(24.0, 24.0));
                             pt.rect_filled(br, 7.0, widgets::alpha(tc, if sel { 0.32 } else { 0.18 }));
                             let ic = if icon.colored() { Color32::WHITE } else { tc };
@@ -7425,7 +7739,7 @@ impl App {
         let mut action: Option<Action> = None;
         let index = self.indexer.current();
         let root = self.root.clone();
-        let mono = FontId::monospace((self.settings.code_font_size - 1.5).max(10.0));
+        let mono = FontId::monospace(theme::code_size((self.settings.code_font_size - 1.5).max(10.0)));
         let recent_files = self.recent_files.clone();
         // Dossiers exclus, relatifs au projet : leurs symboles n'apparaissent pas dans Ctrl-N.
         let excluded_rel: Vec<PathBuf> = self.excluded.iter().filter_map(|d| d.strip_prefix(&root).ok().map(Path::to_path_buf)).collect();
@@ -7533,6 +7847,50 @@ impl App {
                 if let Some((i, shift)) = Self::picker(ctx, t("Scripts du projet"), t("Script…"), query, &rows, selected, t("Entrée : lancer · Maj-Entrée : voir sa définition"), 720.0) {
                     let s = shown[i].clone();
                     action = Some(if shift { Action::Open(s.file.clone(), Some(s.line), None) } else { Action::RunScript(s) });
+                }
+            }
+            Overlay::ProjectIcon { query, selected, items } => {
+                let detected = crate::projicon::detect(&root);
+                let q = query.trim().to_string();
+                let shown: Vec<&PathBuf> = items.iter().filter(|p| q.is_empty() || search::fuzzy_score(&p.strip_prefix(&root).unwrap_or(p).to_string_lossy(), &q).is_some()).collect();
+                let rel = |p: &Path| p.strip_prefix(&root).unwrap_or(p).display().to_string();
+                let mut rows = vec![PickRow {
+                    main: t("Automatique").to_string(),
+                    detail: detected.as_deref().map_or_else(|| t("Aucune trouvée : le dossier").to_string(), rel),
+                    image: detected.clone(),
+                    icon: Some((Icon::Sparkle, theme::ACCENT_TEXT)),
+                    ..Default::default()
+                }];
+                rows.extend(shown.iter().map(|p| PickRow {
+                    main: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    detail: p.parent().map(|d| rel(d)).unwrap_or_default(),
+                    image: Some((*p).clone()),
+                    icon: Some((Icon::IjImage, theme::MUTED)),
+                    file_meta: crate::filemeta::meta(p).map(|(size, at)| (crate::filemeta::size(size), crate::filemeta::date(at))),
+                    ..Default::default()
+                }));
+                rows.push(PickRow { main: t("Image…").to_string(), detail: t("Choisir une image du disque (SVG, PNG, ICO…)").to_string(), icon: Some((Icon::Open, theme::MUTED)), ..Default::default() });
+                rows.push(PickRow { main: t("Aucune : le dossier").to_string(), detail: t("L'icône de dossier, toujours").to_string(), icon: Some((Icon::Folder, theme::ACCENT_TEXT)), ..Default::default() });
+                if let Some((i, _)) = Self::picker(ctx, t("Icône du projet"), t("Image…"), query, &rows, selected, t("Entrée : choisir  ·  détectée : .idea/icon.svg, favicon, logo…"), 640.0) {
+                    let n = shown.len();
+                    let choice = if i == 0 {
+                        Some(None)
+                    } else if i <= n {
+                        Some(Some(shown[i - 1].to_string_lossy().into_owned()))
+                    } else if i == n + 2 {
+                        Some(Some(String::new()))
+                    } else {
+                        None
+                    };
+                    self.overlay = Overlay::None;
+                    match choice {
+                        Some(c) => self.set_project_icon(ctx, c),
+                        None => {
+                            self.dialog_for_icon = true;
+                            self.start_dialog(ctx, DialogKind::OpenFile);
+                        }
+                    }
+                    return;
                 }
             }
             Overlay::AiFix(f) => match f.hunk.show(ctx) {
@@ -8015,7 +8373,8 @@ impl App {
                         PickRow { main: g.title.clone(), detail: g.detail.clone(), icon: Some((icon, theme::MUTED)), tint: Some(tint), ..Default::default() }
                     })
                     .collect();
-                if let Some((i, _)) = Self::picker(ctx, t("Guide interactif"), t("Que voulez-vous faire ? (ex. : changer la police, renommer une variable)"), query, &rows, selected, t("Entrée : montrer pas à pas"), 680.0) {
+                let title = tr!("{} guides sur {}", order.len(), guides.len());
+                if let Some((i, _)) = Self::picker(ctx, &title, t("Que voulez-vous faire ? (ex. : changer la police, renommer une variable)"), query, &rows, selected, t("Entrée : montrer pas à pas"), 680.0) {
                     action = Some(Action::Guide(guides[order[i]].clone()));
                 }
             }
@@ -8103,6 +8462,9 @@ impl App {
                             detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
                             badge: Some(if i < recent { ("●", theme::ACCENT_TEXT) } else { ("○", theme::FAINT) }),
                             right: if *p == root { "ouvert".into() } else { String::new() },
+                            // Les projets récents seulement : chercher l'icône d'un dossier coûte
+                            // une vingtaine d'accès au disque (une fois par session).
+                            image: (i < recent).then(|| self.project_icons.entry(p.clone()).or_insert_with(|| crate::projicon::resolve(self.state.project_icons.get(p), p)).clone()).flatten(),
                             ..Default::default()
                         }
                     })
@@ -8123,6 +8485,17 @@ impl App {
                 }
                 if browse {
                     action = Some(Action::Browse);
+                }
+                // Déroulée comme un menu : elle se referme comme un menu, quand un autre menu
+                // s'ouvre ou qu'on clique ailleurs (l'éditeur, un panneau…).
+                if anchor.is_some() && action.is_none() && ctx.cumulative_frame_nr() > self.projects_opened + 2 {
+                    let list = ctx.memory(|m| m.area_rect(egui::Id::unique("picker")));
+                    let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+                    let outside = press.is_some_and(|p| !list.is_some_and(|r| r.contains(p)) && !self.projects_button.contains(p));
+                    if outside || egui::Popup::is_any_open(ctx) {
+                        self.overlay = Overlay::None;
+                        return;
+                    }
                 }
             }
             Overlay::SqlDb { items, selected } => {
@@ -8795,6 +9168,14 @@ impl eframe::App for App {
             for path in crate::macopen::take() {
                 self.open_from_system(&ctx, path);
             }
+            // La barre des menus : les articles choisis (Copier, Coller… sont déjà passés en
+            // événements egui, dans `raw_input_hook`).
+            for action in crate::macmenu::take() {
+                match action {
+                    crate::macmenu::Action::Run(cmd) => self.run(&ctx, cmd),
+                    crate::macmenu::Action::Project(p) => self.switch_project(&ctx, p),
+                }
+            }
         }
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
@@ -8876,7 +9257,7 @@ impl eframe::App for App {
             self.session_check = Instant::now();
             self.save_session();
         }
-        let metrics = Metrics::new(ui, self.settings.code_font_size, self.settings.line_height);
+        let metrics = Metrics::new(ui, theme::code_size(self.settings.code_font_size), self.settings.line_height);
         // Fichier .http : la réponse à droite de l'éditeur.
         if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
             && t.doc.language == Language::Http
@@ -9101,7 +9482,7 @@ impl eframe::App for App {
                 inherit: &inherit_marks,
             };
             // L'éditeur hexa a le clavier sauf terminal, bases de données ou fenêtre ouverte.
-            let code_size = self.settings.code_font_size;
+            let code_size = theme::code_size(self.settings.code_font_size);
             let hex_keys = !self.term_focused && !self.db_mode && matches!(self.overlay, Overlay::None);
             match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
@@ -9515,6 +9896,9 @@ impl eframe::App for App {
                 crate::prof::startup(&format!("image {frame_nr} : onglet actif coloré"));
             }
         }
+        // Après tout ce que l'image a changé : la barre des menus le montre à son ouverture.
+        #[cfg(target_os = "macos")]
+        self.sync_mac_menu(&ctx);
         if let Some(p) = prof {
             p.finish_watched("image", frame_nr as u64, || self.slow_context(&ctx));
         }
@@ -9524,6 +9908,10 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // macOS : Couper, Copier, Coller, Annuler… choisis dans la barre des menus, comme s'ils
+        // venaient du clavier (ils vont à ce qui a le focus).
+        #[cfg(target_os = "macos")]
+        raw.events.extend(crate::macmenu::input_events());
         // Test de performance : TENET_FAKE_POINTER fait balader une souris fictive.
         if std::env::var_os("TENET_FAKE_POINTER").is_some() {
             let t = raw.time.unwrap_or(0.0) as f32;

@@ -369,6 +369,8 @@ fn isolate(dir: &Path) {
         // SAFETY : au début du test, seul (--test-threads=1), avant tout fil de l'application.
         unsafe { std::env::set_var(var, &p) };
     }
+    // SAFETY : idem.
+    unsafe { std::env::set_var("TENET_TEST_ISOLATED", "1") };
 }
 
 /// Le banc complet : corpus, scénarios, rapport. Échoue s'il y a une panique, ou une image au-

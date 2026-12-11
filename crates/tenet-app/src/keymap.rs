@@ -312,7 +312,8 @@ impl Keymap {
         (Some(km), problems)
     }
 
-    #[cfg(test)]
+    /// Les combinaisons en vigueur d'une commande (la barre des menus de macOS montre la première).
+    #[cfg(any(test, target_os = "macos"))]
     pub fn chords(&self, cmd: Cmd) -> &[Chord] {
         &self.binds[index(cmd)]
     }

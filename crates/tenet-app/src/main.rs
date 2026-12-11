@@ -44,6 +44,7 @@ mod lint;
 mod platform;
 mod prof;
 mod project;
+mod projicon;
 mod scripts;
 mod zipedit;
 mod search;
@@ -59,6 +60,8 @@ mod phpmsg;
 mod inspect;
 mod magod;
 mod mdview;
+#[cfg(target_os = "macos")]
+mod macmenu;
 #[cfg(target_os = "macos")]
 mod macopen;
 mod mediaview;
