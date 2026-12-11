@@ -44,6 +44,12 @@ pub enum Highlight {
     PhpVariable,
     /// `<?php`, `?>`.
     PhpTag,
+    /// HTML : nom d'attribut (`class`, `href`).
+    HtmlAttribute,
+    /// HTML : valeur d'attribut.
+    HtmlValue,
+    /// HTML : `<`, `>`, `</`, `/>`.
+    HtmlDelimiter,
     /// Mot-clé SQL dans une chaîne qui contient une requête.
     SqlKeyword,
     /// Le reste d'une telle chaîne : noms de tables, de colonnes, alias.
@@ -69,7 +75,7 @@ impl Highlight {
 }
 
 impl Highlight {
-    const ALL: [Highlight; 37] = [
+    const ALL: [Highlight; 40] = [
         Self::Comment,
         Self::Keyword,
         Self::Modifier,
@@ -97,6 +103,9 @@ impl Highlight {
         Self::Decorator,
         Self::PhpVariable,
         Self::PhpTag,
+        Self::HtmlAttribute,
+        Self::HtmlValue,
+        Self::HtmlDelimiter,
         Self::SqlKeyword,
         Self::SqlString,
         Self::SqlFunction,
@@ -117,6 +126,9 @@ impl Highlight {
     fn from_capture(name: &str) -> Option<Self> {
         const TABLE: &[(&str, Highlight)] = &[
             ("comment", Highlight::Comment),
+            ("html.attribute", Highlight::HtmlAttribute),
+            ("html.value", Highlight::HtmlValue),
+            ("html.delimiter", Highlight::HtmlDelimiter),
             ("variable.php", Highlight::PhpVariable),
             ("tag.php", Highlight::PhpTag),
             ("keyword.modifier", Highlight::Modifier),
@@ -219,6 +231,16 @@ fn php_highlights() -> String {
         .replace("(cast_type) @type.builtin", "(cast_type) @type.cast");
     debug_assert!(q.contains("@variable.php") && q.contains("@tag.php") && q.contains("@type.cast"), "requête PHP inattendue");
     q
+}
+
+/// La requête de HTML, avec ses propres catégories pour les attributs, leurs valeurs et les
+/// chevrons (que chaque thème peut distinguer), et les entités (`&amp;`).
+fn html_highlights() -> String {
+    let q = tree_sitter_html::HIGHLIGHTS_QUERY
+        .replace("(attribute_name) @attribute", "(attribute_name) @html.attribute")
+        .replace("(attribute_value) @string", "(attribute_value) @html.value\n(quoted_attribute_value \"\\\"\" @html.value)\n(quoted_attribute_value \"'\" @html.value)")
+        .replace("] @punctuation.bracket", "] @html.delimiter");
+    format!("{q}\n(entity) @constant\n\"=\" @html.delimiter\n")
 }
 
 /// Une chaîne qui commence par une requête SQL.
@@ -378,7 +400,8 @@ fn build_config(lang: Language) -> Option<&'static LangConfig> {
         Language::Tsx => try_build(tree_sitter_typescript::LANGUAGE_TSX.into(), &js_ts(tree_sitter_typescript::HIGHLIGHTS_QUERY), TS_OUTLINE)
             .or_else(|| try_build(tree_sitter_typescript::LANGUAGE_TSX.into(), tree_sitter_typescript::HIGHLIGHTS_QUERY, TS_OUTLINE)),
         Language::Css => try_build(tree_sitter_css::LANGUAGE.into(), tree_sitter_css::HIGHLIGHTS_QUERY, ""),
-        Language::Html => try_build(tree_sitter_html::LANGUAGE.into(), tree_sitter_html::HIGHLIGHTS_QUERY, ""),
+        Language::Html => try_build(tree_sitter_html::LANGUAGE.into(), &html_highlights(), "")
+            .or_else(|| try_build(tree_sitter_html::LANGUAGE.into(), tree_sitter_html::HIGHLIGHTS_QUERY, "")),
         Language::Rust => try_build(tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY, RUST_OUTLINE),
         Language::Bash => try_build(tree_sitter_bash::LANGUAGE.into(), tree_sitter_bash::HIGHLIGHT_QUERY, ""),
         Language::Json => try_build(tree_sitter_json::LANGUAGE.into(), tree_sitter_json::HIGHLIGHTS_QUERY, ""),
@@ -733,9 +756,9 @@ mod tests {
         let src = "<?php\n$h = <<<HTML\n<div class=\"box\" id=\"{$a['k']}\">Bonjour $name</div>\n<!-- note -->\nHTML;\n$n = <<<'HTM'\n<p>{$x}</p>\nHTM;\n";
         let d = Document::new(src, Language::Php);
         assert_eq!(hl_at(&d, 2, "div", 0), Some(Highlight::Tag));
-        assert_eq!(hl_at(&d, 2, "<", 0), Some(Highlight::Bracket));
-                assert_eq!(hl_at(&d, 2, "box", 0), Some(Highlight::String));
-        assert_eq!(hl_at(&d, 2, "class", 0), Some(Highlight::Attribute));
+        assert_eq!(hl_at(&d, 2, "<", 0), Some(Highlight::HtmlDelimiter));
+                assert_eq!(hl_at(&d, 2, "box", 0), Some(Highlight::HtmlValue));
+        assert_eq!(hl_at(&d, 2, "class", 0), Some(Highlight::HtmlAttribute));
         assert_eq!(hl_at(&d, 2, "$a", 0), Some(Highlight::PhpVariable));
         assert_eq!(hl_at(&d, 2, "'k'", 0), Some(Highlight::String), "la clé reste une chaîne PHP");
         assert_eq!(hl_at(&d, 2, "Bonjour", 0), None, "texte ordinaire, comme dans un .html");
@@ -749,15 +772,15 @@ mod tests {
     fn html_in_ordinary_strings() {
         let d = Document::new("<?php\n$x = '<div class=\"x\">';\n$y = \"<a href=\\\"#\\\">$t</a>\";\n", Language::Php);
         assert_eq!(hl_at(&d, 1, "div", 0), Some(Highlight::Tag));
-        assert_eq!(hl_at(&d, 1, "class", 0), Some(Highlight::Attribute));
+        assert_eq!(hl_at(&d, 1, "class", 0), Some(Highlight::HtmlAttribute));
         assert_eq!(hl_at(&d, 1, "'", 0), Some(Highlight::String), "les guillemets restent des guillemets");
         assert_eq!(hl_at(&d, 2, "a href", 0), Some(Highlight::Tag));
-        assert_eq!(hl_at(&d, 2, "href", 0), Some(Highlight::Attribute));
+        assert_eq!(hl_at(&d, 2, "href", 0), Some(Highlight::HtmlAttribute));
         assert_eq!(hl_at(&d, 2, "$t", 0), Some(Highlight::PhpVariable));
 
         let d = Document::new("const t = `<li class=\"a\">${item}</li>`;\nconst c = css`a { color: red; }`;\n", Language::JavaScript);
         assert_eq!(hl_at(&d, 0, "li", 0), Some(Highlight::Tag));
-        assert_eq!(hl_at(&d, 0, "class", 0), Some(Highlight::Attribute));
+        assert_eq!(hl_at(&d, 0, "class", 0), Some(Highlight::HtmlAttribute));
         assert_ne!(hl_at(&d, 0, "item", 0), Some(Highlight::Tag));
         assert_ne!(hl_at(&d, 0, "item", 0), None);
         assert_eq!(hl_at(&d, 0, "li", 1), Some(Highlight::Tag));
@@ -785,7 +808,7 @@ mod tests {
         }
         // Un fichier HTML ne réinjecte pas du HTML dans ses valeurs d'attribut.
         let d = Document::new("<p title=\"<b>x</b>\">y</p>", Language::Html);
-        assert_eq!(hl_at(&d, 0, "b>", 0), Some(Highlight::String));
+        assert_eq!(hl_at(&d, 0, "b>", 0), Some(Highlight::HtmlValue));
     }
 
     #[test]
@@ -798,7 +821,7 @@ mod tests {
         assert_eq!(hl_at(&d, 6, "margin", 0), Some(Highlight::Property));
         assert_eq!(hl_at(&d, 6, "go", 0), Some(Highlight::Variable), "comme dans un .js");
         assert_eq!(hl_at(&d, 6, "1)", 0), Some(Highlight::Number));
-        assert_eq!(hl_at(&d, 6, "x\"", 0), Some(Highlight::String), "un attribut ordinaire reste une valeur");
+        assert_eq!(hl_at(&d, 6, "x\"", 0), Some(Highlight::HtmlValue), "un attribut ordinaire reste une valeur");
         assert_ne!(hl_at(&d, 7, "const", 0), Some(Highlight::Keyword), "<script type=\"text/template\">");
         // Même chose dans du HTML écrit dans une chaîne PHP.
         let d = Document::new("<?php\n$h = <<<HTML\n<div style=\"color: {$c}\" onclick=\"go($id)\"></div>\n<script>let x = 2;</script>\nHTML;\n", Language::Php);
