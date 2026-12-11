@@ -271,9 +271,9 @@ pub(crate) fn paint_embedded(paint: &mut [u8], offset: usize, region: Range<usiz
     if sa >= sb {
         return;
     }
-    let string = Highlight::String as u8;
+    let (string, value) = (Highlight::String as u8, Highlight::HtmlValue as u8);
     for v in &mut paint[sa - offset..sb - offset] {
-        if *v == string {
+        if *v == string || *v == value {
             *v = 0;
         }
     }
