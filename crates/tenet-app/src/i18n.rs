@@ -322,6 +322,27 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Majuscules / minuscules", "Toggle case", "Mayúsculas / minúsculas"),
     ("Fichiers récents…", "Recent files…", "Archivos recientes…"),
     ("Fichiers récents", "Recent files", "Archivos recientes"),
+    ("Lancer un script du projet…", "Run a project script…", "Ejecutar un script del proyecto…"),
+    ("Lancer le fichier courant", "Run current file", "Ejecutar el archivo actual"),
+    ("Aucun programme connu pour lancer « {} ».", "No known program to run “{}”.", "Ningún programa conocido para ejecutar «{}»."),
+    ("Nom d'entrée refusé : {}", "Entry name refused: {}", "Nombre de entrada rechazado: {}"),
+    ("Entrée trop grosse ({}).", "Entry too large ({}).", "Entrada demasiado grande ({})."),
+    ("Entrée trop grosse.", "Entry too large.", "Entrada demasiado grande."),
+    ("Double-clic : ouvrir (et remettre dans l'archive à l'enregistrement)", "Double-click: open (and put back into the archive on save)", "Doble clic: abrir (y devolver al archivo al guardar)"),
+    ("Extraction de {}…", "Extracting {}…", "Extrayendo {}…"),
+    ("Impossible d'extraire {} : {}", "Cannot extract {}: {}", "No se puede extraer {}: {}"),
+    ("Ouvert depuis {} : à l'enregistrement, Tenet proposera de l'y remettre.", "Opened from {}: on save, Tenet will offer to put it back.", "Abierto desde {}: al guardar, Tenet ofrecerá devolverlo."),
+    ("Remettre dans l'archive ?", "Put back into the archive?", "¿Devolver al archivo?"),
+    ("« {} » a été enregistré. Le remettre dans « {} » ? L'archive sera réécrite.", "“{}” was saved. Put it back into “{}”? The archive will be rewritten.", "«{}» se guardó. ¿Devolverlo a «{}»? El archivo se reescribirá."),
+    ("Remettre", "Put back", "Devolver"),
+    ("Toujours pour ce fichier", "Always for this file", "Siempre para este archivo"),
+    ("Pas maintenant", "Not now", "Ahora no"),
+    ("Remis dans {} : {}", "Put back into {}: {}", "Devuelto a {}: {}"),
+    ("Impossible de remettre {} dans l'archive : {}", "Cannot put {} back into the archive: {}", "No se puede devolver {} al archivo: {}"),
+    ("Scripts du projet", "Project scripts", "Scripts del proyecto"),
+    ("Script…", "Script…", "Script…"),
+    ("Aucun script trouvé (package.json, composer.json, Makefile).", "No script found (package.json, composer.json, Makefile).", "No se encontró ningún script (package.json, composer.json, Makefile)."),
+    ("Entrée : lancer · Maj-Entrée : voir sa définition", "Enter: run · Shift-Enter: show its definition", "Intro: ejecutar · Mayús-Intro: ver su definición"),
     ("Retour", "Back", "Atrás"),
     ("Avancer", "Forward", "Adelante"),
     ("Rechercher les usages", "Find usages", "Buscar usos"),
@@ -2615,6 +2636,37 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("La requête en échec n'est plus dans l'éditeur : copiez la correction.", "The failed query is no longer in the editor: copy the fix.", "La consulta fallida ya no está en el editor: copie la corrección."),
     ("pas connecté", "not connected", "no conectado"),
     ("La requête, l'erreur, la version du serveur et la structure des tables citées (jamais de données) partent à l'IA · Alt+Entrée", "The query, the error, the server version and the structure of the tables it names (never data) go to the AI · Alt+Enter", "La consulta, el error, la versión del servidor y la estructura de las tablas citadas (nunca datos) se envían a la IA · Alt+Intro"),
+    // L'éditeur hexadécimal.
+    ("Ouvrir dans l'éditeur hexa", "Open in hex editor", "Abrir en el editor hexadecimal"),
+    ("Fichier illisible : {}", "Unreadable file: {}", "Archivo ilegible: {}"),
+    ("Le fichier a rétréci sur le disque : enregistrement annulé", "The file shrank on disk: save cancelled", "El archivo se redujo en el disco: guardado cancelado"),
+    ("Sélection trop grande pour le presse-papiers ({} au plus)", "Selection too large for the clipboard ({} at most)", "Selección demasiado grande para el portapapeles ({} como máximo)"),
+    ("Motif hexa invalide", "Invalid hex pattern", "Patrón hexadecimal no válido"),
+    ("Trouvé à {} (après avoir fait le tour)", "Found at {} (wrapped around)", "Encontrado en {} (tras dar la vuelta)"),
+    ("Trouvé à {}", "Found at {}", "Encontrado en {}"),
+    ("Introuvable", "Not found", "No encontrado"),
+    ("Décalage", "Offset", "Desplazamiento"),
+    ("Le fichier a été supprimé du disque.", "The file was deleted from disk.", "El archivo se eliminó del disco."),
+    ("Le fichier a changé sur le disque.", "The file changed on disk.", "El archivo cambió en el disco."),
+    ("Recharger (perdre les modifications)", "Reload (discard changes)", "Recargar (descartar los cambios)"),
+    ("Octets en hexa : DE AD BE EF", "Hex bytes: DE AD BE EF", "Bytes en hexadecimal: DE AD BE EF"),
+    ("Hexa", "Hex", "Hex"),
+    ("Recherche… {} %", "Searching… {} %", "Buscando… {} %"),
+    ("Aller à l'offset : 0x1F00, 4096, +16, -0x10, 50%", "Go to offset: 0x1F00, 4096, +16, -0x10, 50%", "Ir al desplazamiento: 0x1F00, 4096, +16, -0x10, 50%"),
+    ("Offset invalide", "Invalid offset", "Desplazamiento no válido"),
+    ("Copier en hexa", "Copy as hex", "Copiar como hexadecimal"),
+    ("Copier en texte", "Copy as text", "Copiar como texto"),
+    ("Mode insertion (Inser)", "Insert mode (Ins)", "Modo inserción (Insert)"),
+    ("Aller à l'offset…", "Go to offset…", "Ir al desplazamiento…"),
+    ("Inspecteur", "Inspector", "Inspector"),
+    ("Gros-boutiste", "Big-endian", "Big-endian"),
+    ("Petit-boutiste", "Little-endian", "Little-endian"),
+    ("Enregistrement… {} %", "Saving… {} %", "Guardando… {} %"),
+    ("Sélection : {} octet(s)", "Selection: {} byte(s)", "Selección: {} byte(s)"),
+    ("Insertion", "Insert", "Inserción"),
+    ("Remplacement", "Overwrite", "Sobrescritura"),
+    ("{} octets par ligne", "{} bytes per row", "{} bytes por fila"),
+    ("Les modifications de l'éditeur ne sont pas enregistrées : l'éditeur hexa montre le fichier du disque", "The editor has unsaved changes: the hex editor shows the file on disk", "El editor tiene cambios sin guardar: el editor hexadecimal muestra el archivo del disco"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -2648,7 +2700,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.

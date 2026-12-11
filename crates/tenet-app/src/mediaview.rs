@@ -66,7 +66,7 @@ fn sniff(head: &[u8]) -> Option<Kind> {
 }
 
 /// Le type d'un binaire, d'après sa signature.
-fn describe(head: &[u8]) -> &'static str {
+pub(crate) fn describe(head: &[u8]) -> &'static str {
     const MAGIC: &[(&[u8], &str)] = &[
         (b"%PDF", "PDF"),
         (b"\x7fELF", "ELF (exécutable Linux)"),
@@ -140,6 +140,8 @@ pub struct MediaTab {
     offset: egui::Vec2,
     /// Demandes à l'application : rouvrir dans l'éditeur.
     pub open_as_text: bool,
+    /// Archive : l'entrée double-cliquée, à extraire et ouvrir.
+    pub open_entry: Option<String>,
 }
 
 fn spawn<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Slot<T> {
@@ -161,7 +163,7 @@ impl MediaTab {
     pub fn open(path: PathBuf, kind: Kind, ctx: &egui::Context) -> Self {
         let (size, modified) = stat(&path);
         let content = Self::load(&path, kind, ctx);
-        Self { path, kind, content, size, modified, checked: Instant::now(), zoom: None, offset: egui::Vec2::ZERO, open_as_text: false }
+        Self { path, kind, content, size, modified, checked: Instant::now(), zoom: None, offset: egui::Vec2::ZERO, open_as_text: false, open_entry: None }
     }
 
     fn load(path: &Path, kind: Kind, ctx: &egui::Context) -> Content {
@@ -244,7 +246,7 @@ impl MediaTab {
                         if total > 0 {
                             info.push(tr!("compression {} %", 100 - (self.size as u128 * 100 / total.max(1) as u128).min(100)));
                         }
-                        zip_view(ui, body, l, filter, shown);
+                        zip_view(ui, body, l, filter, shown, &mut self.open_entry);
                     }
                     Some(Err(e)) => centered(ui, body, &tr!("Archive illisible : {}", e), theme::DANGER),
                     None => centered(ui, body, t("Lecture de l'archive…"), theme::MUTED),
@@ -442,7 +444,7 @@ fn shown_name(name: &str, max: usize) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn zip_view(ui: &mut Ui, rect: Rect, listing: &ZipListing, filter: &mut String, shown: &mut Shown) {
+fn zip_view(ui: &mut Ui, rect: Rect, listing: &ZipListing, filter: &mut String, shown: &mut Shown, open: &mut Option<String>) {
     let inner = rect.shrink(12.0);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
     let ui = &mut child;
@@ -478,7 +480,11 @@ fn zip_view(ui: &mut Ui, rect: Rect, listing: &ZipListing, filter: &mut String, 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
         for i in range {
             let e = &listing.entries[rows[i] as usize];
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+            // Double-clic : le fichier extrait et ouvert (l'application s'en charge).
+            if resp.double_clicked() && !e.dir {
+                *open = Some(e.name.clone());
+            }
             let p = ui.painter();
             if resp.hovered() {
                 p.rect_filled(r, 3.0, theme::RAISE);
@@ -504,7 +510,7 @@ fn zip_view(ui: &mut Ui, rect: Rect, listing: &ZipListing, filter: &mut String, 
             }
             p.text(pos2(c3 + 10.0, r.center().y), Align2::LEFT_CENTER, &e.date, mono.clone(), theme::FAINT);
             if resp.hovered() {
-                resp.on_hover_text(shown_name(&e.name, 2000));
+                resp.on_hover_text(format!("{}\n{}", shown_name(&e.name, 2000), t("Double-clic : ouvrir (et remettre dans l'archive à l'enregistrement)")));
             }
         }
     });

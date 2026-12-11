@@ -252,6 +252,8 @@ enum Tab {
     Sheet(Box<crate::sheet::Sheet>),
     /// Une image, une archive zip ou un autre binaire : un aperçu, pas l'éditeur.
     Media(Box<crate::mediaview::MediaTab>),
+    /// L'éditeur hexadécimal : les binaires, et tout fichier à la demande.
+    Hex(Box<crate::hexview::HexTab>),
 }
 
 /// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
@@ -655,6 +657,7 @@ impl Tab {
             Tab::Folder(f) => f.title(),
             Tab::Sheet(s) => s.title(),
             Tab::Media(m) => m.title(),
+            Tab::Hex(h) => h.title(),
         }
     }
 }
@@ -812,6 +815,14 @@ enum Overlay {
     },
     /// Générer, entourer, modèles, imports.
     Codegen(Box<codegen::Dialog>),
+    /// Un fichier extrait d'une archive vient d'être enregistré : le remettre dedans ?
+    ZipPut(ZipLink),
+    /// Les scripts du projet (package.json, composer.json, Makefile).
+    Scripts {
+        query: String,
+        selected: usize,
+        items: Vec<crate::scripts::Script>,
+    },
     /// Plusieurs déclarations : choisir.
     Choose {
         title: String,
@@ -1013,6 +1024,17 @@ pub struct App {
     session_check: Instant,
     /// Fichiers récents (Ctrl-E), le plus récent d'abord.
     recent_files: Vec<PathBuf>,
+    /// Les derniers scripts lancés (dossier, nom), le plus récent en tête : en haut de la liste.
+    script_recent: Vec<(PathBuf, String)>,
+    /// Fichiers extraits d'une archive : copie temporaire → (archive, entrée, remis sans demander).
+    zip_links: HashMap<PathBuf, ZipLink>,
+    /// Enregistrés, en attente de la question « le remettre dans l'archive ? ».
+    zip_pending: Vec<ZipLink>,
+    /// Extractions et remises en cours, sur d'autres fils.
+    zip_jobs: (std::sync::mpsc::Sender<ZipDone>, std::sync::mpsc::Receiver<ZipDone>),
+    /// Les scripts du fichier actif (package.json…), pour les ▶ de la gouttière :
+    /// (version du texte, fichier, scripts).
+    script_marks: (u64, Option<PathBuf>, Vec<crate::scripts::Script>),
     /// Navigation (Ctrl-Alt-← / →) : emplacements (fichier, position) ; dernier vu, et si le
     /// déplacement en cours vient de la navigation elle-même.
     nav_back: Vec<(PathBuf, usize)>,
@@ -1195,6 +1217,11 @@ impl App {
             open_as_text: false,
             session_check: Instant::now(),
             recent_files: Vec::new(),
+            script_recent: Vec::new(),
+            zip_links: HashMap::new(),
+            zip_pending: Vec::new(),
+            zip_jobs: std::sync::mpsc::channel(),
+            script_marks: (u64::MAX, None, Vec::new()),
             nav_back: Vec::new(),
             recent_locs: Vec::new(),
             loc_edit: None,
@@ -1331,6 +1358,26 @@ impl App {
         }
     }
 
+    /// N'importe quel fichier dans l'éditeur hexa (« Ouvrir dans l'éditeur hexa »).
+    fn open_hex(&mut self, path: &Path) {
+        let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        if !path.is_file() {
+            self.message = Some((tr!("Fichier illisible : {}", path.display()), true));
+            return;
+        }
+        if self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.is_dirty() && e.doc.path.as_deref() == Some(path.as_path()))) {
+            self.message = Some((t("Les modifications de l'éditeur ne sont pas enregistrées : l'éditeur hexa montre le fichier du disque").into(), false));
+        }
+        self.active = match self.tabs.iter().position(|t| matches!(t, Tab::Hex(h) if h.path == path)) {
+            Some(i) => i,
+            None => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Hex(Box::new(crate::hexview::HexTab::open(path))));
+                at
+            }
+        };
+    }
+
     fn open_inner(&mut self, ctx: &egui::Context, path: &Path, at: Option<(usize, usize)>) {
         // Un fichier ouvert (Ctrl-P, recherche…) ramène au code.
         self.db_mode = false;
@@ -1343,14 +1390,22 @@ impl App {
         let media = if as_text { None } else { crate::mediaview::route(&path) };
         let route = if media.is_some() { None } else { crate::sheet::route(&path, as_text) };
         let canon = route.map(|_| std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+        // Un binaire s'ouvre dans l'éditeur hexa (lui-même lit à la demande : rien n'est chargé).
+        let hex = media == Some(crate::mediaview::Kind::Binary);
         let existing = self.tabs.iter().position(|t| match t {
-            Tab::Media(m) => media.is_some() && m.path == path,
+            Tab::Hex(h) => hex && h.path == path,
+            Tab::Media(m) => media.is_some() && !hex && m.path == path,
             Tab::Editor(e) => media.is_none() && route.is_none() && e.doc.path.as_deref() == Some(&path),
             Tab::Sheet(s) => route.is_some() && s.big_text == (route == Some(true)) && s.path() == canon.as_deref(),
             _ => false,
         });
         let index = match existing {
             Some(i) => i,
+            None if hex => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Hex(Box::new(crate::hexview::HexTab::open(path.clone()))));
+                at
+            }
             None if let Some(kind) = media => {
                 let at = (self.active + 1).min(self.tabs.len());
                 self.tabs.insert(at, Tab::Media(Box::new(crate::mediaview::MediaTab::open(path.clone(), kind, ctx))));
@@ -1503,6 +1558,13 @@ impl App {
                 if crate::keymap::path().as_deref() == Some(path.as_path()) {
                     self.reload_keymap(true);
                 }
+                if let Some(link) = self.zip_links.get(&path).cloned() {
+                    if link.always {
+                        self.zip_put_back(ctx, link);
+                    } else if !self.zip_pending.iter().any(|l| l.tmp == link.tmp) {
+                        self.zip_pending.push(link);
+                    }
+                }
                 true
             }
             Err(e) => {
@@ -1516,6 +1578,9 @@ impl App {
         for i in 0..self.tabs.len() {
             if matches!(&self.tabs[i], Tab::Editor(t) if t.doc.is_dirty() && t.doc.path.is_some()) {
                 self.save_tab(ctx, i);
+            }
+            if let Tab::Hex(h) = &mut self.tabs[i] {
+                h.save();
             }
         }
     }
@@ -1533,6 +1598,14 @@ impl App {
             if let Some(p) = s.path() {
                 self.closed.push(p.to_path_buf());
             }
+        }
+        // Éditeur hexa modifié : enregistré d'abord (en fond), fermé ensuite.
+        if let Tab::Hex(h) = &mut self.tabs[index] {
+            if !h.close() {
+                self.active = index;
+                return;
+            }
+            self.closed.push(h.path.clone());
         }
         if let Tab::Editor(t) = &self.tabs[index] {
             // Comme IntelliJ : un fichier modifié est enregistré, jamais perdu.
@@ -2006,6 +2079,7 @@ impl App {
                 }),
                 Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }),
                 Tab::Media(m) => Some(crate::settings::FileSession { path: m.path.clone(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }),
+                Tab::Hex(h) => Some(crate::settings::FileSession { path: h.path.clone(), cursor: usize::try_from(h.cursor()).unwrap_or(usize::MAX), scroll: 0.0, folds: Vec::new(), soft_wrap: None }),
                 _ => None,
             })
             .collect();
@@ -2013,6 +2087,7 @@ impl App {
             Some(Tab::Editor(t)) => t.doc.path.clone(),
             Some(Tab::Sheet(s)) if !s.big_text => s.path().map(Path::to_path_buf),
             Some(Tab::Media(m)) => Some(m.path.clone()),
+            Some(Tab::Hex(h)) => Some(h.path.clone()),
             _ => None,
         };
         let mut expanded: Vec<PathBuf> = self.tree.expanded.iter().filter(|p| p.starts_with(&self.root) && **p != self.root).cloned().collect();
@@ -2185,12 +2260,18 @@ impl App {
                 }
                 t.view.restore_scroll(f.scroll);
             }
+            if let Some(Tab::Hex(h)) = self.tabs.get_mut(self.active)
+                && h.path == f.path
+            {
+                h.set_cursor(f.cursor as u64);
+            }
         }
         self.quiet_open = false;
         if let Some(a) = &sess.active
             && let Some(i) = self.tabs.iter().position(|t| match t {
                 Tab::Editor(e) => e.doc.path.as_ref() == Some(a),
                 Tab::Sheet(s) => s.path().is_some_and(|p| p == a.as_path() || std::fs::canonicalize(a).is_ok_and(|c| c == p)),
+                Tab::Hex(h) => h.path == *a,
                 _ => false,
             })
         {
@@ -2660,10 +2741,69 @@ impl App {
                 return;
             }
         }
+        // Celles que l'éditeur hexa reprend.
+        if let Some(Tab::Hex(h)) = self.tabs.get_mut(self.active) {
+            let handled = match cmd {
+                Cmd::Save => {
+                    h.save();
+                    self.save_all(ctx);
+                    true
+                }
+                Cmd::Undo => {
+                    h.undo();
+                    true
+                }
+                Cmd::Redo => {
+                    h.redo();
+                    true
+                }
+                Cmd::Find | Cmd::Replace => {
+                    h.open_find();
+                    true
+                }
+                Cmd::FindNext | Cmd::FindPrev => {
+                    h.find_next(cmd == Cmd::FindNext);
+                    true
+                }
+                Cmd::GotoLine | Cmd::GotoMember => {
+                    h.open_goto();
+                    true
+                }
+                Cmd::SelectAll => {
+                    h.select_all();
+                    true
+                }
+                Cmd::Copy | Cmd::Cut => {
+                    h.copy(ctx, cmd == Cmd::Cut);
+                    true
+                }
+                Cmd::Paste => {
+                    if let Some(text) = crate::platform::clipboard_text() {
+                        h.paste_text(&text);
+                    }
+                    true
+                }
+                Cmd::HexEdit => true,
+                _ => false,
+            };
+            if handled {
+                return;
+            }
+        }
         if self.run_edit(ctx, cmd) {
             return;
         }
         match cmd {
+            Cmd::HexEdit => {
+                let path = match self.tabs.get(self.active) {
+                    Some(Tab::Media(m)) => Some(m.path.clone()),
+                    _ => self.current_file(),
+                };
+                match path {
+                    Some(p) => self.open_hex(&p),
+                    None => self.message = Some((t("Ouvrez d'abord un fichier").into(), true)),
+                }
+            }
             Cmd::NewFile => {
                 let at = (self.active + 1).min(self.tabs.len());
                 self.tabs.insert(at, Tab::Editor(Box::new(EditorTab::new(Document::new("", Language::Plain)))));
@@ -2800,6 +2940,18 @@ impl App {
             Cmd::EditTemplates => self.edit_templates(ctx),
             Cmd::ImportClass => self.import_class(),
             Cmd::NavForward => self.navigate(ctx, false),
+            Cmd::RunFile => self.run_file(ctx),
+            Cmd::RunScript => {
+                let mut items = crate::scripts::discover(&self.root);
+                if items.is_empty() {
+                    self.message = Some((t("Aucun script trouvé (package.json, composer.json, Makefile).").into(), true));
+                } else {
+                    // Les derniers lancés en tête, dans l'ordre où ils l'ont été.
+                    let rank = |s: &crate::scripts::Script| self.script_recent.iter().position(|(d, n)| *d == s.dir && *n == s.name).unwrap_or(usize::MAX);
+                    items.sort_by_key(|s| rank(s));
+                    self.overlay = Overlay::Scripts { query: String::new(), selected: 0, items };
+                }
+            }
             Cmd::RecentFiles => {
                 let items: Vec<PathBuf> = self.recent_files.iter().filter(|p| p.is_file()).cloned().collect();
                 let selected = usize::from(items.len() > 1);
@@ -3248,6 +3400,7 @@ impl App {
             Some(Tab::Folder(_)) => "dossier".into(),
             Some(Tab::Sheet(_)) => "tableau".into(),
             Some(Tab::Media(_)) => "aperçu".into(),
+            Some(Tab::Hex(h)) => format!("éditeur hexa ({} octets)", h.len()),
             None => "aucun onglet".into(),
         };
         let title = self.tabs.get(self.active).map(|t| t.title()).unwrap_or_default();
@@ -3257,6 +3410,8 @@ impl App {
             Overlay::DeployMenu { .. } | Overlay::DeployPick { .. } => "déploiement",
             Overlay::Files { .. } => "fichiers",
             Overlay::Recent { .. } => "récents",
+            Overlay::Scripts { .. } => "scripts",
+            Overlay::ZipPut(_) => "archive",
             Overlay::Git { .. } | Overlay::GitHunk { .. } => "git",
             Overlay::Intentions { .. } | Overlay::AiFix { .. } => "intentions",
             Overlay::Strings { .. } => "textes",
@@ -4018,6 +4173,7 @@ impl App {
         match self.tabs.get(self.active)? {
             Tab::Editor(t) => t.doc.path.clone(),
             Tab::Sheet(s) => s.path().map(Path::to_path_buf),
+            Tab::Hex(h) => Some(h.path.clone()),
             Tab::Diff(d) => Some(d.path.clone()),
             Tab::History(h) => Some(h.path.clone()),
             Tab::Log(l) => l.file.as_ref().map(|f| l.top.join(f)),
@@ -4092,6 +4248,145 @@ impl App {
                 self.term_focus_request = true;
             }
             Err(e) => self.message = Some((tr!("Terminal : {}", e), true)),
+        }
+    }
+
+    /// Lance un script du projet dans un terminal à son nom. Relancé, il remplace son terminal :
+    /// le précédent (un serveur de développement…) est arrêté.
+    fn run_script(&mut self, ctx: &egui::Context, s: &crate::scripts::Script) {
+        let rel = s.dir.strip_prefix(&self.root).map(|r| r.display().to_string()).unwrap_or_default();
+        let command = s.command();
+        let name = if rel.is_empty() { command.clone() } else { format!("{rel} : {command}") };
+        if self.run_in_terminal(ctx, &s.dir.clone(), &name, &command) {
+            self.script_recent.retain(|(d, n)| !(*d == s.dir && *n == s.name));
+            self.script_recent.insert(0, (s.dir.clone(), s.name.clone()));
+            self.script_recent.truncate(20);
+        }
+    }
+
+    /// F5 : le fichier courant lancé avec son programme habituel (php, node, python…), après
+    /// l'avoir enregistré. Dans package.json, composer.json ou un Makefile : le script de la
+    /// ligne du curseur, sinon la liste ; une page HTML s'ouvre dans le navigateur ; un fichier
+    /// de requêtes HTTP exécute celle du curseur.
+    fn run_file(&mut self, ctx: &egui::Context) {
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else {
+            self.run(ctx, Cmd::RunScript);
+            return;
+        };
+        if t.doc.language == Language::Http {
+            self.run(ctx, Cmd::HttpRun);
+            return;
+        }
+        let Some(path) = t.doc.path.clone() else { return };
+        let line = t.doc.line_of(t.doc.primary().head);
+        let first = t.doc.line_text(0).trim_end().to_string();
+        let text = t.doc.rope.to_string();
+        let declared = crate::scripts::scripts_in(&path, &text, &self.root);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !declared.is_empty() || matches!(name.as_str(), "package.json" | "composer.json" | "Makefile" | "makefile" | "GNUmakefile") {
+            // Le script de la ligne du curseur ; dans un Makefile, la cible dont la recette le
+            // contient. Ailleurs, la liste des scripts.
+            let make = !name.ends_with(".json");
+            match declared.iter().rev().find(|s| s.line == line || (make && s.line < line)) {
+                Some(s) => self.run_script(ctx, &s.clone()),
+                None => self.run(ctx, Cmd::RunScript),
+            }
+            return;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let active = self.active;
+        if matches!(ext.as_str(), "html" | "htm") {
+            self.save_tab(ctx, active);
+            if let Err(e) = crate::platform::open_url(&format!("file://{}", path.display())) {
+                self.message = Some((e.to_string(), true));
+            }
+            return;
+        }
+        let Some(command) = crate::scripts::file_command(&path, &self.root, &first) else {
+            self.message = Some((tr!("Aucun programme connu pour lancer « {} ».", name), true));
+            return;
+        };
+        self.save_tab(ctx, active);
+        let root = self.root.clone();
+        self.run_in_terminal(ctx, &root, &format!("▶ {name}"), &command);
+    }
+
+    /// Archive : l'entrée double-cliquée extraite (sur un autre fil), puis ouverte. Déjà ouverte,
+    /// son onglet est simplement montré : la réextraire écraserait ses modifications.
+    fn zip_open(&mut self, ctx: &egui::Context, zip: PathBuf, entry: String) {
+        let Some(tmp) = crate::zipedit::temp_path(&zip, &entry) else {
+            self.message = Some((tr!("Nom d'entrée refusé : {}", entry), true));
+            return;
+        };
+        if self.zip_links.contains_key(&tmp) && self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(&tmp))) {
+            self.open(ctx, &tmp, None);
+            return;
+        }
+        self.message = Some((tr!("Extraction de {}…", entry), false));
+        let (tx, ctx2) = (self.zip_jobs.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = crate::zipedit::extract(&zip, &entry);
+            let _ = tx.send(ZipDone::Extracted(zip, entry, r));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Remet un fichier extrait dans son archive (sur un autre fil).
+    fn zip_put_back(&mut self, ctx: &egui::Context, link: ZipLink) {
+        let (tx, ctx2) = (self.zip_jobs.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = crate::zipedit::put_back(&link.zip, &link.entry, &link.tmp);
+            let _ = tx.send(ZipDone::Put(link, r));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Les extractions et remises terminées ; la question suivante, s'il y en a une.
+    fn zip_poll(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.zip_jobs.1.try_recv() {
+            match done {
+                ZipDone::Extracted(zip, entry, Ok(tmp)) => {
+                    let always = self.zip_links.get(&tmp).is_some_and(|l| l.always);
+                    self.zip_links.insert(tmp.clone(), ZipLink { tmp: tmp.clone(), zip: zip.clone(), entry, always });
+                    self.open(ctx, &tmp, None);
+                    let name = zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.message = Some((tr!("Ouvert depuis {} : à l'enregistrement, Tenet proposera de l'y remettre.", name), false));
+                }
+                ZipDone::Extracted(_, entry, Err(e)) => self.message = Some((tr!("Impossible d'extraire {} : {}", entry, e), true)),
+                ZipDone::Put(link, Ok(())) => {
+                    let name = link.zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.message = Some((tr!("Remis dans {} : {}", name, link.entry), false));
+                }
+                ZipDone::Put(link, Err(e)) => self.message = Some((tr!("Impossible de remettre {} dans l'archive : {}", link.entry, e), true)),
+            }
+        }
+        if matches!(self.overlay, Overlay::None) && !self.zip_pending.is_empty() {
+            self.overlay = Overlay::ZipPut(self.zip_pending.remove(0));
+        }
+    }
+
+    /// Une commande dans le terminal de ce nom : remplacé s'il existe (son programme est arrêté),
+    /// créé sinon.
+    fn run_in_terminal(&mut self, ctx: &egui::Context, dir: &Path, name: &str, command: &str) -> bool {
+        let id = self.term_next_id;
+        self.term_next_id += 1;
+        match crate::terminal::Terminal::spawn(ctx, id, dir, name, Some(command)) {
+            Ok(term) => {
+                if let Some(i) = self.terminals.iter().position(|t| t.name() == name) {
+                    self.terminals[i] = term;
+                    self.term_active = i;
+                } else {
+                    self.terminals.push(term);
+                    self.term_active = self.terminals.len() - 1;
+                }
+                self.show_terminal = true;
+                self.term_focus_request = true;
+                true
+            }
+            Err(e) => {
+                self.message = Some((tr!("Terminal : {}", e), true));
+                false
+            }
         }
     }
 
@@ -6054,11 +6349,16 @@ impl App {
             let sheet = !is_dir && crate::sheet::is_table(&path);
             if !is_dir {
                 let mut pick = None;
+                let mut hex_pick = false;
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
                     widgets::width(ui, 300.0);
                     if sheet && widgets::Item::new(t("Ouvrir comme texte")).icon(Some(Icon::File)).show(ui).clicked() {
                         pick = Some(true);
+                        ui.close();
+                    }
+                    if widgets::Item::new(t("Ouvrir dans l'éditeur hexa")).icon(Some(Icon::Code)).show(ui).clicked() {
+                        hex_pick = true;
                         ui.close();
                     }
                     git_op = self.git_menu(ui, &path, false);
@@ -6071,6 +6371,9 @@ impl App {
                 });
                 if let Some(op) = deploy_op {
                     self.deploy_request = Some((op, path.clone()));
+                }
+                if hex_pick {
+                    self.open_hex(&path);
                 }
                 match pick {
                     Some(true) => {
@@ -6133,6 +6436,7 @@ impl App {
                     let dirty = match tab {
                         Tab::Editor(t) => t.doc.is_dirty(),
                         Tab::Sheet(s) => s.dirty(),
+                        Tab::Hex(h) => h.dirty(),
                         _ => false,
                     };
                     // Nombre d'erreurs et d'avertissements (pour la bulle de l'onglet).
@@ -6257,6 +6561,7 @@ impl App {
                         Tab::Merge(m) => m.path.display().to_string(),
                         Tab::Folder(f) => f.tooltip(),
                         Tab::Media(m) => m.path.display().to_string(),
+                        Tab::Hex(h) => h.path.display().to_string(),
                         Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                     });
@@ -6339,6 +6644,7 @@ impl App {
                                     let dirty = match tab {
                                         Tab::Editor(t) => t.doc.is_dirty(),
                                         Tab::Sheet(s) => s.dirty(),
+                                        Tab::Hex(h) => h.dirty(),
                                         _ => false,
                                     };
                                     if dirty {
@@ -7205,6 +7511,30 @@ impl App {
                     action = Some(Action::Open(shown[i].clone(), None, None));
                 }
             }
+            Overlay::Scripts { query, selected, items } => {
+                let shown: Vec<&crate::scripts::Script> = items
+                    .iter()
+                    .filter(|s| query.is_empty() || search::fuzzy_score(&format!("{} {} {}", s.name, s.tool, s.dir.strip_prefix(&root).unwrap_or(&s.dir).display()), query).is_some())
+                    .collect();
+                let rows: Vec<PickRow> = shown
+                    .iter()
+                    .map(|s| {
+                        let rel = s.dir.strip_prefix(&root).unwrap_or(&s.dir).display().to_string();
+                        let recent = self.script_recent.iter().any(|(d, n)| *d == s.dir && *n == s.name);
+                        PickRow {
+                            main: s.name.clone(),
+                            detail: s.body.chars().take(160).collect(),
+                            badge: Some((s.tool, if recent { theme::ACCENT_TEXT } else { theme::FAINT })),
+                            right: rel,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                if let Some((i, shift)) = Self::picker(ctx, t("Scripts du projet"), t("Script…"), query, &rows, selected, t("Entrée : lancer · Maj-Entrée : voir sa définition"), 720.0) {
+                    let s = shown[i].clone();
+                    action = Some(if shift { Action::Open(s.file.clone(), Some(s.line), None) } else { Action::RunScript(s) });
+                }
+            }
             Overlay::AiFix(f) => match f.hunk.show(ctx) {
                 crate::hunkview::HunkAction::Revert => action = Some(Action::AiApply),
                 crate::hunkview::HunkAction::Close => {
@@ -7225,6 +7555,49 @@ impl App {
                 crate::hunkview::HunkAction::Revert => action = Some(Action::RevertHunk(h.change.clone(), h.old.clone(), h.version)),
                 crate::hunkview::HunkAction::Go(i) => action = Some(Action::GitGo(i)),
             },
+            Overlay::ZipPut(link) => {
+                let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+                let (mut go, mut always, mut cancel) = (enter, false, esc);
+                let screen = ctx.content_rect();
+                let zip_name = link.zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                egui::Area::new(egui::Id::unique("zip-put")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.2)).order(egui::Order::Foreground).show(ctx, |ui| {
+                    overlay_frame().inner_margin(16).show(ui, |ui| {
+                        ui.set_width(460.0);
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                            icons::paint_color(ui.painter(), icons::file_icon(&zip_name), r);
+                            ui.label(RichText::new(t("Remettre dans l'archive ?")).font(widgets::medium(15.0)).color(theme::TEXT));
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(tr!("« {} » a été enregistré. Le remettre dans « {} » ? L'archive sera réécrite.", link.entry, link.zip.display())).size(13.0).color(theme::MUTED));
+                        ui.add_space(8.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::action_button(ui, t("Remettre"), true).clicked() {
+                                go = true;
+                            }
+                            if widgets::action_button(ui, t("Toujours pour ce fichier"), false).clicked() {
+                                always = true;
+                            }
+                            if widgets::action_button(ui, t("Pas maintenant"), false).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+                if go || always {
+                    let link = link.clone();
+                    if always && let Some(l) = self.zip_links.get_mut(&link.tmp) {
+                        l.always = true;
+                    }
+                    self.overlay = Overlay::None;
+                    self.zip_put_back(ctx, link);
+                    return;
+                } else if cancel {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+            }
             Overlay::DeleteFiles { paths } => {
                 let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
                 let mut go = enter;
@@ -7668,7 +8041,7 @@ impl App {
                         Tab::Log(_) => Icon::IjCommit,
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
-                        Tab::Media(_) => tab_icon(t, &title),
+                        Tab::Media(_) | Tab::Hex(_) => tab_icon(t, &title),
                     };
                     all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
                 }
@@ -7985,6 +8358,7 @@ impl App {
                 }
             }
             Action::Run(cmd) => self.run(ctx, cmd),
+            Action::RunScript(s) => self.run_script(ctx, &s),
             Action::Guide(g) => self.guide = Some(crate::guide::Runner::new(g)),
             Action::Tab(i) => {
                 if i < self.tabs.len() {
@@ -8039,8 +8413,24 @@ enum Action {
     Goto(usize, usize),
     Run(Cmd),
     Tab(usize),
+    RunScript(crate::scripts::Script),
     Project(PathBuf, bool),
     Browse,
+}
+
+/// Un fichier extrait d'une archive, à y remettre quand il est enregistré.
+#[derive(Clone, Debug)]
+struct ZipLink {
+    tmp: PathBuf,
+    zip: PathBuf,
+    entry: String,
+    /// « Toujours pour ce fichier » : remis à chaque enregistrement, sans demander.
+    always: bool,
+}
+
+enum ZipDone {
+    Extracted(PathBuf, String, Result<PathBuf, String>),
+    Put(ZipLink, Result<(), String>),
 }
 
 fn overlay_frame() -> Frame {
@@ -8643,10 +9033,23 @@ impl eframe::App for App {
                 Some(Tab::Editor(t)) => t.nav.inherit.2.clone(),
                 _ => Default::default(),
             };
-            let http_lines = match self.tabs.get(self.active) {
+            let mut http_lines = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
                 _ => Vec::new(),
             };
+            // package.json, composer.json, Makefile : un ▶ devant chaque script.
+            if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+                && let Some(path) = t.doc.path.as_ref().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "package.json" | "composer.json" | "Makefile" | "makefile" | "GNUmakefile")))
+                && t.doc.simplified.is_none()
+            {
+                let version = t.doc.version();
+                if self.script_marks.0 != version || self.script_marks.1.as_ref() != Some(path) {
+                    let text = t.doc.rope.to_string();
+                    self.script_marks = (version, Some(path.clone()), crate::scripts::scripts_in(path, &text, &self.root));
+                }
+                http_lines.extend(self.script_marks.2.iter().map(|s| s.line));
+                http_lines.dedup();
+            }
             // Tests : ▶ / ✓ / ✗ des classes et méthodes de test (texte relu au plus toutes les 300 ms).
             let (test_marks, test_states) = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) if t.doc.path.as_deref().is_some_and(crate::testrun::candidate) => {
@@ -8659,6 +9062,7 @@ impl eframe::App for App {
             };
             // keymap.json : ↺ devant les lignes changées.
             let revert_lines = self.keymap_marks();
+            let mut script_click: Option<crate::scripts::Script> = None;
             // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
             // les aides qui lisent la structure ou tout le texte.
             let simple = matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if t.doc.simplified.is_some());
@@ -8696,6 +9100,9 @@ impl eframe::App for App {
                 usage_count: (usage_index.is_some() && !simple).then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
                 inherit: &inherit_marks,
             };
+            // L'éditeur hexa a le clavier sauf terminal, bases de données ou fenêtre ouverte.
+            let code_size = self.settings.code_font_size;
+            let hex_keys = !self.term_focused && !self.db_mode && matches!(self.overlay, Overlay::None);
             match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
                     if !t.linted
@@ -8750,10 +9157,14 @@ impl eframe::App for App {
                         t.doc.apply(vec![(start..start + n, new)], Kind::Other);
                         t.doc.seal_history();
                     }
-                    if let Some(line) = t.view.http_run.take()
-                        && let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root)
-                    {
-                        self.message = Some((e, true));
+                    if let Some(line) = t.view.http_run.take() {
+                        if t.doc.language == Language::Http {
+                            if let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root) {
+                                self.message = Some((e, true));
+                            }
+                        } else if let Some(s) = self.script_marks.2.iter().find(|s| s.line == line && t.doc.path.as_ref() == Some(&s.file)) {
+                            script_click = Some(s.clone());
+                        }
                     }
                     // Diagnostic : TENET_TEST_HUNK=n ouvre le bloc git n une fois.
                     if let Some(n) = std::env::var("TENET_TEST_HUNK").ok().and_then(|v| v.parse::<usize>().ok())
@@ -8779,6 +9190,7 @@ impl eframe::App for App {
                 Some(Tab::Folder(f)) => f.show(ui),
                 Some(Tab::Sheet(s)) => s.show(ui),
                 Some(Tab::Media(m)) => m.show(ui),
+                Some(Tab::Hex(h)) => h.show(ui, code_size, hex_keys),
                 Some(Tab::History(h)) => {
                     // L'entrée « actuelle » suit le tampon de l'éditeur.
                     let path = h.path.clone();
@@ -8822,6 +9234,9 @@ impl eframe::App for App {
                         );
                     });
                 }
+            }
+            if let Some(s) = script_click {
+                self.run_script(&ctx, &s);
             }
         });
         // Ce qui change après le dessin (réponse du serveur de langage, travail de fond…) n'est
@@ -8900,6 +9315,14 @@ impl eframe::App for App {
             }
         }
         // Comparaison de dossiers : une paire de fichiers à comparer, ou un fichier à ouvrir.
+        // Archive : une entrée double-cliquée.
+        if let Some(Tab::Media(m)) = self.tabs.get_mut(self.active)
+            && let Some(entry) = m.open_entry.take()
+        {
+            let zip = m.path.clone();
+            self.zip_open(&ctx, zip, entry);
+        }
+        self.zip_poll(&ctx);
         // Aperçu d'un binaire : « Ouvrir comme texte ».
         if let Some(Tab::Media(m)) = self.tabs.get_mut(self.active)
             && std::mem::take(&mut m.open_as_text)
@@ -8907,6 +9330,19 @@ impl eframe::App for App {
             let path = m.path.clone();
             self.open_as_text = true;
             self.open(&ctx, &path, None);
+        }
+        // Éditeur hexa : « Ouvrir comme texte », ou la fermeture demandée, une fois enregistré.
+        if let Some(Tab::Hex(h)) = self.tabs.get_mut(self.active) {
+            let (as_text, close) = (std::mem::take(&mut h.open_as_text), h.closable());
+            let path = h.path.clone();
+            if close {
+                h.close_when_saved = false;
+                let i = self.active;
+                self.close(&ctx, i);
+            } else if as_text {
+                self.open_as_text = true;
+                self.open(&ctx, &path, None);
+            }
         }
         let folder = match self.tabs.get_mut(self.active) {
             Some(Tab::Folder(f)) => Some((f.open_request.take(), f.open_file.take())),
@@ -9220,6 +9656,9 @@ impl eframe::App for App {
         for tab in &mut self.tabs {
             if let Tab::Sheet(s) = tab {
                 s.save_on_exit();
+            }
+            if let Tab::Hex(h) = tab {
+                h.save_on_exit();
             }
             if let Tab::Editor(t) = tab
                 && t.doc.is_dirty()
@@ -9949,6 +10388,7 @@ fn tab_icon(tab: &Tab, title: &str) -> Icon {
             crate::mediaview::Kind::Zip => Icon::IjArchive,
             crate::mediaview::Kind::Binary => Icon::IjUnknown,
         },
+        Tab::Hex(_) => Icon::IjUnknown,
     }
 }
 

@@ -161,6 +161,11 @@ impl Terminal {
         if s.exited { format!("{base} ✕") } else { base }
     }
 
+    /// Le nom donné à l'ouverture (ou par un renommage), sans le titre posé par le programme.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn rename(&mut self, name: &str) {
         self.name = name.to_string();
     }
