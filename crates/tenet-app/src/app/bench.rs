@@ -23,6 +23,7 @@ use eframe::App as _;
 pub(super) mod corpus;
 pub(super) mod navigation;
 pub(super) mod views;
+pub(super) mod hex;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];
@@ -342,6 +343,7 @@ fn scenarios() -> Vec<Scenario> {
     ];
     v.extend(navigation::scenarios());
     v.extend(views::scenarios());
+    v.extend(hex::scenarios());
     v
 }
 
