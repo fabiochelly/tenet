@@ -1052,7 +1052,7 @@ impl EditorView {
         }
         let skip = |line: usize, col: usize| {
             self.highlights.1.get(&line).and_then(|sp| sp.iter().find(|s| s.0 <= col && col < s.1)).is_some_and(|s| {
-                matches!(s.2, Highlight::String | Highlight::Comment | Highlight::Keyword | Highlight::Number | Highlight::SqlString | Highlight::SqlKeyword)
+                matches!(s.2, Highlight::String | Highlight::Comment | Highlight::Keyword | Highlight::Number | Highlight::SqlString | Highlight::SqlKeyword | Highlight::Tag | Highlight::HtmlAttribute | Highlight::HtmlValue)
             })
         };
         let (cl, cc) = doc.line_col(w.start);
