@@ -27,6 +27,54 @@ struct Refs {
     index: std::sync::Weak<ProjectIndex>,
     files: HashMap<PathBuf, Arc<tenet_core::index::FileIndex>>,
     refs: HashMap<PathBuf, Arc<FileRefs>>,
+    /// Le projet dont les références gardées sur disque ont été relues (une fois par projet).
+    loaded: Option<PathBuf>,
+    /// Des références ont été calculées depuis la dernière écriture sur disque.
+    unsaved: bool,
+}
+
+/// Les références de chaque fichier gardées sur disque d'un lancement à l'autre :
+/// `<état>/tenet/index/<empreinte de la racine>-refs.bin`, chaque entrée avec la date et la
+/// taille du fichier analysé, le tout étiqueté par l'empreinte des types du projet
+/// ([`types_print`]) : un type changé depuis, et tout est à refaire.
+const REFS_MAGIC: &[u8; 8] = b"TENETREF";
+
+fn refs_file(root: &Path) -> Option<PathBuf> {
+    // Les tests n'écrivent jamais dans le dossier d'état de l'utilisateur.
+    if cfg!(test) {
+        return None;
+    }
+    let f = tenet_core::index_cache::file_for(&crate::platform::state_dir()?.join("tenet").join("index"), root);
+    Some(f.with_file_name(format!("{}-refs.bin", f.file_stem()?.to_str()?)))
+}
+
+/// Ce que les références lisent des types du projet ([`types_unchanged`]), pour tout le
+/// projet : une empreinte.
+fn types_print(index: &ProjectIndex) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut paths: Vec<&PathBuf> = index.files.keys().collect();
+    paths.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in paths {
+        let f = &index.files[p];
+        if f.types.is_empty() && f.sigs.is_empty() {
+            continue;
+        }
+        p.hash(&mut h);
+        let mut types = f.types.clone();
+        for t in &mut types {
+            t.line = 0;
+            for m in &mut t.methods {
+                m.line = 0;
+            }
+        }
+        // Les types n'ont pas tous `Hash` : leur forme encodée en tient lieu.
+        tenet_core::index_cache::encoded(&types).hash(&mut h);
+        for s in &f.sigs {
+            (s.container.as_str(), s.name.as_str(), s.ret.as_str()).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 /// Ce que les références des autres fichiers lisent d'un fichier : ses types (parents, méthodes
@@ -88,6 +136,32 @@ impl Refs {
         self.index = Arc::downgrade(index);
         self.files = index.files.clone();
     }
+
+    /// Au premier index d'un projet : les références gardées sur disque des fichiers inchangés
+    /// (même date, même taille), si aucun type du projet n'a changé depuis.
+    fn load_disk(&mut self, index: &Arc<ProjectIndex>, root: &Path) {
+        if self.loaded.as_deref() == Some(root) {
+            return;
+        }
+        self.loaded = Some(root.to_path_buf());
+        let started = std::time::Instant::now();
+        let Some((tag, entries)) = refs_file(root).and_then(|f| tenet_core::index_cache::load_tagged::<FileRefs>(&f, REFS_MAGIC, &tenet_core::index_cache::Key::current(), false)) else { return };
+        let read = started.elapsed().as_secs_f64() * 1000.0;
+        if tag != types_print(index) {
+            return;
+        }
+        let printed = started.elapsed().as_secs_f64() * 1000.0;
+        let mut n = 0;
+        for (rel, (stamp, refs)) in entries {
+            if index.stamp(&rel) == Some(stamp) && !self.refs.contains_key(&rel) {
+                self.refs.insert(rel, Arc::new(refs));
+                n += 1;
+            }
+        }
+        if crate::prof::enabled() {
+            crate::prof::log(&format!("usages : {n} fichiers repris du disque en {:.1} ms (lecture {read:.1}, empreinte des types {:.1})", started.elapsed().as_secs_f64() * 1000.0, printed - read));
+        }
+    }
 }
 
 /// Le texte d'un fichier et ses références.
@@ -97,6 +171,62 @@ pub struct Parsed {
 }
 
 impl RefCache {
+    /// Les références déjà connues de ces fichiers (sans les relire), pour cette version de
+    /// l'index ; reprend celles gardées sur disque au premier appel.
+    fn known(&self, index: &Arc<ProjectIndex>, root: &Path, rels: &[&PathBuf]) -> HashMap<PathBuf, Arc<FileRefs>> {
+        let mut g = self.0.lock().unwrap();
+        g.follow(index);
+        g.load_disk(index, root);
+        rels.iter().filter_map(|r| Some(((*r).clone(), g.refs.get(*r)?.clone()))).collect()
+    }
+
+    /// Écrit les références sur disque si de nouvelles ont été calculées, sur un fil à part,
+    /// une fois le calme revenu.
+    pub fn save_later(&self, index: &Arc<ProjectIndex>, root: &Path) {
+        {
+            let mut g = self.0.lock().unwrap();
+            if !g.unsaved || !std::ptr::eq(g.index.as_ptr(), Arc::as_ptr(index)) {
+                return;
+            }
+            g.unsaved = false;
+        }
+        type Job = (RefCache, Arc<ProjectIndex>, PathBuf);
+        static TX: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+        let mut tx = TX.lock().unwrap_or_else(|e| e.into_inner());
+        if tx.is_none() {
+            let (sender, rx) = std::sync::mpsc::channel::<Job>();
+            let spawned = std::thread::Builder::new().name("tenet-refs-save".into()).spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        job = newer;
+                    }
+                    job.0.save(&job.1, &job.2);
+                }
+            });
+            if spawned.is_ok() {
+                *tx = Some(sender);
+            }
+        }
+        if let Some(tx) = tx.as_ref() {
+            let _ = tx.send((self.clone(), index.clone(), root.to_path_buf()));
+        }
+    }
+
+    fn save(&self, index: &Arc<ProjectIndex>, root: &Path) {
+        let Some(file) = refs_file(root) else { return };
+        let refs: Vec<(PathBuf, tenet_core::index_cache::Stamp, Arc<FileRefs>)> = {
+            let g = self.0.lock().unwrap();
+            // Un index plus récent est arrivé : la prochaine demande écrira le sien.
+            if !std::ptr::eq(g.index.as_ptr(), Arc::as_ptr(index)) {
+                return;
+            }
+            g.refs.iter().filter_map(|(p, r)| Some((p.clone(), index.stamp(p)?, r.clone()))).collect()
+        };
+        let tag = types_print(index);
+        let entries = refs.iter().map(|(p, s, r)| (p.as_path(), *s, &**r));
+        let _ = tenet_core::index_cache::save_tagged(&file, REFS_MAGIC, &tenet_core::index_cache::Key::current(), tag, entries);
+    }
+
     /// Les références d'un fichier ; `text` : le contenu d'un onglet modifié (pas gardé).
     pub fn get(&self, index: &Arc<ProjectIndex>, root: &Path, rel: &Path, text: Option<&str>) -> Option<Parsed> {
         let lang = Language::from_path(rel);
@@ -124,6 +254,7 @@ impl RefCache {
             // références ne valent alors plus rien.
             if std::ptr::eq(g.index.as_ptr(), Arc::as_ptr(index)) {
                 g.refs.insert(rel.to_path_buf(), refs.clone());
+                g.unsaved = true;
             }
         }
         Some(Parsed { text: owned, refs })
@@ -185,12 +316,17 @@ impl Mentions {
 /// Les fichiers du projet de cette famille de langages, et leur texte (onglets modifiés
 /// compris : `dirty`, chemins relatifs).
 pub(crate) fn candidates(index: &ProjectIndex, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
+    candidates_among(index.files.keys(), root, family, names, dirty)
+}
+
+/// [`candidates`] parmi `files`.
+fn candidates_among<'a>(files: impl Iterator<Item = &'a PathBuf>, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
     // Tous les noms d'un seul passage sur le texte (les compteurs d'usages cherchent les
     // ~200 déclarations d'un fichier dans chacun des fichiers du projet) : même réponse que
     // `mentions` pour chaque nom.
     let any_name = Mentions::new(names, family);
     let mut out = Vec::new();
-    for rel in index.files.keys() {
+    for rel in files {
         if Family::of(Language::from_path(rel)) != Some(family) {
             continue;
         }
@@ -294,10 +430,9 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
         by_name.entry(tenet_core::hierarchy::key(family, n)).or_default().push(i);
     }
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let files = candidates(&index, &root, family, &refs, &HashMap::new());
     let totals: Vec<AtomicUsize> = (0..decls.len()).map(|_| AtomicUsize::new(0)).collect();
-    for_each_parsed(&index, &cache, &root, &files, cancel, &|_, p| {
-        for s in &p.refs.sites {
+    let add = |r: &FileRefs| {
+        for s in &r.sites {
             let Some(list) = by_name.get(&tenet_core::hierarchy::key(family, &s.name)) else { continue };
             for &i in list {
                 if decls[i].target.matches(s).is_some() {
@@ -305,7 +440,19 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
                 }
             }
         }
-    });
+    };
+    // Les fichiers dont les références sont connues (calculées plus tôt, ou gardées sur disque)
+    // comptent sans être relus : un site ne correspond à un nom que si le texte le contient.
+    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family)).collect();
+    let known = cache.known(&index, &root, &mine);
+    for r in known.values() {
+        add(r);
+    }
+    let files = candidates_among(mine.into_iter().filter(|p| !known.contains_key(*p)), &root, family, &refs, &HashMap::new());
+    for_each_parsed(&index, &cache, &root, &files, cancel, &|_, p| add(&p.refs));
+    if !cancel.load(Ordering::Relaxed) {
+        cache.save_later(&index, &root);
+    }
     decls.into_iter().zip(totals).map(|(d, n)| (d.key, n.load(Ordering::Relaxed) as u32)).collect()
 }
 
@@ -325,6 +472,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Les fichiers dont les références sont déjà connues comptent sans être relus : mêmes
+    /// nombres qu'en les analysant.
+    #[test]
+    fn counts_from_known_refs_same_as_parsed() {
+        let root = std::env::temp_dir().join(format!("tenet-counts-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nclass A {}\nfunction zork() { return new A(); }\n").unwrap();
+        std::fs::write(root.join("b.php"), "<?php\n$x = new A();\nzork(); zork();\nfunction A() {}\n").unwrap();
+        std::fs::write(root.join("c.php"), "<?php\n$q = 1;\n").unwrap();
+        let index = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        let decls = || {
+            vec![
+                Counted { key: (None, "A".into()), target: Target { want: Want::Class { name: "A".into() }, family: Family::Php, filter: None } },
+                Counted { key: (None, "zork".into()), target: Target { want: Want::Function { name: "zork".into() }, family: Family::Php, filter: None } },
+            ]
+        };
+        let cache = RefCache::default();
+        let cold = count(index.clone(), cache.clone(), root.clone(), decls(), &AtomicBool::new(false));
+        assert_eq!(cache.0.lock().unwrap().refs.len(), 2, "c.php ne cite aucun nom : pas analysé");
+        let warm = count(index.clone(), cache.clone(), root.clone(), decls(), &AtomicBool::new(false));
+        assert_eq!(cold, warm);
+        assert_eq!(cold[&(None, "zork".to_string())], 2);
+        assert_eq!(cold[&(None, "A".to_string())], 2);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Après un enregistrement qui ne change aucun type, seules les références du fichier
