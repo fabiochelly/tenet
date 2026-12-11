@@ -93,7 +93,7 @@ pub struct ViewOptions<'a> {
     pub usage_style: &'a str,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »…
     pub selection_style: &'a str,
-    /// Variables inutilisées et code mort atténués.
+    /// Variables inutilisées et code mort atténués, variables réaffectées en vert pâle.
     pub semantic_marks: bool,
     /// Requêtes SQL sur plusieurs lignes : trait lumineux à gauche et étiquette.
     pub sql_marker: bool,
@@ -626,6 +626,8 @@ pub(crate) struct LineExtras<'a> {
     pub inlays: &'a [(usize, String)],
     /// Plages (colonnes) atténuées : variables inutilisées, code inatteignable.
     pub fade: &'a [(usize, usize)],
+    /// Plages (colonnes) des variables réaffectées : vert très pâle.
+    pub rewritten: &'a [(usize, usize)],
     /// Proposition de l'IA : (colonne, morceaux colorés de sa première ligne), affichée après
     /// le curseur.
     pub ghost: Option<(usize, &'a [(String, Color32)])>,
@@ -743,11 +745,14 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         let k = (formats.len() - 1) as u16;
         of[a..b.min(total)].fill(k);
     }
-    let mut faded = vec![false; total];
-    for &(s, e) in extras.fade {
-        let (ds, de) = (to_display(&map, s), end_of(e).min(total));
-        if ds < de {
-            faded[ds..de].fill(true);
+    // 0 : normal, 1 : atténué, 2 : réaffecté.
+    let mut faded = vec![0u8; total];
+    for (list, v) in [(extras.rewritten, 2u8), (extras.fade, 1)] {
+        for &(s, e) in list {
+            let (ds, de) = (to_display(&map, s), end_of(e).min(total));
+            if ds < de {
+                faded[ds..de].fill(v);
+            }
         }
     }
     // Emoji en couleur : glyphe invisible (il garde sa place), l'image est peinte par-dessus.
@@ -779,8 +784,10 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
             j += 1;
         }
         let mut format = formats[k as usize].clone();
-        if f {
-            format.color = format.color.gamma_multiply(theme::FADE);
+        match f {
+            1 => format.color = format.color.gamma_multiply(theme::FADE),
+            2 => format.color = theme::mix(format.color, theme::REWRITTEN, 0.5),
+            _ => {}
         }
         format.line_height = line_height;
         job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: egui::text::ByteIndex(byte_of[i])..egui::text::ByteIndex(byte_of[j]), format });
@@ -1869,18 +1876,18 @@ impl EditorView {
             let on_line = |list: &[std::ops::Range<usize>]| -> Vec<(usize, usize)> {
                 list.iter().filter(|r| r.start <= line_start + line_len && r.end > line_start).map(|r| (r.start.max(line_start) - line_start, r.end.min(line_start + line_len) - line_start)).collect()
             };
-            let fade = match &marks {
+            let (fade, rewritten) = match &marks {
                 Some(mk) => {
                     let mut f = on_line(&mk.unused);
                     f.extend(on_line(&mk.unreachable));
-                    f
+                    (f, on_line(&mk.reassigned))
                 }
-                None => Vec::new(),
+                None => (Vec::new(), Vec::new()),
             };
             let inlays = self.line_inlays(doc, line);
             let ghost_here = ghost.filter(|g| g.0 == line).map(|g| (g.1, self.ghost_colors.1.first().map_or(&[][..], |v| v.as_slice())));
             let wrap = (nrows > 1).then_some((breaks.starts.as_slice(), breaks.indent, m.line_h));
-            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here, wrap });
+            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, rewritten: &rewritten, ghost: ghost_here, wrap });
             if !wrapping {
                 self.max_width = self.max_width.max(laid.galley.size().x + pad * 2.0);
             }
@@ -2274,8 +2281,9 @@ impl EditorView {
                     if s.head >= line_start && s.head <= line_start + line_len && doc.line_of(s.head) == line {
                         let x = x_of(s.head - line_start);
                         let ry = row_y(s.head - line_start);
-                        let r = Rect::from_min_size(pos2(x - 1.0, ry + m.line_h * 0.12), vec2(2.0, m.line_h * 0.76));
-                        text_painter.rect_filled(r, CornerRadius::same(1), if focused { theme::ACCENT } else { theme::FAINT });
+                        // Trait fin orange qui déborde un peu de la ligne en haut et en bas.
+                        let r = Rect::from_min_size(pos2(x - 0.75, ry - m.line_h * 0.06), vec2(1.5, m.line_h * 1.12));
+                        text_painter.rect_filled(r, CornerRadius::ZERO, if focused { theme::ORANGE } else { theme::FAINT });
                     }
                 }
             }
