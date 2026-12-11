@@ -260,7 +260,7 @@ fn camel_match(label: &str, typed: &str) -> bool {
     typed.chars().all(|t| it.any(|h| *h == t.to_ascii_lowercase()))
 }
 
-const SCROLLBAR_W: f32 = 20.0;
+const SCROLLBAR_W: f32 = 26.0;
 /// Rayon des coins du cadre de la méthode du curseur.
 const MEMBER_RADIUS: f32 = 6.0;
 /// La carte de la méthode déborde d'autant sur la gouttière.
@@ -2624,7 +2624,7 @@ impl EditorView {
         painter.vline(track_r.left() + 0.5, track_r.y_range(), Stroke::new(1.0, theme::BORDER));
         let r = ui.interact(track_r, ui.scope_id().with("vscroll"), Sense::click_and_drag());
         let hot = r.hovered() || r.dragged();
-        let track = track_r.shrink2(vec2(0.0, 3.0));
+        let track = track_r;
         let total_lines = doc.len_lines().max(1) as f32;
         // Position dans la bande proportionnelle aux lignes affichées (repliage compris).
         let rows = doc.visible_vrows().max(1) as f32;
@@ -2670,9 +2670,11 @@ impl EditorView {
         }
 
         if max_y > 0.0 {
-            let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(24.0, track.height());
+            let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(40.0, track.height());
             let ty = track.top() + (track.height() - th) * (self.scroll.y / max_y);
-            let thumb = Rect::from_min_size(pos2(track_r.left() + 2.0, ty), vec2(SCROLLBAR_W - 4.0, th));
+            // Bord à bord, angles droits : le pouce couvre toute la largeur de la bande (le trait
+            // de séparation à gauche excepté).
+            let thumb = Rect::from_min_size(pos2(track_r.left() + 1.0, ty), vec2(SCROLLBAR_W - 1.0, th));
             if r.drag_started()
                 && let Some(q) = r.interact_pointer_pos()
             {
@@ -2697,8 +2699,26 @@ impl EditorView {
             if r.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
-            let fill = if hot { Color32::from_white_alpha(38) } else { Color32::from_white_alpha(20) };
-            painter.rect(thumb, 4.0, fill, Stroke::new(1.0, if hot { theme::BORDER_STRONG } else { Color32::TRANSPARENT }), StrokeKind::Inside);
+            // Translucide (les repères restent visibles dessous), plus franc au survol et au glisser ;
+            // un liseré clair en haut et en bas marque la zone affichée, trois traits au milieu
+            // invitent à le saisir.
+            let (fill, edge) = if r.dragged() {
+                (Color32::from_white_alpha(46), Color32::from_white_alpha(120))
+            } else if hot {
+                (Color32::from_white_alpha(34), Color32::from_white_alpha(90))
+            } else {
+                (Color32::from_white_alpha(20), Color32::from_white_alpha(55))
+            };
+            painter.rect_filled(thumb, 0.0, fill);
+            painter.hline(thumb.x_range(), thumb.top() + 0.5, Stroke::new(1.0, edge));
+            painter.hline(thumb.x_range(), thumb.bottom() - 0.5, Stroke::new(1.0, edge));
+            if th >= 28.0 {
+                let c = thumb.center();
+                for k in [-3.0f32, 0.0, 3.0] {
+                    let y = (c.y + k).round() + 0.5;
+                    painter.hline(c.x - 5.0..=c.x + 5.0, y, Stroke::new(1.0, edge));
+                }
+            }
 
             // Bulle : ligne et méthode à cet endroit (ou au centre de l'écran pendant le glisser).
             if let Some(q) = r.hover_pos().or(r.interact_pointer_pos()).filter(|_| hot) {
