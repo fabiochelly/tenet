@@ -38,8 +38,8 @@ pub const GUIDE: Color32 = rgb(0x1f222a);
 pub const GUIDE_ACTIVE: Color32 = rgb(0x4a5175);
 /// Ce que le curseur allume : coins et soulignés des occurrences du nom.
 pub const GOLD: Color32 = rgb(0xe0af68);
-/// Le curseur de texte : un jaune franc, plus clair que le doré des occurrences.
-pub const CARET: Color32 = rgb(0xf7d046);
+/// Le curseur de texte : un blanc gris à peine bleuté.
+pub const CARET: Color32 = rgb(0xdfe4f2);
 /// Couple d'accolades, de parenthèses ou de guillemets sous le curseur.
 pub const PAIR_FILL: Color32 = rgb(0x262b45);
 pub const PAIR_STROKE: Color32 = rgb(0x5a63a8);
