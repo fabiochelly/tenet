@@ -98,9 +98,17 @@ fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
 /// de ms pour un gros fichier PHP), structure comprise. Les fichiers illisibles sont absents
 /// du résultat.
 fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
+    let out = Mutex::new(HashMap::new());
+    preload_each(paths, &|p, d| {
+        out.lock().unwrap().insert(p, d);
+    });
+    out.into_inner().unwrap_or_default()
+}
+
+/// [`preload`], chaque document remis à `each` dès qu'il est prêt.
+fn preload_each(paths: &[PathBuf], each: &(dyn Fn(PathBuf, Document) + Sync)) {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(paths.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let out = Mutex::new(HashMap::new());
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
@@ -109,13 +117,21 @@ fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
                         // La structure aussi (séparateurs, méthode du curseur…) : le premier
                         // affichage de l'onglet n'aura pas à la calculer.
                         d.outline();
-                        out.lock().unwrap().insert(p.clone(), d);
+                        each(p.clone(), d);
                     }
                 }
             });
         }
     });
-    out.into_inner().unwrap_or_default()
+}
+
+/// Les fichiers de la session analysés au lancement, remis un à un ; l'interface est réveillée
+/// à chaque arrivée.
+struct EarlyDocs {
+    rx: std::sync::mpsc::Receiver<(PathBuf, Document)>,
+    /// Les fichiers que le fil analyse (arrivés ou non).
+    paths: HashSet<PathBuf>,
+    wake: Wake,
 }
 
 /// Ce qui se prépare dès le lancement, sur d'autres fils, pendant que la fenêtre et son contexte
@@ -123,7 +139,7 @@ fn preload(paths: &[PathBuf]) -> HashMap<PathBuf, Document> {
 /// fichiers de la session, lus et analysés, l'index du projet, `git status` et les serveurs de
 /// langage des onglets de la session.
 pub struct Early {
-    docs: Option<std::thread::JoinHandle<HashMap<PathBuf, Document>>>,
+    docs: Option<EarlyDocs>,
     indexer: Indexer,
     git: GitSlot,
     /// Réveille l'interface quand `git status` répond (la fenêtre n'existe pas encore).
@@ -155,7 +171,22 @@ impl Early {
                 lsp
             })
             .ok();
-        let docs = if paths.is_empty() { None } else { std::thread::Builder::new().name("tenet-session".into()).spawn(move || preload(&paths)).ok() };
+        let docs = (!paths.is_empty()).then(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake: Wake = Default::default();
+            let (set, wake2) = (paths.iter().cloned().collect(), wake.clone());
+            let spawned = std::thread::Builder::new().name("tenet-session".into()).spawn(move || {
+                let tx = Mutex::new(tx);
+                preload_each(&paths, &|p, d| {
+                    let _ = tx.lock().unwrap().send((p, d));
+                    if let Some(ctx) = wake2.lock().unwrap().as_ref() {
+                        ctx.request_repaint();
+                    }
+                });
+                crate::prof::startup("session : fichiers analysés");
+            });
+            spawned.ok().map(|_| EarlyDocs { rx, paths: set, wake })
+        }).flatten();
         let indexer = Indexer::default();
         indexer.start(None, root, settings, true);
         let git_wake: Wake = Default::default();
@@ -827,7 +858,7 @@ pub struct App {
     raw_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
     /// Commentaires `@noinspection` des fichiers non ouverts, par (date, taille) : un balayage
     /// du projet (inspections, Mago) ne relit pas chaque fichier sur le fil de l'interface.
-    disk_scopes: HashMap<PathBuf, ((std::time::SystemTime, u64), Arc<crate::suppress::Scopes>)>,
+    disk_scopes: HashMap<PathBuf, crate::inspect::DiskScopes>,
     tool_errors: BTreeMap<&'static str, String>,
     /// Durée de la dernière analyse de chaque outil, en ms.
     tool_ms: BTreeMap<&'static str, u64>,
@@ -876,6 +907,12 @@ pub struct App {
     /// Documents déjà lus et analysés (en parallèle, au rétablissement de la session), que
     /// `open` prend au lieu de relire le fichier.
     preloaded: HashMap<PathBuf, Document>,
+    /// Les fichiers de la session encore analysés par le fil du lancement ; en attendant, leurs
+    /// onglets montrent le texte sans couleurs.
+    early_docs: Option<EarlyDocs>,
+    awaiting: HashSet<PathBuf>,
+    /// Chronologie du démarrage : la première image où l'onglet actif est coloré est notée.
+    colored_logged: bool,
     ime_composing: bool,
     modifiers: Modifiers,
     /// Références des fichiers (usages, compteurs), pour la version courante de l'index.
@@ -998,6 +1035,9 @@ impl App {
             frame_us: 0,
             test_search_done: false,
             preloaded: HashMap::new(),
+            early_docs: None,
+            awaiting: HashSet::new(),
+            colored_logged: false,
             ime_composing: false,
             modifiers: Modifiers::NONE,
             ref_cache: Default::default(),
@@ -1015,14 +1055,16 @@ impl App {
         app.git_checked = Instant::now();
         app.lsp = early.lsp.and_then(|h| h.join().ok()).unwrap_or_else(|| crate::lsp::Lsp::new(&root, &app.settings.lsp));
         app.lsp.attach(ctx);
-        // Lus et analysés depuis le lancement : il ne reste, au pire, qu'à attendre la fin.
+        // Lus et analysés depuis le lancement, sur un autre fil : ce qui n'est pas encore prêt
+        // s'affiche sans couleurs, l'analyse arrive quelques images plus tard.
         if let Some(docs) = early.docs {
-            app.preloaded = crate::prof::time("session : fin de la lecture anticipée", || docs.join().unwrap_or_default());
+            *docs.wake.lock().unwrap() = Some(ctx.clone());
+            app.early_docs = Some(docs);
         }
-        crate::prof::startup("App : fichiers de la session prêts");
         app.restore_session(ctx);
         crate::prof::startup("App : session rétablie");
         if let Some(path) = open {
+            app.take_early(&path, false);
             app.open(ctx, &path, None);
         }
         app.preloaded.clear();
@@ -1685,6 +1727,90 @@ impl App {
         }
     }
 
+    /// Un fichier analysé par le fil du lancement : arrivé, il passe dans `preloaded` ; sinon
+    /// son texte seul y est mis (l'analyse le rejoindra, voir `adopt_early_docs`), ou, avec
+    /// `wait`, on l'attend.
+    fn take_early(&mut self, path: &Path, wait: bool) {
+        let Some(early) = &self.early_docs else { return };
+        if !early.paths.contains(path) || self.preloaded.contains_key(path) || self.awaiting.contains(path) {
+            return;
+        }
+        let mut found = false;
+        for (p, d) in early.rx.try_iter() {
+            found |= p == path;
+            self.preloaded.insert(p, d);
+        }
+        if found {
+            return;
+        }
+        if wait {
+            let started = Instant::now();
+            while let Ok((p, d)) = early.rx.recv() {
+                let done = p == path;
+                self.preloaded.insert(p, d);
+                if done {
+                    break;
+                }
+            }
+            if crate::prof::enabled() {
+                crate::prof::log(&format!("session : attente de {} (replis) : {:.1} ms", path.display(), started.elapsed().as_secs_f64() * 1000.0));
+            }
+            return;
+        }
+        if let Ok(doc) = Document::open_plain(path) {
+            self.preloaded.insert(path.to_path_buf(), doc);
+            self.awaiting.insert(path.to_path_buf());
+        }
+    }
+
+    /// Les analyses arrivées du fil du lancement rejoignent leurs onglets.
+    fn adopt_early_docs(&mut self) {
+        let Some(early) = &self.early_docs else { return };
+        let mut done = false;
+        loop {
+            match early.rx.try_recv() {
+                Ok((p, parsed)) => {
+                    if !self.awaiting.remove(&p) {
+                        continue;
+                    }
+                    let tab = self.tabs.iter_mut().find_map(|t| match t {
+                        Tab::Editor(e) if e.doc.path.as_ref() == Some(&p) => Some(e),
+                        _ => None,
+                    });
+                    if let Some(t) = tab {
+                        let quiet = t.seen_version == t.doc.version();
+                        t.doc.adopt_syntax(parsed);
+                        // Pas une modification : ni linter ni IA relancés pour autant.
+                        if quiet {
+                            t.seen_version = t.doc.version();
+                            t.ai_seen = t.doc.version();
+                        }
+                        crate::prof::startup(&format!("session : analyse de {} reprise", p.display()));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done || self.awaiting.is_empty() {
+            self.early_docs = None;
+            // Un fichier que le fil n'a pas pu lire : analysé ici.
+            for p in std::mem::take(&mut self.awaiting) {
+                for t in &mut self.tabs {
+                    if let Tab::Editor(e) = t
+                        && e.doc.path.as_ref() == Some(&p)
+                        && let Ok(parsed) = Document::open(&p)
+                    {
+                        e.doc.adopt_syntax(parsed);
+                    }
+                }
+            }
+        }
+    }
+
     /// Rouvre les onglets, les dossiers dépliés et les panneaux du projet comme on les a laissés.
     fn restore_session(&mut self, ctx: &egui::Context) {
         let Some(sess) = self.state.sessions.get(&self.root).cloned() else { return };
@@ -1706,6 +1832,11 @@ impl App {
         // Les fichiers sont lus et analysés en parallèle, puis ouverts dans l'ordre. Au
         // lancement, c'est déjà fait (voir `Early`). Les tableaux et les gros fichiers ne passent
         // pas par l'éditeur : rien à lire d'avance.
+        for f in &sess.files {
+            // Un onglet replié attend son analyse (les replis en dépendent) : pas de saut à
+            // l'arrivée.
+            self.take_early(&f.path, !f.folds.is_empty());
+        }
         let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file() && crate::sheet::route(p, false).is_none()).collect();
         if !paths.is_empty() {
             let more = crate::prof::time("session : lecture et analyse", || preload(&paths));
@@ -4316,7 +4447,7 @@ impl App {
             _ => None,
         };
         let t0 = Instant::now();
-        let updates = self.inspector.poll(ctx, &self.root, index, active);
+        let updates = self.inspector.poll(ctx, &self.root, index, active, &mut self.disk_scopes);
         let t1 = Instant::now();
         let (n, nd) = (updates.len(), updates.iter().map(|u| u.1.len()).sum::<usize>());
         let _guard = crate::prof::enabled().then(|| DropLog(format!("inspections : poll {:.1} ms, {n} fichiers, {nd} constats", (t1 - t0).as_secs_f64() * 1000.0), t1));
@@ -7444,6 +7575,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
             return;
         }
+        self.adopt_early_docs();
         // Diagnostic : TENET_TEST_OPEN=fichier[:ligne[:colonne]] l'ouvre au démarrage (colonne
         // absente : fin de ligne).
         if let Some(f) = std::env::var("TENET_TEST_OPEN").ok().filter(|_| !self.test_search_done) {
@@ -7736,7 +7868,9 @@ impl eframe::App for App {
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
             let scrollbar_style = std::env::var("TENET_SCROLLBAR_STYLE").unwrap_or_else(|_| self.settings.scrollbar_style.clone());
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
+            crate::prof::mark(&mut prof, "contexte des indications");
             self.update_usage_counts(&ctx);
+            crate::prof::mark(&mut prof, "compteurs d'usages");
             let chips = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => t.nav.chips.2.clone(),
                 _ => Default::default(),
@@ -8250,6 +8384,12 @@ impl eframe::App for App {
         self.frame_us = started.elapsed().as_micros() as u64;
         if frame_nr <= 80 && crate::prof::startup_enabled() {
             crate::prof::startup(&format!("image {frame_nr} : fin de ui ({:.2} ms)", self.frame_us as f64 / 1000.0));
+            if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+                && !t.doc.awaits_syntax()
+                && !std::mem::replace(&mut self.colored_logged, true)
+            {
+                crate::prof::startup(&format!("image {frame_nr} : onglet actif coloré"));
+            }
         }
         if let Some(p) = prof {
             p.finish("image");

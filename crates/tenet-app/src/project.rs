@@ -61,16 +61,25 @@ impl ProjectIndex {
     /// quatre fils (une centaine de ms sur un seul pour un gros projet).
     fn rebuild(&mut self) {
         let files = &self.files;
-        let (symbols, sig_names, (fns, classes), refs) = std::thread::scope(|scope| {
+        let (symbols, sig_names, (fns, classes), refs, hierarchy) = std::thread::scope(|scope| {
             let symbols = scope.spawn(|| {
-                let mut symbols = Vec::new();
-                for (path, f) in files {
-                    for s in &f.symbols {
-                        symbols.push(SymbolRef { name: s.name.clone(), kind: s.kind, path: path.clone(), line: s.line, container: s.container.clone() });
+                // Triés par nom, chemin, ligne. Les chemins sont comparés une fois pour toutes
+                // (leur rang) : comparer deux `Path` (composant par composant) des dizaines de
+                // milliers de fois coûtait 60 ms.
+                let mut paths: Vec<&PathBuf> = files.keys().collect();
+                paths.sort_unstable();
+                let mut keyed = Vec::new();
+                for (rank, path) in paths.into_iter().enumerate() {
+                    for s in &files[path].symbols {
+                        keyed.push((rank as u32, SymbolRef { name: s.name.clone(), kind: s.kind, path: path.clone(), line: s.line, container: s.container.clone() }));
                     }
                 }
-                symbols.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
-                symbols
+                keyed.sort_unstable_by(|(ra, a), (rb, b)| a.name.cmp(&b.name).then(ra.cmp(rb)).then(a.line.cmp(&b.line)));
+                keyed.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+            });
+            let hierarchy = scope.spawn(|| {
+                let types = files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
+                tenet_core::hierarchy::Hierarchy::build(types)
             });
             let sig_names = scope.spawn(|| {
                 let mut sig_names: HashMap<String, Vec<(PathBuf, u32)>> = HashMap::new();
@@ -104,18 +113,21 @@ impl ProjectIndex {
                     }
                 }
             }
-            (symbols.join().unwrap_or_default(), sig_names.join().unwrap_or_default(), php.join().unwrap_or_default(), refs)
+            (symbols.join().unwrap_or_default(), sig_names.join().unwrap_or_default(), php.join().unwrap_or_default(), refs, hierarchy.join().unwrap_or_default())
         });
-        let mut names: Vec<String> = symbols.iter().map(|s| s.name.clone()).collect();
-        names.dedup();
+        let mut names: Vec<String> = Vec::new();
+        for s in &symbols {
+            if names.last() != Some(&s.name) {
+                names.push(s.name.clone());
+            }
+        }
         self.symbols = symbols;
         self.names = Arc::new(names);
         self.sig_names = sig_names;
         self.php_fns = fns;
         self.php_classes = classes;
         self.refs = refs;
-        let types = self.files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
-        self.hierarchy = Arc::new(tenet_core::hierarchy::Hierarchy::build(types));
+        self.hierarchy = Arc::new(hierarchy);
         let (mut tc, mut tf, mut tg): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, String>) = Default::default();
         for (path, f) in &self.files {
             for (i, c) in f.phpt.classes.iter().enumerate() {
@@ -138,6 +150,11 @@ impl ProjectIndex {
     }
 
     /// Type de retour d'une fonction libre du projet (pour l'inférence de types).
+    /// Date et taille du fichier analysé (chemin relatif).
+    pub fn stamp(&self, rel: &Path) -> Option<Stamp> {
+        self.stamps.get(rel).copied()
+    }
+
     pub fn function_ret(&self, name: &str) -> Option<String> {
         self.signatures(name).into_iter().find(|(_, s)| s.container.is_empty() && !s.ret.is_empty()).map(|(_, s)| s.ret.clone())
     }
@@ -310,6 +327,7 @@ impl Indexer {
                     index.stamps.insert(rel.clone(), stamp);
                     index.files.insert(rel, Arc::new(idx));
                 }
+                crate::prof::startup("index : entrées rangées");
                 index.rebuild();
                 index.ms = started.elapsed().as_millis() as u64;
                 crate::prof::startup(&format!("index : analysé et assemblé ({} ms)", index.ms));
@@ -611,4 +629,31 @@ fn write_if_changed(path: &Path, content: &[u8]) {
         return;
     }
     let _ = std::fs::write(path, content);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Les symboles sont triés par nom, puis chemin (ordre de `Path`, composant par composant),
+    /// puis ligne ; les noms, sans doublon.
+    #[test]
+    fn symbols_sorted_by_name_path_line() {
+        let root = std::env::temp_dir().join(format!("tenet-symbols-{}", std::process::id()));
+        for d in ["a", "a-b", "a/b"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let php = "<?php\nfunction go() {}\nclass A { function go() {} }\nfunction go() {}\n";
+        for f in ["a.php", "a/b.php", "a-b/c.php", "a/b/c.php", "a-b.php", "z.php"] {
+            std::fs::write(root.join(f), php).unwrap();
+        }
+        let ix = build(&root, &Settings::default());
+        assert!(ix.symbols.len() >= 18);
+        let key = |s: &SymbolRef| (s.name.clone(), s.path.clone(), s.line);
+        assert!(ix.symbols.windows(2).all(|w| key(&w[0]) <= key(&w[1])), "{:?}", ix.symbols.iter().map(key).collect::<Vec<_>>());
+        let mut names: Vec<String> = ix.symbols.iter().map(|s| s.name.clone()).collect();
+        names.dedup();
+        assert_eq!(*ix.names, names);
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
