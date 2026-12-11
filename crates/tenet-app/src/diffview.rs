@@ -69,10 +69,59 @@ impl Side {
             return;
         }
         let (a, b) = (from.saturating_sub(20), (to + 20).min(self.lines.len()));
+        // Une ligne démesurée (un fichier minifié) reste sans couleurs : la colorer coûte des
+        // centaines de ms, à chaque fois qu'elle revient à l'écran.
+        if self.lines[a..b].iter().any(|l| l.len() > HIGHLIGHT_MAX_LINE) {
+            for l in a..b {
+                self.highlights.entry(l).or_default();
+            }
+            return;
+        }
         for (k, spans) in self.doc.highlight_lines(a..b).into_iter().enumerate() {
             self.highlights.entry(a + k).or_insert(spans);
         }
     }
+}
+
+/// Au-delà de cette taille (les deux côtés), la comparaison (analyse des deux textes, diff) se
+/// calcule sur un autre fil : 80 000 lignes de PHP, c'est un tiers de seconde.
+const ASYNC_BYTES: usize = 256 * 1024;
+
+/// Ce que calcule le fil : les deux côtés analysés et leur différence.
+struct Computed {
+    left: Side,
+    right: Side,
+    result: DiffResult,
+}
+
+type Pending = std::sync::Arc<std::sync::Mutex<Option<Computed>>>;
+
+fn compute(left: Side, right: Side) -> Computed {
+    let result = diff_lines(&left.lines, &right.lines, DiffOptions::default());
+    Computed { left, right, result }
+}
+
+/// Au-delà (octets), une ligne n'est pas colorée.
+const HIGHLIGHT_MAX_LINE: usize = 64 * 1024;
+/// Au-delà (octets), une ligne n'est mise en page que sur la partie qui peut se voir.
+const WINDOW_BYTES: usize = 4096;
+
+/// La partie de `text` visible à partir de `from_x` (points depuis le début de la ligne), sur
+/// `width`, avec une marge : (première colonne, octet de début, texte, couleurs décalées). Une
+/// ligne courte est rendue entière. Les colonnes d'une ligne démesurée sont prises d'une chasse
+/// fixe (`char_w`) : du code minifié, sans tabulations en pratique.
+fn visible_part<'a>(text: &'a str, spans: &'a [(usize, usize, Highlight)], from_x: f32, width: f32, char_w: f32) -> (usize, usize, &'a str, std::borrow::Cow<'a, [(usize, usize, Highlight)]>) {
+    if text.len() <= WINDOW_BYTES || char_w <= 0.0 {
+        return (0, 0, text, std::borrow::Cow::Borrowed(spans));
+    }
+    let first = ((from_x / char_w).floor().max(0.0) as usize).saturating_sub(64);
+    let count = (width.max(0.0) / char_w).ceil() as usize + 128;
+    let Some((a, _)) = text.char_indices().nth(first) else { return (first, text.len(), "", std::borrow::Cow::Owned(Vec::new())) };
+    let z = text[a..].char_indices().nth(count).map_or(text.len(), |(b, _)| a + b);
+    let end = first + count;
+    let from = spans.partition_point(|s| s.1 <= first);
+    let shifted: Vec<(usize, usize, Highlight)> = spans[from..].iter().take_while(|s| s.0 < end).map(|&(sa, sz, h)| (sa.max(first) - first, sz.min(end) - first, h)).collect();
+    (first, a, &text[a..z], std::borrow::Cow::Owned(shifted))
 }
 
 /// Lignes de contexte gardées autour de chaque bloc quand les zones identiques sont repliées.
@@ -169,6 +218,10 @@ pub struct DiffTab {
     /// Rangées, lignes de gauche, lignes de droite → échelle affichée.
     row_map: Squash,
     side_map: [Squash; 2],
+    /// Comparaison en cours de calcul sur un autre fil (gros fichiers) : la vue attend.
+    pending: Option<Pending>,
+    /// Pas encore placée sur le premier bloc (au premier résultat).
+    fresh: bool,
 }
 
 impl DiffTab {
@@ -176,8 +229,8 @@ impl DiffTab {
         let mut tab = Self {
             title,
             path,
-            left: Side::new(left_label, left, lang),
-            right: Side::new(right_label, right, lang),
+            left: Side::new(left_label.clone(), "", lang),
+            right: Side::new(right_label.clone(), "", lang),
             result: DiffResult::default(),
             pos: 0.0,
             target: 0.0,
@@ -196,17 +249,94 @@ impl DiffTab {
             folds: Vec::new(),
             row_map: Squash::default(),
             side_map: [Squash::default(), Squash::default()],
+            pending: None,
+            fresh: true,
         };
-        tab.recompute();
-        if let Some(b) = tab.result.blocks.first() {
-            tab.pos = tab.row_map.fwd(b.rows.start as f32);
-            tab.target = tab.pos;
-        }
+        tab.start(left_label, left.to_string(), right_label, right.to_string(), lang);
         tab
+    }
+
+    /// Une comparaison dont les textes se lisent sur un autre fil (`load` : étiquette et texte
+    /// de gauche, puis de droite ; git, disque…), calculée là-bas aussi.
+    pub fn new_loading(title: String, path: PathBuf, lang: Language, load: impl FnOnce() -> (String, String, String, String) + Send + 'static) -> Self {
+        let mut tab = Self::new(title, path, String::new(), "", String::new(), "", lang);
+        let slot: Pending = Default::default();
+        let out = slot.clone();
+        std::thread::spawn(move || {
+            let (ll, l, rl, r) = load();
+            let c = compute(Side::new(ll, &l, lang), Side::new(rl, &r, lang));
+            if let Ok(mut s) = out.lock() {
+                *s = Some(c);
+            }
+        });
+        tab.pending = Some(slot);
+        tab.fresh = true;
+        tab
+    }
+
+    /// Calcule la comparaison : ici pour de petits textes, sur un autre fil au-delà de
+    /// `ASYNC_BYTES` (la vue montre alors « Comparaison… » jusqu'au résultat).
+    fn start(&mut self, left_label: String, left: String, right_label: String, right: String, lang: Language) {
+        if left.len() + right.len() <= ASYNC_BYTES {
+            let c = compute(Side::new(left_label, &left, lang), Side::new(right_label, &right, lang));
+            self.install(c);
+            return;
+        }
+        // Les étiquettes restent ; une comparaison déjà là (texte changé) garde sa place.
+        if self.result.rows.is_empty() {
+            self.left = Side::new(left_label.clone(), "", lang);
+            self.right = Side::new(right_label.clone(), "", lang);
+            self.index();
+        } else {
+            self.left.label = left_label.clone();
+            self.right.label = right_label.clone();
+        }
+        let slot: Pending = Default::default();
+        let out = slot.clone();
+        std::thread::spawn(move || {
+            let c = compute(Side::new(left_label, &left, lang), Side::new(right_label, &right, lang));
+            if let Ok(mut s) = out.lock() {
+                *s = Some(c);
+            }
+        });
+        self.pending = Some(slot);
+    }
+
+    /// Le calcul est arrivé : la vue s'y place (sur le premier bloc, la première fois).
+    fn install(&mut self, c: Computed) {
+        let first = std::mem::take(&mut self.fresh);
+        self.left = c.left;
+        self.right = c.right;
+        self.result = c.result;
+        self.index();
+        if first && let Some(b) = self.result.blocks.first() {
+            self.pos = self.row_map.fwd(b.rows.start as f32);
+            self.target = self.pos;
+        }
+    }
+
+    /// Le calcul en cours, s'il est fini, est installé ; vrai s'il en reste un.
+    fn poll(&mut self) -> bool {
+        let Some(slot) = &self.pending else { return false };
+        let done = slot.lock().ok().and_then(|mut s| s.take());
+        match done {
+            Some(c) => {
+                self.pending = None;
+                self.install(c);
+                false
+            }
+            None => true,
+        }
     }
 
     fn recompute(&mut self) {
         self.result = diff_lines(&self.left.lines, &self.right.lines, DiffOptions::default());
+        self.index();
+    }
+
+    /// Les correspondances lignes ↔ rangées, les zones repliables et les échelles, d'après
+    /// `result`.
+    fn index(&mut self) {
         for (side, left) in [(&mut self.left, true), (&mut self.right, false)] {
             side.row_of = vec![0; side.lines.len()];
             side.before = Vec::with_capacity(self.result.rows.len() + 1);
@@ -270,6 +400,12 @@ impl DiffTab {
     pub fn set_right(&mut self, text: &str) {
         let lang = self.right.doc.language;
         let label = std::mem::take(&mut self.right.label);
+        if self.pending.is_none() && text.len() + self.left.lines.iter().map(|l| l.len() + 1).sum::<usize>() > ASYNC_BYTES {
+            let left = self.left.lines.join("\n");
+            let left_label = std::mem::take(&mut self.left.label);
+            self.start(left_label, left, label, text.to_string(), lang);
+            return;
+        }
         self.right = Side::new(label, text, lang);
         self.recompute();
     }
@@ -278,6 +414,12 @@ impl DiffTab {
     pub fn set_left(&mut self, text: &str) {
         let lang = self.left.doc.language;
         let label = std::mem::take(&mut self.left.label);
+        if self.pending.is_none() && text.len() + self.right.lines.iter().map(|l| l.len() + 1).sum::<usize>() > ASYNC_BYTES {
+            let right = self.right.lines.join("\n");
+            let right_label = std::mem::take(&mut self.right.label);
+            self.start(label, text.to_string(), right_label, right, lang);
+            return;
+        }
         self.left = Side::new(label, text, lang);
         self.recompute();
     }
@@ -370,6 +512,12 @@ impl DiffTab {
     pub fn show(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool, framed: bool, trackpad_speed: f32) -> bool {
         let ctx = ui.ctx().clone();
         let full = ui.available_rect_before_wrap();
+        if self.poll() {
+            ui.painter().rect_filled(full, 0.0, theme::EDITOR_BG);
+            ui.painter().text(full.center(), Align2::CENTER_CENTER, t("Comparaison…"), FontId::proportional(14.0), theme::MUTED);
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            return false;
+        }
         let raw_rows = self.result.rows.len().max(1) as f32;
         let rows = self.row_map.fwd(self.result.rows.len() as f32).max(1.0);
         let row_h = m.line_h;
@@ -634,10 +782,14 @@ impl DiffTab {
                 let num_c = if in_block.is_some() { theme::MUTED } else { theme::LINE_NUMBER };
                 pt.text(pos2(code_x - 14.0, y + row_h / 2.0), Align2::RIGHT_CENTER, (line + 1).to_string(), m.font.clone(), num_c);
                 let spans = side.highlights.get(&line).map_or(&[][..], |v| v.as_slice());
-                let laid = layout_line(ui, m, text.trim_end_matches('\r'), spans);
-                widest = widest.max(laid.galley.size().x);
-                let origin = pos2(code_x + 6.0 - self.hscroll, y + (row_h - laid.galley.size().y) / 2.0);
-                let x_of = |col: usize| origin.x + laid.galley.pos_from_cursor(CCursor::new(to_display(&laid.map, col))).min.x;
+                // Une ligne démesurée : seulement ce qui peut se voir (3 Mo sur une ligne).
+                let (first, wa, shown, shown_spans) = visible_part(text.trim_end_matches('\r'), spans, self.hscroll, pane.width(), m.char_w);
+                let laid = layout_line(ui, m, shown, &shown_spans);
+                let shown_cols = if first == 0 && wa == 0 { usize::MAX } else { shown.chars().count() };
+                widest = widest.max(if first == 0 && wa == 0 && shown.len() == text.len() { laid.galley.size().x } else { text.len() as f32 * m.char_w });
+                let origin = pos2(code_x + 6.0 - self.hscroll + first as f32 * m.char_w, y + (row_h - laid.galley.size().y) / 2.0);
+                let x_of = |col: usize| origin.x + laid.galley.pos_from_cursor(CCursor::new(to_display(&laid.map, col.saturating_sub(first).min(shown_cols)))).min.x;
+                let wz = wa + shown.len();
                 if let Some(b) = in_block {
                     let t = tint(b.kind);
                     let text_pt = pt.with_clip_rect(Rect::from_min_max(pos2(code_x, clip.top()), pos2(pane.max.x - 4.0, clip.bottom())));
@@ -647,8 +799,15 @@ impl DiffTab {
                             // supprimé en orange, ce qui est remplacé en violet ; un ajout ou une
                             // suppression de l'autre côté laisse un trait à sa place.
                             for s in if left { &sp.left } else { &sp.right } {
-                                let a = text.get(..s.range.start as usize).map_or(0, |t| t.chars().count());
-                                let z = text.get(..s.range.end as usize).map_or(a, |t| t.chars().count());
+                                // Colonnes comptées depuis le début de la partie visible : jamais
+                                // toute une ligne démesurée par marque.
+                                let (ra, rz) = (s.range.start as usize, s.range.end as usize);
+                                if (wa > 0 || wz < text.len()) && (rz < wa || ra > wz) {
+                                    continue;
+                                }
+                                let col = |b: usize| first + text.get(wa..b.clamp(wa, wz)).map_or(0, |t| t.chars().count());
+                                let a = col(ra);
+                                let z = col(rz).max(a);
                                 let (xa, xz) = (x_of(a), x_of(z));
                                 let kind_tint = match s.kind {
                                     SpanKind::Insert => INSERT,
@@ -979,5 +1138,36 @@ mod tests {
         let folds: Vec<_> = tab.folds.iter().map(|f| f.rows.clone()).collect();
         assert_eq!(folds, [0..17, 24..41]);
         assert!(tab.folds.iter().all(|f| !f.open));
+    }
+
+    /// Un gros fichier se compare sur un autre fil : le même résultat qu'ici, placé sur le
+    /// premier bloc ; un texte changé ensuite garde la vue où elle est.
+    #[test]
+    fn big_diffs_are_computed_off_thread() {
+        let left: String = (0..40_000).map(|i| format!("ligne numéro {i}\n")).collect();
+        let right = left.replace("ligne numéro 30000\n", "changée\n");
+        let wait = |tab: &mut DiffTab| {
+            let t0 = std::time::Instant::now();
+            while tab.poll() {
+                assert!(t0.elapsed().as_secs() < 30);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut tab = DiffTab::new("t".into(), PathBuf::new(), "a".into(), &left, "b".into(), &right, Language::Plain);
+        assert!(tab.pending.is_some());
+        wait(&mut tab);
+        assert_eq!(tab.stats(), (1, 0, 0));
+        assert_eq!(tab.pos, tab.row_map.fwd(tab.result.blocks[0].rows.start as f32));
+        let (l, r) = (left.clone(), right.clone());
+        let mut loaded = DiffTab::new_loading("t".into(), PathBuf::new(), Language::Plain, move || ("a".into(), l, "b".into(), r));
+        wait(&mut loaded);
+        assert_eq!(loaded.stats(), (1, 0, 0));
+        assert_eq!(loaded.result.rows.len(), tab.result.rows.len());
+        assert_eq!(loaded.pos, tab.pos);
+        let pos = tab.pos;
+        tab.set_right(&right.replace("ligne numéro 10\n", "autre\n"));
+        wait(&mut tab);
+        assert_eq!(tab.stats(), (2, 0, 0));
+        assert_eq!(tab.pos, pos);
     }
 }

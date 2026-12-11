@@ -9,7 +9,7 @@ name = "tenet"
 path = "src/main.rs"
 
 [dependencies]
-alacritty_terminal = "0.25"
+alacritty_terminal = "0.26"
 # Les connexions, le trousseau et le catalogue (module le module base de données, dans ce dépôt) : les requêtes du code validées par la base.
 tenet-db = { path = "../tenet-db" }
 tenet-sql = { path = "../tenet-sql" }

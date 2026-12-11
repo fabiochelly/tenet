@@ -253,6 +253,25 @@ fn sql_start() -> &'static regex::Regex {
     })
 }
 
+/// `node` et ses ancêtres jusqu'à `root` compris, du plus proche au plus lointain, en un
+/// seul passage depuis la racine. `Node::parent` repart de la racine à chaque appel : remonter
+/// ainsi un arbre profond de milliers de niveaux coûterait un temps quadratique.
+pub fn ancestors<'t>(root: Node<'t>, node: Node<'t>) -> Vec<Node<'t>> {
+    let mut path = vec![root];
+    let mut n = root;
+    while n != node {
+        match n.child_with_descendant(node) {
+            Some(c) => {
+                path.push(c);
+                n = c;
+            }
+            None => break,
+        }
+    }
+    path.reverse();
+    path
+}
+
 /// Le contenu d'une chaîne, sans ses guillemets ni son préfixe (f"", b'', r"""…""") ;
 /// pour un heredoc, les lignes entre `<<<NOM` et `NOM`. Positions en octets dans `text`.
 pub fn string_content(text: &str) -> (usize, usize) {
@@ -551,12 +570,33 @@ fn patch_reserved_keys(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
+/// Au-delà (octets), l'analyse incrémentale qui suit une modification se fait sur un autre fil
+/// (plus de 15 ms pour un minifié d'1 Mo) : en attendant, l'ancien arbre, ajusté aux
+/// modifications (`Tree::edit`), sert aux couleurs et aux analyses.
+pub const ASYNC_REPARSE_BYTES: usize = 512 * 1024;
+
+/// Une analyse en cours sur un autre fil, et les modifications faites depuis son départ (à
+/// reporter sur l'arbre qu'elle rendra).
+struct Reparse {
+    slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>>,
+    edits: Vec<InputEdit>,
+}
+
 pub struct Syntax {
     parser: Parser,
     tree: Option<Tree>,
     pub(crate) config: &'static LangConfig,
     pub(crate) language: Language,
+    job: Option<Reparse>,
+    /// Modifié depuis le départ de la dernière analyse sur un autre fil.
+    stale: bool,
+    /// La dernière analyse sur place a pris plus de SLOW_REPARSE : les suivantes se font sur un
+    /// autre fil, même pour un fichier moyen (texte pathologique, grammaire lente).
+    slow: bool,
 }
+
+/// Au-delà, une analyse ralentirait la frappe.
+const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
 
 impl Syntax {
     pub fn new(lang: Language, rope: &Rope) -> Option<Self> {
@@ -572,7 +612,7 @@ impl Syntax {
                 (compiling.join().ok().flatten(), tree)
             }),
         };
-        Some(Self { parser, tree, config: config?, language: lang })
+        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false })
     }
 
     pub fn tree(&self) -> Option<&Tree> {
@@ -583,11 +623,63 @@ impl Syntax {
         if let Some(tree) = &mut self.tree {
             tree.edit(edit);
         }
+        if let Some(job) = &mut self.job {
+            job.edits.push(*edit);
+        }
     }
 
-    /// Analyse incrémentale : seules les zones touchées par les `edit` sont réanalysées.
+    /// Analyse incrémentale : seules les zones touchées par les `edit` sont réanalysées. Un
+    /// gros texte (ASYNC_REPARSE_BYTES) l'est sur un autre fil : voir `poll`.
     pub fn reparse(&mut self, rope: &Rope) {
+        if self.slow || rope.len_bytes() > ASYNC_REPARSE_BYTES {
+            self.stale = true;
+            self.poll(rope);
+            return;
+        }
+        self.job = None;
+        self.stale = false;
+        let t = std::time::Instant::now();
         self.tree = parse(&mut self.parser, rope, self.tree.as_ref());
+        // Un petit fichier reste analysé sur place (une machine chargée ne doit pas le
+        // faire basculer).
+        self.slow = rope.len_bytes() > 32 * 1024 && t.elapsed() > SLOW_REPARSE;
+    }
+
+    /// Reprend l'arbre analysé sur un autre fil (true : il a remplacé l'ancien), et relance
+    /// une analyse si le texte a changé depuis. `rope` : le texte actuel.
+    pub fn poll(&mut self, rope: &Rope) -> bool {
+        let mut adopted = false;
+        if let Some(job) = &self.job {
+            let Some(tree) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
+            if let Some(mut tree) = tree {
+                // Les modifications faites pendant l'analyse : reportées, et à réanalyser.
+                for e in &job.edits {
+                    tree.edit(e);
+                }
+                self.tree = Some(tree);
+                adopted = true;
+            }
+            self.job = None;
+        }
+        if self.stale
+            && let Some(lang) = grammar(self.language)
+        {
+            self.stale = false;
+            let slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>> = Default::default();
+            let (out, old, rope) = (slot.clone(), self.tree.clone(), rope.clone());
+            std::thread::spawn(move || {
+                let mut parser = Parser::new();
+                let tree = parser.set_language(&lang).ok().and_then(|_| parse(&mut parser, &rope, old.as_ref()));
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tree);
+            });
+            self.job = Some(Reparse { slot, edits: Vec::new() });
+        }
+        adopted
+    }
+
+    /// Une analyse est en cours sur un autre fil (ou à lancer) : à redemander bientôt.
+    pub fn pending(&self) -> bool {
+        self.job.is_some() || self.stale
     }
 
     /// Les requêtes SQL écrites dans des chaînes du fichier : le contenu de chaque chaîne
@@ -609,6 +701,47 @@ impl Syntax {
         }
         let start_byte = rope.line_to_byte(lines.start);
         let end_byte = if lines.end >= rope.len_lines() { rope.len_bytes() } else { rope.line_to_byte(lines.end) };
+        let paint = self.paint(tree.root_node(), rope, start_byte, end_byte);
+        // Octets → tranches en caractères, ligne par ligne.
+        for (i, line_idx) in lines.clone().enumerate() {
+            let line = rope.line(line_idx);
+            let base = rope.line_to_byte(line_idx) - start_byte;
+            out[i] = spans_of(line.chars(), &paint[base.min(paint.len())..], 0);
+        }
+        out
+    }
+
+    /// Coloration d'une partie d'une ligne (colonnes `cols`, en caractères) : pour une ligne
+    /// très longue (minifié), seule la partie visible est analysée. Tranches en colonnes de la
+    /// ligne.
+    pub fn highlight_cols(&self, rope: &Rope, line: usize, cols: Range<usize>) -> Vec<(usize, usize, Highlight)> {
+        let Some(tree) = &self.tree else { return Vec::new() };
+        if line >= rope.len_lines() {
+            return Vec::new();
+        }
+        let first = rope.line_to_char(line);
+        let end_char = (first + cols.end).min(rope.len_chars());
+        let start_char = (first + cols.start).min(end_char);
+        let (start_byte, end_byte) = (rope.char_to_byte(start_char), rope.char_to_byte(end_char));
+        if start_byte >= end_byte {
+            return Vec::new();
+        }
+        // Requête lancée près de la fenêtre, pas de la racine : dans un texte imbriqué sur des
+        // milliers de niveaux (JSON généré), chaque niveau au-dessus coûte (des centaines de ms).
+        // Quelques ancêtres de plus gardent les motifs qui regardent le parent.
+        let mut from = tree.root_node().descendant_for_byte_range(start_byte, end_byte).unwrap_or(tree.root_node());
+        for _ in 0..4 {
+            match from.parent() {
+                Some(p) => from = p,
+                None => break,
+            }
+        }
+        let paint = self.paint(from, rope, start_byte, end_byte);
+        spans_of(rope.slice(start_char..end_char).chars(), &paint, start_char - first)
+    }
+
+    /// Une catégorie par octet de `start_byte..end_byte` (0 : aucune).
+    fn paint(&self, from: Node, rope: &Rope, start_byte: usize, end_byte: usize) -> Vec<u8> {
         // Une catégorie par octet de la zone, peinte capture par capture : la plus interne gagne,
         // et pour un même nœud, le premier motif de la requête (convention de Tree-sitter).
         let mut paint = vec![0u8; end_byte - start_byte];
@@ -616,7 +749,7 @@ impl Syntax {
         let mut cursor = QueryCursor::new();
         cursor.set_byte_range(start_byte..end_byte);
         let mut strings: Vec<Node> = Vec::new();
-        let mut captures = cursor.captures(&self.config.highlights, tree.root_node(), RopeText(rope));
+        let mut captures = cursor.captures(&self.config.highlights, from, RopeText(rope));
         while let Some((m, index)) = captures.next() {
             let cap = m.captures()[*index];
             let Some(hl) = self.config.capture_map[cap.index as usize] else {
@@ -641,7 +774,7 @@ impl Syntax {
         // HTML : le CSS des <style>, le JavaScript des <script>, des attributs style et on….
         if self.language == Language::Html {
             let text = |r: Range<usize>| rope.byte_slice(r).to_string();
-            for (r, lang) in crate::inject::html_embedded(tree.root_node(), Some(start_byte..end_byte), &text) {
+            for (r, lang) in crate::inject::html_embedded(from, Some(start_byte..end_byte), &text) {
                 let bytes = text(r.clone());
                 crate::inject::paint_embedded(&mut paint, start_byte, r, lang, bytes.as_bytes());
             }
@@ -657,9 +790,11 @@ impl Syntax {
             let injected = if sql_start().is_match(&text) {
                 Some(Language::Sql)
             } else {
-                // Gabarit JavaScript étiqueté : html`…`.
-                let tag = node
-                    .parent()
+                // Gabarit JavaScript étiqueté : html`…`. (Seulement pour un gabarit : remonter au
+                // parent coûte la profondeur du nœud, des milliers dans un JSON généré.)
+                let tag = Some(node)
+                    .filter(|_| text.starts_with('`'))
+                    .and_then(|n| n.parent())
                     .filter(|p| p.kind() == "call_expression")
                     .and_then(|p| p.child_by_field_name("function"))
                     .filter(|f| f.kind() == "identifier" && f.byte_range().len() <= 8)
@@ -699,40 +834,41 @@ impl Syntax {
                 }
             });
         }
-        // Octets → tranches en caractères, ligne par ligne.
-        for (i, line_idx) in lines.clone().enumerate() {
-            let line = rope.line(line_idx);
-            let base = rope.line_to_byte(line_idx) - start_byte;
-            let spans = &mut out[i];
-            let (mut byte, mut col) = (0usize, 0usize);
-            let mut current: Option<(usize, u8)> = None;
-            for ch in line.chars() {
-                if ch == '\n' || ch == '\r' {
-                    break;
+        paint
+    }
+}
+
+/// Tranches (début, fin en colonnes, catégorie) d'une suite de caractères peinte octet par
+/// octet dans `paint` ; la première colonne est `col0`. S'arrête au saut de ligne.
+fn spans_of(chars: impl Iterator<Item = char>, paint: &[u8], col0: usize) -> Vec<(usize, usize, Highlight)> {
+    let mut spans = Vec::new();
+    let (mut byte, mut col) = (0usize, col0);
+    let mut current: Option<(usize, u8)> = None;
+    for ch in chars {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        let v = paint.get(byte).copied().unwrap_or(0);
+        match current {
+            Some((_, cv)) if cv == v => {}
+            _ => {
+                if let Some((s, cv)) = current
+                    && let Some(hl) = Highlight::from_u8(cv)
+                {
+                    spans.push((s, col, hl));
                 }
-                let v = paint.get(base + byte).copied().unwrap_or(0);
-                match current {
-                    Some((_, cv)) if cv == v => {}
-                    _ => {
-                        if let Some((s, cv)) = current
-                            && let Some(hl) = Highlight::from_u8(cv)
-                        {
-                            spans.push((s, col, hl));
-                        }
-                        current = Some((col, v));
-                    }
-                }
-                byte += ch.len_utf8();
-                col += 1;
-            }
-            if let Some((s, cv)) = current
-                && let Some(hl) = Highlight::from_u8(cv)
-            {
-                spans.push((s, col, hl));
+                current = Some((col, v));
             }
         }
-        out
+        byte += ch.len_utf8();
+        col += 1;
     }
+    if let Some((s, cv)) = current
+        && let Some(hl) = Highlight::from_u8(cv)
+    {
+        spans.push((s, col, hl));
+    }
+    spans
 }
 
 /// Colore une chaîne qui contient un autre langage (`lang`) : ce qui y est encore « chaîne »

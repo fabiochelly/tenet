@@ -37,12 +37,51 @@ pub struct FindFiles {
     edited: Instant,
     /// Résultats triés (copie de ceux du travail, refaite quand il en arrive).
     rows: Vec<Hit>,
+    /// Ce qui se tire des résultats pour l'affichage, refait seulement quand ils changent.
+    lay: Lay,
     seen: (usize, bool),
     selected: usize,
     reveal: bool,
     help: Option<bool>,
     focus: bool,
     files: Files,
+}
+
+/// La liste mise à plat : (en-tête de fichier ?, indice du résultat), le haut de chaque ligne,
+/// la hauteur totale, et les comptes de l'en-tête (fichiers, occurrences).
+#[derive(Default)]
+struct Lay {
+    rows: Vec<(bool, usize)>,
+    tops: Vec<f32>,
+    total: f32,
+    files: usize,
+    matches: usize,
+}
+
+impl Lay {
+    fn new(hits: &[Hit]) -> Self {
+        let mut lay = Lay { rows: Vec::with_capacity(hits.len() + 64), tops: Vec::with_capacity(hits.len() + 64), ..Default::default() };
+        let mut y = 0.0;
+        for (i, h) in hits.iter().enumerate() {
+            if i == 0 || hits[i - 1].path != h.path {
+                lay.rows.push((true, i));
+                lay.tops.push(y);
+                y += FILE_ROW;
+                lay.files += 1;
+            }
+            lay.rows.push((false, i));
+            lay.tops.push(y);
+            y += ROW;
+            lay.matches += h.ranges.len();
+        }
+        lay.total = y;
+        lay
+    }
+
+    /// La ligne du résultat `i`.
+    fn row_of(&self, i: usize) -> usize {
+        self.rows.partition_point(|&(file, k)| k < i || (k == i && file))
+    }
 }
 
 pub enum Outcome {
@@ -72,6 +111,7 @@ impl FindFiles {
             running: None,
             edited: Instant::now() - Duration::from_secs(1),
             rows: Vec::new(),
+            lay: Lay::default(),
             seen: (0, false),
             selected: 0,
             reveal: false,
@@ -79,6 +119,18 @@ impl FindFiles {
             focus: true,
             files: Files::default(),
         }
+    }
+
+    /// Le nombre de résultats montrés.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// La recherche voulue est lancée et finie.
+    #[cfg(test)]
+    pub fn done(&self) -> bool {
+        self.running.as_ref() == Some(&(self.q.clone(), self.replace.clone(), self.scope.clone())) && self.job.as_ref().is_some_and(|j| j.shared.lock().unwrap().done)
     }
 
     pub fn help_open(&self) -> bool {
@@ -100,6 +152,7 @@ impl FindFiles {
             if self.q.text.is_empty() {
                 self.job = None;
                 self.rows.clear();
+                self.lay = Lay::default();
                 self.running = Some(want);
                 return;
             }
@@ -116,11 +169,25 @@ impl FindFiles {
         if let Some(job) = &self.job {
             let s = job.shared.lock().unwrap();
             if (s.items.len(), s.done) != self.seen {
+                // Seuls les résultats arrivés depuis l'image précédente sont copiés (les
+                // recopier tous, 20 000, à chaque arrivée coûtait des ms par image). Finie, la
+                // recherche les a triés d'un coup : il n'y a à reprendre que s'il en manquait.
+                let had = if self.seen.0 == usize::MAX { 0 } else { self.seen.0.min(self.rows.len()) };
                 self.seen = (s.items.len(), s.done);
-                self.rows = s.items.clone();
-                drop(s);
-                self.rows.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+                if had == 0 {
+                    self.rows.clear();
+                }
+                if s.done {
+                    if had != s.items.len() {
+                        self.rows = s.items.clone();
+                    }
+                } else if had <= s.items.len() {
+                    self.rows.extend_from_slice(&s.items[had..]);
+                    drop(s);
+                    self.rows.sort_by(search::hit_order);
+                }
                 self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+                self.lay = Lay::new(&self.rows);
             }
         }
     }
@@ -132,7 +199,9 @@ impl FindFiles {
 
 /// La fenêtre. `root` : racine du projet.
 pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[PathBuf], st: &mut FindFiles) -> Outcome {
+    let mut prof = crate::prof::Frame::new();
     st.update(ctx, root, settings, excluded);
+    crate::prof::mark(&mut prof, "résultats repris");
     let qid = Id::unique("ff-query");
     let rid = Id::unique("ff-replace");
     let mid = Id::unique("ff-mask");
@@ -171,18 +240,7 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
     let screen = ctx.content_rect();
     let width = (screen.width() - 80.0).clamp(560.0, 1040.0);
     let height = (screen.height() - 120.0).clamp(420.0, 760.0);
-    let files_n = {
-        let mut k = 0;
-        let mut last: Option<&Path> = None;
-        for h in &st.rows {
-            if last != Some(h.path.as_path()) {
-                k += 1;
-                last = Some(&h.path);
-            }
-        }
-        k
-    };
-    let matches: usize = st.rows.iter().map(|h| h.ranges.len()).sum();
+    let (files_n, matches) = (st.lay.files, st.lay.matches);
     let (done, error) = st.job.as_ref().map_or((true, None), |j| {
         let s = j.shared.lock().unwrap();
         (s.done, s.error.clone())
@@ -299,12 +357,15 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                 let (list, _) = ui.allocate_exact_size(vec2(w, list_h), Sense::hover());
                 ui.painter().rect(list, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink(4.0)));
+                crate::prof::mark(&mut prof, "en-tête et champs");
                 if let Some(o) = results(&mut child, root, st) {
                     out = o;
                 }
+                crate::prof::mark(&mut prof, "liste");
                 let prev_h = ui.available_height() - 40.0;
                 let (prev, _) = ui.allocate_exact_size(vec2(w, prev_h.max(60.0)), Sense::hover());
                 preview(ui, root, st, prev);
+                crate::prof::mark(&mut prof, "aperçu");
                 // Pied : touches, bouton.
                 ui.horizontal(|ui| {
                     // Les touches utiles, en pastilles.
@@ -331,6 +392,9 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                 });
             });
     });
+    if let Some(p) = prof {
+        p.finish("  fenêtre de recherche");
+    }
     if let Some((replace, at)) = help_at {
         st.help = if st.help.is_some() { None } else { Some(replace) };
         if st.help.is_some() {
@@ -378,22 +442,11 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::FAINT);
         return None;
     }
-    // Lignes à afficher : (en-tête de fichier ?, indice du résultat).
-    let mut rows: Vec<(bool, usize)> = Vec::with_capacity(st.rows.len() + 64);
-    for (i, h) in st.rows.iter().enumerate() {
-        if i == 0 || st.rows[i - 1].path != h.path {
-            rows.push((true, i));
-        }
-        rows.push((false, i));
-    }
-    let heights: Vec<f32> = rows.iter().map(|r| if r.0 { FILE_ROW } else { ROW }).collect();
-    let tops: Vec<f32> = heights.iter().scan(0.0, |acc, h| {
-        let t = *acc;
-        *acc += h;
-        Some(t)
-    }).collect();
-    let total: f32 = heights.iter().sum();
-    let sel_row = rows.iter().position(|r| !r.0 && r.1 == st.selected).unwrap_or(0);
+    let lay = std::mem::take(&mut st.lay);
+    let (rows, tops) = (&lay.rows, &lay.tops);
+    let height = |k: usize| if rows[k].0 { FILE_ROW } else { ROW };
+    let total = lay.total;
+    let sel_row = lay.row_of(st.selected).min(rows.len().saturating_sub(1));
     let mut area = egui::ScrollArea::vertical().id_salt("ff-results").auto_shrink([false, false]);
     if std::mem::take(&mut st.reveal) {
         let view_h = ui.available_height();
@@ -415,7 +468,7 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
                 break;
             }
             let (is_file, i) = rows[k];
-            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + tops[k]), vec2(w, heights[k]));
+            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + tops[k]), vec2(w, height(k)));
             let hit = st.rows[i].clone();
             if is_file {
                 let name = hit.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -449,7 +502,7 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
             let col0 = hit.ranges.first().map_or(0, |r| r.0);
             let fits = (avail / 7.5) as usize;
             let (from, cut) = if col0 > indent + fits * 2 / 3 { (col0.saturating_sub(16), true) } else { (indent, false) };
-            let mut job = code_job(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut);
+            let mut job = code_job(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut, avail);
             job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             let g = ui.painter().layout_job(job);
             ui.painter().with_clip_rect(r).galley(pos2(r.left() + 66.0, r.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
@@ -462,6 +515,7 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(Id::unique("ff-offset"), o.state.clamped_offset().y));
+    st.lay = lay;
     out
 }
 
@@ -470,7 +524,11 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
     ui.painter().rect(rect, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
     let Some(hit) = st.rows.get(st.selected).cloned() else { return };
     let replace = st.replace.is_some();
-    let same: Vec<&Hit> = st.rows.iter().filter(|h| h.path == hit.path).collect();
+    // Les résultats du même fichier se suivent (triés par chemin) : autour de la sélection.
+    let sel = st.selected;
+    let first_same = sel - st.rows[..sel].iter().rev().take_while(|h| h.path == hit.path).count();
+    let last_same = sel + st.rows[sel..].iter().take_while(|h| h.path == hit.path).count();
+    let same: Vec<&Hit> = st.rows[first_same..last_same].iter().collect();
     let Some(file) = st.files.get(ui.ctx(), root, &hit.path, hit.line) else { return };
     let line_h = 19.0;
     let n = ((rect.height() - 34.0) / line_h).floor().max(1.0) as usize;
@@ -494,9 +552,69 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
         let ranges: &[(usize, usize)] = h.map_or(&[], |h| h.ranges.as_slice());
         let repl: &[String] = h.map_or(&[], |h| h.repl.as_slice());
         let mark = if replace { Mark::Replace("") } else { Mark::Find };
-        let mut job = code_job(text, spans, ranges, repl, common, mark, false);
+        let mut job = code_job(text, spans, ranges, repl, common, mark, false, rect.width() - 70.0);
         job.wrap = egui::text::TextWrapping { max_width: rect.width() - 70.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = pt.layout_job(job);
         pt.galley(pos2(rect.left() + 58.0, row.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(path: &str, line: usize, n: usize) -> Hit {
+        Hit { path: PathBuf::from(path), line, col: 0, text: String::new(), ranges: vec![(0, 1); n], repl: Vec::new(), group: None }
+    }
+
+    #[test]
+    fn flat_list_headers_tops_and_counts() {
+        let hits = [hit("a.php", 1, 2), hit("a.php", 5, 1), hit("b.php", 0, 3)];
+        let lay = Lay::new(&hits);
+        assert_eq!(lay.rows, vec![(true, 0), (false, 0), (false, 1), (true, 2), (false, 2)]);
+        assert_eq!(lay.tops, vec![0.0, FILE_ROW, FILE_ROW + ROW, FILE_ROW + 2.0 * ROW, 2.0 * FILE_ROW + 2.0 * ROW]);
+        assert_eq!(lay.total, 2.0 * FILE_ROW + 3.0 * ROW);
+        assert_eq!((lay.files, lay.matches), (2, 6));
+        assert_eq!(lay.row_of(0), 1);
+        assert_eq!(lay.row_of(1), 2);
+        assert_eq!(lay.row_of(2), 4);
+    }
+
+    /// Les résultats arrivent par lots pendant la recherche : la fenêtre n'en copie que les
+    /// nouveaux, et finit avec la même liste triée que la recherche.
+    #[test]
+    fn rows_follow_the_search_incrementally() {
+        let ctx = egui::Context::default();
+        let mut st = FindFiles::new("x".into(), false, None, None);
+        let job = search::job_all(&ctx, |_| Vec::new());
+        // Une recherche « en cours » simulée : des lots versés à la main.
+        while !job.shared.lock().unwrap().done {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let mut s = job.shared.lock().unwrap();
+            s.done = false;
+            s.items = vec![hit("b.php", 3, 1), hit("a.php", 1, 1)];
+        }
+        st.running = Some((st.q.clone(), st.replace.clone(), st.scope.clone()));
+        st.seen = (usize::MAX, false);
+        st.job = Some(job);
+        let root = Path::new("/");
+        st.update(&ctx, root, &Settings::default(), &[]);
+        assert_eq!(st.rows.iter().map(|h| h.path.to_str().unwrap()).collect::<Vec<_>>(), ["a.php", "b.php"]);
+        let job = st.job.as_ref().unwrap();
+        job.shared.lock().unwrap().items.push(hit("a.php", 0, 1));
+        st.update(&ctx, root, &Settings::default(), &[]);
+        assert_eq!(st.rows.iter().map(|h| (h.path.to_str().unwrap(), h.line)).collect::<Vec<_>>(), [("a.php", 0), ("a.php", 1), ("b.php", 3)]);
+        assert_eq!(st.lay.rows.len(), 5);
+        // Finie : triée d'un coup par la recherche.
+        {
+            let mut s = st.job.as_ref().unwrap().shared.lock().unwrap();
+            s.items.sort_by(search::hit_order);
+            s.done = true;
+        }
+        st.update(&ctx, root, &Settings::default(), &[]);
+        assert_eq!(st.rows.len(), 3);
+        assert!(st.done());
     }
 }

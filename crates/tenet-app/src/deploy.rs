@@ -304,6 +304,9 @@ pub enum Op {
     Fetch(PathBuf),
     /// Connexion et chemins distants vérifiés.
     Test,
+    /// Les sous-dossiers d'un dossier distant (vide : le dossier de connexion), pour choisir le
+    /// chemin d'une correspondance.
+    Browse(String),
 }
 
 pub enum Event {
@@ -315,6 +318,8 @@ pub enum Event {
     Tested { id: String, result: Result<String, String> },
     /// Avancement : (déploiement, fait, total).
     Progress { deploy: String, done: usize, total: usize },
+    /// Un dossier distant parcouru : son chemin absolu et ses sous-dossiers (triés), ou l'erreur.
+    Listed { id: String, asked: String, result: Result<(String, Vec<String>), String> },
 }
 
 struct Job {
@@ -507,6 +512,37 @@ async fn run(job: Job, sessions: &mut HashMap<String, Session>, events: &Sender<
             .await;
             let _ = events.send(Event::Tested { id: d.id.clone(), result });
         }
+        Op::Browse(dir) => {
+            let mut result = Err(String::new());
+            // La session gardée d'abord (navigation rapide), une neuve si elle est tombée.
+            for fresh in [false, true] {
+                result = async {
+                    let s = session(sessions, &d, fresh).await?;
+                    let asked = if dir.trim().is_empty() { ".".to_string() } else { dir.clone() };
+                    let abs = s.sftp.canonicalize(asked.clone()).await.map_err(|e| format!("{asked} : {e}"))?.to_string();
+                    let entries = s.sftp.read_dir(abs.clone()).await.map_err(|e| format!("{abs} : {e}"))?;
+                    let mut dirs: Vec<String> = Vec::new();
+                    for e in entries {
+                        let name = e.file_name().to_string();
+                        if name == "." || name == ".." {
+                            continue;
+                        }
+                        // Un lien vers un dossier compte comme un dossier.
+                        let is_dir = e.file_type().is_dir() || (e.file_type().is_symlink() && s.sftp.metadata(format!("{}/{name}", abs.trim_end_matches('/'))).await.is_ok_and(|m| m.is_dir()));
+                        if is_dir {
+                            dirs.push(name);
+                        }
+                    }
+                    dirs.sort_by_key(|n| (n.starts_with('.'), n.to_lowercase()));
+                    Ok::<_, String>((abs, dirs))
+                }
+                .await;
+                if result.is_ok() {
+                    break;
+                }
+            }
+            let _ = events.send(Event::Listed { id: d.id.clone(), asked: dir, result });
+        }
         Op::Fetch(path) => {
             let remote = d.remote_of(&path).unwrap_or_default();
             let mut text = Err(crate::i18n::t("hors des correspondances du déploiement").to_string());
@@ -694,6 +730,28 @@ mod tests {
         w.start(&d, Op::Test);
         match wait(&mut w) {
             Event::Tested { result, .. } => assert!(result.is_err(), "le dossier distant n'existe pas encore"),
+            _ => panic!(),
+        }
+        // Parcours : le dossier de connexion, puis le dossier distant de test et son parent.
+        w.start(&d, Op::Browse(String::new()));
+        match wait(&mut w) {
+            Event::Listed { result, .. } => assert!(result.unwrap().0.starts_with('/')),
+            _ => panic!(),
+        }
+        std::fs::create_dir_all(format!("{remote}/un-dossier")).unwrap();
+        w.start(&d, Op::Browse(remote.clone()));
+        match wait(&mut w) {
+            Event::Listed { asked, result, .. } => {
+                assert_eq!(asked, remote);
+                let (dir, dirs) = result.unwrap();
+                assert_eq!(dir, remote);
+                assert!(dirs.contains(&"un-dossier".to_string()), "{dirs:?}");
+            }
+            _ => panic!(),
+        }
+        w.start(&d, Op::Browse(format!("{remote}/absent")));
+        match wait(&mut w) {
+            Event::Listed { result, .. } => assert!(result.is_err()),
             _ => panic!(),
         }
         w.start(&d, Op::Upload(vec![local.clone()]));

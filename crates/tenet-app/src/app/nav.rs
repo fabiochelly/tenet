@@ -19,10 +19,21 @@ pub(super) struct TabNav {
     pub us: u64,
     /// Nombres d'usages précis du fichier : (index du projet, fichier, (classe, nom) → nombre).
     pub counts: (usize, Option<PathBuf>, Arc<HashMap<(Option<String>, String), u32>>),
-    /// Le calcul en cours : (index du projet, résultat).
-    pub counts_job: Option<(usize, Arc<Mutex<Option<HashMap<(Option<String>, String), u32>>>>)>,
+    /// Le calcul en cours : (index du projet, résultat, arrêt). Remplacé (nouvel index) ou
+    /// lâché (onglet fermé), il s'arrête : des calculs abandonnés ne tournent plus pour rien.
+    pub counts_job: Option<(usize, Arc<Mutex<Option<HashMap<(Option<String>, String), u32>>>>, StopOnDrop)>,
     /// Les mêmes par ligne, pour la version du document : (version, index, ligne → nombre).
     pub chips: (u64, usize, Arc<HashMap<usize, u32>>),
+}
+
+/// Un drapeau d'arrêt levé quand on le lâche.
+#[derive(Default)]
+pub(super) struct StopOnDrop(pub Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Une cible de navigation (méthode, classe), dans la liste de choix.
@@ -82,6 +93,11 @@ impl App {
         let root = self.root.clone();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
         if t.nav.inherit.0 == t.doc.version() && t.nav.inherit.1 == ptr {
+            return;
+        }
+        // Gros fichier : sa structure arrive d'un autre fil ; les marques attendent.
+        t.doc.outline();
+        if t.doc.outline_pending() {
             return;
         }
         let started = Instant::now();
@@ -450,20 +466,24 @@ impl App {
         }
         let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
         // Résultat arrivé ?
-        let arrived = t.nav.counts_job.as_ref().and_then(|(p, slot)| slot.lock().unwrap().take().map(|done| (*p, done)));
+        let arrived = t.nav.counts_job.as_ref().and_then(|(p, slot, _)| slot.lock().unwrap().take().map(|done| (*p, done)));
         if let Some((p, done)) = arrived {
             t.nav.counts = (p, rel.clone(), Arc::new(done));
             t.nav.counts_job = None;
         }
         let fresh = t.nav.counts.0 == ptr && t.nav.counts.1 == rel;
-        let running = t.nav.counts_job.as_ref().is_some_and(|(p, _)| *p == ptr);
-        if !fresh && !running && rel.is_some() {
+        // Gros fichier : sa structure arrive d'un autre fil ; les compteurs l'attendent.
+        t.doc.outline();
+        let pending = t.doc.outline_pending();
+        let running = t.nav.counts_job.as_ref().is_some_and(|(p, _, _)| *p == ptr);
+        if !fresh && !running && rel.is_some() && !pending {
             // Les cibles (héritage, filtres des receveurs : quelques ms pour un gros fichier)
             // se préparent sur le fil du calcul.
             let items = outline_items(t.doc.outline());
             let free: Vec<String> = t.doc.outline().iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0).map(|i| i.name.clone()).collect();
             let slot: Arc<Mutex<Option<HashMap<(Option<String>, String), u32>>>> = Default::default();
-            let (out, ctx2, index2, rel2) = (slot.clone(), ctx.clone(), index.clone(), rel.clone());
+            let stop = StopOnDrop::default();
+            let (out, ctx2, index2, rel2, cancel) = (slot.clone(), ctx.clone(), index.clone(), rel.clone(), stop.0.clone());
             std::thread::Builder::new()
                 .name("tenet-usages".into())
                 .spawn(move || {
@@ -488,7 +508,10 @@ impl App {
                         decls.push(crate::usagesearch::Counted { key: (None, name.clone()), target: crate::usagesearch::Target { want: Want::Function { name }, family, filter: None } });
                     }
                     let n = decls.len();
-                    let counts = crate::usagesearch::count(index2, cache, root, decls, &std::sync::atomic::AtomicBool::new(false));
+                    let counts = crate::usagesearch::count(index2, cache, root, decls, &cancel);
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     if std::env::var_os("TENET_NAV_DEBUG").is_some() {
                         eprintln!("compteurs d'usages : {} déclarations en {} ms", n, started.elapsed().as_millis());
                     }
@@ -496,11 +519,11 @@ impl App {
                     ctx2.request_repaint();
                 })
                 .ok();
-            t.nav.counts_job = Some((ptr, slot));
+            t.nav.counts_job = Some((ptr, slot, stop));
         }
         // Par ligne, pour la version affichée.
         let counts_ptr = Arc::as_ptr(&t.nav.counts.2) as usize;
-        if t.nav.counts.0 == ptr && (t.nav.chips.0 != t.doc.version() || t.nav.chips.1 != counts_ptr) {
+        if !pending && t.nav.counts.0 == ptr && (t.nav.chips.0 != t.doc.version() || t.nav.chips.1 != counts_ptr) {
             let mut by_line = HashMap::new();
             for (_, name, line, container) in outline_items(t.doc.outline()) {
                 if let Some(&n) = t.nav.counts.2.get(&(container, name)) {

@@ -115,6 +115,11 @@ pub struct Terminal {
     size: (usize, usize),
     cell: (f32, f32),
     selecting: bool,
+    /// Le dernier dessin (zone, formes) et le nombre d'images de suite où il a été repris : quand
+    /// le lecteur tient le terminal (il analyse jusqu'à 1 Mo d'un coup pendant un flot), l'image
+    /// reprend le dessin précédent au lieu d'attendre.
+    last: Option<(Rect, Vec<egui::epaint::ClippedShape>)>,
+    replayed: u32,
 }
 
 impl Terminal {
@@ -143,7 +148,7 @@ impl Terminal {
         let sender = event_loop.channel();
         *sender_slot.lock().unwrap() = Some(sender.clone());
         event_loop.spawn();
-        let t = Self { id, name: name.to_string(), term, sender, shared, size: (cols, lines), cell: (8.0, 16.0), selecting: false };
+        let t = Self { id, name: name.to_string(), term, sender, shared, size: (cols, lines), cell: (8.0, 16.0), selecting: false, last: None, replayed: 0 };
         if let Some(c) = command {
             t.write(format!("{c}\r").into_bytes());
         }
@@ -177,6 +182,27 @@ impl Terminal {
         self.write(s.into_bytes());
     }
 
+    /// Le texte visible (banc d'essai).
+    #[cfg(test)]
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let mut s = String::new();
+        let mut line = None;
+        for c in term.renderable_content().display_iter {
+            if line.is_some_and(|l| l != c.point.line) {
+                s.push('\n');
+            }
+            line = Some(c.point.line);
+            s.push(c.c);
+        }
+        s
+    }
+
+    #[cfg(test)]
+    pub fn scroll_to_bottom(&mut self) {
+        self.to_bottom();
+    }
+
     fn to_bottom(&mut self) {
         self.term.lock().scroll_display(Scroll::Bottom);
     }
@@ -203,9 +229,19 @@ impl Terminal {
         let pad = 6.0;
         let cols = (((rect.width() - 2.0 * pad) / cw).floor() as usize).max(10);
         let lines = (((rect.height() - 2.0 * pad) / ch).floor() as usize).max(3);
-        if (cols, lines) != self.size {
+        // Le terminal occupé (voir `last`) : redimensionné à une image suivante.
+        let handle = self.term.clone();
+        let resize = if (cols, lines) == self.size {
+            None
+        } else if self.replayed < 8 {
+            handle.try_lock_unfair()
+        } else {
+            Some(handle.lock())
+        };
+        if let Some(mut term) = resize {
             self.size = (cols, lines);
-            self.term.lock().resize(TermSize::new(cols, lines));
+            term.resize(TermSize::new(cols, lines));
+            drop(term);
             let _ = self.sender.send(Msg::Resize(WindowSize { num_lines: lines as u16, num_cols: cols as u16, cell_width: cw as u16, cell_height: ch as u16 }));
         }
         let origin = pos2(rect.min.x + pad, rect.min.y + pad);
@@ -293,8 +329,37 @@ impl Terminal {
 
         // ---- dessin
         let painter = ui.painter_at(rect);
+        let layer = painter.layer_id();
+        let start = ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+        let mut term = match self.term.try_lock_unfair() {
+            Some(t) => t,
+            // Occupé : le dessin précédent s'il est au même endroit, sinon le fond seul (au plus
+            // quelques images de suite, pour que l'écran suive quand même un flot continu).
+            None if self.replayed < 8 => {
+                self.replayed += 1;
+                painter.rect_filled(rect, 0.0, theme::BG);
+                if let Some((r, shapes)) = &self.last
+                    && *r == rect
+                {
+                    ui.ctx().graphics_mut(|g| {
+                        let list = g.entry(layer);
+                        for c in shapes {
+                            list.add(c.clip_rect, c.shape.clone());
+                        }
+                    });
+                }
+                ui.ctx().request_repaint();
+                return focused;
+            }
+            None => self.term.lock(),
+        };
+        self.replayed = 0;
         painter.rect_filled(rect, 0.0, theme::BG);
-        let term = self.term.lock();
+        // alacritty_terminal 0.25 laisse parfois le défilement au-delà de l'historique
+        // (redimensionnement, sortie de l'écran alternatif, région de défilement) : parcourir la
+        // grille paniquerait (« positive < self.len »). Remis dans les bornes avant chaque dessin.
+        term.scroll_display(Scroll::Delta(0));
+        sanitize_cursor(&mut term);
         let content = term.renderable_content();
         let offset = content.display_offset as i32;
         let colors = content.colors;
@@ -443,6 +508,10 @@ impl Terminal {
             let top = rect.max.y - h - (offset as f32 / total) * rect.height();
             painter.rect_filled(Rect::from_min_size(pos2(rect.max.x - 5.0, top.max(rect.min.y)), vec2(3.0, h)), 2.0, theme::BORDER_STRONG);
         }
+        drop(term);
+        // Gardé pour les images où le terminal est occupé (voir `last`).
+        let shapes = ui.ctx().graphics(|g| g.get(layer).map(|l| l.all_entries().skip(start).cloned().collect()).unwrap_or_default());
+        self.last = Some((rect, shapes));
         focused
     }
 
@@ -570,6 +639,16 @@ fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// alacritty_terminal 0.25 peut laisser, après un redimensionnement, la moitié droite d'un
+/// caractère large en colonne 0, sous le curseur : le rendu recule alors le curseur d'une colonne,
+/// sous zéro. Cette moitié orpheline ne vaut rien : sa marque est retirée.
+fn sanitize_cursor<T>(term: &mut Term<T>) {
+    let point = term.grid().cursor.point;
+    if point.column.0 == 0 && term.grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        term.grid_mut()[point].flags.remove(Flags::WIDE_CHAR_SPACER);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,4 +699,73 @@ fn utf8_locale() -> Option<String> {
         t.lines().find_map(|l| l.trim().strip_prefix("LANG=").map(|v| v.trim_matches('"').to_string()))
     });
     Some(system.filter(|v| is_utf8(v)).unwrap_or_else(|| "C.UTF-8".into()))
+}
+
+#[cfg(test)]
+mod resize_stress {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::test::TermSize;
+    use alacritty_terminal::term::{Config, Term};
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    /// Redimensionner pendant qu'un programme plein écran (Claude Code) écrit : caractères
+    /// larges, symboles, couleurs, effacements, sauts de curseur, défilement. Sans les deux
+    /// garde-fous du dessin, alacritty_terminal 0.25.1 panique ici en moins de 3 000 tours (Tenet
+    /// a planté ainsi en redimensionnant le terminal où tournait Claude Code). Les opérations
+    /// qui précèdent un échec sont affichées.
+    #[test]
+    fn resizing_while_a_tui_writes_never_panics() {
+        let mut term = Term::new(Config::default(), &TermSize::new(120, 40), VoidListener);
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let pieces: &[&str] = &[
+            "⏵⏵ auto mode on", "✻ Thinking…", "日本語のテキスト", "🙂🚀", "│ ", "╭──────╮", "\x1b[38;5;208m", "\x1b[1;7m", "\x1b[0m",
+            "\r\n", "\x1b[2K", "\x1b[J", "\x1b[3A", "\x1b[10C", "\x1b[H", "\x1b[999;999H", "\x1b[?25l", "\x1b[?25h", "\x1b7", "\x1b8",
+            "\x1b[5;20r", "\x1b[r", "\x1b[2S", "\x1b[3L", "\x1b[2M", "\x1b[4P", "\x1b[3@", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?2004h",
+            "abcdefghijklmnopqrstuvwxyz0123456789", "\t", "\x1b[?7l", "\x1b[?7h", "\x1b[6n", "\x1b[s", "\x1b[u", "\x1bM", "\x1bD",
+        ];
+        let mut log: Vec<String> = Vec::new();
+        for round in 0..std::env::var("STRESS_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(8000) {
+            for _ in 0..rnd(20) {
+                let p = pieces[rnd(pieces.len() as u64) as usize];
+                log.push(format!("{p:?}"));
+                parser.advance(&mut term, p.as_bytes());
+            }
+            if round % 3 == 0 {
+                let cols = 2 + rnd(220) as usize;
+                let lines = 1 + rnd(80) as usize;
+                log.push(format!("RESIZE {cols}x{lines} (offset {})", term.grid().display_offset()));
+                term.resize(TermSize::new(cols, lines));
+            }
+            if round % 50 == 0 {
+                let d = rnd(40) as i32 - 20;
+                log.push(format!("SCROLL {d}"));
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(d));
+            }
+            // Le dessin parcourt la grille visible.
+            use alacritty_terminal::grid::Dimensions;
+            let info = format!("grid {}x{} history {} offset {} alt {}", term.columns(), term.screen_lines(), term.grid().history_size(), term.grid().display_offset(), term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN));
+            // Comme le dessin du terminal : le défilement remis dans les bornes.
+            if std::env::var_os("STRESS_RAW").is_none() {
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(0));
+                super::sanitize_cursor(&mut term);
+            }
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let content = term.renderable_content();
+                for cell in content.display_iter {
+                    let _ = cell.c;
+                }
+            }));
+            if ok.is_err() {
+                let n = log.len();
+                panic!("round {round}, {info}\n{}", log[n.saturating_sub(25)..].join("\n"));
+            }
+        }
+    }
 }

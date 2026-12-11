@@ -2,6 +2,8 @@
 //! (Tree-sitter incrémental). Aucune dépendance graphique : tout se teste et se mesure sans fenêtre.
 
 pub mod arraykeys;
+#[cfg(test)]
+mod deep_torture;
 pub mod diff;
 pub mod dirscan;
 pub mod docs;

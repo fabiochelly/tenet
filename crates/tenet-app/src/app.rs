@@ -36,6 +36,8 @@ mod todo;
 mod aifix;
 mod aidoc;
 mod keymapbar;
+#[cfg(test)]
+mod bench;
 
 struct EditorTab {
     doc: Document,
@@ -49,6 +51,8 @@ struct EditorTab {
     sigs: (u64, std::sync::Arc<Vec<tenet_core::signature::Signature>>),
     /// Heure du dernier calcul de `sigs` (les indications le limitent pendant la frappe).
     sigs_at: Instant,
+    /// Gros fichier : les signatures en cours de calcul sur un autre fil, pour cette version.
+    sigs_job: Option<(u64, SigsSlot)>,
     /// (version, curseur) de la dernière recherche d'appel.
     param_key: (u64, usize),
     /// IA : dernière version vue, demande programmée (échéance, version, curseur), demande
@@ -68,6 +72,8 @@ struct EditorTab {
     /// modifiés de la version indiquée, avec le moment du dernier calcul.
     git_base: Option<GitBase>,
     git_changes: (u64, Vec<tenet_core::diff::LineChange>, Option<Instant>),
+    /// Ces blocs pour un gros fichier, calculés sur un autre fil : (version, résultat).
+    git_job: Option<(u64, Arc<Mutex<Option<Vec<tenet_core::diff::LineChange>>>>)>,
     /// Date et taille du fichier sur le disque à la dernière vérification (rechargement).
     disk: Option<(std::time::SystemTime, u64)>,
     /// Navigation : marques d'héritage de la gouttière, compteurs d'usages.
@@ -92,6 +98,20 @@ fn git_base(ctx: &egui::Context, path: &Path) -> GitBase {
         ctx.request_repaint();
     });
     slot
+}
+
+/// Les blocs de `rope` modifiés par rapport à `base` (le fichier dans HEAD), pour la gouttière.
+fn git_line_changes(base: &[String], rope: &tenet_core::Rope) -> Vec<tenet_core::diff::LineChange> {
+    // Les lignes empruntées au texte (une copie seulement pour celles à cheval sur deux
+    // morceaux de la corde).
+    let lines: Vec<std::borrow::Cow<str>> = rope
+        .lines()
+        .map(|l| match l.as_str() {
+            Some(s) => std::borrow::Cow::Borrowed(s.trim_end_matches('\n')),
+            None => std::borrow::Cow::Owned(l.to_string().trim_end_matches('\n').to_string()),
+        })
+        .collect();
+    tenet_core::diff::line_changes(base, &lines)
 }
 
 /// Lit et analyse des fichiers en parallèle (une analyse complète par fichier : des dizaines
@@ -200,7 +220,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
     }
 }
 
@@ -258,6 +278,89 @@ struct GitStatus {
     /// Commits à pousser et à tirer par rapport à la branche amont.
     ahead: usize,
     behind: usize,
+    /// Numéro de la lecture (une par `git status`) : ce qui en est tiré se garde tant qu'il ne
+    /// change pas.
+    read: u64,
+    /// Les couleurs de l'explorateur (`git_marks_of`).
+    marks: Arc<HashMap<PathBuf, Color32>>,
+    /// Conflits, modifiés, non suivis, rangés en arbres (`change_groups`).
+    groups: Arc<ChangeGroups>,
+}
+
+/// Conflits, modifiés, non suivis : la liste et son arbre.
+type ChangeGroups = [(Vec<(String, PathBuf)>, ChangeTree); 3];
+
+/// Les fichiers modifiés classés et rangés pour la vue des modifications (sur le fil de `git
+/// status` : des milliers de fichiers coûtaient des ms à chaque relecture).
+fn change_groups(files: &[(String, PathBuf)]) -> ChangeGroups {
+    let (conflicted, rest): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|(c, _)| is_conflict(c));
+    let (tracked, untracked): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(c, _)| c.trim() != "??");
+    let group = |files: Vec<(String, PathBuf)>| {
+        let tree = ChangeTree::build(&files);
+        (files, tree)
+    };
+    [group(conflicted), group(tracked), group(untracked)]
+}
+
+/// La plus longue ligne (en octets) des 4 premiers Mo, pour le journal des lenteurs : écrit
+/// à chaque image lente, il ne doit pas la ralentir encore (200 000 `rope.line` y ajoutaient
+/// 50 ms sur un gros fichier).
+fn longest_line(rope: &tenet_core::Rope) -> usize {
+    let (mut longest, mut cur, mut seen) = (0, 0, 0);
+    for chunk in rope.chunks() {
+        for part in chunk.as_bytes().split_inclusive(|&b| b == b'\n') {
+            cur += part.len();
+            if part.ends_with(b"\n") {
+                longest = longest.max(cur - 1);
+                cur = 0;
+            }
+        }
+        seen += chunk.len();
+        if seen > 4 << 20 {
+            break;
+        }
+    }
+    longest.max(cur)
+}
+
+/// Les couleurs de l'explorateur pour ces fichiers modifiés : le fichier, et ses dossiers
+/// parents jusqu'au projet `root` (exclu) en « modifié ».
+fn git_marks_of(top: &Path, files: &[(String, PathBuf)], root: &Path) -> HashMap<PathBuf, Color32> {
+    let mut marks = HashMap::new();
+    for (code, rel) in files {
+        let c = code.trim();
+        let color = if c == "??" {
+            theme::GIT_UNTRACKED
+        } else if c.contains('U') {
+            theme::DANGER
+        } else if c.contains('A') {
+            theme::GIT_ADDED
+        } else if c.contains('D') {
+            continue;
+        } else {
+            theme::GIT_MODIFIED
+        };
+        let abs = top.join(rel);
+        // Les dossiers parents (jusqu'au projet) : modifiés. Un fichier non suivi ne colore
+        // que lui-même (sinon des dossiers restaient bleus après avoir tout validé).
+        let mut dir = if c == "??" { None } else { abs.parent() };
+        while let Some(d) = dir {
+            if !d.starts_with(root) || marks.contains_key(d) {
+                break;
+            }
+            marks.insert(d.to_path_buf(), theme::GIT_MODIFIED);
+            dir = d.parent();
+        }
+        marks.insert(abs, color);
+    }
+    marks.remove(root);
+    marks
+}
+
+/// L'état git affiché par la vue des modifications, copié une fois par lecture (pas à chaque
+/// image).
+struct ChangesModel {
+    status: GitStatus,
 }
 
 type GitSlot = Arc<Mutex<Option<GitStatus>>>;
@@ -297,7 +400,7 @@ fn git_status_from(wake: Wake, root: &Path, known: Option<GitStatus>) -> GitSlot
                 match out {
                     Ok(o) if o.status.success() => {
                         let st = crate::git::parse_status_v2(&String::from_utf8_lossy(&o.stdout));
-                        GitStatus { top, head: st.head, files: st.files, error: None, ahead: st.ahead, behind: st.behind }
+                        GitStatus { top, head: st.head, files: st.files, error: None, ahead: st.ahead, behind: st.behind, read: 0, marks: Default::default(), groups: Default::default() }
                     }
                     Ok(o) => GitStatus { top, error: Some(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or(t("git a échoué")).to_string()), ..Default::default() },
                     Err(e) => GitStatus { top, error: Some(tr!("git introuvable : {}", e)), ..Default::default() },
@@ -305,6 +408,10 @@ fn git_status_from(wake: Wake, root: &Path, known: Option<GitStatus>) -> GitSlot
             }
         };
         crate::prof::startup("git status : reçu");
+        static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let marks = Arc::new(git_marks_of(&status.top, &status.files, &root));
+        let groups = Arc::new(change_groups(&status.files));
+        let status = GitStatus { read: GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed), marks, groups, ..status };
         *s.lock().unwrap() = Some(status);
         let ctx = wake.lock().unwrap().clone();
         if let Some(ctx) = ctx {
@@ -357,6 +464,12 @@ impl ChangeTree {
                 node = s;
             }
             let closed = app.changes_collapsed.contains(&path);
+            if skip_row(ui) {
+                if !closed {
+                    node.show(app, ctx, ui, top, path, depth + 1, active, ev);
+                }
+                continue;
+            }
             let files = node.all();
             let all_untracked = files.iter().all(|(c, _)| c.trim() == "??");
             let state = check_state(app, &files);
@@ -381,6 +494,9 @@ impl ChangeTree {
             }
         }
         for (code, rel) in &self.files {
+            if skip_row(ui) {
+                continue;
+            }
             let path = top.join(rel);
             let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (label, color) = git_code(code);
@@ -419,6 +535,17 @@ impl ChangeTree {
             });
         }
     }
+}
+
+/// La prochaine rangée (`App::side_row`) est hors de la vue : sa place seulement, rien de
+/// calculé ni dessiné. Des milliers de fichiers modifiés ne coûtent ainsi presque rien.
+fn skip_row(ui: &mut Ui) -> bool {
+    const H: f32 = 26.0;
+    if ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), H))) {
+        return false;
+    }
+    ui.add_space(H + ui.spacing().item_spacing.y);
+    true
 }
 
 /// Une action du sous-menu « Git » de l'explorateur.
@@ -578,7 +705,8 @@ enum Overlay {
         query: String,
         job: Job<String>,
         selected: usize,
-        cache: (String, usize, Vec<String>),
+        /// Requête, fichiers déjà notés, et les 200 meilleurs (note, chemin).
+        cache: (String, usize, Vec<(i64, String)>),
         /// Choisir le fichier à comparer avec le fichier actif, au lieu de l'ouvrir.
         compare: bool,
     },
@@ -725,20 +853,118 @@ impl FindBar {
     }
 }
 
+/// Un onglet à comparer avec son fichier (fil de `sync_disk`).
+struct DiskTab {
+    path: PathBuf,
+    version: u64,
+    known: Option<(std::time::SystemTime, u64)>,
+    dirty: bool,
+    rope: tenet_core::Rope,
+    language: Language,
+}
+
+/// Un fichier ouvert dont la date ou la taille a changé, et ce qu'il faut en faire.
+struct DiskFound {
+    path: PathBuf,
+    version: u64,
+    stamp: (std::time::SystemTime, u64),
+    change: DiskChange,
+}
+
+enum DiskChange {
+    /// Retenir la date seulement (première vue, illisible, trop gros, même texte).
+    Stamp,
+    /// Modifié ici, mais le disque a le même texte : enregistré.
+    Saved,
+    /// Modifié ici et sur le disque : on garde le nôtre (et on le dit).
+    Conflict,
+    /// Le changement à appliquer, et le nouveau texte (historique local).
+    Reload((std::ops::Range<usize>, String), String),
+    /// Un changement énorme (fichier réécrit, remplacé par du binaire…) : le document entier,
+    /// relu et analysé sur le fil, prend la place de l'ancien.
+    Replace(Box<Document>, String),
+}
+
+/// Au-delà (caractères ôtés ou insérés), un fichier changé sur le disque est relu en entier
+/// sur le fil plutôt que modifié et réanalysé sur place.
+const RELOAD_IN_PLACE: usize = 256 << 10;
+
+/// Sur le fil : la date et la taille du fichier, et s'il a changé, ce qui change.
+fn check_disk(t: DiskTab) -> Option<DiskFound> {
+    let meta = std::fs::metadata(&t.path).ok().filter(|m| m.is_file())?;
+    let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+    let found = |change| Some(DiskFound { path: t.path.clone(), version: t.version, stamp, change });
+    match t.known {
+        None => return found(DiskChange::Stamp),
+        Some(s) if s == stamp => return None,
+        _ => {}
+    }
+    if meta.len() > 32 << 20 {
+        return found(DiskChange::Stamp);
+    }
+    let Ok(bytes) = std::fs::read(&t.path) else { return found(DiskChange::Stamp) };
+    let text = String::from_utf8_lossy(&bytes);
+    if t.dirty {
+        return found(if t.rope == text.as_ref() { DiskChange::Saved } else { DiskChange::Conflict });
+    }
+    match tenet_core::document::reload_edit(&t.rope, &text) {
+        Some(edit) if edit.0.len() > RELOAD_IN_PLACE || edit.1.len() > RELOAD_IN_PLACE => {
+            let doc = Document::new(&text, t.language);
+            found(DiskChange::Replace(Box::new(doc), text.into_owned()))
+        }
+        Some(edit) => found(DiskChange::Reload(edit, text.into_owned())),
+        None => found(DiskChange::Saved),
+    }
+}
+
 #[derive(Default)]
 struct Tree {
     expanded: HashSet<PathBuf>,
-    children: HashMap<PathBuf, Vec<(PathBuf, bool)>>,
+    /// Partagés : l'explorateur les parcourt à chaque image sans les copier.
+    children: HashMap<PathBuf, Arc<Vec<(PathBuf, bool)>>>,
+    /// Dossiers que l'explorateur peut encore lire pendant cette image : « Relire les
+    /// dossiers » avec des dizaines de dossiers dépliés se fait sur quelques images.
+    reads_left: usize,
 }
 
 impl Tree {
-    fn children(&mut self, dir: &Path) -> &[(PathBuf, bool)] {
-        self.children.entry(dir.to_path_buf()).or_insert_with(|| {
-            let mut list: Vec<(PathBuf, bool)> = std::fs::read_dir(dir).map(|rd| rd.filter_map(Result::ok).map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect()).unwrap_or_default();
-            list.retain(|(p, _)| p.file_name().is_some_and(|n| n != ".git"));
-            list.sort_by_key(|(p, dir)| (!*dir, p.file_name().map(|n| n.to_string_lossy().to_lowercase())));
-            list
-        })
+    /// Les entrées de `dir`, lues si le budget de l'image le permet ; sinon None (à l'image
+    /// suivante).
+    fn children_soon(&mut self, dir: &Path) -> Option<Arc<Vec<(PathBuf, bool)>>> {
+        if let Some(c) = self.children.get(dir) {
+            return Some(c.clone());
+        }
+        if self.reads_left == 0 {
+            return None;
+        }
+        self.reads_left -= 1;
+        Some(self.children(dir))
+    }
+
+    fn children(&mut self, dir: &Path) -> Arc<Vec<(PathBuf, bool)>> {
+        self.children
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                let mut list: Vec<(PathBuf, bool)> = std::fs::read_dir(dir).map(|rd| rd.filter_map(Result::ok).map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect()).unwrap_or_default();
+                list.retain(|(p, _)| p.file_name().is_some_and(|n| n != ".git"));
+                list.sort_by_cached_key(|(p, dir)| (!*dir, p.file_name().map(|n| n.to_string_lossy().to_lowercase())));
+                Arc::new(list)
+            })
+            .clone()
+    }
+
+    /// Les lignes de l'arbre sous `dir`, dans l'ordre de l'affichage (dossiers dépliés
+    /// compris) : pour la sélection d'une plage (Maj-clic).
+    fn flat(&mut self, dir: &Path, hidden: &[PathBuf], out: &mut Vec<PathBuf>) {
+        for (path, is_dir) in self.children(dir).iter() {
+            if hidden.contains(path) {
+                continue;
+            }
+            out.push(path.clone());
+            if *is_dir && self.expanded.contains(path) {
+                self.flat(path, hidden, out);
+            }
+        }
     }
 }
 
@@ -822,11 +1048,9 @@ pub struct App {
     deploy_last: Option<(String, bool)>,
     /// Demandé depuis le menu de l'explorateur.
     deploy_request: Option<(DeployOp, PathBuf)>,
-    /// Explorateur : éléments sélectionnés (Ctrl-clic, Maj-clic), point de départ d'une plage,
-    /// ordre des lignes affichées (pour Maj-clic).
+    /// Explorateur : éléments sélectionnés (Ctrl-clic, Maj-clic), point de départ d'une plage.
     tree_sel: Vec<PathBuf>,
     tree_anchor: Option<PathBuf>,
-    tree_order: Vec<PathBuf>,
     tree_pending_range: Option<PathBuf>,
     /// La dernière recherche dans les fichiers (options et filtre reviennent).
     last_find: Option<crate::search::Query>,
@@ -884,7 +1108,7 @@ pub struct App {
     /// Dernier `git status` lancé, HEAD vu, et états par chemin absolu (explorateur).
     git_checked: Instant,
     git_head: String,
-    git_marks: (usize, HashMap<PathBuf, Color32>),
+    git_marks: (u64, Arc<HashMap<PathBuf, Color32>>),
     /// Bloc git à ouvrir à l'image suivante (navigation ↑ ↓ dans sa fenêtre).
     git_pending: Option<usize>,
     /// Vue « Modifications » : dossiers et groupes repliés.
@@ -912,6 +1136,10 @@ pub struct App {
     focus_commit: bool,
     /// Dernière vérification des fichiers ouverts sur le disque.
     disk_checked: Instant,
+    /// La vue des modifications de la dernière lecture git.
+    changes_model: Option<Arc<ChangesModel>>,
+    /// La relecture des fichiers ouverts en cours (sur un fil).
+    disk_job: Option<std::sync::mpsc::Receiver<Vec<DiskFound>>>,
     /// Branche git du projet, et quand elle a été lue.
     git: (Option<Instant>, Option<String>),
     started: bool,
@@ -926,6 +1154,8 @@ pub struct App {
     /// onglets montrent le texte sans couleurs.
     early_docs: Option<EarlyDocs>,
     awaiting: HashSet<PathBuf>,
+    /// Gros fichiers ouverts sans analyse : l'analyse, faite sur un autre fil, les rejoindra.
+    parsing: Vec<(PathBuf, ParseSlot)>,
     /// Chronologie du démarrage : la première image où l'onglet actif est coloré est notée.
     colored_logged: bool,
     ime_composing: bool,
@@ -995,7 +1225,6 @@ impl App {
             deploy_request: None,
             tree_sel: Vec::new(),
             tree_anchor: None,
-            tree_order: Vec::new(),
             tree_pending_range: None,
             last_find: None,
             lsp: Default::default(),
@@ -1025,7 +1254,7 @@ impl App {
             git_status: Arc::new(Mutex::new(None)),
             git_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             git_head: String::new(),
-            git_marks: (usize::MAX, HashMap::new()),
+            git_marks: (u64::MAX, Default::default()),
             git_pending: None,
             changes_collapsed: HashSet::new(),
             test_ignored: false,
@@ -1046,6 +1275,8 @@ impl App {
             commit_included: HashSet::new(),
             focus_commit: false,
             disk_checked: Instant::now(),
+            disk_job: None,
+            changes_model: None,
             git: (None, None),
             started: false,
             frame_nr: 0,
@@ -1054,6 +1285,7 @@ impl App {
             preloaded: HashMap::new(),
             early_docs: None,
             awaiting: HashSet::new(),
+            parsing: Vec::new(),
             colored_logged: false,
             ime_composing: false,
             modifiers: Modifiers::NONE,
@@ -1129,7 +1361,7 @@ impl App {
                 self.tabs.insert(at, Tab::Sheet(Box::new(crate::sheet::Sheet::open(path.clone(), text, ctx))));
                 at
             }
-            None => match self.preloaded.remove(&path).map_or_else(|| crate::prof::time("Document::open", || Document::open(&path)), Ok) {
+            None => match self.preloaded.remove(&path).map_or_else(|| crate::prof::time("Document::open", || self.open_document(ctx, &path)), Ok) {
                 Ok(doc) => {
                     let text = doc.rope.to_string();
                     let lang = doc.language;
@@ -1176,6 +1408,68 @@ impl App {
             self.tree.expanded.insert(d.to_path_buf());
             dir = d.parent();
         }
+    }
+
+    /// Lit un fichier pour l'éditeur. Un gros fichier (au-delà de ASYNC_PARSE_BYTES) s'affiche
+    /// tout de suite sans couleurs : son analyse (des centaines de ms pour un minifié de
+    /// plusieurs Mo) se fait sur un autre fil et le rejoint (adopt_parsed).
+    fn open_document(&mut self, ctx: &egui::Context, path: &Path) -> std::io::Result<Document> {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() <= ASYNC_PARSE_BYTES) {
+            return Document::open(path);
+        }
+        let doc = Document::open_plain(path)?;
+        if doc.awaits_syntax() {
+            self.parsing.push((path.to_path_buf(), parse_in_background(ctx, &doc)));
+        }
+        Ok(doc)
+    }
+
+    /// Les analyses faites en fond (open_document) rejoignent leurs onglets.
+    fn adopt_parsed(&mut self, ctx: &egui::Context) {
+        // Gros fichiers modifiés : l'analyse incrémentale faite sur un autre fil.
+        let mut pending = false;
+        for t in &mut self.tabs {
+            if let Tab::Editor(e) = t
+                && e.doc.syntax_pending()
+            {
+                let quiet = e.seen_version == e.doc.version();
+                if e.doc.poll_syntax() && quiet {
+                    e.seen_version = e.doc.version();
+                    e.ai_seen = e.doc.version();
+                }
+                pending |= e.doc.syntax_pending();
+            }
+        }
+        if pending {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+        let tabs = &mut self.tabs;
+        self.parsing.retain_mut(|(p, slot)| {
+            let Some(parsed) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return true };
+            for t in tabs.iter_mut() {
+                if let Tab::Editor(e) = t
+                    && e.doc.path.as_ref() == Some(p)
+                {
+                    if !e.doc.awaits_syntax() {
+                        break;
+                    }
+                    // Modifié entre-temps : le texte actuel est analysé à son tour, en fond.
+                    if parsed.rope != e.doc.rope {
+                        *slot = parse_in_background(ctx, &e.doc);
+                        return true;
+                    }
+                    let quiet = e.seen_version == e.doc.version();
+                    e.doc.adopt_syntax(parsed);
+                    // Pas une modification : ni linter ni IA relancés pour autant.
+                    if quiet {
+                        e.seen_version = e.doc.version();
+                        e.ai_seen = e.doc.version();
+                    }
+                    break;
+                }
+            }
+            false
+        });
     }
 
     fn editor(&mut self) -> Option<&mut EditorTab> {
@@ -1454,7 +1748,7 @@ impl App {
 
     fn switch_project(&mut self, ctx: &egui::Context, root: PathBuf) {
         self.git_head.clear();
-        self.git_marks = (usize::MAX, HashMap::new());
+        self.git_marks = (u64::MAX, Default::default());
         self.git_checked = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
         self.save_all(ctx);
         self.save_session();
@@ -2006,6 +2300,31 @@ impl App {
     /// sinon), et à jour 300 ms après la dernière.
     fn tab_sigs_relaxed(t: &mut EditorTab, ctx: &egui::Context) -> std::sync::Arc<Vec<tenet_core::signature::Signature>> {
         const EVERY: Duration = Duration::from_millis(300);
+        // Mode simplifié : pas d'aide aux paramètres.
+        if t.doc.simplified.is_some() {
+            return Default::default();
+        }
+        // Gros fichier : le parcours (des dizaines de ms) se fait sur un autre fil ; les
+        // signatures précédentes servent en attendant.
+        if t.doc.outline_heavy() && !t.doc.awaits_syntax() {
+            let v = t.doc.version();
+            let done = t.sigs_job.as_ref().and_then(|(jv, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| (*jv, s)));
+            if let Some((jv, sigs)) = done {
+                t.sigs = (jv, Arc::new(sigs));
+                t.sigs_at = Instant::now();
+                t.sigs_job = None;
+            }
+            if t.sigs.0 != v && t.sigs_job.is_none() {
+                let slot: SigsSlot = Default::default();
+                let (out, ctx, snap) = (slot.clone(), ctx.clone(), t.doc.snapshot());
+                std::thread::spawn(move || {
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.signatures());
+                    ctx.request_repaint();
+                });
+                t.sigs_job = Some((v, slot));
+            }
+            return t.sigs.1.clone();
+        }
         let age = t.sigs_at.elapsed();
         if t.sigs.0 != t.doc.version() && t.sigs.0 != u64::MAX && age < EVERY {
             ctx.request_repaint_after(EVERY - age);
@@ -2617,7 +2936,7 @@ impl App {
             Cmd::GotoMember => {
                 if let Some(t) = self.editor() {
                     let cursor_line = t.doc.line_of(t.doc.primary().head);
-                    let items: Vec<(ItemKind, String, usize, usize)> = t.doc.outline().iter().map(|i| (i.kind, i.name.clone(), i.line, i.depth)).collect();
+                    let items: Vec<(ItemKind, String, usize, usize)> = t.doc.outline_sync().iter().map(|i| (i.kind, i.name.clone(), i.line, i.depth)).collect();
                     let selected = items.iter().rposition(|i| i.2 <= cursor_line).unwrap_or(0);
                     self.overlay = Overlay::Members { query: String::new(), selected, items };
                 }
@@ -2731,6 +3050,20 @@ impl App {
                 }
             }
             Cmd::About => self.about.open = true,
+            // Les deux journaux, s'ils existent (le plus récent devant) ; sinon, un message.
+            Cmd::SlowLog => {
+                let ctx = ctx.clone();
+                let mut found = false;
+                for p in [crate::platform::data_dir().join("crash.log"), crate::prof::slow_log_path()] {
+                    if p.is_file() {
+                        self.open(&ctx, &p, None);
+                        found = true;
+                    }
+                }
+                if !found {
+                    self.message = Some((t("Aucune lenteur ni aucun plantage noté").to_string(), false));
+                }
+            }
             Cmd::Guide => self.overlay = Overlay::Guide { query: String::new(), selected: 0, guides: crate::guide::all() },
             _ => {}
         }
@@ -2764,7 +3097,7 @@ impl App {
         }
         let here = t.doc.line_of(pos);
         // Sur une déclaration, Ctrl-clic montre ses usages (comme IntelliJ).
-        let on_declaration = t.doc.outline().iter().any(|i| i.name == word && i.line == here);
+        let on_declaration = t.doc.outline_sync().iter().any(|i| i.name == word && i.line == here);
         if on_declaration {
             self.find_usages(ctx, pos);
             return;
@@ -2790,7 +3123,7 @@ impl App {
             return;
         }
         // Dans le fichier d'abord.
-        let local = t.doc.outline().iter().find(|i| i.name == word && i.line != here).map(|i| i.line);
+        let local = t.doc.outline_sync().iter().find(|i| i.name == word && i.line != here).map(|i| i.line);
         if let Some(line) = local {
             let text = t.doc.line_text(line).into_owned();
             let col = text.find(&word).map_or(0, |b| text[..b].chars().count());
@@ -2898,6 +3231,72 @@ impl App {
 
     /// Ce que montre l'image : onglet actif, nombre d'onglets, version et curseur de l'éditeur,
     /// fenêtre ouverte, message. Comparé avant/après les traitements de fin d'image.
+    /// Ce qui était à l'écran, pour le journal des lenteurs : onglet actif (genre, fichier,
+    /// taille), fenêtre par-dessus, panneaux ouverts, taille de la fenêtre.
+    fn slow_context(&self, ctx: &egui::Context) -> String {
+        let tab = match self.tabs.get(self.active) {
+            Some(Tab::Editor(e)) => {
+                let path = e.doc.path.as_deref().map(|p| p.strip_prefix(&self.root).unwrap_or(p).display().to_string()).unwrap_or_default();
+                let longest = longest_line(&e.doc.rope);
+                format!("éditeur {path} ({} lignes, {} octets, ligne la plus longue {longest}, {} curseurs)", e.doc.rope.len_lines(), e.doc.rope.len_bytes(), e.doc.sels.len())
+            }
+            Some(Tab::Search(_)) => "recherche".into(),
+            Some(Tab::Diff(_)) => "diff".into(),
+            Some(Tab::History(_)) => "historique".into(),
+            Some(Tab::Log(_)) => "journal git".into(),
+            Some(Tab::Merge(_)) => "fusion".into(),
+            Some(Tab::Folder(_)) => "dossier".into(),
+            Some(Tab::Sheet(_)) => "tableau".into(),
+            Some(Tab::Media(_)) => "aperçu".into(),
+            None => "aucun onglet".into(),
+        };
+        let title = self.tabs.get(self.active).map(|t| t.title()).unwrap_or_default();
+        let overlay = match &self.overlay {
+            Overlay::None => "",
+            Overlay::DeleteFiles { .. } => "suppression",
+            Overlay::DeployMenu { .. } | Overlay::DeployPick { .. } => "déploiement",
+            Overlay::Files { .. } => "fichiers",
+            Overlay::Recent { .. } => "récents",
+            Overlay::Git { .. } | Overlay::GitHunk { .. } => "git",
+            Overlay::Intentions { .. } | Overlay::AiFix { .. } => "intentions",
+            Overlay::Strings { .. } => "textes",
+            Overlay::Symbols { .. } => "symboles",
+            Overlay::Members { .. } => "membres",
+            Overlay::FindFiles { .. } => "recherche dans les fichiers",
+            Overlay::Rename { .. } => "renommage",
+            Overlay::GotoLine { .. } => "aller à la ligne",
+            Overlay::Guide { .. } => "guide",
+            Overlay::Palette { .. } => "palette",
+            Overlay::Projects { .. } => "projets",
+            Overlay::SqlDb { .. } => "base SQL",
+            Overlay::Refactor { .. } => "refactorisation",
+            Overlay::RecentLocs { .. } => "emplacements récents",
+            Overlay::Targets { .. } => "cibles",
+            Overlay::Codegen { .. } => "génération",
+            Overlay::Choose { .. } => "choix",
+        };
+        let mut panels = Vec::new();
+        if self.show_terminal {
+            panels.push("terminal");
+        }
+        if self.show_problems {
+            panels.push("problèmes");
+        }
+        if self.db_mode {
+            panels.push("bases de données");
+        }
+        let size = ctx.content_rect().size();
+        format!(
+            "{tab} « {title} »{}{} · {} onglets · fenêtre {:.0}×{:.0} à l'échelle {}",
+            if overlay.is_empty() { String::new() } else { format!(" · par-dessus : {overlay}") },
+            if panels.is_empty() { String::new() } else { format!(" · panneaux : {}", panels.join(", ")) },
+            self.tabs.len(),
+            size.x,
+            size.y,
+            ctx.pixels_per_point()
+        )
+    }
+
     fn view_key(&self) -> (usize, usize, u64, usize, std::mem::Discriminant<Overlay>, Option<(String, bool)>) {
         let (version, head) = match self.tabs.get(self.active) {
             Some(Tab::Editor(t)) => (t.doc.version(), t.doc.primary().head),
@@ -3168,7 +3567,7 @@ impl App {
                 if t.doc.path.is_some() && t.doc.path == crate::settings::path() {
                     live_settings = Some(t.doc.rope.to_string());
                 }
-                if matches!(t.doc.language, Language::Python | Language::Php) {
+                if matches!(t.doc.language, Language::Python | Language::Php) && t.doc.simplified.is_none() {
                     // Mago résident répond en quelques millisecondes : presque à chaque frappe.
                     let wait = if t.doc.language == Language::Php && crate::magod::RUNNING.load(std::sync::atomic::Ordering::Relaxed) { 60 } else { 350 };
                     t.lint_due = Some(now + Duration::from_millis(wait));
@@ -3469,7 +3868,9 @@ impl App {
     // ------------------------------------------------------------------ explorateur
 
     fn tree_ui(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        let mut prof = crate::prof::Frame::new();
         self.refresh_git_marks();
+        crate::prof::mark(&mut prof, "marques git");
         // Les vues se choisissent dans le pied de page (status_ui) : toute la hauteur au contenu.
         let full = ui.max_rect();
         let content = full;
@@ -3483,6 +3884,10 @@ impl App {
             SideView::Problems => self.problems_view(ctx, &mut child),
             SideView::Hierarchy => self.hierarchy_view(ctx, &mut child),
             SideView::Todo => self.todo_view(ctx, &mut child),
+        }
+        crate::prof::mark(&mut prof, "vue");
+        if let Some(p) = prof {
+            p.finish("  panneau de gauche");
         }
     }
 
@@ -4372,6 +4777,7 @@ impl App {
                 crate::deploy::Event::Tested { id, result } => {
                     self.deploy_win.tests.insert(id, Some(result));
                 }
+                crate::deploy::Event::Listed { id, asked, result } => self.deploy_win.listed(&id, &asked, result),
                 crate::deploy::Event::Progress { .. } => {}
             }
         }
@@ -4380,17 +4786,19 @@ impl App {
     /// Résultats d'un analyseur pour un fichier : gardés bruts, affichés sans les inspections
     /// désactivées.
     fn put_diags(&mut self, path: PathBuf, source: &'static str, list: Vec<Diagnostic>) {
-        let raw = self.raw_diags.entry(path.clone()).or_default();
         if list.is_empty() {
-            raw.remove(source);
+            // Sans entrée nouvelle ni copie du chemin : un balayage du projet en apporte des
+            // dizaines de milliers d'un coup, presque tous vides.
+            if let Some(raw) = self.raw_diags.get_mut(&path) {
+                raw.remove(source);
+            }
             // Plus rien à filtrer : l'affichage se vide aussi.
             if let Some(m) = self.tool_diags.get_mut(&path) {
                 m.remove(source);
             }
             return;
-        } else {
-            raw.insert(source, list);
         }
+        self.raw_diags.entry(path.clone()).or_default().insert(source, list);
         self.refilter(&path, Some(source));
     }
 
@@ -4535,7 +4943,7 @@ impl App {
         }
         let index = self.indexer.current();
         let active = match self.tabs.get(self.active) {
-            Some(Tab::Editor(t)) if t.doc.language == Language::Php => t.doc.path.as_deref().map(|p| (p, t.doc.version(), &t.doc)),
+            Some(Tab::Editor(t)) if t.doc.language == Language::Php && t.doc.simplified.is_none() => t.doc.path.as_deref().map(|p| (p, t.doc.version(), &t.doc)),
             _ => None,
         };
         let t0 = Instant::now();
@@ -4562,7 +4970,8 @@ impl App {
             .tabs
             .iter()
             .filter_map(|t| match t {
-                Tab::Editor(e) => e.doc.path.as_deref().map(|p| (p, &e.doc)),
+                // Mode simplifié : pas de serveur de langage.
+                Tab::Editor(e) if e.doc.simplified.is_none() => e.doc.path.as_deref().map(|p| (p, &e.doc)),
                 _ => None,
             })
             .collect();
@@ -4657,40 +5066,82 @@ impl App {
     }
 
     /// Les fichiers ouverts qui ont changé sur le disque (git, autre éditeur, Claude Code…)
-    /// sont rechargés, sauf ceux qui ont des modifications non enregistrées ici.
-    fn sync_disk(&mut self) {
-        if self.disk_checked.elapsed() < Duration::from_secs(1) {
+    /// sont rechargés, sauf ceux qui ont des modifications non enregistrées ici. Dates, lecture
+    /// et comparaison se font sur un fil (un fichier remplacé par des Mo de binaire, ou sur un
+    /// disque lent, figeait l'interface) ; seul le changement trouvé est appliqué ici, si le
+    /// document n'a pas bougé entre-temps.
+    fn sync_disk(&mut self, ctx: &egui::Context) {
+        let arrived = self.disk_job.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(v) => Some(Some(v)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        });
+        if let Some(found) = arrived {
+            self.disk_job = None;
+            self.disk_checked = Instant::now();
+            self.apply_disk(found.unwrap_or_default());
+        }
+        if self.disk_job.is_some() || self.disk_checked.elapsed() < Duration::from_secs(1) {
             return;
         }
         self.disk_checked = Instant::now();
+        let tabs: Vec<DiskTab> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                Tab::Editor(t) => Some(DiskTab { path: t.doc.path.clone()?, version: t.doc.version(), known: t.disk, dirty: t.doc.is_dirty(), rope: t.doc.rope.clone(), language: t.doc.language }),
+                _ => None,
+            })
+            .collect();
+        if tabs.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("tenet-disk".into()).spawn(move || {
+            let found: Vec<DiskFound> = tabs.into_iter().filter_map(check_disk).collect();
+            let wake = !found.is_empty();
+            let _ = tx.send(found);
+            if wake {
+                ctx.request_repaint();
+            }
+        });
+        if spawned.is_ok() {
+            self.disk_job = Some(rx);
+        }
+    }
+
+    /// Ce que le fil de `sync_disk` a trouvé.
+    fn apply_disk(&mut self, found: Vec<DiskFound>) {
         let mut reloaded = Vec::new();
         let mut conflicts = Vec::new();
-        for tab in &mut self.tabs {
-            let Tab::Editor(t) = tab else { continue };
-            let Some(path) = t.doc.path.clone() else { continue };
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            let stamp = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
-            match t.disk {
-                None => {
-                    t.disk = Some(stamp);
-                    continue;
-                }
-                Some(s) if s == stamp => continue,
-                _ => t.disk = Some(stamp),
-            }
-            if meta.len() > 32 << 20 {
+        for f in found {
+            let Some(t) = self.tabs.iter_mut().find_map(|tab| match tab {
+                Tab::Editor(t) if t.doc.path.as_ref() == Some(&f.path) => Some(t),
+                _ => None,
+            }) else {
+                continue;
+            };
+            // Modifié ici depuis : la date n'est pas retenue, le fichier sera relu.
+            if t.doc.version() != f.version {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else { continue };
-            let text = String::from_utf8_lossy(&bytes);
-            if t.doc.is_dirty() {
-                if t.doc.rope == text.as_ref() {
-                    t.doc.reload_from(&text);
-                } else {
-                    conflicts.push(path);
+            t.disk = Some(f.stamp);
+            match f.change {
+                DiskChange::Stamp => {}
+                DiskChange::Saved => {
+                    t.doc.apply_reload(None);
                 }
-            } else if t.doc.reload_from(&text) {
-                reloaded.push((path, text.into_owned()));
+                DiskChange::Conflict => conflicts.push(f.path),
+                DiskChange::Reload(edit, text) => {
+                    if t.doc.apply_reload(Some(edit)) {
+                        reloaded.push((f.path, text));
+                    }
+                }
+                DiskChange::Replace(doc, text) => {
+                    t.doc.replace_with(*doc);
+                    reloaded.push((f.path, text));
+                }
             }
         }
         let rel = |p: &Path| p.strip_prefix(&self.root).unwrap_or(p).display().to_string();
@@ -4780,17 +5231,22 @@ impl App {
             }
             _ => {}
         }
-        self.tree_order.clear();
+        self.tree.reads_left = 16;
         let area = egui::ScrollArea::vertical().id_salt("side-project").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             self.tree_rows(ui, &root, 0, active.as_deref(), &mut open);
             ui.add_space(12.0);
         });
         if let Some(to) = self.tree_pending_range.take() {
-            let find = |p: &PathBuf| self.tree_order.iter().position(|q| q == p);
+            // L'ordre des lignes, calculé seulement ici : le refaire à chaque image coûtait
+            // une copie de chaque chemin de l'arbre déplié.
+            let hidden = if self.hide_excluded { self.excluded.clone() } else { Vec::new() };
+            let mut order = Vec::new();
+            self.tree.flat(&root, &hidden, &mut order);
+            let find = |p: &PathBuf| order.iter().position(|q| q == p);
             let anchor = self.tree_anchor.clone().or_else(|| active.clone());
             match (anchor.as_ref().and_then(find), find(&to)) {
-                (Some(a), Some(b)) => self.tree_sel = self.tree_order[a.min(b)..=a.max(b)].to_vec(),
+                (Some(a), Some(b)) => self.tree_sel = order[a.min(b)..=a.max(b)].to_vec(),
                 _ => {
                     self.tree_sel = vec![to.clone()];
                     self.tree_anchor = Some(to);
@@ -4868,7 +5324,18 @@ impl App {
     }
 
     fn changes_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
-        let status = self.git_status.lock().unwrap().clone();
+        let mut prof = crate::prof::Frame::new();
+        let model = {
+            let st = self.git_status.lock().unwrap();
+            match (st.as_ref(), &self.changes_model) {
+                (Some(s), Some(m)) if m.status.read == s.read => Some(m.clone()),
+                (Some(s), _) => Some(Arc::new(ChangesModel { status: s.clone() })),
+                (None, _) => None,
+            }
+        };
+        self.changes_model = model.clone();
+        let status = model.as_ref().map(|m| &m.status);
+        crate::prof::mark(&mut prof, "modèle");
         let (ahead, behind) = status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
         let pull_tip = commands::with_keys(&if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer", behind) } else { t("Mettre à jour (pull)").to_string() }, Cmd::GitPull);
         let push_tip = commands::with_keys(&if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer", ahead) } else { t("Pousser (push)").to_string() }, Cmd::GitPush);
@@ -4916,8 +5383,7 @@ impl App {
             _ => None,
         };
         let mut ev = ChangeEvents::default();
-        let (conflicted, rest): (Vec<_>, Vec<_>) = status.files.iter().cloned().partition(|(c, _)| is_conflict(c));
-        let (tracked, untracked): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(c, _)| c.trim() != "??");
+        let groups = status.groups.clone();
         // La zone de validation garde la hauteur choisie (poignée au-dessus d'elle) ; la liste
         // prend le reste.
         let box_h = self.commit_box_h.clamp(150.0, (ui.available_height() - 80.0).max(150.0));
@@ -4928,7 +5394,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(RichText::new(t("   Aucune modification")).color(theme::FAINT));
             }
-            for (title, files, key) in [(t("Conflits (clic : résoudre)"), &conflicted, "conflicts"), (t("Modifiés"), &tracked, "tracked"), (t("Non suivis"), &untracked, "untracked")] {
+            for ((title, key), (files, tree)) in [(t("Conflits (clic : résoudre)"), "conflicts"), (t("Modifiés"), "tracked"), (t("Non suivis"), "untracked")].into_iter().zip(groups.iter()) {
                 if files.is_empty() {
                     continue;
                 }
@@ -4946,12 +5412,12 @@ impl App {
                 if closed {
                     continue;
                 }
-                let tree = ChangeTree::build(files);
                 tree.show(self, ctx, ui, &status.top, PathBuf::new(), 1, active.as_deref(), &mut ev);
                 ui.add_space(6.0);
             }
             ui.add_space(12.0);
         });
+        crate::prof::mark(&mut prof, "liste");
         if let Some(k) = ev.toggle
             && !self.changes_collapsed.remove(&k)
         {
@@ -5126,6 +5592,10 @@ impl App {
                 self.start_git(job);
             }
         }
+        crate::prof::mark(&mut prof, "validation");
+        if let Some(p) = prof {
+            p.finish("  modifications");
+        }
     }
 
     fn structure_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
@@ -5135,24 +5605,25 @@ impl App {
             return;
         };
         let cursor_line = t.doc.line_of(t.doc.primary().head);
-        let items: Vec<(ItemKind, String, usize, usize)> = t.doc.outline().iter().map(|i| (i.kind, i.name.clone(), i.line, i.depth)).collect();
-        let current = items.iter().rposition(|i| i.2 <= cursor_line);
+        // Sans copie, et seules les rangées visibles dessinées (des milliers de méthodes).
+        let items = t.doc.outline();
+        let current = items.iter().rposition(|i| i.line <= cursor_line);
         let mut goto = None;
-        egui::ScrollArea::vertical().id_salt("side-structure").auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for (k, (kind, name, line, depth)) in items.iter().enumerate() {
-                let icon = match kind {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        egui::ScrollArea::vertical().id_salt("side-structure").auto_shrink([false, false]).show_rows(ui, 26.0, items.len(), |ui, range| {
+            for k in range {
+                let it = &items[k];
+                let icon = match it.kind {
                     ItemKind::Class => Icon::IjClass,
                     ItemKind::Method => Icon::IjMethod,
                     ItemKind::Function => Icon::IjFunction,
                     ItemKind::Selector => Icon::IjCss,
                     ItemKind::AtRule => Icon::IjModule,
                 };
-                if Self::side_row(ctx, ui, *depth as f32 * 16.0, Some(icon), name, &format!("{}", line + 1), None, current == Some(k)).clicked() {
-                    goto = Some((*line, name.clone()));
+                if Self::side_row(ctx, ui, it.depth as f32 * 16.0, Some(icon), &it.name, &format!("{}", it.line + 1), None, current == Some(k)).clicked() {
+                    goto = Some((it.line, it.name.clone()));
                 }
             }
-            ui.add_space(12.0);
         });
         if let Some((line, name)) = goto
             && let Some(t) = self.editor()
@@ -5191,6 +5662,9 @@ impl App {
                 let mut sorted = diags.clone();
                 sorted.sort_by_key(|d| (std::cmp::Reverse(d.severity), d.line, d.col));
                 for d in sorted.iter().take(50) {
+                    if skip_row(ui) {
+                        continue;
+                    }
                     let msg = d.message.lines().next().unwrap_or("");
                     let icon = if d.severity == Severity::Error { Icon::IjProblems } else { Icon::Warning };
                     // La pastille dans le retrait, le texte 6 px après elle.
@@ -5218,24 +5692,29 @@ impl App {
         let _ = ctx;
         let top = git_toplevel(&self.root).unwrap_or_else(|| self.root.clone());
         let rel = path.strip_prefix(&top).unwrap_or(path).to_path_buf();
-        let head = crate::platform::command("git")
-            .arg("-C")
-            .arg(&top)
-            .arg("show")
-            .arg(format!("HEAD:{}", rel.display()))
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         let current = self.tabs.iter().find_map(|t| match t {
             Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some(e.doc.rope.to_string()),
             _ => None,
         });
-        let current = current.or_else(|| std::fs::read_to_string(path).ok());
-        let left_label = if head.is_some() { "HEAD".to_string() } else { t("absent de HEAD").to_string() };
-        let right_label = if current.is_some() { t("copie de travail").to_string() } else { t("supprimé").to_string() };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tab = DiffTab::new(format!("{name} ↔ HEAD"), path.to_path_buf(), left_label, head.as_deref().unwrap_or(""), right_label, current.as_deref().unwrap_or(""), Language::from_path(path));
+        // git show, la lecture du fichier et la comparaison : sur un autre fil (un gros fichier
+        // y passe un tiers de seconde).
+        let file = path.to_path_buf();
+        let tab = DiffTab::new_loading(format!("{name} ↔ HEAD"), path.to_path_buf(), Language::from_path(path), move || {
+            let head = crate::platform::command("git")
+                .arg("-C")
+                .arg(&top)
+                .arg("show")
+                .arg(format!("HEAD:{}", rel.display()))
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            let current = current.or_else(|| std::fs::read_to_string(&file).ok());
+            let left_label = if head.is_some() { "HEAD".to_string() } else { t("absent de HEAD").to_string() };
+            let right_label = if current.is_some() { t("copie de travail").to_string() } else { t("supprimé").to_string() };
+            (left_label, head.unwrap_or_default(), right_label, current.unwrap_or_default())
+        });
         let existing = self.tabs.iter().position(|t| matches!(t, Tab::Diff(d) if d.path == path));
         match existing {
             Some(i) => {
@@ -5394,66 +5873,50 @@ impl App {
 
     /// Couleur git de chaque chemin de l'explorateur (les dossiers prennent celle de leurs
     /// fichiers modifiés), recalculée quand `git status` change.
+    /// Les couleurs git de l'explorateur, calculées sur le fil de `git status` (des milliers de
+    /// fichiers modifiés coûtaient une image de 15 ms à chaque relecture) : reprises ici.
     fn refresh_git_marks(&mut self) {
         let status = self.git_status.lock().unwrap();
         let Some(st) = status.as_ref() else { return };
-        let key = st.files.len().wrapping_mul(31) ^ st.files.iter().map(|f| f.1.as_os_str().len() + f.0.len()).sum::<usize>() ^ st.head.len();
-        if key == self.git_marks.0 && !self.git_marks.1.is_empty() || (st.files.is_empty() && self.git_marks.1.is_empty() && key == self.git_marks.0) {
-            return;
+        if st.read != self.git_marks.0 {
+            self.git_marks = (st.read, st.marks.clone());
         }
-        let mut marks = HashMap::new();
-        for (code, rel) in &st.files {
-            let c = code.trim();
-            let color = if c == "??" {
-                theme::GIT_UNTRACKED
-            } else if c.contains('U') {
-                theme::DANGER
-            } else if c.contains('A') {
-                theme::GIT_ADDED
-            } else if c.contains('D') {
-                continue;
-            } else {
-                theme::GIT_MODIFIED
-            };
-            let abs = st.top.join(rel);
-            // Les dossiers parents (jusqu'au projet) : modifiés. Un fichier non suivi ne colore
-            // que lui-même (sinon des dossiers restaient bleus après avoir tout validé).
-            let mut dir = if c == "??" { None } else { abs.parent() };
-            while let Some(d) = dir {
-                if !d.starts_with(&self.root) || marks.contains_key(d) {
-                    break;
-                }
-                marks.insert(d.to_path_buf(), theme::GIT_MODIFIED);
-                dir = d.parent();
-            }
-            marks.insert(abs, color);
-        }
-        marks.remove(&self.root);
-        drop(status);
-        self.git_marks = (key, marks);
     }
 
     fn tree_rows(&mut self, ui: &mut Ui, dir: &Path, depth: usize, active: Option<&Path>, open: &mut Option<PathBuf>) {
         const ROW: f32 = 26.0;
         const INDENT: f32 = 16.0;
-        let mut entries = self.tree.children(dir).to_vec();
-        if self.hide_excluded {
-            entries.retain(|(p, _)| !self.excluded.contains(p));
+        // Ouvrir un fichier déplie tous ses dossiers : une arborescence de milliers de niveaux
+        // ferait déborder la pile (une récursion par niveau). Au-delà, rien n'est montré.
+        const MAX_DEPTH: usize = 200;
+        if depth > MAX_DEPTH {
+            return;
         }
+        let Some(entries) = self.tree.children_soon(dir) else {
+            ui.ctx().request_repaint();
+            return;
+        };
         let top = ui.cursor().min.y;
-        for (path, is_dir) in entries {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let expanded = is_dir && self.tree.expanded.contains(&path);
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-            self.tree_order.push(path.clone());
-            // Hors de la vue : ni dessin, ni bulle, ni menu (une ligne cachée ne se clique pas) ;
-            // restent l'ordre des lignes (clavier) et les dossiers dépliés dessous.
-            if !ui.is_rect_visible(rect) {
+        let gap = ui.spacing().item_spacing.y;
+        for (path, is_dir) in entries.iter() {
+            let is_dir = *is_dir;
+            if self.hide_excluded && self.excluded.contains(path) {
+                continue;
+            }
+            let expanded = is_dir && self.tree.expanded.contains(path);
+            // Hors de la vue : seulement la place de la ligne (ni dessin, ni bulle, ni menu ; une
+            // ligne cachée ne se clique pas), et les dossiers dépliés dessous. Des dizaines de
+            // milliers de lignes dépliées ne coûtent ainsi presque rien.
+            if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW))) {
+                ui.add_space(ROW + gap);
                 if expanded {
-                    self.tree_rows(ui, &path, depth + 1, active, open);
+                    self.tree_rows(ui, path, depth + 1, active, open);
                 }
                 continue;
             }
+            let path = path.clone();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             let selected = self.tree_sel.contains(&path);
             {
                 let painter = ui.painter();
@@ -6022,6 +6485,18 @@ impl App {
             }
             if crate::diagview::counters(ui, errors, warnings).on_hover_text(commands::with_keys(t("Problèmes"), Cmd::ToggleProblems)).clicked() {
                 self.show_problems = !self.show_problems;
+            }
+            // Fichier pathologique ouvert en texte brut : discret, l'explication au survol.
+            if let Some(Tab::Editor(e)) = self.tabs.get(self.active)
+                && let Some(why) = e.doc.simplified
+            {
+                let reason = match why {
+                    tenet_core::document::Simplified::LongLines => t("Lignes très longues (fichier minifié)."),
+                    tenet_core::document::Simplified::DeepNesting => t("Imbrication très profonde."),
+                    tenet_core::document::Simplified::Huge => t("Fichier très volumineux."),
+                };
+                let tip = format!("{reason}\n{}", t("Ouvert en texte brut : ni coloration, ni analyse, ni structure, ni serveur de langage. L'édition reste complète."));
+                ui.label(RichText::new(t("Mode simplifié")).size(12.0).color(theme::MUTED)).on_hover_text(tip);
             }
             if let Some((text, color)) = self.tests.status()
                 && ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click())).on_hover_text(t("Résultats des tests")).clicked()
@@ -6658,16 +7133,32 @@ impl App {
                 let (total, done, err) = {
                     let s = job.shared.lock().unwrap();
                     if cache.0 != *query || cache.1 != s.items.len() {
-                        let mut scored: Vec<(i64, &String)> = s.items.iter().filter_map(|p| search::fuzzy_score(p, query).map(|sc| (sc, p))).collect();
+                        // Même requête, de nouveaux fichiers arrivés : seuls ceux-là sont notés et
+                        // fusionnés aux meilleurs (tri stable : même ordre qu'en notant tout). Le
+                        // parcours de 100 000 fichiers ne renote plus tout à chaque image.
+                        // Au plus 16 000 fichiers notés par image (quelques ms) : une nouvelle
+                        // requête sur 100 000 fichiers se classe en quelques images, la liste
+                        // s'affinant, sans en figer une.
+                        const PER_FRAME: usize = 16_000;
+                        let from = if cache.0 == *query { cache.1.min(s.items.len()) } else { 0 };
+                        let to = (from + PER_FRAME).min(s.items.len());
+                        let mut scored: Vec<(i64, String)> = if from == 0 { Vec::new() } else { std::mem::take(&mut cache.2) };
+                        let mut fresh: Vec<(i64, &String)> = s.items[from..to].iter().filter_map(|p| search::fuzzy_score(p, query).map(|sc| (sc, p))).collect();
+                        fresh.sort_by(|a, b| b.0.cmp(&a.0));
+                        scored.extend(fresh.into_iter().take(200).map(|(sc, p)| (sc, p.clone())));
                         scored.sort_by(|a, b| b.0.cmp(&a.0));
-                        *cache = (query.clone(), s.items.len(), scored.into_iter().take(200).map(|(_, p)| p.clone()).collect());
+                        scored.truncate(200);
+                        *cache = (query.clone(), to, scored);
+                        if to < s.items.len() {
+                            ctx.request_repaint();
+                        }
                     }
                     (s.items.len(), s.done, s.error.clone())
                 };
                 let rows: Vec<PickRow> = cache
                     .2
                     .iter()
-                    .map(|p| {
+                    .map(|(_, p)| {
                         let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
                         let abs = root.join(p);
                         let icon = icons::file_icon(name);
@@ -6684,7 +7175,7 @@ impl App {
                 let footer = err.unwrap_or(if done { format!("{total} fichiers") } else { format!("{total} fichiers…") });
                 let title = if *compare { t("Comparer le fichier actif avec…") } else { "" };
                 if let Some((i, _)) = Self::picker(ctx, title, t("Fichier…"), query, &rows, selected, &footer, 760.0) {
-                    let p = root.join(&cache.2[i]);
+                    let p = root.join(&cache.2[i].1);
                     action = Some(if *compare { Action::CompareWith(p) } else { Action::Open(p, None, None) });
                 }
             }
@@ -7615,6 +8106,25 @@ static TEST_HUNK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// Les raccourcis de tenet qui restent les siens sur un onglet de données : la fenêtre, les
 /// onglets, le projet, git. Les autres touches vont à la grille.
+/// Au-delà (octets), un fichier ouvert dans l'éditeur est analysé sur un autre fil.
+const ASYNC_PARSE_BYTES: u64 = 512 * 1024;
+/// L'analyse d'un gros fichier, faite sur un autre fil.
+type ParseSlot = Arc<Mutex<Option<Document>>>;
+/// Les signatures d'un gros fichier, calculées sur un autre fil.
+type SigsSlot = Arc<Mutex<Option<Vec<tenet_core::signature::Signature>>>>;
+
+/// Analyse le texte de `doc` sur un autre fil ; le résultat arrive dans le ParseSlot.
+fn parse_in_background(ctx: &egui::Context, doc: &Document) -> ParseSlot {
+    let slot: ParseSlot = Default::default();
+    let (out, ctx, rope, lang) = (slot.clone(), ctx.clone(), doc.rope.clone(), doc.language);
+    std::thread::spawn(move || {
+        let parsed = Document::new(&rope.to_string(), lang);
+        *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
+        ctx.request_repaint();
+    });
+    slot
+}
+
 const SHEET_KEEPS: &[Cmd] = &[
     Cmd::NewFile,
     Cmd::OpenFile,
@@ -7723,6 +8233,7 @@ impl eframe::App for App {
             return;
         }
         self.adopt_early_docs();
+        self.adopt_parsed(&ui.ctx().clone());
         // Diagnostic : TENET_TEST_OPEN=fichier[:ligne[:colonne]] l'ouvre au démarrage (colonne
         // absente : fin de ligne).
         if let Some(f) = std::env::var("TENET_TEST_OPEN").ok().filter(|_| !self.test_search_done) {
@@ -7873,7 +8384,7 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         let started = Instant::now();
-        let mut prof = crate::prof::Frame::new();
+        let mut prof = crate::prof::Frame::watch();
         // Molette dans les listes (explorateur, modifications, recherche…) : autant de lignes
         // par cran que dans l'éditeur (egui n'avance que de 40 points par défaut).
         {
@@ -7908,6 +8419,7 @@ impl eframe::App for App {
         for req in self.deploy_win.show(&ctx, &self.root.clone()) {
             match req {
                 crate::deployview::Request::Test(d) => self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(&ctx)).start(&d, crate::deploy::Op::Test),
+                crate::deployview::Request::Browse(d, dir) => self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(&ctx)).start(&d, crate::deploy::Op::Browse(dir)),
                 crate::deployview::Request::Saved => self.deploys = crate::deploy::Config::load(),
             }
         }
@@ -8051,26 +8563,33 @@ impl eframe::App for App {
                         t.git_base = Some(git_base(&ctx, p));
                     }
                     let base = t.git_base.as_ref().and_then(|b| b.lock().unwrap().clone()).flatten();
+                    // Un calcul fini sur l'autre fil : adopté.
+                    let arrived = t.git_job.as_ref().and_then(|(v, slot)| slot.lock().unwrap().take().map(|c| (*v, c)));
+                    if let Some((v, changes)) = arrived {
+                        t.git_changes = (v, changes, Some(Instant::now()));
+                        t.git_job = None;
+                    }
                     match base {
+                        Some(_) if t.git_job.is_some() => ctx.request_repaint_after(Duration::from_millis(30)),
                         Some(base) if t.git_changes.0 != t.doc.version() => {
-                            // Recalcul à chaque modification, espacé sur les gros fichiers.
+                            // Recalcul à chaque modification, espacé sur les gros fichiers, et
+                            // fait sur un autre fil pour eux (80 000 lignes dont un tiers changé :
+                            // des secondes).
                             let big = t.doc.len_lines() > 4000;
-                            if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                            if !big {
                                 // Les lignes empruntées au texte (une copie seulement pour celles à cheval
                                 // sur deux morceaux de la corde).
-                                let changes = crate::prof::time("gouttière git : différences", || {
-                                    let lines: Vec<std::borrow::Cow<str>> = t
-                                        .doc
-                                        .rope
-                                        .lines()
-                                        .map(|l| match l.as_str() {
-                                            Some(s) => std::borrow::Cow::Borrowed(s.trim_end_matches('\n')),
-                                            None => std::borrow::Cow::Owned(l.to_string().trim_end_matches('\n').to_string()),
-                                        })
-                                        .collect();
-                                    tenet_core::diff::line_changes(&base, &lines)
-                                });
+                                let changes = crate::prof::time("gouttière git : différences", || git_line_changes(&base, &t.doc.rope));
                                 t.git_changes = (t.doc.version(), changes, Some(Instant::now()));
+                            } else if t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                                let slot: Arc<Mutex<Option<Vec<tenet_core::diff::LineChange>>>> = Default::default();
+                                let (out, rope, ctx) = (slot.clone(), t.doc.rope.clone(), ctx.clone());
+                                std::thread::spawn(move || {
+                                    let changes = git_line_changes(&base, &rope);
+                                    *out.lock().unwrap() = Some(changes);
+                                    ctx.request_repaint();
+                                });
+                                t.git_job = Some((t.doc.version(), slot));
                             } else {
                                 ctx.request_repaint_after(Duration::from_millis(260));
                             }
@@ -8140,17 +8659,20 @@ impl eframe::App for App {
             };
             // keymap.json : ↺ devant les lignes changées.
             let revert_lines = self.keymap_marks();
+            // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
+            // les aides qui lisent la structure ou tout le texte.
+            let simple = matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if t.doc.simplified.is_some());
             let opts = ViewOptions {
                 tests: &test_states,
                 revert_lines: &revert_lines,
                 blocked,
                 git_changes: &git_changes,
-                separators: self.settings.method_separators,
+                separators: self.settings.method_separators && !simple,
                 diagnostics: &diags,
                 smooth_scroll: self.settings.smooth_scroll,
                 wheel_lines: self.settings.wheel_lines,
-                current_member: self.settings.highlight_current_method,
-                hover_docs: self.settings.hover_docs,
+                current_member: self.settings.highlight_current_method && !simple,
+                hover_docs: self.settings.hover_docs && !simple,
                 member_bg: theme::member_bg(&self.settings.method_background),
                 member_bar: match self.settings.method_border.as_str() {
                     "none" => crate::editor::MemberBar::None,
@@ -8159,24 +8681,25 @@ impl eframe::App for App {
                 },
                 trackpad_speed: self.settings.trackpad_speed.clamp(0.2, 10.0),
                 trackpad_inertia: self.settings.trackpad_inertia,
-                usages: self.settings.highlight_usages,
+                usages: self.settings.highlight_usages && !simple,
                 usage_style: &usage_style,
                 scrollbar_style: &scrollbar_style,
                 selection_style: &selection_style,
-                semantic_marks: self.settings.semantic_marks,
-                sql_marker: self.settings.sql_marker,
+                semantic_marks: self.settings.semantic_marks && !simple,
+                sql_marker: self.settings.sql_marker && !simple,
                 sql_db: self.sql_db.as_ref().map(|d| (d.database.as_str(), d.state())),
                 bookmarks: &bookmark_lines.0,
                 numbered: &bookmark_lines.1,
                 run_lines: &http_lines,
                 blame: blame_lines.as_deref().map(|v| v.as_slice()),
-                param_names: names_ctx.is_some().then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
-                usage_count: usage_index.is_some().then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
+                param_names: (names_ctx.is_some() && !simple).then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
+                usage_count: (usage_index.is_some() && !simple).then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
                 inherit: &inherit_marks,
             };
             match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
                     if !t.linted
+                        && t.doc.simplified.is_none()
                         && let Some(p) = t.doc.path.clone()
                     {
                         t.linted = true;
@@ -8191,7 +8714,7 @@ impl eframe::App for App {
                     if in_settings {
                         t.view.ghost = None;
                     }
-                    if self.settings.ai_completion && !in_settings {
+                    if self.settings.ai_completion && !in_settings && !simple {
                         let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings.ai_server, &self.settings.ai_model));
                         Self::update_ai(&ctx, ai, t, &self.settings);
                         if let Some(p) = ai.problem.take() {
@@ -8331,7 +8854,7 @@ impl eframe::App for App {
         crate::prof::mark(&mut prof, "zone centrale");
         self.poll_git_job(&ctx);
         self.keep_commit_model();
-        self.sync_disk();
+        self.sync_disk(&ctx);
         crate::prof::mark(&mut prof, "git+disque");
         self.poll_lsp(&ctx);
         crate::prof::mark(&mut prof, "lsp");
@@ -8545,6 +9068,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.guide_ui(&ctx);
+        crate::prof::mark(&mut prof, "fin");
         self.frame_us = started.elapsed().as_micros() as u64;
         if frame_nr <= 80 && crate::prof::startup_enabled() {
             crate::prof::startup(&format!("image {frame_nr} : fin de ui ({:.2} ms)", self.frame_us as f64 / 1000.0));
@@ -8556,7 +9080,7 @@ impl eframe::App for App {
             }
         }
         if let Some(p) = prof {
-            p.finish("image");
+            p.finish_watched("image", frame_nr as u64, || self.slow_context(&ctx));
         }
         if std::env::var_os("TENET_FRAME_LOG").is_some() {
             eprintln!("image {:.3} ms", self.frame_us as f64 / 1000.0);
@@ -9425,5 +9949,62 @@ fn tab_icon(tab: &Tab, title: &str) -> Icon {
             crate::mediaview::Kind::Zip => Icon::IjArchive,
             crate::mediaview::Kind::Binary => Icon::IjUnknown,
         },
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    #[test]
+    fn longest_line_in_bytes() {
+        assert_eq!(longest_line(&tenet_core::Rope::from_str("ab\nabcd\n\nx")), 4);
+        assert_eq!(longest_line(&tenet_core::Rope::from_str("abc")), 3);
+        let big = format!("{}\n{}", "a".repeat(100_000), "b\n".repeat(50_000));
+        assert_eq!(longest_line(&tenet_core::Rope::from_str(&big)), 100_000);
+    }
+
+    /// Calculées sur le fil de `git status` : un fichier modifié colore ses dossiers jusqu'au
+    /// projet ; un non suivi, lui seul ; un supprimé, rien.
+    #[test]
+    fn git_marks_color_files_and_parent_dirs() {
+        let root = Path::new("/p");
+        let files = [(" M".to_string(), PathBuf::from("a/b/c.php")), ("??".to_string(), PathBuf::from("d/e.php")), (" D".to_string(), PathBuf::from("f/g.php")), ("UU".to_string(), PathBuf::from("h.php"))];
+        let marks = git_marks_of(root, &files, root);
+        assert_eq!(marks.get(Path::new("/p/a/b/c.php")), Some(&theme::GIT_MODIFIED));
+        assert_eq!(marks.get(Path::new("/p/a/b")), Some(&theme::GIT_MODIFIED));
+        assert_eq!(marks.get(Path::new("/p/a")), Some(&theme::GIT_MODIFIED));
+        assert_eq!(marks.get(Path::new("/p/d/e.php")), Some(&theme::GIT_UNTRACKED));
+        assert!(!marks.contains_key(Path::new("/p/d")));
+        assert!(!marks.contains_key(Path::new("/p/f/g.php")));
+        assert_eq!(marks.get(Path::new("/p/h.php")), Some(&theme::DANGER));
+        assert!(!marks.contains_key(root));
+    }
+
+    #[test]
+    fn change_groups_split_conflicts_tracked_untracked() {
+        let files = [(" M".to_string(), PathBuf::from("a.php")), ("??".to_string(), PathBuf::from("b.php")), ("UU".to_string(), PathBuf::from("c.php")), ("A ".to_string(), PathBuf::from("d/e.php"))];
+        let [conflicts, tracked, untracked] = change_groups(&files);
+        let names = |g: &(Vec<(String, PathBuf)>, ChangeTree)| g.0.iter().map(|f| f.1.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&conflicts), ["c.php"]);
+        assert_eq!(names(&tracked), ["a.php", "d/e.php"]);
+        assert_eq!(names(&untracked), ["b.php"]);
+    }
+
+    /// L'explorateur ne lit qu'un nombre borné de dossiers par image.
+    #[test]
+    fn tree_reads_are_bounded_per_frame() {
+        let dir = std::env::temp_dir().join(format!("tenet-tree-{}", std::process::id()));
+        for i in 0..3 {
+            std::fs::create_dir_all(dir.join(format!("d{i}"))).unwrap();
+        }
+        let mut tree = Tree { reads_left: 1, ..Default::default() };
+        assert!(tree.children_soon(&dir).is_some_and(|c| c.len() == 3));
+        assert!(tree.children_soon(&dir.join("d0")).is_none());
+        assert!(tree.children_soon(&dir).is_some(), "déjà lu : sans budget");
+        let mut flat = Vec::new();
+        tree.flat(&dir, &[], &mut flat);
+        assert_eq!(flat.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

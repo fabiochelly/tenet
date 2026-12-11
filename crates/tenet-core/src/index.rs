@@ -175,6 +175,14 @@ fn collect_defines(root: Node, src: &[u8], out: &mut Vec<Define>) {
 
 /// Un littéral recopiable tel quel, sinon le type probable de l'expression.
 fn classify(node: Node, src: &[u8]) -> (Option<String>, &'static str) {
+    // Les parenthèses sans récursion (`((((…))))` sur des milliers de niveaux).
+    let mut node = node;
+    while node.kind() == "parenthesized_expression" {
+        match node.named_child(0) {
+            Some(n) => node = n,
+            None => return (None, "mixed"),
+        }
+    }
     let text = node_text(node, src);
     match node.kind() {
         "string" | "integer" | "float" | "boolean" | "null" => (Some(text.to_string()), ""),
@@ -191,7 +199,6 @@ fn classify(node: Node, src: &[u8]) -> (Option<String>, &'static str) {
             }
         }
         "array_creation_expression" => (None, "array"),
-        "parenthesized_expression" => node.named_child(0).map_or((None, "mixed"), |n| classify(n, src)),
         _ => (None, "mixed"),
     }
 }
@@ -208,5 +215,15 @@ mod refs_tests {
         assert_eq!(get("total"), 1);
         assert_eq!(get("trim"), 1);
         assert_eq!(get("function"), 0);
+    }
+}
+
+#[cfg(test)]
+mod deep_tests {
+    #[test]
+    fn deeply_parenthesized_define_does_not_overflow_the_stack() {
+        let src = format!("<?php\ndefine('A', {}1{});\n", "(".repeat(20_000), ")".repeat(20_000));
+        let index = std::thread::Builder::new().stack_size(256 << 10).spawn(move || super::index_text(crate::Language::Php, &src)).unwrap().join().unwrap();
+        assert_eq!(index.defines[0].literal.as_deref(), Some("1"));
     }
 }

@@ -51,20 +51,45 @@ fn closing_row(node: Node) -> usize {
     if end.column == 0 && end.row > 0 { end.row - 1 } else { end.row }
 }
 
+/// Les nœuds qui touchent `line`, en profondeur d'abord et dans l'ordre du texte. Sans
+/// récursion : un fichier imbriqué sur des milliers de niveaux (JSON généré) ferait déborder la
+/// pile.
 fn visit(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
+    let mut stack = vec![node];
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        let (s, e) = (child.start_position().row, child.end_position().row);
-        if e < line {
-            continue;
+    let mut children = Vec::new();
+    while let Some(n) = stack.pop() {
+        children.clear();
+        // Droit au premier enfant qui atteint la ligne : un fichier de milliers de fonctions
+        // à plat ferait passer chaque ligne affichée sur tous les frères qui la précèdent.
+        cursor.reset(n);
+        if cursor.goto_first_child_for_point(tree_sitter::Point::new(line, 0)).is_some() {
+            loop {
+                let child = cursor.node();
+                let (s, e) = (child.start_position().row, child.end_position().row);
+                if s > line {
+                    break;
+                }
+                if e >= line {
+                    children.push(child);
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
         }
-        if s > line {
-            break;
+        // À l'envers sur la pile : le premier enfant sort le premier.
+        for &child in children.iter().rev() {
+            stack.push(child);
         }
-        if s == line && e > line {
-            consider(child, line, best);
+        // L'ordre de la version récursive : chaque enfant est examiné avant ses descendants,
+        // et ses frères après eux. `consider` au dépilement le respecte.
+        if n != node {
+            let (s, e) = (n.start_position().row, n.end_position().row);
+            if s == line && e > line {
+                consider(n, line, best);
+            }
         }
-        visit(child, line, best);
     }
 }
 
@@ -115,4 +140,20 @@ pub fn syntax_errors(tree: &Tree, limit: usize) -> Vec<(std::ops::Range<usize>, 
     }
     out.sort_by_key(|(r, _)| r.start);
     out
+}
+
+#[cfg(test)]
+mod deep_tests {
+    #[test]
+    fn a_deeply_nested_file_does_not_overflow_the_stack() {
+        let text = format!("{}{}", "[{\"a\":\n".repeat(20_000), "1}]".repeat(20_000));
+        let rope = crate::Rope::from_str(&text);
+        let syntax = crate::syntax::Syntax::new(crate::Language::from_path(std::path::Path::new("x.json")), &rope).unwrap();
+        let tree = syntax.tree().unwrap().clone();
+        // Sur un fil à la pile courte, comme les fils de travail.
+        std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+            let _ = super::fold_end(&tree, 10);
+            let _ = super::fold_end(&tree, 19_999);
+        }).unwrap().join().unwrap();
+    }
 }

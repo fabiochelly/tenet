@@ -266,7 +266,22 @@ impl<'a> Infer<'a> {
 
     /// Le type d'une variable à l'endroit `at` : paramètres, affectations et commentaires de
     /// type de sa fonction, avant `at`.
+    ///
+    /// Une fermeture qui voit la portée parente y poursuit la recherche : en boucle plutôt
+    /// qu'en récursion (des fonctions fléchées imbriquées sur des milliers de niveaux).
     pub fn var_type(&self, var: &str, at: Node) -> Option<String> {
+        let mut at = at;
+        loop {
+            if let Some(found) = self.var_type_here(var, at) {
+                return found;
+            }
+            at = self.scope_of(at);
+        }
+    }
+
+    /// `var_type` dans la portée de `at` seule : Some(réponse), ou None quand la fermeture
+    /// voit la portée parente et qu'il faut y chercher (depuis la fermeture même).
+    fn var_type_here(&self, var: &str, at: Node) -> Option<Option<String>> {
         let scope = self.scope_of(at);
         let pos = at.start_byte();
         let mut best: Option<(usize, String)> = None;
@@ -302,7 +317,7 @@ impl<'a> Infer<'a> {
             stack.extend(n.named_children(&mut c));
         }
         if let Some((_, t)) = best {
-            return Some(t);
+            return Some(Some(t));
         }
         // Fermeture : `function () use ($x)` et les fonctions fléchées voient la portée parente.
         if self.funcs().contains(&scope.kind()) && scope.parent().is_some() {
@@ -316,10 +331,10 @@ impl<'a> Infer<'a> {
                 _ => false,
             };
             if captures {
-                return self.var_type(var, scope);
+                return None;
             }
         }
-        None
+        Some(None)
     }
 
     /// Les paramètres d'une fonction : (nom tel qu'utilisé dans le corps, type).
@@ -671,5 +686,25 @@ class Ctl extends Base {
         let ts = "class Svc {\n  run(repo: Repo) {\n    const u = repo.find(1);\n    u.team;\n    let x = new Repo();\n    x.all();\n  }\n}\n";
         assert_eq!(type_at(Language::TypeScript, ts, "u."), Some("User".into()));
         assert_eq!(sym_at(Language::TypeScript, ts, "x.all"), Some(Sym::Member { name: "all".into(), class: Some("Repo".into()), call: true, decl: false }));
+    }
+
+    #[test]
+    fn nested_closures_do_not_overflow_the_stack() {
+        // Chaque fonction fléchée voit la portée parente : la recherche remonte tous les
+        // niveaux. 4 000 niveaux suffisent à faire déborder 256 Ko de pile si chaque niveau
+        // coûtait un appel (au-delà, `Node::parent`, linéaire, rend le test lent).
+        const N: usize = 4_000;
+        let src = format!("<?php\n$x = new Foo();\n$f = {}$x;\n", "fn() => ".repeat(N));
+        let ty = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let tree = crate::phptypes::parse(&src).unwrap();
+                let inf = Infer::new(Language::Php, src.as_bytes(), &NoTypes);
+                inf.type_at(tree.root_node(), src.len() - 3)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(ty.as_deref(), Some("Foo"));
     }
 }

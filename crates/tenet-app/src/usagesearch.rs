@@ -227,7 +227,8 @@ impl RefCache {
         let _ = tenet_core::index_cache::save_tagged(&file, REFS_MAGIC, &tenet_core::index_cache::Key::current(), tag, entries);
     }
 
-    /// Les références d'un fichier ; `text` : le contenu d'un onglet modifié (pas gardé).
+    /// Les références d'un fichier ; `text` : le contenu d'un onglet modifié (pas gardé). Un
+    /// fichier minifié n'en a aucune : c'est une copie générée des sources, sans analyse.
     pub fn get(&self, index: &Arc<ProjectIndex>, root: &Path, rel: &Path, text: Option<&str>) -> Option<Parsed> {
         let lang = Language::from_path(rel);
         let family = Family::of(lang)?;
@@ -242,12 +243,16 @@ impl RefCache {
                 return Some(Parsed { text: owned, refs: r.clone() });
             }
         }
-        let rope = tenet_core::Rope::from_str(&owned);
-        let syntax = tenet_core::syntax::Syntax::new(lang, &rope)?;
-        let tree = syntax.tree()?;
-        let fns = |n: &str| index.function_ret(n);
-        let types = ProjectTypes { h: &index.hierarchy, family, fn_ret: &fns };
-        let refs = Arc::new(file_refs(lang, tree.root_node(), owned.as_bytes(), &types));
+        let refs = if minified(&owned) {
+            Arc::new(FileRefs::default())
+        } else {
+            let rope = tenet_core::Rope::from_str(&owned);
+            let syntax = tenet_core::syntax::Syntax::new(lang, &rope)?;
+            let tree = syntax.tree()?;
+            let fns = |n: &str| index.function_ret(n);
+            let types = ProjectTypes { h: &index.hierarchy, family, fn_ret: &fns };
+            Arc::new(file_refs(lang, tree.root_node(), owned.as_bytes(), &types))
+        };
         if text.is_none() {
             let mut g = self.0.lock().unwrap();
             // Une version plus récente de l'index a pu arriver pendant l'analyse : ces
@@ -368,6 +373,16 @@ pub(crate) fn for_each_parsed(index: &Arc<ProjectIndex>, cache: &RefCache, root:
             each(rel, &p);
         }
     });
+}
+
+/// Un fichier minifié (bundle généré) : lignes de plus de 300 caractères en moyenne, ou une
+/// ligne de plus de 10 000. Une source écrite à la main n'en a pas.
+pub(crate) fn minified(text: &str) -> bool {
+    if text.len() < 4096 {
+        return false;
+    }
+    let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    text.len() / lines > 300 || text.split('\n').any(|l| l.len() > 10_000)
 }
 
 /// Ce qu'une recherche d'usages vise, avec le filtre des receveurs.
@@ -716,5 +731,17 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod minified_tests {
+    #[test]
+    fn a_bundle_is_minified_and_a_source_is_not() {
+        let source = "function f(a) {\n  return a + 1;\n}\n".repeat(400);
+        assert!(!super::minified(&source));
+        let bundle = format!("!function(){{{}}}();\n", "var a=1;".repeat(2000));
+        assert!(super::minified(&bundle));
+        assert!(!super::minified("x"));
     }
 }

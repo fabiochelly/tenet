@@ -115,6 +115,7 @@ fn main() -> eframe::Result {
         println!("tenet {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    crash_log();
     platform::complete_path();
     // macOS : les fichiers du Finder (« Ouvrir avec ») arrivent par un événement, pas en argument.
     #[cfg(target_os = "macos")]
@@ -180,6 +181,25 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Une panique (sur n'importe quel fil) est ajoutée à crash.log dans le dossier de données,
+/// avec sa pile d'appels : lancé depuis le menu, Tenet n'a pas de sortie d'erreur visible.
+fn crash_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = platform::data_dir().join("crash.log");
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let trace = std::backtrace::Backtrace::force_capture();
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let entry = format!("--- tenet {} · {when} (secondes Unix) · fil « {thread} »\n{info}\n{trace}\n", env!("CARGO_PKG_VERSION"));
+        let _ = std::fs::create_dir_all(platform::data_dir());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+        default(info);
+    }));
 }
 
 /// La fenêtre sera-t-elle une fenêtre Wayland ? Même choix que winit : Wayland dès que

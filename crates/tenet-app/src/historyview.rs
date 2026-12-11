@@ -68,7 +68,20 @@ pub struct HistoryTab {
     dragging: bool,
     /// Pavé tactile sur la frise : points accumulés avant de changer de version.
     wheel_acc: f32,
+    /// Les versions enregistrées, lues sur un autre fil (200 copies de 2 Mo au plus).
+    loading: Option<Slot<Vec<Entry>>>,
+    /// Nombre de versions sur le disque (connu avant leur lecture).
+    listed: usize,
+    /// Versions en cours de préparation sur un autre fil (gros fichiers).
+    jobs: HashMap<usize, Slot<Rendered>>,
+    /// La vue attend la version choisie pour se placer sur ses changements (sautant ou non).
+    focus_pending: Option<bool>,
 }
+
+type Slot<T> = Arc<std::sync::Mutex<Option<T>>>;
+
+/// Au-delà de cette taille (les textes comparés), une version se prépare sur un autre fil.
+const ASYNC_BYTES: usize = 256 * 1024;
 
 fn lines_of(text: &str) -> Vec<String> {
     text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect()
@@ -89,18 +102,32 @@ pub fn ago(ms: u64) -> String {
 impl HistoryTab {
     pub fn new(path: PathBuf, current: &str, live_version: u64) -> Self {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut entries = vec![Entry { ms: None, bytes: current.len(), lines: Arc::new(lines_of(current)) }];
-        let mut last = current.to_string();
-        for v in crate::history::versions(&path) {
-            let Ok(text) = std::fs::read_to_string(&v.file) else { continue };
-            // Une version identique à la plus récente n'apporte rien.
-            if text == last {
-                continue;
-            }
-            entries.push(Entry { ms: Some(v.ms), bytes: text.len(), lines: Arc::new(lines_of(&text)) });
-            last = text;
-        }
-        let selected = if entries.len() > 1 { 1 } else { 0 };
+        let entries = vec![Entry { ms: None, bytes: current.len(), lines: Arc::new(lines_of(current)) }];
+        // Les copies se lisent sur un autre fil : la vue s'ouvre tout de suite.
+        let list = crate::history::versions(&path);
+        let listed = list.len();
+        let loading = (listed > 0).then(|| {
+            let slot: Slot<Vec<Entry>> = Default::default();
+            let out = slot.clone();
+            let mut last = current.to_string();
+            std::thread::spawn(move || {
+                let mut entries = Vec::new();
+                for v in list {
+                    let Ok(text) = std::fs::read_to_string(&v.file) else { continue };
+                    // Une version identique à la plus récente n'apporte rien.
+                    if text == last {
+                        continue;
+                    }
+                    entries.push(Entry { ms: Some(v.ms), bytes: text.len(), lines: Arc::new(lines_of(&text)) });
+                    last = text;
+                }
+                if let Ok(mut s) = out.lock() {
+                    *s = Some(entries);
+                }
+            });
+            slot
+        });
+        let selected = 0;
         let mut tab = Self {
             title: tr!("{} — historique", name),
             lang: Language::from_path(&path),
@@ -120,13 +147,54 @@ impl HistoryTab {
             strip_offset: f32::MAX,
             dragging: false,
             wheel_acc: 0.0,
+            loading,
+            listed,
+            jobs: HashMap::new(),
+            focus_pending: None,
         };
         tab.focus_step(true);
         tab
     }
 
     pub fn versions(&self) -> usize {
-        self.entries.len() - 1
+        if self.loading.is_some() { self.listed } else { self.entries.len() - 1 }
+    }
+
+    /// Ce qui est arrivé des autres fils : les versions lues, des versions préparées. Vrai si
+    /// un travail est encore en cours.
+    fn poll(&mut self) -> bool {
+        if let Some(slot) = &self.loading
+            && let Some(more) = slot.lock().ok().and_then(|mut s| s.take())
+        {
+            self.loading = None;
+            self.entries.extend(more);
+            // Ouverte sur la version la plus récente, comme avant la lecture en arrière-plan.
+            if self.selected == 0 && self.entries.len() > 1 {
+                self.selected = 1;
+                self.focus_step(true);
+            }
+        }
+        let done: Vec<usize> = self.jobs.iter().filter(|(_, s)| s.lock().is_ok_and(|s| s.is_some())).map(|(i, _)| *i).collect();
+        for i in done {
+            if let Some(r) = self.jobs.remove(&i).and_then(|s| s.lock().ok().and_then(|mut s| s.take())) {
+                self.evict();
+                self.cache.insert(i, r);
+                if i == self.selected
+                    && let Some(jump) = self.focus_pending.take()
+                {
+                    self.focus_step(jump);
+                }
+            }
+        }
+        self.loading.is_some() || !self.jobs.is_empty()
+    }
+
+    /// Au plus 9 versions préparées : la plus éloignée de la version choisie part.
+    fn evict(&mut self) {
+        if self.cache.len() > 8 {
+            let far = *self.cache.keys().max_by_key(|k| k.abs_diff(self.selected)).unwrap();
+            self.cache.remove(&far);
+        }
     }
 
     /// Le texte de l'éditeur a changé : l'entrée « actuelle » suit.
@@ -134,63 +202,42 @@ impl HistoryTab {
         self.live_version = version;
         self.entries[0] = Entry { ms: None, bytes: text.len(), lines: Arc::new(lines_of(text)) };
         self.cache.clear();
+        self.jobs.clear();
     }
 
+    /// Prépare la version `i` : ici pour un petit fichier, sur un autre fil sinon (deux
+    /// comparaisons et une analyse du texte : des dizaines de ms pour 2 Mo).
     fn render(&mut self, i: usize) {
-        if self.cache.contains_key(&i) {
+        if self.cache.contains_key(&i) || self.jobs.contains_key(&i) {
             return;
-        }
-        if self.cache.len() > 8 {
-            let far = *self.cache.keys().max_by_key(|k| k.abs_diff(self.selected)).unwrap();
-            self.cache.remove(&far);
         }
         let lines = self.entries[i].lines.clone();
         let now = self.entries[0].lines.clone();
-        let mut vs_now = vec![None; lines.len()];
-        let mut gone_before = Vec::new();
-        let (mut added, mut removed) = (0, 0);
-        if i > 0 {
-            // Ce qui différencie cette version de l'actuelle, vu depuis cette version.
-            for c in line_changes(&now, &lines) {
-                match c.kind {
-                    ChangeKind::Deleted => gone_before.push(c.lines.start),
-                    k => {
-                        for l in c.lines.clone() {
-                            if let Some(s) = vs_now.get_mut(l) {
-                                *s = Some(k);
-                            }
-                        }
-                    }
-                }
-                added += c.lines.len();
-                removed += c.old.len();
-            }
+        let newer = (i > 0).then(|| self.entries[i - 1].lines.clone());
+        let lang = self.lang;
+        let bytes = self.entries[i].bytes + self.entries[0].bytes + newer.as_ref().map_or(0, |_| self.entries[i - 1].bytes);
+        if bytes <= ASYNC_BYTES {
+            self.evict();
+            self.cache.insert(i, rendered(i, lines, now, newer, lang));
+            return;
         }
-        // Ce que cet enregistrement a changé : comparaison avec la version plus récente.
-        let mut step = vec![false; lines.len()];
-        let mut first_step = None;
-        if i > 0 {
-            let newer = self.entries[i - 1].lines.clone();
-            let changes: Vec<LineChange> = line_changes(&lines, &newer);
-            // `changes` décrit la plus récente par rapport à celle-ci : ses `old` sont ici.
-            for c in &changes {
-                let r = if c.old.is_empty() { c.old.start..(c.old.start + 1).min(lines.len()) } else { c.old.clone() };
-                for l in r {
-                    if let Some(s) = step.get_mut(l) {
-                        *s = true;
-                    }
-                }
-                first_step = first_step.or(Some(c.old.start));
+        let slot: Slot<Rendered> = Default::default();
+        let out = slot.clone();
+        std::thread::spawn(move || {
+            let r = rendered(i, lines, now, newer, lang);
+            if let Ok(mut s) = out.lock() {
+                *s = Some(r);
             }
-        }
-        let doc = Document::new(&lines.join("\n"), self.lang);
-        self.cache.insert(i, Rendered { doc, spans: HashMap::new(), vs_now, gone_before, step, first_step, added, removed });
+        });
+        self.jobs.insert(i, slot);
     }
 
     /// Place la vue sur ce que la version affichée a changé.
     fn focus_step(&mut self, jump: bool) {
         let i = self.selected;
         self.render(i);
+        // Préparée sur un autre fil : la vue se placera à son arrivée.
+        self.focus_pending = (!self.cache.contains_key(&i)).then_some(jump);
         if let Some(first) = self.cache.get(&i).and_then(|r| r.first_step) {
             self.target = (first as f32 - 6.0).max(0.0);
             if jump {
@@ -216,6 +263,9 @@ impl HistoryTab {
 
     pub fn show(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool) {
         let ctx = ui.ctx().clone();
+        if self.poll() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
         let full = ui.available_rect_before_wrap();
         let n = self.entries.len();
         let pad = 10.0;
@@ -411,7 +461,12 @@ impl HistoryTab {
                 r.spans.entry(a + k).or_insert(s);
             }
         }
-        let r = &self.cache[&i];
+        let Some(r) = self.cache.get(&i) else {
+            // Préparée sur un autre fil : bientôt là.
+            painter.text(body.center(), Align2::CENTER_CENTER, t("Chargement…"), FontId::proportional(13.0), theme::FAINT);
+            self.timeline(ui, strip);
+            return;
+        };
         let lines = self.entries[i].lines.clone();
         let step_fill = theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.13);
         for line in first..last {
@@ -430,7 +485,7 @@ impl HistoryTab {
             if let Some(c) = bar {
                 pt.rect_filled(Rect::from_min_size(pos2(code_x - 10.0, y + 1.0), vec2(3.0, row_h - 2.0)), 1.0, c);
             }
-            if r.gone_before.contains(&line) {
+            if r.gone_before.binary_search(&line).is_ok() {
                 let ty = y;
                 pt.add(egui::Shape::convex_polygon(vec![pos2(code_x - 11.0, ty - 4.0), pos2(code_x - 5.0, ty), pos2(code_x - 11.0, ty + 4.0)], theme::GIT_DELETED, Stroke::NONE));
             }
@@ -440,17 +495,22 @@ impl HistoryTab {
             let origin = pos2(code_x + 8.0 - self.hscroll, y + (row_h - laid.galley.size().y) / 2.0);
             pt.with_clip_rect(Rect::from_min_max(pos2(code_x, clip.top()), clip.max)).galley(origin, laid.galley, theme::CODE_TEXT);
         }
-        if total > 0 && r.gone_before.contains(&total) {
+        if total > 0 && r.gone_before.binary_search(&total).is_ok() {
             let y = body.top() + 4.0 + (total as f32 - first as f32 - frac) * row_h;
             pt.add(egui::Shape::convex_polygon(vec![pos2(code_x - 11.0, y - 4.0), pos2(code_x - 5.0, y), pos2(code_x - 11.0, y + 4.0)], theme::GIT_DELETED, Stroke::NONE));
         }
         // Repères à droite : lignes changées par cet enregistrement.
         if total > 0 {
             let lane = Rect::from_min_max(pos2(body.max.x - 8.0, body.top() + 4.0), pos2(body.max.x - 3.0, body.bottom() - 4.0));
+            // Un repère par pixel au plus (27 000 lignes changées : pas 27 000 rectangles).
+            let mut drawn = f32::NEG_INFINITY;
             for (l, s) in r.step.iter().enumerate() {
                 if *s {
-                    let y = lane.top() + lane.height() * l as f32 / total as f32;
-                    pt.rect_filled(Rect::from_min_max(pos2(lane.min.x, y), pos2(lane.max.x, y + 2.0)), 1.0, theme::ACCENT);
+                    let y = (lane.top() + lane.height() * l as f32 / total as f32).floor();
+                    if y > drawn {
+                        pt.rect_filled(Rect::from_min_max(pos2(lane.min.x, y), pos2(lane.max.x, y + 2.0)), 1.0, theme::ACCENT);
+                        drawn = y;
+                    }
                 }
             }
             let a = lane.top() + lane.height() * self.scroll / total as f32;
@@ -563,6 +623,52 @@ impl HistoryTab {
     }
 }
 
+/// Ce qu'il faut pour dessiner la version `i` (`lines`) : comparée à l'actuelle (`now`) et à la
+/// plus récente qu'elle (`newer`).
+fn rendered(i: usize, lines: Arc<Vec<String>>, now: Arc<Vec<String>>, newer: Option<Arc<Vec<String>>>, lang: Language) -> Rendered {
+    let mut vs_now = vec![None; lines.len()];
+    let mut gone_before = Vec::new();
+    let (mut added, mut removed) = (0, 0);
+    if i > 0 {
+        // Ce qui différencie cette version de l'actuelle, vu depuis cette version.
+        for c in line_changes(&now, &lines) {
+            match c.kind {
+                ChangeKind::Deleted => gone_before.push(c.lines.start),
+                k => {
+                    for l in c.lines.clone() {
+                        if let Some(s) = vs_now.get_mut(l) {
+                            *s = Some(k);
+                        }
+                    }
+                }
+            }
+            added += c.lines.len();
+            removed += c.old.len();
+        }
+    }
+    // Cherchées par dichotomie au dessin.
+    gone_before.sort_unstable();
+    // Ce que cet enregistrement a changé : comparaison avec la version plus récente.
+    let mut step = vec![false; lines.len()];
+    let mut first_step = None;
+    if i > 0 {
+        let newer = newer.unwrap_or_default();
+        let changes: Vec<LineChange> = line_changes(&lines, &newer);
+        // `changes` décrit la plus récente par rapport à celle-ci : ses `old` sont ici.
+        for c in &changes {
+            let r = if c.old.is_empty() { c.old.start..(c.old.start + 1).min(lines.len()) } else { c.old.clone() };
+            for l in r {
+                if let Some(s) = step.get_mut(l) {
+                    *s = true;
+                }
+            }
+            first_step = first_step.or(Some(c.old.start));
+        }
+    }
+    let doc = Document::new(&lines.join("\n"), lang);
+    Rendered { doc, spans: HashMap::new(), vs_now, gone_before, step, first_step, added, removed }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +698,10 @@ mod tests {
             strip_offset: 0.0,
             dragging: false,
             wheel_acc: 0.0,
+            loading: None,
+            listed: 2,
+            jobs: HashMap::new(),
+            focus_pending: None,
         };
         tab.render(1);
         tab.render(2);
@@ -603,5 +713,27 @@ mod tests {
         // Version 2 : « d » manquait, ajouté ensuite (triangle en fin de fichier).
         assert_eq!(r2.gone_before, [3]);
         assert_eq!(r2.first_step, Some(3));
+    }
+
+    /// Une grosse version se prépare sur un autre fil, puis arrive dans le cache ; la vue s'y
+    /// place alors.
+    #[test]
+    fn big_versions_render_off_thread() {
+        let now: String = (0..60_000).map(|i| format!("ligne {i}\n")).collect();
+        let old = now.replace("ligne 50000\n", "autrefois\n");
+        let mut tab = HistoryTab::new(PathBuf::from("/nulle/part/x.txt"), &now, 0);
+        assert_eq!(tab.versions(), 0);
+        tab.entries.push(Entry { ms: Some(1), bytes: old.len(), lines: Arc::new(lines_of(&old)) });
+        tab.selected = 1;
+        tab.focus_step(true);
+        assert!(tab.jobs.contains_key(&1) && tab.focus_pending == Some(true));
+        let t0 = std::time::Instant::now();
+        while tab.poll() {
+            assert!(t0.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let r = &tab.cache[&1];
+        assert_eq!((r.added, r.removed, r.first_step), (1, 1, Some(50_000)));
+        assert_eq!(tab.scroll, 50_000.0 - 6.0);
     }
 }

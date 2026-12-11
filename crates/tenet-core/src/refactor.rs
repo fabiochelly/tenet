@@ -123,6 +123,12 @@ fn ancestors(n: Node) -> impl Iterator<Item = Node> {
     std::iter::successors(Some(n), |x| x.parent())
 }
 
+/// `n` et ses ancêtres, calculés d'un coup depuis la racine : `ancestors` (un `parent` par pas)
+/// est quadratique quand il faut remonter loin dans un arbre profond.
+fn ancestors_in<'a>(root: Node<'a>, n: Node<'a>) -> impl Iterator<Item = Node<'a>> {
+    crate::syntax::ancestors(root, n).into_iter()
+}
+
 fn is_function(f: Fam, kind: &str) -> bool {
     match f {
         Fam::Php => matches!(kind, "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function"),
@@ -540,23 +546,39 @@ fn last_ident(s: &str) -> &str {
 
 /// Nom suggéré (sans `$`) pour une expression.
 fn suggest_base(f: Fam, n: Node, src: &[u8]) -> String {
+    // Les enveloppes (parenthèses, `(int)`, `$a[0]`) se traversent sans récursion :
+    // `$a[0][0][0]…` sur des milliers de niveaux ferait déborder la pile. Le nom vient de
+    // l'expression intérieure, comme le faisait l'appel récursif.
+    // `checked` : une enveloppe autre que des parenthèses vérifie le nom (vide → « value »).
+    let mut n = n;
+    let mut checked = false;
+    loop {
+        let inner = match n.kind() {
+            "parenthesized_expression" => n.named_child(0),
+            "subscript_expression" | "subscript" if subscript_key(f, n, src).is_none() => {
+                checked = true;
+                n.named_child(0)
+            }
+            "cast_expression" => {
+                checked = true;
+                n.child_by_field_name("value")
+            }
+            _ => break,
+        };
+        match inner {
+            Some(c) => n = c,
+            None => return if checked { "value".into() } else { String::new() },
+        }
+    }
     let field = |name: &str| n.child_by_field_name(name).map(|c| text(c, src).to_string());
     let name = match n.kind() {
-        "parenthesized_expression" => return n.named_child(0).map(|c| suggest_base(f, c, src)).unwrap_or_default(),
         "function_call_expression" => field("function").map(|s| from_callee(last_ident(&s), f)),
         "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" | "member_access_expression" | "nullsafe_member_access_expression" | "scoped_property_access_expression" => field("name").map(|s| from_callee(s.trim_start_matches('$'), f)),
         "class_constant_access_expression" => n.named_child(1).map(|c| words(text(c, src)).join("_")),
         "call_expression" | "call" => field("function").map(|s| from_callee(last_ident(&s), f)),
         "member_expression" => field("property").map(|s| from_callee(&s, f)),
         "attribute" => field("attribute").map(|s| from_callee(&s, f)),
-        "subscript_expression" | "subscript" => {
-            let idx = n.child_by_field_name("index").or_else(|| n.child_by_field_name("subscript")).or_else(|| n.named_child(1));
-            let key = idx.map(|i| text(i, src)).filter(|k| k.starts_with(['\'', '"'])).map(|k| words(k)).filter(|w| !w.is_empty());
-            match key {
-                Some(ws) => Some(if f == Fam::Py { ws.join("_") } else { camel(&ws) }),
-                None => n.named_child(0).map(|c| suggest_base(f, c, src)),
-            }
-        }
+        "subscript_expression" | "subscript" => subscript_key(f, n, src),
         "object_creation_expression" | "new_expression" => {
             let class = n.named_children(&mut n.walk()).find(|c| matches!(c.kind(), "name" | "qualified_name" | "identifier" | "member_expression")).map(|c| text(c, src).to_string());
             class.map(|c| camel(&words(last_ident(&c))))
@@ -572,13 +594,19 @@ fn suggest_base(f: Fam, n: Node, src: &[u8]) -> String {
         "array_creation_expression" | "array" | "list" => Some("items".into()),
         "dictionary" | "object" => Some(if f == Fam::Js { "options" } else { "data" }.into()),
         "anonymous_function" | "arrow_function" | "function_expression" | "lambda" => Some("callback".into()),
-        "cast_expression" => n.child_by_field_name("value").map(|c| suggest_base(f, c, src)),
         "variable_name" | "identifier" => Some(text(n, src).trim_start_matches('$').to_string()),
         _ => None,
     };
     let name = name.unwrap_or_default();
     let ok = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && name.chars().all(|c| c.is_alphanumeric() || c == '_');
     if ok { name } else { "value".into() }
+}
+
+/// Le nom tiré de la clé littérale d'un accès (`$row['user_id']` → userId), s'il y en a une.
+fn subscript_key(f: Fam, n: Node, src: &[u8]) -> Option<String> {
+    let idx = n.child_by_field_name("index").or_else(|| n.child_by_field_name("subscript")).or_else(|| n.named_child(1));
+    let ws = idx.map(|i| text(i, src)).filter(|k| k.starts_with(['\'', '"'])).map(|k| words(k)).filter(|w| !w.is_empty())?;
+    Some(if f == Fam::Py { ws.join("_") } else { camel(&ws) })
 }
 
 fn is_keyword(f: Fam, name: &str) -> bool {
@@ -614,7 +642,7 @@ fn exact_expression<'a>(f: Fam, root: Node<'a>, src: &[u8], sel: Range<usize>, s
         return None;
     }
     let n = node_at(root, a..b)?;
-    let same: Vec<Node> = ancestors(n).take_while(|x| x.byte_range() == (a..b)).collect();
+    let same: Vec<Node> = ancestors_in(root, n).take_while(|x| x.byte_range() == (a..b)).collect();
     if let Some(e) = same.iter().rev().find(|x| extractable(f, **x)) {
         return Some(*e);
     }
@@ -640,7 +668,7 @@ pub fn expression_candidates(lang: Language, root: Node, src: &[u8], sel: Range<
     let mut out: Vec<Candidate> = Vec::new();
     for p in [pos, pos.saturating_sub(1)] {
         let Some(start) = root.descendant_for_byte_range(p, p) else { continue };
-        for n in ancestors(start) {
+        for n in ancestors_in(root, start) {
             if is_block(f, n.kind()) || is_function(f, n.kind()) && !extractable(f, n) {
                 break;
             }
@@ -703,7 +731,7 @@ fn hoist_problem(f: Fam, n: Node, stmt: Node) -> Option<&'static str> {
 
 /// Les occurrences d'une expression (même texte, même type) dans sa portée.
 fn same_expressions<'a>(f: Fam, root: Node<'a>, src: &[u8], expr: Range<usize>) -> Vec<Node<'a>> {
-    let Some(target) = node_at(root, expr.clone()).and_then(|n| ancestors(n).find(|a| a.byte_range() == expr && extractable(f, *a))) else { return Vec::new() };
+    let Some(target) = node_at(root, expr.clone()).and_then(|n| ancestors_in(root, n).find(|a| a.byte_range() == expr && extractable(f, *a))) else { return Vec::new() };
     let scope = scope_of(f, target);
     let want = text(target, src);
     let mut out = Vec::new();
@@ -733,7 +761,7 @@ pub fn count_occurrences(lang: Language, root: Node, src: &[u8], expr: Range<usi
 /// Le nom suggéré pour la variable (avec `$` en PHP), libre dans la portée.
 pub fn suggest_variable(lang: Language, root: Node, src: &[u8], expr: Range<usize>) -> String {
     let Some(f) = fam(lang) else { return String::new() };
-    let Some(n) = node_at(root, expr.clone()).and_then(|n| ancestors(n).find(|a| a.byte_range() == expr)) else { return String::new() };
+    let Some(n) = node_at(root, expr.clone()).and_then(|n| ancestors_in(root, n).find(|a| a.byte_range() == expr)) else { return String::new() };
     let mut base = suggest_base(f, n, src);
     if is_keyword(f, &base) {
         base = format!("{base}_value");
@@ -760,7 +788,7 @@ pub fn extract_variable(lang: Language, root: Node, src: &[u8], expr: Range<usiz
     if !valid_identifier(f, &name) {
         return Err("Nom invalide");
     }
-    let target = node_at(root, expr.clone()).and_then(|n| ancestors(n).find(|a| a.byte_range() == expr && extractable(f, *a))).ok_or("Sélectionnez une expression")?;
+    let target = node_at(root, expr.clone()).and_then(|n| ancestors_in(root, n).find(|a| a.byte_range() == expr && extractable(f, *a))).ok_or("Sélectionnez une expression")?;
     let occurrences = if all { same_expressions(f, root, src, expr.clone()) } else { vec![target] };
     let occurrences = if occurrences.is_empty() { vec![target] } else { occurrences };
     // L'instruction avant laquelle déclarer : dans le bloc commun à toutes les occurrences.
@@ -887,11 +915,11 @@ pub fn literal_at(lang: Language, root: Node, src: &[u8], sel: Range<usize>) -> 
         let a = sel.start + (s.len() - s.trim_start().len());
         let b = sel.end - (s.len() - s.trim_end().len());
         let n = node_at(root, a..b)?;
-        return ancestors(n).take_while(|x| x.byte_range() == (a..b)).find(|x| is_literal(f, *x, src) && !in_string(*x)).map(|x| x.byte_range());
+        return ancestors_in(root, n).take_while(|x| x.byte_range() == (a..b)).find(|x| is_literal(f, *x, src) && !in_string(*x)).map(|x| x.byte_range());
     }
     for p in [sel.start, sel.start.saturating_sub(1)] {
         if let Some(n) = root.descendant_for_byte_range(p, p)
-            && let Some(l) = ancestors(n).take(4).find(|x| is_literal(f, *x, src))
+            && let Some(l) = ancestors_in(root, n).take(4).find(|x| is_literal(f, *x, src))
             && !in_string(l)
         {
             // -1 : le signe avec le nombre.
@@ -973,7 +1001,7 @@ fn same_literals<'a>(f: Fam, scope: Node<'a>, src: &[u8], target: Node<'a>) -> V
 /// Nombre d'occurrences du littéral là où la constante serait visible (classe ou fichier).
 pub fn count_literals(lang: Language, root: Node, src: &[u8], lit: Range<usize>) -> usize {
     let Some(f) = fam(lang) else { return 0 };
-    let Some(target) = node_at(root, lit.clone()).and_then(|n| ancestors(n).find(|a| a.byte_range() == lit && is_literal(f, *a, src))) else { return 0 };
+    let Some(target) = node_at(root, lit.clone()).and_then(|n| ancestors_in(root, n).find(|a| a.byte_range() == lit && is_literal(f, *a, src))) else { return 0 };
     let scope = if f == Fam::Php { class_of(f, target).unwrap_or(root) } else { root };
     same_literals(f, scope, src, target).len()
 }
@@ -988,7 +1016,7 @@ pub fn extract_constant(lang: Language, root: Node, src: &[u8], lit: Range<usize
     if !valid_identifier(f, &probe) || name.starts_with('$') {
         return Err("Nom invalide");
     }
-    let target = node_at(root, lit.clone()).and_then(|n| ancestors(n).find(|a| a.byte_range() == lit && is_literal(f, *a, src))).ok_or("Sélectionnez un littéral (chaîne, nombre)")?;
+    let target = node_at(root, lit.clone()).and_then(|n| ancestors_in(root, n).find(|a| a.byte_range() == lit && is_literal(f, *a, src))).ok_or("Sélectionnez un littéral (chaîne, nombre)")?;
     let value = text(target, src);
     let class = if f == Fam::Php { class_of(f, target) } else { None };
     let scope = class.unwrap_or(root);
@@ -1190,12 +1218,12 @@ pub fn inline_variable(lang: Language, root: Node, src: &[u8], pos: usize) -> Re
         }
         let in_string = p.is_some_and(|p| matches!(p.kind(), "encapsed_string" | "heredoc_body" | "heredoc"));
         let in_interpolation = r.node.parent().is_some_and(|p| matches!(p.kind(), "interpolation" | "template_substitution"));
-        let deep_in_string = !in_string && !in_interpolation && ancestors(r.node).take_while(|a| a.id() != stmt.id()).any(|a| matches!(a.kind(), "encapsed_string" | "heredoc_body" | "heredoc"));
+        let deep_in_string = !in_string && !in_interpolation && ancestors_in(root, r.node).take_while(|a| a.id() != stmt.id()).any(|a| matches!(a.kind(), "encapsed_string" | "heredoc_body" | "heredoc"));
         if deep_in_string && value.kind() != "variable_name" {
             return Err("La variable est utilisée dans une chaîne");
         }
         // isset(), unset() et les passages par référence veulent une variable.
-        if f == Fam::Php && value.kind() != "variable_name" && ancestors(r.node).skip(1).take(3).any(|a| matches!(a.kind(), "unset_statement") || (a.kind() == "function_call_expression" && a.child_by_field_name("function").is_some_and(|fun| text(fun, src).eq_ignore_ascii_case("isset"))) || a.kind() == "by_ref") {
+        if f == Fam::Php && value.kind() != "variable_name" && ancestors_in(root, r.node).skip(1).take(3).any(|a| matches!(a.kind(), "unset_statement") || (a.kind() == "function_call_expression" && a.child_by_field_name("function").is_some_and(|fun| text(fun, src).eq_ignore_ascii_case("isset"))) || a.kind() == "by_ref") {
             return Err("La variable est passée à isset(), unset() ou par référence");
         }
         let replacement = if in_string {
@@ -1203,7 +1231,7 @@ pub fn inline_variable(lang: Language, root: Node, src: &[u8], pos: usize) -> Re
                 return Err("La variable est utilisée dans une chaîne");
             }
             if src.get(r.node.start_byte().wrapping_sub(1)) == Some(&b'{') { vtext.to_string() } else { format!("{{{vtext}}}") }
-        } else if in_interpolation && !atomic(f, value.kind()) || (vtext.starts_with('{') && ancestors(r.node).take_while(|a| a.id() != stmt.id()).any(|a| matches!(a.kind(), "interpolation" | "template_substitution"))) {
+        } else if in_interpolation && !atomic(f, value.kind()) || (vtext.starts_with('{') && ancestors_in(root, r.node).take_while(|a| a.id() != stmt.id()).any(|a| matches!(a.kind(), "interpolation" | "template_substitution"))) {
             format!("({vtext})")
         } else if f == Fam::Py && vtext.contains('\n') && !py_bracketed(value.kind()) {
             format!("({vtext})")
@@ -1342,7 +1370,7 @@ pub fn extract_method(lang: Language, root: Node, src: &[u8], sel: Range<usize>,
     let scope = scope_of(f, nodes[0]);
     let vars = variables(f, scope, src);
     // Une boucle autour de la sélection : ce qui est lu en haut de la boucle sert « après ».
-    let looping = ancestors(nodes[0]).take_while(|a| a.id() != scope.id()).find(|a| matches!(a.kind(), "while_statement" | "do_statement" | "for_statement" | "foreach_statement" | "for_in_statement"));
+    let looping = ancestors_in(root, nodes[0]).take_while(|a| a.id() != scope.id()).find(|a| matches!(a.kind(), "while_statement" | "do_statement" | "for_statement" | "foreach_statement" | "for_in_statement"));
     let mut params: Vec<(usize, &str)> = Vec::new();
     let mut outputs: Vec<(usize, &str)> = Vec::new();
     let mut declared_inside: HashMap<&str, bool> = HashMap::new();
@@ -1375,11 +1403,11 @@ pub fn extract_method(lang: Language, root: Node, src: &[u8], sel: Range<usize>,
     // L'endroit de la nouvelle méthode : après le membre de classe (ou la fonction de tête).
     let class = class_of(f, nodes[0]).filter(|c| scope.id() != root.id() && c.byte_range().contains(&scope.start_byte()));
     let host = match class {
-        Some(c) => ancestors(nodes[0]).find(|a| a.parent().is_some_and(|p| p.parent().is_some_and(|g| g.id() == c.id()) || p.id() == c.id())).ok_or("Classe sans corps")?,
-        None => ancestors(nodes[nodes.len() - 1]).find(|a| a.parent().is_some_and(|p| p.id() == root.id())).ok_or("Pas d'endroit où placer la fonction")?,
+        Some(c) => ancestors_in(root, nodes[0]).find(|a| a.parent().is_some_and(|p| p.parent().is_some_and(|g| g.id() == c.id()) || p.id() == c.id())).ok_or("Classe sans corps")?,
+        None => ancestors_in(root, nodes[nodes.len() - 1]).find(|a| a.parent().is_some_and(|p| p.id() == root.id())).ok_or("Pas d'endroit où placer la fonction")?,
     };
-    let host = if f == Fam::Py { ancestors(host).find(|a| a.parent().is_some_and(|p| p.kind() == "decorated_definition")).and_then(|a| a.parent()).unwrap_or(host) } else { host };
-    let enclosing = ancestors(nodes[0]).find(|a| matches!(a.kind(), "method_declaration" | "method_definition" | "function_definition"));
+    let host = if f == Fam::Py { ancestors_in(root, host).find(|a| a.parent().is_some_and(|p| p.kind() == "decorated_definition")).and_then(|a| a.parent()).unwrap_or(host) } else { host };
+    let enclosing = ancestors_in(root, nodes[0]).find(|a| matches!(a.kind(), "method_declaration" | "method_definition" | "function_definition"));
     let is_static = class.is_some()
         && enclosing.is_some_and(|m| match f {
             Fam::Php => named_children(m).iter().any(|c| c.kind() == "static_modifier"),
@@ -1440,7 +1468,7 @@ pub fn extract_method(lang: Language, root: Node, src: &[u8], sel: Range<usize>,
                 let decl = if f == Fam::Js {
                     let inside: Vec<bool> = outputs.iter().map(|o| declared_inside.get(o).copied().unwrap_or(false)).collect();
                     if inside.iter().all(|&b| b) {
-                        let kw = vars.get(outputs[0]).and_then(|o| o.iter().find(|x| x.access == Access::Declare)).and_then(|o| ancestors(o.node).find(|a| matches!(a.kind(), "lexical_declaration" | "variable_declaration"))).map(|d| text(d, src).split_whitespace().next().unwrap_or("let").to_string()).unwrap_or_else(|| "let".into());
+                        let kw = vars.get(outputs[0]).and_then(|o| o.iter().find(|x| x.access == Access::Declare)).and_then(|o| ancestors_in(root, o.node).find(|a| matches!(a.kind(), "lexical_declaration" | "variable_declaration"))).map(|d| text(d, src).split_whitespace().next().unwrap_or("let").to_string()).unwrap_or_else(|| "let".into());
                         format!("{kw} ")
                     } else if inside.iter().any(|&b| b) {
                         return Err("Les variables rendues sont déclarées pour certaines avant la sélection, pour d'autres dedans");
@@ -1468,7 +1496,7 @@ pub fn extract_method(lang: Language, root: Node, src: &[u8], sel: Range<usize>,
     let gap = if f == Fam::Py && !as_method { "\n\n\n" } else { "\n\n" };
     // Python n'a pas de remontée des déclarations : au niveau du module, la fonction va avant.
     let module_level = f == Fam::Py && scope.id() == root.id();
-    let first_top = ancestors(nodes[0]).find(|a| a.parent().is_some_and(|p| p.id() == root.id())).unwrap_or(nodes[0]);
+    let first_top = ancestors_in(root, nodes[0]).find(|a| a.parent().is_some_and(|p| p.id() == root.id())).unwrap_or(nodes[0]);
     let insert = if module_level { (first_top.start_byte(), format!("{decl}{gap}")) } else { (host.end_byte(), format!("{gap}{decl}")) };
     if !module_level && host.end_byte() > range.start && host.end_byte() < range.end {
         return Err("Pas d'endroit où placer la fonction");
@@ -1560,7 +1588,7 @@ fn signature_of(f: Fam, d: Node, src: &[u8]) -> Option<Signature> {
 pub fn signature_at(lang: Language, root: Node, src: &[u8], pos: usize) -> Option<Signature> {
     let f = fam(lang)?;
     let n = root.descendant_for_byte_range(pos, pos)?;
-    let d = ancestors(n).find(|a| is_decl(a.kind()))?;
+    let d = ancestors_in(root, n).find(|a| is_decl(a.kind()))?;
     signature_of(f, d, src)
 }
 
@@ -1568,7 +1596,7 @@ pub fn signature_at(lang: Language, root: Node, src: &[u8], pos: usize) -> Optio
 pub fn called_name_at(lang: Language, root: Node, src: &[u8], pos: usize) -> Option<String> {
     let f = fam(lang)?;
     let n = root.descendant_for_byte_range(pos, pos)?;
-    let call = ancestors(n).take(4).find(|a| matches!(a.kind(), "function_call_expression" | "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" | "call_expression" | "call"))?;
+    let call = ancestors_in(root, n).take(4).find(|a| matches!(a.kind(), "function_call_expression" | "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" | "call_expression" | "call"))?;
     let callee = callee_name(f, call, src)?;
     // Le curseur sur le nom, pas dans les arguments.
     let args = call.child_by_field_name("arguments")?;
@@ -1634,7 +1662,7 @@ pub fn change_signature_declaration(lang: Language, root: Node, src: &[u8], sig:
     edits.push((sig.params_range.start + 1..sig.params_range.end - 1, inner));
     // Paramètres renommés : leurs occurrences dans le corps.
     if let Some(body) = sig.body_range.clone()
-        && let Some(decl) = node_at(root, body.clone()).and_then(|b| ancestors(b).find(|a| is_decl(a.kind())))
+        && let Some(decl) = node_at(root, body.clone()).and_then(|b| ancestors_in(root, b).find(|a| is_decl(a.kind())))
     {
         let vars = variables(f, decl, src);
         for p in params {
@@ -1861,7 +1889,7 @@ pub fn class_to_move(lang: Language, root: Node, src: &[u8], pos: usize) -> Opti
         return None;
     }
     let n = root.descendant_for_byte_range(pos, pos)?;
-    let c = ancestors(n).find(|a| matches!(a.kind(), "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration"))?;
+    let c = ancestors_in(root, n).find(|a| matches!(a.kind(), "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration"))?;
     let top = c.parent().is_some_and(|p| p.kind() == "program" || (p.kind() == "compound_statement" && p.parent().is_some_and(|g| g.kind() == "namespace_definition")));
     if !top {
         return None;
@@ -1964,7 +1992,7 @@ pub fn available(lang: Language, root: Node, src: &[u8], sel: Range<usize>) -> V
     }
     if sel.start == sel.end
         && let Some(n) = root.descendant_for_byte_range(sel.start, sel.start)
-        && let Some(d) = ancestors(n).find(|a| is_decl(a.kind()))
+        && let Some(d) = ancestors_in(root, n).find(|a| is_decl(a.kind()))
         && d.child_by_field_name("body").is_none_or(|b| sel.start <= b.start_byte())
     {
         out.push("Changer la signature…");
@@ -1972,7 +2000,7 @@ pub fn available(lang: Language, root: Node, src: &[u8], sel: Range<usize>) -> V
     if sel.start == sel.end
         && let Some(m) = class_to_move(lang, root, src, sel.start)
         && !m.alone
-        && root.descendant_for_byte_range(sel.start, sel.start).is_some_and(|n| !ancestors(n).any(|a| a.kind() == "declaration_list"))
+        && root.descendant_for_byte_range(sel.start, sel.start).is_some_and(|n| !ancestors_in(root, n).any(|a| a.kind() == "declaration_list"))
     {
         out.push("Déplacer la classe dans son fichier…");
     }

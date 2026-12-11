@@ -152,6 +152,7 @@ pub enum Cmd {
     ToggleTests,
     // Aide
     Guide,
+    SlowLog,
     About,
 }
 
@@ -214,7 +215,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::CloseTab, "close_tab", "Fermer l'onglet", "Ctrl-F4", App),
     e(Cmd::ReopenTab, "reopen_tab", "Rouvrir l'onglet fermé", "Ctrl-Maj-T", App),
     e(Cmd::Quit, "quit", "Quitter", "", App),
-    e(Cmd::Undo, "undo", "Annuler", "Ctrl-Z", Editor),
+    e(Cmd::Undo, "undo", "Annuler§défaire", "Ctrl-Z", Editor),
     e(Cmd::Redo, "redo", "Rétablir", "Ctrl-Maj-Z", Editor),
     e(Cmd::Cut, "cut", "Couper", "Ctrl-X", Fixed),
     e(Cmd::Copy, "copy", "Copier", "Ctrl-C", Fixed),
@@ -341,6 +342,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::RerunFailedTests, "rerun_failed_tests", "Relancer les échecs", "", App),
     e(Cmd::ToggleTests, "toggle_tests", "Résultats des tests", "", App),
     e(Cmd::Guide, "guide", "Guide interactif…", "Maj-F1", App),
+    e(Cmd::SlowLog, "slow_log", "Journal des lenteurs et des plantages", "", App),
     e(Cmd::About, "about", "À propos de tenet", "", App),
 ];
 
@@ -472,7 +474,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
     ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Settings), Some(Cmd::Keymap), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
-    ("Aide", &[Some(Cmd::Guide), Some(Cmd::Palette), Some(Cmd::About)]),
+    ("Aide", &[Some(Cmd::Guide), Some(Cmd::Palette), None, Some(Cmd::SlowLog), Some(Cmd::About)]),
 ];
 
 /// Le menu principal (hamburger) : ces commandes à plat…
@@ -579,6 +581,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests => I::Bolt,
         Cmd::ToggleTests => I::IjTestRoot,
         Cmd::Guide => I::Help,
+        Cmd::SlowLog => I::Bolt,
         Cmd::About => I::Info,
     })
 }
@@ -666,6 +669,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests | Cmd::ToggleTests => "test tests phpunit pest jest vitest cargo run lancer exécuter unit unitaires",
         Cmd::ParameterInfo => "parameters paramètres signature arguments hint",
         Cmd::MarkdownPreview => "markdown md preview aperçu readme rendu",
+        Cmd::SlowLog => "lent lenteur slow performance gel freeze plantage crash journal log watchdog chien de garde",
         Cmd::Guide => "guide aide help tutoriel tutorial comment how pas à pas didacticiel",
         _ => "",
     }

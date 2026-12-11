@@ -93,13 +93,11 @@ fn parse(lang: Language, src: &str) -> Option<Tree> {
 /// La classe qui contient l'octet `pos`.
 fn class_at<'t>(root: Node<'t>, pos: usize, kinds: &[&str]) -> Option<Node<'t>> {
     // Au bout d'une classe (fin de son dernier membre), l'octet d'avant y est encore.
+    // Ancêtres calculés d'un coup (`parent` en boucle est quadratique sur un arbre profond).
     for p in [pos, pos.saturating_sub(1)] {
-        let mut n = root.descendant_for_byte_range(p, p);
-        while let Some(x) = n {
-            if kinds.contains(&x.kind()) {
-                return Some(x);
-            }
-            n = x.parent();
+        let Some(n) = root.descendant_for_byte_range(p, p) else { continue };
+        if let Some(&x) = crate::syntax::ancestors(root, n).iter().find(|x| kinds.contains(&x.kind())) {
+            return Some(x);
         }
     }
     None

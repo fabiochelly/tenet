@@ -133,18 +133,28 @@ const REUSE_MIN_NODES: usize = 48;
 
 /// Comme `outline`, en reprenant le travail du parcours précédent (`reuse`, mis à jour).
 pub fn outline_reusing(syntax: &Syntax, rope: &Rope, reuse: &mut Option<Reuse>) -> Vec<OutlineItem> {
-    if syntax.language == Language::Css {
+    match syntax.tree() {
+        Some(tree) => outline_parts(syntax.config, syntax.language, tree, rope, reuse),
+        None => {
+            *reuse = None;
+            Vec::new()
+        }
+    }
+}
+
+/// Comme `outline_reusing`, à partir des morceaux de l'analyse (utilisable sur un autre fil).
+pub(crate) fn outline_parts(config: &crate::syntax::LangConfig, language: Language, tree: &Tree, rope: &Rope, reuse: &mut Option<Reuse>) -> Vec<OutlineItem> {
+    if language == Language::Css {
         *reuse = None;
-        let Some(tree) = syntax.tree() else { return Vec::new() };
         let mut items = Vec::new();
         css_walk(tree.root_node(), 0, rope, &mut items);
         return items;
     }
-    let (Some(query), Some(tree)) = (&syntax.config.outline, syntax.tree()) else {
+    let Some(query) = &config.outline else {
         *reuse = None;
         return Vec::new();
     };
-    let mut items = match simple_patterns(syntax.language) {
+    let mut items = match simple_patterns(language) {
         Some(patterns) => {
             let mut empty = std::collections::HashSet::new();
             let items = outline_walk(tree, patterns, rope, reuse.as_ref().map(|r| &r.empty), &mut empty);
@@ -289,6 +299,10 @@ mod tests {
 
 /// La structure d'une feuille CSS : chaque règle sous ses sélecteurs (`.btn, .btn:hover`), et
 /// les règles @ (`@media (max-width: 600px)`) avec les règles qu'elles contiennent en dessous.
+///
+/// Sans récursion (des blocs imbriqués sur des milliers de niveaux feraient déborder la pile) :
+/// une pile de nœuds à lire, chacun avec sa profondeur, dans l'ordre de la version récursive
+/// (une règle, puis ses règles imbriquées, puis la suivante).
 fn css_walk(node: Node, depth: usize, rope: &Rope, out: &mut Vec<OutlineItem>) {
     let text = |n: Node| {
         let r = n.byte_range();
@@ -296,8 +310,16 @@ fn css_walk(node: Node, depth: usize, rope: &Rope, out: &mut Vec<OutlineItem>) {
         let one: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         if one.chars().count() > 90 { format!("{}…", one.chars().take(90).collect::<String>()) } else { one }
     };
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    // (nœud, profondeur, bloc dont lire les enfants ?)
+    let mut stack = vec![(node, depth, true)];
+    while let Some((node, depth, is_block)) = stack.pop() {
+        if is_block {
+            let mut cursor = node.walk();
+            let kids: Vec<Node> = node.named_children(&mut cursor).collect();
+            stack.extend(kids.into_iter().rev().map(|c| (c, depth, false)));
+            continue;
+        }
+        let child = node;
         let kind = child.kind();
         let (name, item_kind) = match kind {
             "rule_set" => match child.child_by_field_name("selectors").or_else(|| child.named_child(0).filter(|c| c.kind() == "selectors")) {
@@ -319,9 +341,8 @@ fn css_walk(node: Node, depth: usize, rope: &Rope, out: &mut Vec<OutlineItem>) {
         out.push(OutlineItem { kind: item_kind, name, line: child.start_position().row, top_line: child.start_position().row, end_line: child.end_position().row, depth: depth.min(8) });
         // Règles imbriquées (@media, CSS imbriqué) : un cran plus bas.
         let mut c2 = child.walk();
-        for b in child.named_children(&mut c2).filter(|c| c.kind() == "block") {
-            css_walk(b, depth + 1, rope, out);
-        }
+        let blocks: Vec<Node> = child.named_children(&mut c2).filter(|c| c.kind() == "block").collect();
+        stack.extend(blocks.into_iter().rev().map(|b| (b, depth + 1, true)));
     }
 }
 
@@ -337,5 +358,27 @@ mod css_tests {
         let items = outline(&syn, &rope);
         let names: Vec<(&str, usize)> = items.iter().map(|i| (i.name.as_str(), i.depth)).collect();
         assert_eq!(names, vec![(".btn, .btn:hover", 0), ("#main > p", 0), ("@media (max-width: 600px)", 0), (".btn", 1), ("@keyframes spin", 0)], "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod deep_tests {
+    #[test]
+    fn deeply_nested_css_does_not_overflow_the_stack() {
+        const N: usize = 20_000;
+        let text = format!("{}a {{ color: red; }}{}", "@media (x) { ".repeat(N), " }".repeat(N));
+        let n = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                // Directement sur l'arbre : un Document ouvrirait ce fichier en mode simplifié
+                // (imbrication > 500 niveaux), sans structure.
+                let rope = crate::Rope::from_str(&text);
+                let syn = crate::syntax::Syntax::new(crate::Language::Css, &rope).unwrap();
+                super::outline(&syn, &rope).len()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(n, N + 1);
     }
 }

@@ -117,7 +117,7 @@ pub struct MergeTab {
     ours_name: String,
     theirs_name: String,
     /// Couleurs par (segment, côté) : 0 nôtre, 1 leur, 2 résultat, 3 commun.
-    spans: std::collections::HashMap<(usize, u8), Vec<Spans>>,
+    spans: std::collections::HashMap<(usize, u8), std::sync::Arc<Vec<Spans>>>,
     current: usize,
     scroll_to: Option<usize>,
     /// Demandes à l'application : enregistrer ce texte et marquer le fichier résolu.
@@ -165,12 +165,14 @@ impl MergeTab {
         self.spans.retain(|k, _| k.1 != 2);
     }
 
-    fn lines_spans(&mut self, key: (usize, u8), lines: &[String]) -> Vec<Spans> {
+    /// Les couleurs de ces lignes, calculées une fois (partagées ensuite, pas copiées).
+    fn lines_spans<S: AsRef<str>>(&mut self, key: (usize, u8), lines: &[S]) -> std::sync::Arc<Vec<Spans>> {
         if let Some(s) = self.spans.get(&key) {
             return s.clone();
         }
-        let doc = Document::new(&lines.join("\n"), self.lang);
-        let s = doc.highlight_lines(0..lines.len());
+        let text = lines.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join("\n");
+        let doc = Document::new(&text, self.lang);
+        let s = std::sync::Arc::new(doc.highlight_lines(0..lines.len()));
         self.spans.insert(key, s.clone());
         s
     }
@@ -272,34 +274,46 @@ impl MergeTab {
 
         // ---- segments
         let line_h = m.line_h;
-        let segs = self.segs.clone();
+        // Emprunté le temps du dessin (et non copié : toutes les lignes du fichier à chaque image).
+        let segs = std::mem::take(&mut self.segs);
         let mut set: Option<(usize, Option<Choice>)> = None;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
         let mut area = egui::ScrollArea::vertical().id_salt("merge-scroll").auto_shrink([false, false]);
-        let mut target_y: Option<f32> = None;
-        let scroll_to = self.scroll_to.take();
-        // Hauteurs connues d'avance : on peut viser un conflit.
-        if let Some(target) = scroll_to {
-            let mut y = 0.0f32;
-            for (i, s) in segs.iter().enumerate() {
-                if i == target {
-                    target_y = Some((y - 40.0).max(0.0));
+        // Hauteurs connues d'avance (sans rien mettre en page) : on peut viser un conflit, et
+        // seuls les segments visibles sont parcourus (des milliers de conflits).
+        let mut tops: Vec<f32> = Vec::with_capacity(segs.len() + 1);
+        let mut y = 0.0f32;
+        for (i, s) in segs.iter().enumerate() {
+            tops.push(y);
+            y += self.seg_height(s, i, segs.len(), line_h) + 8.0;
+        }
+        let total_h = (y - 8.0).max(0.0);
+        tops.push(y);
+        if let Some(target) = self.scroll_to.take()
+            && let Some(&ty) = tops.get(target)
+        {
+            area = area.vertical_scroll_offset((ty - 40.0).max(0.0));
+        }
+        area.show_viewport(&mut child, |ui, vp| {
+            ui.set_min_size(vec2(list.width(), total_h));
+            let origin = ui.max_rect().min;
+            let first = tops.partition_point(|&t| t <= vp.min.y).saturating_sub(1);
+            for (i, s) in segs.iter().enumerate().skip(first) {
+                if tops[i] > vp.max.y {
                     break;
                 }
-                y += self.seg_height(s, i, segs.len(), line_h) + 8.0;
-            }
-        }
-        if let Some(y) = target_y {
-            area = area.vertical_scroll_offset(y);
-        }
-        area.show(&mut child, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-            for (i, s) in segs.iter().enumerate() {
-                let h = self.seg_height(s, i, segs.len(), line_h);
-                let (r, _) = ui.allocate_exact_size(vec2(list.width(), h), Sense::hover());
+                let h = tops[i + 1] - tops[i] - 8.0;
+                let r = Rect::from_min_size(origin + vec2(0.0, tops[i]), vec2(list.width(), h));
                 if !ui.is_rect_visible(r) {
                     continue;
                 }
+                // Les lignes d'un long conflit : seulement celles qui peuvent se voir.
+                let clip = ui.clip_rect();
+                let shown = |top: f32, n: usize| -> std::ops::Range<usize> {
+                    let a = (((clip.top() - top) / line_h).floor().max(0.0) as usize).min(n);
+                    let z = ((((clip.bottom() - top) / line_h).ceil().max(0.0) as usize) + 1).min(n);
+                    a..z.max(a)
+                };
                 let x = |k: usize| r.min.x + (xs[k] - list.min.x);
                 match s {
                     Segment::Common(lines) => {
@@ -342,11 +356,11 @@ impl MergeTab {
                         let ours_sp = self.lines_spans((i, 0), ours);
                         let theirs_sp = self.lines_spans((i, 1), theirs);
                         let top = r.min.y + 30.0;
-                        for (li, l) in ours.iter().enumerate() {
-                            draw_line(ui, m, Rect::from_min_size(pos2(x(0), top + li as f32 * line_h), vec2(col_w, line_h)), l, &ours_sp[li], None);
+                        for li in shown(top, ours.len()) {
+                            draw_line(ui, m, Rect::from_min_size(pos2(x(0), top + li as f32 * line_h), vec2(col_w, line_h)), &ours[li], &ours_sp[li], None);
                         }
-                        for (li, l) in theirs.iter().enumerate() {
-                            draw_line(ui, m, Rect::from_min_size(pos2(x(2), top + li as f32 * line_h), vec2(col_w, line_h)), l, &theirs_sp[li], None);
+                        for li in shown(top, theirs.len()) {
+                            draw_line(ui, m, Rect::from_min_size(pos2(x(2), top + li as f32 * line_h), vec2(col_w, line_h)), &theirs[li], &theirs_sp[li], None);
                         }
                         // Boutons des volets latéraux.
                         let btn = |rect: Rect, label: &str, id: (usize, u8), tint: Color32| -> bool {
@@ -367,15 +381,15 @@ impl MergeTab {
                         // Centre : le résultat, ou les choix.
                         match choice {
                             Some(c) => {
-                                let res: Vec<String> = match c {
-                                    Choice::Ours => ours.clone(),
-                                    Choice::Theirs => theirs.clone(),
-                                    Choice::OursThenTheirs => ours.iter().chain(theirs).cloned().collect(),
-                                    Choice::TheirsThenOurs => theirs.iter().chain(ours).cloned().collect(),
+                                let res: Vec<&String> = match c {
+                                    Choice::Ours => ours.iter().collect(),
+                                    Choice::Theirs => theirs.iter().collect(),
+                                    Choice::OursThenTheirs => ours.iter().chain(theirs).collect(),
+                                    Choice::TheirsThenOurs => theirs.iter().chain(ours).collect(),
                                 };
                                 let sp = self.lines_spans((i, 2), &res);
-                                for (li, l) in res.iter().enumerate() {
-                                    draw_line(ui, m, Rect::from_min_size(pos2(x(1), top + li as f32 * line_h), vec2(col_w, line_h)), l, &sp[li], None);
+                                for li in shown(top, res.len()) {
+                                    draw_line(ui, m, Rect::from_min_size(pos2(x(1), top + li as f32 * line_h), vec2(col_w, line_h)), res[li], &sp[li], None);
                                 }
                                 let what = match c {
                                     Choice::Ours => t("nôtre"),
@@ -384,7 +398,7 @@ impl MergeTab {
                                     Choice::TheirsThenOurs => t("les deux (leur puis nôtre)"),
                                 };
                                 ui.painter().text(pos2(x(1) + 10.0, r.min.y + 15.0), Align2::LEFT_CENTER, tr!("Réglé : {}", what), widgets::semibold(11.5), theme::SUCCESS);
-                                if btn(Rect::from_min_size(pos2(x(1) + col_w - 86.0, r.min.y + 4.0), vec2(80.0, 22.0)), t("Annuler"), (i, 2), theme::BORDER_STRONG) {
+                                if btn(Rect::from_min_size(pos2(x(1) + col_w - 86.0, r.min.y + 4.0), vec2(80.0, 22.0)), t("Annuler§défaire"), (i, 2), theme::BORDER_STRONG) {
                                     set = Some((i, None));
                                 }
                             }
@@ -411,6 +425,7 @@ impl MergeTab {
                 }
             }
         });
+        self.segs = segs;
         if let Some((i, c)) = set {
             if let Some(Segment::Conflict { choice, .. }) = self.segs.get_mut(i) {
                 *choice = c;
@@ -424,7 +439,13 @@ impl MergeTab {
 
     fn seg_height(&self, s: &Segment, i: usize, n: usize, line_h: f32) -> f32 {
         match s {
-            Segment::Common(lines) => context_lines(lines, i, n).len() as f32 * line_h,
+            Segment::Common(lines) => {
+                // Comme `context_lines`, sans rien allouer.
+                let (head, tail) = (if i == 0 { 0 } else { 3 }, if i + 1 == n { 0 } else { 3 });
+                let len = lines.len();
+                let count = if len <= head + tail + 1 { len } else { head + tail + 1 };
+                count as f32 * line_h
+            }
             Segment::Conflict { ours, theirs, choice, .. } => {
                 let res = match choice {
                     Some(Choice::Ours) => ours.len(),
