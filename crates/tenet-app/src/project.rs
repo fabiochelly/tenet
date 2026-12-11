@@ -138,6 +138,11 @@ impl ProjectIndex {
     }
 
     /// Type de retour d'une fonction libre du projet (pour l'inférence de types).
+    /// Date et taille du fichier analysé (chemin relatif).
+    pub fn stamp(&self, rel: &Path) -> Option<Stamp> {
+        self.stamps.get(rel).copied()
+    }
+
     pub fn function_ret(&self, name: &str) -> Option<String> {
         self.signatures(name).into_iter().find(|(_, s)| s.container.is_empty() && !s.ret.is_empty()).map(|(_, s)| s.ret.clone())
     }
