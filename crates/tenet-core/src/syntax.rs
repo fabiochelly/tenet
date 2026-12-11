@@ -225,7 +225,9 @@ fn php_highlights() -> String {
 fn sql_start() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        regex::Regex::new(r#"(?i)^[\s'"`]*(?:<<<\s*['"]?\w+['"]?\s*)?(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO|WITH|CREATE|ALTER|DROP|TRUNCATE|SHOW|EXPLAIN)\b"#).unwrap()
+        // Le verbe doit être suivi d'un espace (un mot seul, « 'update' », n'est pas une requête) ;
+        // UPDATE doit contenir un SET, sauf en morceau de requête concaténée (« "UPDATE " . $t »).
+        regex::Regex::new(r#"(?i)^[\s'"`]*(?:<<<\s*['"]?\w+['"]?\s*)?(?:(?:SELECT|INSERT\s+INTO|DELETE\s+FROM|REPLACE\s+INTO|WITH|CREATE|ALTER|DROP|TRUNCATE|SHOW|EXPLAIN)\s|UPDATE\s(?:\s*['"`]?\s*$|[\s\S]*\bSET\b))"#).unwrap()
     })
 }
 
@@ -636,6 +638,16 @@ impl Syntax {
 mod tests {
     use super::*;
     use crate::Document;
+
+    #[test]
+    fn sql_string_needs_more_than_a_verb() {
+        for no in ["'update'", "\"UPDATE\"", "'Update failed'", "'select'", "'show'", "'drop'", "'create'"] {
+            assert!(!is_sql_string(no), "{no}");
+        }
+        for yes in ["'UPDATE t SET a = 1'", "\"UPDATE \"", "'update `users` set x = 2 where id = 1'", "'SELECT * FROM t'", "'DELETE FROM t'", "'SHOW TABLES'", "<<<SQL\nUPDATE t\nSET a = 1\nSQL"] {
+            assert!(is_sql_string(yes), "{yes}");
+        }
+    }
 
     #[test]
     fn every_grammar_loads_and_colors() {
