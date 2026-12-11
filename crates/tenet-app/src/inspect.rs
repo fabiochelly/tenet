@@ -108,7 +108,24 @@ fn diagnostics(found: &[Finding], text: &str) -> Vec<Diagnostic> {
 
 enum Msg {
     File(PathBuf, (u64, usize), Vec<Diagnostic>),
-    Sweep(Swept, Vec<(PathBuf, Vec<Diagnostic>)>),
+    Sweep(Swept, Vec<(PathBuf, Vec<Diagnostic>)>, HashMap<PathBuf, DiskScopes>),
+}
+
+/// Les commentaires `@noinspection` d'un fichier tel qu'il est sur le disque (date, taille).
+pub type DiskScopes = ((std::time::SystemTime, u64), Arc<crate::suppress::Scopes>);
+
+/// Les commentaires `@noinspection` des fichiers qui ont des résultats, lus ici plutôt que par
+/// l'interface (des dizaines de fichiers à relire au premier balayage).
+fn disk_scopes(all: &[(PathBuf, Vec<Diagnostic>)]) -> HashMap<PathBuf, DiskScopes> {
+    all.iter()
+        .filter(|(_, d)| !d.is_empty())
+        .filter_map(|(p, _)| {
+            let m = std::fs::metadata(p).ok()?;
+            let stamp = (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len());
+            let text = std::fs::read_to_string(p).ok()?;
+            Some((p.clone(), (stamp, Arc::new(crate::suppress::scopes(&text, tenet_core::Language::from_path(p))))))
+        })
+        .collect()
 }
 
 /// L'index avec lequel le projet a été balayé (référence faible : son adresse ne peut pas
@@ -180,7 +197,64 @@ fn changed_files(prev: &Swept, ix: &ProjectIndex) -> Option<(Vec<PathBuf>, Vec<P
     Some((changed, gone))
 }
 
+/// Les résultats du balayage gardés sur disque d'un lancement à l'autre :
+/// `<état>/tenet/index/<empreinte de la racine>-inspect.bin`, par fichier avec sa date et sa
+/// taille, le tout étiqueté par [`decls_print`] : au lancement, seuls les fichiers modifiés
+/// depuis sont revérifiés, tant qu'aucune déclaration du projet n'a changé.
+const DISK_MAGIC: &[u8; 8] = b"TENETINS";
+
+/// Un diagnostic tel que gardé sur disque : lignes, colonnes, gravité, message.
+type DiskDiag = (usize, usize, usize, usize, u8, String);
+
+/// Les derniers diagnostics de chaque fichier PHP du projet, avec la date et la taille du
+/// fichier vérifié.
+type Results = HashMap<PathBuf, (tenet_core::index_cache::Stamp, Vec<DiskDiag>)>;
+
+fn disk_file(root: &Path) -> Option<PathBuf> {
+    // Les tests n'écrivent jamais dans le dossier d'état de l'utilisateur.
+    if cfg!(test) {
+        return None;
+    }
+    let f = tenet_core::index_cache::file_for(&crate::platform::state_dir()?.join("tenet").join("index"), root);
+    Some(f.with_file_name(format!("{}-inspect.bin", f.file_stem()?.to_str()?)))
+}
+
+/// Ce dont dépend le résultat d'un fichier, hors son texte : les déclarations PHP de tout le
+/// projet (sans les lignes), composer.lock, et la langue des messages.
+fn decls_print(ix: &ProjectIndex) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut paths: Vec<&PathBuf> = ix.files.keys().filter(|p| !ix.files[*p].php.classes.is_empty() || !ix.files[*p].php.functions.is_empty()).collect();
+    paths.sort();
+    for p in paths {
+        p.hash(&mut h);
+        tenet_core::index_cache::encoded(&decl_shape(&ix.files[p].php)).hash(&mut h);
+    }
+    ix.vendor.hash(&mut h);
+    (crate::i18n::lang() as u8).hash(&mut h);
+    h.finish()
+}
+
+fn to_disk(d: &[Diagnostic]) -> Vec<DiskDiag> {
+    d.iter().map(|d| (d.line, d.col, d.end_line, d.end_col, d.severity as u8, d.message.clone())).collect()
+}
+
+fn from_disk(d: &[DiskDiag]) -> Vec<Diagnostic> {
+    d.iter()
+        .map(|(line, col, end_line, end_col, sev, message)| {
+            let severity = match sev {
+                2 => Severity::Error,
+                1 => Severity::Warning,
+                _ => Severity::Info,
+            };
+            Diagnostic { line: *line, col: *col, end_line: *end_line, end_col: *end_col, severity, message: message.clone(), source: SOURCE }
+        })
+        .collect()
+}
+
 pub struct Inspector {
+    /// Les derniers résultats du balayage (écrits sur disque après chaque balayage).
+    results: Arc<std::sync::Mutex<Results>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     /// Fichier vérifié : version du texte, et index (adresse) avec lequel il l'a été.
@@ -195,7 +269,7 @@ pub struct Inspector {
 impl Default for Inspector {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx, checked: HashMap::new(), pending: None, file_running: false, sweep_running: false, swept: None }
+        Self { results: Default::default(), tx, rx, checked: HashMap::new(), pending: None, file_running: false, sweep_running: false, swept: None }
     }
 }
 
@@ -205,8 +279,9 @@ pub type Update = (PathBuf, Vec<Diagnostic>, bool);
 impl Inspector {
     /// À chaque image : résultats arrivés, balayage du projet si l'index a changé, et
     /// vérification du fichier affiché (`active` : chemin, version, arbre, texte) quand il a
-    /// changé depuis 150 ms.
-    pub fn poll(&mut self, ctx: &egui::Context, root: &Path, index: Option<Arc<ProjectIndex>>, active: Option<(&Path, u64, &tenet_core::Document)>) -> Vec<Update> {
+    /// changé depuis 150 ms. `scopes` reçoit les commentaires `@noinspection` des fichiers
+    /// lus par le balayage.
+    pub fn poll(&mut self, ctx: &egui::Context, root: &Path, index: Option<Arc<ProjectIndex>>, active: Option<(&Path, u64, &tenet_core::Document)>, scopes: &mut HashMap<PathBuf, DiskScopes>) -> Vec<Update> {
         let mut out = Vec::new();
         for m in self.rx.try_iter() {
             match m {
@@ -215,8 +290,9 @@ impl Inspector {
                     self.checked.insert(p.clone(), v);
                     out.push((p, d, false));
                 }
-                Msg::Sweep(swept, all) => {
+                Msg::Sweep(swept, all, read) => {
                     self.sweep_running = false;
+                    scopes.extend(read);
                     self.swept = Some(swept);
                     out.extend(all.into_iter().map(|(p, d)| (p, d, true)));
                 }
@@ -231,20 +307,41 @@ impl Inspector {
             // Après un enregistrement qui ne change aucune déclaration : les fichiers modifiés
             // seulement (un balayage complet coûte des secondes de processeur).
             let only = self.swept.as_ref().and_then(|prev| changed_files(prev, &ix));
-            let (tx, ctx, root) = (self.tx.clone(), ctx.clone(), root.to_path_buf());
+            let first = self.swept.is_none();
+            let (tx, ctx, root, results) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), self.results.clone());
             std::thread::Builder::new()
                 .name("tenet-inspect".into())
                 .spawn(move || {
                     let started = Instant::now();
+                    let print = decls_print(&ix);
+                    let key = tenet_core::index_cache::Key::current();
+                    // Au premier balayage : les résultats du lancement précédent, pour les
+                    // fichiers inchangés depuis, si aucune déclaration n'a changé.
+                    let mut reused: Vec<(PathBuf, Vec<Diagnostic>)> = Vec::new();
                     let (rels, gone): (Vec<&PathBuf>, Vec<PathBuf>) = match &only {
                         Some((changed, gone)) => (changed.iter().collect(), gone.clone()),
-                        None => (ix.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).collect(), Vec::new()),
+                        None => {
+                            let disk = first.then(|| disk_file(&root).and_then(|f| tenet_core::index_cache::load_tagged::<Vec<DiskDiag>>(&f, DISK_MAGIC, &key, false))).flatten().filter(|(tag, _)| *tag == print).map(|(_, e)| e).unwrap_or_default();
+                            let mut todo = Vec::new();
+                            let mut r = results.lock().unwrap();
+                            r.clear();
+                            for p in ix.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")) {
+                                match (disk.get(p), ix.stamp(p)) {
+                                    (Some((old, d)), Some(now)) if *old == now => {
+                                        reused.push((root.join(p), from_disk(d)));
+                                        r.insert(p.clone(), (now, d.clone()));
+                                    }
+                                    _ => todo.push(p),
+                                }
+                            }
+                            (todo, Vec::new())
+                        }
                     };
                     let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
                     let view = View { index: Some(&ix), skip: None, live: None };
                     let found = phpcheck::check_all(&abs, &view);
                     let mut by: HashMap<usize, Vec<Finding>> = found.into_iter().collect();
-                    let all = abs
+                    let checked: Vec<(PathBuf, Vec<Diagnostic>)> = abs
                         .iter()
                         .enumerate()
                         .map(|(i, p)| {
@@ -252,13 +349,32 @@ impl Inspector {
                             let d = if f.is_empty() { Vec::new() } else { diagnostics(&f, &std::fs::read_to_string(p).unwrap_or_default()) };
                             (p.clone(), d)
                         })
-                        .chain(gone.iter().map(|r| (root.join(r), Vec::new())))
                         .collect();
-                    if crate::prof::enabled() {
-                        crate::prof::log(&format!("inspections : {} fichiers vérifiés ({}) en {:.0} ms", abs.len(), if only.is_some() { "modifiés" } else { "tout le projet" }, started.elapsed().as_secs_f64() * 1000.0));
+                    // Gardés pour le prochain lancement.
+                    {
+                        let mut r = results.lock().unwrap();
+                        for (rel, (_, d)) in rels.iter().zip(&checked) {
+                            match ix.stamp(rel) {
+                                Some(stamp) => r.insert((*rel).clone(), (stamp, to_disk(d))),
+                                None => r.remove(*rel),
+                            };
+                        }
+                        for g in &gone {
+                            r.remove(g);
+                        }
+                        if !rels.is_empty() || !gone.is_empty() || first {
+                            if let Some(f) = disk_file(&root) {
+                                let _ = tenet_core::index_cache::save_tagged(&f, DISK_MAGIC, &key, print, r.iter().map(|(p, (s, d))| (p.as_path(), *s, d)));
+                            }
+                        }
                     }
+                    if crate::prof::enabled() {
+                        crate::prof::log(&format!("inspections : {} fichiers vérifiés, {} repris du disque ({}) en {:.0} ms", abs.len(), reused.len(), if only.is_some() { "modifiés" } else { "tout le projet" }, started.elapsed().as_secs_f64() * 1000.0));
+                    }
+                    let all: Vec<(PathBuf, Vec<Diagnostic>)> = checked.into_iter().chain(reused).chain(gone.iter().map(|r| (root.join(r), Vec::new()))).collect();
+                    let read = disk_scopes(&all);
                     let swept = Swept { index: Arc::downgrade(&ix), files: ix.files.clone(), vendor: ix.vendor.clone() };
-                    let _ = tx.send(Msg::Sweep(swept, all));
+                    let _ = tx.send(Msg::Sweep(swept, all, read));
                     ctx.request_repaint();
                 })
                 .ok();
@@ -303,6 +419,23 @@ impl Inspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Diagnostics gardés sur disque : relus à l'identique ; l'empreinte des déclarations
+    /// ignore les numéros de ligne et suit une signature changée.
+    #[test]
+    fn disk_results_round_trip_and_print() {
+        let d = vec![Diagnostic { line: 3, col: 1, end_line: 3, end_col: 9, severity: Severity::Warning, message: "m [x]".into(), source: SOURCE }];
+        let back = from_disk(&to_disk(&d));
+        assert_eq!(format!("{back:?}"), format!("{d:?}"));
+        let decl = |line: usize, min: usize| FileIndex { php: Decls { functions: vec![FnInfo { name: "f".into(), min, line, ..Default::default() }], classes: Vec::new() }, ..Default::default() };
+        let version = |f: FileIndex| {
+            let mut ix = ProjectIndex::default();
+            ix.files = [(PathBuf::from("a.php"), Arc::new(f)), (PathBuf::from("b.php"), Arc::new(FileIndex::default()))].into_iter().collect();
+            ix
+        };
+        assert_eq!(decls_print(&version(decl(3, 1))), decls_print(&version(decl(9, 1))));
+        assert_ne!(decls_print(&version(decl(3, 1))), decls_print(&version(decl(3, 2))));
+    }
 
     /// Après un enregistrement qui ne change aucune déclaration PHP, seuls les fichiers modifiés
     /// sont revérifiés ; une déclaration changée (ou un fichier qui en déclare, ajouté ou
