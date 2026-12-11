@@ -858,7 +858,7 @@ pub struct App {
     raw_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
     /// Commentaires `@noinspection` des fichiers non ouverts, par (date, taille) : un balayage
     /// du projet (inspections, Mago) ne relit pas chaque fichier sur le fil de l'interface.
-    disk_scopes: HashMap<PathBuf, ((std::time::SystemTime, u64), Arc<crate::suppress::Scopes>)>,
+    disk_scopes: HashMap<PathBuf, crate::inspect::DiskScopes>,
     tool_errors: BTreeMap<&'static str, String>,
     /// Durée de la dernière analyse de chaque outil, en ms.
     tool_ms: BTreeMap<&'static str, u64>,
@@ -4447,7 +4447,7 @@ impl App {
             _ => None,
         };
         let t0 = Instant::now();
-        let updates = self.inspector.poll(ctx, &self.root, index, active);
+        let updates = self.inspector.poll(ctx, &self.root, index, active, &mut self.disk_scopes);
         let t1 = Instant::now();
         let (n, nd) = (updates.len(), updates.iter().map(|u| u.1.len()).sum::<usize>());
         let _guard = crate::prof::enabled().then(|| DropLog(format!("inspections : poll {:.1} ms, {n} fichiers, {nd} constats", (t1 - t0).as_secs_f64() * 1000.0), t1));
