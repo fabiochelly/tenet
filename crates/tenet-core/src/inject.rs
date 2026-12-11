@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
+use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
 use crate::language::Language;
 use crate::syntax::{config, ts_language, Highlight};
@@ -184,6 +184,12 @@ fn compute(lang: Language, text: &[u8]) -> Vec<(u32, u32, Highlight)> {
         let (a, b) = (r.start.min(text.len()), r.end.min(text.len()));
         paint[a..b].fill(hl as u8);
     }
+    // Le CSS des <style>, le JavaScript des <script> et des attributs style="…", onclick="…".
+    if lang == Language::Html {
+        for (r, sub) in html_embedded(tree.root_node(), None, &|r: Range<usize>| String::from_utf8_lossy(&text[r]).into_owned()) {
+            paint_embedded(&mut paint, 0, r.clone(), sub, &text[r]);
+        }
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < paint.len() {
@@ -197,6 +203,98 @@ fn compute(lang: Language, text: &[u8]) -> Vec<(u32, u32, Highlight)> {
         }
     }
     out
+}
+
+/// Repère dans un arbre HTML les zones écrites dans un autre langage.
+fn html_embedded_query() -> Option<&'static Query> {
+    static Q: OnceLock<Option<Query>> = OnceLock::new();
+    Q.get_or_init(|| {
+        Query::new(
+            &tree_sitter_html::LANGUAGE.into(),
+            r#"
+(script_element (start_tag) @start (raw_text) @js)
+(style_element (raw_text) @css)
+(attribute (attribute_name) @name (quoted_attribute_value (attribute_value) @value))
+"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+/// Les zones CSS et JavaScript d'un arbre HTML (en octets), limitées à `range` s'il est donné :
+/// contenu des <style> et <script> (sauf un `type` qui n'est pas du JavaScript), valeur des
+/// attributs `style` et `on…`. `text` donne le texte d'une zone de l'arbre.
+pub(crate) fn html_embedded(root: Node, range: Option<Range<usize>>, text: &dyn Fn(Range<usize>) -> String) -> Vec<(Range<usize>, Language)> {
+    let Some(query) = html_embedded_query() else { return Vec::new() };
+    let mut cursor = QueryCursor::new();
+    if let Some(r) = range {
+        cursor.set_byte_range(r);
+    }
+    let mut out = Vec::new();
+    let names = query.capture_names();
+    let mut matches = cursor.matches(query, root, |n: Node| std::iter::once(text(n.byte_range()).into_bytes()));
+    while let Some(m) = matches.next() {
+        let get = |name: &str| m.captures().iter().find(|c| names[c.index as usize] == name).map(|c| c.node);
+        let found = if let Some(js) = get("js") {
+            let start = get("start").map(|n| text(n.byte_range()).to_ascii_lowercase()).unwrap_or_default();
+            let plain = !start.contains("type") || ["javascript", "module", "ecmascript"].iter().any(|t| start.contains(t));
+            plain.then_some((js, Language::JavaScript))
+        } else if let Some(css) = get("css") {
+            Some((css, Language::Css))
+        } else if let (Some(name), Some(value)) = (get("name"), get("value")) {
+            let name = text(name.byte_range()).to_ascii_lowercase();
+            if name == "style" {
+                Some((value, Language::Css))
+            } else if name.len() > 2 && name.starts_with("on") && name.bytes().all(|c| c.is_ascii_alphabetic()) {
+                Some((value, Language::JavaScript))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((node, lang)) = found
+            && node.byte_range().len() < MAX_LEN
+        {
+            out.push((node.byte_range(), lang));
+        }
+    }
+    out
+}
+
+/// Peint la zone `region` (octets du texte, `paint` commençant à `offset`), écrite en `lang` et de
+/// texte `bytes` : ce qui n'a pas d'autre couleur que « chaîne » prend celles du langage.
+pub(crate) fn paint_embedded(paint: &mut [u8], offset: usize, region: Range<usize>, lang: Language, bytes: &[u8]) {
+    let end = offset + paint.len();
+    let (sa, sb) = (region.start.max(offset), region.end.min(end));
+    if sa >= sb {
+        return;
+    }
+    let string = Highlight::String as u8;
+    for v in &mut paint[sa - offset..sb - offset] {
+        if *v == string {
+            *v = 0;
+        }
+    }
+    // Attribut style="…" : des déclarations sans règle, que la grammaire CSS ne lit que dans
+    // un bloc ; elles y sont placées (deux octets devant).
+    let wrapped = lang == Language::Css && !bytes.contains(&b'{');
+    let spans = if wrapped { spans(lang, &[b"*{".as_slice(), bytes, b"\n}"].concat()) } else { spans(lang, bytes) };
+    let shift = if wrapped { 2 } else { 0 };
+    for &(s, e, hl) in spans.iter() {
+        let (s, e) = (s as usize, (e as usize).min(shift + bytes.len()));
+        if e <= shift || s >= e {
+            continue;
+        }
+        let (s, e) = (s.max(shift) - shift, e - shift);
+        let (s, e) = ((region.start + s).max(sa), (region.start + e).min(sb));
+        for v in paint[s.min(e) - offset..e - offset].iter_mut() {
+            if *v == 0 {
+                *v = hl as u8;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
