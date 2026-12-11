@@ -142,7 +142,7 @@ mod tests {
         w.write_all(b"hello\n").unwrap();
         w.start_file("b.bin", zip::write::SimpleFileOptions::default()).unwrap();
         w.write_all(&[0u8, 1, 2, 3]).unwrap();
-        w.set_comment("note");
+        w.set_comment("note").unwrap();
         w.finish().unwrap();
     }
 

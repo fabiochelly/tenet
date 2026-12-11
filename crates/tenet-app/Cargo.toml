@@ -80,3 +80,6 @@ ttf-parser = "0.25"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL", "NSObject", "NSThread"] }
+# La barre des menus native (macmenu.rs) : NSMenu, NSMenuItem. Rien de plus à compiler, eframe,
+# winit et rfd s'en servent déjà (mêmes fonctionnalités).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow"] }

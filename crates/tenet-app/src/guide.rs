@@ -111,7 +111,37 @@ fn prerequisite(cmd: Cmd) -> Option<&'static str> {
     })
 }
 
-/// Le guide d'une commande : par le menu principal, sinon par la palette.
+/// Les étapes qui mènent à une commande par les menus, et le chemin affiché : le menu principal
+/// (☰), ou sous macOS la barre des menus du système (rien à y entourer : le guide avance quand la
+/// commande s'exécute, ou avec ▶). None si aucun menu ne la propose.
+fn menu_steps(cmd: Cmd) -> Option<(Vec<Step>, String)> {
+    let label = commands::entry(cmd).label();
+    if cfg!(target_os = "macos") {
+        let menu = if commands::MAC_APP_MENU.contains(&cmd) { "Tenet" } else { t(commands::mac_menu_of(cmd)?) };
+        // Le menu de l'application nomme ces commandes à la manière de macOS.
+        let label = match cmd {
+            Cmd::About => t("À propos de Tenet"),
+            Cmd::Settings => t("Réglages…"),
+            Cmd::Quit => t("Quitter Tenet"),
+            _ => label,
+        };
+        let steps = vec![step(tr!("Dans la barre des menus, en haut de l'écran, ouvrez le menu « {} ».", menu), None), step(tr!("Choisissez « {} ».", label), None)];
+        return Some((steps, format!("{menu} › {label}")));
+    }
+    if commands::MAIN_TOP.contains(&cmd) {
+        let steps = vec![step(t("Ouvrez le menu principal, en haut à gauche."), Some(MENU_ANCHOR)), step(tr!("Cliquez sur « {} ».", label), Some(&cmd_key(cmd)))];
+        return Some((steps, format!("{} › {}", t("Menu"), label)));
+    }
+    let menu = commands::main_submenu(cmd)?;
+    let steps = vec![
+        step(t("Ouvrez le menu principal, en haut à gauche."), Some(MENU_ANCHOR)),
+        step(tr!("Survolez « {} ».", t(menu)), Some(&submenu_key(menu))),
+        step(tr!("Cliquez sur « {} ».", label), Some(&cmd_key(cmd))),
+    ];
+    Some((steps, format!("{} › {} › {}", t("Menu"), t(menu), label)))
+}
+
+/// Le guide d'une commande : par les menus, sinon par la palette.
 fn command_guide(cmd: Cmd) -> Guide {
     let e = commands::entry(cmd);
     let label = e.label();
@@ -120,15 +150,9 @@ fn command_guide(cmd: Cmd) -> Guide {
         steps.push(step(t(p), None));
     }
     let detail;
-    if commands::MAIN_TOP.contains(&cmd) {
-        steps.push(step(t("Ouvrez le menu principal, en haut à gauche."), Some(MENU_ANCHOR)));
-        steps.push(step(tr!("Cliquez sur « {} ».", label), Some(&cmd_key(cmd))));
-        detail = format!("{} › {}", t("Menu"), label);
-    } else if let Some(menu) = commands::main_submenu(cmd) {
-        steps.push(step(t("Ouvrez le menu principal, en haut à gauche."), Some(MENU_ANCHOR)));
-        steps.push(step(tr!("Survolez « {} ».", t(menu)), Some(&submenu_key(menu))));
-        steps.push(step(tr!("Cliquez sur « {} ».", label), Some(&cmd_key(cmd))));
-        detail = format!("{} › {} › {}", t("Menu"), t(menu), label);
+    if let Some((menu, path)) = menu_steps(cmd) {
+        steps.extend(menu);
+        detail = path;
     } else {
         steps.push(step(t("Cliquez dans la recherche en haut à droite (ou Ctrl-P) : c'est la palette de commandes."), Some(SEARCH_ANCHOR)));
         steps.push(step(tr!("Tapez « {} », puis Entrée.", label), None));
@@ -146,14 +170,15 @@ fn command_guide(cmd: Cmd) -> Guide {
 /// Les guides écrits à la main : ce qui ne passe pas par une seule commande.
 fn written_guides() -> Vec<Guide> {
     let settings_steps = |key: &str, value_hint: &str| -> Vec<Step> {
-        vec![
-            step(t("Ouvrez le menu principal, en haut à gauche."), Some(MENU_ANCHOR)),
-            step(tr!("Cliquez sur « {} ».", commands::entry(Cmd::Settings).label()), Some(&cmd_key(Cmd::Settings))),
+        let mut steps = menu_steps(Cmd::Settings).map(|(s, _)| s).unwrap_or_default();
+        steps.extend([
             step(t("Les réglages s'ouvrent dans un onglet. Cliquez sur « Ajouter une clé »."), Some("settings:add")),
             step(tr!("Choisissez « {} » dans la liste.", key), Some(&format!("settings:key:{key}"))),
             step(tr!("Remplacez la valeur : {}. Enregistrez (Ctrl-S) : c'est appliqué tout de suite.", value_hint), None),
-        ]
+        ]);
+        steps
     };
+    let (tools_steps, tools_detail) = menu_steps(Cmd::Tools).unwrap_or_default();
     vec![
         Guide {
             title: t("Changer la police de l'interface").into(),
@@ -178,14 +203,9 @@ fn written_guides() -> Vec<Guide> {
         },
         Guide {
             title: t("Installer un outil externe (ruff, oxlint, Inter, llama-server…)").into(),
-            detail: format!("{} › {} › {}", t("Menu"), t("Outils"), commands::entry(Cmd::Tools).label()),
+            detail: tools_detail,
             cmd: Some(Cmd::Tools),
-            steps: vec![
-                step(t("Ouvrez le menu principal, en haut à gauche."), Some(MENU_ANCHOR)),
-                step(tr!("Survolez « {} ».", t("Outils")), Some(&submenu_key("Outils"))),
-                step(tr!("Cliquez sur « {} ».", commands::entry(Cmd::Tools).label()), Some(&cmd_key(Cmd::Tools))),
-                step(t("Dans la fenêtre, cliquez sur « Installer » à droite de l'outil voulu. Tenet le télécharge et le vérifie."), Some("tools:window")),
-            ],
+            steps: tools_steps.into_iter().chain([step(t("Dans la fenêtre, cliquez sur « Installer » à droite de l'outil voulu. Tenet le télécharge et le vérifie."), Some("tools:window"))]).collect(),
             keywords: "installer télécharger outil paquet dépendance linter oxlint ruff ty node npm police inter emoji modèle llama install download".into(),
         },
         Guide {
@@ -565,6 +585,8 @@ mod tests {
 
     #[test]
     fn natural_questions_find_their_guide() {
+        // Les titres sont traduits : un autre test ne doit pas changer la langue entre-temps.
+        let _lock = crate::i18n::TEST_LANG.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(titles("comment changer la police des menus")[0], "Changer la police de l'interface");
         assert_eq!(titles("how to rename a variable")[0], "Renommer…");
         assert!(titles("installer oxlint").contains(&"Installer un outil externe (ruff, oxlint, Inter, llama-server…)".to_string()));
