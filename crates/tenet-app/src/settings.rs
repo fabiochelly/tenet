@@ -174,7 +174,7 @@ impl Default for Settings {
             usage_counts: true,
             breadcrumbs: false,
             tab_style: "pill".into(),
-            usage_style: "brackets-white".into(),
+            usage_style: "brackets-gold".into(),
             selection_style: "outline".into(),
             syntax_theme: "graphite".into(),
             ai_completion: true,
