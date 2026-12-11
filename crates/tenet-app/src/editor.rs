@@ -93,7 +93,7 @@ pub struct ViewOptions<'a> {
     pub usage_style: &'a str,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »…
     pub selection_style: &'a str,
-    /// Variables inutilisées et code mort atténués, variables réaffectées soulignées.
+    /// Variables inutilisées et code mort atténués.
     pub semantic_marks: bool,
     /// Requêtes SQL sur plusieurs lignes : trait lumineux à gauche et étiquette.
     pub sql_marker: bool,
@@ -1869,13 +1869,13 @@ impl EditorView {
             let on_line = |list: &[std::ops::Range<usize>]| -> Vec<(usize, usize)> {
                 list.iter().filter(|r| r.start <= line_start + line_len && r.end > line_start).map(|r| (r.start.max(line_start) - line_start, r.end.min(line_start + line_len) - line_start)).collect()
             };
-            let (fade, reassigned) = match &marks {
+            let fade = match &marks {
                 Some(mk) => {
                     let mut f = on_line(&mk.unused);
                     f.extend(on_line(&mk.unreachable));
-                    (f, on_line(&mk.reassigned))
+                    f
                 }
-                None => (Vec::new(), Vec::new()),
+                None => Vec::new(),
             };
             let inlays = self.line_inlays(doc, line);
             let ghost_here = ghost.filter(|g| g.0 == line).map(|g| (g.1, self.ghost_colors.1.first().map_or(&[][..], |v| v.as_slice())));
@@ -2215,17 +2215,6 @@ impl EditorView {
                     text_painter.rect_filled(chip, CornerRadius::same(5), crate::widgets::alpha(theme::ACCENT, 0.16));
                     crate::icons::paint_color(&text_painter, crate::icons::Icon::AiTenet, Rect::from_min_size(pos2(chip.left() + 4.0, chip.top() + 2.0), vec2(s, s)));
                     text_painter.text(pos2(chip.left() + s + 7.0, chip.center().y), egui::Align2::LEFT_CENTER, "IA", FontId::proportional(m.font.size * 0.72), theme::ACCENT_TEXT);
-                }
-            }
-            // Variables réaffectées : un trait fin de leur couleur, comme RustRover.
-            if !reassigned.is_empty() {
-                for &(a, b) in &reassigned {
-                    let hl = spans.iter().find(|sp| sp.0 <= a && a < sp.1).map(|sp| sp.2);
-                    let color = hl.map_or(theme::code_text(), |h| theme::syntax(h).0).gamma_multiply(theme::REASSIGNED);
-                    for (x0, x1, ry) in segs(a, b) {
-                        let uy = (ry + m.line_h / 2.0 + m.font.size * 0.62).round() + 0.5;
-                        text_painter.hline(x0..=x1, uy, Stroke::new(1.0, color));
-                    }
                 }
             }
             // Région repliée : résumé cliquable après la ligne.

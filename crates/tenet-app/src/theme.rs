@@ -78,8 +78,6 @@ pub const SQL_SPINE_TOP: Color32 = rgb(0xbb9af7);
 pub const SQL_SPINE_BOTTOM: Color32 = rgb(0x7dcfff);
 /// Opacité du texte proposé par l'IA (en couleurs, atténué).
 pub const GHOST: f32 = 0.45;
-/// Opacité du soulignement des variables réaffectées.
-pub const REASSIGNED: f32 = 0.55;
 
 /// Marques git de la gouttière et couleurs de l'explorateur.
 pub const GIT_ADDED: Color32 = rgb(0x4f9e6c);
