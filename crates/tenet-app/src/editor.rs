@@ -262,7 +262,7 @@ fn camel_match(label: &str, typed: &str) -> bool {
     typed.chars().all(|t| it.any(|h| *h == t.to_ascii_lowercase()))
 }
 
-const SCROLLBAR_W: f32 = 26.0;
+const SCROLLBAR_W: f32 = 23.0;
 /// Rayon des coins du cadre de la méthode du curseur.
 const MEMBER_RADIUS: f32 = 6.0;
 /// La carte de la méthode déborde d'autant sur la gouttière.
@@ -1110,14 +1110,22 @@ impl EditorView {
 
     /// Indications (noms de paramètres) d'une ligne. Avec le retour à la ligne, une ligne
     /// qu'elles feraient déborder n'en a pas : les coupures ne comptent que le texte.
-    fn line_inlays(&self, doc: &Document, line: usize) -> &[(usize, String)] {
+    fn line_inlays(&self, doc: &Document, line: usize, text: &str) -> Vec<(usize, String)> {
         let list = self.inlays.3.get(&line).map_or(&[][..], |v| v.as_slice());
+        // Pastilles des couleurs CSS : une place réservée devant chaque couleur.
+        let spans = self.highlights.1.get(&line).map_or(&[][..], |v| v.as_slice());
+        let colors = css_colors(doc.language, text, spans);
+        let mut list: Vec<(usize, String)> = list.to_vec();
+        if !colors.is_empty() {
+            list.extend(colors.into_iter().map(|(col, _)| (col, COLOR_INLAY.to_string())));
+            list.sort_by_key(|x| x.0);
+        }
         if let Some(width) = doc.wrap_width()
             && !list.is_empty()
         {
             let extra: usize = list.iter().map(|(_, l)| l.chars().count()).sum();
             if doc.line_rows(line) > 1 || doc.visual_col(line, doc.line_len(line)) + extra > width {
-                return &[];
+                return Vec::new();
             }
         }
         list
@@ -1141,7 +1149,8 @@ impl EditorView {
     fn pos_at(&self, ui: &Ui, doc: &Document, m: &Metrics, text_rect: Rect, p: Pos2) -> usize {
         let (line, k) = self.line_at_y(doc, m, text_rect.top(), p.y);
         let text = doc.line_text(line);
-        let inlays = self.line_inlays(doc, line);
+        let inlays = self.line_inlays(doc, line, &text);
+        let inlays = &inlays[..];
         let breaks = doc.wrap_breaks(line);
         let wrap = (!breaks.starts.is_empty()).then_some((breaks.starts.as_slice(), breaks.indent, m.line_h));
         let laid = layout_line_ex(ui, m, &text, &[], &LineExtras { inlays, wrap, ..Default::default() });
@@ -1659,8 +1668,16 @@ impl EditorView {
         self.target.y = self.target.y.clamp(0.0, max_y);
         self.target.x = self.target.x.clamp(0.0, max_x);
         if opts.smooth_scroll {
+            // Animation courte (constante de 18 ms : arrivé à 95 % en ~55 ms, comme un défilement
+            // direct à l'œil) ; un retard de plus d'un écran (molette rapide) est rattrapé d'un coup
+            // jusqu'à un écran de la cible, pour ne jamais « traîner ».
             let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
-            let k = 1.0 - (-dt / 0.045).exp();
+            let k = 1.0 - (-dt / 0.018).exp();
+            let lag = self.target - self.scroll;
+            let screen = rect.height().max(1.0);
+            if lag.y.abs() > screen {
+                self.scroll.y = self.target.y - lag.y.signum() * screen;
+            }
             self.scroll += (self.target - self.scroll) * k;
             if (self.target - self.scroll).length() < 0.5 {
                 self.scroll = self.target;
@@ -1879,7 +1896,8 @@ impl EditorView {
                 }
                 None => Vec::new(),
             };
-            let inlays = self.line_inlays(doc, line);
+            let inlays_owned = self.line_inlays(doc, line, &text);
+            let inlays = &inlays_owned[..];
             let ghost_here = ghost.filter(|g| g.0 == line).map(|g| (g.1, self.ghost_colors.1.first().map_or(&[][..], |v| v.as_slice())));
             let wrap = (nrows > 1).then_some((breaks.starts.as_slice(), breaks.indent, m.line_h));
             let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here, wrap });
@@ -2118,8 +2136,11 @@ impl EditorView {
                 }
             }
             // Indications : une pastille discrète sous chaque nom de paramètre.
-            for &(a, b) in &laid.inlays {
+            for (&(a, b), (_, label)) in laid.inlays.iter().zip(inlays.iter()) {
                 let pa = laid.galley.pos_from_cursor(CCursor::new(a));
+                if label == COLOR_INLAY {
+                    continue;
+                }
                 let x0 = origin.x + pa.min.x;
                 let x1 = origin.x + laid.galley.pos_from_cursor(CCursor::new(b.saturating_sub(1))).min.x;
                 let ry = if laid.rows.is_empty() { y } else { origin.y + pa.min.y };
@@ -2127,6 +2148,22 @@ impl EditorView {
                 text_painter.rect_filled(r, CornerRadius::same(4), theme::INLAY_BG);
             }
             text_painter.galley(origin, laid.galley.clone(), theme::code_text());
+            // Couleurs CSS : la pastille dans la place réservée devant la couleur.
+            if inlays.iter().any(|x| x.1 == COLOR_INLAY) {
+                let colors = css_colors(doc.language, &text, spans);
+                let mut ci = colors.iter();
+                for (&(a, b), (_, label)) in laid.inlays.iter().zip(inlays.iter()) {
+                    if label != COLOR_INLAY {
+                        continue;
+                    }
+                    let Some(&(_, color)) = ci.next() else { break };
+                    let (pa, pb) = (laid.galley.pos_from_cursor(CCursor::new(a)), laid.galley.pos_from_cursor(CCursor::new(b)));
+                    let ry = if laid.rows.is_empty() { y } else { origin.y + pa.min.y };
+                    let c = pos2(origin.x + (pa.min.x + pb.min.x) / 2.0, ry + m.line_h / 2.0);
+                    let d = (m.font.size * 0.62).min(m.char_w * 1.0);
+                    text_painter.circle(c, d / 2.0, color, Stroke::new(1.0, Color32::from_white_alpha(70)));
+                }
+            }
             for &(col, c) in &laid.emoji {
                 if let Some(tex) = crate::emoji::texture(ui.ctx(), c) {
                     let a = laid.galley.pos_from_cursor(CCursor::new(col));
@@ -3575,6 +3612,80 @@ fn find_word(text: &str, word: &str) -> Option<usize> {
     None
 }
 
+/// Place réservée devant une couleur CSS (trois espaces insécables : la pastille au milieu, de
+/// l'air de chaque côté), reconnue au dessin.
+const COLOR_INLAY: &str = "\u{2007}\u{2007}\u{2007}";
+
+/// Les couleurs d'une ligne à montrer : hors commentaires ; en dehors du CSS, du HTML et du PHP,
+/// seulement dans les chaînes et les valeurs (pas « #region », pas un champ privé JS).
+fn css_colors(lang: tenet_core::Language, text: &str, spans: &[(usize, usize, Highlight)]) -> Vec<(usize, Color32)> {
+    if !text.contains('#') && !text.contains("rgb") && !text.contains("RGB") {
+        return Vec::new();
+    }
+    // PHP : « # » hors chaîne y est un commentaire, déjà écarté ; le CSS injecté (heredoc) a
+    // ses propres couleurs.
+    let css = matches!(lang, tenet_core::Language::Css | tenet_core::Language::Html | tenet_core::Language::Php);
+    color_literals(text)
+        .into_iter()
+        .filter(|&(col, _)| match spans.iter().find(|sp| sp.0 <= col && col < sp.1).map(|sp| sp.2) {
+            Some(Highlight::Comment) => false,
+            Some(Highlight::String | Highlight::Number | Highlight::Constant | Highlight::ConstantBuiltin | Highlight::HtmlValue | Highlight::SqlLiteral) => true,
+            _ => css,
+        })
+        .collect()
+}
+
+/// Les couleurs écrites dans une ligne : (colonne du début, couleur). `#rgb`, `#rgba`,
+/// `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` et `rgba(r, g, b, a)`.
+pub(crate) fn color_literals(text: &str) -> Vec<(usize, Color32)> {
+    let chars: Vec<char> = text.chars().collect();
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '$';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '#' && !(i > 0 && (ident(chars[i - 1]) || chars[i - 1] == '&')) {
+            let n = chars[i + 1..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            let after = chars.get(i + 1 + n).copied();
+            if matches!(n, 3 | 4 | 6 | 8) && !after.is_some_and(ident) {
+                let h: String = chars[i + 1..i + 1 + n].iter().collect();
+                let v = |k: usize, w: usize| u8::from_str_radix(&h[k..k + w], 16).unwrap_or(0);
+                let (r, g, b, a) = match n {
+                    3 | 4 => (v(0, 1) * 17, v(1, 1) * 17, v(2, 1) * 17, if n == 4 { v(3, 1) * 17 } else { 255 }),
+                    _ => (v(0, 2), v(2, 2), v(4, 2), if n == 8 { v(6, 2) } else { 255 }),
+                };
+                out.push((i, Color32::from_rgba_unmultiplied(r, g, b, a)));
+                i += 1 + n;
+                continue;
+            }
+        }
+        if (c == 'r' || c == 'R') && !(i > 0 && ident(chars[i - 1])) {
+            let rest: String = chars[i..chars.len().min(i + 48)].iter().collect();
+            let low = rest.to_ascii_lowercase();
+            let head = if low.starts_with("rgba(") { 5 } else if low.starts_with("rgb(") { 4 } else { 0 };
+            if head > 0
+                && let Some(end) = rest.find(')')
+            {
+                let parts: Vec<&str> = rest[head..end].split([',', ' ', '/']).filter(|p| !p.is_empty()).collect();
+                let num = |p: &str| -> Option<f32> {
+                    if let Some(x) = p.strip_suffix('%') { x.parse::<f32>().ok().map(|v| v * 2.55) } else { p.parse().ok() }
+                };
+                if parts.len() >= 3
+                    && let (Some(r), Some(g), Some(b)) = (num(parts[0]), num(parts[1]), num(parts[2]))
+                {
+                    let a = parts.get(3).and_then(|p| if let Some(x) = p.strip_suffix('%') { x.parse::<f32>().ok().map(|v| v / 100.0) } else { p.parse().ok() }).unwrap_or(1.0);
+                    let q = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+                    out.push((i, Color32::from_rgba_unmultiplied(q(r), q(g), q(b), q(a * 255.0))));
+                    i += rest[..end].chars().count();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Le corps du pouce de la barre de défilement (sous les repères). `level` : 0 au repos,
 /// 1 survolé, 2 saisi. Styles : « spotlight », « frame », « glass », « neon ».
 fn thumb_body(p: &egui::Painter, ui: &Ui, style: &str, t: Rect, track: Rect, level: u8) {
@@ -3830,5 +3941,22 @@ mod completion_tests {
         // Une seule annulation défait tout.
         doc.undo();
         assert_eq!(doc.rope.to_string(), src);
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+
+    #[test]
+    fn finds_css_colors() {
+        let v = color_literals("a { color: #fff; background: #12345678; border: 1px solid rgb(10, 20, 30); x: rgba(0 0 0 / 50%) }");
+        let cols: Vec<usize> = v.iter().map(|x| x.0).collect();
+        assert_eq!(cols.len(), 4, "{cols:?}");
+        assert_eq!(v[0].1, Color32::WHITE);
+        assert_eq!(v[2].1, Color32::from_rgb(10, 20, 30));
+        for no in ["#ab", "#abcde", "foo#fff", "&#123;", "#ffz", "#12345", "$x#fff", "#region"] {
+            assert!(color_literals(no).is_empty(), "{no}");
+        }
     }
 }
