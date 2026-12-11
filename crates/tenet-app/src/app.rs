@@ -7865,7 +7865,9 @@ impl eframe::App for App {
             let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
+            crate::prof::mark(&mut prof, "contexte des indications");
             self.update_usage_counts(&ctx);
+            crate::prof::mark(&mut prof, "compteurs d'usages");
             let chips = match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => t.nav.chips.2.clone(),
                 _ => Default::default(),
