@@ -93,7 +93,7 @@ pub struct ViewOptions<'a> {
     pub usage_style: &'a str,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »…
     pub selection_style: &'a str,
-    /// Variables inutilisées et code mort atténués, variables réaffectées en vert pâle.
+    /// Variables inutilisées et code mort atténués.
     pub semantic_marks: bool,
     /// Requêtes SQL sur plusieurs lignes : trait lumineux à gauche et étiquette.
     pub sql_marker: bool,
@@ -626,8 +626,6 @@ pub(crate) struct LineExtras<'a> {
     pub inlays: &'a [(usize, String)],
     /// Plages (colonnes) atténuées : variables inutilisées, code inatteignable.
     pub fade: &'a [(usize, usize)],
-    /// Plages (colonnes) des variables réaffectées : vert très pâle.
-    pub rewritten: &'a [(usize, usize)],
     /// Proposition de l'IA : (colonne, morceaux colorés de sa première ligne), affichée après
     /// le curseur.
     pub ghost: Option<(usize, &'a [(String, Color32)])>,
@@ -745,14 +743,11 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         let k = (formats.len() - 1) as u16;
         of[a..b.min(total)].fill(k);
     }
-    // 0 : normal, 1 : atténué, 2 : réaffecté.
-    let mut faded = vec![0u8; total];
-    for (list, v) in [(extras.rewritten, 2u8), (extras.fade, 1)] {
-        for &(s, e) in list {
-            let (ds, de) = (to_display(&map, s), end_of(e).min(total));
-            if ds < de {
-                faded[ds..de].fill(v);
-            }
+    let mut faded = vec![false; total];
+    for &(s, e) in extras.fade {
+        let (ds, de) = (to_display(&map, s), end_of(e).min(total));
+        if ds < de {
+            faded[ds..de].fill(true);
         }
     }
     // Emoji en couleur : glyphe invisible (il garde sa place), l'image est peinte par-dessus.
@@ -784,10 +779,8 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
             j += 1;
         }
         let mut format = formats[k as usize].clone();
-        match f {
-            1 => format.color = format.color.gamma_multiply(theme::FADE),
-            2 => format.color = theme::mix(format.color, theme::REWRITTEN, 0.5),
-            _ => {}
+        if f {
+            format.color = format.color.gamma_multiply(theme::FADE);
         }
         format.line_height = line_height;
         job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: egui::text::ByteIndex(byte_of[i])..egui::text::ByteIndex(byte_of[j]), format });
@@ -1876,18 +1869,18 @@ impl EditorView {
             let on_line = |list: &[std::ops::Range<usize>]| -> Vec<(usize, usize)> {
                 list.iter().filter(|r| r.start <= line_start + line_len && r.end > line_start).map(|r| (r.start.max(line_start) - line_start, r.end.min(line_start + line_len) - line_start)).collect()
             };
-            let (fade, rewritten) = match &marks {
+            let fade = match &marks {
                 Some(mk) => {
                     let mut f = on_line(&mk.unused);
                     f.extend(on_line(&mk.unreachable));
-                    (f, on_line(&mk.reassigned))
+                    f
                 }
-                None => (Vec::new(), Vec::new()),
+                None => Vec::new(),
             };
             let inlays = self.line_inlays(doc, line);
             let ghost_here = ghost.filter(|g| g.0 == line).map(|g| (g.1, self.ghost_colors.1.first().map_or(&[][..], |v| v.as_slice())));
             let wrap = (nrows > 1).then_some((breaks.starts.as_slice(), breaks.indent, m.line_h));
-            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, rewritten: &rewritten, ghost: ghost_here, wrap });
+            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here, wrap });
             if !wrapping {
                 self.max_width = self.max_width.max(laid.galley.size().x + pad * 2.0);
             }
@@ -3566,7 +3559,7 @@ fn usage_mark(p: &egui::Painter, style: &str, r: Rect, write: bool, origin: bool
     if let Some((shape, hue)) = style.split_once('-') {
         let c = match hue {
             "pink" => theme::rgb(0xdd2266),
-            "gold" => theme::rgb(0xe0af68),
+            "gold" => theme::GOLD,
             "white" => theme::rgb(0xe6e9f5),
             _ => theme::rgb(0x7aa2f7),
         };
@@ -3618,7 +3611,7 @@ fn usage_mark(p: &egui::Painter, style: &str, r: Rect, write: bool, origin: bool
                 p.rect_filled(r, CornerRadius::same(4), fill);
             } else {
                 let r = r.expand(1.5);
-                let (l, s) = (5.0, Stroke::new(1.0, theme::rgb(0xe0af68)));
+                let (l, s) = (5.0, Stroke::new(1.0, theme::GOLD));
                 for (c, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
                     p.line_segment([c, pos2(c.x + dx * l, c.y)], s);
                     p.line_segment([c, pos2(c.x, c.y + dy * l)], s);
