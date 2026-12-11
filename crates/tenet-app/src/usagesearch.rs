@@ -324,43 +324,48 @@ fn candidates_among<'a>(files: impl Iterator<Item = &'a PathBuf>, root: &Path, f
     // Tous les noms d'un seul passage sur le texte (les compteurs d'usages cherchent les
     // ~200 déclarations d'un fichier dans chacun des fichiers du projet) : même réponse que
     // `mentions` pour chaque nom.
+    // Lus sur plusieurs fils : sur un gros projet, c'est l'essentiel du temps.
     let any_name = Mentions::new(names, family);
-    let mut out = Vec::new();
-    for rel in files {
-        if Family::of(Language::from_path(rel)) != Some(family) {
-            continue;
-        }
-        let text = match dirty.get(rel) {
-            Some(t) => t.clone(),
-            None => match std::fs::read_to_string(root.join(rel)) {
-                Ok(t) => t,
-                Err(_) => continue,
-            },
+    let files: Vec<&PathBuf> = files.filter(|rel| Family::of(Language::from_path(rel)) == Some(family)).collect();
+    let out: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
+    par_each(&files, &AtomicBool::new(false), &|rel| {
+        let rel: &PathBuf = rel;
+        let found = match dirty.get(rel) {
+            Some(t) => any_name.any(t).then(|| (rel.clone(), Some(t.clone()))),
+            None => std::fs::read_to_string(root.join(rel)).ok().filter(|t| any_name.any(t)).map(|_| (rel.clone(), None)),
         };
-        if any_name.any(&text) {
-            out.push((rel.clone(), dirty.contains_key(rel).then_some(text)));
+        if let Some(f) = found {
+            out.lock().unwrap().push(f);
         }
-    }
+    });
+    let mut out = out.into_inner().unwrap();
     out.sort();
     out
 }
 
-/// Analyse les fichiers sur plusieurs fils ; `each` reçoit chaque fichier analysé.
-pub(crate) fn for_each_parsed(index: &Arc<ProjectIndex>, cache: &RefCache, root: &Path, files: &[(PathBuf, Option<String>)], cancel: &AtomicBool, each: &(dyn Fn(&Path, &Parsed) + Sync)) {
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(files.len().max(1));
+/// `each` sur chaque élément, sur plusieurs fils.
+fn par_each<T: Sync>(items: &[T], cancel: &AtomicBool, each: &(dyn Fn(&T) + Sync)) {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(items.len().max(1));
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
-                while let Some((rel, text)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Some(p) = cache.get(index, root, rel, text.as_deref()) {
-                        each(rel, &p);
-                    }
+                    each(item);
                 }
             });
+        }
+    });
+}
+
+/// Analyse les fichiers sur plusieurs fils ; `each` reçoit chaque fichier analysé.
+pub(crate) fn for_each_parsed(index: &Arc<ProjectIndex>, cache: &RefCache, root: &Path, files: &[(PathBuf, Option<String>)], cancel: &AtomicBool, each: &(dyn Fn(&Path, &Parsed) + Sync)) {
+    par_each(files, cancel, &|(rel, text)| {
+        if let Some(p) = cache.get(index, root, rel, text.as_deref()) {
+            each(rel, &p);
         }
     });
 }
@@ -387,28 +392,45 @@ impl Target {
 /// Les usages, en lignes de résultats triées par groupe, fichier et ligne.
 pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: Target, dirty: HashMap<PathBuf, String>, cancel: &AtomicBool) -> Vec<Hit> {
     let name = target.name().to_string();
-    let files = candidates(&index, &root, target.family, &[&name], &dirty);
+    let family = target.family;
     let found: Mutex<Vec<(usize, Hit)>> = Mutex::new(Vec::new());
-    for_each_parsed(&index, &cache, &root, &files, cancel, &|rel, p| {
+    // Les fichiers dont les références sont connues (calculées plus tôt, ou gardées sur
+    // disque) ne sont pas relus pour savoir s'ils citent le nom, ni analysés : seuls ceux qui
+    // ont un usage sont lus, pour le texte de leurs lignes.
+    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family) && !dirty.contains_key(*p)).collect();
+    let known = cache.known(&index, &root, &mine);
+    let with_hits: Vec<(&PathBuf, &Arc<FileRefs>)> = known.iter().filter(|(_, r)| r.sites.iter().any(|s| target.matches(s).is_some())).collect();
+    let collect = |rel: &Path, text: &str, refs: &FileRefs| {
         let mut local: Vec<(usize, Hit)> = Vec::new();
-        let starts: Vec<usize> = std::iter::once(0).chain(p.text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        for s in &p.refs.sites {
+        let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        for s in &refs.sites {
             let Some(m) = target.matches(s) else { continue };
             let label = group_label(s.kind, m);
             let order = if m == Match::Maybe { 100 } else { s.kind as usize };
             let line = s.line as usize;
             let ls = starts.get(line).copied().unwrap_or(0);
-            let le = starts.get(line + 1).map_or(p.text.len(), |e| e - 1);
-            let line_text = p.text.get(ls..le).unwrap_or("").trim_end_matches('\r');
-            let col = p.text.get(ls..s.start as usize).map_or(0, |x| x.chars().count());
-            let len = p.text.get(s.start as usize..s.end as usize).map_or(1, |x| x.chars().count());
+            let le = starts.get(line + 1).map_or(text.len(), |e| e - 1);
+            let line_text = text.get(ls..le).unwrap_or("").trim_end_matches('\r');
+            let col = text.get(ls..s.start as usize).map_or(0, |x| x.chars().count());
+            let len = text.get(s.start as usize..s.end as usize).map_or(1, |x| x.chars().count());
             match local.last_mut() {
                 Some((o, h)) if *o == order && h.line == line => h.ranges.push((col, col + len)),
                 _ => local.push((order, Hit { path: rel.to_path_buf(), line, col, text: line_text.to_string(), ranges: vec![(col, col + len)], repl: Vec::new(), group: Some(label) })),
             }
         }
         found.lock().unwrap().extend(local);
+    };
+    par_each(&with_hits, cancel, &|(rel, refs)| {
+        if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
+            collect(rel, &text, refs);
+        }
     });
+    // Les autres : lus, filtrés sur le nom, analysés (et leurs références gardées).
+    let files = candidates_among(index.files.keys().filter(|p| !known.contains_key(*p)), &root, family, &[&name], &dirty);
+    for_each_parsed(&index, &cache, &root, &files, cancel, &|rel, p| collect(rel, &p.text, &p.refs));
+    if !cancel.load(Ordering::Relaxed) {
+        cache.save_later(&index, &root);
+    }
     let mut v = found.into_inner().unwrap();
     v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.path.cmp(&b.1.path)).then(a.1.line.cmp(&b.1.line)));
     v.into_iter().map(|(_, h)| h).collect()
@@ -540,6 +562,97 @@ mod tests {
         // Une méthode renommée : tout est à refaire.
         let v4 = version(&[("a.php", &Arc::new(typed(2, "n"))), ("b.php", &v2.files[Path::new("b.php")])]);
         assert!(kept(&v4).is_empty());
+    }
+
+    /// Une fonction très citée d'un projet JS : `TENET_MEASURE_JS=racine:nom cargo test --release
+    /// measure_js_function -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_js_function() {
+        let Ok(spec) = std::env::var("TENET_MEASURE_JS") else { return };
+        let (root, name) = spec.rsplit_once(':').unwrap();
+        let root = PathBuf::from(root);
+        let t = std::time::Instant::now();
+        let index = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        println!("index : {} fichiers en {} ms", index.files.len(), t.elapsed().as_millis());
+        let cache = RefCache::default();
+        for pass in ["froid", "chaud"] {
+            let target = Target { want: Want::Function { name: name.into() }, family: Family::Js, filter: None };
+            let t = std::time::Instant::now();
+            let hits = search(index.clone(), cache.clone(), root.clone(), target, HashMap::new(), &AtomicBool::new(false));
+            let files: std::collections::HashSet<_> = hits.iter().map(|h| h.path.clone()).collect();
+            println!("{pass} : {} usages dans {} fichiers en {} ms", hits.len(), files.len(), t.elapsed().as_millis());
+            if pass == "chaud" {
+                for f in &files {
+                    let t = std::time::Instant::now();
+                    let mut fc = crate::searchview::FileCache::load(&root.join(f)).unwrap();
+                    let load = t.elapsed().as_millis();
+                    let t = std::time::Instant::now();
+                    for h in hits.iter().filter(|h| &h.path == f) {
+                        fc.spans(h.line);
+                    }
+                    println!("   {} : lecture+analyse {load} ms, coloration des lignes {} ms", f.display(), t.elapsed().as_millis());
+                }
+            }
+            // L'onglet de résultats, dessiné sans fenêtre : le temps de chaque image.
+            if pass == "chaud" {
+                let ctx = egui::Context::default();
+                let mut view = crate::searchview::View::default();
+                let head = crate::searchview::Header { title: name.into(), replace: None, replaced: None, done: true, took_ms: None, error: None };
+                let mut times = Vec::new();
+                for frame in 0..60 {
+                    let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };
+                    // Une flèche vers le bas une image sur deux : la sélection descend.
+                    if frame % 2 == 1 {
+                        raw.events.push(egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+                    }
+                    let t = std::time::Instant::now();
+                    let _ = ctx.run_ui(raw, |ui| {
+                        crate::searchview::show(ui, &root, &head, &hits, &mut view);
+                    });
+                    times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let worst = times.iter().cloned().fold(0.0, f64::max);
+                let rest = &times[10..];
+                println!("   onglet de résultats : 1re image {:.1} ms, pire {:.1} ms, moyenne ensuite {:.2} ms", times[0], worst, rest.iter().sum::<f64>() / rest.len() as f64);
+                // Puis, fichiers chargés : flèches, molette sur la liste, molette sur l'aperçu,
+                // pages (toute la liste).
+                let frame = |events: Vec<egui::Event>, view: &mut crate::searchview::View| {
+                    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), events, ..Default::default() };
+                    let t = std::time::Instant::now();
+                    let _ = ctx.run_ui(raw, |ui| {
+                        crate::searchview::show(ui, &root, &head, &hits, view);
+                    });
+                    t.elapsed().as_secs_f64() * 1000.0
+                };
+                let mut waited = 0;
+                while view.loading() && waited < 500 {
+                    frame(Vec::new(), &mut view);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    waited += 1;
+                }
+                let key = |k| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+                let wheel = |x: f32| vec![egui::Event::PointerMoved(egui::pos2(x, 500.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE }];
+                let phases: [(&str, Box<dyn Fn(usize) -> Vec<egui::Event>>); 4] = [
+                    ("flèche bas", Box::new(move |_| vec![key(egui::Key::ArrowDown)])),
+                    ("molette liste", Box::new(move |_| wheel(300.0))),
+                    ("molette aperçu", Box::new(move |_| wheel(1200.0))),
+                    ("page bas/haut", Box::new(move |i| vec![key(if i < 30 { egui::Key::PageDown } else { egui::Key::PageUp })])),
+                ];
+                for (label, events) in phases {
+                    let mut t: Vec<f64> = (0..60)
+                        .map(|i| {
+                            let ms = frame(events(i), &mut view);
+                            std::thread::sleep(std::time::Duration::from_millis(3));
+                            ms
+                        })
+                        .collect();
+                    t.sort_by(f64::total_cmp);
+                    println!("   {label} : médiane {:.2} ms, p90 {:.2} ms, pire {:.2} ms", t[30], t[54], t[59]);
+                }
+            }
+        }
     }
 
     /// Mesure sur un vrai projet : `TENET_MEASURE_ROOT=… cargo test measure_usages -- --ignored

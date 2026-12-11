@@ -641,6 +641,12 @@ enum Overlay {
         query: String,
     },
     /// Ctrl-P : commandes.
+    /// Maj-F1 : le guide interactif, une fonction cherchée en langage courant.
+    Guide {
+        query: String,
+        selected: usize,
+        guides: Vec<crate::guide::Guide>,
+    },
     Palette {
         query: String,
         selected: usize,
@@ -809,6 +815,8 @@ pub struct App {
     about: crate::aboutview::About,
     /// Outils externes : la fenêtre, les propositions et les téléchargements.
     tools_win: crate::toolsview::ToolsView,
+    /// Le guide pas à pas en cours (Maj-F1).
+    guide: Option<crate::guide::Runner>,
     deploy_worker: Option<crate::deploy::Worker>,
     /// Dernier transfert : (texte, erreur ?).
     deploy_last: Option<(String, bool)>,
@@ -981,6 +989,7 @@ impl App {
             deploy_win: Default::default(),
             about: Default::default(),
             tools_win: Default::default(),
+            guide: None,
             deploy_worker: None,
             deploy_last: None,
             deploy_request: None,
@@ -2309,6 +2318,9 @@ impl App {
     }
 
     fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        if let Some(g) = &mut self.guide {
+            g.on_command(cmd);
+        }
         // Les commandes que l'onglet de données reprend (menus, palette).
         if let Some(Tab::Sheet(s)) = self.tabs.get_mut(self.active) {
             use crate::sheet::app::Command as S;
@@ -2719,6 +2731,7 @@ impl App {
                 }
             }
             Cmd::About => self.about.open = true,
+            Cmd::Guide => self.overlay = Overlay::Guide { query: String::new(), selected: 0, guides: crate::guide::all() },
             _ => {}
         }
     }
@@ -3227,6 +3240,7 @@ impl App {
         let id = egui::Id::unique("top-menu");
         let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&ui.interact(mr, id, Sense::hover())));
         let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
+        crate::guide::anchor(&ctx, || crate::guide::MENU_ANCHOR.into(), mr);
         let mut chosen = None;
         let mut project = None;
         egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
@@ -3269,6 +3283,7 @@ impl App {
         let sw = 300.0_f32.min((bar.max.x - x - 20.0) * 0.45).max(120.0);
         let sr = at(bar.max.x - sw - 4.0, sw, 30.0);
         let sresp = ui.interact(sr, egui::Id::unique("top-search"), Sense::click());
+        crate::guide::anchor(&ctx, || crate::guide::SEARCH_ANCHOR.into(), sr);
         let h = widgets::ease(&ctx, sresp.id, sresp.hovered());
         pt.rect(sr, 8.0, theme::mix(theme::FIELD, theme::RAISE, h), Stroke::new(1.0, theme::mix(theme::BORDER, theme::BORDER_STRONG, h)), egui::StrokeKind::Inside);
         icons::paint(&pt, Icon::Magnifier, Rect::from_min_size(pos2(sr.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::FAINT);
@@ -3322,17 +3337,53 @@ impl App {
         }
     }
 
+    /// Un fichier ou un dossier ouvert depuis le système (Finder) : un dossier devient le projet ;
+    /// un fichier hors du projet ouvre d'abord le sien (le dossier git qui le contient, sinon son
+    /// dossier), comme au lancement.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn open_from_system(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if path.is_dir() {
+            self.switch_project(ctx, path);
+            return;
+        }
+        if !path.starts_with(&self.root) {
+            let dir = path.parent().map(PathBuf::from).unwrap_or_else(|| self.root.clone());
+            let project = dir.ancestors().find(|d| d.join(".git").exists()).map(PathBuf::from).unwrap_or(dir);
+            self.switch_project(ctx, project);
+        }
+        self.open(ctx, &path, None);
+    }
+
+    /// Le guide pas à pas, par-dessus tout le reste (dessiné en dernier : les ancres de l'image
+    /// sont toutes posées).
+    fn guide_ui(&mut self, ctx: &egui::Context) {
+        let Some(g) = &mut self.guide else { return };
+        let mut requests = Vec::new();
+        if !g.show(ctx, &mut requests) {
+            self.guide = None;
+        }
+        for r in requests {
+            match r {
+                crate::guide::Request::Run(cmd) => self.run(ctx, cmd),
+                crate::guide::Request::Palette(text) => self.overlay = Overlay::Palette { query: text, selected: 0 },
+            }
+        }
+    }
+
     /// Le menu unique (hamburger) : l'essentiel à plat, le reste en sous-menus.
     fn main_menu(&self, ui: &mut Ui, chosen: &mut Option<Cmd>, project: &mut Option<PathBuf>) {
         widgets::width(ui, 300.0);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
+            let resp = widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui);
+            crate::guide::cmd_anchor(ui.ctx(), cmd, resp.rect);
+            if resp.clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
         };
         item(ui, Cmd::Palette);
+        item(ui, Cmd::Guide);
         widgets::sep(ui);
         item(ui, Cmd::OpenProject);
         let others: Vec<&PathBuf> = self.state.recent_projects.iter().filter(|p| **p != self.root).collect();
@@ -3356,11 +3407,21 @@ impl App {
         item(ui, Cmd::FindInProject);
         item(ui, Cmd::ReplaceInProject);
         widgets::sep(ui);
-        for (title, icon) in [("Édition", Icon::Edit), ("Sélection", Icon::Rows), ("Aller à", Icon::Goto), ("Code", Icon::Code), ("Refactoriser", Icon::Edit), ("Git", Icon::GitBranch), ("Affichage", Icon::Eye), ("Outils", Icon::Sliders)] {
+        for &title in commands::MAIN_SUBMENUS {
+            let icon = match title {
+                "Sélection" => Icon::Rows,
+                "Aller à" => Icon::Goto,
+                "Code" => Icon::Code,
+                "Git" => Icon::GitBranch,
+                "Affichage" => Icon::Eye,
+                "Outils" => Icon::Sliders,
+                _ => Icon::Edit,
+            };
             let Some((_, items)) = commands::MENUS.iter().find(|(m, _)| *m == title) else {
                 continue;
             };
             let resp = widgets::Item::new(t(title)).icon(Some(icon)).submenu().show(ui);
+            crate::guide::anchor(ui.ctx(), || format!("menu:{title}"), resp.rect);
             egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
                 widgets::width(ui, 320.0);
                 for it in items.iter() {
@@ -3381,7 +3442,9 @@ impl App {
                         _ => None,
                     };
                     let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
-                    if widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.keys()).show(ui).clicked() {
+                    let resp = widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.keys()).show(ui);
+                    crate::guide::cmd_anchor(ui.ctx(), *cmd, resp.rect);
+                    if resp.clicked() {
                         *chosen = Some(*cmd);
                         ui.close();
                     }
@@ -3391,7 +3454,9 @@ impl App {
         widgets::sep(ui);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
+            let resp = widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui);
+            crate::guide::cmd_anchor(ui.ctx(), cmd, resp.rect);
+            if resp.clicked() {
                 *chosen = Some(cmd);
                 ui.close();
             }
@@ -3666,6 +3731,7 @@ impl App {
             let g = pt.layout_no_wrap(label, widgets::semibold(12.0), theme::TEXT);
             let r = Rect::from_min_max(pos2(rx - g.size().x - 20.0, y1 - 12.0), pos2(rx, y1 + 12.0));
             let resp = ui.interact(r, ui.scope_id().with("settings-add"), Sense::click());
+            crate::guide::anchor(ctx, || "settings:add".into(), r);
             let h = widgets::ease(ctx, resp.id, resp.hovered());
             pt.rect(r, 6.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
             pt.galley(pos2(r.min.x + 10.0, y1 - g.size().y / 2.0), g, theme::TEXT);
@@ -3675,7 +3741,9 @@ impl App {
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     for k in &missing {
                         let short: String = k.doc.split(['.', ';', ':']).next().unwrap_or("").chars().take(44).collect();
-                        if widgets::Item::new(&k.key).keys(&short).show(ui).clicked() {
+                        let resp = widgets::Item::new(&k.key).keys(&short).show(ui);
+                        crate::guide::anchor(ui.ctx(), || format!("settings:key:{}", k.key), resp.rect);
+                        if resp.clicked() {
                             // Juste après « { », avec sa valeur par défaut.
                             let at = text.find('{').map_or(0, |b| text[..=b].chars().count());
                             let value = serde_json::to_string(&k.default).unwrap_or_else(|_| "null".into());
@@ -4129,7 +4197,8 @@ impl App {
             return;
         }
         let body = Rect::from_min_max(pos2(full.min.x, bar.max.y), full.max);
-        let font = FontId::monospace(self.settings.code_font_size);
+        let size = self.settings.terminal_font_size.filter(|s| s.is_finite()).map_or(self.settings.code_font_size, |s| s.clamp(6.0, 40.0));
+        let font = FontId::monospace(size);
         let focus_now = std::mem::take(&mut self.term_focus_request);
         if let Some(term) = self.terminals.get_mut(self.term_active) {
             self.term_focused = term.show(ui, body, &font, focus_now);
@@ -5870,7 +5939,7 @@ impl App {
             // fenêtres d'outils d'IntelliJ, sans prendre de hauteur au panneau.
             {
                 let ctx = ui.ctx().clone();
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 2.0;
                 let views = [
                     (SideView::Project, Icon::IjProject, commands::with_keys(t("Projet"), Cmd::ToggleTree)),
                     (SideView::Changes, Icon::IjGit, commands::with_keys(t("Fichiers modifiés, git"), Cmd::ShowChanges)),
@@ -5880,7 +5949,13 @@ impl App {
                 // Des modifications de fichiers suivis (les non suivis ne comptent pas).
                 let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| g.files.iter().any(|(c, _)| c.trim() != "??"));
                 for (view, icon, tip) in views {
-                    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+                    crate::guide::anchor(&ctx, || match view {
+                        SideView::Project => "side:project",
+                        SideView::Changes => "side:changes",
+                        SideView::Structure => "side:structure",
+                        _ => "side:problems",
+                    }.into(), r);
                     let on = !self.db_mode && self.show_tree && self.side_view == view;
                     let h = widgets::ease(&ctx, resp.id, resp.hovered());
                     if on {
@@ -5905,7 +5980,8 @@ impl App {
             }
             // Bases de données (le module base de données) : l'icône bascule entre le code et les bases.
             {
-                let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+                crate::guide::anchor(ui.ctx(), || "side:db".into(), r);
                 let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
                 if self.db_mode {
                     ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.28));
@@ -5917,6 +5993,21 @@ impl App {
                 if resp.on_hover_text(commands::with_keys(if self.db_mode { t("Retour au code") } else { t("Bases de données") }, Cmd::Databases)).clicked() {
                     let ctx = ui.ctx().clone();
                     self.run(&ctx, Cmd::Databases);
+                }
+                // Terminal : l'icône montre ou cache le panneau des terminaux.
+                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+                crate::guide::anchor(ui.ctx(), || "side:terminal".into(), r);
+                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                if self.show_terminal {
+                    ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.24));
+                } else if h > 0.0 {
+                    ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
+                }
+                let color = if self.show_terminal { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+                icons::paint(ui.painter(), Icon::Terminal, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
+                if resp.on_hover_text(commands::with_keys(t("Terminal"), Cmd::Terminal)).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.run(&ctx, Cmd::Terminal);
                 }
                 // Déploiements (Ctrl-D, palette) : seulement l'avancement d'un transfert en cours.
                 if let Some((_, done, total)) = self.deploy_worker.as_ref().filter(|w| w.busy > 0).and_then(|w| w.progress.clone()) {
@@ -7049,6 +7140,21 @@ impl App {
                     action = Some(Action::GotoName(*line, name.clone()));
                 }
             }
+            Overlay::Guide { query, selected, guides } => {
+                let order = crate::guide::search(guides, query);
+                let rows: Vec<PickRow> = order
+                    .iter()
+                    .map(|&i| {
+                        let g = &guides[i];
+                        let icon = g.cmd.and_then(commands::icon).unwrap_or(Icon::Help);
+                        let tint = g.cmd.map_or(theme::ACCENT_TEXT, commands::tint);
+                        PickRow { main: g.title.clone(), detail: g.detail.clone(), icon: Some((icon, theme::MUTED)), tint: Some(tint), ..Default::default() }
+                    })
+                    .collect();
+                if let Some((i, _)) = Self::picker(ctx, t("Guide interactif"), t("Que voulez-vous faire ? (ex. : changer la police, renommer une variable)"), query, &rows, selected, t("Entrée : montrer pas à pas"), 680.0) {
+                    action = Some(Action::Guide(guides[order[i]].clone()));
+                }
+            }
             Overlay::Palette { query, selected } => {
                 let q = query.trim().to_string();
                 // Commandes, puis onglets ouverts et projets récents.
@@ -7388,6 +7494,7 @@ impl App {
                 }
             }
             Action::Run(cmd) => self.run(ctx, cmd),
+            Action::Guide(g) => self.guide = Some(crate::guide::Runner::new(g)),
             Action::Tab(i) => {
                 if i < self.tabs.len() {
                     self.active = i;
@@ -7411,6 +7518,8 @@ impl App {
 }
 
 enum Action {
+    /// Lance ce guide pas à pas.
+    Guide(crate::guide::Guide),
     /// Base SQL du projet (identifiant vide : aucune).
     SqlDb(String, String),
     Open(PathBuf, Option<usize>, Option<String>),
@@ -7778,6 +7887,13 @@ impl eframe::App for App {
         crate::prof::mark(&mut prof, "fond");
         if let Some(p) = self.pending_project.take() {
             self.switch_project(&ctx, p);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::macopen::set_context(&ctx);
+            for path in crate::macopen::take() {
+                self.open_from_system(&ctx, path);
+            }
         }
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
@@ -8428,6 +8544,7 @@ impl eframe::App for App {
             crate::project::ui_ready();
             ctx.request_repaint();
         }
+        self.guide_ui(&ctx);
         self.frame_us = started.elapsed().as_micros() as u64;
         if frame_nr <= 80 && crate::prof::startup_enabled() {
             crate::prof::startup(&format!("image {frame_nr} : fin de ui ({:.2} ms)", self.frame_us as f64 / 1000.0));

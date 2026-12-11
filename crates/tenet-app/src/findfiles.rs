@@ -3,7 +3,6 @@
 //! colorés comme dans l'éditeur ; dessous, l'aperçu du résultat choisi dans son contexte. En
 //! mode remplacement, chaque occurrence montre ce qu'elle deviendra ($1… développés).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,7 @@ use crate::findui::{self, Glyph};
 use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
 use crate::search::{self, Hit, Job, Query};
-use crate::searchview::{FileCache, Mark, code_job};
+use crate::searchview::{FileCache, Files, Mark, code_job};
 use crate::settings::Settings;
 use crate::theme;
 use crate::widgets;
@@ -43,7 +42,7 @@ pub struct FindFiles {
     reveal: bool,
     help: Option<bool>,
     focus: bool,
-    files: HashMap<PathBuf, Option<FileCache>>,
+    files: Files,
 }
 
 pub enum Outcome {
@@ -78,7 +77,7 @@ impl FindFiles {
             reveal: false,
             help: None,
             focus: true,
-            files: HashMap::new(),
+            files: Files::default(),
         }
     }
 
@@ -126,14 +125,8 @@ impl FindFiles {
         }
     }
 
-    fn file(&mut self, root: &Path, rel: &Path) -> Option<&mut FileCache> {
-        if !self.files.contains_key(rel) {
-            if self.files.len() > 40 {
-                self.files.clear();
-            }
-            self.files.insert(rel.to_path_buf(), FileCache::load(&root.join(rel)));
-        }
-        self.files.get_mut(rel).and_then(|f| f.as_mut())
+    fn file(&mut self, ctx: &egui::Context, root: &Path, rel: &Path, line: usize) -> Option<&mut FileCache> {
+        self.files.get(ctx, root, rel, line)
     }
 }
 
@@ -449,7 +442,7 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
                 ui.painter().rect_filled(r.shrink2(vec2(2.0, 0.0)), 5.0, theme::RAISE.gamma_multiply(0.6));
             }
             ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::RIGHT_CENTER, (hit.line + 1).to_string(), FontId::monospace(11.0), if sel { theme::ACCENT_TEXT } else { theme::FAINT });
-            let spans = st.file(root, &hit.path).map(|f| f.spans(hit.line).to_vec()).unwrap_or_default();
+            let spans = st.file(ui.ctx(), root, &hit.path, hit.line).map(|f| f.spans(hit.line).to_vec()).unwrap_or_default();
             let indent = hit.text.chars().take_while(|c| c.is_whitespace()).count();
             let mark = if st.replace.is_some() { Mark::Replace("") } else { Mark::Find };
             let avail = r.width() - 72.0;
@@ -477,8 +470,8 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
     ui.painter().rect(rect, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
     let Some(hit) = st.rows.get(st.selected).cloned() else { return };
     let replace = st.replace.is_some();
-    let same: Vec<Hit> = st.rows.iter().filter(|h| h.path == hit.path).cloned().collect();
-    let Some(file) = st.file(root, &hit.path) else { return };
+    let same: Vec<&Hit> = st.rows.iter().filter(|h| h.path == hit.path).collect();
+    let Some(file) = st.files.get(ui.ctx(), root, &hit.path, hit.line) else { return };
     let line_h = 19.0;
     let n = ((rect.height() - 34.0) / line_h).floor().max(1.0) as usize;
     let first = hit.line.saturating_sub(n / 2);
@@ -496,14 +489,12 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
             pt.rect_filled(Rect::from_min_size(row.min, vec2(2.5, line_h)), 0.0, theme::ACCENT);
         }
         pt.text(pos2(rect.left() + 46.0, row.center().y), Align2::RIGHT_CENTER, (l + 1).to_string(), FontId::monospace(11.0), if l == hit.line { theme::ACCENT_TEXT } else { theme::FAINT });
-        let text = file.lines[l].clone();
-        let spans = file.spans(l).to_vec();
+        let (text, spans) = file.line(l).unwrap_or(("", &[]));
         let h = same.iter().find(|h| h.line == l);
-        let ranges = h.map(|h| h.ranges.clone()).unwrap_or_default();
-        let repl = h.map(|h| h.repl.clone()).unwrap_or_default();
+        let ranges: &[(usize, usize)] = h.map_or(&[], |h| h.ranges.as_slice());
+        let repl: &[String] = h.map_or(&[], |h| h.repl.as_slice());
         let mark = if replace { Mark::Replace("") } else { Mark::Find };
-        let from = common.min(text.chars().count());
-        let mut job = code_job(&text, &spans, &ranges, &repl, from, mark, false);
+        let mut job = code_job(text, spans, ranges, repl, common, mark, false);
         job.wrap = egui::text::TextWrapping { max_width: rect.width() - 70.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = pt.layout_job(job);
         pt.galley(pos2(rect.left() + 58.0, row.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);

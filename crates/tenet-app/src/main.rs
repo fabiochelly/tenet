@@ -25,6 +25,7 @@ mod folderview;
 mod filemeta;
 mod fonts;
 mod git;
+mod guide;
 mod history;
 mod httpview;
 mod historyview;
@@ -55,6 +56,8 @@ mod phpmsg;
 mod inspect;
 mod magod;
 mod mdview;
+#[cfg(target_os = "macos")]
+mod macopen;
 mod mediaview;
 mod suppress;
 mod deploy;
@@ -113,6 +116,9 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     platform::complete_path();
+    // macOS : les fichiers du Finder (« Ouvrir avec ») arrivent par un événement, pas en argument.
+    #[cfg(target_os = "macos")]
+    macopen::install();
     fonts::prefetch();
     // tenet [dossier | fichier] : un fichier ouvre son dossier comme projet. (macOS ajoute
     // « -psn_… » quand le Finder lance l'application : ignoré.)

@@ -75,3 +75,8 @@ winresource = "0.1"
 sys-locale = "0.3"
 arboard = "3"
 ttf-parser = "0.25"
+
+# macOS : les fichiers ouverts depuis le Finder (événement Apple « odoc », voir macopen.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL", "NSObject", "NSThread"] }

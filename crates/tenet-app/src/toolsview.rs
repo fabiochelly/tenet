@@ -260,6 +260,7 @@ impl ToolsView {
                     ui.set_min_size(size);
                     ui.set_max_size(size);
                     let r = ui.max_rect();
+                    crate::guide::anchor(ctx, || "tools:window".into(), r);
                     let p = ui.painter().clone();
                     p.text(pos2(r.left() + 28.0, r.top() + 30.0), Align2::LEFT_CENTER, t("Outils externes"), widgets::semibold(20.0), theme::TEXT);
                     p.text(
