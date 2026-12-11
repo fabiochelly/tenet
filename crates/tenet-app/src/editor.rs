@@ -91,6 +91,8 @@ pub struct ViewOptions<'a> {
     pub usages: bool,
     /// Leur style : « fill » (pastilles), « frame », « underline », « halo », « brackets ».
     pub usage_style: &'a str,
+    /// Barre de défilement : « spotlight », « frame », « glass », « neon ».
+    pub scrollbar_style: &'a str,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »…
     pub selection_style: &'a str,
     /// Variables inutilisées et code mort atténués.
@@ -2631,8 +2633,35 @@ impl EditorView {
         let y_of_line = |line: usize| track.top() + track.height() * (doc.line_to_vrow(line) as f32 / rows);
         let _ = total_lines;
 
-        // Méthodes et classes : traits discrets à gauche.
-        // (l'aperçu est en cache dans le document ; on le lit sans le recalculer)
+        // Le pouce : son corps est peint avant les repères (erreurs, avertissements, recherche,
+        // git), qui restent ainsi toujours visibles par-dessus ; ses bords viennent après.
+        let style = opts.scrollbar_style;
+        let geom = (max_y > 0.0).then(|| {
+            let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(40.0, track.height());
+            let ty = track.top() + (track.height() - th) * (self.scroll.y / max_y);
+            (th, Rect::from_min_size(pos2(track_r.left() + 1.0, ty), vec2(SCROLLBAR_W - 1.0, th)))
+        });
+        let level = if r.dragged() { 2u8 } else if hot { 1 } else { 0 };
+        if let Some((_, thumb)) = geom {
+            thumb_body(&painter, ui, style, thumb, track_r, level);
+            // Survol hors du pouce : son fantôme là où un clic l'amènera.
+            if level == 1
+                && let Some(q) = r.hover_pos()
+                && !thumb.contains(q)
+            {
+                let th = thumb.height();
+                let y = (q.y - th / 2.0).clamp(track.top(), track.bottom() - th);
+                let ghost = Rect::from_min_size(pos2(thumb.left(), y), thumb.size());
+                painter.rect_filled(ghost, 0.0, Color32::from_white_alpha(8));
+                for yy in [ghost.top() + 0.5, ghost.bottom() - 0.5] {
+                    let mut x = ghost.left();
+                    while x < ghost.right() {
+                        painter.hline(x..=(x + 3.0).min(ghost.right()), yy, Stroke::new(1.0, Color32::from_white_alpha(70)));
+                        x += 6.0;
+                    }
+                }
+            }
+        }
         // Repères : occurrences, diagnostics, curseurs.
         let lane = |x0: f32, x1: f32, y: f32, color: Color32, h: f32| {
             painter.rect_filled(Rect::from_min_max(pos2(track_r.left() + x0, y - h / 2.0), pos2(track_r.left() + x1, y + h / 2.0)), 1.0, color);
@@ -2669,12 +2698,7 @@ impl EditorView {
             lane(1.0, 4.0, y_of_line(doc.line_of(s.head)), theme::ACCENT, 3.0);
         }
 
-        if max_y > 0.0 {
-            let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(40.0, track.height());
-            let ty = track.top() + (track.height() - th) * (self.scroll.y / max_y);
-            // Bord à bord, angles droits : le pouce couvre toute la largeur de la bande (le trait
-            // de séparation à gauche excepté).
-            let thumb = Rect::from_min_size(pos2(track_r.left() + 1.0, ty), vec2(SCROLLBAR_W - 1.0, th));
+        if let Some((th, thumb)) = geom {
             if r.drag_started()
                 && let Some(q) = r.interact_pointer_pos()
             {
@@ -2699,26 +2723,7 @@ impl EditorView {
             if r.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
-            // Translucide (les repères restent visibles dessous), plus franc au survol et au glisser ;
-            // un liseré clair en haut et en bas marque la zone affichée, trois traits au milieu
-            // invitent à le saisir.
-            let (fill, edge) = if r.dragged() {
-                (Color32::from_white_alpha(46), Color32::from_white_alpha(120))
-            } else if hot {
-                (Color32::from_white_alpha(34), Color32::from_white_alpha(90))
-            } else {
-                (Color32::from_white_alpha(20), Color32::from_white_alpha(55))
-            };
-            painter.rect_filled(thumb, 0.0, fill);
-            painter.hline(thumb.x_range(), thumb.top() + 0.5, Stroke::new(1.0, edge));
-            painter.hline(thumb.x_range(), thumb.bottom() - 0.5, Stroke::new(1.0, edge));
-            if th >= 28.0 {
-                let c = thumb.center();
-                for k in [-3.0f32, 0.0, 3.0] {
-                    let y = (c.y + k).round() + 0.5;
-                    painter.hline(c.x - 5.0..=c.x + 5.0, y, Stroke::new(1.0, edge));
-                }
-            }
+            thumb_edges(&painter, style, thumb, level);
 
             // Bulle : ligne et méthode à cet endroit (ou au centre de l'écran pendant le glisser).
             if let Some(q) = r.hover_pos().or(r.interact_pointer_pos()).filter(|_| hot) {
@@ -3568,6 +3573,66 @@ fn find_word(text: &str, word: &str) -> Option<usize> {
         from = b;
     }
     None
+}
+
+/// Le corps du pouce de la barre de défilement (sous les repères). `level` : 0 au repos,
+/// 1 survolé, 2 saisi. Styles : « spotlight », « frame », « glass », « neon ».
+fn thumb_body(p: &egui::Painter, ui: &Ui, style: &str, t: Rect, track: Rect, level: u8) {
+    let k = [0.0f32, 0.5, 1.0][level as usize];
+    match style {
+        // Cadre : un fond à peine teinté, tout est dans le contour.
+        "frame" => {
+            p.rect_filled(t, 0.0, crate::widgets::alpha(theme::ACCENT, 0.10 + 0.08 * k));
+        }
+        // Verre : un fond clair plus haut que bas, et une ombre portée sur le code au survol.
+        "glass" => {
+            if level > 0 {
+                // Sur le code, à gauche de la bande : un calque au-dessus de l'éditeur.
+                let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("thumb-glow")));
+                fg.add(egui::Shadow { offset: [-2, 0], blur: 14, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(t, 0.0));
+            }
+            let a = 0.16 + 0.10 * k;
+            let mut mesh = egui::Mesh::default();
+            let top = Color32::from_white_alpha((255.0 * a * 1.6) as u8);
+            let bot = Color32::from_white_alpha((255.0 * a * 0.7) as u8);
+            mesh.colored_vertex(t.left_top(), top);
+            mesh.colored_vertex(t.right_top(), top);
+            mesh.colored_vertex(t.right_bottom(), bot);
+            mesh.colored_vertex(t.left_bottom(), bot);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(mesh);
+        }
+        // Néon : la bande s'assombrit, le pouce est une lame de lumière cyan.
+        "neon" => {
+            p.rect_filled(track, 0.0, Color32::from_black_alpha(60));
+            p.rect_filled(t, 0.0, crate::widgets::alpha(theme::NEON, 0.10 + 0.08 * k));
+        }
+        // Projecteur (par défaut) : la zone affichée éclairée d'un fond d'accent opaque.
+        _ => {
+            p.rect_filled(t, 0.0, theme::mix(theme::FIELD, theme::ACCENT, 0.22 + 0.14 * k));
+        }
+    }
+}
+
+/// Les bords du pouce (au-dessus des repères) : un contour fin sur les quatre côtés.
+fn thumb_edges(p: &egui::Painter, style: &str, t: Rect, level: u8) {
+    let k = [0.0f32, 0.5, 1.0][level as usize];
+    let line = |c: Color32| {
+        p.rect_stroke(t, 0.0, Stroke::new(1.0, c), StrokeKind::Inside);
+    };
+    match style {
+        "frame" => line(theme::mix(theme::ACCENT, Color32::WHITE, 0.25 * k)),
+        "glass" => line(Color32::from_white_alpha((90.0 + 90.0 * k) as u8)),
+        "neon" => {
+            // Halo : des contours de plus en plus larges et pâles, puis le trait vif.
+            for (e, a) in [(3.0f32, 0.07), (2.0, 0.13), (1.0, 0.24)] {
+                p.rect_stroke(t.expand(e - 1.0), 0.0, Stroke::new(1.0, crate::widgets::alpha(theme::NEON, a * (1.0 + k))), StrokeKind::Inside);
+            }
+            line(theme::mix(theme::NEON, Color32::WHITE, 0.3 * k));
+        }
+        _ => line(theme::mix(theme::ACCENT, Color32::WHITE, 0.15 + 0.3 * k)),
+    }
 }
 
 /// Une occurrence du nom sous le curseur ; `origin` : celle où est le curseur.

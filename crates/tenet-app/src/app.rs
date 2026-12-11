@@ -7734,6 +7734,7 @@ impl eframe::App for App {
             crate::prof::mark(&mut prof, "signatures");
             let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
+            let scrollbar_style = std::env::var("TENET_SCROLLBAR_STYLE").unwrap_or_else(|_| self.settings.scrollbar_style.clone());
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
             self.update_usage_counts(&ctx);
             let chips = match self.tabs.get(self.active) {
@@ -7872,6 +7873,7 @@ impl eframe::App for App {
                 trackpad_inertia: self.settings.trackpad_inertia,
                 usages: self.settings.highlight_usages,
                 usage_style: &usage_style,
+                scrollbar_style: &scrollbar_style,
                 selection_style: &selection_style,
                 semantic_marks: self.settings.semantic_marks,
                 sql_marker: self.settings.sql_marker,
