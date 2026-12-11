@@ -423,3 +423,11 @@ fn fuzz_real_files() {
     eprintln!("{ok} refactorisations valides");
     assert!(bad.is_empty(), "{} résultats cassés : {:#?}", bad.len(), &bad[..bad.len().min(30)]);
 }
+
+#[test]
+fn reserved_word_array_key_in_string_parses() {
+    for src in ["<?php $class = isset($data['class']) ? \" class=\\\"$data[class]\\\"\" : '';", "<?php $x = \"a $d[function] b $d[NEW]\";"] {
+        let tree = parse(Language::Php, src);
+        assert!(!tree.root_node().has_error(), "{src}\n{}", tree.root_node().to_sexp());
+    }
+}

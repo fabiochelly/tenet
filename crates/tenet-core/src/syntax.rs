@@ -468,14 +468,59 @@ pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> V
 
 fn parse(parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
     let len = rope.len_bytes();
-    let mut read = |byte: usize, _: Point| -> &[u8] {
+    let mut read = |byte: usize, _: Point| -> std::borrow::Cow<'_, [u8]> {
         if byte >= len {
-            return &[];
+            return std::borrow::Cow::Borrowed(&[]);
         }
         let (chunk, start, _, _) = rope.chunk_at_byte(byte);
-        &chunk.as_bytes()[byte - start..]
+        patch_reserved_keys(&chunk.as_bytes()[byte - start..])
     };
     parser.parse_with_options(&mut read, old, None)
+}
+
+/// Les mots réservés que la grammaire PHP refuse comme clé nue interpolée (« "$a[class]" »,
+/// valide en PHP) : vérifié un à un sur tree-sitter-php 0.25.
+const RESERVED_KEYS: &[&str] = &[
+    "abstract", "and", "as", "break", "callable", "case", "catch", "class", "clone", "const", "continue", "declare",
+    "default", "do", "echo", "else", "elseif", "enddeclare", "endfor", "endforeach", "endif", "endswitch", "endwhile",
+    "extends", "final", "finally", "fn", "for", "foreach", "function", "global", "goto", "if", "implements", "include",
+    "include_once", "instanceof", "insteadof", "interface", "match", "namespace", "new", "or", "print", "private",
+    "protected", "public", "readonly", "require", "require_once", "return", "static", "switch", "throw", "trait", "try",
+    "use", "var", "while", "xor", "yield",
+];
+
+/// Contourne un défaut de la grammaire PHP : dans « $nom[mot] » où `mot` est réservé, le parseur
+/// reçoit « _ot » (même longueur, nœud `name` identique) ; le texte affiché et lu reste le vrai.
+/// Hors chaîne, ces formes sont de toute façon invalides. Sans motif, aucune copie.
+fn patch_reserved_keys(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while let Some(p) = b[i..].iter().position(|&c| c == b'[') {
+        let open = i + p;
+        i = open + 1;
+        // Avant : $ident
+        let mut s = open;
+        while s > 0 && ident(b[s - 1]) {
+            s -= 1;
+        }
+        if s == open || s == 0 || b[s - 1] != b'$' {
+            continue;
+        }
+        let Some(len) = b[i..].iter().position(|&c| !ident(c)) else { break };
+        if len == 0 || b[i + len] != b']' {
+            continue;
+        }
+        let word = &b[i..i + len];
+        if RESERVED_KEYS.iter().any(|k| k.as_bytes().eq_ignore_ascii_case(word)) {
+            out.get_or_insert_with(|| b.to_vec())[i] = b'_';
+        }
+        i += len;
+    }
+    match out {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => std::borrow::Cow::Borrowed(b),
+    }
 }
 
 pub struct Syntax {
