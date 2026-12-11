@@ -1298,6 +1298,28 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Rien à copier : la sélection est identique des deux côtés", "Nothing to copy: the selection is identical on both sides", "Nada que copiar: la selección es idéntica en ambos lados"),
     ("Seulement les différences", "Differences only", "Solo las diferencias"),
     ("Taille", "Size", "Tamaño"),
+    // Aperçu des images, archives et binaires
+    ("Image illisible : {}", "Unreadable image: {}", "Imagen ilegible: {}"),
+    ("Chargement…", "Loading…", "Cargando…"),
+    ("{} fichier(s)", "{} file(s)", "{} archivo(s)"),
+    ("{} décompressé", "{} uncompressed", "{} descomprimido"),
+    ("compression {} %", "{}% compression", "compresión {} %"),
+    ("Archive illisible : {}", "Unreadable archive: {}", "Archivo comprimido ilegible: {}"),
+    ("Lecture de l'archive…", "Reading archive…", "Leyendo el archivo comprimido…"),
+    ("Ouvrir avec l'application du système", "Open with system app", "Abrir con la aplicación del sistema"),
+    ("Ajuster", "Fit", "Ajustar"),
+    ("Filtrer les fichiers…", "Filter files…", "Filtrar archivos…"),
+    ("Compressé", "Compressed", "Comprimido"),
+    ("Modifié", "Modified", "Modificado"),
+    ("Fichier binaire : {}", "Binary file: {}", "Archivo binario: {}"),
+    ("Il ne s'ouvre pas dans l'éditeur. Voici ses premiers octets.", "It does not open in the editor. Here are its first bytes.", "No se abre en el editor. Estos son sus primeros bytes."),
+    ("ELF (exécutable Linux)", "ELF (Linux executable)", "ELF (ejecutable de Linux)"),
+    ("PE (exécutable Windows)", "PE (Windows executable)", "PE (ejecutable de Windows)"),
+    ("Mach-O (exécutable macOS)", "Mach-O (macOS executable)", "Mach-O (ejecutable de macOS)"),
+    ("Mach-O universel ou classe Java", "Universal Mach-O or Java class", "Mach-O universal o clase Java"),
+    ("Collection TrueType", "TrueType collection", "Colección TrueType"),
+    ("Icône Windows", "Windows icon", "Icono de Windows"),
+    ("Binaire", "Binary", "Binario"),
     // Navigation : héritage, implémentations, types.
     ("Implémentation(s)", "Implementation(s)", "Implementación(es)"),
     ("Méthode parente", "Super method", "Método padre"),
@@ -2547,7 +2569,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.

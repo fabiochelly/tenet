@@ -15,6 +15,9 @@ pub struct Settings {
     pub language: String,
     /// Police de code (famille fontconfig) ; à défaut, la première de MonoLisa, JetBrains Mono…
     pub code_font: Option<String>,
+    /// Police de l'interface (menus, onglets, panneaux) : un nom de famille installée. À
+    /// défaut, celle du système : San Francisco sur macOS, Segoe UI sur Windows, Inter sur Linux.
+    pub ui_font: Option<String>,
     /// Taille de la police de code, en points (Ctrl-molette la change le temps de la session).
     pub code_font_size: f32,
     /// Taille de la police de l'interface, en points.
@@ -155,6 +158,7 @@ impl Default for Settings {
         Self {
             language: "auto".into(),
             code_font: None,
+            ui_font: None,
             code_font_size: 15.0,
             ui_font_size: 14.0,
             line_height: 1.55,

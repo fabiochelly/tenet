@@ -55,6 +55,7 @@ mod phpmsg;
 mod inspect;
 mod magod;
 mod mdview;
+mod mediaview;
 mod suppress;
 mod deploy;
 mod deployview;
@@ -158,7 +159,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             prof::startup("fenêtre et contexte GL prêts (créateur appelé)");
-            fonts::install(&cc.egui_ctx, settings.code_font.as_deref());
+            fonts::install(&cc.egui_ctx, settings.code_font.as_deref(), settings.ui_font.as_deref());
             theme::set_palette(&settings.syntax_theme);
             textai::configure(&settings);
             // Essais : TENET_SYNTAX=<palette> l'emporte au lancement.
