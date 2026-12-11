@@ -444,6 +444,10 @@ impl App {
         let (root, cache) = (self.root.clone(), self.ref_cache.clone());
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
         let Some(family) = Family::of(t.doc.language) else { return };
+        // Pas encore analysé (lancement) : sans structure, rien à compter.
+        if t.doc.awaits_syntax() {
+            return;
+        }
         let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
         // Résultat arrivé ?
         let arrived = t.nav.counts_job.as_ref().and_then(|(p, slot)| slot.lock().unwrap().take().map(|done| (*p, done)));
