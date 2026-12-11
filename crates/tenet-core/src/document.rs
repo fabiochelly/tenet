@@ -117,6 +117,44 @@ impl Document {
         Ok(doc)
     }
 
+    /// Le texte seul, sans analyse : de quoi l'afficher tout de suite (sans couleurs) pendant
+    /// qu'un autre fil l'analyse. [`Self::adopt_syntax`] y mettra l'analyse.
+    pub fn open_plain(path: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut doc = Self::new(&text, Language::Plain);
+        doc.language = Language::from_path(path);
+        doc.path = Some(path.to_path_buf());
+        Ok(doc)
+    }
+
+    /// Le document attend-il son analyse (ouvert par [`Self::open_plain`]) ?
+    pub fn awaits_syntax(&self) -> bool {
+        self.syntax.is_none() && crate::syntax::ts_language(self.language).is_some()
+    }
+
+    /// Reprend l'analyse de `parsed`, le même fichier analysé sur un autre fil. Si le texte a
+    /// changé entre-temps (frappe très rapide), il est réanalysé ici. La version avance : tout
+    /// ce qui dépend de l'arbre (couleurs, structure…) se recalcule ; un document enregistré le
+    /// reste.
+    pub fn adopt_syntax(&mut self, parsed: Document) {
+        if !self.awaits_syntax() {
+            return;
+        }
+        if parsed.language == self.language && parsed.rope == self.rope {
+            self.syntax = parsed.syntax;
+            self.outline_reuse = parsed.outline_reuse;
+            self.outline = parsed.outline.map(|(_, items)| (self.version + 1, items));
+        } else {
+            self.syntax = Syntax::new(self.language, &self.rope);
+        }
+        let clean = !self.is_dirty();
+        self.version += 1;
+        if clean {
+            self.saved_version = self.version;
+        }
+    }
+
     pub fn save(&mut self) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -2294,6 +2332,33 @@ mod tests {
 
     fn doc(text: &str) -> Document {
         Document::new(text, Language::Php)
+    }
+
+    /// Le texte seul, puis l'analyse faite ailleurs : même résultat qu'une ouverture complète,
+    /// le document reste enregistré ; tapé entre-temps, il est réanalysé tel quel.
+    #[test]
+    fn plain_document_adopts_syntax_parsed_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("tenet-adopt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.php");
+        std::fs::write(&path, "<?php\nclass A {\n    function f() {}\n}\n").unwrap();
+        let mut plain = Document::open_plain(&path).unwrap();
+        assert!(plain.awaits_syntax() && plain.tree().is_none() && plain.outline().is_empty());
+        assert_eq!(plain.language, Language::Php);
+        let mut parsed = Document::open(&path).unwrap();
+        parsed.outline();
+        let v = plain.version();
+        plain.adopt_syntax(parsed);
+        assert!(!plain.awaits_syntax() && plain.tree().is_some() && !plain.is_dirty());
+        assert!(plain.version() > v);
+        assert_eq!(plain.outline().len(), Document::open(&path).unwrap().outline().len());
+        // Une frappe avant l'arrivée de l'analyse : réanalysé avec le texte tapé.
+        let mut typed = Document::open_plain(&path).unwrap();
+        typed.set_cursor(typed.rope.len_chars(), false);
+        typed.type_text("function g() {}\n");
+        typed.adopt_syntax(Document::open(&path).unwrap());
+        assert!(typed.is_dirty() && typed.outline().iter().any(|i| i.name == "g"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -444,6 +444,10 @@ impl App {
         let (root, cache) = (self.root.clone(), self.ref_cache.clone());
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
         let Some(family) = Family::of(t.doc.language) else { return };
+        // Pas encore analysé (lancement) : sans structure, rien à compter.
+        if t.doc.awaits_syntax() {
+            return;
+        }
         let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
         // Résultat arrivé ?
         let arrived = t.nav.counts_job.as_ref().and_then(|(p, slot)| slot.lock().unwrap().take().map(|done| (*p, done)));
@@ -454,32 +458,35 @@ impl App {
         let fresh = t.nav.counts.0 == ptr && t.nav.counts.1 == rel;
         let running = t.nav.counts_job.as_ref().is_some_and(|(p, _)| *p == ptr);
         if !fresh && !running && rel.is_some() {
+            // Les cibles (héritage, filtres des receveurs : quelques ms pour un gros fichier)
+            // se préparent sur le fil du calcul.
             let items = outline_items(t.doc.outline());
-            let h = &index.hierarchy;
-            let mut decls = Vec::new();
-            for (is_class, name, _, container) in &items {
-                let target = if *is_class {
-                    crate::usagesearch::Target { want: Want::Class { name: name.clone() }, family, filter: None }
-                } else if let Some(c) = container {
-                    let id = h.find_one(family, c, rel.as_deref());
-                    let decl = id.and_then(|id| h.resolve_method(id, name));
-                    let filter = Some(MemberFilter::new(h, family, name, decl, Some(c)));
-                    crate::usagesearch::Target { want: Want::Member { name: name.clone(), decl, class: Some(c.clone()) }, family, filter }
-                } else {
-                    continue;
-                };
-                decls.push(crate::usagesearch::Counted { key: (container.clone(), name.clone()), target });
-            }
-            // Fonctions libres : celles de la structure qui ne sont ni classes ni méthodes.
-            for it in t.doc.outline().iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0) {
-                decls.push(crate::usagesearch::Counted { key: (None, it.name.clone()), target: crate::usagesearch::Target { want: Want::Function { name: it.name.clone() }, family, filter: None } });
-            }
+            let free: Vec<String> = t.doc.outline().iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0).map(|i| i.name.clone()).collect();
             let slot: Arc<Mutex<Option<HashMap<(Option<String>, String), u32>>>> = Default::default();
-            let (out, ctx2, index2) = (slot.clone(), ctx.clone(), index.clone());
+            let (out, ctx2, index2, rel2) = (slot.clone(), ctx.clone(), index.clone(), rel.clone());
             std::thread::Builder::new()
                 .name("tenet-usages".into())
                 .spawn(move || {
                     let started = Instant::now();
+                    let h = &index2.hierarchy;
+                    let mut decls = Vec::new();
+                    for (is_class, name, _, container) in &items {
+                        let target = if *is_class {
+                            crate::usagesearch::Target { want: Want::Class { name: name.clone() }, family, filter: None }
+                        } else if let Some(c) = container {
+                            let id = h.find_one(family, c, rel2.as_deref());
+                            let decl = id.and_then(|id| h.resolve_method(id, name));
+                            let filter = Some(MemberFilter::new(h, family, name, decl, Some(c)));
+                            crate::usagesearch::Target { want: Want::Member { name: name.clone(), decl, class: Some(c.clone()) }, family, filter }
+                        } else {
+                            continue;
+                        };
+                        decls.push(crate::usagesearch::Counted { key: (container.clone(), name.clone()), target });
+                    }
+                    // Fonctions libres : celles de la structure qui ne sont ni classes ni méthodes.
+                    for name in free {
+                        decls.push(crate::usagesearch::Counted { key: (None, name.clone()), target: crate::usagesearch::Target { want: Want::Function { name }, family, filter: None } });
+                    }
                     let n = decls.len();
                     let counts = crate::usagesearch::count(index2, cache, root, decls, &std::sync::atomic::AtomicBool::new(false));
                     if std::env::var_os("TENET_NAV_DEBUG").is_some() {

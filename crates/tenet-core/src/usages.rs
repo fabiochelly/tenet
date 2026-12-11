@@ -6,6 +6,7 @@
 //! Sert à « rechercher les usages » (groupés par genre, filtrés par le type du receveur), aux
 //! compteurs d'usages et à la hiérarchie des appels.
 
+use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
 use crate::Language;
@@ -13,7 +14,7 @@ use crate::hierarchy::{Family, Hierarchy, MethodTarget, short_name};
 use crate::typeinfer::{Infer, Types};
 
 /// Genre d'usage, dans l'ordre d'affichage des groupes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum UsageKind {
     Call,
     New,
@@ -28,7 +29,7 @@ pub enum UsageKind {
 }
 
 /// Ce que la référence désigne.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefTarget {
     /// Méthode, propriété ou constante de classe ; la classe du receveur si on la connaît.
     Member(Option<Box<str>>),
@@ -36,7 +37,7 @@ pub enum RefTarget {
     Function,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefSite {
     pub name: Box<str>,
     pub kind: UsageKind,
@@ -51,14 +52,14 @@ pub struct RefSite {
 }
 
 /// Une fonction ou méthode du fichier : (classe, nom, ligne du nom).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Callable {
     pub class: Option<Box<str>>,
     pub name: Box<str>,
     pub line: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FileRefs {
     pub sites: Vec<RefSite>,
     pub callables: Vec<Callable>,

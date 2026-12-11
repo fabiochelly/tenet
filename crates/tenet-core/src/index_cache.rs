@@ -19,7 +19,7 @@ use crate::index::FileIndex;
 
 /// Version du format. À augmenter quand `FileIndex` (ou ce qu'il contient) change de forme ou
 /// de sens ; l'identité du programme couvre déjà les recompilations.
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 
 const MAGIC: &[u8; 8] = b"TENETIDX";
 
@@ -111,9 +111,17 @@ pub fn file_for(dir: &Path, root: &Path) -> PathBuf {
 
 /// Lit le cache. None : absent, illisible, ou écrit par un autre format ou un autre programme.
 pub fn load(file: &Path, key: &Key) -> Option<Entries> {
+    load_tagged(file, MAGIC, key, true).map(|(_, e)| e)
+}
+
+/// Lit un cache par fichier écrit par [`save_tagged`] : l'étiquette donnée à l'écriture, et les
+/// entrées dont la date est sûre (voir [`RACY_NS`]). `parallel` : décodé sur le groupe de fils
+/// commun (rayon), plus vite s'il est libre ; sinon sur ce fil seul (le groupe peut être occupé
+/// par de longs travaux, derrière lesquels le décodage attendrait).
+pub fn load_tagged<T: serde::de::DeserializeOwned + Send>(file: &Path, magic: &[u8; 8], key: &Key, parallel: bool) -> Option<(u64, HashMap<PathBuf, (Stamp, T)>)> {
     let bytes = std::fs::read(file).ok()?;
-    let rest = bytes.strip_prefix(MAGIC.as_slice())?;
-    let (header, used): (Header, usize) = bincode::serde::decode_from_slice(rest, config()).ok()?;
+    let rest = bytes.strip_prefix(magic.as_slice())?;
+    let ((header, tag), used): ((Header, u64), usize) = bincode::serde::decode_from_slice(rest, config()).ok()?;
     if header.schema != key.schema || header.build != key.build {
         return None;
     }
@@ -126,12 +134,19 @@ pub fn load(file: &Path, key: &Key) -> Option<Entries> {
         at = &at[4 + len..];
     }
     use rayon::prelude::*;
-    let lists: Vec<Option<Vec<(String, Stamp, FileIndex)>>> = chunks.par_iter().map(|c| bincode::serde::decode_from_slice(c, config()).ok().map(|(l, _)| l)).collect();
-    let mut out = Entries::new();
+    let decode = |c: &&[u8]| bincode::serde::decode_from_slice(c, config()).ok().map(|(l, _)| l);
+    let lists: Vec<Option<Vec<(String, Stamp, T)>>> = if parallel { chunks.par_iter().map(decode).collect() } else { chunks.iter().map(decode).collect() };
+    let mut out = HashMap::new();
     for list in lists {
         out.extend(list?.into_iter().filter(|(_, s, _)| s.ns() + RACY_NS < header.saved).map(|(p, s, f)| (PathBuf::from(p), (s, f))));
     }
-    Some(out)
+    Some((tag, out))
+}
+
+/// La forme encodée d'une valeur (pour en calculer une empreinte : tous les types n'ont pas
+/// `Hash`).
+pub fn encoded<T: Serialize>(value: &T) -> Vec<u8> {
+    bincode::serde::encode_to_vec(value, config()).unwrap_or_default()
 }
 
 /// Entrées par bloc : le décodage se partage entre les cœurs.
@@ -140,12 +155,18 @@ const CHUNK: usize = 64;
 /// Écrit le cache (fichier temporaire puis renommage : un lecteur ne voit jamais un fichier à
 /// moitié écrit). Les chemins qui ne sont pas de l'UTF-8 sont laissés de côté (réanalysés).
 pub fn save<'a>(file: &Path, key: &Key, entries: impl IntoIterator<Item = (&'a Path, Stamp, &'a FileIndex)>) -> std::io::Result<()> {
+    save_tagged(file, MAGIC, key, 0, entries)
+}
+
+/// Écrit un cache par fichier (voir [`save`]), avec une étiquette libre (par exemple une
+/// empreinte de ce dont les entrées dépendent), rendue par [`load_tagged`].
+pub fn save_tagged<'a, T: Serialize + 'a>(file: &Path, magic: &[u8; 8], key: &Key, tag: u64, entries: impl IntoIterator<Item = (&'a Path, Stamp, &'a T)>) -> std::io::Result<()> {
     let to_io = |e: bincode::error::EncodeError| std::io::Error::other(e.to_string());
     let (secs, nanos) = since_epoch(SystemTime::now());
     let header = Header { schema: key.schema, build: key.build.clone(), saved: secs as i128 * 1_000_000_000 + nanos as i128 };
-    let list: Vec<(&str, Stamp, &FileIndex)> = entries.into_iter().filter_map(|(p, s, f)| Some((p.to_str()?, s, f))).collect();
-    let mut out = MAGIC.to_vec();
-    out.extend(bincode::serde::encode_to_vec(&header, config()).map_err(to_io)?);
+    let list: Vec<(&str, Stamp, &T)> = entries.into_iter().filter_map(|(p, s, f)| Some((p.to_str()?, s, f))).collect();
+    let mut out = magic.to_vec();
+    out.extend(bincode::serde::encode_to_vec((&header, tag), config()).map_err(to_io)?);
     for chunk in list.chunks(CHUNK) {
         let bytes = bincode::serde::encode_to_vec(chunk, config()).map_err(to_io)?;
         out.extend((bytes.len() as u32).to_le_bytes());
@@ -253,6 +274,27 @@ mod tests {
         let back = load(&file, &key(1)).unwrap();
         assert_eq!(back.len(), 150);
         assert_eq!(format!("{:?}", back[Path::new("f149.php")].1), format!("{idx:?}"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Un autre contenu (références d'un fichier), étiqueté : l'étiquette revient telle quelle,
+    /// en décodage parallèle ou non ; un autre type de fichier (autre en-tête) est refusé.
+    #[test]
+    fn tagged_round_trip() {
+        let d = dir("tag");
+        let file = d.join("x-refs.bin");
+        let stamp = Stamp { secs: 1_000, nanos: 5, size: 3 };
+        let refs = vec![(String::from("a"), 1u32), (String::from("b"), 2)];
+        let paths: Vec<PathBuf> = (0..100).map(|i| PathBuf::from(format!("f{i}.php"))).collect();
+        save_tagged(&file, b"TESTTAG1", &key(1), 42, paths.iter().map(|p| (p.as_path(), stamp, &refs))).unwrap();
+        for parallel in [false, true] {
+            let (tag, back) = load_tagged::<Vec<(String, u32)>>(&file, b"TESTTAG1", &key(1), parallel).unwrap();
+            assert_eq!(tag, 42);
+            assert_eq!(back.len(), 100);
+            assert_eq!(back[Path::new("f99.php")], (stamp, refs.clone()));
+        }
+        assert!(load_tagged::<Vec<(String, u32)>>(&file, MAGIC, &key(1), false).is_none());
+        assert!(load_tagged::<Vec<(String, u32)>>(&file, b"TESTTAG1", &key(2), false).is_none());
         std::fs::remove_dir_all(d).unwrap();
     }
 
