@@ -570,6 +570,14 @@ impl Syntax {
                 paint[a - start_byte..b - start_byte].fill(hl as u8);
             }
         }
+        // HTML : le CSS des <style>, le JavaScript des <script>, des attributs style et on….
+        if self.language == Language::Html {
+            let text = |r: Range<usize>| rope.byte_slice(r).to_string();
+            for (r, lang) in crate::inject::html_embedded(tree.root_node(), Some(start_byte..end_byte), &text) {
+                let bytes = text(r.clone());
+                crate::inject::paint_embedded(&mut paint, start_byte, r, lang, bytes.as_bytes());
+            }
+        }
         // SQL dans les chaînes : les mots-clés des chaînes qui commencent par une requête, là où
         // rien d'autre n'est coloré (les variables interpolées gardent leur couleur).
         let string = Highlight::String as u8;
@@ -778,6 +786,27 @@ mod tests {
         // Un fichier HTML ne réinjecte pas du HTML dans ses valeurs d'attribut.
         let d = Document::new("<p title=\"<b>x</b>\">y</p>", Language::Html);
         assert_eq!(hl_at(&d, 0, "b>", 0), Some(Highlight::String));
+    }
+
+    #[test]
+    fn css_and_js_inside_html() {
+        let src = "<style>\nbody { color: red; }\n</style>\n<script>\nconst a = 1;\n</script>\n<p style=\"margin: 0\" onclick=\"go(1)\" title=\"x\">t</p>\n<script type=\"text/template\">const b</script>\n";
+        let d = Document::new(src, Language::Html);
+        assert_eq!(hl_at(&d, 1, "color", 0), Some(Highlight::Property));
+        assert_eq!(hl_at(&d, 4, "const", 0), Some(Highlight::Keyword));
+        assert_eq!(hl_at(&d, 4, "1", 0), Some(Highlight::Number));
+        assert_eq!(hl_at(&d, 6, "margin", 0), Some(Highlight::Property));
+        assert_eq!(hl_at(&d, 6, "go", 0), Some(Highlight::Variable), "comme dans un .js");
+        assert_eq!(hl_at(&d, 6, "1)", 0), Some(Highlight::Number));
+        assert_eq!(hl_at(&d, 6, "x\"", 0), Some(Highlight::String), "un attribut ordinaire reste une valeur");
+        assert_ne!(hl_at(&d, 7, "const", 0), Some(Highlight::Keyword), "<script type=\"text/template\">");
+        // Même chose dans du HTML écrit dans une chaîne PHP.
+        let d = Document::new("<?php\n$h = <<<HTML\n<div style=\"color: {$c}\" onclick=\"go($id)\"></div>\n<script>let x = 2;</script>\nHTML;\n", Language::Php);
+        assert_eq!(hl_at(&d, 2, "color", 0), Some(Highlight::Property));
+        assert_eq!(hl_at(&d, 2, "$c", 0), Some(Highlight::PhpVariable));
+        assert_eq!(hl_at(&d, 2, "go", 0), Some(Highlight::Variable));
+        assert_eq!(hl_at(&d, 2, "$id", 0), Some(Highlight::PhpVariable));
+        assert_eq!(hl_at(&d, 3, "let", 0), Some(Highlight::Keyword));
     }
 
     #[test]
