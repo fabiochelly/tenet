@@ -4947,7 +4947,7 @@ impl App {
     fn problems_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         Self::side_head(ctx, ui, t("Problèmes"), &[]);
         let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
-        files.sort_by_key(|(p, d)| (!d.iter().any(|x| x.severity == Severity::Error), (*p).clone()));
+        files.sort_by_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), (*p).clone()));
         if files.is_empty() {
             ui.add_space(10.0);
             ui.label(RichText::new(t("   Aucun problème dans les fichiers analysés")).color(theme::FAINT));
@@ -4966,7 +4966,7 @@ impl App {
                     open = Some(((*path).clone(), None));
                 }
                 let mut sorted = diags.clone();
-                sorted.sort_by_key(|d| (d.line, d.col));
+                sorted.sort_by_key(|d| (std::cmp::Reverse(d.severity), d.line, d.col));
                 for d in sorted.iter().take(50) {
                     let msg = d.message.lines().next().unwrap_or("");
                     let icon = if d.severity == Severity::Error { Icon::IjProblems } else { Icon::Warning };
@@ -5880,7 +5880,9 @@ impl App {
     }
 
     fn problems_ui(&mut self, ui: &mut Ui) {
-        let diags = self.active_diagnostics();
+        let mut diags = self.active_diagnostics();
+        // Par importance : erreurs, avertissements, infos ; puis dans l'ordre du fichier.
+        diags.sort_by_key(|d| (std::cmp::Reverse(d.severity), d.line, d.col));
         let mut goto = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("PROBLÈMES").size(11.5).color(theme::MUTED).strong());
