@@ -2276,7 +2276,7 @@ impl EditorView {
                         let ry = row_y(s.head - line_start);
                         // Trait fin qui déborde un peu de la ligne en haut et en bas.
                         let r = Rect::from_min_size(pos2(x - 0.75, ry - m.line_h * 0.06), vec2(1.5, m.line_h * 1.12));
-                        text_painter.rect_filled(r, CornerRadius::ZERO, if focused { theme::ACCENT } else { theme::FAINT });
+                        text_painter.rect_filled(r, CornerRadius::ZERO, if focused { theme::CARET } else { theme::FAINT });
                     }
                 }
             }
