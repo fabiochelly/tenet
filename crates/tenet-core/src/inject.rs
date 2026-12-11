@@ -289,7 +289,11 @@ pub(crate) fn paint_embedded(paint: &mut [u8], offset: usize, region: Range<usiz
         }
         let (s, e) = (s.max(shift) - shift, e - shift);
         let (s, e) = ((region.start + s).max(sa), (region.start + e).min(sb));
-        for v in paint[s.min(e) - offset..e - offset].iter_mut() {
+        // Un jeton hors des lignes peintes (avant ou après) : rien à faire.
+        if s >= e {
+            continue;
+        }
+        for v in paint[s - offset..e - offset].iter_mut() {
             if *v == 0 {
                 *v = hl as u8;
             }
@@ -300,6 +304,24 @@ pub(crate) fn paint_embedded(paint: &mut [u8], offset: usize, region: Range<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlighting_from_the_middle_does_not_panic() {
+        let mut src = String::from("<!DOCTYPE html>\n<html><head><style>\n");
+        for i in 0..80 {
+            src += &format!("  .c{i} {{ color: red; margin: {i}px; }}\n");
+        }
+        src += "</style>\n<script>\n";
+        for i in 0..80 {
+            src += &format!("  function f{i}(a) {{ return a + {i}; }}\n");
+        }
+        src += "</script></head><body onclick=\"go(1)\" style=\"padding: 0\"></body></html>\n";
+        let doc = crate::Document::new(&src, Language::Html);
+        let n = doc.rope.len_lines();
+        for a in 0..n {
+            let _ = doc.highlight_lines(a..(a + 7).min(n));
+        }
+    }
 
     #[test]
     fn markup_is_recognised_conservatively() {
