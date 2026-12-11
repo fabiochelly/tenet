@@ -238,10 +238,12 @@ pub fn syntax(hl: Highlight) -> (Color32, bool) {
 pub fn apply_style(ctx: &egui::Context, ui_size: f32, code_size: f32) {
     let _ = &PALETTES;
     ctx.set_theme(egui::Theme::Dark);
+    // Écran HiDPI : pas de hinting (il déforme les lettres) ; à l'échelle 1 (écran externe
+    // ordinaire d'un Mac), sans lui le texte est flou.
+    let hinting = ctx.pixels_per_point() < 1.5;
     ctx.all_styles_mut(|style| {
         let mut visuals = egui::Visuals::dark();
-        // Écran HiDPI : pas de hinting (il déforme les lettres), positionnement au sous-pixel.
-        visuals.text_options.font_hinting = false;
+        visuals.text_options.font_hinting = hinting;
         visuals.text_options.subpixel_binning = true;
         visuals.text_options.color_transfer_function = FontColorTransferFunction::Gamma(1.0 / 2.2);
         visuals.panel_fill = FIELD;

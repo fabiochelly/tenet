@@ -12,9 +12,18 @@ use egui::{FontData, FontDefinitions, FontFamily};
 /// First found wins, as in csvfab.
 const CODE_STACK: &[&str] =
     &["MonoLisa", "MonolisaNerd", "MonoLisa Nerd Font", "MonoLisaCode locked", "Cascadia Code", "Monaco", "JetBrains Mono", "JetBrainsMono Nerd Font", "Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono"];
-/// Inter d'abord (téléchargeable par la fenêtre des outils), puis les polices des systèmes :
-/// Segoe UI (Windows), Helvetica Neue (macOS).
-const UI_STACK: &[&str] = &["Inter", "Roboto", "Noto Sans", "Segoe UI", "Helvetica Neue", "Liberation Sans", "DejaVu Sans"];
+/// La police d'interface native d'abord : San Francisco sur macOS (« .SF NS » dans
+/// /System/Library/Fonts/SFNS.ttf, ou SF Pro si elle est installée), Segoe UI sur Windows ;
+/// sur Linux, Inter (téléchargeable par la fenêtre des outils). Puis les recours.
+#[cfg(target_os = "macos")]
+const UI_STACK: &[&str] = &[".SF NS", "System Font", "SF Pro Text", "SF Pro", "Helvetica Neue", "Inter", "Roboto", "Noto Sans"];
+#[cfg(windows)]
+const UI_STACK: &[&str] = &["Segoe UI", "Inter", "Roboto", "Noto Sans"];
+#[cfg(not(any(windows, target_os = "macos")))]
+const UI_STACK: &[&str] = &["Inter", "Roboto", "Noto Sans", "Liberation Sans", "DejaVu Sans"];
+/// Taille optique des polices d'interface variables qui en ont l'axe (SF, Inter variable) :
+/// celle du texte courant, pas des titres.
+const UI_OPTICAL_SIZE: f32 = 14.0;
 
 pub const UI_MEDIUM: &str = "ui-medium";
 pub const UI_SEMIBOLD: &str = "ui-semibold";
@@ -37,6 +46,9 @@ struct Face {
     weight: (f32, f32),
     italic: bool,
     declared_mono: bool,
+    /// Chasse normale (ni condensée ni étendue) : Helvetica Neue range ses Condensed Bold et
+    /// Black dans la même famille que ses graisses ordinaires.
+    normal_width: bool,
 }
 
 impl Face {
@@ -62,13 +74,15 @@ fn parse_face(line: &str) -> Option<Face> {
     let weight = parse_weight(fields.next()?)?;
     let slant = fields.next()?;
     let spacing = fields.next().unwrap_or("");
-    Some(Face { family, path, index, weight, italic: slant.trim() != "0", declared_mono: spacing.trim() == "100" })
+    // fontconfig : 100 = chasse normale.
+    let normal_width = fields.next().is_none_or(|w| w.trim().is_empty() || w.trim() == "100");
+    Some(Face { family, path, index, weight, italic: slant.trim() != "0", declared_mono: spacing.trim() == "100", normal_width })
 }
 
 /// Linux : les polices de fontconfig, plus celles que Tenet a téléchargées.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn catalogue() -> Vec<Face> {
-    let output = std::process::Command::new("fc-list").args(["--format", "%{family[0]}\t%{file}\t%{index}\t%{weight}\t%{slant}\t%{spacing}\n"]).output();
+    let output = std::process::Command::new("fc-list").args(["--format", "%{family[0]}\t%{file}\t%{index}\t%{weight}\t%{slant}\t%{spacing}\t%{width}\n"]).output();
     let mut faces: Vec<Face> = output.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(parse_face).collect()).unwrap_or_default();
     faces.extend(scan_dirs(vec![crate::tools::fonts_dir()]));
     faces
@@ -137,7 +151,7 @@ fn scan_dirs(dirs: Vec<PathBuf>) -> Vec<Face> {
                     .into_iter()
                     .find(|a| a.tag == ttf_parser::Tag::from_bytes(b"wght"))
                     .map_or((fc_weight(w), fc_weight(w)), |a| (fc_weight(a.min_value), fc_weight(a.max_value)));
-                faces.push(Face { family, path: path.clone(), index, weight, italic: face.is_italic(), declared_mono: face.is_monospaced() });
+                faces.push(Face { family, path: path.clone(), index, weight, italic: face.is_italic(), declared_mono: face.is_monospaced(), normal_width: face.width() == ttf_parser::Width::Normal });
             }
         }
     }
@@ -160,7 +174,7 @@ fn best_slant<'a>(faces: &'a [Face], family: &str, weight: f32, italic: bool) ->
         }
     };
     faces.iter().filter(|face| face.italic == italic && face.family.eq_ignore_ascii_case(family)).min_by(|a, b| {
-        let key = |face: &Face| (distance(face), face.is_variable());
+        let key = |face: &Face| (!face.normal_width, distance(face), face.is_variable());
         key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
     })
 }
@@ -189,7 +203,7 @@ fn blob(path: &std::path::Path) -> Option<Blob> {
     }
 }
 
-fn font_data(face: &Face, weight: f32, files: &mut BTreeMap<PathBuf, Blob>) -> Option<FontData> {
+fn font_data(face: &Face, weight: f32, optical_size: Option<f32>, files: &mut BTreeMap<PathBuf, Blob>) -> Option<FontData> {
     let bytes = match files.get(&face.path) {
         Some(bytes) => bytes.clone(),
         None => {
@@ -200,7 +214,12 @@ fn font_data(face: &Face, weight: f32, files: &mut BTreeMap<PathBuf, Blob>) -> O
     };
     let mut data = FontData::from_blob(bytes, face.index);
     if face.is_variable() {
-        data = data.tweak(FontTweak { coords: VariationCoords::new([(b"wght", css_weight(weight))]), ..FontTweak::default() });
+        // Un axe que la police n'a pas (opsz) est ignoré.
+        let mut coords = VariationCoords::new([(b"wght", css_weight(weight))]);
+        if let Some(size) = optical_size {
+            coords.push(b"opsz", size);
+        }
+        data = data.tweak(FontTweak { coords, ..FontTweak::default() });
     }
     Some(data)
 }
@@ -239,9 +258,19 @@ pub fn prefetch() {
     }
 }
 
+/// The interface family chosen by the last [`install`] (None: egui's own).
+static UI_FAMILY: Mutex<Option<String>> = Mutex::new(None);
+
+/// La famille de l'interface en usage (None : la police embarquée d'egui).
+#[allow(dead_code)]
+pub fn ui_family() -> Option<String> {
+    UI_FAMILY.lock().ok()?.clone()
+}
+
 /// Installs the interface and code fonts. `code_family`: a family from [`list_monospace`];
-/// when absent or no longer installed, the first of the usual ones.
-pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
+/// `ui_family`: any installed family. When absent or no longer installed, the first of the
+/// usual ones.
+pub fn install(ctx: &egui::Context, code_family: Option<&str>, ui_family: Option<&str>) {
     let prefetched = PREFETCHED.lock().ok().and_then(|mut slot| slot.take()).and_then(|thread| thread.join().ok());
     let faces = prefetched.unwrap_or_else(catalogue);
     if let Ok(mut f) = FAMILIES.lock() {
@@ -256,10 +285,15 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>) {
     let ui_base = definitions.families[&FontFamily::Proportional].clone();
 
     let code = code_family.into_iter().chain(CODE_STACK.iter().copied()).find_map(|family| best(&faces, family, FONTCONFIG_REGULAR));
-    let ui_family = UI_STACK.iter().find(|family| best(&faces, family, FONTCONFIG_REGULAR).is_some());
+    let ui_family = ui_family.into_iter().chain(UI_STACK.iter().copied()).find(|family| best(&faces, family, FONTCONFIG_REGULAR).is_some());
+    if let Ok(mut f) = UI_FAMILY.lock() {
+        *f = ui_family.map(str::to_owned);
+    }
+    crate::prof::startup(&format!("police d'interface : {}", ui_family.unwrap_or("egui")));
 
     let mut add = |name: &str, face: Option<&Face>, weight: f32| -> bool {
-        let Some(data) = face.and_then(|face| font_data(face, weight, &mut files)) else {
+        let optical_size = name.starts_with("ui").then_some(UI_OPTICAL_SIZE);
+        let Some(data) = face.and_then(|face| font_data(face, weight, optical_size, &mut files)) else {
             return false;
         };
         definitions.font_data.insert(name.to_owned(), Arc::new(data));
@@ -351,7 +385,7 @@ mod tests {
     use super::*;
 
     fn face(family: &str, weight: (f32, f32), italic: bool) -> Face {
-        Face { family: family.to_owned(), path: PathBuf::from(format!("/{family}-{}-{}", weight.0, weight.1)), index: 0, weight, italic, declared_mono: false }
+        Face { family: family.to_owned(), path: PathBuf::from(format!("/{family}-{}-{}", weight.0, weight.1)), index: 0, weight, italic, declared_mono: false, normal_width: true }
     }
 
     #[test]
@@ -373,6 +407,17 @@ mod tests {
         assert_eq!(best(&faces, "Inter", 100.0), Some(&faces[2]));
         assert_eq!(best(&faces, "Inter", 180.0), Some(&faces[0]));
         assert_eq!(best(&faces, "Other", 80.0), None);
+    }
+
+    /// Helvetica Neue : son Condensed Bold, de la même famille, ne passe pas pour le gras.
+    #[test]
+    fn a_condensed_face_never_wins_over_a_normal_one() {
+        let mut condensed = face("Helvetica Neue", (200.0, 200.0), false);
+        condensed.normal_width = false;
+        let faces = [condensed, face("Helvetica Neue", (100.0, 100.0), false)];
+        assert_eq!(best(&faces, "Helvetica Neue", 200.0), Some(&faces[1]));
+        assert!(!parse_face("H\t/f/h.ttc\t0\t200\t0\t0\t75").unwrap().normal_width);
+        assert!(parse_face("H\t/f/h.ttc\t0\t200\t0\t0\t100").unwrap().normal_width);
     }
 
     /// macOS : les touches ⌘ ⌥ ⇧ ont un glyphe (Apple Symbols, ajoutée en recours).

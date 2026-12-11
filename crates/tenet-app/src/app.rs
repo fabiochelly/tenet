@@ -157,7 +157,7 @@ impl Early {
         }
         paths.extend(open.map(Path::to_path_buf).filter(|o| !paths.contains(o)));
         // Tableaux et gros fichiers : ouverts par le moteur des données, jamais lus en entier.
-        paths.retain(|p| crate::sheet::route(p, false).is_none());
+        paths.retain(|p| crate::sheet::route(p, false).is_none() && crate::mediaview::route(p).is_none());
         // Les serveurs de langage des onglets : lancés sur un fil (créer un processus prend 1 à
         // 2 ms), ils s'initialisent pendant que la fenêtre se crée.
         let langs: Vec<Language> = paths.iter().map(|p| Language::from_path(p)).collect();
@@ -230,6 +230,8 @@ enum Tab {
     /// Un tableau, ou un fichier trop gros pour l'éditeur : lu par le moteur de la grille, sans
     /// analyse (ni coloration, ni linter, ni serveur de langage, ni index, ni historique local).
     Sheet(Box<crate::sheet::Sheet>),
+    /// Une image, une archive zip ou un autre binaire : un aperçu, pas l'éditeur.
+    Media(Box<crate::mediaview::MediaTab>),
 }
 
 /// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
@@ -525,6 +527,7 @@ impl Tab {
             Tab::Merge(m) => m.title.clone(),
             Tab::Folder(f) => f.title(),
             Tab::Sheet(s) => s.title(),
+            Tab::Media(m) => m.title(),
         }
     }
 }
@@ -1095,15 +1098,23 @@ impl App {
         // moteur (jamais chargé en entier) et pas analysé. « Ouvrir comme texte » : l'éditeur,
         // sauf pour un gros fichier (le texte brut du moteur, alors).
         let as_text = std::mem::take(&mut self.open_as_text);
-        let route = crate::sheet::route(&path, as_text);
+        // Une image, une archive, un binaire : un aperçu, sauf « Ouvrir comme texte ».
+        let media = if as_text { None } else { crate::mediaview::route(&path) };
+        let route = if media.is_some() { None } else { crate::sheet::route(&path, as_text) };
         let canon = route.map(|_| std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
         let existing = self.tabs.iter().position(|t| match t {
-            Tab::Editor(e) => route.is_none() && e.doc.path.as_deref() == Some(&path),
+            Tab::Media(m) => media.is_some() && m.path == path,
+            Tab::Editor(e) => media.is_none() && route.is_none() && e.doc.path.as_deref() == Some(&path),
             Tab::Sheet(s) => route.is_some() && s.big_text == (route == Some(true)) && s.path() == canon.as_deref(),
             _ => false,
         });
         let index = match existing {
             Some(i) => i,
+            None if let Some(kind) = media => {
+                let at = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(at, Tab::Media(Box::new(crate::mediaview::MediaTab::open(path.clone(), kind, ctx))));
+                at
+            }
             None if let Some(text) = route => {
                 let at = (self.active + 1).min(self.tabs.len());
                 self.tabs.insert(at, Tab::Sheet(Box::new(crate::sheet::Sheet::open(path.clone(), text, ctx))));
@@ -1354,7 +1365,7 @@ impl App {
 
     fn reload_settings(&mut self, ctx: &egui::Context) {
         let (s, err) = Settings::load();
-        let font_changed = s.code_font != self.settings.code_font;
+        let font_changed = s.code_font != self.settings.code_font || s.ui_font != self.settings.ui_font;
         let lang_changed = s.language != self.settings.language;
         crate::i18n::set(&s.language);
         self.base_code_size = s.code_font_size;
@@ -1382,7 +1393,7 @@ impl App {
         crate::dbhost::install(&self.settings);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
-            crate::fonts::install(ctx, self.settings.code_font.as_deref());
+            crate::fonts::install(ctx, self.settings.code_font.as_deref(), self.settings.ui_font.as_deref());
         }
         self.message = Some(match err {
             Some(e) => (e, true),
@@ -1394,7 +1405,7 @@ impl App {
     fn apply_settings_text(&mut self, ctx: &egui::Context, text: &str) {
         match serde_json::from_str::<Settings>(text) {
             Ok(s) => {
-                let font_changed = s.code_font != self.settings.code_font;
+                let font_changed = s.code_font != self.settings.code_font || s.ui_font != self.settings.ui_font;
                 let lang_changed = s.language != self.settings.language;
                 let size_changed = s.code_font_size != self.base_code_size || s.ui_font_size != self.settings.ui_font_size;
                 crate::i18n::set(&s.language);
@@ -1424,7 +1435,7 @@ impl App {
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
                 }
                 if font_changed {
-                    crate::fonts::install(ctx, self.settings.code_font.as_deref());
+                    crate::fonts::install(ctx, self.settings.code_font.as_deref(), self.settings.ui_font.as_deref());
                 }
                 self.message = Some((t("Réglages appliqués").into(), false));
             }
@@ -1691,12 +1702,14 @@ impl App {
                     soft_wrap: (t.view.soft_wrap != self.settings.soft_wrap_for(p)).then_some(t.view.soft_wrap),
                 }),
                 Tab::Sheet(s) if !s.big_text => s.path().map(|p| crate::settings::FileSession { path: p.to_path_buf(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }),
+                Tab::Media(m) => Some(crate::settings::FileSession { path: m.path.clone(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }),
                 _ => None,
             })
             .collect();
         let active = match self.tabs.get(self.active) {
             Some(Tab::Editor(t)) => t.doc.path.clone(),
             Some(Tab::Sheet(s)) if !s.big_text => s.path().map(Path::to_path_buf),
+            Some(Tab::Media(m)) => Some(m.path.clone()),
             _ => None,
         };
         let mut expanded: Vec<PathBuf> = self.tree.expanded.iter().filter(|p| p.starts_with(&self.root) && **p != self.root).cloned().collect();
@@ -1842,7 +1855,7 @@ impl App {
             // l'arrivée.
             self.take_early(&f.path, !f.folds.is_empty());
         }
-        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file() && crate::sheet::route(p, false).is_none()).collect();
+        let paths: Vec<PathBuf> = sess.files.iter().map(|f| f.path.clone()).filter(|p| !self.preloaded.contains_key(p) && p.is_file() && crate::sheet::route(p, false).is_none() && crate::mediaview::route(p).is_none()).collect();
         if !paths.is_empty() {
             let more = crate::prof::time("session : lecture et analyse", || preload(&paths));
             self.preloaded.extend(more);
@@ -5711,6 +5724,7 @@ impl App {
                         Tab::History(h) => h.path.display().to_string(),
                         Tab::Merge(m) => m.path.display().to_string(),
                         Tab::Folder(f) => f.tooltip(),
+                        Tab::Media(m) => m.path.display().to_string(),
                         Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                     });
@@ -7057,6 +7071,7 @@ impl App {
                         Tab::Log(_) => Icon::IjCommit,
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
+                        Tab::Media(_) => tab_icon(t, &title),
                     };
                     all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
                 }
@@ -8124,6 +8139,7 @@ impl eframe::App for App {
                 Some(Tab::Merge(m)) => m.show(ui, &metrics),
                 Some(Tab::Folder(f)) => f.show(ui),
                 Some(Tab::Sheet(s)) => s.show(ui),
+                Some(Tab::Media(m)) => m.show(ui),
                 Some(Tab::History(h)) => {
                     // L'entrée « actuelle » suit le tampon de l'éditeur.
                     let path = h.path.clone();
@@ -8245,6 +8261,14 @@ impl eframe::App for App {
             }
         }
         // Comparaison de dossiers : une paire de fichiers à comparer, ou un fichier à ouvrir.
+        // Aperçu d'un binaire : « Ouvrir comme texte ».
+        if let Some(Tab::Media(m)) = self.tabs.get_mut(self.active)
+            && std::mem::take(&mut m.open_as_text)
+        {
+            let path = m.path.clone();
+            self.open_as_text = true;
+            self.open(&ctx, &path, None);
+        }
         let folder = match self.tabs.get_mut(self.active) {
             Some(Tab::Folder(f)) => Some((f.open_request.take(), f.open_file.take())),
             _ => None,
@@ -9279,5 +9303,10 @@ fn tab_icon(tab: &Tab, title: &str) -> Icon {
         Tab::Log(_) => Icon::IjCommit,
         Tab::Merge(_) => Icon::IjVcsMerge,
         Tab::Folder(_) => Icon::IjFolder,
+        Tab::Media(m) => match m.kind {
+            crate::mediaview::Kind::Image => Icon::IjImage,
+            crate::mediaview::Kind::Zip => Icon::IjArchive,
+            crate::mediaview::Kind::Binary => Icon::IjUnknown,
+        },
     }
 }

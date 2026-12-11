@@ -33,7 +33,7 @@ ignore = "0.4.35"
 # Chronologie du démarrage (TENET_T0) : les messages de eframe et de glutin, horodatés.
 log = "0.4"
 # Images de l'aperçu Markdown (PNG, JPEG), décodées dans un fil.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 memmap2 = "0.9"
 # Aperçu Markdown.
 pulldown-cmark = { version = "0.13", default-features = false }
