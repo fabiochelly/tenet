@@ -114,9 +114,6 @@ impl<'a> Item<'a> {
     }
 }
 
-/// Une étape du double clignotement d'un bouton cliqué (quatre étapes).
-const FLASH_STEP: f64 = 0.045;
-
 /// Un séparateur : 1 px, 5 au-dessus et au-dessous, 4 depuis les bords.
 pub fn sep(ui: &mut Ui) {
     let w = ui.available_width().max(ui.min_size().x);
@@ -375,28 +372,6 @@ pub fn gradient_ring(painter: &egui::Painter, r: egui::Rect, radius: f32, width:
     egui::epaint::tessellator::path::rounded_rectangle(&mut pts, egui::epaint::RoundedRect::new(inner, (radius - width / 2.0).max(0.0)));
     let stroke = egui::epaint::PathStroke::new_uv(width, move |b, p| color(p, b));
     painter.add(egui::epaint::PathShape::closed_line(pts, stroke));
-}
-
-/// Un bouton-icône qu'on vient de cliquer clignote deux fois, très vite (éteint, allumé,
-/// éteint, allumé), par-dessus son dessin habituel.
-pub fn flash_button(ui: &Ui, resp: &Response, r: Rect, icon: Icon, size: f32) {
-    let key = resp.id.with("flash");
-    let now = ui.input(|i| i.time);
-    if resp.clicked() {
-        ui.ctx().data_mut(|d| d.insert_temp(key, now));
-    }
-    let Some(t0) = ui.ctx().data(|d| d.get_temp::<f64>(key)) else { return };
-    let e = now - t0;
-    if e >= 4.0 * FLASH_STEP {
-        ui.ctx().data_mut(|d| d.remove::<f64>(key));
-        return;
-    }
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(15));
-    if matches!((e / FLASH_STEP) as u32, 1 | 3) {
-        let pt = ui.painter();
-        pt.rect_filled(r, 7.0, theme::mix(theme::RAISE_2, theme::ACCENT, 0.45));
-        icons::paint(pt, icon, Rect::from_center_size(r.center(), vec2(size, size)), theme::TEXT);
-    }
 }
 
 /// Une lueur qui monte du bas : transparente en haut, et fondue sur les côtés (pas de bord net).

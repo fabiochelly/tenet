@@ -647,6 +647,8 @@ enum Overlay {
         query: String,
         job: Job<String>,
         selected: usize,
+        /// Ouvert depuis la barre du haut : déroulé sous le bouton, comme un menu.
+        anchor: Option<egui::Pos2>,
     },
     /// La base qui valide les requêtes SQL : (connexion, nom, base).
     SqlDb {
@@ -864,6 +866,8 @@ pub struct App {
     tool_ms: BTreeMap<&'static str, u64>,
     dialog: Option<(DialogKind, DialogSlot)>,
     pending_project: Option<PathBuf>,
+    /// Le coin haut-gauche du sélecteur de projets quand il est ouvert depuis la barre du haut.
+    projects_anchor: Option<egui::Pos2>,
     side_view: SideView,
     git_status: GitSlot,
     /// Dernier `git status` lancé, HEAD vu, et états par chemin absolu (explorateur).
@@ -1003,6 +1007,7 @@ impl App {
             tool_ms: BTreeMap::new(),
             dialog: None,
             pending_project: None,
+            projects_anchor: None,
             // Diagnostic : TENET_TEST_SIDE=changes ouvre la vue « Modifications ».
             side_view: if std::env::var("TENET_TEST_SIDE").is_ok_and(|v| v == "changes") { SideView::Changes } else { SideView::Project },
             git_status: Arc::new(Mutex::new(None)),
@@ -2323,7 +2328,8 @@ impl App {
             Cmd::OpenFile => self.start_dialog(ctx, DialogKind::OpenFile),
             Cmd::OpenProject => {
                 let base = crate::platform::home().map(|h| h.join("Work")).filter(|p| p.is_dir()).unwrap_or_else(|| self.root.parent().unwrap_or(&self.root).to_path_buf());
-                self.overlay = Overlay::Projects { query: String::new(), job: search::find_repos(ctx, &base), selected: 0 };
+                let anchor = self.projects_anchor.take();
+                self.overlay = Overlay::Projects { query: String::new(), job: search::find_repos(ctx, &base), selected: 0, anchor };
             }
             Cmd::Save => {
                 // Comme IntelliJ, Ctrl-S enregistre tout (le fichier actif d'abord, pour le message).
@@ -3208,7 +3214,6 @@ impl App {
         let id = egui::Id::unique("top-menu");
         let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&ui.interact(mr, id, Sense::hover())));
         let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
-        widgets::flash_button(ui, &resp, mr, Icon::Hamburger, 18.0);
         let mut chosen = None;
         let mut project = None;
         egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
@@ -3232,6 +3237,7 @@ impl App {
         icons::paint(&pt, Icon::ChevronDown, Rect::from_center_size(pos2(px + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, h));
         if presp.clicked() {
             chosen = Some(Cmd::OpenProject);
+            self.projects_anchor = Some(pos2(pr.min.x, pr.max.y + 4.0));
         }
         x = pr.max.x + 6.0;
         if let Some(branch) = self.git_branch() {
@@ -3295,6 +3301,10 @@ impl App {
             self.pending_project = project;
         }
         if let Some(cmd) = chosen {
+            // « Ouvrir un projet » du menu : la liste déroulée sous le menu.
+            if cmd == Cmd::OpenProject && self.projects_anchor.is_none() {
+                self.projects_anchor = Some(pos2(mr.min.x, mr.max.y + 4.0));
+            }
             self.run(&ctx, cmd);
         }
     }
@@ -6312,6 +6322,13 @@ impl App {
     /// Entrée. Renvoie l'indice choisi et si Maj était enfoncée.
     #[allow(clippy::too_many_arguments)]
     fn picker(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, rows: &[PickRow], selected: &mut usize, footer: &str, width: f32) -> Option<(usize, bool)> {
+        Self::picker_at(ctx, title, hint, query, rows, selected, footer, width, None)
+    }
+
+    /// Le sélecteur, centré en haut de l'écran, ou déroulé depuis `anchor` (coin haut-gauche),
+    /// comme un menu.
+    #[allow(clippy::too_many_arguments)]
+    fn picker_at(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, rows: &[PickRow], selected: &mut usize, footer: &str, width: f32, anchor: Option<egui::Pos2>) -> Option<(usize, bool)> {
         const ROW: f32 = 34.0;
         const SHOWN: usize = 13;
         let (up, down, enter, shift_enter, pgup, pgdn) = ctx.input_mut(|i| {
@@ -6344,14 +6361,19 @@ impl App {
         let width = width.min(screen.width() - 40.0);
         let mut chosen = None;
         let mut changed = false;
-        let frame = Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(14).inner_margin(0).shadow(egui::Shadow {
-            offset: [0, 28],
-            blur: 70,
-            spread: 0,
-            color: Color32::from_black_alpha(150),
-        });
-        let top = screen.top() + (screen.height() * 0.11).round();
-        egui::Area::new(egui::Id::unique("picker")).fixed_pos(pos2(screen.center().x - width / 2.0, top)).order(egui::Order::Foreground).show(ctx, |ui| {
+        let frame = if anchor.is_some() { widgets::menu_frame().inner_margin(0) } else {
+            Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(14).inner_margin(0).shadow(egui::Shadow {
+                offset: [0, 28],
+                blur: 70,
+                spread: 0,
+                color: Color32::from_black_alpha(150),
+            })
+        };
+        let pos = match anchor {
+            Some(a) => pos2(a.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0), a.y),
+            None => pos2(screen.center().x - width / 2.0, screen.top() + (screen.height() * 0.11).round()),
+        };
+        egui::Area::new(egui::Id::unique("picker")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -7067,7 +7089,7 @@ impl App {
                     action = actions.into_iter().nth(i);
                 }
             }
-            Overlay::Projects { query, job, selected } => {
+            Overlay::Projects { query, job, selected, anchor } => {
                 let browse = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
                 let tab = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
                 let q = query.trim().to_string();
@@ -7107,7 +7129,8 @@ impl App {
                     *selected = 0;
                 }
                 let footer = t("Entrée : dans cette fenêtre  ·  Maj-Entrée : nouvelle fenêtre  ·  / ou ~ : chemin (Tab complète)  ·  Ctrl-O : parcourir…");
-                if let Some((i, shift)) = Self::picker(ctx, t("Ouvrir un projet"), t("Projet ou chemin…"), query, &rows, selected, footer, 760.0) {
+                let anchor = *anchor;
+                if let Some((i, shift)) = Self::picker_at(ctx, t("Ouvrir un projet"), t("Projet ou chemin…"), query, &rows, selected, footer, if anchor.is_some() { 620.0 } else { 760.0 }, anchor) {
                     action = Some(match filtered.get(i) {
                         Some(&k) => Action::Project(paths[k].clone(), shift),
                         None => Action::Browse,
