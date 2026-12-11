@@ -25,6 +25,7 @@ epaint_default_fonts = { version = "0.37.0", features = ["monochrome_emoji_fonts
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 # Recherche de nombreux noms d'un seul passage (compteurs d'usages ; déjà là, via regex).
 aho-corasick = "1"
+mimalloc = { version = "0.1.52", default-features = false }
 grep-matcher = "0.1.10"
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
