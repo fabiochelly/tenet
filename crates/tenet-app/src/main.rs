@@ -67,6 +67,31 @@ mod widgets;
 
 use std::path::PathBuf;
 
+/// mimalloc : au lancement, la lecture et l'assemblage de l'index (des centaines de milliers de
+/// petites allocations, sur plusieurs fils) vont ~25 % plus vite qu'avec glibc.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+
+/// mi_option_arena_eager_commit (4 dans mimalloc v3, la version de libmimalloc-sys par défaut) à 0 : sans engagement d'avance de ses
+/// zones, mimalloc garde la mémoire résidente de glibc (sinon 75 Mo de plus). Réglé avant
+/// toute allocation (la première zone est réservée avant `main`), comme le ferait la variable
+/// MIMALLOC_ARENA_EAGER_COMMIT=0.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static MIMALLOC_OPTIONS: extern "C" fn() = {
+    extern "C" fn set() {
+        // SAFETY: réglage entier de mimalloc, sans allocation.
+        unsafe { mi_option_set(4, 0) };
+    }
+    set
+};
+
 /// Garde les tampons d'une image dans le tas (repris du module base de données) : sans cela, glibc mappe et
 /// démappe les gros blocs de sommets à chaque image.
 fn tune_allocator() {
