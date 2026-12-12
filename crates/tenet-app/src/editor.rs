@@ -3513,7 +3513,7 @@ impl EditorView {
         let lower = prefix.to_lowercase();
         list.iter()
             .enumerate()
-            .filter(|(_, p)| p.key.starts_with(&lower))
+            .filter(|(_, p)| p.key.to_lowercase().starts_with(&lower))
             .map(|(i, p)| CompItem { label: format!(".{}", p.key), insert: p.key.to_string(), detail: p.desc.to_string(), highlight: Some(Highlight::Keyword), depth: 7, postfix: Some((i, from)), kind: crate::comppop::Kind::Postfix, ..Default::default() })
             .collect()
     }
