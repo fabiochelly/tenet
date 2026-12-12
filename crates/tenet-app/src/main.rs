@@ -40,6 +40,7 @@ mod testrun;
 mod mergeview;
 mod i18n;
 mod i18n_code;
+mod i18n_debug;
 mod icons;
 mod keymap;
 mod lint;
