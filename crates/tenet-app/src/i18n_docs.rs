@@ -258,9 +258,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Comando de los tests PHP (PHPUnit, Pest) cuando solo se ejecutan en un contenedor, por proyecto: clave = ruta o nombre de la carpeta del proyecto, «*» para todos. Tenet añade sus argumentos (--teamcity, --filter, el archivo relativo a esa carpeta) y lo ejecuta desde la carpeta de phpunit.xml o de composer.json. P. ej.: { \"miproyecto\": \"docker compose exec -T php vendor/bin/phpunit\" }. Ausente: vendor/bin/pest o vendor/bin/phpunit del proyecto.",
     ),
     (
-        "Diagnostics montrés : « errors » (les erreurs seulement), « warnings » (erreurs et avertissements, rien d'autre : le plus simple pour ne plus voir les faibles), « important » (en plus, les avertissements faibles en pointillé discret, hors de la gouttière et de la barre de défilement), « all » (tout, avec pastille et marque).",
-        "Diagnostics shown: “errors” (errors only), “warnings” (errors and warnings, nothing else: the simplest way to stop seeing weak ones), “important” (plus weak warnings as a discreet dotted line, out of the gutter and the scrollbar), “all” (everything, with dot and mark).",
-        "Diagnósticos mostrados: «errors» (solo los errores), «warnings» (errores y advertencias, nada más: lo más sencillo para dejar de ver las débiles), «important» (además, las advertencias débiles en punteado discreto, fuera del margen y de la barra de desplazamiento), «all» (todo, con punto y marca).",
+        "Diagnostics montrés, du plus laxiste au plus sévère : « none » (aucun, sauf la syntaxe), « errors », « warnings » (erreurs et avertissements : le plus simple pour ne plus voir les faibles), « weak » (en plus, les faibles en pointillé discret ; ancien nom « important »), « all » (tout, jusqu'aux informations).",
+        "Diagnostics shown, from most lenient to strictest: “none” (none, except syntax), “errors”, “warnings” (errors and warnings: the simplest way to stop seeing weak ones), “weak” (plus weak ones as a discreet dotted line; former name “important”), “all” (everything, down to information).",
+        "Diagnósticos mostrados, del más permisivo al más estricto: «none» (ninguno, salvo la sintaxis), «errors», «warnings» (errores y advertencias: lo más sencillo para dejar de ver las débiles), «weak» (además, las débiles en punteado discreto; antiguo nombre «important»), «all» (todo, hasta la información).",
+    ),
+    (
+        "Seuil propre à un analyseur, par nom de source (mago, phpstan, tenet, sql, ty, ruff, oxlint…) : mêmes mots que diagnostics_level ; le plus laxiste des deux s'applique.",
+        "Threshold of its own for an analyzer, by source name (mago, phpstan, tenet, sql, ty, ruff, oxlint…): same words as diagnostics_level; the more lenient of the two applies.",
+        "Umbral propio de un analizador, por nombre de origen (mago, phpstan, tenet, sql, ty, ruff, oxlint…): mismas palabras que diagnostics_level; se aplica el más permisivo de los dos.",
     ),
     (
         "Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en cochant. Par projet : le même objet dans `.tenet/inspections.json`.",
