@@ -133,9 +133,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Control de la barra de desplazamiento: «frame» (marco de acento), «frame-white» (el mismo marco, en blanco), «pill» (píldora fina que se ensancha al pasar el ratón), «line» (trazo de acento que se convierte en control al pasar el ratón, por defecto).",
     ),
     (
-        "Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).",
-        "Corner radius of the scrollbar thumb, in pixels (0: square corners, 11 at most).",
-        "Radio de las esquinas del control de la barra de desplazamiento, en píxeles (0: esquinas rectas, 11 como máximo).",
+        "Rayon des coins du pouce de la barre de défilement, en pixels (7 par défaut, 0 : angles droits, 11 au plus).",
+        "Corner radius of the scrollbar thumb, in pixels (7 by default, 0: square corners, 11 at most).",
+        "Radio de las esquinas del control de la barra de desplazamiento, en píxeles (7 por defecto, 0: esquinas rectas, 11 como máximo).",
     ),
     (
         "Apparence des sélections : « classic », « soft », « outline », « glow », « violet », « cyan », « graphite ».",
