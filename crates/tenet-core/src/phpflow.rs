@@ -91,11 +91,24 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 // ---------------------------------------------------------------- db::row non vérifié
 
-/// `SELECT COUNT(*)…` sans GROUP BY : toujours une ligne.
+/// Une requête qui trouve toujours une ligne : `SELECT COUNT(*)…` sans GROUP BY, `SELECT` sans
+/// table (`SELECT NOW()`), table lue sans condition (`… ORDER BY id LIMIT 1`, vide seulement
+/// sur une base vide), ou l'utilisateur connecté (`WHERE id=$_SESSION[user_id]`, il existe
+/// forcément). Sur du code ancien, ce sont les cas les plus fréquents de fausse alerte.
 fn always_one_row(sql: &str) -> bool {
     let s = sql.to_ascii_uppercase();
     let aggregate = ["COUNT(", "SUM(", "MAX(", "MIN(", "AVG(", "GROUP_CONCAT("].iter().any(|a| s.contains(a));
-    aggregate && !s.contains("GROUP BY")
+    if aggregate && !s.contains("GROUP BY") {
+        return true;
+    }
+    let select = s.trim_start_matches(['"', '\'', ' ']).starts_with("SELECT ");
+    let word = |w: &str| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|t| t == w);
+    if select && !word("WHERE") && !word("HAVING") && !word("JOIN") && !word("GROUP") {
+        return true;
+    }
+    // L'utilisateur connecté, seul critère.
+    let me = ["$_SESSION[USER_ID]", "$_SESSION['USER_ID']", "{$_SESSION['USER_ID']}"].iter().any(|m| s.contains(&format!("ID={m}")) || s.contains(&format!("ID = {m}")));
+    select && me && !word("AND") && !word("OR")
 }
 
 fn is_db_call(n: Node, src: &[u8], names: &[&str]) -> bool {
@@ -558,8 +571,13 @@ function e() { $r = db::row('x'); $r['y'] = 1; return isset($r['n']); }
 function f() { if ($r = db::row('x')) { echo $r['a']; } }
 function g() { $sql = 'SELECT MAX(id) m FROM t'; $r = db::row($sql); return $r['m']; }
 function h() { $r = db::row('x'); $f = function () use ($r) { return $r['a']; }; echo $r['b']; }
+function i() { $r = db::row(\"SELECT * FROM vc_users WHERE role=1 ORDER BY id LIMIT 1\"); return $r['login']; }
+function j() { $r = db::row('SELECT * FROM vc_users ORDER BY id LIMIT 1'); return $r['login']; }
+function k() { $r = db::row(\"SELECT mobile FROM vc_users WHERE id=$_SESSION[user_id]\"); return $r['mobile']; }
+function l() { $r = db::row(\"SELECT mobile FROM vc_users WHERE id=$_SESSION[user_id] AND active=1\"); return $r['mobile']; }
+function m() { $r = db::row('SELECT NOW() AS n'); return $r['n']; }
 ";
-        assert_eq!(hits(src, "unchecked-db-row"), vec!["$r['name']"]);
+        assert_eq!(hits(src, "unchecked-db-row"), vec!["$r['name']", "$r['login']", "$r['mobile']"]);
     }
 
     #[test]
