@@ -154,6 +154,8 @@ pub(super) struct Split {
     pub focus: usize,
     pub root: Node,
     next_id: u64,
+    /// Les séparateurs à la dernière image (un clic dessus n'active pas de groupe).
+    grips: Vec<Rect>,
 }
 
 impl Split {
@@ -354,7 +356,7 @@ impl App {
         }
         let mut pane = Pane::new(1, (0..self.tabs.len()).collect(), self.active);
         pane.bar = BarState { overflow: self.tabs_overflow, revealed: self.tabs_revealed, menu: false, menu_scroll: false };
-        self.split = Some(Split { panes: vec![pane], focus: 0, root: Node::Leaf(1), next_id: 1 });
+        self.split = Some(Split { panes: vec![pane], focus: 0, root: Node::Leaf(1), next_id: 1, grips: Vec::new() });
     }
 
     /// Le groupe `p` devient l'actif, sur son onglet `tab`.
@@ -578,6 +580,7 @@ impl App {
         let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
         if let Some(pos) = press
             && ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background)
+            && !sp.grips.iter().any(|g| g.contains(pos))
             && let Some(q) = sp.panes.iter().position(|p| p.rect.contains(pos))
             && q != sp.focus
         {
@@ -619,29 +622,6 @@ impl App {
         let Some(sp) = &mut self.split else { return };
         let (mut leaves, mut seps) = (Vec::new(), Vec::new());
         sp.root.layout(full, &mut Vec::new(), &mut leaves, &mut seps);
-        // Séparateurs : glisser change la proportion.
-        for (path, side, parent, grip) in &seps {
-            let id = ui.scope_id().with(("split-sep", path));
-            let resp = ui.interact(*grip, id, Sense::drag());
-            let hot = resp.hovered() || resp.dragged();
-            if hot {
-                ctx.set_cursor_icon(if *side { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
-            }
-            if resp.dragged()
-                && let Some(p) = resp.interact_pointer_pos()
-                && let Some(Node::Split { ratio, .. }) = sp.root.at_path(path)
-            {
-                let r = if *side { (p.x - parent.left()) / parent.width().max(1.0) } else { (p.y - parent.top()) / parent.height().max(1.0) };
-                *ratio = r.clamp(0.1, 0.9);
-            }
-            let c = if hot { theme::ACCENT.gamma_multiply(0.8) } else { theme::BORDER_STRONG };
-            let mid = grip.center();
-            if *side {
-                ui.painter().vline(mid.x.round() + 0.5, grip.y_range(), Stroke::new(1.0, c));
-            } else {
-                ui.painter().hline(grip.x_range(), mid.y.round() + 0.5, Stroke::new(1.0, c));
-            }
-        }
         let focus_id = sp.panes[sp.focus].id;
         let mut order: Vec<(u64, Rect)> = leaves.iter().copied().filter(|(id, _)| *id != focus_id).collect();
         order.extend(leaves.iter().copied().filter(|(id, _)| *id == focus_id));
@@ -683,7 +663,7 @@ impl App {
             body_ui.set_clip_rect(body.intersect(child.clip_rect()));
             self.editor_area(ctx, &mut body_ui, metrics, focused, area, prof);
         }
-        // Le groupe actif d'abord, toujours vivant pour la suite.
+        // Le groupe actif, dessiné en dernier : sa vue reste la vivante pour la suite.
         if let Some(sp) = &self.split {
             let f = sp.focus.min(sp.panes.len() - 1);
             let tab = sp.panes[f].active;
@@ -693,6 +673,32 @@ impl App {
             }
         }
         self.tab_drop_ui(ctx, ui);
+        // Séparateurs, après les groupes (ils passent devant eux pour la souris) : glisser change
+        // la proportion.
+        let Some(sp) = &mut self.split else { return };
+        sp.grips = seps.iter().map(|s| s.3).collect();
+        for (path, side, parent, grip) in &seps {
+            let id = ui.scope_id().with(("split-sep", path));
+            let resp = ui.interact(*grip, id, Sense::drag());
+            let hot = resp.hovered() || resp.dragged();
+            if hot {
+                ctx.set_cursor_icon(if *side { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+            }
+            if resp.dragged()
+                && let Some(p) = resp.interact_pointer_pos()
+                && let Some(Node::Split { ratio, .. }) = sp.root.at_path(path)
+            {
+                let r = if *side { (p.x - parent.left()) / parent.width().max(1.0) } else { (p.y - parent.top()) / parent.height().max(1.0) };
+                *ratio = r.clamp(0.1, 0.9);
+            }
+            let c = if hot { theme::ACCENT.gamma_multiply(0.8) } else { theme::BORDER_STRONG };
+            let mid = grip.center();
+            if *side {
+                ui.painter().vline(mid.x.round() + 0.5, grip.y_range(), Stroke::new(1.0, c));
+            } else {
+                ui.painter().hline(grip.x_range(), mid.y.round() + 0.5, Stroke::new(1.0, c));
+            }
+        }
     }
 
     /// Échange l'état de la barre d'onglets d'`App` et celui du groupe `id` (avant et après son
@@ -931,7 +937,7 @@ impl App {
             }
         }
         let focus = panes.iter().position(|p| p.id == focus_id).unwrap_or(0);
-        self.split = Some(Split { panes, focus, root, next_id: next_id + 1 });
+        self.split = Some(Split { panes, focus, root, next_id: next_id + 1, grips: Vec::new() });
         // Le premier groupe qui montre un fichier en a la vue vivante, les autres une copie.
         let n = self.split.as_ref().map_or(0, |sp| sp.panes.len());
         let mut seen = HashSet::new();
@@ -1033,7 +1039,22 @@ mod tests {
         t.doc.set_cursor(end, false);
         h.text("cinq");
         assert!(text_of(&h, &a).ends_with("quatre\ncinq"), "{:?}", text_of(&h, &a));
-        // L'autre groupe : même texte, son curseur au début (là où il était).
+        // Un clic dans l'autre groupe l'active : même texte, son curseur au début (là où il
+        // était, le clic tombant après la fin du texte… ou au début : il reste dans le premier
+        // groupe).
+        let left = h.app.split.as_ref().unwrap().panes[0].rect;
+        assert!(left.width() > 100.0, "{left:?}");
+        h.click(egui::pos2(left.center().x, left.bottom() - 20.0));
+        h.frame(Vec::new());
+        check(&h);
+        assert_eq!(h.app.split.as_ref().unwrap().focus, 0, "le clic n'a pas activé le groupe");
+        h.app.editor().unwrap().doc.set_cursor(0, false);
+        h.frame(Vec::new());
+        // Et retour au second par la commande, puis au premier.
+        h.cmd(Cmd::NextGroup);
+        h.frame(Vec::new());
+        assert_eq!(h.app.split.as_ref().unwrap().focus, 1);
+        assert!(h.app.editor().unwrap().doc.primary().head > 0);
         h.cmd(Cmd::NextGroup);
         h.frame(Vec::new());
         check(&h);
@@ -1058,8 +1079,6 @@ mod tests {
         h.frame(Vec::new());
         h.cmd(Cmd::NextGroup);
         h.frame(Vec::new());
-        let ib = h.app.active;
-        let _ = ib;
         h.app.focus_pane_tab(0, ia);
         h.frame(Vec::new());
         h.cmd(Cmd::CloseTab);
@@ -1114,11 +1133,17 @@ mod tests {
         assert_eq!(sp.groups[1].files, vec![b.clone()]);
         assert_eq!(sp.groups[2].files, vec![b.clone()]);
         assert!(matches!(sp.layout, crate::settings::SplitLayout::Split { side: true, ratio, .. } if (ratio - 0.3).abs() < 1e-6));
-        // Rejouée : mêmes groupes, une vue rangée pour b.
+        // Rejouée comme au lancement (onglets fermés, session relue de state.json) : mêmes
+        // groupes, une vue rangée pour b.
         let json = serde_json::to_string(&s).unwrap();
         let back: crate::settings::ProjectSession = serde_json::from_str(&json).unwrap();
         assert_eq!(back.split, s.split);
-        h.app.restore_split(back.split.as_ref().unwrap());
+        h.app.clear_tabs();
+        h.app.active = 0;
+        h.app.state.sessions.insert(dir.clone(), back);
+        let ctx = h.ctx.clone();
+        h.app.restore_session(&ctx);
+        h.frame(Vec::new());
         h.frame(Vec::new());
         check(&h);
         assert_eq!(panes(&h).len(), 3);
@@ -1154,6 +1179,34 @@ mod tests {
         check(&h);
         assert_eq!(panes(&h).len(), 2, "pas de division");
         assert_eq!(panes(&h)[1], vec![ib]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Le séparateur se glisse : la proportion suit, et le groupe actif ne change pas.
+    #[test]
+    fn separator_resizes_groups() {
+        let (dir, a, _) = project("grip");
+        let mut h = Harness::new(&dir, Some(&a));
+        h.open(&a);
+        h.settle(Duration::from_secs(5));
+        h.cmd(Cmd::SplitRight);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let grip = h.app.split.as_ref().unwrap().grips[0];
+        let before = h.app.split.as_ref().unwrap().panes[0].rect.width();
+        let (from, to) = (grip.center(), grip.center() + vec2(-200.0, 0.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![egui::Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        for k in 1..=10 {
+            h.frame(vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 10.0))]);
+        }
+        h.frame(vec![button(to, false)]);
+        h.frame(Vec::new());
+        let sp = h.app.split.as_ref().unwrap();
+        let after = sp.panes[0].rect.width();
+        assert!((before - after - 200.0).abs() < 8.0, "{before} → {after}");
+        assert_eq!(sp.focus, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

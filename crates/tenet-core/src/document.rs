@@ -109,12 +109,14 @@ pub struct Document {
     pub views: Vec<(u64, ViewMarks)>,
 }
 
-/// Ce qui est propre à une vue d'un document : sélections et replis.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Ce qui est propre à une vue d'un document : sélections, replis, et rangées du retour à la
+/// ligne (la largeur de chaque vue).
+#[derive(Clone, Debug, Default)]
 pub struct ViewMarks {
     pub sels: Vec<Selection>,
     pub primary: usize,
     pub folds: Vec<(usize, usize)>,
+    wrap: Option<crate::wrap::WrapCache>,
 }
 
 /// Pourquoi un fichier est ouvert en mode simplifié.
@@ -279,7 +281,16 @@ impl Document {
     /// Une autre vue : les sélections et replis de la vue active, copiés, sous la clé `key`.
     pub fn add_view(&mut self, key: u64) {
         self.views.retain(|v| v.0 != key);
-        self.views.push((key, ViewMarks { sels: self.sels.clone(), primary: self.primary, folds: self.folds.clone() }));
+        self.views.push((key, ViewMarks { sels: self.sels.clone(), primary: self.primary, folds: self.folds.clone(), wrap: self.wrap.clone() }));
+    }
+
+    /// Un retour à la ligne à tenir à jour : celui de la vue active ou d'une autre.
+    fn wraps_any(&self) -> bool {
+        self.wrap.is_some() || self.views.iter().any(|v| v.1.wrap.is_some())
+    }
+
+    fn wraps_mut(&mut self) -> impl Iterator<Item = &mut crate::wrap::WrapCache> {
+        self.wrap.iter_mut().chain(self.views.iter_mut().filter_map(|v| v.1.wrap.as_mut()))
     }
 
     pub fn remove_view(&mut self, key: u64) {
@@ -294,6 +305,7 @@ impl Document {
         std::mem::swap(&mut self.sels, &mut m.sels);
         std::mem::swap(&mut self.primary, &mut m.primary);
         std::mem::swap(&mut self.folds, &mut m.folds);
+        std::mem::swap(&mut self.wrap, &mut m.wrap);
         let lines = self.len_lines();
         self.folds.retain(|&(a, b)| a < b && b < lines);
         self.clamp_sels();
@@ -441,6 +453,10 @@ impl Document {
         other.primary = self.primary;
         other.surround = self.surround;
         other.views = std::mem::take(&mut self.views);
+        // Un autre texte : les rangées des autres vues sont à recalculer.
+        for v in &mut other.views {
+            v.1.wrap = None;
+        }
         other.version = version;
         other.saved_version = version;
         *self = other;
@@ -1233,12 +1249,15 @@ impl Document {
             let start_position = self.point_at_char(start);
             let old_end_position = self.point_at_char(end);
             let old: String = self.rope.slice(start..end).into();
-            let lines_before = self.wrap.is_some().then(|| (self.line_of(start), self.line_of(end)));
+            let lines_before = self.wraps_any().then(|| (self.line_of(start), self.line_of(end)));
             self.rope.remove(start..end);
             self.rope.insert(start, text);
             let new_end = start + text.chars().count();
-            if let (Some(w), Some((a, b))) = (&mut self.wrap, lines_before) {
-                w.replace_lines(a, b, self.rope.char_to_line(new_end));
+            if let Some((a, b)) = lines_before {
+                let last = self.rope.char_to_line(new_end);
+                for w in self.wraps_mut() {
+                    w.replace_lines(a, b, last);
+                }
             }
             self.map_tracked(start, end, new_end);
             let edit = InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + text.len(), start_position, old_end_position, new_end_position: self.point_at_char(new_end) };
@@ -1276,8 +1295,9 @@ impl Document {
             }
             v.primary = selection::normalize(&mut v.sels, v.primary);
         }
-        if let Some(w) = &mut self.wrap {
-            w.refresh(&self.rope);
+        let rope = &self.rope;
+        for w in self.wrap.iter_mut().chain(self.views.iter_mut().filter_map(|v| v.1.wrap.as_mut())) {
+            w.refresh(rope);
         }
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
@@ -1303,7 +1323,7 @@ impl Document {
                 let (la, lb) = (self.line_of(start), self.line_of(end));
                 self.shift_folds(&[(la, lb, insert.matches('\n').count() as isize - (lb - la) as isize)]);
             }
-            let lines_before = self.wrap.is_some().then(|| (self.line_of(start), self.line_of(end)));
+            let lines_before = self.wraps_any().then(|| (self.line_of(start), self.line_of(end)));
             self.rope.remove(start..end);
             self.rope.insert(start, insert);
             self.map_tracked(start, end, start + insert.chars().count());
@@ -1316,8 +1336,11 @@ impl Document {
                     }
                 }
             }
-            if let (Some(w), Some((a, b))) = (&mut self.wrap, lines_before) {
-                w.replace_lines(a, b, self.rope.char_to_line(start + insert.chars().count()));
+            if let Some((a, b)) = lines_before {
+                let last = self.rope.char_to_line(start + insert.chars().count());
+                for w in self.wraps_mut() {
+                    w.replace_lines(a, b, last);
+                }
             }
             let edit =
                 InputEdit { start_byte, old_end_byte, new_end_byte: start_byte + insert.len(), start_position, old_end_position, new_end_position: self.point_at_char(start + insert.chars().count()) };
@@ -1325,8 +1348,9 @@ impl Document {
                 s.edit(&edit);
             }
         }
-        if let Some(w) = &mut self.wrap {
-            w.refresh(&self.rope);
+        let rope = &self.rope;
+        for w in self.wrap.iter_mut().chain(self.views.iter_mut().filter_map(|v| v.1.wrap.as_mut())) {
+            w.refresh(rope);
         }
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
@@ -3650,5 +3674,26 @@ mod view_tests {
         assert_eq!(d.primary().head, 4);
         d.remove_view(7);
         assert!(!d.swap_view(7));
+    }
+
+    /// Chaque vue garde ses rangées (sa largeur), tenues à jour par les modifications de l'autre.
+    #[test]
+    fn other_views_keep_their_wrap() {
+        let line = "mot ".repeat(30);
+        let mut d = Document::new(&format!("{line}\n{line}\n"), Language::Plain);
+        d.set_wrap(Some(40));
+        d.add_view(1);
+        d.swap_view(1);
+        d.set_wrap(Some(60));
+        d.swap_view(1);
+        assert_eq!(d.wrap_width(), Some(40));
+        d.set_cursor(0, false);
+        d.type_text(&format!("{line}\n"));
+        d.swap_view(1);
+        assert_eq!(d.wrap_width(), Some(60));
+        let rows = d.visible_vrows();
+        d.set_wrap(None);
+        d.set_wrap(Some(60));
+        assert_eq!(d.visible_vrows(), rows);
     }
 }
