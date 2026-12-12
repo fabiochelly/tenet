@@ -68,6 +68,7 @@ mod macmenu;
 mod macopen;
 mod mediaview;
 mod suppress;
+mod debug;
 mod deploy;
 mod deployview;
 mod aboutview;
