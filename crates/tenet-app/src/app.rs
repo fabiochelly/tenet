@@ -1555,9 +1555,24 @@ impl App {
         if std::fs::metadata(path).is_ok_and(|m| m.len() <= ASYNC_PARSE_BYTES) {
             return Document::open(path);
         }
-        let doc = Document::open_plain(path)?;
+        let mut doc = Document::open_plain(path)?;
         if doc.awaits_syntax() {
-            self.parsing.push((path.to_path_buf(), parse_in_background(ctx, &doc)));
+            let slot = parse_in_background(ctx, &doc);
+            // Comme Zed (block_with_timeout) : l'analyse finie à temps est prise tout de suite,
+            // couleurs dès la première image ; sinon le texte s'affiche brut et les couleurs
+            // arrivent avec elle (adopt_parsed), sans figer l'interface.
+            let until = Instant::now() + PARSE_WAIT;
+            loop {
+                if let Some(parsed) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    doc.adopt_syntax(parsed);
+                    return Ok(doc);
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            self.parsing.push((path.to_path_buf(), slot));
         }
         Ok(doc)
     }
@@ -2536,9 +2551,12 @@ impl App {
         if t.doc.simplified.is_some() {
             return Default::default();
         }
-        // Gros fichier : le parcours (des dizaines de ms) se fait sur un autre fil ; les
-        // signatures précédentes servent en attendant.
-        if t.doc.outline_heavy() && !t.doc.awaits_syntax() {
+        // Fichier de plus de 32 Ko : le parcours (3 ms pour 3 000 lignes, des dizaines de ms
+        // pour un gros fichier) se fait sur un autre fil, comme Zed calcule ce qui dérive du
+        // texte en tâche de fond ; les signatures précédentes servent en attendant. Pendant la
+        // frappe, un calcul au plus toutes les 300 ms (sauf gros fichier : dès le précédent
+        // fini, comme avant).
+        if (t.doc.outline_heavy() || t.doc.rope.len_bytes() > 32 * 1024) && !t.doc.awaits_syntax() {
             let v = t.doc.version();
             let done = t.sigs_job.as_ref().and_then(|(jv, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| (*jv, s)));
             if let Some((jv, sigs)) = done {
@@ -2546,7 +2564,11 @@ impl App {
                 t.sigs_at = Instant::now();
                 t.sigs_job = None;
             }
-            if t.sigs.0 != v && t.sigs_job.is_none() {
+            let age = t.sigs_at.elapsed();
+            let wait = !t.doc.outline_heavy() && t.sigs.0 != u64::MAX && age < EVERY;
+            if t.sigs.0 != v && t.sigs_job.is_none() && wait {
+                ctx.request_repaint_after(EVERY - age);
+            } else if t.sigs.0 != v && t.sigs_job.is_none() {
                 let slot: SigsSlot = Default::default();
                 let (out, ctx, snap) = (slot.clone(), ctx.clone(), t.doc.snapshot());
                 std::thread::spawn(move || {
@@ -9235,7 +9257,11 @@ static TEST_HUNK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Les raccourcis de tenet qui restent les siens sur un onglet de données : la fenêtre, les
 /// onglets, le projet, git. Les autres touches vont à la grille.
 /// Au-delà (octets), un fichier ouvert dans l'éditeur est analysé sur un autre fil.
-const ASYNC_PARSE_BYTES: u64 = 512 * 1024;
+/// (3 000 lignes de PHP, 150 Ko : 30 à 80 ms d'analyse et de structure, qui figeaient
+/// l'interface à l'ouverture.)
+const ASYNC_PARSE_BYTES: u64 = 48 * 1024;
+/// Ce qu'une ouverture attend l'analyse faite en fond avant d'afficher le texte sans couleurs.
+const PARSE_WAIT: Duration = Duration::from_millis(8);
 /// L'analyse d'un gros fichier, faite sur un autre fil.
 type ParseSlot = Arc<Mutex<Option<Document>>>;
 /// Les signatures d'un gros fichier, calculées sur un autre fil.
@@ -9246,7 +9272,12 @@ fn parse_in_background(ctx: &egui::Context, doc: &Document) -> ParseSlot {
     let slot: ParseSlot = Default::default();
     let (out, ctx, rope, lang) = (slot.clone(), ctx.clone(), doc.rope.clone(), doc.language);
     std::thread::spawn(move || {
-        let parsed = Document::new(&rope.to_string(), lang);
+        let mut parsed = Document::new(&rope.to_string(), lang);
+        // La structure aussi (des dizaines de ms pour un gros fichier), sinon calculée par la
+        // première image qui la demande.
+        if !parsed.outline_heavy() {
+            parsed.outline();
+        }
         *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
         ctx.request_repaint();
     });
@@ -9769,16 +9800,20 @@ impl eframe::App for App {
                     match base {
                         Some(_) if t.git_job.is_some() => ctx.request_repaint_after(Duration::from_millis(30)),
                         Some(base) if t.git_changes.0 != t.doc.version() => {
-                            // Recalcul à chaque modification, espacé sur les gros fichiers, et
-                            // fait sur un autre fil pour eux (80 000 lignes dont un tiers changé :
+                            // Recalcul à chaque modification, sur un autre fil dès quelques
+                            // centaines de lignes (3 000 lignes : 1,5 ms par touche sur le fil de
+                            // l'interface), comme Zed calcule ses différences en tâche de fond ; un
+                            // seul calcul à la fois, la frappe suivante prend le résultat suivant.
+                            // Espacé sur les gros fichiers (80 000 lignes dont un tiers changé :
                             // des secondes).
-                            let big = t.doc.len_lines() > 4000;
-                            if !big {
+                            let lines = t.doc.len_lines();
+                            let (small, big) = (lines <= 400, lines > 4000);
+                            if small {
                                 // Les lignes empruntées au texte (une copie seulement pour celles à cheval
                                 // sur deux morceaux de la corde).
                                 let changes = crate::prof::time("gouttière git : différences", || git_line_changes(&base, &t.doc.rope));
                                 t.git_changes = (t.doc.version(), changes, Some(Instant::now()));
-                            } else if t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                            } else if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
                                 let slot: Arc<Mutex<Option<Vec<tenet_core::diff::LineChange>>>> = Default::default();
                                 let (out, rope, ctx) = (slot.clone(), t.doc.rope.clone(), ctx.clone());
                                 std::thread::spawn(move || {
@@ -9869,6 +9904,7 @@ impl eframe::App for App {
             };
             // keymap.json : ↺ devant les lignes changées.
             let revert_lines = self.keymap_marks();
+            crate::prof::mark(&mut prof, "marques de tests+scripts");
             let mut script_click: Option<crate::scripts::Script> = None;
             let mut bp_click: Option<(PathBuf, usize, Option<egui::Pos2>)> = None;
             // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
@@ -9929,6 +9965,7 @@ impl eframe::App for App {
                     }
                     let index = self.indexer.current();
                     Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
+                    crate::prof::mark(&mut prof, "aide aux paramètres");
                     // Pas dans settings.json : les propositions gênent la saisie des clés.
                     let in_settings = t.doc.path.is_some() && t.doc.path.as_deref() == crate::settings::path().as_deref();
                     if in_settings {

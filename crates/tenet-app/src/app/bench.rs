@@ -38,8 +38,8 @@ pub(super) struct Report {
     pub name: String,
     /// (étiquette de l'action, ms) pour chaque image.
     pub frames: Vec<(String, f64)>,
-    /// Temps processeur du fil de l'image (ms), dans le même ordre : moins sensible que le
-    /// temps écoulé à une machine chargée.
+    /// Temps de processeur du fil de l'interface pour chaque image (ms) : sur une machine
+    /// chargée, l'heure s'allonge (fil préempté), pas ce chiffre.
     pub cpu: Vec<f64>,
     pub panic: Option<String>,
     /// Actions qui ne se sont pas calmées (l'app demande des images sans fin).
@@ -53,7 +53,9 @@ impl Report {
         self.frames.iter().fold((0.0, ""), |m, (l, t)| if *t > m.0 { (*t, l.as_str()) } else { m })
     }
     fn percentile(&self, p: f64) -> f64 {
-        let mut v: Vec<f64> = self.frames.iter().map(|f| f.1).collect();
+        Self::pct(self.frames.iter().map(|f| f.1).collect(), p)
+    }
+    fn pct(mut v: Vec<f64>, p: f64) -> f64 {
         if v.is_empty() {
             return 0.0;
         }
@@ -90,6 +92,9 @@ pub(super) struct Harness {
     /// Cadence imposée (voir `pace`) : la période en secondes, l'horloge simulée et l'instant
     /// de la dernière image.
     pace: Option<(f64, f64, Instant)>,
+    /// Le temps (heure, processeur) d'un appel direct à l'application (ouvrir, commande),
+    /// compté dans l'image qui suit : dans la vraie application, il se fait dans une image.
+    carry: (f64, f64),
 }
 
 impl Harness {
@@ -102,7 +107,7 @@ impl Harness {
         let state = crate::settings::State::default();
         let early = Early::start(root, open, &state, &settings);
         let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
-        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None };
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0) };
         h.settle(Duration::from_secs(20));
         h
     }
@@ -136,9 +141,10 @@ impl Harness {
         let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
         // La mise en triangles fait partie du coût d'une image (le dessin GPU, non).
         let _ = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let (carry_ms, carry_cpu) = std::mem::take(&mut self.carry);
+        let ms = t.elapsed().as_secs_f64() * 1000.0 + carry_ms;
+        self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu + carry_cpu);
         self.report.frames.push((self.action.clone(), ms));
-        self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu);
         let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
         (ms, again)
     }
@@ -221,13 +227,17 @@ impl Harness {
     /// Une commande, comme depuis la palette.
     pub fn cmd(&mut self, cmd: Cmd) {
         let ctx = self.ctx.clone();
+        let (t, cpu) = (Instant::now(), crate::prof::thread_cpu_ms());
         self.app.run(&ctx, cmd);
+        self.carry = (t.elapsed().as_secs_f64() * 1000.0, crate::prof::thread_cpu_ms() - cpu);
         self.frame(Vec::new());
     }
 
     pub fn open(&mut self, path: &Path) {
         let ctx = self.ctx.clone();
+        let (t, cpu) = (Instant::now(), crate::prof::thread_cpu_ms());
         self.app.open(&ctx, path, None);
+        self.carry = (t.elapsed().as_secs_f64() * 1000.0, crate::prof::thread_cpu_ms() - cpu);
         self.frame(Vec::new());
     }
 
@@ -404,6 +414,55 @@ fn scenarios() -> Vec<Scenario> {
             })
         },
     });
+    v.push(Scenario {
+        name: "frappe",
+        run: |c| {
+            // La réactivité d'un vrai fichier (TENET_BENCH_ALT_FILE) : frappe, curseur, image
+            // redessinée sans événement (survol, redimensionnement : le coût plancher).
+            let Some(src) = std::env::var("TENET_BENCH_ALT_FILE").ok().map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
+                return Report { name: "frappe (TENET_BENCH_ALT_FILE absent)".into(), ..Default::default() };
+            };
+            // Ses 3 000 premières lignes (taille courante), suivies par git : la gouttière des
+            // modifications travaille aussi.
+            let dst = c.root.join(format!("frappe-{}", src.file_name().unwrap_or_default().to_string_lossy()));
+            let text = std::fs::read_to_string(&src).unwrap_or_default();
+            let _ = std::fs::write(&dst, text.split_inclusive('\n').take(3000).collect::<String>());
+            for args in [&["add", "--", dst.to_string_lossy().as_ref()][..], &["commit", "-q", "-m", "frappe"]] {
+                let _ = std::process::Command::new("git").args(args).current_dir(&c.root).env("GIT_AUTHOR_NAME", "bench").env("GIT_AUTHOR_EMAIL", "bench@example.invalid").env("GIT_COMMITTER_NAME", "bench").env("GIT_COMMITTER_EMAIL", "bench@example.invalid").output();
+            }
+            play("frappe", &c.root, None, |h| {
+                h.act("ouvrir");
+                h.open(&dst);
+                h.settle(Duration::from_secs(15));
+                let p = h.editor_point();
+                h.move_to(p);
+                h.keys(Key::PageDown, Modifiers::NONE, 12);
+                h.key(Key::End, Modifiers::NONE);
+                h.settle(Duration::from_secs(5));
+                h.act("image sans événement");
+                for _ in 0..60 {
+                    h.frame(Vec::new());
+                }
+                h.act("curseur");
+                h.keys(Key::ArrowDown, Modifiers::NONE, 30);
+                h.keys(Key::ArrowLeft, Modifiers::NONE, 20);
+                h.keys(Key::ArrowUp, Modifiers::NONE, 30);
+                h.act("frappe");
+                h.key(Key::Enter, Modifiers::NONE);
+                h.text("$total = $this->compute($client, 42) + strlen('abc');");
+                h.key(Key::Enter, Modifiers::NONE);
+                h.text("// commentaire de test pour le banc de frappe");
+                h.act("effacer");
+                h.keys(Key::Backspace, Modifiers::NONE, 20);
+                h.settle(Duration::from_secs(5));
+                h.act("survol");
+                for k in 0..40 {
+                    h.move_to(pos2(p.x - 200.0 + k as f32 * 9.0, p.y + (k % 7) as f32 * 11.0));
+                }
+                h.settle(Duration::from_secs(5));
+            })
+        },
+    });
     v.extend(navigation::scenarios());
     v.extend(views::scenarios());
     v.extend(hex::scenarios());
@@ -491,6 +550,22 @@ fn bench_app() {
             r.percentile(0.95),
             worst
         ));
+        // Par action : le temps de processeur médian et le pire (l'heure dépend de la charge).
+        let mut actions: Vec<&str> = Vec::new();
+        for (l, _) in &r.frames {
+            if !actions.contains(&l.as_str()) {
+                actions.push(l);
+            }
+        }
+        if !r.cpu.is_empty() {
+            out.push_str(&format!("   processeur : médiane {:.2} ms · p95 {:.2} ms\n", Report::pct(r.cpu.clone(), 0.5), Report::pct(r.cpu.clone(), 0.95)));
+            if std::env::var_os("TENET_BENCH_CPU").is_some() {
+                for a in actions {
+                    let v: Vec<f64> = r.frames.iter().zip(&r.cpu).filter(|(f, _)| f.0 == a).map(|(_, c)| *c).collect();
+                    out.push_str(&format!("     {a} : {} images · médiane {:.2} · p95 {:.2} · pire {:.2} ms\n", v.len(), Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0)));
+                }
+            }
+        }
         if let Some(m) = memory::report(before) {
             out.push_str(&format!("   mémoire : {m}\n"));
         }
