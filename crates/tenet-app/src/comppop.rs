@@ -207,22 +207,70 @@ fn short_ret(lang: Language, ret: &str) -> String {
     if lang == Language::Php { tenet_core::phptypes::short_type(ret) } else { ret.to_string() }
 }
 
+/// Famille de langages dont les symboles se répondent (un fichier PHP n'appelle pas une
+/// fonction JS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Php,
+    Js,
+    Python,
+}
+
+pub fn family(lang: Language) -> Option<Family> {
+    match lang {
+        Language::Php => Some(Family::Php),
+        Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Html => Some(Family::Js),
+        Language::Python => Some(Family::Python),
+        _ => None,
+    }
+}
+
+/// La famille d'un fichier de l'index, d'après son extension (sans allocation).
+pub fn path_family(path: &Path) -> Option<Family> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is = |list: &[&str]| list.iter().any(|x| ext.eq_ignore_ascii_case(x));
+    if is(&["php", "phtml", "inc", "php5", "php7", "phpt"]) {
+        Some(Family::Php)
+    } else if is(&["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "html", "htm"]) {
+        Some(Family::Js)
+    } else if is(&["py", "pyi", "pyw"]) {
+        Some(Family::Python)
+    } else {
+        family(Language::from_path(path))
+    }
+}
+
+/// La famille au curseur : celle du fichier, ou JavaScript dans un `<script>` d'un fichier PHP
+/// ou HTML (les 30 000 caractères précédents suffisent à le savoir).
+pub fn family_at(doc: &tenet_core::Document, head: usize) -> Option<Family> {
+    if !matches!(doc.language, Language::Php | Language::Html) {
+        return family(doc.language);
+    }
+    let head = head.min(doc.rope.len_chars());
+    let before = doc.rope.slice(head.saturating_sub(30_000)..head).to_string().to_ascii_lowercase();
+    match (before.rfind("<script"), before.rfind("</script")) {
+        (Some(open), close) if close.is_none_or(|c| c < open) && before[open..].contains('>') => Some(Family::Js),
+        _ => family(doc.language),
+    }
+}
+
 /// La sorte, l'origine et la signature d'un nom venu des mots du fichier ou des noms du projet :
 /// une déclaration du projet (ce fichier ou un autre), sinon une fonction ou classe intégrée,
 /// sinon une variable (`$`) ou un mot-clé, sinon un simple mot. Une dichotomie et deux tables
 /// de hachage par nom : à faire pour les seules propositions montrées. `current` : le chemin
 /// du fichier courant.
-pub fn classify(it: &mut CompItem, lang: Language, index: Option<&ProjectIndex>, current: Option<&Path>) {
+pub fn classify(it: &mut CompItem, lang: Language, family: Option<Family>, index: Option<&ProjectIndex>, current: Option<&Path>) {
     let name = it.label.clone();
     if name.starts_with('$') {
         it.kind = Kind::Variable;
         return;
     }
     if let Some(ix) = index {
-        let found = ix.declared(&name);
+        // Les déclarations de la même famille de langage seulement.
+        let found: Vec<&crate::project::SymbolRef> = ix.declared(&name).iter().filter(|s| family.is_some() && path_family(&s.path) == family).collect();
         if !found.is_empty() {
             let here = found.iter().find(|s| current.is_some_and(|c| c.ends_with(&s.path)));
-            let s = here.unwrap_or(&found[0]);
+            let s = here.copied().unwrap_or(found[0]);
             it.kind = match s.kind {
                 SymbolKind::Class => class_kind(ix, &s.path, &name),
                 SymbolKind::Method => Kind::Method,
@@ -255,6 +303,7 @@ pub fn classify(it: &mut CompItem, lang: Language, index: Option<&ProjectIndex>,
         }
     }
     if let Some(db) = db_of(lang)
+        && family == Some(Family::Php)
         && docs::loaded(db)
         && let Some(found) = docs::free_named(db, &name)
     {
@@ -682,6 +731,18 @@ mod tests {
     }
 
     #[test]
+    fn families() {
+        assert_eq!(path_family(Path::new("a/b.PHP")), Some(Family::Php));
+        assert_eq!(path_family(Path::new("public/app.3a34e8.js")), Some(Family::Js));
+        assert_eq!(path_family(Path::new("x.py")), Some(Family::Python));
+        let mut doc = tenet_core::Document::new("<?php echo 1; ?>\n<script>\nconst a = 1;\n", Language::Php);
+        assert_eq!(family_at(&doc, doc.rope.len_chars()), Some(Family::Js));
+        assert_eq!(family_at(&doc, 8), Some(Family::Php));
+        doc = tenet_core::Document::new("<script>a</script>\n<?php $x", Language::Php);
+        assert_eq!(family_at(&doc, doc.rope.len_chars()), Some(Family::Php));
+    }
+
+    #[test]
     fn lsp_kinds() {
         assert_eq!(Kind::from_lsp(2, "send"), Kind::Method);
         assert_eq!(Kind::from_lsp(3, "f"), Kind::Function);
@@ -705,7 +766,7 @@ mod tests {
         let current = Path::new("/projet/main.php");
         let kind = |w: &str| {
             let mut it = word(w);
-            classify(&mut it, Language::Php, Some(&ix), Some(current));
+            classify(&mut it, Language::Php, Some(Family::Php), Some(&ix), Some(current));
             it
         };
         let u = kind("User");
