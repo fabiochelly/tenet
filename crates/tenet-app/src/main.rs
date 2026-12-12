@@ -15,6 +15,7 @@ mod dbhost;
 mod app;
 mod commands;
 mod commitgen;
+mod comppop;
 mod diagview;
 mod diffview;
 mod docker;

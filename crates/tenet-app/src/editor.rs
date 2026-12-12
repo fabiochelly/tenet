@@ -174,6 +174,8 @@ struct Completion {
     selected: usize,
     /// Type inféré du receveur (`->`, `::`), affiché sous la liste.
     receiver: String,
+    /// Documentation de la ligne choisie (son rang), cherchée quand le choix change.
+    doc: Option<(usize, Option<crate::comppop::Doc>)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -201,11 +203,28 @@ pub struct CompItem {
     pub template: Option<Box<tenet_core::templates::Template>>,
     /// Postfixe (rang dans `templates::postfixes`) et début de l'expression (caractère).
     pub postfix: Option<(usize, usize)>,
+    /// Sorte (fonction intégrée, méthode, classe…) et origine (ce fichier, un autre, le
+    /// langage), pour le badge et le pied de la liste.
+    pub kind: crate::comppop::Kind,
+    pub scope: crate::comppop::Scope,
+    /// Origine en bref : fichier (nom court), classe d'un membre, « PHP ».
+    pub origin: String,
+    /// Origine en entier : chemin relatif du fichier, espace de noms.
+    pub place: String,
+    /// Documentation, quand la source la donne (membres d'une classe).
+    pub doc: String,
 }
 
 impl CompItem {
     fn word(w: &str) -> Self {
         Self { label: w.to_string(), insert: w.to_string(), depth: 5, ..Default::default() }
+    }
+
+    /// Un mot du fichier ou un nom du projet, avec sa sorte et son origine.
+    fn named(w: &str, lang: tenet_core::Language, family: Option<crate::comppop::Family>, index: Option<&crate::project::ProjectIndex>, current: Option<&std::path::Path>) -> Self {
+        let mut it = Self::word(w);
+        crate::comppop::classify(&mut it, lang, family, index, current);
+        it
     }
 }
 
@@ -417,6 +436,8 @@ pub struct EditorView {
     words: (Option<Instant>, Arc<Vec<String>>),
     /// Noms des symboles du projet, pour la complétion.
     pub symbols: Arc<crate::project::Names>,
+    /// L'index du projet : sorte, fichier et signature des noms proposés.
+    pub index: Option<Arc<crate::project::ProjectIndex>>,
     /// Ctrl-clic : position dont il faut chercher la déclaration.
     pub goto_request: Option<usize>,
     /// Ctrl-molette : pas de zoom demandé (+1 / -1).
@@ -557,6 +578,7 @@ impl Default for EditorView {
             completion: None,
             words: (None, Arc::new(Vec::new())),
             symbols: Default::default(),
+            index: None,
             goto_request: None,
             zoom_request: 0,
             zoom_acc: 0.0,
@@ -2893,58 +2915,25 @@ impl EditorView {
         }
 
         // Complétion
+        if let Some(c) = &mut self.completion {
+            // La documentation de la ligne choisie, cherchée une fois par choix.
+            if c.doc.as_ref().is_none_or(|d| d.0 != c.selected) {
+                let found = c.items.get(c.selected).and_then(|it| crate::comppop::documentation(it, doc.language, self.index.as_deref()));
+                c.doc = Some((c.selected, found));
+            }
+        }
         if let Some(c) = &self.completion {
             let head = doc.primary().head;
             let (row, _) = screen_of(doc, head);
-            let y = rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y;
-            let (_, scol) = screen_of(doc, head.saturating_sub(c.prefix_chars).max(doc.line_start(doc.line_of(head))));
-            let x = text_rect.left() + pad - self.scroll.x + scol as f32 * m.char_w - 8.0;
+            let top = rect.top() + row as f32 * m.line_h - self.scroll.y;
+            let from = head.saturating_sub(c.prefix_chars).max(doc.line_start(doc.line_of(head)));
+            let (_, scol) = screen_of(doc, from);
+            let x = text_rect.left() + pad - self.scroll.x + scol as f32 * m.char_w;
+            let typed: String = doc.rope.slice(from..head).to_string();
             let layer = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("completion"));
-            let cp = ui.ctx().layer_painter(layer);
-            let row_h = m.line_h.max(22.0);
-            const SHOWN: usize = 12;
-            let first = c.selected.saturating_sub(SHOWN - 1).min(c.items.len().saturating_sub(SHOWN));
-            let visible = &c.items[first..(first + SHOWN).min(c.items.len())];
-            let label_w = visible.iter().map(|s| s.label.chars().count() + s.params.chars().count().min(40)).max().unwrap_or(10) as f32 * m.char_w;
-            let detail_font = FontId::proportional((m.font.size - 1.5).max(10.0));
-            let detail_w = visible.iter().map(|s| s.detail.chars().count().min(48)).max().unwrap_or(0) as f32 * detail_font.size * 0.55;
-            let w = (label_w + if detail_w > 0.0 { detail_w + 30.0 } else { 0.0 } + 28.0).max(160.0).min(ui.ctx().content_rect().width() * 0.6);
-            let footer = if c.receiver.is_empty() { 0.0 } else { row_h * 0.9 };
-            let r = Rect::from_min_size(pos2(x, y + 2.0), vec2(w, row_h * visible.len() as f32 + 8.0 + footer));
-            cp.add(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(170) }.as_shape(r, 7.0));
-            cp.rect(r, 7.0, theme::SOLID, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
-            for (k, item) in visible.iter().enumerate() {
-                let k = k + first;
-                let ir = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0 + (k - first) as f32 * row_h), vec2(r.width() - 8.0, row_h));
-                if k == c.selected {
-                    cp.rect_filled(ir, 5.0, theme::mix(theme::SOLID, theme::ACCENT, 0.25));
-                }
-                let color = match item.highlight {
-                    Some(h) => theme::syntax(h).0,
-                    None if k == c.selected => theme::TEXT,
-                    None => theme::code_text(),
-                };
-                let lr = cp.text(pos2(ir.left() + 10.0, ir.center().y), egui::Align2::LEFT_CENTER, &item.label, m.font.clone(), color);
-                if item.deprecated {
-                    cp.hline(lr.x_range(), lr.center().y, Stroke::new(1.0, color));
-                }
-                if !item.params.is_empty() {
-                    let params: String = if item.params.chars().count() > 40 { item.params.chars().take(39).chain(std::iter::once('…')).collect() } else { item.params.clone() };
-                    cp.text(pos2(lr.right(), ir.center().y), egui::Align2::LEFT_CENTER, params, m.font.clone(), theme::FAINT);
-                }
-                if !item.detail.is_empty() {
-                    let mut job = egui::text::LayoutJob::simple_singleline(item.detail.clone(), detail_font.clone(), theme::FAINT);
-                    job.wrap = egui::text::TextWrapping { max_width: (ir.width() - label_w - 40.0).max(30.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                    let g = cp.layout_job(job);
-                    cp.galley(pos2(ir.right() - 8.0 - g.size().x, ir.center().y - g.size().y / 2.0), g, theme::FAINT);
-                }
-            }
-            if footer > 0.0 {
-                let fy = r.bottom() - footer;
-                cp.hline(r.left() + 1.0..=r.right() - 1.0, fy, Stroke::new(1.0, theme::BORDER));
-                let text = tr!("Type : {}", c.receiver);
-                cp.text(pos2(r.left() + 14.0, fy + footer / 2.0), egui::Align2::LEFT_CENTER, text, detail_font.clone(), theme::FAINT);
-            }
+            let shown = crate::comppop::Shown { items: &c.items, selected: c.selected, typed: &typed, receiver: &c.receiver, doc: c.doc.as_ref().and_then(|d| d.1.as_ref()), lang: doc.language };
+            let metrics = crate::comppop::Metrics { font: &m.font, char_w: m.char_w, line_h: m.line_h };
+            crate::comppop::draw(ui.ctx(), layer, &shown, &metrics, x, (top, top + m.line_h), full);
         }
 
         // Champs du modèle en cours : un cadre autour de chacun, plus marqué pour l'actuel.
@@ -3197,9 +3186,17 @@ impl EditorView {
             const AROUND: usize = 100_000;
             let (len, head) = (doc.rope.len_chars(), doc.primary().head.min(doc.rope.len_chars()));
             let (a, b) = if len > 2 * AROUND { (head.saturating_sub(AROUND), (head + AROUND).min(len)) } else { (0, len) };
+            // PHP : un `$` au milieu commence une variable ("status$type" : `status`, `$type`).
+            let php = doc.language == tenet_core::Language::Php;
             for chunk in doc.rope.slice(a..b).chunks() {
                 for c in chunk.chars() {
-                    if is_word_char(c) {
+                    if php && c == '$' && !word.is_empty() {
+                        if word.chars().count() >= 3 && !word.starts_with(|c: char| c.is_ascii_digit()) {
+                            set.insert(std::mem::take(&mut word));
+                        }
+                        word.clear();
+                        word.push(c);
+                    } else if is_word_char(c) {
                         word.push(c);
                     } else if !word.is_empty() {
                         if word.chars().count() >= 3 && !word.starts_with(|c: char| c.is_ascii_digit()) {
@@ -3229,8 +3226,18 @@ impl EditorView {
         // proposer, et pas de parcours de toute la ligne.
         let limit = head.saturating_sub(256).max(line_start);
         let mut back = doc.rope.chars_at(head);
-        while start > limit && back.prev().is_some_and(is_word_char) {
-            start -= 1;
+        // PHP : le mot commence au plus tard à son `$`.
+        let php = doc.language == tenet_core::Language::Php;
+        while start > limit {
+            match back.prev() {
+                Some(c) if is_word_char(c) => {
+                    start -= 1;
+                    if php && c == '$' {
+                        break;
+                    }
+                }
+                _ => break,
+            }
         }
         if start == limit && limit > line_start && is_word_char(doc.rope.char(limit - 1)) {
             self.completion = None;
@@ -3265,7 +3272,7 @@ impl EditorView {
                 let typed: String = doc.rope.slice(cache.anchor..head).to_string();
                 let items = rank_items(&cache.items, &typed);
                 let receiver = cache.receiver.clone();
-                self.completion = (!items.is_empty()).then(|| Completion { prefix_chars: typed.chars().count(), items, selected: 0, receiver });
+                self.completion = (!items.is_empty()).then(|| Completion { prefix_chars: typed.chars().count(), items, selected: 0, receiver, doc: None });
                 return;
             }
             if trigger.is_some() || forced || meaningful >= 1 {
@@ -3284,26 +3291,43 @@ impl EditorView {
             return;
         }
         let words = self.doc_words(doc);
+        let symbols = self.symbols.clone();
         let lower = prefix.to_lowercase();
-        let mut items: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        let push = |w: &String, items: &mut Vec<String>, seen: &mut HashSet<String>| {
-            if w != &prefix && seen.insert(w.clone()) {
-                items.push(w.clone());
-            }
-        };
+        // (nom, source : 0 mot du fichier, 1 nom du projet, 2 intégré au langage).
+        let mut items: Vec<(&str, u8)> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let variable = prefix.starts_with('$');
-        for w in words.iter().filter(|w| crate::project::starts_with_lower(w, &lower)) {
-            push(w, &mut items, &mut seen);
-        }
-        if !variable {
-            for w in self.symbols.with_prefix(&lower).take(200) {
-                push(w, &mut items, &mut seen);
+        // Fonctions et classes du langage, si sa documentation est déjà décompressée (sur un
+        // autre fil, à l'ouverture du fichier) : une dichotomie, jamais d'attente.
+        let db = crate::comppop::db_of(doc.language).filter(|db| !variable && tenet_core::docs::loaded(*db));
+        let candidates = words
+            .iter()
+            .filter(|w| crate::project::starts_with_lower(w, &lower))
+            .map(|w| (w.as_str(), 0))
+            .chain((!variable).then(|| symbols.with_prefix(&lower).take(200)).into_iter().flatten().map(|w| (w.as_str(), 1)))
+            .chain(db.map(|db| tenet_core::docs::free_with_prefix(db, &lower).take(400)).into_iter().flatten().map(|f| (f.name, 2)));
+        for (w, src) in candidates {
+            if w != prefix && seen.insert(w) {
+                items.push((w, src));
             }
         }
-        // Les mots qui commencent avec la même casse d'abord, puis les plus courts.
-        items.sort_by_key(|w| (!w.starts_with(&prefix), w.len()));
-        items.truncate(10);
+        // Les mots qui commencent avec la même casse d'abord, puis les plus courts, ceux du
+        // fichier et du projet avant ceux du langage.
+        items.sort_by_key(|&(w, src)| (!w.starts_with(&prefix), w.len(), src));
+        let current = doc.path.as_deref();
+        let index = self.index.as_deref();
+        // Les noms du projet de la même famille de langage seulement (pas de fonctions JS dans
+        // un fichier PHP) : vérifié dans l'ordre, jusqu'aux dix premiers retenus.
+        let family = crate::comppop::family_at(doc, head);
+        let mut kept = 0;
+        items.retain(|&(w, src)| {
+            if kept >= 10 {
+                return false;
+            }
+            let ok = src != 1 || index.is_none_or(|ix| ix.declared(w).iter().any(|s| crate::comppop::path_family(&s.path) == family && family.is_some()));
+            kept += usize::from(ok);
+            ok
+        });
         let mut list: Vec<CompItem> = Vec::new();
         // Une proposition de l'analyse déjà là (classe à importer, argument nommé) reste devant.
         if let Some(c) = &self.completion
@@ -3311,15 +3335,15 @@ impl EditorView {
         {
             list = rank_items(&c.items.iter().filter(|i| i.smart).cloned().collect::<Vec<_>>(), &prefix);
         }
-        for w in &items {
-            if !list.iter().any(|k| &k.label == w) {
-                list.push(CompItem::word(w));
+        for &(w, _) in &items {
+            if !list.iter().any(|k| k.label == w) {
+                list.push(CompItem::named(w, doc.language, family, index, current));
             }
         }
         // Puis les modèles de code dont l'abréviation commence par le préfixe, et les postfixes.
         if !variable && meaningful >= 1 && postfix.is_empty() {
             for t in crate::snippets::for_language(doc.language).into_iter().filter(|t| t.abbr.to_lowercase().starts_with(&lower)).take(4) {
-                list.push(CompItem { label: t.abbr.clone(), insert: t.abbr.clone(), detail: t.desc.clone(), highlight: Some(Highlight::Keyword), depth: 6, template: Some(Box::new(t)), ..Default::default() });
+                list.push(CompItem { label: t.abbr.clone(), insert: t.abbr.clone(), detail: t.desc.clone(), highlight: Some(Highlight::Keyword), depth: 6, template: Some(Box::new(t)), kind: crate::comppop::Kind::Snippet, ..Default::default() });
             }
         }
         // Après `expr.`, les postfixes passent devant (c'est eux qu'on vient chercher).
@@ -3356,7 +3380,7 @@ impl EditorView {
         list.iter()
             .enumerate()
             .filter(|(_, p)| p.key.starts_with(&lower))
-            .map(|(i, p)| CompItem { label: format!(".{}", p.key), insert: p.key.to_string(), detail: p.desc.to_string(), highlight: Some(Highlight::Keyword), depth: 7, postfix: Some((i, from)), ..Default::default() })
+            .map(|(i, p)| CompItem { label: format!(".{}", p.key), insert: p.key.to_string(), detail: p.desc.to_string(), highlight: Some(Highlight::Keyword), depth: 7, postfix: Some((i, from)), kind: crate::comppop::Kind::Postfix, ..Default::default() })
             .collect()
     }
 
@@ -3390,7 +3414,7 @@ impl EditorView {
         if out.is_empty() {
             return;
         }
-        self.completion = Some(Completion { prefix_chars, items: out, selected: 0, receiver });
+        self.completion = Some(Completion { prefix_chars, items: out, selected: 0, receiver, doc: None });
     }
 
     /// Réponse du serveur de langage : ses propositions d'abord, puis les mots déjà listés.
@@ -3425,7 +3449,8 @@ impl EditorView {
                     21 => Some(H::Constant),
                     _ => None,
                 };
-                CompItem { label: it.label, insert: it.insert, detail: it.detail.lines().next().unwrap_or("").to_string(), highlight, depth: 4, ..Default::default() }
+                let kind = crate::comppop::Kind::from_lsp(it.kind, &it.label);
+                CompItem { detail: it.detail.lines().next().unwrap_or("").to_string(), highlight, depth: 4, kind, scope: crate::comppop::Scope::Server, label: it.label, insert: it.insert, ..Default::default() }
             })
             .collect();
         // Les plus courts d'abord à préfixe égal, comme les mots.
@@ -3451,7 +3476,7 @@ impl EditorView {
             return;
         }
         let receiver = self.completion.as_ref().map(|c| c.receiver.clone()).unwrap_or_default();
-        self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: out, selected: 0, receiver });
+        self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: out, selected: 0, receiver, doc: None });
     }
 
     /// La liste de complétion est-elle ouverte ?
@@ -4335,6 +4360,113 @@ mod completion_tests {
         assert_eq!(u.get(&0).map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>()), Some(vec![22]));
         assert_eq!(u.get(&1).map(|v| v.iter().map(|x| x.0).collect::<Vec<_>>()), Some(vec![6]));
         assert!(!u.contains_key(&2));
+    }
+
+    /// Les propositions des mots du fichier et des noms du projet portent leur sorte.
+    #[test]
+    fn word_items_carry_their_kind() {
+        use crate::comppop::{Kind, Scope};
+        let mut ix = crate::project::ProjectIndex::default();
+        ix.insert_for_tests(&[
+            ("lib/Mailer.php", "<?php\nclass Mailer { public function sendMail(string $to): bool { return true; } }\n"),
+            ("public/vendor.js", "function mailArrow() {}\nfunction sendMailJs() {}\n"),
+        ]);
+        let ix = Arc::new(ix);
+        let mut view = EditorView { symbols: ix.names.clone(), index: Some(ix.clone()), ..Default::default() };
+        let mut doc = Document::new("<?php\nfunction mailbox_local() {}\n$mailbox = 1;\nmai", Language::Php);
+        doc.path = Some("/projet/main.php".into());
+        doc.set_cursor(doc.rope.len_chars(), false);
+        view.update_completion(&doc, true);
+        let items = &view.completion.as_ref().unwrap().items;
+        let get = |l: &str| items.iter().find(|i| i.label == l).unwrap_or_else(|| panic!("{l} absent : {items:?}"));
+        assert_eq!((get("Mailer").kind, get("Mailer").scope), (Kind::Class, Scope::Project));
+        assert_eq!(get("Mailer").origin, "Mailer.php");
+        assert_eq!(get("mailbox_local").kind, Kind::Word);
+        // Une fonction d'un fichier JS n'a rien à faire dans un fichier PHP…
+        assert!(!items.iter().any(|i| i.label == "mailArrow"), "{items:?}");
+        // … mais dans un <script>, si.
+        let mut js = Document::new("<?php ?>\n<script>\nmai", Language::Php);
+        js.set_cursor(js.rope.len_chars(), false);
+        view.update_completion(&js, true);
+        assert!(view.completion.as_ref().unwrap().items.iter().any(|i| i.label == "mailArrow" && i.kind == Kind::Function));
+        // Un `$` au milieu d'un mot PHP commence une variable ("status$type").
+        let mut interp = Document::new("<?php\n$s = \"status$type\";\nsta", Language::Php);
+        interp.set_cursor(interp.rope.len_chars(), false);
+        let mut fresh = EditorView::default();
+        fresh.update_completion(&interp, true);
+        let labels: Vec<String> = fresh.completion.as_ref().map(|c| c.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default();
+        assert!(labels.contains(&"status".to_string()) && !labels.iter().any(|l| l.contains("status$")), "{labels:?}");
+        // Une méthode d'un autre fichier : sa classe, ses paramètres, son type.
+        let mut view2 = EditorView { symbols: ix.names.clone(), index: Some(ix.clone()), ..Default::default() };
+        let mut d3 = Document::new("<?php\nsendM", Language::Php);
+        d3.set_cursor(d3.rope.len_chars(), false);
+        view2.update_completion(&d3, true);
+        let m = &view2.completion.as_ref().unwrap().items[0];
+        assert_eq!((m.label.as_str(), m.kind, m.origin.as_str(), m.params.as_str(), m.detail.as_str()), ("sendMail", Kind::Method, "Mailer", "(string $to)", "bool"));
+        // Fonctions intégrées de PHP, une fois leur documentation décompressée.
+        let _ = tenet_core::docs::by_name(tenet_core::docs::Db::Php, "");
+        let mut d4 = Document::new("<?php\nstr_rep", Language::Php);
+        d4.set_cursor(d4.rope.len_chars(), false);
+        view2.update_completion(&d4, false);
+        let items = &view2.completion.as_ref().unwrap().items;
+        assert!(items.iter().any(|i| i.label == "str_replace" && i.kind == Kind::Builtin && i.scope == Scope::Builtin && i.params.contains("$subject")), "{items:?}");
+    }
+
+    /// Coût de la complétion à chaque frappe (sans puis avec sortes et fonctions intégrées) :
+    /// `cargo test --profile fast -p tenet-app bench_completion -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_completion() {
+        let mut src = String::from("<?php\n");
+        for i in 0..3000 {
+            src.push_str(&format!("function user_action_{i}($user_{i}) {{ return str_replace('a', 'b', $user_{i}); }}\n"));
+        }
+        let files: Vec<(String, String)> = (0..200)
+            .map(|f| {
+                let mut t = format!("<?php\nclass Service{f} {{\n");
+                for i in 0..100 {
+                    t.push_str(&format!("    public function process{f}_{i}(string $s): int {{ return 0; }}\n"));
+                }
+                t.push_str("}\n");
+                (format!("src/Service{f}.php"), t)
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let mut ix = crate::project::ProjectIndex::default();
+        ix.insert_for_tests(&refs);
+        let ix = Arc::new(ix);
+        // Le meilleur de plusieurs passes, sans puis avec l'index et la documentation (déjà
+        // décompressée : `free_with_prefix` et `classify` ne l'attendent jamais).
+        let time = |view: &mut EditorView, doc: &Document| {
+            (0..7)
+                .map(|_| {
+                    let t = Instant::now();
+                    for _ in 0..100 {
+                        view.update_completion(doc, false);
+                    }
+                    t.elapsed().as_secs_f64() * 1e4
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        for typed in ["us", "use", "pro", "str", "Serv", "proc"] {
+            let mut doc = Document::new(&format!("{src}{typed}"), Language::Php);
+            doc.path = Some("/projet/main.php".into());
+            doc.set_cursor(doc.rope.len_chars(), false);
+            let mut words = EditorView { symbols: ix.names.clone(), ..Default::default() };
+            let mut kinds = EditorView { symbols: ix.names.clone(), index: Some(ix.clone()), ..Default::default() };
+            let a = time(&mut words, &doc);
+            let _ = tenet_core::docs::by_name(tenet_core::docs::Db::Php, "");
+            let b = time(&mut kinds, &doc);
+            let n = kinds.completion.as_ref().map_or(0, |c| c.items.len());
+            let mut it = CompItem::word(typed);
+            let t = Instant::now();
+            for _ in 0..1000 {
+                it.kind = Default::default();
+                crate::comppop::classify(&mut it, Language::Php, Some(crate::comppop::Family::Php), Some(&ix), doc.path.as_deref());
+            }
+            let one = t.elapsed().as_secs_f64() * 1e3;
+            println!("« {typed:>4} » : {a:6.1} µs sans sortes, {b:6.1} µs avec ({n} propositions) ; classify : {one:.2} µs le nom");
+        }
     }
 
     #[test]
