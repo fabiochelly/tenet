@@ -18,6 +18,9 @@ pub type Edits = Vec<(Range<usize>, String)>;
 
 /// L'arbre d'un texte qui n'est pas dans un onglet (autres fichiers du projet).
 pub fn parse(lang: Language, text: &str) -> Option<Tree> {
+    if lang == Language::Yaml && crate::syntax::yaml_text_too_deep(text) {
+        return None;
+    }
     let mut p = tree_sitter::Parser::new();
     p.set_language(&crate::syntax::ts_language(lang)?).ok()?;
     p.parse(text, None)

@@ -22,7 +22,7 @@ const GROUPS: [(&str, Icon, Color32); 7] = [
 
 /// Le thème d'une clé (indice dans GROUPS).
 fn group_of(key: &str) -> usize {
-    const LOOK: &[&str] = &["language", "code_font", "ui_font", "code_font_size", "ui_font_size", "terminal_font_size", "line_height", "tab_style", "scrollbar_style", "selection_style", "syntax_theme", "usage_style", "method_separators", "highlight_current_method", "method_background", "method_border", "breadcrumbs", "diff_framed", "show_frame_time"];
+    const LOOK: &[&str] = &["language", "code_font", "ui_font", "code_font_size", "ui_font_size", "terminal_font_size", "line_height", "tab_style", "scrollbar_style", "scrollbar_radius", "selection_style", "syntax_theme", "usage_style", "method_separators", "highlight_current_method", "method_background", "method_border", "breadcrumbs", "diff_framed", "show_frame_time"];
     const EDIT: &[&str] = &["soft_wrap", "surround_selection", "parameter_hints", "hover_docs", "inlay_hints", "highlight_usages", "semantic_marks", "sql_marker", "usage_counts"];
     const SCROLL: &[&str] = &["smooth_scroll", "wheel_lines", "trackpad_speed", "trackpad_inertia"];
     const ANALYSIS: &[&str] = &["inspections", "disabled_inspections", "linters", "lsp", "phpstan_memory", "tools", "test_command"];
@@ -320,14 +320,14 @@ pub(super) fn show(ctx: &egui::Context, p: &mut KeyPicker, present: &[String]) -
                         let dg = pt.layout_job(dj);
                         pt.galley(pos2(card.max.x - 14.0 - dg.size().x, y1 - dg.size().y / 2.0), dg, theme::FAINT);
                         // Description, une ligne (entière au survol).
-                        let doc = if k.doc.is_empty() { t("Pas de description").to_string() } else { k.doc.clone() };
+                        let doc = if k.doc.is_empty() { t("Pas de description").to_string() } else { crate::i18n::t_doc(&k.doc) };
                         let mut j = egui::text::LayoutJob::simple_singleline(doc, FontId::proportional(12.5), theme::MUTED);
                         j.wrap = egui::text::TextWrapping::truncate_at_width(card.width() - 28.0);
                         let dgal = pt.layout_job(j);
                         let elided = dgal.elided;
                         pt.galley(pos2(x0, card.min.y + 39.0 - dgal.size().y / 2.0), dgal, theme::MUTED);
                         if resp.hovered() && elided {
-                            resp.clone().on_hover_text(&k.doc);
+                            resp.clone().on_hover_text(crate::i18n::t_doc(&k.doc));
                         }
                         if resp.hovered() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                             p.selected = i;

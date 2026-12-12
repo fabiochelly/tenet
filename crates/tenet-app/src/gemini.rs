@@ -1,5 +1,6 @@
 //! Gemini (Google) pour la génération de texte : PHPDoc, message de commit, corriger, expliquer,
-//! chercher des failles. Choisi par le réglage `text_ai` ; l'autocomplétion reste locale.
+//! chercher des failles (réglages `doc_model`, `commit_model`), et l'autocomplétion
+//! (`ai_completion_provider`, voir `complete`).
 //!
 //! La clé vient du réglage `gemini_key`, sinon de la variable d'environnement GEMINI_API_KEY.
 //! Seul le code concerné par la demande part chez Google (la fonction, le résumé des
@@ -151,9 +152,97 @@ pub fn stream(cfg: &Config, system: &str, user: &str, max_tokens: usize, cancel:
     if got { Ok(()) } else { Err(t("Gemini n'a rien répondu").into()) }
 }
 
+/// Le corps d'une demande d'autocomplétion : réponse courte, température nulle, réflexion au
+/// plus bas (« minimal » pour Gemini 3 et 4, budget nul pour 2.5). `minimal` faux : le modèle a
+/// refusé ce niveau, on repart avec « low » (et de la place pour réfléchir).
+fn completion_body(model: &str, system: &str, user: &str, max_tokens: usize, minimal: bool) -> serde_json::Value {
+    let mut generation = serde_json::json!({ "temperature": 0.0, "candidateCount": 1, "maxOutputTokens": max_tokens });
+    if model.starts_with("gemini-2.5") {
+        generation["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
+    } else {
+        // Même au plus bas, une courte pensée peut se prendre sur les jetons de la réponse.
+        let (level, room) = if minimal { ("minimal", 256) } else { ("low", 1024) };
+        generation["thinkingConfig"] = serde_json::json!({ "thinkingLevel": level });
+        generation["maxOutputTokens"] = serde_json::json!(max_tokens + room);
+    }
+    serde_json::json!({
+        "systemInstruction": { "parts": [{ "text": system }] },
+        "contents": [{ "role": "user", "parts": [{ "text": user }] }],
+        "generationConfig": generation,
+    })
+}
+
+/// Un client HTTP gardé pour l'autocomplétion : la connexion (TLS compris) resservant d'une
+/// demande à l'autre, chaque frappe n'en paie pas l'ouverture.
+fn completion_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).pool_idle_timeout(Duration::from_secs(90)).tcp_nodelay(true).build().ok())
+        .as_ref()
+        .ok_or_else(|| "reqwest".to_string())
+}
+
+/// Autocomplétion : la réponse entière, lue en flux (`cancelled` vrai : on s'arrête au morceau
+/// suivant, `Ok(None)`). Une erreur porte le code HTTP (0 : pas de réponse).
+pub fn complete(cfg: &Config, system: &str, user: &str, max_tokens: usize, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, (u16, String)> {
+    if cfg.key.is_empty() {
+        return Err((401, t("Gemini : aucune clé (réglage gemini_key ou variable GEMINI_API_KEY)").into()));
+    }
+    let client = completion_client().map_err(|e| (0, e))?;
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse", cfg.model);
+    let send = |minimal: bool| {
+        client
+            .post(&url)
+            .header("x-goog-api-key", &cfg.key)
+            .header("content-type", "application/json")
+            .body(completion_body(&cfg.model, system, user, max_tokens, minimal).to_string())
+            .send()
+            .map_err(|e| (0, tr!("Gemini injoignable : {}", e)))
+    };
+    let mut resp = send(true)?;
+    // Un modèle qui refuse le niveau « minimal » : la demande repart avec « low ».
+    if resp.status().as_u16() == 400 {
+        let text = resp.text().unwrap_or_default();
+        if !text.to_lowercase().contains("think") {
+            return Err((400, api_error(400, &text)));
+        }
+        resp = send(false)?;
+    }
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let text = resp.text().unwrap_or_default();
+        return Err((status, api_error(status, &text)));
+    }
+    use std::io::BufRead;
+    let mut out = String::new();
+    for line in std::io::BufReader::new(resp).lines() {
+        if cancelled() {
+            return Ok(None);
+        }
+        let line = line.map_err(|e| (0, e.to_string()))?;
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+            out.push_str(&piece_text(&v));
+        }
+    }
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_request_is_short_and_cold() {
+        let b = completion_body("gemini-3.1-flash-lite", "sys", "u", 200, true);
+        assert_eq!(b["generationConfig"]["thinkingConfig"]["thinkingLevel"], "minimal");
+        assert_eq!(b["generationConfig"]["temperature"], 0.0);
+        assert_eq!(b["generationConfig"]["maxOutputTokens"], 456);
+        let b = completion_body("gemini-2.5-flash-lite", "sys", "u", 200, true);
+        assert_eq!(b["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+        assert_eq!(b["generationConfig"]["maxOutputTokens"], 200);
+        assert_eq!(completion_body("gemini-4-neon", "s", "u", 200, false)["generationConfig"]["thinkingConfig"]["thinkingLevel"], "low");
+    }
 
     #[test]
     fn request_and_response_shapes() {

@@ -28,7 +28,7 @@ jobs:
           - { name: macos-x86_64, os: macos-15, target: x86_64-apple-darwin, tests: none }
           - { name: windows-x86_64, os: windows-2022, target: x86_64-pc-windows-msvc, tests: info }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

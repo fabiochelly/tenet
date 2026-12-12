@@ -76,9 +76,13 @@ pub struct Settings {
     /// ou une forme et une couleur : « brackets-white » « brackets-pink » « brackets-gold »
     /// « brackets-blue » « frame-white » « frame-pink » « frame-gold » « frame-blue ».
     pub usage_style: String,
-    /// Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « spotlight »
-    /// (fond d'accent), « glass » (verre clair, ombre portée), « neon » (lame cyan lumineuse).
+    /// Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white »
+    /// (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule
+    /// fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol),
+    /// « minimal » (pouce seul, qui s'efface quand on ne défile plus).
     pub scrollbar_style: String,
+    /// Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).
+    pub scrollbar_radius: u32,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
     pub selection_style: String,
@@ -86,14 +90,28 @@ pub struct Settings {
     /// « kanagawa », « neon », « onedark », « dracula », « alabaster ». Survoler une valeur au-dessus de settings.json
     /// montre un aperçu.
     pub syntax_theme: String,
-    /// Autocomplétion par un modèle local (llama.cpp), jamais dans settings.json : serveur (hôte:port, démarré par tenet
-    /// s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet),
-    /// lignes au plus, pause de frappe avant la demande.
+    /// Autocomplétion par l'IA (texte fantôme, Tab), jamais dans settings.json ; modèle local (llama.cpp) par
+    /// défaut, voir ai_completion_provider : serveur (hôte:port, démarré par tenet s'il ne répond pas), modèle GGUF
+    /// (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet), lignes au plus, pause de frappe avant
+    /// la demande (350 ms au moins pour une IA distante).
     pub ai_completion: bool,
     pub ai_server: String,
     pub ai_model: String,
     pub ai_max_lines: usize,
     pub ai_delay_ms: u64,
+    /// Qui propose l'autocomplétion : « local » (modèle sur la machine, rien n'en sort), « gemini »
+    /// (clé gemini_key, modèle gemini_completion_model) ou « claude » (Claude Code et votre abonnement,
+    /// sans clé ; modèle claude_completion_model). Seules quelques dizaines de lignes autour du
+    /// curseur partent, jamais le fichier entier ; chaque demande compte dans le quota ou les
+    /// limites de l'abonnement.
+    pub ai_completion_provider: String,
+    /// Modèle Gemini de l'autocomplétion (tout identifiant accepté ; tarif affiché au survol).
+    /// Vide : gemini-3.1-flash-lite. Proposés : « gemini-3.1-flash-lite » « gemini-3.5-flash-lite »
+    /// « gemini-2.5-flash-lite » « gemini-3-flash-preview ».
+    pub gemini_completion_model: String,
+    /// Modèle Claude de l'autocomplétion : « haiku » « sonnet » (ou un identifiant complet). Vide : haiku,
+    /// le plus rapide.
+    pub claude_completion_model: String,
     /// Qui rédige les messages de commit (plus rares, ils demandent un meilleur texte) :
     /// « local » (modèle sur la machine, rien n'en sort), « gemini » (clé gemini_key, modèle
     /// gemini_commit_model) ou « claude » (Claude Code et votre abonnement, sans clé ; modèle
@@ -101,7 +119,7 @@ pub struct Settings {
     pub commit_model: String,
     /// Qui rédige les textes courants, fréquents (PHPDoc, corriger, expliquer, failles) :
     /// « local », « gemini » (modèle gemini_model) ou « claude » (modèle claude_doc_model).
-    /// L'autocomplétion reste toujours locale.
+    /// L'autocomplétion a son propre choix : ai_completion_provider.
     pub doc_model: String,
     /// Fichier du modèle local instruct (chemin d'un .gguf), quand commit_model ou doc_model vaut
     /// local. Vide : le plus petit fichier dont le nom contient instruct dans
@@ -186,6 +204,7 @@ impl Default for Settings {
             tab_style: "pill".into(),
             usage_style: "brackets-gold".into(),
             scrollbar_style: "frame".into(),
+            scrollbar_radius: 0,
             selection_style: "outline".into(),
             syntax_theme: "graphite".into(),
             ai_completion: true,
@@ -201,6 +220,9 @@ impl Default for Settings {
             claude_doc_model: String::new(),
             ai_max_lines: 15,
             ai_delay_ms: 150,
+            ai_completion_provider: "local".into(),
+            gemini_completion_model: String::new(),
+            claude_completion_model: String::new(),
             highlight_current_method: true,
             method_background: "glass".into(),
             method_border: "thin".into(),

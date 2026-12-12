@@ -1,6 +1,6 @@
 //! Qui rédige les textes : le modèle local, Gemini ou Claude, choisi séparément pour les textes
 //! courants (`doc_model` : PHPDoc, corriger, expliquer, failles) et pour les messages de commit
-//! (`commit_model`). L'autocomplétion reste toujours locale.
+//! (`commit_model`). L'autocomplétion a son propre choix (`ai_completion_provider`, voir `aicloud`).
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;

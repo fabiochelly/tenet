@@ -91,8 +91,10 @@ pub struct ViewOptions<'a> {
     pub usages: bool,
     /// Leur style : « fill » (pastilles), « frame », « underline », « halo », « brackets ».
     pub usage_style: &'a str,
-    /// Barre de défilement : « spotlight », « frame », « glass », « neon ».
+    /// Barre de défilement : « frame », « frame-white », « glass », « pill », « line », « minimal ».
     pub scrollbar_style: &'a str,
+    /// Rayon des coins du pouce, en pixels (déjà borné par `scrollbar_radius`).
+    pub scrollbar_radius: f32,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »…
     pub selection_style: &'a str,
     /// Variables inutilisées et code mort atténués.
@@ -307,6 +309,24 @@ fn camel_match(label: &str, typed: &str) -> bool {
 }
 
 const SCROLLBAR_W: f32 = 23.0;
+/// Les looks du pouce de la barre verticale (réglage `scrollbar_style`), « frame » en tête.
+pub const SCROLLBAR_STYLES: [&str; 6] = ["frame", "frame-white", "glass", "pill", "line", "minimal"];
+/// Le rayon des coins du pouce au plus : la moitié de la largeur de la bande.
+pub const SCROLLBAR_RADIUS_MAX: u32 = (SCROLLBAR_W as u32) / 2;
+/// Le minimal s'efface après autant de secondes sans défilement.
+const SCROLLBAR_IDLE: f64 = 1.5;
+
+/// Le look de la barre ; un nom inconnu (ancien style « spotlight » ou « neon », faute de
+/// frappe) retombe sur « frame », sans erreur.
+pub fn scrollbar_style(name: &str) -> &'static str {
+    let name = name.trim().to_ascii_lowercase();
+    SCROLLBAR_STYLES.iter().copied().find(|s| *s == name).unwrap_or("frame")
+}
+
+/// Le rayon réglé, borné de 0 à la moitié de la largeur de la bande.
+pub fn scrollbar_radius(px: u32) -> f32 {
+    px.min(SCROLLBAR_RADIUS_MAX) as f32
+}
 /// Rayon des coins du cadre de la méthode du curseur.
 const MEMBER_RADIUS: f32 = 6.0;
 /// La carte de la méthode déborde d'autant sur la gouttière.
@@ -434,6 +454,10 @@ pub struct EditorView {
     text_drag: Option<TextDrag>,
     thumb_grab: Option<f32>,
     hthumb_grab: Option<f32>,
+    /// Barre « minimal » : le défilement vu à la dernière image, et l'heure (temps d'egui) où
+    /// il a bougé pour la dernière fois.
+    sb_seen_y: f32,
+    sb_moved_at: f64,
     reveal_cursor: bool,
     /// Prendre le focus à la prochaine image (fichier ouvert, superposition fermée). Une seule
     /// fois : redemander le focus à chaque image réinitialise la méthode de saisie.
@@ -593,6 +617,8 @@ impl Default for EditorView {
             text_drag: None,
             thumb_grab: None,
             hthumb_grab: None,
+            sb_seen_y: 0.0,
+            sb_moved_at: f64::NEG_INFINITY,
             reveal_cursor: true,
             want_focus: true,
             typed_version: None,
@@ -3064,10 +3090,26 @@ impl EditorView {
     fn vertical_scrollbar(&mut self, ui: &Ui, doc: &Document, full: Rect, rect: Rect, m: &Metrics, opts: &ViewOptions, max_y: f32, content_h: f32) {
         let track_r = Rect::from_min_max(pos2(full.right() - SCROLLBAR_W, full.top()), pos2(full.right(), rect.bottom()));
         let painter = ui.painter_at(track_r);
-        painter.rect_filled(track_r, 0.0, theme::FIELD);
-        painter.vline(track_r.left() + 0.5, track_r.y_range(), Stroke::new(1.0, theme::BORDER));
+        let style = scrollbar_style(opts.scrollbar_style);
+        let radius = opts.scrollbar_radius;
         let r = ui.interact(track_r, ui.scope_id().with("vscroll"), Sense::click_and_drag());
         let hot = r.hovered() || r.dragged();
+        // Transitions : survol et saisie animés (le cadre d'origine garde ses trois paliers).
+        let ctx = ui.ctx();
+        let hover_k = ctx.animate_bool_with_time(r.id.with("sb-hover"), hot, 0.14);
+        let drag_k = ctx.animate_bool_with_time(r.id.with("sb-drag"), r.dragged(), 0.14);
+        // Le minimal se montre au survol et pendant SCROLLBAR_IDLE s après un défilement.
+        let now = ui.input(|i| i.time);
+        if (self.scroll.y - self.sb_seen_y).abs() > 0.5 {
+            self.sb_seen_y = self.scroll.y;
+            self.sb_moved_at = now;
+        }
+        let awake = hot || now - self.sb_moved_at < SCROLLBAR_IDLE;
+        let shown = if style == "minimal" { ctx.animate_bool_with_time(r.id.with("sb-awake"), awake, 0.3) } else { 1.0 };
+        if style == "minimal" && awake && !hot {
+            ctx.request_repaint_after(Duration::from_secs_f64((SCROLLBAR_IDLE - (now - self.sb_moved_at)).max(0.0) + 0.02));
+        }
+        track_bg(&painter, style, track_r, hover_k);
         let track = track_r;
         let total_lines = doc.len_lines().max(1) as f32;
         // Position dans la bande proportionnelle aux lignes affichées (repliage compris).
@@ -3077,15 +3119,15 @@ impl EditorView {
 
         // Le pouce : son corps est peint avant les repères (erreurs, avertissements, recherche,
         // git), qui restent ainsi toujours visibles par-dessus ; ses bords viennent après.
-        let style = opts.scrollbar_style;
         let geom = (max_y > 0.0).then(|| {
             let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(40.0, track.height());
             let ty = track.top() + (track.height() - th) * (self.scroll.y / max_y);
             (th, Rect::from_min_size(pos2(track_r.left() + 1.0, ty), vec2(SCROLLBAR_W - 1.0, th)))
         });
         let level = if r.dragged() { 2u8 } else if hot { 1 } else { 0 };
+        let look = ThumbLook { style, k: if style == "frame" { [0.0f32, 0.5, 1.0][level as usize] } else { 0.5 * hover_k + 0.5 * drag_k }, hover: hover_k, drag: drag_k, shown, radius };
         if let Some((_, thumb)) = geom {
-            thumb_body(&painter, ui, style, thumb, track_r, level);
+            thumb_body(&painter, &look, look.shape(thumb));
             // Survol hors du pouce : son fantôme là où un clic l'amènera.
             if level == 1
                 && let Some(q) = r.hover_pos()
@@ -3094,14 +3136,7 @@ impl EditorView {
                 let th = thumb.height();
                 let y = (q.y - th / 2.0).clamp(track.top(), track.bottom() - th);
                 let ghost = Rect::from_min_size(pos2(thumb.left(), y), thumb.size());
-                painter.rect_filled(ghost, 0.0, Color32::from_white_alpha(8));
-                for yy in [ghost.top() + 0.5, ghost.bottom() - 0.5] {
-                    let mut x = ghost.left();
-                    while x < ghost.right() {
-                        painter.hline(x..=(x + 3.0).min(ghost.right()), yy, Stroke::new(1.0, Color32::from_white_alpha(70)));
-                        x += 6.0;
-                    }
-                }
+                thumb_ghost(&painter, &look, look.shape(ghost));
             }
         }
         // Repères : occurrences, diagnostics, curseurs.
@@ -3165,7 +3200,7 @@ impl EditorView {
             if r.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
-            thumb_edges(&painter, style, thumb, level);
+            thumb_edges(&painter, &look, look.shape(thumb));
 
             // Bulle : ligne et méthode à cet endroit (ou au centre de l'écran pendant le glisser).
             if let Some(q) = r.hover_pos().or(r.interact_pointer_pos()).filter(|_| hot) {
@@ -4212,64 +4247,167 @@ pub(crate) fn color_literals(text: &str) -> Vec<(usize, Color32)> {
     out
 }
 
-/// Le corps du pouce de la barre de défilement (sous les repères). `level` : 0 au repos,
-/// 1 survolé, 2 saisi. Styles : « spotlight », « frame », « glass », « neon ».
-fn thumb_body(p: &egui::Painter, ui: &Ui, style: &str, t: Rect, track: Rect, level: u8) {
-    let k = [0.0f32, 0.5, 1.0][level as usize];
+/// Blanc cassé des looks clairs (« frame-white »).
+const SNOW: Color32 = theme::rgb(0xe8eaf2);
+
+/// Comment peindre le pouce de la barre verticale à cette image.
+struct ThumbLook {
+    /// Un nom de `SCROLLBAR_STYLES`.
+    style: &'static str,
+    /// 0 au repos, 0,5 survolé, 1 saisi : par paliers pour « frame » (inchangé), animé sinon.
+    k: f32,
+    /// Survol (glisser compris) et saisie, animés de 0 à 1.
+    hover: f32,
+    drag: f32,
+    /// Opacité d'ensemble : le minimal s'efface quand on ne défile plus.
+    shown: f32,
+    /// Rayon réglé (`scrollbar_radius`).
+    radius: f32,
+}
+
+impl ThumbLook {
+    /// La forme peinte du pouce, à partir de sa place dans la bande (`t`, qui reste la zone
+    /// que l'on saisit).
+    fn shape(&self, t: Rect) -> Rect {
+        let lerp = |a: f32, b: f32, x: f32| a + (b - a) * x;
+        // Une colonne centrée, de cette largeur, un peu en retrait en haut et en bas.
+        let column = |w: f32, inset: f32| Rect::from_center_size(t.center(), vec2(w, (t.height() - 2.0 * inset).max(w)));
+        match self.style {
+            "glass" => t.shrink2(vec2(3.0, 2.0)),
+            "pill" => column(lerp(4.0, 9.0, self.hover), 3.0),
+            "line" => column(lerp(2.0, t.width() - 4.0, self.hover), 2.0),
+            "minimal" => column(lerp(6.0, 10.0, self.hover), 3.0),
+            _ => t,
+        }
+    }
+
+    /// Le rayon des coins pour cette forme : celui du réglage, borné à la moitié de sa plus
+    /// petite dimension ; la pilule est toujours entièrement arrondie.
+    fn corner(&self, t: Rect) -> f32 {
+        let half = t.width().min(t.height()) / 2.0;
+        if self.style == "pill" { half } else { self.radius.clamp(0.0, half) }
+    }
+}
+
+/// Le fond de la bande. « frame », « frame-white », « glass » : la bande sombre bordée d'un
+/// filet ; « pill », « line » : invisible, elle n'apparaît qu'au survol ; « minimal » : jamais.
+fn track_bg(p: &egui::Painter, style: &str, track: Rect, hover: f32) {
     match style {
-        // Cadre : un fond à peine teinté, tout est dans le contour.
-        "frame" => {
-            p.rect_filled(t, 0.0, crate::widgets::alpha(theme::ACCENT, 0.10 + 0.08 * k));
-        }
-        // Verre : un fond clair plus haut que bas, et une ombre portée sur le code au survol.
-        "glass" => {
-            if level > 0 {
-                // Sur le code, à gauche de la bande : un calque au-dessus de l'éditeur.
-                let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("thumb-glow")));
-                fg.add(egui::Shadow { offset: [-2, 0], blur: 14, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(t, 0.0));
+        "pill" | "line" => {
+            p.rect_filled(track, 0.0, theme::mix(theme::EDITOR_BG, theme::FIELD, hover));
+            if hover > 0.0 {
+                p.vline(track.left() + 0.5, track.y_range(), Stroke::new(1.0, crate::widgets::alpha(theme::BORDER, hover)));
             }
-            let a = 0.16 + 0.10 * k;
-            let mut mesh = egui::Mesh::default();
-            let top = Color32::from_white_alpha((255.0 * a * 1.6) as u8);
-            let bot = Color32::from_white_alpha((255.0 * a * 0.7) as u8);
-            mesh.colored_vertex(t.left_top(), top);
-            mesh.colored_vertex(t.right_top(), top);
-            mesh.colored_vertex(t.right_bottom(), bot);
-            mesh.colored_vertex(t.left_bottom(), bot);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            p.add(mesh);
         }
-        // Néon : la bande s'assombrit, le pouce est une lame de lumière cyan.
-        "neon" => {
-            p.rect_filled(track, 0.0, Color32::from_black_alpha(60));
-            p.rect_filled(t, 0.0, crate::widgets::alpha(theme::NEON, 0.10 + 0.08 * k));
+        "minimal" => {
+            p.rect_filled(track, 0.0, theme::EDITOR_BG);
         }
-        // Projecteur (par défaut) : la zone affichée éclairée d'un fond d'accent opaque.
         _ => {
-            p.rect_filled(t, 0.0, theme::mix(theme::FIELD, theme::ACCENT, 0.22 + 0.14 * k));
+            p.rect_filled(track, 0.0, theme::FIELD);
+            p.vline(track.left() + 0.5, track.y_range(), Stroke::new(1.0, theme::BORDER));
         }
     }
 }
 
-/// Les bords du pouce (au-dessus des repères) : un contour fin sur les quatre côtés.
-fn thumb_edges(p: &egui::Painter, style: &str, t: Rect, level: u8) {
-    let k = [0.0f32, 0.5, 1.0][level as usize];
-    let line = |c: Color32| {
-        p.rect_stroke(t, 0.0, Stroke::new(1.0, c), StrokeKind::Inside);
-    };
-    match style {
-        "frame" => line(theme::mix(theme::ACCENT, Color32::WHITE, 0.25 * k)),
-        "glass" => line(Color32::from_white_alpha((90.0 + 90.0 * k) as u8)),
-        "neon" => {
-            // Halo : des contours de plus en plus larges et pâles, puis le trait vif.
-            for (e, a) in [(3.0f32, 0.07), (2.0, 0.13), (1.0, 0.24)] {
-                p.rect_stroke(t.expand(e - 1.0), 0.0, Stroke::new(1.0, crate::widgets::alpha(theme::NEON, a * (1.0 + k))), StrokeKind::Inside);
-            }
-            line(theme::mix(theme::NEON, Color32::WHITE, 0.3 * k));
+/// Le corps du pouce (sous les repères, qui restent visibles par-dessus).
+fn thumb_body(p: &egui::Painter, look: &ThumbLook, t: Rect) {
+    let (k, c) = (look.k, look.corner(t));
+    let alpha = crate::widgets::alpha;
+    match look.style {
+        // Cadre : un fond à peine teinté, tout est dans le contour.
+        "frame" => {
+            p.rect_filled(t, c, alpha(theme::ACCENT, 0.10 + 0.08 * k));
         }
-        _ => line(theme::mix(theme::ACCENT, Color32::WHITE, 0.15 + 0.3 * k)),
+        // Le même cadre en blanc cassé : un voile presque transparent.
+        "frame-white" => {
+            p.rect_filled(t, c, alpha(SNOW, 0.05 + 0.06 * k));
+        }
+        // Verre : un voile clair un rien plus dense en haut qu'en bas.
+        "glass" => {
+            let w = |a: f32| Color32::from_white_alpha((255.0 * a) as u8);
+            gradient_fill(p, t, c, w(0.11 + 0.07 * k), w(0.04 + 0.05 * k));
+        }
+        // Pilule : la couleur du texte, plus franche au survol et au glisser.
+        "pill" => {
+            p.rect_filled(t, c, alpha(theme::TEXT, 0.20 + 0.30 * k));
+        }
+        // Trait : l'accent plein quand il est fin ; devenu pouce, un fond léger sous son contour.
+        "line" => {
+            let a = 0.85 + (0.16 + 0.10 * look.drag - 0.85) * look.hover;
+            p.rect_filled(t, c, alpha(theme::ACCENT, a));
+        }
+        // Minimal : un pouce gris clair, rien d'autre ; il s'efface avec `shown`.
+        "minimal" => {
+            p.rect_filled(t, c, alpha(theme::TEXT, (0.16 + 0.22 * k) * look.shown));
+        }
+        _ => {}
     }
+}
+
+/// Les bords du pouce (au-dessus des repères) : un contour fin sur les quatre côtés.
+fn thumb_edges(p: &egui::Painter, look: &ThumbLook, t: Rect) {
+    let (k, c) = (look.k, look.corner(t));
+    let line = |col: Color32| {
+        p.rect_stroke(t, c, Stroke::new(1.0, col), StrokeKind::Inside);
+    };
+    match look.style {
+        "frame" => line(theme::mix(theme::ACCENT, Color32::WHITE, 0.25 * k)),
+        // Discret au repos, net au survol, franc pendant le glisser.
+        "frame-white" => line(crate::widgets::alpha(SNOW, 0.32 + 0.58 * k)),
+        // Liseré clair d'un pixel, et un reflet sous l'arête haute.
+        "glass" => {
+            line(Color32::from_white_alpha((42.0 + 60.0 * k) as u8));
+            let inset = c.max(2.0);
+            if t.width() > 2.0 * inset && t.height() > 4.0 {
+                p.hline((t.left() + inset)..=(t.right() - inset), t.top() + 1.5, Stroke::new(1.0, Color32::from_white_alpha((26.0 + 40.0 * k) as u8)));
+            }
+        }
+        // Le contour d'accent n'apparaît qu'en devenant pouce.
+        "line" if look.hover > 0.0 => line(crate::widgets::alpha(theme::mix(theme::ACCENT, Color32::WHITE, 0.25 * look.drag), 0.85 * look.hover)),
+        _ => {}
+    }
+}
+
+/// Le fantôme du pouce là où un clic l'amènera (survol hors du pouce).
+fn thumb_ghost(p: &egui::Painter, look: &ThumbLook, g: Rect) {
+    let c = look.corner(g);
+    match look.style {
+        // Les cadres à angles droits : fond voilé, arêtes haute et basse en pointillés.
+        "frame" | "frame-white" if c == 0.0 => {
+            p.rect_filled(g, 0.0, Color32::from_white_alpha(8));
+            for yy in [g.top() + 0.5, g.bottom() - 0.5] {
+                let mut x = g.left();
+                while x < g.right() {
+                    p.hline(x..=(x + 3.0).min(g.right()), yy, Stroke::new(1.0, Color32::from_white_alpha(70)));
+                    x += 6.0;
+                }
+            }
+        }
+        // Arrondis : le même voile, cerclé d'un trait pâle.
+        "frame" | "frame-white" | "glass" => {
+            p.rect_filled(g, c, Color32::from_white_alpha(8));
+            p.rect_stroke(g, c, Stroke::new(1.0, Color32::from_white_alpha(45)), StrokeKind::Inside);
+        }
+        _ => {
+            p.rect_filled(g, c, Color32::from_white_alpha(14));
+        }
+    }
+}
+
+/// Un rectangle arrondi rempli d'un dégradé vertical (de `top` à `bottom`) : la forme est
+/// découpée par egui (bords lissés compris), puis chaque sommet prend la couleur de sa hauteur.
+fn gradient_fill(p: &egui::Painter, t: Rect, radius: f32, top: Color32, bottom: Color32) {
+    let ctx = p.ctx();
+    let options = ctx.tessellation_options(|o| *o);
+    let mut tess = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
+    let mut mesh = egui::Mesh::default();
+    tess.tessellate_shape(Shape::rect_filled(t, radius, Color32::WHITE), &mut mesh);
+    for v in &mut mesh.vertices {
+        let f = ((v.pos.y - t.top()) / t.height().max(1.0)).clamp(0.0, 1.0);
+        let a = v.color.a() as f32 / 255.0;
+        v.color = theme::mix(top, bottom, f).gamma_multiply(a);
+    }
+    p.add(mesh);
 }
 
 /// Une occurrence du nom sous le curseur ; `origin` : celle où est le curseur.
@@ -4864,5 +5002,45 @@ mod gutter_tests {
         assert!(w(1000) > w(999));
         // Compacte : à peine plus de 5 caractères en plus des chiffres.
         assert!(w(1739) <= (4.0 + 5.5) * 7.8, "{}", w(1739));
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_or_unknown_style_falls_back_to_frame() {
+        for old in ["spotlight", "neon", "", "n'importe quoi"] {
+            assert_eq!(scrollbar_style(old), "frame", "{old}");
+        }
+        for s in SCROLLBAR_STYLES {
+            assert_eq!(scrollbar_style(s), s);
+        }
+        assert_eq!(scrollbar_style(" Frame-White "), "frame-white");
+        // Un ancien settings.json se lit sans erreur, et son style retombe sur « frame ».
+        let s: crate::settings::Settings = serde_json::from_str(r#"{ "scrollbar_style": "neon" }"#).unwrap();
+        assert_eq!(scrollbar_style(&s.scrollbar_style), "frame");
+        assert_eq!(s.scrollbar_radius, 0);
+    }
+
+    #[test]
+    fn the_radius_is_bounded() {
+        assert_eq!(scrollbar_radius(0), 0.0);
+        assert_eq!(scrollbar_radius(4), 4.0);
+        assert_eq!(scrollbar_radius(SCROLLBAR_RADIUS_MAX), 11.0);
+        assert_eq!(scrollbar_radius(500), SCROLLBAR_RADIUS_MAX as f32);
+        // Sur un pouce plus étroit que le rayon, les coins s'arrêtent à la moitié de sa largeur.
+        let look = |style, radius| ThumbLook { style, k: 0.0, hover: 0.0, drag: 0.0, shown: 1.0, radius };
+        let t = Rect::from_min_size(pos2(0.0, 0.0), vec2(22.0, 100.0));
+        assert_eq!(look("frame", 0.0).corner(t), 0.0);
+        assert_eq!(look("frame", 11.0).corner(t), 11.0);
+        let thin = look("minimal", 11.0);
+        assert_eq!(thin.corner(thin.shape(t)), 3.0);
+        // Le cadre garde sa forme ; la pilule, fine au repos, est toujours ronde.
+        assert_eq!(look("frame", 0.0).shape(t), t);
+        let pill = look("pill", 0.0);
+        assert_eq!(pill.shape(t).width(), 4.0);
+        assert_eq!(pill.corner(pill.shape(t)), 2.0);
     }
 }
