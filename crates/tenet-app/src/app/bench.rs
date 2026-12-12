@@ -86,6 +86,9 @@ pub(super) struct Harness {
     /// L'action en cours, pour étiqueter les images.
     action: String,
     pointer: Pos2,
+    /// Le temps (heure, processeur) d'un appel direct à l'application (ouvrir, commande),
+    /// compté dans l'image qui suit : dans la vraie application, il se fait dans une image.
+    carry: (f64, f64),
 }
 
 impl Harness {
@@ -98,7 +101,7 @@ impl Harness {
         let state = crate::settings::State::default();
         let early = Early::start(root, open, &state, &settings);
         let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
-        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0) };
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), carry: (0.0, 0.0) };
         h.settle(Duration::from_secs(20));
         h
     }
@@ -120,8 +123,9 @@ impl Harness {
         let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
         // La mise en triangles fait partie du coût d'une image (le dessin GPU, non).
         let _ = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
-        self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu);
+        let (carry_ms, carry_cpu) = std::mem::take(&mut self.carry);
+        let ms = t.elapsed().as_secs_f64() * 1000.0 + carry_ms;
+        self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu + carry_cpu);
         self.report.frames.push((self.action.clone(), ms));
         let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
         (ms, again)
@@ -198,13 +202,17 @@ impl Harness {
     /// Une commande, comme depuis la palette.
     pub fn cmd(&mut self, cmd: Cmd) {
         let ctx = self.ctx.clone();
+        let (t, cpu) = (Instant::now(), crate::prof::thread_cpu_ms());
         self.app.run(&ctx, cmd);
+        self.carry = (t.elapsed().as_secs_f64() * 1000.0, crate::prof::thread_cpu_ms() - cpu);
         self.frame(Vec::new());
     }
 
     pub fn open(&mut self, path: &Path) {
         let ctx = self.ctx.clone();
+        let (t, cpu) = (Instant::now(), crate::prof::thread_cpu_ms());
         self.app.open(&ctx, path, None);
+        self.carry = (t.elapsed().as_secs_f64() * 1000.0, crate::prof::thread_cpu_ms() - cpu);
         self.frame(Vec::new());
     }
 
