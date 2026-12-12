@@ -10773,7 +10773,9 @@ impl TabStyle {
             "ember" => Self::Ember,
             "segmented" => Self::Segmented,
             "minimal" => Self::Minimal,
-            _ => Self::Pill,
+            "pill" => Self::Pill,
+            // Défaut (et nom inconnu) : néon.
+            _ => Self::Neon,
         }
     }
 }
