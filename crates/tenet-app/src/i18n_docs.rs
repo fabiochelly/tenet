@@ -3,6 +3,16 @@
 
 pub const TABLE: &[(&str, &str, &str)] = &[
     (
+        "Multibuffer (résultats, problèmes, modifications réunis dans un onglet éditable) : lignes de contexte montrées de part et d'autre de chaque endroit.",
+        "Multibuffer (results, problems, changes gathered in one editable tab): lines of context shown on each side of every place.",
+        "Multibuffer (resultados, problemas, cambios reunidos en una pestaña editable): líneas de contexto mostradas a cada lado de cada lugar.",
+    ),
+    (
+        "Multibuffer : lignes ajoutées à un extrait par ses boutons ↑ et ↓.",
+        "Multibuffer: lines added to an excerpt by its ↑ and ↓ buttons.",
+        "Multibuffer: líneas añadidas a un extracto con sus botones ↑ y ↓.",
+    ),
+    (
         "Langue de l'interface : « auto » (celle du système), « fr », « en » ou « es ».",
         "Interface language: “auto” (the system's), “fr”, “en” or “es”.",
         "Idioma de la interfaz: «auto» (el del sistema), «fr», «en» o «es».",
