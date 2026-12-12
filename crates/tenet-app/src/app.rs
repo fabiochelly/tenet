@@ -33,6 +33,7 @@ mod quick;
 mod places;
 mod codegen;
 mod refactor;
+mod refactor_more;
 mod todo;
 mod aifix;
 mod aidoc;
@@ -3245,7 +3246,7 @@ impl App {
                     self.start_rename(pos);
                 }
             }
-            Cmd::ExtractVariable | Cmd::ExtractConstant | Cmd::ExtractMethod | Cmd::InlineVariable | Cmd::ChangeSignature | Cmd::MoveClass => self.refactor(ctx, cmd),
+            Cmd::ExtractVariable | Cmd::ExtractConstant | Cmd::ExtractMethod | Cmd::InlineVariable | Cmd::InlineMethod | Cmd::ChangeSignature | Cmd::MoveClass | Cmd::SafeDelete | Cmd::PullMembersUp | Cmd::PushMembersDown | Cmd::ExtractInterface => self.refactor(ctx, cmd),
             Cmd::Generate => self.start_generate(),
             Cmd::OptimizeImports => self.optimize_imports(),
             Cmd::SurroundWith => self.start_surround(),
@@ -7242,6 +7243,7 @@ impl App {
             }
             let sheet = !is_dir && crate::sheet::is_table(&path);
             if !is_dir {
+                let mut safe_delete = false;
                 let mut pick = None;
                 let mut hex_pick = false;
                 let mut deploy_op = None;
@@ -7258,11 +7260,18 @@ impl App {
                     git_op = self.git_menu(ui, &path, false);
                     deploy_op = self.deploy_menu(ui, &path, false);
                     ui.separator();
+                    if targets.len() == 1 && tenet_core::refactor::supported(Language::from_path(&path)) && widgets::Item::new(t("Suppression sûre…")).icon(Some(Icon::Trash)).show(ui).clicked() {
+                        safe_delete = true;
+                        ui.close();
+                    }
                     if delete_item(ui, targets.len()) {
                         delete = true;
                         ui.close();
                     }
                 });
+                if safe_delete {
+                    self.safe_delete_path(&ui.ctx().clone(), &path);
+                }
                 if let Some(op) = deploy_op {
                     self.deploy_request = Some((op, path.clone()));
                 }

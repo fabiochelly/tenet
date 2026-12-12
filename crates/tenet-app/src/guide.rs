@@ -96,7 +96,7 @@ fn prerequisite(cmd: Cmd) -> Option<&'static str> {
     use Cmd::*;
     Some(match cmd {
         ExtractVariable | ExtractConstant | ExtractMethod | SurroundWith | AiFixSelection | AiExplain => "Avant : dans l'éditeur, sélectionnez le code concerné.",
-        Rename | FindUsages | GotoDeclaration | GotoImplementation | GotoSuper | GotoTypeDeclaration | TypeHierarchy | CallHierarchy | InlineVariable | ChangeSignature | QuickDoc | ParameterInfo | ImportClass => {
+        Rename | FindUsages | GotoDeclaration | GotoImplementation | GotoSuper | GotoTypeDeclaration | TypeHierarchy | CallHierarchy | InlineVariable | InlineMethod | SafeDelete | ChangeSignature | QuickDoc | ParameterInfo | ImportClass => {
             "Avant : dans l'éditeur, placez le curseur sur le nom concerné."
         }
         Duplicate | DeleteLine | ToggleComment | MoveLineUp | MoveLineDown | JoinLines | ToggleCase | ToggleNameStyle | StringManipulation | NextOccurrence | AllOccurrences | CursorAbove | CursorBelow | ExpandSelection | ShrinkSelection | Fold | Unfold | Reformat => {
@@ -107,6 +107,7 @@ fn prerequisite(cmd: Cmd) -> Option<&'static str> {
         RunTestsFile => "Avant : ouvrez le fichier de tests.",
         HttpRun => "Avant : ouvrez un fichier .http et placez le curseur dans la requête.",
         MoveClass => "Avant : placez le curseur dans la classe à déplacer.",
+        PullMembersUp | PushMembersDown | ExtractInterface => "Avant : placez le curseur dans la classe (PHP).",
         _ => return None,
     })
 }

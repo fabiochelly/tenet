@@ -52,6 +52,7 @@ mod i18n_docs;
 mod i18n_debug;
 mod i18n_git;
 mod i18n_multi;
+mod i18n_refactor;
 mod i18n_remote;
 mod i18n_goto;
 mod icons;

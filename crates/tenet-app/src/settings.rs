@@ -88,6 +88,9 @@ pub struct Settings {
     pub inspection_levels: BTreeMap<String, String>,
     /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
     pub usage_counts: bool,
+    /// Aperçu des changements, fichier par fichier, avant d'appliquer une suppression sûre,
+    /// une intégration de méthode, un déplacement de membres ou une extraction d'interface.
+    pub refactor_preview: bool,
     /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
     /// en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.
     pub breadcrumbs: bool,
@@ -235,6 +238,7 @@ impl Default for Settings {
             diagnostics_level_by_source: BTreeMap::new(),
             inspection_levels: BTreeMap::new(),
             usage_counts: true,
+            refactor_preview: true,
             breadcrumbs: false,
             tab_style: "neon".into(),
             usage_style: "brackets-gold".into(),
