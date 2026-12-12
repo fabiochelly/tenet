@@ -33,7 +33,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("Nouveau dossier", "New folder", "Nueva carpeta"),
     ("Nouveau dossier…", "New folder…", "Nueva carpeta…"),
     ("Nouveau fichier…", "New file…", "Nuevo archivo…"),
-    ("Parcourir", "Browse", "Explorar"),
     ("Rafraîchir", "Refresh", "Actualizar"),
     ("Renommé : {}", "Renamed: {}", "Renombrado: {}"),
     ("Renommer {}", "Rename {}", "Renombrar {}"),
