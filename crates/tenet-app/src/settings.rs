@@ -44,6 +44,12 @@ pub struct Settings {
     pub hover_docs: bool,
     /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre.
     pub surround_selection: bool,
+    /// Emmet : Tab déploie l'abréviation avant le curseur (`ul>li*3`, `div.a#b`, `m10`, `df`)
+    /// en HTML, en JSX et en CSS ; la liste de complétion la montre déployée.
+    pub emmet: bool,
+    /// Où Emmet s'applique : « html », « php » (hors de `<?php ?>`), « twig », « blade »,
+    /// « vue », « jsx », « tsx », « js », « css », « scss », « sass », « less ».
+    pub emmet_languages: Vec<String>,
     /// Durées de frappe et d'image dans la barre d'état (diagnostic).
     pub show_frame_time: bool,
     /// Noms des paramètres devant les valeurs littérales des appels.
@@ -203,6 +209,8 @@ impl Default for Settings {
             parameter_hints: true,
             hover_docs: true,
             surround_selection: true,
+            emmet: true,
+            emmet_languages: crate::emmet::DEFAULT_LANGUAGES.iter().map(|s| s.to_string()).collect(),
             show_frame_time: false,
             inlay_hints: true,
             highlight_usages: true,

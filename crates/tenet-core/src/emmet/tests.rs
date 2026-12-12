@@ -232,4 +232,5 @@ fn context() {
     assert_eq!(syntax_at(Host::Css, "/* { */\n"), None);
     assert_eq!(syntax_at(Host::Jsx, "return (\n  <div>"), Some(Syntax::Jsx));
     assert_eq!(syntax_at(Host::Jsx, "// note "), None);
+    assert_eq!(syntax_at(Host::Jsx, "const s = \"a "), None);
 }

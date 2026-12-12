@@ -40,6 +40,7 @@ mod keymapbar;
 mod settingskeys;
 mod settingsform;
 mod inspectlevel;
+mod gotoany;
 #[cfg(test)]
 mod bench;
 
@@ -798,6 +799,8 @@ enum Overlay {
     Palette {
         query: String,
         selected: usize,
+        /// « Aller à » (`fichier@symbole`, `:120`, `#mot`) : fichiers, aperçu, retour.
+        goto: Box<gotoany::State>,
     },
     /// Ctrl-Maj-O : projets récents et dépôts git de ~/Work.
     Projects {
@@ -1963,6 +1966,7 @@ impl App {
         }
         theme::set_palette(&self.settings.syntax_theme);
         crate::textai::configure(&self.settings);
+        crate::emmet::configure(&self.settings);
         crate::dbhost::install(&self.settings);
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
         if font_changed {
@@ -2005,6 +2009,7 @@ impl App {
                 }
                 theme::set_palette(&self.settings.syntax_theme);
                 crate::textai::configure(&self.settings);
+                crate::emmet::configure(&self.settings);
                 crate::dbhost::install(&self.settings);
                 if size_changed {
         theme::apply_style(ctx, self.settings.ui_font_size, self.settings.code_font_size);
@@ -2944,6 +2949,9 @@ impl App {
             Cmd::FoldAll => doc.fold_all(),
             Cmd::UnfoldAll => doc.unfold_all(),
             Cmd::Complete => t.view.update_completion(&t.doc, true),
+            Cmd::EmmetExpand => {
+                t.view.expand_emmet_at_cursor(doc);
+            }
             _ => return false,
         }
         t.view.reveal();
@@ -3357,13 +3365,18 @@ impl App {
             Cmd::ToggleDebug => self.debugger.panel = !self.debugger.panel,
             Cmd::DebugCheck => self.open_debug_check(ctx, None),
             Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
+            Cmd::ToggleEmmet => {
+                self.settings.emmet = !self.settings.emmet;
+                crate::emmet::configure(&self.settings);
+                self.message = Some((if self.settings.emmet { t("Emmet activé") } else { t("Emmet désactivé") }.into(), false));
+            }
             Cmd::ZoomIn => self.zoom(ctx, 1.0),
             Cmd::ZoomOut => self.zoom(ctx, -1.0),
             Cmd::ZoomReset => {
                 let d = self.base_code_size - self.settings.code_font_size;
                 self.zoom(ctx, d);
             }
-            Cmd::Palette => self.overlay = Overlay::Palette { query: String::new(), selected: 0 },
+            Cmd::Palette => self.overlay = Overlay::Palette { query: String::new(), selected: 0, goto: Box::default() },
             Cmd::GotoFile => {
                 let job = search::list_files(ctx, &self.root, &self.settings, &self.excluded);
                 self.overlay = Overlay::Files { query: String::new(), job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: false };
@@ -4351,14 +4364,14 @@ impl App {
         for r in requests {
             match r {
                 crate::guide::Request::Run(cmd) => self.run(ctx, cmd),
-                crate::guide::Request::Palette(text) => self.overlay = Overlay::Palette { query: text, selected: 0 },
+                crate::guide::Request::Palette(text) => self.overlay = Overlay::Palette { query: text, selected: 0, goto: Box::default() },
             }
         }
     }
 
     /// Les commandes à cocher dans la barre des menus de macOS.
     #[cfg(target_os = "macos")]
-    const CHECKABLE: [Cmd; 7] = [Cmd::ToggleTree, Cmd::ToggleProblems, Cmd::ToggleTests, Cmd::ToggleDebug, Cmd::ToggleSeparators, Cmd::SoftWrap, Cmd::ColumnMode];
+    const CHECKABLE: [Cmd; 8] = [Cmd::ToggleTree, Cmd::ToggleProblems, Cmd::ToggleTests, Cmd::ToggleDebug, Cmd::ToggleSeparators, Cmd::ToggleEmmet, Cmd::SoftWrap, Cmd::ColumnMode];
 
     /// L'état d'une commande à cocher dans les menus ; None pour les autres, et pour celles de
     /// l'éditeur sans onglet d'éditeur actif.
@@ -4369,6 +4382,7 @@ impl App {
             Cmd::ToggleTests => Some(self.tests.panel),
             Cmd::ToggleDebug => Some(self.debugger.panel),
             Cmd::ToggleSeparators => Some(self.settings.method_separators),
+            Cmd::ToggleEmmet => Some(self.settings.emmet),
             Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => Some(if cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
                 _ => None,
@@ -8278,11 +8292,34 @@ impl App {
         }
         let own_escape = matches!(&self.overlay, Overlay::FindFiles(f) if f.help_open());
         if !own_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.overlay = Overlay::None;
+            // La palette a montré une destination : retour où l'on était.
+            if let Overlay::Palette { mut goto, .. } = std::mem::replace(&mut self.overlay, Overlay::None)
+                && goto.moved()
+            {
+                self.goto_restore(ctx, &mut goto);
+                return;
+            }
             if let Some(t) = self.editor() {
                 t.view.focus();
             }
             return;
+        }
+        // La palette en « aller à » : ses propres lignes, l'aperçu dans l'éditeur.
+        if let Overlay::Palette { query, goto, .. } = &mut self.overlay {
+            match gotoany::parse(query) {
+                gotoany::Parsed::Goto { file, target } => {
+                    self.goto_palette(ctx, file, target);
+                    return;
+                }
+                gotoany::Parsed::Palette(_) if goto.moved() => {
+                    let mut st = std::mem::take(goto);
+                    self.goto_restore(ctx, &mut st);
+                    if let Overlay::Palette { goto, .. } = &mut self.overlay {
+                        *goto = st;
+                    }
+                }
+                gotoany::Parsed::Palette(_) => {}
+            }
         }
         let mut action: Option<Action> = None;
         let index = self.indexer.current();
@@ -8942,8 +8979,13 @@ impl App {
                     action = Some(Action::Guide(guides[order[i]].clone()));
                 }
             }
-            Overlay::Palette { query, selected } => {
-                let q = query.trim().to_string();
+            Overlay::Palette { query, selected, .. } => {
+                // `>` en tête : les commandes seulement (comme Sublime et VS Code).
+                let only_commands = query.trim_start().starts_with('>');
+                let q = match gotoany::parse(query) {
+                    gotoany::Parsed::Palette(q) => q,
+                    gotoany::Parsed::Goto { .. } => query.trim().to_string(),
+                };
                 // Commandes, puis onglets ouverts et projets récents.
                 let mut all: Vec<(PickRow, Action)> = commands::ENTRIES
                     .iter()
@@ -8954,7 +8996,7 @@ impl App {
                     })
                     .collect();
                 let n_cmds = all.len();
-                for (i, t) in self.tabs.iter().enumerate() {
+                for (i, t) in self.tabs.iter().enumerate().filter(|_| !only_commands) {
                     let title = t.title();
                     let icon = match t {
                         Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
@@ -8968,7 +9010,7 @@ impl App {
                     };
                     all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
                 }
-                for p in &self.state.recent_projects {
+                for p in self.state.recent_projects.iter().filter(|_| !only_commands) {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let detail = p.parent().map(short_home).unwrap_or_default();
                     all.push((PickRow { main: name, detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), tint: Some(findui::REPLACE_TINT), ..Default::default() }, Action::Project(p.clone(), false)));
@@ -8993,7 +9035,7 @@ impl App {
                 let order: Vec<usize> = scored.into_iter().map(|(_, i)| i).collect();
                 let mut slots: Vec<Option<(PickRow, Action)>> = all.into_iter().map(Some).collect();
                 let (rows, actions): (Vec<PickRow>, Vec<Action>) = order.iter().filter_map(|&i| slots[i].take()).unzip();
-                if let Some((i, _)) = Self::picker(ctx, "", t("Une commande, un onglet, un projet…"), query, &rows, selected, "", 680.0) {
+                if let Some((i, _)) = Self::picker(ctx, "", t("Une commande, un onglet, un projet…"), query, &rows, selected, gotoany::help(), 680.0) {
                     action = actions.into_iter().nth(i);
                 }
             }

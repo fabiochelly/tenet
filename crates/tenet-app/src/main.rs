@@ -2,6 +2,7 @@
 // Windows : une application graphique, sans fenêtre de console (sauf en debug).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod emmet;
 mod emoji;
 mod gemini;
 mod claude;
@@ -45,6 +46,7 @@ mod i18n_code;
 mod i18n_docs;
 mod i18n_debug;
 mod i18n_remote;
+mod i18n_goto;
 mod icons;
 mod keymap;
 mod lint;
@@ -209,6 +211,7 @@ fn main() -> eframe::Result {
             fonts::install(&cc.egui_ctx, settings.code_font.as_deref(), settings.ui_font.as_deref());
             theme::set_palette(&settings.syntax_theme);
             textai::configure(&settings);
+            emmet::configure(&settings);
             // Essais : TENET_SYNTAX=<palette> l'emporte au lancement.
             if let Ok(p) = std::env::var("TENET_SYNTAX") {
                 theme::set_palette(&p);

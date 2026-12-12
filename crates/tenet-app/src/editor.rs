@@ -272,6 +272,8 @@ pub struct CompItem {
     pub template: Option<Box<tenet_core::templates::Template>>,
     /// Postfixe (rang dans `templates::postfixes`) et début de l'expression (caractère).
     pub postfix: Option<(usize, usize)>,
+    /// Abréviation Emmet (le modèle est dans `template`) : son début (caractère).
+    pub emmet: Option<usize>,
     /// Sorte (fonction intégrée, méthode, classe…) et origine (ce fichier, un autre, le
     /// langage), pour le badge et le pied de la liste.
     pub kind: crate::comppop::Kind,
@@ -3483,6 +3485,11 @@ impl EditorView {
     /// Complétion à partir des mots du fichier et des symboles du projet. `forced` : Ctrl-Espace,
     /// même avec un préfixe court.
     pub fn update_completion(&mut self, doc: &Document, forced: bool) {
+        self.update_completion_words(doc, forced);
+        self.add_emmet_item(doc);
+    }
+
+    fn update_completion_words(&mut self, doc: &Document, forced: bool) {
         let head = doc.primary().head;
         let line_start = doc.line_start(doc.line_of(head));
         let mut start = head;
@@ -3649,7 +3656,12 @@ impl EditorView {
     /// Remplace la liste. La fenêtre garde sa largeur, son côté, l'élément choisi (après une
     /// réponse tardive, ou s'il a été choisi aux flèches) et sa documentation : recharger la
     /// liste ne la fait ni clignoter ni sauter. Vide : la fenêtre se ferme.
-    fn set_completion(&mut self, items: Vec<CompItem>, prefix_chars: usize, receiver: String, late: bool) {
+    fn set_completion(&mut self, mut items: Vec<CompItem>, prefix_chars: usize, receiver: String, late: bool) {
+        // L'abréviation Emmet reste en tête quand les réponses arrivent.
+        if let Some(i) = items.iter().position(|i| i.emmet.is_some()).filter(|&i| i > 0) {
+            let e = items.remove(i);
+            items.insert(0, e);
+        }
         if items.is_empty() {
             self.completion = None;
             return;
@@ -3881,6 +3893,11 @@ impl EditorView {
         match key {
             Key::ArrowDown if modifiers.is_none() => c.selected = (c.selected + 1) % c.items.len(),
             Key::ArrowUp if modifiers.is_none() => c.selected = (c.selected + c.items.len() - 1) % c.items.len(),
+            // Une abréviation Emmet se déploie avec Tab : Entrée reste un retour à la ligne.
+            Key::Enter if c.items[c.selected].emmet.is_some() => {
+                self.completion = None;
+                return false;
+            }
             Key::Enter | Key::Tab if modifiers.is_none() => {
                 let item = c.items[c.selected].clone();
                 let n = c.prefix_chars;
@@ -3899,7 +3916,11 @@ impl EditorView {
         crate::smart::used(&item.label);
         let head = doc.primary().head;
         // Modèle ou postfixe : un seul curseur.
-        let expansion = if let Some((i, from)) = item.postfix {
+        let expansion = if let (Some(from), Some(t)) = (item.emmet, &item.template) {
+            let indent = Self::indent_of(doc, head);
+            let unit = tenet_core::generate::indent_unit(&doc.rope.to_string());
+            Some((from.min(head), tenet_core::templates::expand_template(t, &indent, &unit, None)))
+        } else if let Some((i, from)) = item.postfix {
             let p = &tenet_core::templates::postfixes(doc.language)[i];
             let expr: String = doc.rope.slice(from..head.saturating_sub(n + 1).max(from)).to_string();
             let indent = Self::indent_of(doc, from);
@@ -4021,6 +4042,52 @@ impl EditorView {
         true
     }
 
+    /// Tab après une abréviation Emmet (`ul>li*3`, `m10`) : elle se déploie.
+    pub fn expand_emmet_at_cursor(&mut self, doc: &mut Document) -> bool {
+        let Some((start, t)) = crate::emmet::at_cursor(doc) else { return false };
+        let head = doc.primary().head;
+        let indent = Self::indent_of(doc, head);
+        let unit = tenet_core::generate::indent_unit(&doc.rope.to_string());
+        let exp = tenet_core::templates::expand_template(&t, &indent, &unit, None);
+        self.completion = None;
+        self.insert_expansion(doc, start..head, exp);
+        true
+    }
+
+    /// L'abréviation Emmet au curseur, en tête de la liste de complétion : son résultat en
+    /// aperçu (première ligne à droite, le tout dans la bulle de documentation).
+    fn add_emmet_item(&mut self, doc: &Document) {
+        let Some((start, t)) = crate::emmet::at_cursor(doc) else { return };
+        let head = doc.primary().head;
+        // Un mot d'une lettre (`p`, `a`) ne vaut pas une liste ; Tab le déploie quand même.
+        if head - start < 2 {
+            return;
+        }
+        let preview = tenet_core::emmet::preview(&t, "  ");
+        let first = preview.lines().next().unwrap_or("").to_string();
+        let item = CompItem {
+            label: t.abbr.clone(),
+            insert: t.abbr.clone(),
+            detail: format!("Emmet → {first}"),
+            doc: preview,
+            highlight: Some(Highlight::Tag),
+            depth: 0,
+            kind: crate::comppop::Kind::Snippet,
+            emmet: Some(start),
+            template: Some(Box::new(t)),
+            ..Default::default()
+        };
+        match &mut self.completion {
+            Some(c) => {
+                c.items.retain(|i| i.emmet.is_none());
+                c.items.insert(0, item);
+                c.selected = 0;
+                c.doc = None;
+            }
+            None => self.set_completion(vec![item], head - start, String::new(), false),
+        }
+    }
+
     /// Tab après l'abréviation d'un modèle : il se déploie.
     fn expand_template_at_cursor(&mut self, doc: &mut Document) -> bool {
         if doc.sels.len() != 1 || !doc.primary().is_empty() {
@@ -4136,6 +4203,9 @@ impl EditorView {
             Cmd::FoldAll => doc.fold_all(),
             Cmd::UnfoldAll => doc.unfold_all(),
             Cmd::Complete => self.update_completion(doc, true),
+            Cmd::EmmetExpand => {
+                self.expand_emmet_at_cursor(doc);
+            }
             Cmd::HttpRun if doc.language == tenet_core::Language::Http => self.http_run = Some(doc.line_of(doc.primary().head)),
             _ => return false,
         }
@@ -4177,6 +4247,7 @@ impl EditorView {
             Key::Backspace => doc.backspace(ctrl),
             Key::Delete => doc.delete(ctrl),
             Key::Tab if !shift && self.expand_template_at_cursor(doc) => {}
+            Key::Tab if !shift && self.expand_emmet_at_cursor(doc) => {}
             Key::Tab => doc.indent(shift),
             Key::Escape => {
                 if doc.sels.len() > 1 {

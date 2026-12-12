@@ -1138,6 +1138,10 @@ pub fn syntax_at(host: Host, before: &str) -> Option<Syntax> {
             if open_after(before, "/*", "*/").is_some() || line.contains("//") {
                 return None;
             }
+            // Une chaîne ouverte sur la ligne (la coloration ne la voit pas toujours avant sa fin).
+            if ['"', '\'', '`'].iter().any(|q| line.matches(*q).count() % 2 == 1) {
+                return None;
+            }
             if inside_tag(before) {
                 return None;
             }

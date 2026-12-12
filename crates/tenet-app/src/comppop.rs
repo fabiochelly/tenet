@@ -691,7 +691,8 @@ fn doc_panel(ctx: &egui::Context, layer: LayerId, d: &Doc, s: &Shown, m: &Metric
     let inner = pw - 28.0;
     let (kc, _) = colors(it);
     let mono = FontId::monospace(m.font.size * 0.92);
-    let body = FontId::proportional(12.5);
+    // Le résultat d'une abréviation Emmet : du code, en chasse fixe.
+    let body = if it.emmet.is_some() { mono.clone() } else { FontId::proportional(12.5) };
     let mut parts: Vec<(std::sync::Arc<egui::Galley>, f32)> = Vec::new();
     // En-tête : la sorte, dans une pastille de sa couleur.
     let chip = p.layout_no_wrap(it.kind.name().to_uppercase(), widgets::semibold(10.0), lang_colors(it).map_or(kc, |c| c.1));
