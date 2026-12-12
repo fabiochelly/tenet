@@ -6602,7 +6602,7 @@ dependencies = [
 
 [[package]]
 name = "tenet-app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aho-corasick",
  "alacritty_terminal",
@@ -6655,7 +6655,7 @@ dependencies = [
 
 [[package]]
 name = "tenet-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bincode",
  "ignore",
@@ -6694,7 +6694,7 @@ dependencies = [
 
 [[package]]
 name = "tenet-db"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -6719,7 +6719,7 @@ dependencies = [
 
 [[package]]
 name = "tenet-dbui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "eframe",
  "egui",
@@ -6735,7 +6735,7 @@ dependencies = [
 
 [[package]]
 name = "tenet-grid-engine"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aho-corasick",
  "arrow-array",
@@ -6779,7 +6779,7 @@ dependencies = [
 
 [[package]]
 name = "tenet-mago"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "mago-analyzer",
  "mago-database",
@@ -6793,7 +6793,7 @@ dependencies = [
 
 [[package]]
 name = "tenet-sql"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "sqlparser",
 ]
