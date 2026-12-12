@@ -1,6 +1,8 @@
 //! Ce que l'éditeur montre des diagnostics de tous les analyseurs, à la manière des profils
 //! d'inspection d'IntelliJ :
-//! - la gravité est revue par code, réglable par code et par projet ;
+//! - la gravité est revue par code : les avertissements qui, sur du PHP dynamique (statiques,
+//!   globales, `$_SESSION`, tableaux sans forme), tombent presque toujours à côté deviennent
+//!   « faibles » (un pointillé gris), réglable par code et par projet ;
 //! - le niveau d'affichage (réglage `diagnostics_level`) cache ce qui ne compte pas.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,11 +41,115 @@ impl Level {
     }
 }
 
+/// Codes ramenés à « faible » par défaut : sur du code PHP ancien et dynamique (statiques
+/// initialisées par une autre méthode, globales, `$_SESSION`, tableaux sans forme connue), ils
+/// signalent un doute plutôt qu'un bug. Mesuré sur un vrai projet (voir diagaudit.rs) : ce sont
+/// les plus nombreux, et presque tous à côté.
+pub const WEAK_BY_DEFAULT: &[&str] = &[
+    // Mago : « peut-être » null, false ou absent.
+    "possibly-false-argument",
+    "possibly-null-argument",
+    "possibly-null-array-access",
+    "possibly-false-array-access",
+    "possibly-undefined-string-array-index",
+    "possibly-undefined-int-array-index",
+    "possible-method-access-on-null",
+    "possibly-null-property-access",
+    "possibly-undefined-variable",
+    // Conséquence d'un type d'exception inconnu (signalé à part).
+    "no-valid-catch-type-found",
+    // oxlint : fonctions globales appelées depuis le HTML, paramètres de rappel, style.
+    "eslint(no-unused-vars)",
+    "eslint(no-unused-expressions)",
+    "eslint(no-useless-escape)",
+];
+
+/// Codes de Mago dont le constat ne vaut que si le type est sûr : sur une union (`bool|dbx`,
+/// `Redis|bool|null`), c'est un « peut-être », faible comme les autres.
+const WEAK_ON_UNION: &[&str] = &[
+    "invalid-return-statement",
+    "invalid-argument",
+    "invalid-method-access",
+    "invalid-property-access",
+    "invalid-unset",
+    "invalid-destructuring-source",
+    "invalid-property-assignment-value",
+    "invalid-array-access",
+    "invalid-iterator",
+];
+
+/// Un type entre accents graves qui est une union (`a|b`).
+fn names_union(line: &str) -> bool {
+    line.split('`').skip(1).step_by(2).any(|t| t.contains('|'))
+}
+
+/// La gravité par défaut d'un avertissement (`code` en minuscules) : faible pour les codes
+/// bruyants, les unions, et ce qui découle d'un type `never` (déjà une erreur ailleurs).
+fn default_weak(code: &str, first_line: &str) -> bool {
+    WEAK_BY_DEFAULT.contains(&code) || (WEAK_ON_UNION.contains(&code) && names_union(first_line)) || first_line.contains("`never`")
+}
+
+/// Les paquets de composer.lock absents de vendor/ (dépendances installées ailleurs, dans un
+/// conteneur) : les préfixes d'espaces de noms de leurs classes, en minuscules, et les noms
+/// de fichiers de leurs `classmap` (TCPDF…).
+fn missing_vendor(root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(root.join("composer.lock")) else { return Vec::new() };
+    let Ok(lock) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    let mut out = Vec::new();
+    for p in lock.get("packages").and_then(|v| v.as_array()).into_iter().flatten() {
+        let Some(name) = p.get("name").and_then(|v| v.as_str()) else { continue };
+        if root.join("vendor").join(name).is_dir() {
+            continue;
+        }
+        let auto = p.get("autoload");
+        for kind in ["psr-4", "psr-0"] {
+            for prefix in auto.and_then(|a| a.get(kind)).and_then(|v| v.as_object()).into_iter().flat_map(|o| o.keys()) {
+                let prefix = prefix.trim_start_matches('\\').to_lowercase();
+                if prefix.len() > 2 {
+                    out.push(prefix);
+                }
+            }
+        }
+        for f in auto.and_then(|a| a.get("classmap")).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(stem) = f.strip_suffix(".php").filter(|s| !s.contains('/')) {
+                out.push(stem.to_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Codes de Mago qui disent qu'un nom est inconnu, ou qui en découlent.
+const UNKNOWN_NAME: &[&str] = &[
+    "non-existent-class",
+    "non-existent-class-like",
+    "non-existent-method",
+    "non-existent-property",
+    "non-existent-class-constant",
+    "non-existent-catch-type",
+    "invalid-throw",
+    // intelephense : type, méthode, propriété inconnus ; type attendu (Throwable…).
+    "p1009",
+    "p1013",
+    "p1014",
+    "p1006",
+];
+
+/// Codes d'une fonction inconnue (tenet, Mago, PHPStan, intelephense), en minuscules.
+const UNKNOWN_FUNCTION: &[&str] = &["unknown-function", "non-existent-function", "function.notfound", "p1010"];
+
+/// Les noms cités dans un message : entre accents graves ou apostrophes droites.
+fn quoted(line: &str) -> impl Iterator<Item = &str> {
+    line.split(['`', '\'']).skip(1).step_by(2)
+}
+
 /// Les règles d'affichage en vigueur : niveau, et gravité choisie par code (None : caché).
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
     pub level: Option<Level>,
     pub overrides: HashMap<String, Option<Severity>>,
+    /// Classes des paquets de composer.lock absents de vendor/ (voir `missing_vendor`).
+    pub missing_vendor: Vec<String>,
 }
 
 /// Une gravité écrite dans les réglages (« error », « warning », « weak », « info », « off »).
@@ -75,7 +181,7 @@ pub fn project_file(root: &Path) -> std::path::PathBuf {
 impl Rules {
     /// Les réglages, puis le fichier du projet par-dessus.
     pub fn new(settings: &crate::settings::Settings, root: Option<&Path>) -> Self {
-        let mut r = Rules { level: Some(Level::parse(&settings.diagnostics_level)), overrides: HashMap::new() };
+        let mut r = Rules { level: Some(Level::parse(&settings.diagnostics_level)), overrides: HashMap::new(), missing_vendor: root.map(missing_vendor).unwrap_or_default() };
         r.add(&settings.inspection_levels, &[]);
         if let Some(text) = root.and_then(|root| std::fs::read_to_string(project_file(root)).ok())
             && let Ok(p) = serde_json::from_str::<ProjectFile>(&text)
@@ -99,12 +205,21 @@ impl Rules {
         }
     }
 
+    /// Le message cite-t-il une classe d'un paquet absent de vendor/ ?
+    fn from_missing_vendor(&self, first_line: &str) -> bool {
+        !self.missing_vendor.is_empty()
+            && quoted(first_line).any(|t| {
+                let t = t.trim_start_matches('\\').to_lowercase();
+                self.missing_vendor.iter().any(|p| if p.ends_with('\\') { t.starts_with(p.as_str()) } else { t == *p })
+            })
+    }
+
     pub fn level(&self) -> Level {
         self.level.unwrap_or(Level::Important)
     }
 
-    /// Les diagnostics d'un analyseur, gravité revue selon le choix de l'utilisateur. La
-    /// syntaxe garde toujours sa gravité.
+    /// Les diagnostics d'un analyseur, gravité revue : choix de l'utilisateur, sinon les codes
+    /// faibles par défaut. La syntaxe garde toujours sa gravité.
     pub fn classify(&self, list: Vec<Diagnostic>) -> Vec<Diagnostic> {
         list.into_iter()
             .filter_map(|mut d| {
@@ -115,7 +230,24 @@ impl Rules {
                 match code.as_deref().and_then(|c| self.overrides.get(c)) {
                     Some(None) => return None,
                     Some(Some(s)) => d.severity = *s,
-                    None => {}
+                    None => {
+                        let first = d.message.lines().next().unwrap_or("").to_string();
+                        let first = first.as_str();
+                        let code = code.as_deref().unwrap_or("");
+                        if d.severity == Severity::Warning && default_weak(code, first) {
+                            d.severity = Severity::Weak;
+                        }
+                        // Une fonction de PHP (extension que le serveur de langage ignore : gmp…).
+                        if d.severity >= Severity::Warning && UNKNOWN_FUNCTION.contains(&code) && quoted(first).any(|t| tenet_core::phpcheck::is_native_function(t.trim_end_matches("()"))) {
+                            d.severity = Severity::Weak;
+                            d.message.push_str(&format!("\n→ {}", crate::i18n::t("fonction de PHP (extension) : connue de tenet et de Mago")));
+                        }
+                        // Une classe d'un paquet non installé ici : pas une faute du code.
+                        if d.severity >= Severity::Warning && UNKNOWN_NAME.contains(&code) && self.from_missing_vendor(first) {
+                            d.severity = Severity::Weak;
+                            d.message.push_str(&format!("\n→ {}", crate::i18n::t("paquet de composer.lock absent de vendor/ (composer install)")));
+                        }
+                    }
                 }
                 Some(d)
             })
@@ -178,6 +310,61 @@ mod tests {
         assert_eq!(r.level(), Level::Errors);
         let out = r.classify(vec![d(2, Severity::Warning, "y", "Mago"), d(3, Severity::Warning, "z", "Mago")]);
         assert_eq!(out.iter().map(|x| (x.line, x.severity)).collect::<Vec<_>>(), vec![(2, Severity::Error)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn msg(line: usize, sev: Severity, text: &str, source: &'static str) -> Diagnostic {
+        Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: text.into(), source }
+    }
+
+    /// Les reclassements mesurés sur un vrai projet : « peut-être » et unions en faible, le
+    /// type sûr reste un avertissement, les erreurs sûres restent des erreurs.
+    #[test]
+    fn noisy_codes_become_weak() {
+        let r = Rules::default();
+        let sev = |m: Diagnostic| r.classify(vec![m]).pop().map(|x| x.severity);
+        assert_eq!(sev(d(1, Severity::Warning, "possibly-false-argument", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(d(1, Severity::Warning, "eslint(no-unused-vars)", "oxlint")), Some(Severity::Weak));
+        // Union : `bool|dbx` peut être un objet ; un `int` sûr ne l'est jamais.
+        assert_eq!(sev(msg(1, Severity::Warning, "`ival()` appelée sur une valeur qui peut être `bool` (type `bool|dbx`) [invalid-method-access]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Warning, "`ival()` appelée sur `int` [invalid-method-access]", "Mago")), Some(Severity::Warning));
+        assert_eq!(sev(msg(1, Severity::Warning, "`f()` doit renvoyer `array`, renvoie ici `array|false` [invalid-return-statement]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Warning, "`f()` doit renvoyer `int`, renvoie ici `faux` [invalid-return-statement]", "Mago")), Some(Severity::Warning));
+        // Conséquence d'un type `never` (classe inconnue).
+        assert_eq!(sev(msg(1, Severity::Warning, "Accès à `$Body` sur `never`, qui n'est pas un objet [invalid-property-access]", "Mago")), Some(Severity::Weak));
+        // Les erreurs sûres et les codes de tenet ne bougent pas.
+        assert_eq!(sev(d(1, Severity::Error, "non-existent-method", "Mago")), Some(Severity::Error));
+        assert_eq!(sev(d(1, Severity::Warning, "unchecked-db-row", crate::inspect::SOURCE)), Some(Severity::Warning));
+    }
+
+    /// Fonction d'une extension de PHP que le serveur de langage ne connaît pas (gmp).
+    #[test]
+    fn native_functions_are_not_errors() {
+        let r = Rules::default();
+        let out = r.classify(vec![msg(1, Severity::Error, "Undefined function 'gmp_init'. [P1010]", "intelephense"), msg(2, Severity::Error, "Undefined function 'ma_fonction'. [P1010]", "intelephense")]);
+        assert_eq!(out.iter().map(|x| x.severity).collect::<Vec<_>>(), vec![Severity::Weak, Severity::Error]);
+    }
+
+    /// Classes d'un paquet de composer.lock absent de vendor/ (dépendances installées dans le
+    /// conteneur seulement) : faibles, avec la raison ; une classe hors des paquets reste rouge.
+    #[test]
+    fn classes_of_missing_packages() {
+        let dir = std::env::temp_dir().join(format!("tenet-vendor-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("vendor/psr/log")).unwrap();
+        std::fs::write(dir.join("composer.lock"), r#"{"packages": [
+            {"name": "mpdf/mpdf", "autoload": {"psr-4": {"Mpdf\\": "src/"}}},
+            {"name": "psr/log", "autoload": {"psr-4": {"Psr\\Log\\": "src/"}}},
+            {"name": "tecnickcom/tcpdf", "autoload": {"classmap": ["tcpdf.php", "include"]}}]}"#).unwrap();
+        let r = Rules::new(&crate::settings::Settings::default(), Some(&dir));
+        let out = r.classify(vec![
+            msg(1, Severity::Error, "Classe `Mpdf\\Mpdf` introuvable [non-existent-class]", "Mago"),
+            msg(2, Severity::Error, "Undefined type 'Mpdf\\Config\\FontVariables'. [P1009]", "intelephense"),
+            msg(3, Severity::Error, "Classe `TCPDF` introuvable [non-existent-class]", "Mago"),
+            msg(4, Severity::Error, "Classe `Psr\\Log\\Nope` introuvable [non-existent-class]", "Mago"),
+            msg(5, Severity::Error, "Classe `Smalot\\PdfParser\\Parser` introuvable [non-existent-class]", "Mago"),
+        ]);
+        assert_eq!(out.iter().map(|x| x.severity).collect::<Vec<_>>(), vec![Severity::Weak, Severity::Weak, Severity::Weak, Severity::Error, Severity::Error]);
+        assert!(out[0].message.contains("vendor/"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
