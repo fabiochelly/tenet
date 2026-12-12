@@ -39,6 +39,20 @@ pub struct Settings {
     /// Pavé tactile : multiplicateur de vitesse, et élan au lâcher.
     pub trackpad_speed: f32,
     pub trackpad_inertia: bool,
+    /// Défilement collant : les lignes d'en-tête des blocs englobants (classe, méthode, if,
+    /// foreach, fonction anonyme…) restent figées en haut de l'éditeur quand elles en sortent ;
+    /// un clic y mène.
+    pub sticky_scroll: bool,
+    /// Nombre maximal de lignes figées par le défilement collant.
+    pub sticky_scroll_max_lines: usize,
+    /// Minimap à droite de l'éditeur, comme Sublime Text : le fichier en miniature, la zone
+    /// visible surlignée (clic et glisser pour s'y déplacer).
+    pub minimap: bool,
+    /// Largeur de la minimap, en points.
+    pub minimap_width: u32,
+    /// Apparence de la minimap : « blocks » (un bloc par caractère, les mots d'un seul tenant)
+    /// ou « characters » (un pavé par caractère, plus grand).
+    pub minimap_render: String,
     /// Aide aux paramètres pendant la saisie d'un appel, et documentation au survol.
     pub parameter_hints: bool,
     pub hover_docs: bool,
@@ -200,6 +214,11 @@ impl Default for Settings {
             wheel_lines: 5.0,
             trackpad_speed: 2.5,
             trackpad_inertia: true,
+            sticky_scroll: true,
+            sticky_scroll_max_lines: 5,
+            minimap: false,
+            minimap_width: 100,
+            minimap_render: "blocks".into(),
             parameter_hints: true,
             hover_docs: true,
             surround_selection: true,

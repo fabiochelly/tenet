@@ -44,6 +44,11 @@ pub const CARET: Color32 = rgb(0xf7d046);
 pub const PAIR_FILL: Color32 = rgb(0x262b45);
 pub const PAIR_STROKE: Color32 = rgb(0x5a63a8);
 pub const SEPARATOR: Color32 = rgb(0x282b34);
+/// Défilement collant : le fond des lignes figées (un rien plus clair que l'éditeur), au
+/// survol, et le filet sous elles.
+pub const STICKY_BG: Color32 = rgb(0x1a1c24);
+pub const STICKY_HOVER: Color32 = rgb(0x22252f);
+pub const STICKY_RULE: Color32 = rgb(0x262933);
 /// Méthode du curseur (réglage « method_background ») : « glass », une carte vitrée au-dessus
 /// du code ; « raised », une carte pleine un rien plus claire ; « dark », « tint », « none ».
 /// Fond de l'éditeur 14161d (entre Graphite et le Tokyo Night du module base de données), ligne du curseur 07080a.

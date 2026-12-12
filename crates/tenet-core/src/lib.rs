@@ -33,6 +33,7 @@ pub mod signature;
 pub mod strmanip;
 pub mod templates;
 pub mod simple;
+pub mod sticky;
 pub mod syntax;
 pub mod todo;
 pub mod typeinfer;

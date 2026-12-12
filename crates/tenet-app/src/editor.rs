@@ -4,7 +4,8 @@
 //!
 //! Il dessine aussi : guides d'indentation, séparateurs de méthodes, couples de délimiteurs,
 //! régions repliées, diagnostics (soulignés, marge, bulle), et ses propres barres de défilement
-//! avec leurs repères (erreurs, occurrences, curseurs, méthodes).
+//! avec leurs repères (erreurs, occurrences, curseurs, méthodes), le défilement collant (les
+//! en-têtes des blocs englobants figés en haut, voir `sticky`) et la minimap (voir `minimap`).
 
 use crate::i18n::tr;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +21,9 @@ use egui::{Color32, CornerRadius, Event, EventFilter, FontFamily, FontId, Galley
 
 use crate::fonts::CODE_ITALIC;
 use crate::theme;
+
+pub(crate) mod minimap;
+pub(crate) mod sticky;
 
 /// Au-delà de cette taille, les marques sémantiques sont calculées sur un autre fil.
 const ASYNC_MARKS_BYTES: usize = 32 * 1024;
@@ -142,6 +146,10 @@ pub struct ViewOptions<'a> {
     pub exec_line: Option<usize>,
     /// Pendant une pause : les valeurs des variables, en fin de ligne (comme IntelliJ).
     pub inline_values: &'a [(usize, String)],
+    /// Défilement collant : nombre maximal de lignes d'en-tête figées en haut (0 : aucune).
+    pub sticky_lines: usize,
+    /// Minimap : largeur (points) et apparence ; None : pas de minimap.
+    pub minimap: Option<(f32, minimap::Render)>,
 }
 
 /// L'apparence d'un point d'arrêt dans la gouttière.
@@ -624,6 +632,14 @@ pub struct EditorView {
     /// Sélection en colonne au clavier : ancre et tête (ligne, colonne visuelle), et les
     /// sélections produites (si elles ont changé depuis, on repart du curseur).
     column: Option<((usize, usize), (usize, usize), Vec<Selection>)>,
+    /// Défilement collant : les lignes figées (gardées tant que la première rangée ne change
+    /// pas), et leurs bandes à l'écran à la dernière image (rectangle, ligne, position) pour
+    /// le clic.
+    sticky: sticky::Cache,
+    pub(crate) sticky_hits: Vec<(Rect, usize, usize)>,
+    /// La minimap (textures par morceaux), et sa place à la dernière image.
+    pub(crate) minimap: minimap::Minimap,
+    pub(crate) minimap_rect: Rect,
 }
 
 /// Une proposition de l'IA, à insérer à `pos` ; valable tant que le document est à `version`.
@@ -675,6 +691,10 @@ impl Default for EditorView {
             column_mode: false,
             col_drag: None,
             column: None,
+            sticky: Default::default(),
+            sticky_hits: Vec::new(),
+            minimap: Default::default(),
+            minimap_rect: Rect::NOTHING,
             max_width: 0.0,
             highlights: (u64::MAX, HashMap::new()),
             long_highlights: (u64::MAX, HashMap::new()),
@@ -1598,15 +1618,20 @@ impl EditorView {
         // Mode simplifié (fichier minifié…) : toujours coupé, à 120 colonnes au plus, comme un
         // affichage d'octets ; l'affichage seul, le texte n'est pas touché.
         let wrapping = self.soft_wrap || doc.simplified.is_some();
-        let hbar = !wrapping && content_w > full.width() - gutter_w - SCROLLBAR_W;
-        let wrap_cols = ((full.width() - gutter_w - SCROLLBAR_W - m.char_w * 2.5) / m.char_w).floor().max(0.0) as usize;
+        // Minimap : entre le texte et la barre de défilement (jamais plus du tiers de la place).
+        let mm_w = opts.minimap.map_or(0.0, |(w, _)| w.clamp(40.0, 400.0).min((full.width() - gutter_w) / 3.0).max(0.0).round());
+        let side_w = SCROLLBAR_W + mm_w;
+        let hbar = !wrapping && content_w > full.width() - gutter_w - side_w;
+        let wrap_cols = ((full.width() - gutter_w - side_w - m.char_w * 2.5) / m.char_w).floor().max(0.0) as usize;
         let wrap_cols = if doc.simplified.is_some() { wrap_cols.clamp(20, 120) } else { wrap_cols };
         doc.set_wrap(wrapping.then_some(wrap_cols.max(20)));
         if wrapping {
             self.scroll.x = 0.0;
             self.target.x = 0.0;
         }
-        let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
+        let rect = Rect::from_min_max(full.min, pos2(full.right() - side_w, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
+        let mm_rect = Rect::from_min_max(pos2(rect.right(), full.top()), pos2(full.right() - SCROLLBAR_W, rect.bottom()));
+        self.minimap_rect = if mm_w > 0.0 { mm_rect } else { Rect::NOTHING };
         let response = ui.interact(rect, ui.scope_id().with("editor"), Sense::click_and_drag());
         let id = response.id;
         // Débogueur : la colonne des signets et les numéros de ligne reçoivent les points
@@ -1648,6 +1673,15 @@ impl EditorView {
         self.page_lines = ((rect.height() / m.line_h) as usize).saturating_sub(2).max(1);
         // Une fenêtre (sélecteur, menu…) est ouverte : pas de survol ni de clic dans l'éditeur.
         let hover_p = if opts.blocked { None } else { response.hover_pos().filter(|p| ui.ctx().layer_id_at(*p).is_none_or(|l| l == ui.layer_id())) };
+        // Les lignes collées (dessinées à l'image précédente) couvrent le code : pas de survol
+        // du code dessous ; un clic y mène à la ligne.
+        let sticky_hits = std::mem::take(&mut self.sticky_hits);
+        let sticky_at = |p: Pos2| sticky_hits.iter().find(|h| h.0.contains(p)).map(|h| (h.1, h.2));
+        let over_sticky = hover_p.and_then(sticky_at);
+        let hover_p = hover_p.filter(|_| over_sticky.is_none());
+        if over_sticky.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if opts.blocked && self.doc_popup.as_ref().is_some_and(|d| d.hover) {
             self.doc_popup = None;
         }
@@ -1789,7 +1823,23 @@ impl EditorView {
         // n'est pas pour lui.
         let layer = ui.layer_id();
         let on_top = |p: &egui::Pos2| ui.ctx().layer_id_at(*p).is_none_or(|l| l == layer);
-        if pressed && let Some(p) = pointer.filter(|p| rect.contains(*p) && on_top(p)) {
+        let sticky_press = if pressed { pointer.filter(|p| rect.contains(*p) && on_top(p)).and_then(sticky_at) } else { None };
+        if let Some((line, i)) = sticky_press {
+            // Clic sur une ligne collée : le curseur au début de son code, la ligne juste sous
+            // les en-têtes qui restent collés au-dessus d'elle.
+            gutter_click = true;
+            if !ui.memory(|mem| mem.has_focus(id)) {
+                ui.memory_mut(|mem| mem.request_focus(id));
+            }
+            self.completion = None;
+            let text = doc.line_text(line);
+            let lead = text.chars().take_while(|c| c.is_whitespace() && *c != '\n').count();
+            doc.set_cursor(doc.line_start(line) + lead, false);
+            self.drag_anchor = None;
+            let y = doc.line_to_vrow(line) as f32 * m.line_h - i as f32 * m.line_h;
+            self.scroll_to(y.max(0.0), opts.smooth_scroll);
+        }
+        if pressed && sticky_press.is_none() && let Some(p) = pointer.filter(|p| rect.contains(*p) && on_top(p)) {
             if !ui.memory(|mem| mem.has_focus(id)) {
                 ui.memory_mut(|mem| mem.request_focus(id));
             }
@@ -2116,6 +2166,19 @@ impl EditorView {
         // avant la mise en page des lignes, pas après (l'image suivante seulement les aurait
         // montrées : une image de retard sur le pointeur).
         let vbar = self.vertical_scrollbar_input(ui, full, rect, max_y, content_h, opts.smooth_scroll);
+        // Minimap : de même, son clic ou son glisser déplacent le défilement avant le dessin.
+        let mm_geom = opts.minimap.filter(|_| mm_w > 0.0).map(|(_, render)| (render, minimap::Geom { row_h: render.row_h(), rows, view_h: mm_rect.height(), line_h: m.line_h, page_h: rect.height(), max_y }));
+        let mm_resp = match &mm_geom {
+            Some((_, g)) if !opts.blocked => {
+                let (r, want) = self.minimap.input(ui, mm_rect, g, self.scroll.y);
+                if let Some((y, animate)) = want {
+                    self.scroll_to(y, animate && opts.smooth_scroll);
+                    ui.ctx().request_repaint();
+                }
+                Some(r)
+            }
+            _ => None,
+        };
         // Élan du pavé tactile : décroît en ~0,3 s (frottement exponentiel).
         if self.pad_coast != Vec2::ZERO {
             let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
@@ -3146,6 +3209,47 @@ impl EditorView {
             }
         }
 
+        // ---- défilement collant : les en-têtes des blocs englobants sortis de l'écran, figés en
+        // haut, poussés vers le haut quand la fin de leur bloc arrive.
+        let max_sticky = opts.sticky_lines.min(((rect.height() / m.line_h) as usize) / 3);
+        let stuck = self.sticky.update(doc, first_row, max_sticky);
+        if !stuck.is_empty() {
+            let last_line = doc.len_lines().saturating_sub(1);
+            let tops: Vec<f32> = stuck
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let end = l.scope.end.min(last_line);
+                    let bottom = (doc.line_to_vrow(end) + doc.line_rows(end)) as f32 * m.line_h - self.scroll.y;
+                    sticky::top_of(i, m.line_h, bottom)
+                })
+                .collect();
+            let height = tops.iter().map(|t| t + m.line_h).fold(0.0f32, f32::max);
+            let band = Rect::from_min_size(rect.min, vec2(rect.width(), height));
+            // Ombre douce sous la bande, puis un filet.
+            painter.with_clip_rect(rect).add(egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(110) }.as_shape(band, 0.0));
+            let stp = ui.painter_at(band);
+            let tp = ui.painter_at(band.intersect(text_rect));
+            // De l'intérieur vers l'extérieur : une ligne poussée glisse sous celle d'au-dessus.
+            for (i, l) in stuck.iter().enumerate().rev() {
+                let line = l.scope.header;
+                let y = rect.top() + tops[i];
+                let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), m.line_h));
+                let hot = over_sticky.is_some_and(|(h, _)| h == line);
+                stp.rect_filled(row, CornerRadius::ZERO, if hot { theme::STICKY_HOVER } else { theme::STICKY_BG });
+                let laid = layout_line(ui, m, &l.text, &l.spans);
+                let origin = pos2(text_rect.left() + pad - self.scroll.x, y + (m.line_h - laid.galley.size().y) / 2.0);
+                tp.galley(origin, laid.galley.clone(), theme::code_text());
+                let color = if hot { theme::LINE_NUMBER_ACTIVE } else { theme::LINE_NUMBER };
+                let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
+                stp.galley(pos2(rect.left() + gl.num_right - num.size().x, y + (m.line_h - num.size().y) / 2.0), num, color);
+                self.sticky_hits.push((row.intersect(band), line, i));
+            }
+            // Le plus extérieur d'abord : il est au-dessus quand deux lignes se chevauchent.
+            self.sticky_hits.reverse();
+            stp.hline(rect.x_range(), band.bottom() - 0.5, Stroke::new(1.0, theme::STICKY_RULE));
+        }
+
         // Bulle du diagnostic survolé
         self.diag_card_shown = hover_pos.is_some() && !hovered_diag.is_empty();
         if let Some(p) = hover_pos
@@ -3241,6 +3345,11 @@ impl EditorView {
         }
 
         crate::prof::mark(&mut sp, "bulles d'aide");
+        // ---- minimap
+        if let (Some((render, g)), Some(r)) = (mm_geom, &mm_resp) {
+            self.paint_minimap(ui, r, doc, mm_rect, &g, render, opts);
+            crate::prof::mark(&mut sp, "minimap");
+        }
         // ---- barres de défilement
         self.vertical_scrollbar(ui, &vbar, doc, rect, m, opts, max_y, content_h);
         if hbar {
@@ -3254,6 +3363,85 @@ impl EditorView {
         if let Some(p) = sp {
             p.finish("  éditeur");
         }
+    }
+
+    /// La minimap : la miniature (textures en cache), les repères (recherche, diagnostics, git,
+    /// curseurs) et la zone visible, plus claire au survol et pendant le glisser.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_minimap(&mut self, ui: &Ui, r: &egui::Response, doc: &Document, area: Rect, g: &minimap::Geom, render: minimap::Render, opts: &ViewOptions) {
+        let p = ui.painter_at(area);
+        p.rect_filled(area, CornerRadius::ZERO, theme::EDITOR_BG);
+        p.vline(area.left() + 0.5, area.y_range(), Stroke::new(1.0, theme::STICKY_RULE));
+        let scroll = self.scroll.y;
+        if self.minimap.paint(ui.ctx(), &p, area, doc, g, scroll, render) {
+            ui.ctx().request_repaint();
+        }
+        if g.rows == 0 {
+            return;
+        }
+        // Les lignes visibles dans la minimap : seuls leurs repères sont parcourus.
+        let l0 = doc.vrow_to_line(g.row_at(0.0, scroll)).0;
+        let l1 = doc.vrow_to_line(g.row_at(area.height(), scroll)).0;
+        let x0 = area.left() + 4.0;
+        let cw = render.col_w();
+        let band = |line: usize| minimap::Minimap::line_band(area, g, scroll, doc, line);
+        // Occurrences recherchées : un bloc ambré sur le mot.
+        let matches = &self.find_matches;
+        let from = matches.partition_point(|m| m.end <= doc.line_start(l0));
+        for mr in matches[from..].iter().take(5000) {
+            let line = doc.line_of(mr.start);
+            if line > l1 {
+                break;
+            }
+            if let Some((t, b)) = band(line) {
+                let col = doc.visual_col(line, mr.start - doc.line_start(line)) as f32;
+                let w = ((mr.end - mr.start) as f32 * cw).max(2.0);
+                p.rect_filled(Rect::from_min_max(pos2(x0 + col * cw - 1.0, t - 1.0), pos2(x0 + col * cw + w + 1.0, b.max(t + 2.0) + 1.0)), 1.0, theme::WARNING.gamma_multiply(0.85));
+            }
+        }
+        // Diagnostics : la ligne teintée, et un trait plein au bord droit.
+        for d in opts.diagnostics.iter().filter(|d| (d.severity >= Severity::Warning || opts.loud_weak) && d.line >= l0 && d.line <= l1) {
+            if let Some((t, b)) = band(d.line) {
+                let b = b.max(t + 2.0);
+                let c = d.severity.color();
+                p.rect_filled(Rect::from_min_max(pos2(area.left(), t), pos2(area.right(), b)), 0.0, c.gamma_multiply(0.22));
+                p.rect_filled(Rect::from_min_max(pos2(area.right() - 3.0, t - 0.5), pos2(area.right(), b + 0.5)), 0.0, c);
+            }
+        }
+        // git : un trait au bord gauche, comme dans la gouttière.
+        let last = doc.len_lines().saturating_sub(1);
+        for c in opts.git_changes.iter().filter(|c| c.lines.start <= l1 + 1 && c.lines.end.max(c.lines.start + 1) > l0) {
+            let a = c.lines.start.min(last);
+            let Some((t, _)) = band(a) else { continue };
+            let (color, b) = match c.kind {
+                tenet_core::diff::ChangeKind::Deleted => (theme::GIT_DELETED, t + 2.0),
+                kind => {
+                    let e = c.lines.end.saturating_sub(1).clamp(a, last);
+                    let b = band(e).map_or(area.bottom(), |x| x.1);
+                    (if kind == tenet_core::diff::ChangeKind::Added { theme::GIT_ADDED } else { theme::GIT_MODIFIED }, b)
+                }
+            };
+            p.rect_filled(Rect::from_min_max(pos2(area.left() + 1.0, t), pos2(area.left() + 3.0, b)), 0.0, color);
+        }
+        // Curseurs.
+        for s in &doc.sels {
+            let line = doc.line_of(s.head);
+            if (l0..=l1).contains(&line)
+                && let Some((t, b)) = band(line)
+            {
+                p.rect_filled(Rect::from_min_max(pos2(area.left(), t), pos2(area.right(), b.max(t + 2.0))), 0.0, theme::ACCENT.gamma_multiply(0.22));
+            }
+        }
+        // La zone visible.
+        let ctx = ui.ctx();
+        let hover = ctx.animate_bool_with_time(r.id.with("mm-hover"), r.hovered() || r.dragged(), 0.14);
+        let drag = ctx.animate_bool_with_time(r.id.with("mm-drag"), r.dragged(), 0.14);
+        let top = area.top() + g.slider_top(scroll);
+        let slider = Rect::from_min_size(pos2(area.left() + 1.0, top), vec2(area.width() - 1.0, g.slider_h().max(4.0)));
+        let k = 0.045 + 0.035 * hover + 0.04 * drag;
+        p.rect_filled(slider, CornerRadius::ZERO, Color32::from_white_alpha((255.0 * k) as u8));
+        p.hline(slider.x_range(), slider.top() + 0.5, Stroke::new(1.0, Color32::from_white_alpha((255.0 * (k + 0.03)) as u8)));
+        p.hline(slider.x_range(), slider.bottom() - 0.5, Stroke::new(1.0, Color32::from_white_alpha((255.0 * (k + 0.03)) as u8)));
     }
 
     /// La bande de la barre verticale, et la hauteur du pouce.

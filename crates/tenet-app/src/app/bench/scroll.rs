@@ -7,14 +7,24 @@
 //!
 //!   TENET_BENCH_ONLY=defilement TENET_BENCH_BUDGET=0 cargo test --profile fast -p tenet-app bench_app -- --ignored --nocapture --test-threads=1
 //!
-//! TENET_BENCH_HZ : la cadence (120 par défaut).
+//! TENET_BENCH_HZ : la cadence (120 par défaut). TENET_BENCH_STICKY=0 : sans le défilement
+//! collant (pour comparer). Le scénario « defilement-minimap » joue les mêmes gestes avec la
+//! minimap, plus une frappe au milieu du fichier (ses morceaux redessinés).
 
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, pos2, vec2};
 
 use super::*;
 
 pub(super) fn scenarios() -> Vec<Scenario> {
-    vec![Scenario { name: "defilement", run }]
+    vec![Scenario { name: "defilement", run }, Scenario { name: "defilement-minimap", run: run_minimap }]
+}
+
+fn run(c: &corpus::Corpus) -> Report {
+    scroll_bench(c, "defilement", false)
+}
+
+fn run_minimap(c: &corpus::Corpus) -> Report {
+    scroll_bench(c, "defilement-minimap", true)
 }
 
 fn view(h: &Harness) -> Option<&crate::editor::EditorView> {
@@ -96,19 +106,22 @@ fn to_top(h: &mut Harness) {
     h.settle(Duration::from_secs(3));
 }
 
-fn run(c: &corpus::Corpus) -> Report {
+fn scroll_bench(c: &corpus::Corpus, name: &str, minimap: bool) -> Report {
     let Some(file) = c.editor_files.iter().find(|f| f.ends_with("Huge.php")).cloned() else {
-        return Report { name: "defilement (Huge.php absent)".into(), ..Default::default() };
+        return Report { name: format!("{name} (Huge.php absent)"), ..Default::default() };
     };
     let hz: f64 = std::env::var("TENET_BENCH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(120.0);
-    play("defilement", &c.root, None, |h| {
+    let sticky = std::env::var("TENET_BENCH_STICKY").map_or(true, |v| v != "0");
+    play(name, &c.root, None, |h| {
+        h.app.settings.sticky_scroll = sticky;
+        h.app.settings.minimap = minimap;
         h.act("ouvrir");
         h.open(&file);
         h.settle(Duration::from_secs(15));
         let p = h.editor_point();
         h.move_to(p);
         h.pace(Some(hz));
-        let mut notes = vec![format!("cadence {hz} Hz")];
+        let mut notes = vec![format!("cadence {hz} Hz · défilement collant {} · minimap {}", if sticky { "oui" } else { "non" }, if minimap { "oui" } else { "non" })];
 
         // Crans isolés : le geste le plus courant, le premier cran doit se voir tout de suite.
         h.act("molette: cran isolé");
@@ -197,6 +210,88 @@ fn run(c: &corpus::Corpus) -> Report {
         h.frame(vec![Event::PointerButton { pos: pos2(x, y), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
         notes.push(format!("glisser le pouce, 57 pas : {late} image(s) dessinée(s) en retard sur le pouce, au pire {worst:.0} px"));
         notes.push(format!("   {}", times(h, "glisser le pouce")));
+
+        if minimap {
+            // Glisser la zone visible de la minimap : 60 pas de 3 points.
+            to_top(h);
+            h.act("glisser la minimap");
+            let mm = view(h).map_or(Rect::NOTHING, |v| v.minimap_rect);
+            let x = mm.center().x;
+            let mut y = mm.top() + 6.0;
+            h.move_to(pos2(x, y));
+            h.frame(vec![Event::PointerButton { pos: pos2(x, y), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            for _ in 0..60 {
+                y += 3.0;
+                h.frame(vec![Event::PointerMoved(pos2(x, y))]);
+            }
+            h.frame(vec![Event::PointerButton { pos: pos2(x, y), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            notes.push(format!("glisser la minimap, 60 pas : arrivé à {:.0} px", ys(h).0));
+            notes.push(format!("   {}", times(h, "glisser la minimap")));
+            // Frappe au milieu du fichier : les morceaux visibles de la minimap se redessinent.
+            h.act("frappe (minimap)");
+            let before = view(h).map_or(0, |v| v.minimap.built);
+            h.move_to(h.editor_point());
+            h.click(h.editor_point());
+            h.text("$abc = 1;");
+            h.settle(Duration::from_secs(3));
+            let built = view(h).map_or(0, |v| v.minimap.built) - before;
+            notes.push(format!("frappe de 9 caractères : {built} morceau(x) de minimap redessiné(s)"));
+            notes.push(format!("   {}", times(h, "frappe (minimap)")));
+        }
         h.report.notes = notes;
     })
+}
+
+/// Le défilement collant et la minimap dans la vraie application : les en-têtes figés après
+/// quelques crans de molette, le clic sur l'un d'eux, la minimap dessinée, son clic qui défile.
+#[test]
+fn sticky_lines_and_minimap_in_the_app() {
+    let dir = std::env::temp_dir().join(format!("tenet-sticky-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.php");
+    let mut src = String::from("<?php\nclass Foo\n{\n    public function bar()\n    {\n        if ($x) {\n");
+    for i in 0..200 {
+        src.push_str(&format!("            echo {i};\n"));
+    }
+    src.push_str("        }\n    }\n}\n");
+    std::fs::write(&file, &src).unwrap();
+    let mut h = Harness::new(&dir, Some(&file));
+    h.app.settings.smooth_scroll = false;
+    h.app.settings.minimap = true;
+    h.open(&file);
+    h.settle(Duration::from_secs(5));
+    let stuck = |h: &Harness| view(h).map(|v| v.sticky_hits.iter().map(|x| x.1).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(stuck(&h).is_empty(), "en haut du fichier : rien de collé");
+    let p = h.editor_point();
+    h.move_to(p);
+    h.wheel(-10);
+    h.settle(Duration::from_secs(2));
+    // La classe, la méthode et le if, dans cet ordre.
+    assert_eq!(stuck(&h), [1, 3, 5]);
+    // La minimap est là, dessinée, et la barre de défilement reste à sa droite.
+    let v = view(&h).unwrap();
+    let (mm, bar) = (v.minimap_rect, v.vbar);
+    assert!(mm.width() > 40.0 && mm.right() <= bar.left() + 0.5, "{mm:?} {bar:?}");
+    assert!(v.minimap.built > 0);
+    // Clic sur la ligne de la méthode : le curseur y va ; elle s'affiche sous la classe, seule
+    // collée.
+    let hit = v.sticky_hits.iter().find(|x| x.1 == 3).unwrap().0;
+    h.click(hit.center());
+    h.settle(Duration::from_secs(2));
+    let t = h.app.editor().unwrap();
+    assert_eq!(t.doc.line_of(t.doc.primary().head), 3);
+    assert_eq!(stuck(&h), [1]);
+    // Clic en bas de la minimap : l'éditeur descend vers la fin.
+    let before = view(&h).unwrap().scroll.y;
+    h.click(pos2(mm.center().x, mm.bottom() - 4.0));
+    h.settle(Duration::from_secs(2));
+    assert!(view(&h).unwrap().scroll.y > before + 500.0, "{before} → {}", view(&h).unwrap().scroll.y);
+    // Désactivés : plus de lignes collées ni de minimap.
+    h.app.settings.sticky_scroll = false;
+    h.app.settings.minimap = false;
+    h.settle(Duration::from_secs(1));
+    let v = view(&h).unwrap();
+    assert!(v.sticky_hits.is_empty() && v.minimap_rect == Rect::NOTHING);
+    let _ = std::fs::remove_dir_all(&dir);
 }
