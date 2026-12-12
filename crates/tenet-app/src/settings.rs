@@ -320,6 +320,10 @@ pub struct ProjectSession {
     pub bookmarks: Vec<(PathBuf, usize, String)>,
     /// Signets numérotés (Ctrl-Maj-1…9) : chiffre, fichier, ligne, texte de la ligne.
     pub numbered: Vec<(u8, PathBuf, usize, String)>,
+    /// Points d'arrêt du débogueur.
+    pub breakpoints: Vec<crate::debug::Breakpoint>,
+    /// Expressions surveillées du débogueur.
+    pub watches: Vec<String>,
     /// Dossiers exclus : absents du Ctrl-clic et de la recherche dans le projet.
     pub excluded: Vec<PathBuf>,
     /// La base qui valide les requêtes SQL : (connexion le module base de données, base).
@@ -334,7 +338,7 @@ pub struct ProjectSession {
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), breakpoints: Vec::new(), watches: Vec::new(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false }
     }
 }
 
