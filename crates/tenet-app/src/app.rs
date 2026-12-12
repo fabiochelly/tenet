@@ -277,6 +277,8 @@ enum SideView {
     Hierarchy,
     /// Les TODO et FIXME du projet.
     Todo,
+    /// Les fichiers du serveur distant (un déploiement connecté).
+    Remote,
 }
 
 /// L'état git du projet : dépôt, et fichiers modifiés (code porcelain, chemin relatif au dépôt).
@@ -1103,6 +1105,8 @@ pub struct App {
     deploy_last: Option<(String, bool)>,
     /// Demandé depuis le menu de l'explorateur.
     deploy_request: Option<(DeployOp, PathBuf)>,
+    /// Le serveur distant : explorateur, connexions, fichiers édités directement.
+    remote: crate::remoteview::Remote,
     /// Explorateur : éléments sélectionnés (Ctrl-clic, Maj-clic), point de départ d'une plage.
     tree_sel: Vec<PathBuf>,
     /// À montrer dans l'explorateur (clic dans le fil d'Ariane) : défilé jusqu'à lui à la
@@ -1316,6 +1320,7 @@ impl App {
             deploy_worker: None,
             deploy_last: None,
             deploy_request: None,
+            remote: Default::default(),
             tree_sel: Vec::new(),
             tree_reveal: None,
             project_icons: HashMap::new(),
@@ -1649,6 +1654,12 @@ impl App {
             Ok(()) => {
                 let (lang, text) = (t.doc.language, t.doc.rope.to_string());
                 crate::history::record(&path, text.clone());
+                // Un fichier distant (cache) repart sur son serveur ; il n'est pas du projet.
+                if self.remote.saved(ctx, &self.deploys, &path) {
+                    self.message = Some((tr!("Enregistré localement, envoi vers {}…", self.remote.label_of(&path).unwrap_or_default()), false));
+                    self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
+                    return true;
+                }
                 self.message = Some((tr!("Enregistré : {}", path.strip_prefix(&self.root).unwrap_or(&path).display()), false));
                 self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
                 self.magod.text(&path, &text);
@@ -4459,6 +4470,11 @@ impl App {
             SideView::Problems => self.problems_view(ctx, &mut child),
             SideView::Hierarchy => self.hierarchy_view(ctx, &mut child),
             SideView::Todo => self.todo_view(ctx, &mut child),
+            SideView::Remote => {
+                let root = self.root.clone();
+                let acts = self.remote.panel(ctx, &mut child, &self.deploys, &root);
+                self.remote_actions(ctx, acts);
+            }
         }
         crate::prof::mark(&mut prof, "vue");
         if let Some(p) = prof {
@@ -5606,6 +5622,36 @@ impl App {
         };
         worker.start(d, op);
         self.message = Some((text, false));
+    }
+
+    /// Ce que demande la vue du serveur distant.
+    fn remote_actions(&mut self, ctx: &egui::Context, acts: Vec<crate::remoteview::Action>) {
+        for a in acts {
+            match a {
+                crate::remoteview::Action::Open(path) => {
+                    // Déjà ouvert : relu depuis le disque (le cache vient d'être réécrit).
+                    if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path())))
+                        && let Tab::Editor(e) = &self.tabs[i]
+                        && !e.doc.is_dirty()
+                    {
+                        self.tabs.remove(i);
+                        if self.active >= self.tabs.len() {
+                            self.active = self.tabs.len().saturating_sub(1);
+                        }
+                    }
+                    self.open(ctx, &path, None);
+                }
+                crate::remoteview::Action::Diff { title, path, left_label, left, right_label, right } => {
+                    let lang = Language::from_path(&path);
+                    let tab = DiffTab::new(title, path, left_label, &left, right_label, &right, lang);
+                    let at = (self.active + 1).min(self.tabs.len());
+                    self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                    self.active = at;
+                }
+                crate::remoteview::Action::Message(m, err) => self.message = Some((m, err)),
+                crate::remoteview::Action::Manage => self.deploy_win.open(&self.root),
+            }
+        }
     }
 
     fn poll_deploy(&mut self, ctx: &egui::Context) {
@@ -7080,7 +7126,8 @@ impl App {
                     };
                     let _ = n_warn;
                     let title = tab.title();
-                    let icon = tab_icon(tab, &title);
+                    let remote_tab = matches!(tab, Tab::Editor(e) if e.doc.path.as_deref().is_some_and(|p| self.remote.links.contains_key(p)));
+                    let icon = if remote_tab { Icon::Server } else { tab_icon(tab, &title) };
                     let layout = |font: FontId| {
                         let mut job = egui::text::LayoutJob::simple_singleline(title.clone(), font, theme::TEXT);
                         job.wrap = egui::text::TextWrapping { max_width: 220.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
@@ -7179,7 +7226,13 @@ impl App {
                     }
                     resp.on_hover_text(match tab {
                         Tab::Editor(t) => {
-                            let path = t.doc.path.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+                            let path = match t.doc.path.as_deref() {
+                                Some(p) => match self.remote.label_of(p) {
+                                    Some(l) => tr!("Fichier distant : {}", l),
+                                    None => p.display().to_string(),
+                                },
+                                None => String::new(),
+                            };
                             match (n_err, n_warn) {
                                 (0, 0) => path,
                                 (e, w) => format!("{path}\n{}", tr!("{} erreur(s), {} avertissement(s)", e, w)),
@@ -7437,6 +7490,20 @@ impl App {
                             None => self.run(&ctx, Cmd::Docker),
                         }
                     }
+                }
+                // Serveur distant : seulement si le projet a des déploiements ; une pastille
+                // signale une connexion active.
+                {
+                    let on = !self.db_mode && self.show_tree && self.side_view == SideView::Remote;
+                    let root = self.root.clone();
+                    let (acts, show) = self.remote.footer_icon(ui, &self.deploys, &root, on);
+                    if show {
+                        self.db_mode = false;
+                        self.side_view = SideView::Remote;
+                        self.show_tree = true;
+                    }
+                    let ctx = ui.ctx().clone();
+                    self.remote_actions(&ctx, acts);
                 }
                 // Terminal : l'icône montre ou cache le panneau des terminaux.
                 let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
@@ -9221,6 +9288,11 @@ enum ZipDone {
     Put(ZipLink, Result<(), String>),
 }
 
+/// L'en-tête des vues du panneau de gauche, pour les modules voisins (remoteview).
+pub(crate) fn side_head_public(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str)]) -> Option<usize> {
+    App::side_head(ctx, ui, title, buttons)
+}
+
 fn overlay_frame() -> Frame {
     Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(CornerRadius::same(theme::RADIUS + 3)).inner_margin(Margin::same(10)).shadow(egui::Shadow {
         offset: [0, 16],
@@ -9608,6 +9680,10 @@ impl eframe::App for App {
         self.ai_poll(&ctx);
         self.doc_fill_poll();
         self.poll_deploy(&ctx);
+        let acts = self.remote.poll(&ctx, &self.deploys);
+        self.remote_actions(&ctx, acts);
+        let acts = self.remote.dialogs(&ctx, &mut self.deploys);
+        self.remote_actions(&ctx, acts);
         self.about.show(&ctx);
         self.tools_win.show(&ctx);
         for id in self.tools_win.take_installed() {
