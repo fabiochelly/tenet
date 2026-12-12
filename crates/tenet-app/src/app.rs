@@ -751,7 +751,7 @@ enum Overlay {
         selected: usize,
         at: egui::Pos2,
         /// Gravités à choisir pour l'inspection sous le curseur (tous les projets, ce projet).
-        levels: Vec<(String, inspectlevel::LevelPick)>,
+        levels: Option<inspectlevel::LevelBox>,
         /// Problème de la ligne (ligne, message) : « Corriger avec l'IA ».
         ai: Option<(usize, String)>,
     },
@@ -1860,9 +1860,9 @@ impl App {
                 Some(d) => {
                     let code = code.clone().unwrap_or_default();
                     let (global, project, default) = inspectlevel::levels_for(&self.settings, &self.root, &code, d.severity);
-                    inspectlevel::entries(&code, &global, project.as_deref(), &default)
+                    inspectlevel::LevelBox::new(&code, global, project, default)
                 }
-                None => Vec::new(),
+                None => None,
             };
             self.overlay = Overlay::Intentions { items, version, selected: 0, at, levels, ai };
         }
@@ -8703,7 +8703,7 @@ impl App {
             Overlay::Intentions { items, version, selected, at, levels, ai } => {
                 // Après les intentions : « Corriger avec l'IA », « Désactiver partout », « Manipulation de texte… ».
                 let with_ai = usize::from(ai.is_some());
-                let extra = with_ai + levels.len();
+                let extra = with_ai;
                 let n = items.len() + extra + 1;
                 let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
                 if down {
@@ -8723,7 +8723,6 @@ impl App {
                             .iter()
                             .map(|i| t(i.title).to_string())
                             .chain(ai.iter().map(|_| t("Corriger avec l'IA").to_string()))
-                            .chain(levels.iter().map(|(l, _)| l.clone()))
                             .chain(std::iter::once(t("Manipulation de texte…").to_string()))
                             .collect();
                         if items.is_empty() {
@@ -8731,7 +8730,16 @@ impl App {
                             ui.label(egui::RichText::new(t("Aucune action ici")).color(theme::MUTED));
                             ui.add_space(4.0);
                         }
+                        let mut level_pick = None;
                         for (i, label) in labels.iter().enumerate() {
+                            // La gravité de l'inspection : un curseur, avant « Manipulation de texte… ».
+                            if i == items.len() + extra
+                                && let Some(b) = levels.as_mut()
+                            {
+                                widgets::sep(ui);
+                                level_pick = b.show(ui);
+                                widgets::sep(ui);
+                            }
                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 26.0), Sense::click());
                             if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO) {
                                 *selected = i;
@@ -8746,8 +8754,13 @@ impl App {
                                 clicked = Some(i);
                             }
                         }
-                    });
+                        level_pick
+                    })
+                    .inner
                 });
+                if let Some(p) = resp.inner {
+                    action = Some(Action::InspectionLevelHere(p));
+                }
                 let outside = ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
                 let choice = clicked.or(enter.then_some(*selected));
                 if let Some(i) = choice {
@@ -8756,8 +8769,6 @@ impl App {
                     } else if i < items.len() + with_ai {
                         let (line, problem) = ai.clone().unwrap_or_default();
                         Action::AiFix(line, problem)
-                    } else if i < items.len() + extra {
-                        Action::InspectionLevel(levels[i - items.len() - with_ai].1.clone())
                     } else {
                         Action::StringsMenu
                     });
@@ -9254,7 +9265,11 @@ impl App {
                     }
                 }
             }
-            Action::InspectionLevel(p) => self.set_inspection_level(ctx, &p),
+            // Depuis le curseur de la fenêtre d'Alt-Entrée : elle reste ouverte.
+            Action::InspectionLevelHere(p) => {
+                self.set_inspection_level(ctx, &p);
+                self.overlay = closed;
+            }
             Action::Goto(line, col) => {
                 if let Some(t) = self.editor() {
                     let line = line.min(t.doc.len_lines().saturating_sub(1));
@@ -9308,7 +9323,8 @@ enum Action {
     StringOp(tenet_core::strmanip::Op),
     Intention(tenet_core::intentions::Intention, u64),
     /// Change la gravité d'une inspection (inspection_levels).
-    InspectionLevel(inspectlevel::LevelPick),
+    /// Le même choix, fait au curseur de la fenêtre d'Alt-Entrée, qui reste ouverte.
+    InspectionLevelHere(inspectlevel::LevelPick),
     /// Demande à l'IA de corriger le problème (ligne, message).
     AiFix(usize, String),
     /// Applique la correction proposée par l'IA.

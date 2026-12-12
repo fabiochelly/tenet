@@ -785,7 +785,7 @@ mod tests {
         d.mappings = vec![crate::deploy::Mapping { local: server.dir.join("local"), remote: remote.clone() }];
         let ctx = egui::Context::default();
         let mut w = Worker::new(&ctx);
-        let mut wait = |w: &mut Worker, d: &Deployment, op: Op| {
+        let wait = |w: &mut Worker, d: &Deployment, op: Op| {
             w.start(d, op);
             loop {
                 if let Some(e) = w.poll().into_iter().next() {

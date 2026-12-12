@@ -2901,7 +2901,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Tous les projets", "All projects", "Todos los proyectos"),
     ("Ce projet", "This project", "Este proyecto"),
     ("Portée :", "Scope:", "Alcance:"),
-    ("Filtrer les inspections…", "Filter inspections…", "Filtrar inspecciones…"),
+    ("Gravité de « {} »", "Severity of “{}”", "Gravedad de «{}»"),
     ("seulement les modifiées", "changed only", "solo las modificadas"),
     ("Aucune inspection", "No inspection", "Ninguna inspección"),
     ("Signalées dans les fichiers ouverts", "Reported in the open files", "Señaladas en los archivos abiertos"),

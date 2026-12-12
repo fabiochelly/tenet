@@ -50,7 +50,8 @@ pub(super) fn levels_for(settings: &Settings, root: &Path, code: &str, seen: Sev
 }
 
 /// Les entrées « Gravité de « code » : … · portée » : (libellé, choix), la gravité en vigueur
-/// cochée.
+/// cochée (tests : les crans permis, pour chaque portée).
+#[cfg(test)]
 pub(super) fn entries(code: &str, global: &str, project: Option<&str>, default: &str) -> Vec<(String, LevelPick)> {
     let mut out = Vec::new();
     for (proj, cur) in [(false, global), (true, project.unwrap_or(global))] {
@@ -64,22 +65,76 @@ pub(super) fn entries(code: &str, global: &str, project: Option<&str>, default: 
     out
 }
 
-/// Le sous-menu « Gravité de « code » » d'un menu contextuel ; le choix cliqué.
-pub(super) fn level_menu(ui: &mut Ui, code: &str, global: &str, project: Option<&str>, default: &str) -> Option<LevelPick> {
-    let mut picked = None;
-    ui.menu_button(tr!("Gravité de « {} » ▸", code), |ui| {
-        widgets::width(ui, 380.0);
-        for (i, (label, pick)) in entries(code, global, project, default).into_iter().enumerate() {
-            if i == inspectlist::allowed_levels(code).len() {
-                widgets::sep(ui);
-            }
-            if widgets::Item::new(&label).show(ui).clicked() {
-                picked = Some(pick);
-                ui.close();
-            }
+/// La gravité d'une inspection, réglable dans la fenêtre d'Alt-Entrée : un curseur sur les
+/// crans permis, et la portée (tous les projets / ce projet).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LevelBox {
+    pub code: String,
+    pub global: String,
+    pub project_level: Option<String>,
+    pub default: String,
+    /// La portée choisie : ce projet seulement.
+    pub project: bool,
+}
+
+impl LevelBox {
+    pub fn new(code: &str, global: String, project_level: Option<String>, default: String) -> Option<Self> {
+        (!inspectlist::allowed_levels(code).is_empty()).then(|| LevelBox { code: code.into(), project: project_level.is_some(), global, project_level, default })
+    }
+
+    /// La gravité en vigueur dans la portée choisie.
+    pub fn current(&self) -> &str {
+        if self.project { self.project_level.as_deref().unwrap_or(&self.global) } else { &self.global }
+    }
+
+    /// Le choix pour `level` dans la portée choisie, et la gravité retenue ensuite.
+    pub fn pick(&mut self, level: &str) -> LevelPick {
+        if self.project {
+            self.project_level = Some(level.into());
+        } else {
+            self.global = level.into();
         }
-    });
-    picked
+        LevelPick { code: self.code.clone(), level: level.into(), default: self.default.clone(), project: self.project }
+    }
+
+    /// Le bloc « Gravité de « code » » : portée et curseur. Le cran choisi.
+    pub fn show(&mut self, ui: &mut Ui) -> Option<LevelPick> {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(tr!("Gravité de « {} »", self.code)).size(12.5).color(theme::MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                for (proj, label) in [(true, t("ce projet")), (false, t("tous les projets"))] {
+                    let on = self.project == proj;
+                    let text = egui::RichText::new(label).size(11.5).color(if on { theme::ACCENT_TEXT } else { theme::FAINT });
+                    if ui.add(egui::Button::new(text).frame(on).small()).clicked() {
+                        self.project = proj;
+                    }
+                }
+            });
+        });
+        let steps: Vec<(String, String)> = inspectlist::allowed_levels(&self.code).into_iter().map(|l| (l.to_string(), inspectlist::level_label(l).to_string())).collect();
+        let current = self.current().to_string();
+        let mut hits = Vec::new();
+        let chosen = ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            super::settingsform::notches(ui, "intention-level", &steps, &current, &self.default, None, false, &mut hits)
+        }).inner;
+        ui.add_space(4.0);
+        chosen.map(|l| self.pick(&l))
+    }
+}
+
+/// La gravité dans un menu contextuel : le même curseur, sans sous-menu ; le choix fait. La
+/// portée choisie est gardée d'une image à l'autre.
+pub(super) fn level_menu(ui: &mut Ui, code: &str, global: &str, project: Option<&str>, default: &str) -> Option<LevelPick> {
+    let id = ui.scope_id().with(("level-menu", code));
+    let mut b = ui.data(|d| d.get_temp::<LevelBox>(id)).filter(|b| b.global == global && b.project_level.as_deref() == project).or_else(|| LevelBox::new(code, global.into(), project.map(String::from), default.into()))?;
+    widgets::width(ui, 360.0);
+    let pick = b.show(ui);
+    ui.data_mut(|d| d.insert_temp(id, b));
+    pick
 }
 
 /// Le nouveau texte du fichier après ce choix.
@@ -222,17 +277,18 @@ mod tests {
         t.doc.set_cursor(p, false);
         h.frame(Vec::new());
         h.cmd(Cmd::ShowIntentions);
-        let levels = match &h.app.overlay {
-            Overlay::Intentions { levels, .. } => levels.clone(),
+        let mut b = match &h.app.overlay {
+            Overlay::Intentions { levels, .. } => levels.clone().expect("pas de curseur de gravité"),
             _ => panic!("pas de menu d'Alt-Entrée"),
         };
-        assert_eq!(levels.len(), 10, "{levels:?}");
+        assert_eq!(b.current(), "warning");
         // Une erreur sûre : seulement aucun / erreur, pour chaque portée.
         assert_eq!(entries("unknown-function", "error", None, "error").len(), 4);
         assert!(entries("syntax", "error", None, "error").is_empty());
         // Ce projet : « Faible ».
         let ctx = h.ctx.clone();
-        let weak = levels.iter().find(|(_, p)| p.project && p.level == "weak").unwrap().1.clone();
+        b.project = true;
+        let weak = b.pick("weak");
         h.app.overlay = Overlay::None;
         h.app.set_inspection_level(&ctx, &weak);
         let proj = std::fs::read_to_string(crate::diagfilter::project_file(&dir)).unwrap();
@@ -240,14 +296,16 @@ mod tests {
         assert!(!std::fs::read_to_string(&settings).unwrap().contains("unreachable"));
         assert_eq!(h.app.tool_diags[&file]["tenet"][0].severity, Severity::Weak, "pas appliqué tout de suite");
         // Tous les projets : « Erreur », puis « Annuler ».
-        let err = levels.iter().find(|(_, p)| !p.project && p.level == "error").unwrap().1.clone();
+        b.project = false;
+        let err = b.pick("error");
         h.app.set_inspection_level(&ctx, &err);
         assert!(std::fs::read_to_string(&settings).unwrap().contains("\"unreachable\": \"error\""));
         assert!(h.app.level_undo.is_some());
         h.app.undo_inspection_level(&ctx);
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{\n  \"language\": \"fr\"\n}\n");
         // Retour au défaut pour le projet : l'entrée part.
-        let back = levels.iter().find(|(_, p)| p.project && p.level == "warning").unwrap().1.clone();
+        b.project = true;
+        let back = b.pick("warning");
         h.app.set_inspection_level(&ctx, &back);
         assert!(!std::fs::read_to_string(crate::diagfilter::project_file(&dir)).unwrap().contains("unreachable"));
         let _ = std::fs::remove_dir_all(&dir);
