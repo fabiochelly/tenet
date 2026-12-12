@@ -65,7 +65,7 @@ pub struct Settings {
     /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
     /// en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.
     pub breadcrumbs: bool,
-    /// Look des onglets : « pill » (boutons), « neon » (lueur néon bleue au pied),
+    /// Look des onglets : « neon » (lueur néon bleue au pied, par défaut), « pill » (boutons),
     /// « ember » (lueur orange au pied), « chrome » (onglet actif fondu dans l'éditeur),
     /// « segmented » (contrôle segmenté), « minimal » (texte seul, trait fondu au pied),
     /// « prism » (contour dégradé), « inset » (onglet enfoncé), « glass » (verre fumé),
@@ -76,10 +76,9 @@ pub struct Settings {
     /// ou une forme et une couleur : « brackets-white » « brackets-pink » « brackets-gold »
     /// « brackets-blue » « frame-white » « frame-pink » « frame-gold » « frame-blue ».
     pub usage_style: String,
-    /// Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white »
-    /// (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule
-    /// fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol),
-    /// « minimal » (pouce seul, qui s'efface quand on ne défile plus).
+    /// Pouce de la barre de défilement : « frame » (cadre d'accent), « frame-white »
+    /// (le même cadre, en blanc), « pill » (pilule fine qui s'élargit au survol), « line »
+    /// (trait d'accent qui devient un pouce au survol, par défaut).
     pub scrollbar_style: String,
     /// Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).
     pub scrollbar_radius: u32,
@@ -201,9 +200,9 @@ impl Default for Settings {
             disabled_inspections: Vec::new(),
             usage_counts: true,
             breadcrumbs: false,
-            tab_style: "pill".into(),
+            tab_style: "neon".into(),
             usage_style: "brackets-gold".into(),
-            scrollbar_style: "frame".into(),
+            scrollbar_style: "line".into(),
             scrollbar_radius: 0,
             selection_style: "outline".into(),
             syntax_theme: "graphite".into(),
