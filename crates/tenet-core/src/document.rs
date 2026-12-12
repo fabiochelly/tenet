@@ -102,6 +102,8 @@ pub struct Document {
     /// Fichier pathologique (minifié, imbriqué à l'extrême, énorme) ouvert en mode simplifié :
     /// texte brut, sans analyse ; l'édition reste complète.
     pub simplified: Option<Simplified>,
+    /// Encodage du fichier, gardé à l'enregistrement (UTF-16 et Windows-1252 compris).
+    pub encoding: crate::encoding::Encoding,
 }
 
 /// Pourquoi un fichier est ouvert en mode simplifié.
@@ -258,6 +260,7 @@ impl Document {
             tracked: Vec::new(),
             wrap: None,
             simplified: None,
+            encoding: crate::encoding::Encoding::Utf8,
         }
     }
 
@@ -277,12 +280,15 @@ impl Document {
 
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let bytes = read_regular(path)?;
-        let text = String::from_utf8_lossy(&bytes);
+        let (text, encoding) = crate::encoding::decode(&bytes);
         if let Some(why) = simplified_for(&text, path) {
-            return Ok(Self::new_simplified(&text, path, why, true));
+            let mut doc = Self::new_simplified(&text, path, why, true);
+            doc.encoding = encoding;
+            return Ok(doc);
         }
         let mut doc = Self::new(&text, Language::from_path(path));
         doc.path = Some(path.to_path_buf());
+        doc.encoding = encoding;
         Ok(doc)
     }
 
@@ -290,13 +296,16 @@ impl Document {
     /// qu'un autre fil l'analyse. [`Self::adopt_syntax`] y mettra l'analyse.
     pub fn open_plain(path: &Path) -> std::io::Result<Self> {
         let bytes = read_regular(path)?;
-        let text = String::from_utf8_lossy(&bytes);
+        let (text, encoding) = crate::encoding::decode(&bytes);
         if let Some(why) = simplified_for(&text, path) {
-            return Ok(Self::new_simplified(&text, path, why, false));
+            let mut doc = Self::new_simplified(&text, path, why, false);
+            doc.encoding = encoding;
+            return Ok(doc);
         }
         let mut doc = Self::new(&text, Language::Plain);
         doc.language = Language::from_path(path);
         doc.path = Some(path.to_path_buf());
+        doc.encoding = encoding;
         Ok(doc)
     }
 
@@ -332,10 +341,21 @@ impl Document {
             return Ok(());
         };
         let tmp = path.with_extension(format!("{}.tenet-tmp", path.extension().and_then(|e| e.to_str()).unwrap_or("")));
+        // Un autre encodage que l'UTF-8 : converti d'abord (un caractère impossible en
+        // Windows-1252 arrête tout avant d'écrire quoi que ce soit).
+        let converted = match self.encoding {
+            crate::encoding::Encoding::Utf8 | crate::encoding::Encoding::Utf8Lossy => None,
+            enc => Some(crate::encoding::encode(&self.rope.to_string(), enc)?.into_owned()),
+        };
         {
             let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-            for chunk in self.rope.chunks() {
-                std::io::Write::write_all(&mut file, chunk.as_bytes())?;
+            match &converted {
+                Some(bytes) => std::io::Write::write_all(&mut file, bytes)?,
+                None => {
+                    for chunk in self.rope.chunks() {
+                        std::io::Write::write_all(&mut file, chunk.as_bytes())?;
+                    }
+                }
             }
             std::io::Write::flush(&mut file)?;
         }
