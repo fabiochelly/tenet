@@ -470,8 +470,11 @@ pub struct EditorView {
     pub param_dismissed: Option<usize>,
     /// Survol : position sous la souris, depuis quand, déjà demandée.
     hover: Option<(usize, Instant, bool)>,
-    /// Position survolée assez longtemps : l'application cherche sa documentation.
-    pub hover_request: Option<usize>,
+    /// Position survolée assez longtemps : l'application cherche sa documentation ; `true` :
+    /// Ctrl enfoncé, la forme courte.
+    pub hover_request: Option<(usize, bool)>,
+    /// Ctrl + survol : le mot sous la souris, souligné comme un lien.
+    link_word: Option<Range<usize>>,
     /// Commande choisie dans le menu du clic droit, pour l'application.
     pub menu_request: Option<crate::commands::Cmd>,
     /// Place occupée par la bulle de documentation (la souris peut y aller sans la fermer).
@@ -534,6 +537,7 @@ impl Default for EditorView {
             param_dismissed: None,
             hover: None,
             hover_request: None,
+            link_word: None,
             menu_request: None,
             doc_rect: Rect::NOTHING,
             pad_velocity: Vec2::ZERO,
@@ -1512,12 +1516,25 @@ impl EditorView {
         // ---- survol : la documentation du nom sous la souris, après un court arrêt.
         let pointer = hover_p.filter(|p| text_rect.contains(*p));
         let over_doc = ui.ctx().pointer_hover_pos().is_some_and(|p| self.doc_rect.expand(6.0).contains(p));
-        if opts.hover_docs && !over_doc {
+        // Ctrl + survol (comme IntelliJ) : le nom se souligne et sa forme courte vient vite,
+        // même sans la documentation au survol. Ctrl lâché, elle s'en va (le survol simple
+        // reprend son délai).
+        let ctrl = ui.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt);
+        if !ctrl && self.doc_popup.as_ref().is_some_and(|d| d.hover && d.short) {
+            self.doc_popup = None;
+            self.hover = None;
+        }
+        self.link_word = None;
+        if (opts.hover_docs || ctrl) && !over_doc {
             let buttons = ui.input(|i| i.pointer.any_down());
             match pointer.filter(|_| !buttons) {
                 Some(p) => {
                     let pos = self.pos_at(ui, doc, m, text_rect, p);
-                    let same_word = self.hover.is_some_and(|(h, _, _)| doc.word_at_most(h, 256) == doc.word_at_most(pos, 256));
+                    let word = doc.word_at_most(pos, 256);
+                    if ctrl {
+                        self.link_word = word.clone().filter(|w| !w.is_empty() && doc.rope.get_char(w.start).is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$'));
+                    }
+                    let same_word = self.hover.is_some_and(|(h, _, _)| doc.word_at_most(h, 256) == word);
                     if !same_word {
                         self.hover = Some((pos, Instant::now(), false));
                         if self.doc_popup.as_ref().is_some_and(|d| d.hover) {
@@ -1532,10 +1549,10 @@ impl EditorView {
                         && !*asked
                         && !self.diag_card_shown
                     {
-                        let wait = Duration::from_millis(450);
+                        let wait = Duration::from_millis(if ctrl { 150 } else { 450 });
                         if since.elapsed() >= wait {
                             *asked = true;
-                            self.hover_request = Some(*h);
+                            self.hover_request = Some((*h, ctrl));
                         } else {
                             ui.ctx().request_repaint_after(wait - since.elapsed());
                         }
@@ -2987,6 +3004,15 @@ impl EditorView {
             if y + m.line_h > rect.top() && y < rect.bottom() {
                 param_rect = crate::docpop::draw(ui, pp, at, above, &m.font, bounds);
             }
+        }
+        // Ctrl + survol : le nom souligné comme un lien (Ctrl-clic y mène).
+        if let Some(w) = self.link_word.clone()
+            && doc.line_of(w.start) == doc.line_of(w.end)
+        {
+            let (x0, y) = char_pos(w.start);
+            let (x1, _) = char_pos(w.end);
+            let base = (y + m.line_h - 2.0).round() + 0.5;
+            ui.painter().with_clip_rect(text_rect).hline(x0..=x1, base, Stroke::new(1.0, theme::ACCENT_TEXT));
         }
         self.doc_rect = Rect::NOTHING;
         if let Some(dp) = &self.doc_popup {
