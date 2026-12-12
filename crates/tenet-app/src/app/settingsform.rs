@@ -169,7 +169,7 @@ pub(super) fn bulk_changes(rows: &[inspectlist::Row], level: Option<&str>, proje
 /// Un curseur à crans (du plus laxiste au plus sévère) : `steps` (valeur, libellé), la valeur
 /// en cours, celle par défaut (marquée d'un point), et sous chaque cran une ligne facultative
 /// (`notes`). Renvoie le cran choisi (clic ou glissé). Zones de test : « id:valeur ».
-fn notches(ui: &mut Ui, id: &str, steps: &[(String, String)], current: &str, default: &str, notes: Option<&[String]>, compact: bool, hits: &mut Vec<(String, Rect)>) -> Option<String> {
+pub(super) fn notches(ui: &mut Ui, id: &str, steps: &[(String, String)], current: &str, default: &str, notes: Option<&[String]>, compact: bool, hits: &mut Vec<(String, Rect)>) -> Option<String> {
     let n = steps.len().max(1);
     let width = if compact { ui.available_width().min(70.0 * n as f32) } else { ui.available_width() };
     let label_h = if compact { 13.0 } else { 15.0 };
@@ -268,11 +268,31 @@ fn toggle(ui: &mut Ui, on: bool) -> egui::Response {
 }
 
 /// Des boutons segmentés ; renvoie celui cliqué et celui survolé.
+/// Un champ de recherche : une loupe à gauche, sans texte d'invite.
+fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> egui::Response {
+    Frame::new()
+        .fill(theme::RAISE)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(6.0)
+        .inner_margin(Margin { left: 26, right: 6, top: 3, bottom: 3 })
+        .show(ui, |ui| {
+            let resp = ui.add(egui::TextEdit::singleline(text).frame(egui::Frame::NONE).desired_width((width - 34.0).max(40.0)));
+            let r = resp.rect;
+            crate::icons::paint(ui.painter(), crate::icons::Icon::IjSearch, Rect::from_center_size(egui::pos2(r.left() - 13.0, r.center().y), vec2(14.0, 14.0)), theme::MUTED);
+            resp
+        })
+        .inner
+}
+
 fn segmented(ui: &mut Ui, id: &str, items: &[(String, String)], current: &str, default: &str, hits: &mut Vec<(String, Rect)>) -> (Option<String>, Option<String>) {
     let mut clicked = None;
     let mut hovered = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
+        // Les boutons ne grossissent pas au survol (egui les « gonfle » d'un pixel).
+        let w = &mut ui.visuals_mut().widgets;
+        w.hovered.expansion = 0.0;
+        w.active.expansion = 0.0;
         for (value, label) in items {
             let on = value == current;
             let text = RichText::new(label).size(11.5).color(if on { Color32::WHITE } else if value == default { theme::TEXT } else { theme::MUTED });
@@ -386,7 +406,7 @@ impl App {
             }
             ui.add_space(4.0);
         } else if !project_file {
-            ui.add(egui::TextEdit::singleline(&mut self.form.search).hint_text(t("Rechercher un réglage…")).desired_width(f32::INFINITY));
+            search_field(ui, &mut self.form.search, ui.available_width());
             ui.add_space(4.0);
         }
         if !valid {
@@ -625,7 +645,7 @@ fn field(
     let r = out.response.rect;
     form.hits.push((format!("field:{key}"), r));
     if form.scroll_to.as_deref() == Some(key) {
-        ui.scroll_to_rect(r, Some(Align::Center));
+        ui.scroll_to_rect(r, Some(Align::Min));
         form.scroll_to = None;
     }
     // Un clic dans le champ (au relâché, après celui du contrôle) : le curseur du JSON sur
@@ -717,7 +737,7 @@ fn control(
                 hover_preview(form, key, hovered);
             } else {
                 let mut hovered = None;
-                egui::ComboBox::from_id_salt(("form-combo", key)).selected_text(if cur.is_empty() { t("(défaut)").to_string() } else { cur.clone() }).width(ui.available_width().min(320.0)).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(("form-combo", key)).selected_text(if cur.is_empty() { t("(défaut)").to_string() } else { cur.clone() }).width(ui.available_width().min(320.0)).icon(widgets::combo_chevron).show_ui(ui, |ui| {
                     for v in &values {
                         let label = if v == default { format!("{v}  · {}", t("défaut")) } else { v.clone() };
                         let resp = ui.selectable_label(*v == cur, label);
@@ -940,8 +960,9 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
     };
     let levels: BTreeMap<String, String> = source.get("inspection_levels").and_then(|v| v.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
     let disabled: Vec<String> = source.get("disabled_inspections").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut form.inspect_filter).hint_text(t("Filtrer les inspections…")).desired_width((ui.available_width() - 200.0).max(80.0)));
+        search_field(ui, &mut form.inspect_filter, (ui.available_width() - 200.0).max(80.0));
         ui.checkbox(&mut form.only_changed, t("seulement les modifiées"));
     });
     ui.add_space(4.0);
@@ -971,14 +992,14 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Toutes les")).size(11.0).color(theme::MUTED));
             let from = form.bulk_from.get_or_insert_with(|| "weak".into());
-            egui::ComboBox::from_id_salt("bulk-from").selected_text(inspectlist::level_label(from)).width(110.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("bulk-from").selected_text(inspectlist::level_label(from)).width(110.0).icon(widgets::combo_chevron).show_ui(ui, |ui| {
                 for l in inspectlist::LEVELS {
                     ui.selectable_value(from, l.to_string(), inspectlist::level_label(l));
                 }
             });
             ui.label("→");
             let to = form.bulk_to.get_or_insert_with(|| "off".into());
-            egui::ComboBox::from_id_salt("bulk-to").selected_text(if to.is_empty() { t("Défaut") } else { inspectlist::level_label(to) }).width(110.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("bulk-to").selected_text(if to.is_empty() { t("Défaut") } else { inspectlist::level_label(to) }).width(110.0).icon(widgets::combo_chevron).show_ui(ui, |ui| {
                 for l in inspectlist::LEVELS {
                     ui.selectable_value(to, l.to_string(), inspectlist::level_label(l));
                 }
