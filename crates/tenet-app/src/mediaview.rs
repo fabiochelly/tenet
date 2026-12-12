@@ -603,7 +603,7 @@ mod tests {
         std::fs::write(&ok, &full).unwrap();
         let (ci, dims, fmt) = load_image(&ok, 128).unwrap();
         assert_eq!((dims, fmt), ([300, 300], "PNG"));
-        assert!(ci.size[0] <= 128 && ci.size[1] <= 128);
+        assert!(ci.resolution()[0] <= 128 && ci.resolution()[1] <= 128);
         std::fs::remove_dir_all(&dir).ok();
     }
 

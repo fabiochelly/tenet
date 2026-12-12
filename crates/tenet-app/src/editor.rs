@@ -856,12 +856,13 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
         }
         format.line_height = line_height;
         let leading_space = if job.sections.is_empty() { extras.lead } else { 0.0 };
-        job.sections.push(egui::text::LayoutSection { leading_space, byte_range: egui::text::ByteIndex(byte_of[i])..egui::text::ByteIndex(byte_of[j]), format });
+        job.sections.push(egui::text::LayoutSection { leading_space, wrap_indent: 0.0, byte_range: egui::text::ByteIndex(byte_of[i])..egui::text::ByteIndex(byte_of[j]), format });
         i = j;
     }
     if job.sections.is_empty() {
         job.sections.push(egui::text::LayoutSection {
             leading_space: extras.lead,
+            wrap_indent: 0.0,
             byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(0),
             format: TextFormat { font_id: m.font.clone(), ..Default::default() },
         });

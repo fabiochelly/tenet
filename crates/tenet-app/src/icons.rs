@@ -151,7 +151,7 @@ fn texture(ctx: &Context, icon: Icon, px: [u32; 2]) -> Slot {
         return *s;
     }
     let image = rasterize(icon, px);
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     if w > PAGE || h > PAGE {
         let tex = ctx.load_texture(format!("icon-{}-{w}x{h}", icon.name()), image, TextureOptions::LINEAR);
         let slot = Slot { tex: tex.id(), uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), size: [w as u32, h as u32] };
