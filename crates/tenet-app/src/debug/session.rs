@@ -63,6 +63,33 @@ pub struct Scope {
     pub expensive: bool,
 }
 
+/// Une expression évaluée hors de la console : survol de l'éditeur, fenêtre « Évaluer ».
+#[derive(Clone, Debug, PartialEq)]
+pub struct Eval {
+    pub expr: String,
+    /// La valeur (`name` : l'expression ; `reference` non nulle : dépliable), ou l'erreur.
+    pub result: Result<Var, String>,
+}
+
+/// Où va le résultat d'une évaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Survol de l'éditeur (contexte DAP `hover` : sans effet de bord).
+    Hover,
+    /// Fenêtre « Évaluer l'expression » (contexte `repl` : instructions permises).
+    Dialog,
+}
+
+/// Un filtre de points d'arrêt sur exception proposé par l'adaptateur
+/// (`exceptionBreakpointFilters` : « raised », « uncaught »…).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExFilter {
+    pub filter: String,
+    pub label: String,
+    pub description: String,
+    pub on: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
     Out,
@@ -98,6 +125,15 @@ pub struct State {
     /// Augmente à chaque arrêt : l'interface ouvre alors le fichier.
     pub stops: u64,
     pub adapter: Option<Adapter>,
+    /// Survol de l'éditeur et fenêtre « Évaluer » : la dernière évaluation de chacun.
+    pub hover: Option<Eval>,
+    pub inspect: Option<Eval>,
+    /// Points d'arrêt sur exception : les filtres de l'adaptateur, cochés ou non.
+    pub exceptions: Vec<ExFilter>,
+    /// L'adaptateur sait changer la valeur d'une variable (`setVariable`).
+    pub can_set_variable: bool,
+    /// « Exécuter jusqu'au curseur » : le point d'arrêt temporaire, jusqu'à l'arrêt suivant.
+    pub run_to: Option<(PathBuf, usize)>,
 }
 
 impl Default for State {
@@ -117,6 +153,11 @@ impl Default for State {
             listen: false,
             stops: 0,
             adapter: None,
+            hover: None,
+            inspect: None,
+            exceptions: Vec::new(),
+            can_set_variable: false,
+            run_to: None,
         }
     }
 }
@@ -181,6 +222,15 @@ pub enum Order {
     /// Une expression de la console.
     Evaluate(String),
     Watches(Vec<String>),
+    /// Exécuter jusqu'à cette ligne (comptée depuis 0) : point d'arrêt temporaire, puis
+    /// continuer ; il est retiré à l'arrêt suivant, quel qu'il soit.
+    RunToCursor(PathBuf, usize),
+    /// Évaluer pour le survol ou la fenêtre « Évaluer ».
+    Inspect(Slot, String),
+    /// Changer la valeur d'une variable : (référence de son conteneur, nom, nouvelle valeur).
+    SetVariable(i64, String, String),
+    /// Les filtres d'exception cochés.
+    Exceptions(Vec<String>),
 }
 
 enum Msg {
@@ -197,28 +247,43 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(ctx: &egui::Context, request: launch::Request, breakpoints: Vec<Breakpoint>, watches: Vec<String>) -> Session {
+    /// `exceptions` : les filtres d'exception choisis, par adaptateur (absent : ceux de
+    /// l'adaptateur par défaut).
+    pub fn start(ctx: &egui::Context, request: launch::Request, breakpoints: Vec<Breakpoint>, watches: Vec<String>, exceptions: ExChoice) -> Session {
         let state = Arc::new(Mutex::new(State { listen: request.listen, status: Status::Starting(t("Préparation…").into()), ..State::default() }));
         let (tx, rx) = channel();
-        let w = Worker {
-            ctx: ctx.clone(),
-            state: state.clone(),
-            tx: tx.clone(),
-            rx,
-            conns: Vec::new(),
-            active: 0,
-            tcp: None,
-            breakpoints,
-            sent: HashSet::new(),
-            bp_ids: HashMap::new(),
-            watches,
-            ended: false,
-            children: Vec::new(),
-            plan: None,
-        };
+        let w = Worker::new(ctx, state.clone(), tx.clone(), rx, breakpoints, watches, exceptions);
         let req = request.clone();
         std::thread::Builder::new().name("tenet-debug".into()).spawn(move || w.run(req)).ok();
         Session { tx, state, request }
+    }
+
+    /// Une session sur un adaptateur déjà là (tests : le faux adaptateur en mémoire), vu comme
+    /// debugpy, lancé par un `launch` vide.
+    #[cfg(test)]
+    pub fn with_adapter(ctx: &egui::Context, reader: Box<dyn std::io::Read + Send>, writer: Box<dyn std::io::Write + Send>, breakpoints: Vec<Breakpoint>, watches: Vec<String>, exceptions: ExChoice) -> Session {
+        let state = Arc::new(Mutex::new(State { status: Status::Starting(String::new()), adapter: Some(Adapter::Debugpy), ..State::default() }));
+        let (tx, rx) = channel();
+        let mut w = Worker::new(ctx, state.clone(), tx.clone(), rx, breakpoints, watches, exceptions);
+        std::thread::spawn(move || {
+            let t2 = w.tx.clone();
+            let client = Client::new(reader, writer, move |i| {
+                let _ = t2.send(Msg::Dap(0, i));
+            });
+            w.conns.push(Conn { client: Arc::new(client), caps: Value::Null, initialized: false, terminated: false });
+            w.adapter = Some(Adapter::Debugpy);
+            match w.handshake(0, Adapter::Debugpy, "launch", json!({})) {
+                Ok(()) => {
+                    if !w.ended && !w.state.lock().is_ok_and(|s| s.paused()) {
+                        w.status(Status::Running);
+                    }
+                    w.event_loop();
+                }
+                Err(e) => w.status(Status::Ended(Some(e))),
+            }
+            w.shutdown();
+        });
+        Session { tx, state, request: launch::Request { root: PathBuf::new(), file: None, line: 0, text: String::new(), listen: false } }
     }
 
     pub fn send(&self, o: Order) {
@@ -235,6 +300,9 @@ impl Drop for Session {
         let _ = self.tx.send(Msg::Order(Order::Stop));
     }
 }
+
+/// Filtres d'exception choisis, par adaptateur (`Adapter::id`).
+pub type ExChoice = std::collections::BTreeMap<String, Vec<String>>;
 
 struct Conn {
     client: Arc<Client>,
@@ -263,11 +331,38 @@ struct Worker {
     /// Les programmes lancés pour l'adaptateur (`runInTerminal`) : les nôtres, arrêtés à la fin.
     children: Vec<Child>,
     plan: Option<Plan>,
+    adapter: Option<Adapter>,
+    /// Filtres d'exception choisis (par adaptateur) ; ceux de cette session une fois connue.
+    ex_choice: ExChoice,
+    /// « Exécuter jusqu'au curseur » en cours : la ligne du point d'arrêt temporaire.
+    run_to: Option<(PathBuf, usize)>,
 }
 
 const SHORT: Duration = Duration::from_secs(10);
 
 impl Worker {
+    fn new(ctx: &egui::Context, state: Arc<Mutex<State>>, tx: Sender<Msg>, rx: Receiver<Msg>, breakpoints: Vec<Breakpoint>, watches: Vec<String>, ex_choice: ExChoice) -> Worker {
+        Worker {
+            ctx: ctx.clone(),
+            state,
+            tx,
+            rx,
+            conns: Vec::new(),
+            active: 0,
+            tcp: None,
+            breakpoints,
+            sent: HashSet::new(),
+            bp_ids: HashMap::new(),
+            watches,
+            ended: false,
+            children: Vec::new(),
+            plan: None,
+            adapter: None,
+            ex_choice,
+            run_to: None,
+        }
+    }
+
     fn with(&self, f: impl FnOnce(&mut State)) {
         if let Ok(mut s) = self.state.lock() {
             f(&mut s);
@@ -340,6 +435,7 @@ impl Worker {
         let (request, config) = (plan.request.clone(), plan.config.clone());
         let adapter = plan.adapter;
         let listen = plan.listen;
+        self.adapter = Some(adapter);
         self.plan = Some(plan);
         self.handshake(0, adapter, &request, config)?;
         if listen {
@@ -541,11 +637,25 @@ impl Worker {
             "stopped" => {
                 self.active = i;
                 let thread = body.get("threadId").and_then(Value::as_i64);
-                let reason = body.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                let mut reason = body.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
                 let description = body.get("text").or_else(|| body.get("description")).and_then(Value::as_str).unwrap_or("").to_string();
-                self.with(|s| s.thread = thread.or(s.thread));
+                let can_set = self.conns.get(i).is_some_and(|c| c.caps.get("supportsSetVariable").and_then(Value::as_bool).unwrap_or(false));
+                self.with(|s| {
+                    s.thread = thread.or(s.thread);
+                    s.can_set_variable = can_set;
+                });
                 // La pile d'abord : l'interface voit la pause avec ses cadres et ses variables.
                 self.refresh_stack();
+                // « Exécuter jusqu'au curseur » : le point d'arrêt temporaire s'en va, quel que
+                // soit l'arrêt (un autre point d'arrêt, une exception, une pause).
+                if let Some((path, line)) = self.run_to.take() {
+                    let here = self.state.lock().ok().and_then(|s| s.current_frame().map(|f| (f.path.clone(), f.line)));
+                    if here == Some((Some(path.clone()), line)) && reason == "breakpoint" && !self.breakpoints.iter().any(|b| b.path == path && b.line == line && !b.disabled) {
+                        reason = "cursor".into();
+                    }
+                    self.with(|s| s.run_to = None);
+                    self.resend_breakpoints(&path);
+                }
                 // Arrêté sur un point d'arrêt : il est vérifié, quoi qu'ait dit l'adaptateur.
                 if reason == "breakpoint" {
                     self.with(|s| {
@@ -619,7 +729,38 @@ impl Worker {
             s.frames.clear();
             s.scopes.clear();
             s.children.clear();
+            s.hover = None;
+            s.inspect = None;
         });
+    }
+
+    /// Les points d'arrêt d'un fichier, renvoyés à toutes les connexions prêtes.
+    fn resend_breakpoints(&mut self, path: &Path) {
+        for i in 0..self.conns.len() {
+            if self.conns[i].initialized && !self.conns[i].terminated {
+                self.set_breakpoints(i, path);
+            }
+        }
+    }
+
+    /// Les filtres d'exception cochés de cette session : le choix de l'utilisateur pour cet
+    /// adaptateur s'il y en a un, sinon ceux que l'adaptateur active par défaut.
+    fn exception_filters(&self, caps: &Value) -> Option<Vec<ExFilter>> {
+        let filters = caps.get("exceptionBreakpointFilters").and_then(Value::as_array)?;
+        let choice = self.adapter.and_then(|a| self.ex_choice.get(a.id()));
+        Some(
+            filters
+                .iter()
+                .filter_map(|f| {
+                    let filter = f.get("filter").and_then(Value::as_str)?.to_string();
+                    let on = match choice {
+                        Some(c) => c.contains(&filter),
+                        None => f.get("default").and_then(Value::as_bool).unwrap_or(false),
+                    };
+                    Some(ExFilter { label: f.get("label").and_then(Value::as_str).unwrap_or(&filter).to_string(), description: f.get("description").and_then(Value::as_str).unwrap_or("").to_string(), filter, on })
+                })
+                .collect(),
+        )
     }
 
     /// Les points d'arrêt de tous les fichiers, les exceptions, configurationDone.
@@ -635,10 +776,17 @@ impl Worker {
         }
         let Some(c) = self.client(i) else { return };
         let caps = self.conns[i].caps.clone();
-        if let Some(filters) = caps.get("exceptionBreakpointFilters").and_then(Value::as_array) {
-            // Les filtres actifs par défaut (debugpy : exceptions non attrapées).
-            let on: Vec<Value> = filters.iter().filter(|f| f.get("default").and_then(Value::as_bool).unwrap_or(false)).filter_map(|f| f.get("filter").cloned()).collect();
+        // Les filtres choisis, sinon ceux actifs par défaut (debugpy : exceptions non attrapées).
+        // Envoyé même vide quand l'adaptateur annonce des filtres.
+        if let Some(filters) = self.exception_filters(&caps) {
+            let on: Vec<&str> = filters.iter().filter(|f| f.on).map(|f| f.filter.as_str()).collect();
             let _ = c.request("setExceptionBreakpoints", json!({ "filters": on }), SHORT);
+            // js-debug : la coquille et la fille annoncent les mêmes ; la première liste suffit.
+            self.with(|s| {
+                if s.exceptions.is_empty() {
+                    s.exceptions = filters;
+                }
+            });
         }
         if caps.get("supportsConfigurationDoneRequest").and_then(Value::as_bool).unwrap_or(false) {
             let _ = c.request("configurationDone", Value::Null, SHORT);
@@ -661,7 +809,14 @@ impl Worker {
                 v
             })
             .collect();
-        let lines: Vec<usize> = list.iter().map(|b| b.line).collect();
+        let mut bps = bps;
+        let mut lines: Vec<usize> = list.iter().map(|b| b.line).collect();
+        // « Exécuter jusqu'au curseur » : un point d'arrêt de plus, sauf s'il y en a déjà un.
+        let temp = self.run_to.as_ref().filter(|(p, l)| p == path && !lines.contains(l)).map(|r| r.1);
+        if let Some(l) = temp {
+            bps.push(json!({ "line": l + 1 }));
+            lines.push(l);
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let r = c.request("setBreakpoints", json!({ "source": { "path": path, "name": name }, "breakpoints": bps, "sourceModified": false }), SHORT);
         self.sent.insert(path.to_path_buf());
@@ -670,6 +825,15 @@ impl Worker {
         let mut rejected = Vec::new();
         for (k, a) in answers.iter().enumerate() {
             let Some(&line) = lines.get(k) else { break };
+            if temp == Some(line) {
+                // Le point temporaire n'a pas de pastille : un refus va dans la console.
+                if a.get("verified").and_then(Value::as_bool) == Some(false)
+                    && let Some(m) = a.get("message").and_then(Value::as_str).filter(|m| !m.is_empty())
+                {
+                    self.log(LineKind::Error, &tr!("Exécuter jusqu'au curseur, ligne {} : {}", line + 1, m));
+                }
+                continue;
+            }
             if let Some(id) = a.get("id").and_then(Value::as_i64) {
                 self.bp_ids.insert(id, (path.to_path_buf(), line));
             }
@@ -789,10 +953,82 @@ impl Worker {
             Order::Breakpoints(path, list) => {
                 self.breakpoints.retain(|b| b.path != path);
                 self.breakpoints.extend(list);
-                for i in 0..self.conns.len() {
-                    if self.conns[i].initialized && !self.conns[i].terminated {
-                        self.set_breakpoints(i, &path);
+                self.resend_breakpoints(&path);
+            }
+            Order::RunToCursor(path, line) => {
+                // Un autre « jusqu'au curseur » en cours : il est remplacé.
+                if let Some((old, _)) = self.run_to.take()
+                    && old != path
+                {
+                    self.resend_breakpoints(&old);
+                }
+                self.run_to = Some((path.clone(), line));
+                self.with(|s| s.run_to = Some((path.clone(), line)));
+                self.resend_breakpoints(&path);
+                let paused = self.state.lock().is_ok_and(|s| s.paused());
+                if paused
+                    && let Some(c) = c
+                    && let Some(thread) = self.thread()
+                {
+                    self.running();
+                    let _ = c.send("continue", json!({ "threadId": thread }));
+                }
+            }
+            Order::Inspect(slot, expr) => {
+                let Some(c) = c else { return };
+                let frame = self.state.lock().ok().and_then(|s| s.current_frame().map(|f| f.id));
+                if frame.is_none() {
+                    return;
+                }
+                let context = match slot {
+                    Slot::Hover => "hover",
+                    Slot::Dialog => "repl",
+                };
+                let result = evaluate_var(&c, &expr, frame, context);
+                // Une valeur dépliable : son premier niveau tout de suite (l'arbre s'ouvre déplié).
+                let kids = result.as_ref().ok().filter(|v| v.reference != 0).map(|v| (v.reference, variables(&c, v.reference)));
+                let e = Eval { expr, result };
+                self.with(|s| {
+                    if let Some((r, vars)) = kids {
+                        s.children.insert(r, vars);
                     }
+                    match slot {
+                        Slot::Hover => s.hover = Some(e),
+                        Slot::Dialog => s.inspect = Some(e),
+                    }
+                });
+            }
+            Order::SetVariable(parent, name, value) => {
+                let Some(c) = c else { return };
+                match c.request("setVariable", json!({ "variablesReference": parent, "name": name, "value": value }), SHORT) {
+                    Ok(_) => {
+                        // Le conteneur relu (les valeurs liées changent avec), puis la surveillance.
+                        let vars = variables(&c, parent);
+                        self.with(|s| {
+                            s.children.insert(parent, vars);
+                        });
+                        self.eval_watches();
+                    }
+                    Err(e) => self.log(LineKind::Error, &tr!("{} : {}", name, e)),
+                }
+            }
+            Order::Exceptions(list) => {
+                if let Some(a) = self.adapter {
+                    self.ex_choice.insert(a.id().to_string(), list.clone());
+                }
+                self.with(|s| {
+                    for f in &mut s.exceptions {
+                        f.on = list.contains(&f.filter);
+                    }
+                });
+                for i in 0..self.conns.len() {
+                    let conn = &self.conns[i];
+                    if !conn.initialized || conn.terminated {
+                        continue;
+                    }
+                    let Some(filters) = self.exception_filters(&conn.caps) else { continue };
+                    let on: Vec<&str> = filters.iter().filter(|f| f.on).map(|f| f.filter.as_str()).collect();
+                    let _ = conn.client.request("setExceptionBreakpoints", json!({ "filters": on }), SHORT);
                 }
             }
             Order::Frame(k) => self.select_frame(k),
@@ -973,12 +1209,22 @@ pub fn variables(c: &Client, reference: i64) -> Vec<Var> {
 }
 
 fn evaluate(c: &Client, expr: &str, frame: Option<i64>, context: &str) -> Result<(String, i64), String> {
+    evaluate_var(c, expr, frame, context).map(|v| (v.value, v.reference))
+}
+
+/// Évalue : la valeur, son type et sa référence (non nulle : des enfants).
+fn evaluate_var(c: &Client, expr: &str, frame: Option<i64>, context: &str) -> Result<Var, String> {
     let mut args = json!({ "expression": expr, "context": context });
     if let Some(f) = frame {
         args["frameId"] = json!(f);
     }
     let b = c.request("evaluate", args, SHORT)?;
-    Ok((clip(b.get("result").and_then(Value::as_str).unwrap_or(""), 4000), b.get("variablesReference").and_then(Value::as_i64).unwrap_or(0)))
+    Ok(Var {
+        name: expr.to_string(),
+        value: clip(b.get("result").and_then(Value::as_str).unwrap_or(""), 4000),
+        ty: b.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+        reference: b.get("variablesReference").and_then(Value::as_i64).unwrap_or(0),
+    })
 }
 
 /// Les valeurs à montrer en fin de ligne pendant une pause (comme IntelliJ) : les variables du
@@ -1072,7 +1318,7 @@ fn identifiers(line: &str) -> Vec<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -1100,6 +1346,213 @@ mod tests {
         assert_eq!(identifiers("$x = $this->y + $z; // w"), vec!["x", "this", "z"]);
     }
 
+    /// Le faux adaptateur des tests : un programme de 10 lignes dans /p/prog.py, qui s'arrête
+    /// aux points d'arrêt reçus (dans l'ordre des lignes), avec x, obj (dépliable) et lst.
+    #[derive(Default)]
+    pub struct Fake {
+        /// Lignes (comptées depuis 1) des points d'arrêt reçus.
+        bps: Vec<u64>,
+        line: u64,
+        x: String,
+        /// Toutes les requêtes reçues.
+        log: Vec<Value>,
+    }
+
+    fn fake_session(exceptions: ExChoice, bps: Vec<usize>, watches: Vec<String>) -> (Session, Arc<Mutex<Fake>>) {
+        fake_session_on(Path::new("/p/prog.py"), exceptions, bps, watches)
+    }
+
+    /// Le faux adaptateur, pour le programme `path` (banc de l'application).
+    pub fn fake_session_on(path: &Path, exceptions: ExChoice, bps: Vec<usize>, watches: Vec<String>) -> (Session, Arc<Mutex<Fake>>) {
+        let src = path.to_path_buf();
+        use super::super::dap::tests::{fake_adapter, ok};
+        let fake = Arc::new(Mutex::new(Fake { x: "1".into(), ..Default::default() }));
+        let f = fake.clone();
+        let (r, w) = fake_adapter(move |req, send| {
+            let mut st = f.lock().unwrap();
+            st.log.push(req.clone());
+            let args = &req["arguments"];
+            let stop = |st: &mut Fake, send: &mut dyn FnMut(Value)| {
+                let next = st.bps.iter().copied().filter(|&l| l > st.line).min();
+                match next {
+                    Some(l) => {
+                        st.line = l;
+                        send(json!({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 1}}));
+                    }
+                    None => send(json!({"type": "event", "event": "terminated"})),
+                }
+            };
+            match req["command"].as_str().unwrap_or("") {
+                "initialize" => {
+                    send(ok(req, json!({
+                        "supportsConfigurationDoneRequest": true,
+                        "supportsSetVariable": true,
+                        "exceptionBreakpointFilters": [
+                            {"filter": "raised", "label": "Raised Exceptions", "default": false},
+                            {"filter": "uncaught", "label": "Uncaught Exceptions", "default": true, "description": "non attrapées"}
+                        ]
+                    })));
+                    send(json!({"type": "event", "event": "initialized"}));
+                }
+                "launch" => {}
+                "setBreakpoints" => {
+                    st.bps = args["breakpoints"].as_array().unwrap().iter().map(|b| b["line"].as_u64().unwrap()).collect();
+                    let answers: Vec<Value> = st.bps.iter().enumerate().map(|(k, l)| json!({"id": k + 1, "verified": true, "line": l})).collect();
+                    send(ok(req, json!({"breakpoints": answers})));
+                }
+                "configurationDone" => {
+                    send(ok(req, Value::Null));
+                    send(ok(&json!({"seq": 2, "command": "launch"}), Value::Null));
+                    stop(&mut st, send);
+                }
+                "threads" => send(ok(req, json!({"threads": [{"id": 1, "name": "main"}]}))),
+                "stackTrace" => send(ok(req, json!({"stackFrames": [{"id": 7, "name": "f", "line": st.line, "column": 1, "source": {"path": src}}]}))),
+                "scopes" => send(ok(req, json!({"scopes": [{"name": "Locals", "variablesReference": 10}]}))),
+                "variables" => {
+                    let vars = match args["variablesReference"].as_i64() {
+                        Some(10) => json!([{"name": "x", "value": st.x, "type": "int"}, {"name": "obj", "value": "Obj()", "type": "Obj", "variablesReference": 11}]),
+                        Some(11) => json!([{"name": "a", "value": "1"}]),
+                        Some(12) => json!([{"name": "0", "value": "'u'"}, {"name": "1", "value": "'v'"}]),
+                        _ => json!([]),
+                    };
+                    send(ok(req, json!({"variables": vars})));
+                }
+                "evaluate" => {
+                    let body = match args["expression"].as_str().unwrap_or("") {
+                        "x" => Some(json!({"result": st.x, "type": "int", "variablesReference": 0})),
+                        "obj" => Some(json!({"result": "Obj()", "type": "Obj", "variablesReference": 11})),
+                        "lst" => Some(json!({"result": "['u', 'v']", "type": "list", "variablesReference": 12})),
+                        _ => None,
+                    };
+                    match body {
+                        Some(b) => send(ok(req, b)),
+                        None => send(json!({"type": "response", "request_seq": req["seq"], "command": "evaluate", "success": false, "body": {"error": {"format": "nom inconnu"}}})),
+                    }
+                }
+                "setVariable" => {
+                    if args["name"] == "x" && args["variablesReference"] == 10 {
+                        st.x = args["value"].as_str().unwrap_or("").to_string();
+                        send(ok(req, json!({"value": st.x})));
+                    } else {
+                        send(json!({"type": "response", "request_seq": req["seq"], "command": "setVariable", "success": false, "message": "lecture seule"}));
+                    }
+                }
+                "continue" => {
+                    send(ok(req, json!({"allThreadsContinued": true})));
+                    stop(&mut st, send);
+                }
+                _ => send(ok(req, Value::Null)),
+            }
+        });
+        let ctx = egui::Context::default();
+        let bps = bps.into_iter().map(|l| Breakpoint { path: path.to_path_buf(), line: l, ..Default::default() }).collect();
+        (Session::with_adapter(&ctx, r, w, bps, watches, exceptions), fake)
+    }
+
+    fn wait_for(s: &Session, what: &str, cond: impl Fn(&State) -> bool) -> State {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = s.snapshot();
+            if cond(&st) {
+                return st;
+            }
+            assert!(Instant::now() < until, "{what} : {:?}\n{:?}", st.status, st.console);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Les requêtes d'un nom reçues par le faux adaptateur.
+    fn sent(fake: &Arc<Mutex<Fake>>, command: &str) -> Vec<Value> {
+        fake.lock().unwrap().log.iter().filter(|r| r["command"] == command).map(|r| r["arguments"].clone()).collect()
+    }
+
+    #[test]
+    fn run_to_cursor_sets_a_temporary_breakpoint_removed_at_the_next_stop() {
+        let (s, fake) = fake_session(ExChoice::new(), vec![2], vec![]);
+        let st = wait_for(&s, "arrêt au point d'arrêt", |st| st.paused());
+        assert_eq!(st.current_frame().map(|f| f.line), Some(2));
+        s.send(Order::RunToCursor("/p/prog.py".into(), 6));
+        let st = wait_for(&s, "arrêt au curseur", |st| st.paused() && st.current_frame().is_some_and(|f| f.line == 6));
+        assert_eq!(st.status, Status::Paused { reason: "cursor".into(), description: String::new() });
+        // Le point temporaire est parti avec le point d'arrêt de l'utilisateur, puis retiré.
+        let st = wait_for(&s, "point retiré", |st| st.run_to.is_none());
+        assert!(st.paused());
+        let lines: Vec<Vec<u64>> = sent(&fake, "setBreakpoints").iter().map(|a| a["breakpoints"].as_array().unwrap().iter().map(|b| b["line"].as_u64().unwrap()).collect()).collect();
+        assert_eq!(lines, vec![vec![3], vec![3, 7], vec![3]]);
+        assert_eq!(sent(&fake, "continue").len(), 1);
+        // Pendant une pause sur un autre arrêt : le point temporaire est retiré aussi.
+        s.send(Order::RunToCursor("/p/prog.py".into(), 9));
+        let _ = wait_for(&s, "arrêt suivant", |st| st.paused() && st.current_frame().is_some_and(|f| f.line == 9));
+        s.send(Order::Continue);
+        let st = wait_for(&s, "fin", |st| st.ended());
+        assert_eq!(st.status, Status::Ended(None));
+    }
+
+    #[test]
+    fn hover_and_dialog_evaluations_with_their_tree() {
+        let (s, fake) = fake_session(ExChoice::new(), vec![2], vec![]);
+        wait_for(&s, "arrêt", |st| st.paused());
+        s.send(Order::Inspect(Slot::Hover, "obj".into()));
+        let st = wait_for(&s, "survol", |st| st.hover.is_some());
+        let v = st.hover.as_ref().unwrap().result.clone().unwrap();
+        assert_eq!((v.name.as_str(), v.value.as_str(), v.ty.as_str(), v.reference), ("obj", "Obj()", "Obj", 11));
+        // Le premier niveau de l'arbre est déjà là.
+        assert_eq!(st.children.get(&11).map(|c| c[0].name.as_str()), Some("a"));
+        s.send(Order::Inspect(Slot::Dialog, "lst".into()));
+        let st = wait_for(&s, "fenêtre", |st| st.inspect.is_some());
+        assert_eq!(st.inspect.as_ref().unwrap().result.as_ref().unwrap().reference, 12);
+        assert_eq!(st.children.get(&12).map(Vec::len), Some(2));
+        s.send(Order::Inspect(Slot::Dialog, "nope".into()));
+        let st = wait_for(&s, "erreur", |st| st.inspect.as_ref().is_some_and(|e| e.expr == "nope"));
+        assert_eq!(st.inspect.unwrap().result, Err("nom inconnu".into()));
+        let ctxs: Vec<String> = sent(&fake, "evaluate").iter().map(|a| a["context"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ctxs, ["hover", "repl", "repl"]);
+        assert!(sent(&fake, "evaluate").iter().all(|a| a["frameId"] == 7));
+        // Reprendre efface les évaluations (les références ne valent plus).
+        s.send(Order::Continue);
+        let st = wait_for(&s, "fin", |st| st.ended());
+        assert!(st.hover.is_none() && st.inspect.is_none());
+    }
+
+    #[test]
+    fn set_variable_updates_the_panel_and_the_watches() {
+        let (s, fake) = fake_session(ExChoice::new(), vec![2], vec!["x".into()]);
+        let st = wait_for(&s, "arrêt", |st| st.paused() && st.watches.first().is_some_and(|w| w.1.is_ok()));
+        assert!(st.can_set_variable);
+        assert_eq!(st.watches[0].1.as_deref(), Ok("1"));
+        s.send(Order::SetVariable(10, "x".into(), "41 + 1".into()));
+        let st = wait_for(&s, "nouvelle valeur", |st| st.children.get(&10).is_some_and(|v| v[0].value == "41 + 1"));
+        assert_eq!(st.watches[0].1.as_deref(), Ok("41 + 1"));
+        assert_eq!(sent(&fake, "setVariable")[0], json!({"variablesReference": 10, "name": "x", "value": "41 + 1"}));
+        // Un refus va dans la console.
+        s.send(Order::SetVariable(11, "a".into(), "2".into()));
+        let st = wait_for(&s, "refus", |st| st.console.iter().any(|l| l.0 == LineKind::Error));
+        assert!(st.console.iter().any(|l| l.1.contains("lecture seule")), "{:?}", st.console);
+    }
+
+    #[test]
+    fn exception_filters_follow_the_adapter_and_the_choice() {
+        // Par défaut : ceux de l'adaptateur.
+        let (s, fake) = fake_session(ExChoice::new(), vec![2], vec![]);
+        let st = wait_for(&s, "arrêt", |st| st.paused());
+        assert_eq!(st.exceptions.iter().map(|f| (f.filter.as_str(), f.on)).collect::<Vec<_>>(), [("raised", false), ("uncaught", true)]);
+        assert_eq!(st.exceptions[1].description, "non attrapées");
+        assert_eq!(sent(&fake, "setExceptionBreakpoints"), [json!({"filters": ["uncaught"]})]);
+        s.send(Order::Exceptions(vec!["raised".into()]));
+        let st = wait_for(&s, "coché", |st| st.exceptions[0].on);
+        assert!(!st.exceptions[1].on);
+        wait_for(&s, "envoyé", |_| sent(&fake, "setExceptionBreakpoints").len() == 2);
+        assert_eq!(sent(&fake, "setExceptionBreakpoints")[1], json!({"filters": ["raised"]}));
+        drop(s);
+        // Le choix retenu pour debugpy part dès la poignée de main.
+        let mut choice = ExChoice::new();
+        choice.insert("debugpy".into(), vec!["raised".into(), "uncaught".into()]);
+        let (s, fake) = fake_session(choice, vec![2], vec![]);
+        let st = wait_for(&s, "arrêt", |st| st.paused());
+        assert!(st.exceptions.iter().all(|f| f.on));
+        assert_eq!(sent(&fake, "setExceptionBreakpoints"), [json!({"filters": ["raised", "uncaught"]})]);
+    }
+
     /// Un vrai adaptateur : s'arrêter sur un point d'arrêt et lire une variable.
     /// `TENET_DEBUG_ADAPTERS=<dossier>` : les adaptateurs dépaquetés (debugpy/, js-debug/,
     /// php-debug/, codelldb/), comme dans le dossier des outils de Tenet.
@@ -1118,7 +1571,7 @@ mod tests {
         let ctx = egui::Context::default();
         let bps = vec![Breakpoint { path: file.clone(), line: bp_line, ..Default::default() }];
         let req = launch::Request { root: dir.clone(), file: Some(file.clone()), line: 0, text: code.into(), listen: false };
-        let s = Session::start(&ctx, req, bps, vec![var.to_string()]);
+        let s = Session::start(&ctx, req, bps, vec![var.to_string()], ExChoice::new());
         let wait = |cond: &dyn Fn(&State) -> bool| {
             let until = Instant::now() + Duration::from_secs(90);
             loop {
@@ -1162,6 +1615,63 @@ mod tests {
         real("py", "def f(n):\n    total = n * 2\n    return total\n\nprint(f(21))\n", 2, "total", "42");
     }
 
+    /// debugpy : exécuter jusqu'au curseur, puis évaluer au survol et dans la fenêtre.
+    #[test]
+    #[ignore]
+    fn dap_real_python_run_to_cursor_and_evaluate() {
+        let dir = std::env::temp_dir().join(format!("tenet-dbg-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prog.py");
+        let code = "def f(n):\n    total = n * 2\n    items = [total, n]\n    return total\n\nprint(f(21))\n";
+        std::fs::write(&file, code).unwrap();
+        let ctx = egui::Context::default();
+        let bps = vec![Breakpoint { path: file.clone(), line: 1, ..Default::default() }];
+        let req = launch::Request { root: dir.clone(), file: Some(file.clone()), line: 0, text: code.into(), listen: false };
+        let s = Session::start(&ctx, req, bps, vec![], ExChoice::new());
+        let wait = |what: &str, cond: &dyn Fn(&State) -> bool| {
+            let until = Instant::now() + Duration::from_secs(90);
+            loop {
+                let st = s.snapshot();
+                if cond(&st) {
+                    return st;
+                }
+                assert!(Instant::now() < until && !st.ended(), "{what} : {:?}\n{:?}", st.status, st.console);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let st = wait("arrêt", &|st| st.paused());
+        assert_eq!(st.current_frame().map(|f| f.line), Some(1));
+        assert!(st.exceptions.iter().any(|f| f.filter == "uncaught" && f.on), "{:?}", st.exceptions);
+        s.send(Order::RunToCursor(file.clone(), 3));
+        let st = wait("curseur", &|st| st.paused() && st.current_frame().is_some_and(|f| f.line == 3) && st.run_to.is_none());
+        assert_eq!(st.status, Status::Paused { reason: "cursor".into(), description: String::new() });
+        s.send(Order::Inspect(Slot::Hover, "items".into()));
+        let st = wait("survol", &|st| st.hover.is_some());
+        let v = st.hover.clone().unwrap().result.unwrap();
+        assert_eq!(v.value, "[42, 21]");
+        assert!(v.reference != 0);
+        assert!(st.children.get(&v.reference).is_some_and(|c| c.iter().any(|x| x.value == "42")), "{:?}", st.children.get(&v.reference));
+        s.send(Order::Inspect(Slot::Dialog, "total + 1".into()));
+        let st = wait("fenêtre", &|st| st.inspect.is_some());
+        assert_eq!(st.inspect.unwrap().result.map(|v| v.value), Ok("43".to_string()));
+        // La valeur modifiée vaut pour la suite du programme.
+        if st.can_set_variable {
+            let locals = st.scopes.first().map(|sc| sc.reference).unwrap();
+            s.send(Order::SetVariable(locals, "total".into(), "100".into()));
+            wait("setVariable", &|st| st.children.get(&locals).is_some_and(|c| c.iter().any(|v| v.name == "total" && v.value == "100")));
+        }
+        s.send(Order::Continue);
+        let until = Instant::now() + Duration::from_secs(30);
+        while !s.snapshot().ended() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let st = s.snapshot();
+        let out: String = st.console.iter().map(|l| l.1.as_str()).collect();
+        assert!(out.contains("100"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore]
     fn dap_real_node_js_debug() {
@@ -1195,7 +1705,7 @@ mod tests {
         let port = crate::debug::dap::free_port().unwrap();
         std::fs::write(dir.join(".tenet/debug.json"), format!("{{\"php\": {{\"local\": true, \"port\": {port}}}}}")).unwrap();
         let ctx = egui::Context::default();
-        let s = Session::start(&ctx, launch::Request { root: dir.clone(), file: None, line: 0, text: String::new(), listen: true }, vec![], vec![]);
+        let s = Session::start(&ctx, launch::Request { root: dir.clone(), file: None, line: 0, text: String::new(), listen: true }, vec![], vec![], ExChoice::new());
         let until = Instant::now() + Duration::from_secs(30);
         while !matches!(s.snapshot().status, Status::Running | Status::Ended(_) | Status::NeedTool(_)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));

@@ -52,6 +52,9 @@ en Rust :
 | `F9` (pendant une pause) | reprendre (hors pause, `F9` reste « Analyser ») |
 | `F8` / `F7` / `Maj-F8` | pas à pas principal / entrer / sortir (seulement pendant un débogage) |
 | `Ctrl-F2` | arrêter ; `Ctrl-F5` : redémarrer |
+| `Alt-F9` | **exécuter jusqu'au curseur** : point d'arrêt temporaire sur la ligne du curseur, puis continuer ; retiré à l'arrêt suivant, quel qu'il soit |
+| `Alt-F8` | **évaluer l'expression** : fenêtre préremplie avec la sélection (ou le nom sous le curseur), champ sur plusieurs lignes (Entrée évalue, Maj-Entrée passe à la ligne), résultat en arbre, réévalué à chaque arrêt |
+| Clic droit dans le texte (pendant un débogage) | exécuter jusqu'ici, évaluer, ajouter à la surveillance (à l'endroit du clic) |
 | `Alt-5` | panneau du débogueur |
 | Menu Outils › « Écouter les connexions Xdebug » | le combiné téléphone de PhpStorm : attend les requêtes web PHP |
 
@@ -65,11 +68,20 @@ session : hors session, la comparaison garde `F7`.)
   s'ouvre de lui-même.
 - Les **valeurs des variables** s'affichent en fin de ligne, en italique atténué (`$total = 42`),
   comme IntelliJ, sur les lignes au-dessus de l'arrêt dans la fonction courante.
+- **Valeur au survol** (réglage `debug_hover_values`, actif par défaut) : le nom sous la souris
+  avec ses receveurs (`$this->items`, `obj.attr`, jamais un appel), ou la sélection survolée, est
+  évalué (`evaluate`, contexte `hover`) ; sa valeur s'affiche en tête de l'infobulle de
+  documentation, en arbre dépliable (`variables`), avec « Ajouter à la surveillance » et
+  « Évaluer… ».
 - **Panneau du bas** (« Débogage ») : barre de contrôle (continuer, pas à pas principal, entrer,
   sortir, arrêter, redémarrer), **pile d'appels** à gauche (cliquer un cadre change les
   variables et ouvre la ligne), **variables** en arbre dépliable au milieu (portées : Locals,
   Superglobals…), **expressions surveillées** et **console d'évaluation** à droite (avec la
-  sortie du programme).
+  sortie du programme). Double-clic sur une variable : sa valeur devient un champ (`setVariable`,
+  si l'adaptateur l'annonce). Sous la pile, **arrêt sur exception** : une case par filtre de
+  l'adaptateur (`exceptionBreakpointFilters` : debugpy « Raised / Uncaught », js-debug « Caught /
+  Uncaught », php-debug « Notices / Warnings / Exceptions… », CodeLLDB « Rust panic… ») ; le choix
+  est gardé par adaptateur dans la session du projet.
 
 ## 3. Zéro configuration : comment Tenet devine
 

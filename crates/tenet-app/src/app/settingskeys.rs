@@ -28,7 +28,7 @@ pub(super) const GROUPS: [(&str, &str, Color32); 7] = [
 /// Le thème d'une clé (indice dans GROUPS).
 pub(super) fn group_of(key: &str) -> usize {
     const LOOK: &[&str] = &["language", "code_font", "ui_font", "code_font_size", "ui_font_size", "terminal_font_size", "line_height", "tab_style", "scrollbar_style", "scrollbar_radius", "selection_style", "syntax_theme", "usage_style", "method_separators", "highlight_current_method", "method_background", "method_border", "breadcrumbs", "diff_framed", "show_frame_time"];
-    const EDIT: &[&str] = &["soft_wrap", "surround_selection", "emmet", "emmet_languages", "parameter_hints", "hover_docs", "inlay_hints", "highlight_usages", "semantic_marks", "sql_marker", "usage_counts"];
+    const EDIT: &[&str] = &["soft_wrap", "surround_selection", "emmet", "emmet_languages", "parameter_hints", "hover_docs", "debug_hover_values", "inlay_hints", "highlight_usages", "semantic_marks", "sql_marker", "usage_counts"];
     const SCROLL: &[&str] = &["smooth_scroll", "wheel_lines", "trackpad_speed", "trackpad_inertia"];
     const ANALYSIS: &[&str] = &["inspections", "disabled_inspections", "diagnostics_level", "inspection_levels", "linters", "lsp", "phpstan_memory", "tools", "test_command"];
     const SEARCH: &[&str] = &["search_ignored", "search_exclude"];
