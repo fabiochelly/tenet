@@ -312,8 +312,13 @@ impl Debugger {
                     p.rect_filled(rect, 4.0, theme::RAISE);
                 }
                 let color = if f.faint { theme::FAINT } else { theme::TEXT };
-                let name = p.layout_no_wrap(f.name.clone(), FontId::proportional(12.5), color);
-                let nw = name.size().x.min(rect.width() * 0.6);
+                // PHP : « {closure:/chemin/fichier.php:608-630} » répète l'emplacement montré à droite.
+                let shown = if f.name.starts_with("{closure:") { "{closure}".to_string() } else { f.name.clone() };
+                // Le nom tient sur 60 % de la largeur, coupé par « … » : il ne chevauche plus le fichier.
+                let mut job = egui::text::LayoutJob::single_section(shown, egui::TextFormat::simple(FontId::proportional(12.5), color));
+                job.wrap = egui::text::TextWrapping { max_width: rect.width() * 0.6, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let name = p.layout_job(job);
+                let nw = name.size().x;
                 p.with_clip_rect(rect).galley(pos2(rect.left() + 6.0, rect.center().y - name.size().y / 2.0), name, color);
                 if !file.is_empty() {
                     p.with_clip_rect(rect).text(pos2(rect.left() + 14.0 + nw, rect.center().y), Align2::LEFT_CENTER, format!("{file}:{}", f.line + 1), FontId::proportional(11.5), theme::FAINT);

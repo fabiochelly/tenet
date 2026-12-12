@@ -546,6 +546,14 @@ impl Worker {
                 self.with(|s| s.thread = thread.or(s.thread));
                 // La pile d'abord : l'interface voit la pause avec ses cadres et ses variables.
                 self.refresh_stack();
+                // Arrêté sur un point d'arrêt : il est vérifié, quoi qu'ait dit l'adaptateur.
+                if reason == "breakpoint" {
+                    self.with(|s| {
+                        if let Some(at) = s.frames.iter().find(|f| f.path.is_some() && !f.faint).and_then(|f| Some((f.path.clone()?, f.line))) {
+                            s.rejected.remove(&at);
+                        }
+                    });
+                }
                 self.with(|s| {
                     s.status = Status::Paused { reason: reason.clone(), description: description.clone() };
                     s.stops += 1;
@@ -590,8 +598,10 @@ impl Worker {
                 {
                     let verified = bp.get("verified").and_then(Value::as_bool).unwrap_or(true);
                     let msg = bp.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                    // Non vérifié SANS message : « pas encore résolu » (php-debug le dit à chaque
+                    // requête tant que Xdebug n'a pas chargé le fichier), pas un refus.
                     self.with(|s| {
-                        if verified {
+                        if verified || msg.is_empty() {
                             s.rejected.remove(&at);
                         } else {
                             s.rejected.insert(at, msg);
