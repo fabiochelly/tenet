@@ -81,6 +81,25 @@ const WEAK_ON_UNION: &[&str] = &[
 ];
 
 /// Un type entre accents graves qui est une union (`a|b`).
+/// Codes Python (ty, basedpyright) qui ne visent qu'une partie d'une union ou un « peut-être ».
+const PY_MAYBE: &[&str] = &[
+    "missing-union-attribute",
+    "possibly-missing-attribute",
+    "possibly-unbound-attribute",
+    "possibly-missing-import",
+    "possibly-unbound-import",
+    "possibly-unresolved-reference",
+    "reportoptionalmemberaccess",
+    "reportoptionalsubscript",
+    "reportoptionaliterable",
+    "reportoptionalcall",
+];
+
+/// Le message parle d'une union qui contient `Any` ou `Unknown` : le type réel est inconnu.
+fn union_with_any(line: &str) -> bool {
+    line.split('`').skip(1).step_by(2).any(|t| t.contains('|') && t.split('|').any(|m| matches!(m.trim(), "Any" | "Unknown")))
+}
+
 fn names_union(line: &str) -> bool {
     line.split('`').skip(1).step_by(2).any(|t| t.contains('|'))
 }
@@ -238,6 +257,13 @@ impl Rules {
                         let code = code.as_deref().unwrap_or("");
                         if d.severity == Severity::Warning && default_weak(code, first) {
                             d.severity = Severity::Weak;
+                        }
+                        // Python (ty, pyright) : un attribut absent d'UN des types d'une union
+                        // n'est qu'un « peut-être ». Faible si l'union contient Any / Unknown
+                        // (`sys.stdout` : `TextIO | Any`, `.reconfigure()` est pourtant normal),
+                        // avertissement sinon, jamais une erreur rouge.
+                        if PY_MAYBE.contains(&code) && d.severity >= Severity::Warning {
+                            d.severity = if union_with_any(first) { Severity::Weak } else { Severity::Warning };
                         }
                         // Une fonction de PHP (extension que le serveur de langage ignore : gmp…).
                         if d.severity >= Severity::Warning && UNKNOWN_FUNCTION.contains(&code) && quoted(first).any(|t| tenet_core::phpcheck::is_native_function(t.trim_end_matches("()"))) {
@@ -460,6 +486,18 @@ mod tests {
         assert_eq!(out.iter().map(|x| x.severity).collect::<Vec<_>>(), vec![Severity::Weak, Severity::Weak, Severity::Weak, Severity::Error, Severity::Error]);
         assert!(out[0].message.contains("vendor/"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_python_union_maybe_is_never_red() {
+        let s = crate::settings::Settings::default();
+        let r = Rules::new(&s, None);
+        let sev = |m: &str, sev| r.classify(vec![msg(1, sev, m, "ty")]).pop().map(|x| x.severity);
+        // sys.stdout.reconfigure(...) : `TextIO | Any`.
+        assert_eq!(sev("Attribute `reconfigure` is not defined on `TextIO` in union `TextIO | Any` [missing-union-attribute]", Severity::Error), Some(Severity::Weak));
+        assert_eq!(sev("Attribute `x` is not defined on `None` in union `A | None` [missing-union-attribute]", Severity::Error), Some(Severity::Warning));
+        // Une vraie erreur reste rouge.
+        assert_eq!(sev("Name `foo` used when not defined [unresolved-reference]", Severity::Error), Some(Severity::Error));
     }
 
     #[test]
