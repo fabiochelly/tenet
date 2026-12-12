@@ -2688,6 +2688,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     // L'éditeur hexadécimal.
     ("Ouvrir dans l'éditeur hexa", "Open in hex editor", "Abrir en el editor hexadecimal"),
     ("Fichier illisible : {}", "Unreadable file: {}", "Archivo ilegible: {}"),
+    ("Pas un fichier ordinaire (FIFO, périphérique, dossier) : {}", "Not a regular file (FIFO, device, folder): {}", "No es un archivo normal (FIFO, dispositivo, carpeta): {}"),
     ("Le fichier a rétréci sur le disque : enregistrement annulé", "The file shrank on disk: save cancelled", "El archivo se redujo en el disco: guardado cancelado"),
     ("Sélection trop grande pour le presse-papiers ({} au plus)", "Selection too large for the clipboard ({} at most)", "Selección demasiado grande para el portapapeles ({} como máximo)"),
     ("Motif hexa invalide", "Invalid hex pattern", "Patrón hexadecimal no válido"),

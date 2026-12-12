@@ -218,7 +218,8 @@ fn strings(cx: &Ctx, out: &mut Vec<Intention>) {
     if t.len() < 2 {
         return;
     }
-    let inner = &t[1..t.len() - 1];
+    // Chaîne non fermée (en cours de frappe) : `get` refuse une coupe dans un caractère.
+    let Some(inner) = t.get(1..t.len() - 1) else { return };
     let quote = t.as_bytes()[0];
     if cx.php() {
         if s.kind() == "string" && quote == b'\'' {
@@ -321,7 +322,8 @@ fn concatenation(cx: &Ctx, out: &mut Vec<Intention>) {
         let base = s.start_byte();
         let mut last = base + 1;
         for c in named_children(s).into_iter().filter(|c| c.kind() == "template_substitution") {
-            lit.push_str(&t[last - base..c.start_byte() - base]);
+            let Some(piece) = t.get(last - base..c.start_byte() - base) else { return };
+            lit.push_str(piece);
             if !lit.is_empty() {
                 pieces.push(format!("'{}'", c_requote(&lit, '\'').replace('\n', "\\n").replace("\\${", "${")));
                 lit.clear();
@@ -330,7 +332,12 @@ fn concatenation(cx: &Ctx, out: &mut Vec<Intention>) {
             pieces.push(if matches!(e.1, "binary_expression" | "ternary_expression" | "assignment_expression") { format!("({})", e.0) } else { e.0.to_string() });
             last = c.end_byte();
         }
-        lit.push_str(&t[last - base..t.len() - 1]);
+        // Gabarit non fermé : pas de ` final à ôter.
+        if !t.ends_with('`') {
+            return;
+        }
+        let Some(piece) = t.get(last - base..t.len() - 1) else { return };
+        lit.push_str(piece);
         if !lit.is_empty() {
             pieces.push(format!("'{}'", c_requote(&lit, '\'').replace('\n', "\\n").replace("\\${", "${")));
         }
@@ -341,7 +348,21 @@ fn concatenation(cx: &Ctx, out: &mut Vec<Intention>) {
     }
 }
 
+/// Une chaîne qui commence par un guillemet est fermée par le même (pas une chaîne en cours de
+/// frappe) : ses délimiteurs peuvent être ôtés par `[1..len - 1]`. Les autres formes (`b'x'`)
+/// ne sont pas découpées ainsi.
+fn closed_string(t: &str) -> bool {
+    let b = t.as_bytes();
+    match b.first() {
+        Some(q @ (b'\'' | b'"' | b'`')) => b.len() >= 2 && b[b.len() - 1] == *q,
+        _ => true,
+    }
+}
+
 fn php_concat(cx: &Ctx, top: Node, parts: &[Node], all_strings: bool, out: &mut Vec<Intention>) {
+    if parts.iter().any(|p| matches!(p.kind(), "string" | "encapsed_string") && !closed_string(cx.text(*p))) {
+        return;
+    }
     if all_strings && parts.iter().all(|p| p.kind() == "string" && cx.text(*p).starts_with('\'')) {
         let v: String = parts.iter().map(|p| php_single_value(&cx.text(*p)[1..cx.text(*p).len() - 1])).collect();
         out.push(Intention::new("Joindre les chaînes", top.byte_range(), php_single_literal(&v)));
@@ -367,6 +388,9 @@ fn php_concat(cx: &Ctx, top: Node, parts: &[Node], all_strings: bool, out: &mut 
 }
 
 fn js_concat(cx: &Ctx, top: Node, parts: &[Node], all_strings: bool, out: &mut Vec<Intention>) {
+    if parts.iter().any(|p| matches!(p.kind(), "string" | "template_string") && !closed_string(cx.text(*p))) {
+        return;
+    }
     // `1 + 2 + 'a'` additionne d'abord : on exige une chaîne parmi les deux premiers.
     if !parts.iter().take(2).any(|p| p.kind() == "string" || p.kind() == "template_string") {
         return;
@@ -489,7 +513,7 @@ fn php_double_to_single(cx: &Ctx, s: Node) -> Option<String> {
                 // "$a[cle]" : hors de la chaîne, la clé nue doit être entre apostrophes.
                 let text = cx.text(c);
                 let open = text.find('[')?;
-                let key = text[open + 1..text.len().checked_sub(1)?].trim();
+                let key = text.get(open + 1..text.len().checked_sub(1)?)?.trim();
                 let bare = key.chars().next().is_some_and(|ch| ch.is_alphabetic() || ch == '_') && key.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
                 pieces.push(Piece::Expr(if bare { format!("{}['{key}']", &text[..open]) } else { text.to_string() }));
             }
@@ -685,7 +709,7 @@ fn php_specific(cx: &Ctx, out: &mut Vec<Intention>) {
     if let Some(a) = cx.find(|n| n.kind() == "array_creation_expression") {
         let t = cx.text(a);
         let r = a.byte_range();
-        if t.len() >= 7 && t[..5].eq_ignore_ascii_case("array") && t.ends_with(')') {
+        if t.len() >= 7 && t.as_bytes()[..5].eq_ignore_ascii_case(b"array") && t.ends_with(')') {
             if let Some(open) = t.find('(') {
                 out.push(Intention {
                     title: "Utiliser la syntaxe courte des tableaux",
@@ -821,7 +845,7 @@ fn js_specific(cx: &Ctx, out: &mut Vec<Intention>) {
             }
         } else {
             let mut et = cx.text(body);
-            if body.kind() == "parenthesized_expression" && et.starts_with("({") {
+            if body.kind() == "parenthesized_expression" && et.starts_with("({") && et.ends_with(')') {
                 et = &et[1..et.len() - 1];
             }
             out.push(Intention::new("Convertir en corps de bloc", body.byte_range(), format!("{{\n{indent}{unit}return {et};\n{indent}}}")));

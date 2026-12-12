@@ -725,7 +725,8 @@ fn callee_text(lang: Language, before: &str, class: &str) -> Option<(String, Rec
     }
     let object = |r: &str| {
         let r = r.trim_end();
-        let s = r.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
+        // Après le caractère trouvé, quelle que soit sa longueur (espace insécable, « …).
+        let s = r.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + r[i..].chars().next().map_or(1, char::len_utf8));
         r[s..].to_string()
     };
     if let Some(r) = rest.strip_suffix("?->").or_else(|| rest.strip_suffix("->")) {

@@ -275,7 +275,9 @@ fn resolve(req: &http::Request, vars: &Vars, dir: &Path) -> Result<(Sent, Vec<u8
             BodyPart::File { path, substitute } => {
                 let p = apply(path);
                 let full = if Path::new(&p).is_absolute() { PathBuf::from(&p) } else { dir.join(&p) };
-                let bytes = std::fs::read(&full).map_err(|e| (tr!("Fichier du corps illisible : {} ({})", full.display(), e), false))?;
+                // `< /dev/zero` ou une FIFO : lus sans fin (la mémoire se remplit) ; refusés.
+                let regular = || if full.exists() && !tenet_core::document::is_readable_file(&full) { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "FIFO, périphérique ou dossier")) } else { std::fs::read(&full) };
+                let bytes = regular().map_err(|e| (tr!("Fichier du corps illisible : {} ({})", full.display(), e), false))?;
                 if *substitute {
                     body.extend_from_slice(apply(&String::from_utf8_lossy(&bytes)).as_bytes());
                 } else {
