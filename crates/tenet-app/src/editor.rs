@@ -176,6 +176,10 @@ struct Completion {
     receiver: String,
     /// Documentation de la ligne choisie (son rang), cherchée quand le choix change.
     doc: Option<(usize, Option<crate::comppop::Doc>)>,
+    /// Largeur et côté (au-dessus ?) de la fenêtre aux images précédentes : la liste rechargée
+    /// pendant la frappe ne rétrécit pas et ne change pas de côté.
+    width: f32,
+    above: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -265,6 +269,24 @@ fn rank_items(items: &[CompItem], prefix: &str) -> Vec<CompItem> {
         .collect();
     out.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)).then_with(|| a.5.label.cmp(&b.5.label)));
     out.into_iter().map(|x| x.5).take(300).collect()
+}
+
+/// Les propositions du serveur de langage qui gardent un préfixe, les plus courtes d'abord à
+/// préfixe égal, comme les mots (60 au plus).
+fn lsp_rank(items: Vec<CompItem>, prefix: &str) -> Vec<CompItem> {
+    let bare = prefix.trim_start_matches('$');
+    let lower = bare.to_lowercase();
+    let mut out: Vec<CompItem> = items
+        .into_iter()
+        .filter(|it| {
+            let l = it.label.to_lowercase();
+            lower.is_empty() || l.trim_start_matches('$').starts_with(&lower) || it.insert.to_lowercase().trim_start_matches('$').starts_with(&lower)
+        })
+        .filter(|it| it.insert != prefix)
+        .collect();
+    out.sort_by_key(|it| (!it.label.trim_start_matches('$').starts_with(bare), it.label.len()));
+    out.truncate(60);
+    out
 }
 
 /// `gV` trouve `getValue` : chaque lettre tapée commence un mot (bosses du chameau, `_`).
@@ -2869,25 +2891,17 @@ impl EditorView {
         }
 
         // Complétion
-        if let Some(c) = &mut self.completion {
-            // La documentation de la ligne choisie, cherchée une fois par choix.
-            if c.doc.as_ref().is_none_or(|d| d.0 != c.selected) {
-                let found = c.items.get(c.selected).and_then(|it| crate::comppop::documentation(it, doc.language, self.index.as_deref()));
-                c.doc = Some((c.selected, found));
-            }
-        }
-        if let Some(c) = &self.completion {
+        if self.completion.is_some() {
             let head = doc.primary().head;
             let (row, _) = screen_of(doc, head);
             let top = rect.top() + row as f32 * m.line_h - self.scroll.y;
-            let from = head.saturating_sub(c.prefix_chars).max(doc.line_start(doc.line_of(head)));
+            let prefix_chars = self.completion.as_ref().map_or(0, |c| c.prefix_chars);
+            let from = head.saturating_sub(prefix_chars).max(doc.line_start(doc.line_of(head)));
             let (_, scol) = screen_of(doc, from);
             let x = text_rect.left() + pad - self.scroll.x + scol as f32 * m.char_w;
-            let typed: String = doc.rope.slice(from..head).to_string();
             let layer = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("completion"));
-            let shown = crate::comppop::Shown { items: &c.items, selected: c.selected, typed: &typed, receiver: &c.receiver, doc: c.doc.as_ref().and_then(|d| d.1.as_ref()), lang: doc.language };
             let metrics = crate::comppop::Metrics { font: &m.font, char_w: m.char_w, line_h: m.line_h };
-            crate::comppop::draw(ui.ctx(), layer, &shown, &metrics, x, (top, top + m.line_h), full);
+            self.paint_completion(ui.ctx(), layer, doc, &metrics, x, (top, top + m.line_h), full);
         }
 
         // Champs du modèle en cours : un cadre autour de chacun, plus marqué pour l'actuel.
@@ -3224,9 +3238,15 @@ impl EditorView {
             });
             if let Some(cache) = cached {
                 let typed: String = doc.rope.slice(cache.anchor..head).to_string();
-                let items = rank_items(&cache.items, &typed);
+                let mut items = rank_items(&cache.items, &typed);
                 let receiver = cache.receiver.clone();
-                self.completion = (!items.is_empty()).then(|| Completion { prefix_chars: typed.chars().count(), items, selected: 0, receiver, doc: None });
+                // Ce que le serveur avait ajouté reste, filtré, jusqu'à sa prochaine réponse.
+                for w in self.carried(&typed).into_iter().filter(|w| !w.smart) {
+                    if !items.iter().any(|o| o.label.trim_start_matches('$') == w.label.trim_start_matches('$') || o.insert == w.insert) {
+                        items.push(w);
+                    }
+                }
+                self.set_completion(items, typed.chars().count(), receiver, false);
                 return;
             }
             if trigger.is_some() || forced || meaningful >= 1 {
@@ -3234,14 +3254,20 @@ impl EditorView {
             }
         }
         let postfix = self.postfix_items(doc, start, &prefix);
+        // Ce que l'analyse et le serveur ont déjà proposé, filtré : la fenêtre reste ouverte
+        // jusqu'à leurs nouvelles réponses au lieu de disparaître à chaque frappe.
+        let carried = if meaningful >= 1 || trigger.is_some() { self.carried(&prefix) } else { Vec::new() };
+        let receiver = self.completion.as_ref().map(|c| c.receiver.clone()).unwrap_or_default();
         if !forced && meaningful < 2 && postfix.is_empty() {
-            self.completion = None;
+            self.set_completion(carried, prefix.chars().count(), receiver, false);
             return;
         }
         // Membres (après -> :: .) : les mots du fichier n'ont rien à y faire, l'analyse et le
         // serveur répondront.
         if trigger.is_some() {
-            self.completion = (!postfix.is_empty()).then(|| Completion { prefix_chars: prefix.chars().count(), items: postfix, ..Default::default() });
+            let mut items = postfix;
+            items.extend(carried);
+            self.set_completion(items, prefix.chars().count(), receiver, false);
             return;
         }
         let words = self.doc_words(doc);
@@ -3282,13 +3308,9 @@ impl EditorView {
             kept += usize::from(ok);
             ok
         });
-        let mut list: Vec<CompItem> = Vec::new();
-        // Une proposition de l'analyse déjà là (classe à importer, argument nommé) reste devant.
-        if let Some(c) = &self.completion
-            && c.prefix_chars <= prefix.chars().count()
-        {
-            list = rank_items(&c.items.iter().filter(|i| i.smart).cloned().collect::<Vec<_>>(), &prefix);
-        }
+        // Ce que l'analyse (classe à importer, argument nommé) et le serveur ont déjà proposé
+        // reste devant, à la place où leurs réponses le remettront.
+        let mut list: Vec<CompItem> = carried;
         for &(w, _) in &items {
             if !list.iter().any(|k| k.label == w) {
                 list.push(CompItem::named(w, doc.language, family, index, current));
@@ -3304,7 +3326,73 @@ impl EditorView {
         if !postfix.is_empty() {
             list.splice(0..0, postfix);
         }
-        self.completion = (!list.is_empty()).then(|| Completion { prefix_chars: prefix.chars().count(), items: list, ..Default::default() });
+        self.set_completion(list, prefix.chars().count(), String::new(), false);
+    }
+
+    /// Dessine la liste de complétion (mot à `word_x`, ligne du curseur `line`) ; retient sa
+    /// largeur et son côté pour les images suivantes. Renvoie le cadre.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_completion(&mut self, ctx: &egui::Context, layer: egui::LayerId, doc: &Document, metrics: &crate::comppop::Metrics, word_x: f32, line: (f32, f32), bounds: Rect) -> Rect {
+        let index = self.index.clone();
+        let Some(c) = &mut self.completion else { return Rect::NOTHING };
+        // La documentation de la ligne choisie, cherchée une fois par choix.
+        if c.doc.as_ref().is_none_or(|d| d.0 != c.selected) {
+            let found = c.items.get(c.selected).and_then(|it| crate::comppop::documentation(it, doc.language, index.as_deref()));
+            c.doc = Some((c.selected, found));
+        }
+        let head = doc.primary().head;
+        let from = head.saturating_sub(c.prefix_chars).max(doc.line_start(doc.line_of(head)));
+        let typed: String = doc.rope.slice(from..head).to_string();
+        let shown = crate::comppop::Shown { items: &c.items, selected: c.selected, typed: &typed, receiver: &c.receiver, doc: c.doc.as_ref().and_then(|d| d.1.as_ref()), lang: doc.language };
+        let (r, above) = crate::comppop::draw(ctx, layer, &shown, metrics, word_x, line, bounds, c.width, c.above);
+        c.width = c.width.max(r.width());
+        c.above = Some(above);
+        r
+    }
+
+    /// Remplace la liste. La fenêtre garde sa largeur, son côté, l'élément choisi (après une
+    /// réponse tardive, ou s'il a été choisi aux flèches) et sa documentation : recharger la
+    /// liste ne la fait ni clignoter ni sauter. Vide : la fenêtre se ferme.
+    fn set_completion(&mut self, items: Vec<CompItem>, prefix_chars: usize, receiver: String, late: bool) {
+        if items.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let mut new = Completion { prefix_chars, items, receiver, ..Default::default() };
+        if let Some(old) = self.completion.take() {
+            new.width = old.width;
+            new.above = old.above;
+            if let Some(cur) = old.items.get(old.selected) {
+                let same = |it: &CompItem| it.label == cur.label && it.insert == cur.insert;
+                if (late || old.selected > 0)
+                    && let Some(i) = new.items.iter().position(same)
+                {
+                    new.selected = i;
+                }
+                if let Some((at, d)) = old.doc
+                    && at == old.selected
+                    && new.items.get(new.selected).is_some_and(same)
+                {
+                    new.doc = Some((new.selected, d));
+                }
+            }
+        }
+        self.completion = Some(new);
+    }
+
+    /// Ce que l'analyse du code et le serveur de langage ont déjà proposé, filtré et classé
+    /// pour le nouveau préfixe comme le feraient leurs réponses : la liste ne se vide pas
+    /// entre une frappe et ces réponses, qui arrivent quelques images plus tard.
+    fn carried(&self, prefix: &str) -> Vec<CompItem> {
+        let Some(c) = &self.completion else { return Vec::new() };
+        let mut out = rank_items(&c.items.iter().filter(|i| i.smart).cloned().collect::<Vec<_>>(), prefix);
+        let server = lsp_rank(c.items.iter().filter(|i| !i.smart && i.scope == crate::comppop::Scope::Server).cloned().collect(), prefix);
+        for w in server {
+            if !out.iter().any(|o| o.label.trim_start_matches('$') == w.label.trim_start_matches('$')) {
+                out.push(w);
+            }
+        }
+        out
     }
 
     /// Les 40 caractères avant une position (clé du cache).
@@ -3368,7 +3456,7 @@ impl EditorView {
         if out.is_empty() {
             return;
         }
-        self.completion = Some(Completion { prefix_chars, items: out, selected: 0, receiver, doc: None });
+        self.set_completion(out, prefix_chars, receiver, true);
     }
 
     /// Réponse du serveur de langage : ses propositions d'abord, puis les mots déjà listés.
@@ -3382,16 +3470,8 @@ impl EditorView {
             start -= 1;
         }
         let prefix: String = doc.rope.slice(start..pos).to_string();
-        let lower = prefix.to_lowercase();
-        let bare = lower.trim_start_matches('$').to_string();
-        let mut out: Vec<CompItem> = items
+        let out: Vec<CompItem> = items
             .into_iter()
-            .filter(|it| {
-                let l = it.label.to_lowercase();
-                let l = l.trim_start_matches('$');
-                bare.is_empty() || l.starts_with(&bare) || it.insert.to_lowercase().trim_start_matches('$').starts_with(&bare)
-            })
-            .filter(|it| it.insert != prefix)
             .map(|it| {
                 use tenet_core::Highlight as H;
                 let highlight = match it.kind {
@@ -3407,9 +3487,7 @@ impl EditorView {
                 CompItem { detail: it.detail.lines().next().unwrap_or("").to_string(), highlight, depth: 4, kind, scope: crate::comppop::Scope::Server, label: it.label, insert: it.insert, ..Default::default() }
             })
             .collect();
-        // Les plus courts d'abord à préfixe égal, comme les mots.
-        out.sort_by_key(|it| (!it.label.trim_start_matches('$').starts_with(prefix.trim_start_matches('$')), it.label.len()));
-        out.truncate(60);
+        let mut out = lsp_rank(out, &prefix);
         if let Some(c) = &self.completion {
             // L'analyse du code a répondu : ses propositions restent devant (le serveur ne
             // complète que ce qu'elle n'a pas trouvé).
@@ -3430,7 +3508,7 @@ impl EditorView {
             return;
         }
         let receiver = self.completion.as_ref().map(|c| c.receiver.clone()).unwrap_or_default();
-        self.completion = Some(Completion { prefix_chars: prefix.chars().count(), items: out, selected: 0, receiver, doc: None });
+        self.set_completion(out, prefix.chars().count(), receiver, true);
     }
 
     /// La liste de complétion est-elle ouverte ?
@@ -4420,6 +4498,158 @@ mod completion_tests {
             }
             let one = t.elapsed().as_secs_f64() * 1e3;
             println!("« {typed:>4} » : {a:6.1} µs sans sortes, {b:6.1} µs avec ({n} propositions) ; classify : {one:.2} µs le nom");
+        }
+    }
+
+    /// Frappe lettre par lettre en PHP (mot, `$this->`, `Classe::`), réponses de l'analyse et
+    /// du serveur de langage différées de quelques images (parfois dépassées par la frappe
+    /// suivante) : à chaque image, la fenêtre ouverte le reste tant qu'il y a des
+    /// propositions, ne rétrécit pas, ne change pas de côté, et l'élément choisi aux flèches ne
+    /// saute pas à l'arrivée d'une réponse.
+    #[test]
+    fn completion_does_not_flicker() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None, None);
+        let src = "<?php\nclass Mailer {\n    const SENDER = 'a';\n    public static function sendNow(): void {}\n    public function sendMail(string $to): bool { return true; }\n    public function sendLater(): void {}\n    public function run() {\n        $sendCount = 0;\n        ";
+        // Le serveur de langage simulé : ces noms, que `lsp_completion` filtre par le mot tapé.
+        let server = ["sendmail_lsp_hint", "send_via_server", "senderAddressLsp", "sentinel_value", "this_lsp"];
+        let lsp_items = || server.iter().map(|n| crate::lsp::CompletionItem { label: n.to_string(), insert: n.to_string(), detail: String::new(), kind: 3 }).collect::<Vec<_>>();
+        let font = FontId::monospace(14.0);
+        let metrics = crate::comppop::Metrics { font: &font, char_w: 8.4, line_h: 18.0 };
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let mut ix = crate::project::ProjectIndex::default();
+        let tail = "\n    }\n}\n";
+        ix.insert_for_tests(&[("main.php", &format!("{src}{tail}"))]);
+        let ix = Arc::new(ix);
+        enum Due {
+            Smart(crate::smart::Reply),
+            Lsp(usize, u64),
+        }
+        for (case, typed) in [("mot", "sendM"), ("membre", "$this->sendL"), ("statique", "Mailer::sen")] {
+            let mut doc = Document::new(&format!("{src}{tail}"), Language::Php);
+            doc.set_cursor(src.chars().count(), false);
+            let mut view = EditorView { symbols: ix.names.clone(), index: Some(ix.clone()), ..Default::default() };
+            doc.path = Some("/p/main.php".into());
+            let mut queue: Vec<(usize, Due)> = Vec::new();
+            let mut frame = 0;
+            // Depuis la dernière ouverture : largeur, côté, élément choisi.
+            let mut armed = 0u8;
+            let mut shown: Vec<String> = Vec::new();
+            let (mut width, mut side, mut chose_down) = (0.0_f32, None, false);
+            let mut opened_ever = false;
+            let run_frame = |view: &mut EditorView, doc: &mut Document, queue: &mut Vec<(usize, Due)>, frame: usize, armed: &mut u8, width: &mut f32, side: &mut Option<bool>, shown: &mut Vec<String>, what: &str| {
+                // Les réponses dues à cette image.
+                let before = view.completion.as_ref().and_then(|c| c.items.get(c.selected).map(|i| (i.label.clone(), c.selected > 0)));
+                let mut late = false;
+                let mut i = 0;
+                while i < queue.len() {
+                    if queue[i].0 <= frame {
+                        late = true;
+                        match queue.remove(i).1 {
+                            Due::Smart(r) => view.smart_completion(doc, r),
+                            Due::Lsp(pos, version) => view.lsp_completion(doc, pos, version, lsp_items()),
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Some(c) = &view.completion
+                    && late
+                    && let Some((label, true)) = &before
+                    && c.items.iter().any(|i| &i.label == label)
+                {
+                    assert_eq!(&c.items[c.selected].label, label, "{case} : l'élément choisi a sauté ({what}, image {frame})");
+                }
+                let mut r = Rect::NOTHING;
+                let mut above = None;
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                    if view.completion.is_some() {
+                        let layer = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("completion"));
+                        r = view.paint_completion(ui.ctx(), layer, doc, &metrics, 300.0, (400.0, 418.0), bounds);
+                        above = view.completion.as_ref().and_then(|c| c.above);
+                    }
+                });
+                // Une frappe filtre la liste : ce qui y était et garde le mot tapé y reste (sans
+                // attendre que l'analyse ou le serveur le redonnent).
+                let word: String = {
+                    let head = doc.primary().head;
+                    let mut start = head;
+                    while start > 0 && is_word_char(doc.rope.char(start - 1)) {
+                        start -= 1;
+                        if doc.rope.char(start) == '$' {
+                            break;
+                        }
+                    }
+                    doc.rope.slice(start..head).to_string()
+                };
+                let labels: Vec<String> = view.completion.as_ref().map(|c| c.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default();
+                if what.starts_with("touche") && !word.is_empty() {
+                    let bare = word.trim_start_matches('$').to_lowercase();
+                    for l in shown.iter().filter(|l| l.trim_start_matches(['$', '.']).to_lowercase().starts_with(&bare) && **l != word) {
+                        assert!(labels.contains(l), "{case} : « {l} » a quitté la liste en tapant ({what}, image {frame}) : {labels:?}");
+                    }
+                }
+                *shown = labels;
+                // 0 : pas encore ouverte, 1 : ouverte, 2 : fermée faute de propositions (elle ne
+                // doit pas revenir sans nouvelle frappe : ce serait un clignotement).
+                let open = view.completion.is_some();
+                assert!(!(open && *armed == 2), "{case} : fenêtre refermée puis rouverte ({what}, image {frame})");
+                if open && *armed == 1 {
+                    assert!(r.width() + 0.01 >= *width, "{case} : largeur {} → {} ({what}, image {frame})", width, r.width());
+                    assert!(side.is_none() || *side == above, "{case} : changement de côté ({what}, image {frame})");
+                }
+                if open {
+                    *armed = 1;
+                    *width = r.width();
+                    *side = above;
+                } else if *armed == 1 {
+                    *armed = 2;
+                }
+            };
+            for (k, ch) in typed.chars().enumerate() {
+                let word = is_word_char(ch);
+                doc.type_text(&ch.to_string());
+                if !word {
+                    view.completion = None;
+                    armed = 0;
+                    width = 0.0;
+                    side = None;
+                }
+                if word || matches!(ch, '>' | ':' | '.') {
+                    view.update_completion(&doc, false);
+                }
+                // Une frappe peut rouvrir une liste fermée faute de propositions.
+                if armed == 2 {
+                    armed = 0;
+                }
+                if let Some((head, forced)) = view.smart_wanted.take() {
+                    let req = crate::smart::Request { snap: doc.snapshot(), head, path: Some("/p/main.php".into()), root: "/p".into(), index: Some(ix.clone()), forced };
+                    queue.push((frame + 2, Due::Smart(crate::smart::answer(&req))));
+                }
+                if let Some((pos, _)) = view.lsp_wanted.take() {
+                    queue.push((frame + 3, Due::Lsp(pos, doc.version())));
+                }
+                run_frame(&mut view, &mut doc, &mut queue, frame, &mut armed, &mut width, &mut side, &mut shown, &format!("touche {ch:?}"));
+                frame += 1;
+                // Une fois la liste ouverte, la flèche bas : l'élément choisi doit tenir.
+                if armed == 1 && !chose_down && view.completion.as_ref().is_some_and(|c| c.items.len() > 1) {
+                    let down = Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+                    assert!(view.completion_key(&mut doc, &down));
+                    chose_down = true;
+                }
+                opened_ever |= view.completion.is_some();
+                // Frappe tantôt lente (les réponses arrivent), tantôt rapide (elles sont dépassées).
+                for _ in 0..if k % 2 == 0 { 4 } else { 1 } {
+                    run_frame(&mut view, &mut doc, &mut queue, frame, &mut armed, &mut width, &mut side, &mut shown, "attente");
+                    frame += 1;
+                }
+            }
+            for _ in 0..5 {
+                run_frame(&mut view, &mut doc, &mut queue, frame, &mut armed, &mut width, &mut side, &mut shown, "fin");
+                frame += 1;
+            }
+            assert!(opened_ever && view.completion.is_some(), "{case} : jamais ouverte");
+            assert!(chose_down, "{case}");
         }
     }
 
