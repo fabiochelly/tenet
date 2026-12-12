@@ -1535,6 +1535,9 @@ pub struct Item {
     pub deprecated: bool,
     pub magic: bool,
     pub doc: String,
+    /// Légal mais rare à cet endroit (méthode d'instance après `self::`, statique après `->`) :
+    /// proposé après les autres, atténué.
+    pub secondary: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1690,13 +1693,26 @@ pub fn complete_with(src: &str, pos: usize, project: &dyn Classes, base: Option<
     let db = Db::new(&current, project);
     let infer = Infer::new(db, patched.as_bytes(), tree.root_node());
     let ctx = infer.class_at(recv_start).map(|c| c.fqn.clone());
+    // Dans une méthode d'instance (`$this` existe) ? Une fonction libre, une méthode statique ou
+    // le niveau du fichier : non.
+    let instance_ctx = ctx.is_some() && in_instance_method(tree.root_node(), recv_start);
     let lower = recv.to_ascii_lowercase();
     let (ty, access) = if access_static {
         match lower.as_str() {
             "parent" => (ctx.as_deref().and_then(|c| infer.db.class(c)).and_then(|c| c.parent.clone()).unwrap_or_default(), Access::Parent),
             "self" | "static" => (ctx.clone().unwrap_or_default(), Access::SelfStatic),
             _ if recv.starts_with('$') || recv.contains("->") || recv.contains('(') => (expr_type(&infer, &recv, recv_start)?, Access::Static),
-            _ => (infer.class_ref(&recv, recv_start), Access::Static),
+            _ => {
+                let ty = infer.class_ref(&recv, recv_start);
+                // La classe courante écrite en toutes lettres vaut `self::` ; une ancêtre, depuis
+                // une méthode d'instance, vaut `parent::`.
+                let access = match ctx.as_deref() {
+                    Some(c) if !ty.is_empty() && (c.eq_ignore_ascii_case(&ty) || key(c) == key(&ty)) => Access::SelfStatic,
+                    Some(c) if instance_ctx && !ty.is_empty() && infer.db.is_a(c, &ty) => Access::Parent,
+                    _ => Access::Static,
+                };
+                (ty, access)
+            }
         }
     } else {
         (expr_type(&infer, &recv, recv_start)?, Access::Instance)
@@ -1713,17 +1729,24 @@ pub fn complete_with(src: &str, pos: usize, project: &dyn Classes, base: Option<
         known |= infer.db.class(c).is_some();
         for f in members {
             let m = f.member;
-            let fits = match access {
-                Access::Instance => matches!(m.kind, MemberKind::Method | MemberKind::Property) && !(m.is_static && m.kind == MemberKind::Property),
-                Access::Static => m.is_static || matches!(m.kind, MemberKind::Constant | MemberKind::Case),
-                Access::SelfStatic | Access::Parent => m.kind != MemberKind::Property || m.is_static,
+            let class_level = m.is_static || matches!(m.kind, MemberKind::Constant | MemberKind::Case);
+            // Comme PhpStorm : `->` les membres d'instance (les méthodes statiques, légales,
+            // après) ; `X::` les membres statiques ; `self::` dans une méthode d'instance, les
+            // statiques puis les méthodes d'instance ; `parent::` toutes les méthodes. Jamais
+            // de propriété d'instance après `::`, ni de constante ou propriété statique après `->`.
+            let (fits, secondary) = match access {
+                Access::Instance => match m.kind {
+                    MemberKind::Method => (true, m.is_static),
+                    MemberKind::Property => (!m.is_static, false),
+                    _ => (false, false),
+                },
+                Access::Static => (class_level, false),
+                Access::SelfStatic => (class_level || m.kind == MemberKind::Method && instance_ctx, !class_level),
+                Access::Parent => (class_level || m.kind == MemberKind::Method, false),
             };
             // Méthodes magiques : seulement `parent::__construct()` et compagnie.
             let magic_name = m.kind == MemberKind::Method && m.name.starts_with("__");
             if !fits || (magic_name && access != Access::Parent) || !infer.db.visible(&f, ctx.as_deref()) {
-                continue;
-            }
-            if access == Access::Instance && m.kind == MemberKind::Method && m.is_static {
                 continue;
             }
             let name = if m.kind == MemberKind::Property && m.is_static { format!("${}", m.name) } else { m.name.clone() };
@@ -1743,17 +1766,34 @@ pub fn complete_with(src: &str, pos: usize, project: &dyn Classes, base: Option<
                 deprecated: m.deprecated,
                 magic: m.magic,
                 doc: m.doc.clone(),
+                secondary,
             });
         }
     }
     if access == Access::Static || access == Access::SelfStatic {
-        items.push(Item { name: "class".into(), kind: MemberKind::Constant, params: String::new(), has_params: false, ty: "string".into(), owner: short(&classes[0]).to_string(), depth: 9, is_static: true, deprecated: false, magic: true, doc: String::new() });
+        items.push(Item { name: "class".into(), kind: MemberKind::Constant, params: String::new(), has_params: false, ty: "string".into(), owner: short(&classes[0]).to_string(), depth: 9, is_static: true, deprecated: false, magic: true, doc: String::new(), secondary: false });
     }
     if !known {
         return None;
     }
-    items.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+    items.sort_by(|a, b| a.secondary.cmp(&b.secondary).then(a.depth.cmp(&b.depth)).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
     Some(Completion { receiver: ty, items, start })
+}
+
+/// L'octet `at` est-il dans une méthode d'instance (pas `static`), ou une fonction anonyme
+/// non statique qu'elle contient ?
+fn in_instance_method(root: Node, at: usize) -> bool {
+    let mut n = root.descendant_for_byte_range(at, at);
+    while let Some(x) = n {
+        match x.kind() {
+            "method_declaration" => return !has_child(x, "static_modifier"),
+            "anonymous_function" | "arrow_function" if has_child(x, "static_modifier") => return false,
+            "function_definition" | "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => return false,
+            _ => {}
+        }
+        n = x.parent();
+    }
+    false
 }
 
 /// Les paramètres de l'appel dont la parenthèse ouvrante est à l'octet `open` (arguments
@@ -1895,9 +1935,13 @@ class tpl { public function assign(string $k, $v) {} public function render(): s
         assert!(n.contains(&"nom".to_string()), "phpdoc @property");
         assert!(n.contains(&"withTag".to_string()), "phpdoc @method");
         assert!(n.contains(&"tpl".to_string()), "propriété affectée dans le constructeur");
-        // Visibilité : hors de la classe, ni protégé ni privé ; jamais de statique après ->.
+        // Visibilité : hors de la classe, ni protégé ni privé ; après ->, ni propriété statique
+        // ni constante, et les méthodes statiques en dernier, atténuées.
         assert!(!n.contains(&"log".to_string()) && !n.contains(&"hidden".to_string()) && !n.contains(&"secret".to_string()));
-        assert!(!n.contains(&"create".to_string()) && !n.contains(&"count".to_string()));
+        assert!(!n.contains(&"count".to_string()) && !n.contains(&"$count".to_string()) && !n.contains(&"TABLE".to_string()));
+        let c = at(&format!("{USERS}\nfunction f() {{ $c = new clients(); $c->| }}")).unwrap();
+        let create = c.items.iter().position(|i| i.name == "create").expect("create");
+        assert!(c.items[create].secondary && c.items[create..].iter().all(|i| i.secondary), "{:?}", c.items);
         // La classe elle-même d'abord, puis le parent.
         assert_eq!(at(&format!("{USERS}\nfunction f() {{ $c = new clients(); $c->| }}")).unwrap().items[0].owner, "clients");
     }
@@ -1912,6 +1956,51 @@ class tpl { public function assign(string $k, $v) {} public function render(): s
         let n = names(&format!("{USERS}\nfunction f() {{ clients::| }}"));
         assert!(n.contains(&"create".to_string()) && n.contains(&"$count".to_string()) && n.contains(&"TABLE".to_string()) && n.contains(&"class".to_string()));
         assert!(!n.contains(&"name".to_string()));
+    }
+
+    /// `::` et `->` comme PhpStorm : statiques seulement, statiques puis méthodes d'instance
+    /// atténuées, toutes les méthodes du parent, jamais de propriété d'instance après `::`.
+    #[test]
+    fn static_and_instance_access() {
+        let shop = |body: &str| format!("{USERS}\nclass shop extends clients {{\n    public $cart;\n    const VAT = 20;\n    public static function make() {{}}\n    {body}\n}}");
+        let split = |src: &str| {
+            let c = at(src).unwrap();
+            let (sec, main): (Vec<Item>, Vec<Item>) = c.items.into_iter().partition(|i| i.secondary);
+            (main.into_iter().map(|i| i.name).collect::<Vec<_>>(), sec.into_iter().map(|i| i.name).collect::<Vec<_>>())
+        };
+        let has = |v: &[String], n: &str| v.iter().any(|x| x == n);
+        // self:: dans une méthode d'instance : statiques d'abord, puis les méthodes d'instance.
+        let (main, sec) = split(&shop("public function run() { self::| }"));
+        for n in ["VAT", "TABLE", "$count", "make", "create", "class"] {
+            assert!(has(&main, n), "{n} : {main:?}");
+        }
+        assert!(has(&sec, "run") && has(&sec, "name") && has(&sec, "save"), "{sec:?}");
+        assert!(!has(&main, "name") && !has(&main, "cart") && !has(&sec, "cart") && !has(&sec, "id"), "{main:?} {sec:?}");
+        // static:: et la classe courante écrite en toutes lettres : pareil.
+        assert_eq!(split(&shop("public function run() { static::| }")).1, sec);
+        assert_eq!(split(&shop("public function run() { shop::| }")).1, sec);
+        // self:: dans une méthode statique : statiques seulement.
+        let (main, sec) = split(&shop("public static function build() { self::| }"));
+        assert!(sec.is_empty() && has(&main, "make") && has(&main, "VAT") && !has(&main, "name") && !has(&main, "run"), "{main:?} {sec:?}");
+        // parent:: : toutes les méthodes (constructeur compris), constantes, propriétés statiques.
+        let (main, sec) = split(&shop("public function __construct() { parent::| }"));
+        assert!(sec.is_empty());
+        for n in ["__construct", "name", "save", "create", "TABLE", "$count"] {
+            assert!(has(&main, n), "{n} : {main:?}");
+        }
+        assert!(!has(&main, "id") && !has(&main, "rows"), "{main:?}");
+        // Une ancêtre écrite en toutes lettres, depuis une méthode d'instance : comme parent::.
+        let (main, _) = split(&shop("public function run() { clients::| }"));
+        assert!(has(&main, "name") && has(&main, "TABLE") && !has(&main, "id"), "{main:?}");
+        // … depuis une méthode statique ou une fonction libre : statiques seulement.
+        let (main, _) = split(&shop("public static function build() { clients::| }"));
+        assert!(has(&main, "create") && !has(&main, "name"), "{main:?}");
+        let (main, sec) = split(&format!("{USERS}\nfunction f() {{ clients::| }}"));
+        assert!(sec.is_empty() && has(&main, "create") && has(&main, "$count") && !has(&main, "name") && !has(&main, "id"), "{main:?}");
+        // -> : membres d'instance, puis les méthodes statiques ; ni constantes ni propriétés statiques.
+        let (main, sec) = split(&shop("public function run() { $this->| }"));
+        assert!(has(&main, "cart") && has(&main, "name") && has(&main, "run") && !has(&main, "make"), "{main:?}");
+        assert!(has(&sec, "make") && has(&sec, "create") && !has(&sec, "VAT") && !has(&sec, "$count") && !has(&main, "count"), "{sec:?}");
     }
 
     #[test]
@@ -1966,8 +2055,11 @@ class tpl { public function assign(string $k, $v) {} public function render(): s
 
     #[test]
     fn enums_and_unknown_types() {
-        let n = names("<?php\nenum Status: string { case Active = 'a'; case Off = 'o'; public function label(): string { return ''; } }\nfunction f() { Status::Active->| }");
-        assert_eq!(n, vec!["label", "name", "value"]);
+        let c = at("<?php\nenum Status: string { case Active = 'a'; case Off = 'o'; public function label(): string { return ''; } }\nfunction f() { Status::Active->| }").unwrap();
+        let main: Vec<&str> = c.items.iter().filter(|i| !i.secondary).map(|i| i.name.as_str()).collect();
+        assert_eq!(main, vec!["label", "name", "value"]);
+        // Les méthodes statiques de l'énumération, légales après `->`, viennent après.
+        assert!(c.items.iter().filter(|i| i.secondary).all(|i| matches!(i.name.as_str(), "from" | "tryFrom" | "cases")));
         let n = names("<?php\nenum Status { case Active; }\nfunction f() { Status::| }");
         assert!(n.contains(&"Active".to_string()) && n.contains(&"cases".to_string()), "{n:?}");
         assert!(at("<?php\nfunction f($x) { $x->| }").is_none());
