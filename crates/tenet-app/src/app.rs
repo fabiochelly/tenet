@@ -1454,9 +1454,13 @@ impl App {
                     let text = doc.rope.to_string();
                     let lang = doc.language;
                     let at = (self.active + 1).min(self.tabs.len());
+                    // La documentation intégrée du langage, décompressée d'avance : la complétion y
+                    // cherche fonctions et classes sans jamais l'attendre.
+                    crate::docpop::warm(vec![lang]);
                     let mut tab = EditorTab::new(doc);
                     tab.view.soft_wrap = self.settings.soft_wrap_for(&path);
-                    tab.view.symbols = self.indexer.current().map(|i| i.names.clone()).unwrap_or_default();
+                    tab.view.index = self.indexer.current();
+                    tab.view.symbols = tab.view.index.as_ref().map(|i| i.names.clone()).unwrap_or_default();
                     tab.linted = !self.quiet_open;
                     self.tabs.insert(at, Tab::Editor(Box::new(tab)));
                     if !self.quiet_open {
@@ -3833,7 +3837,8 @@ impl App {
                 }
             }
         }
-        let names = self.indexer.current().map(|i| i.names.clone());
+        let index = self.indexer.current();
+        let names = index.as_ref().map(|i| i.names.clone());
         let now = Instant::now();
         let mut lint = Vec::new();
         let mut live_settings = None;
@@ -3843,6 +3848,7 @@ impl App {
                 && !Arc::ptr_eq(n, &t.view.symbols)
             {
                 t.view.symbols = n.clone();
+                t.view.index = index.clone();
             }
             let v = t.doc.version();
             if v != t.seen_version {

@@ -13,6 +13,7 @@ use tenet_core::Language;
 use tenet_core::document::Snapshot;
 use tenet_core::phptypes::{self, MemberKind};
 
+use crate::comppop::{Kind, Scope};
 use crate::editor::CompItem;
 use crate::project::ProjectIndex;
 
@@ -164,7 +165,7 @@ fn compute(req: &Request) -> Option<Computed> {
                         (Some(q), n) if n != Some(q) => format!("{q}]"),
                         _ => String::new(),
                     };
-                    CompItem { label: k.clone(), insert: format!("{k}{tail}"), detail: crate::i18n::t("clé").to_string(), highlight: Some(Highlight::String), depth: i as u32, smart: true, ..Default::default() }
+                    CompItem { label: k.clone(), insert: format!("{k}{tail}"), detail: String::new(), highlight: Some(Highlight::String), depth: i as u32, smart: true, kind: Kind::Key, ..Default::default() }
                 })
                 .collect();
             return Some((to_char(start), items, true, String::new()));
@@ -211,7 +212,7 @@ fn compute(req: &Request) -> Option<Computed> {
                     (true, false) => format!("= {}", p.default),
                     _ => String::new(),
                 };
-                items.push(CompItem { label: format!("{}:", p.name), insert: format!("{}: ", p.name), detail, highlight: Some(Highlight::Parameter), smart: true, ..Default::default() });
+                items.push(CompItem { label: format!("{}:", p.name), insert: format!("{}: ", p.name), detail, highlight: Some(Highlight::Parameter), smart: true, kind: Kind::Argument, ..Default::default() });
             }
         }
     }
@@ -236,14 +237,19 @@ fn member_item(it: &phptypes::Item, index: &ProjectIndex, after: &str) -> CompIt
         MemberKind::Property => Highlight::Property,
         MemberKind::Constant | MemberKind::Case => Highlight::Constant,
     });
-    let mut detail = it.ty.clone();
-    if it.depth > 0 && !it.owner.is_empty() {
-        detail = if detail.is_empty() { it.owner.clone() } else { format!("{detail} · {}", it.owner) };
-    }
+    let kind = match it.kind {
+        MemberKind::Method => Kind::Method,
+        MemberKind::Property => Kind::Property,
+        MemberKind::Constant | MemberKind::Case => Kind::Constant,
+    };
     CompItem {
         label: it.name.clone(),
         insert,
-        detail,
+        // La classe qui le déclare va dans l'origine, à droite.
+        detail: it.ty.clone(),
+        kind,
+        origin: it.owner.clone(),
+        doc: it.doc.clone(),
         highlight,
         params: if method { it.params.clone() } else { String::new() },
         back,
@@ -269,7 +275,8 @@ fn path_items(dir: &Path, prefix: &str, exts: &[&str]) -> Vec<CompItem> {
             continue;
         }
         let insert = if is_dir { format!("{name}/") } else { name.clone() };
-        out.push(CompItem { label: insert.clone(), insert, detail: String::new(), highlight: Some(if is_dir { Highlight::Namespace } else { Highlight::String }), depth: u32::from(!is_dir), smart: true, ..Default::default() });
+        let kind = if is_dir { Kind::Folder } else { Kind::File };
+        out.push(CompItem { label: insert.clone(), insert, detail: String::new(), highlight: Some(if is_dir { Highlight::Namespace } else { Highlight::String }), depth: u32::from(!is_dir), smart: true, kind, ..Default::default() });
     }
     out.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.label.cmp(&b.label)));
     out.truncate(200);
@@ -295,11 +302,20 @@ fn class_items(lang: Language, src: &str, prefix: &str, rel: Option<&Path>, inde
                 n += 1;
                 let class_ns = c.fqn.rsplit_once('\\').map_or("", |(a, _)| a);
                 let needs = !class_ns.eq_ignore_ascii_case(&ns) && !class_ns.is_empty() && !local.contains(&c.name.to_ascii_lowercase());
-                let detail = if class_ns.is_empty() { path.display().to_string() } else { class_ns.to_string() };
+                let kind = match c.kind {
+                    tenet_core::phptypes::ClassKind::Interface => Kind::Interface,
+                    tenet_core::phptypes::ClassKind::Trait => Kind::Trait,
+                    tenet_core::phptypes::ClassKind::Enum => Kind::Enum,
+                    _ => Kind::Class,
+                };
                 out.push(CompItem {
                     label: c.name.clone(),
                     insert: c.name.clone(),
-                    detail,
+                    detail: class_ns.to_string(),
+                    kind,
+                    scope: Scope::Project,
+                    origin: file_name(path),
+                    place: path.display().to_string(),
                     highlight: Some(Highlight::Type),
                     import: needs.then(|| Import::Php { fqn: c.fqn.clone() }),
                     freq: index.ref_count(&c.name),
@@ -335,13 +351,31 @@ fn class_items(lang: Language, src: &str, prefix: &str, rel: Option<&Path>, inde
                     Import::Js { source: js_relative(rel, &s.path), name: s.name.clone() }
                 };
                 n += 1;
-                let detail = s.path.display().to_string();
-                let hl = if s.kind == tenet_core::index::SymbolKind::Class { Highlight::Type } else { Highlight::Function };
-                out.push(CompItem { label: s.name.clone(), insert: s.name.clone(), detail, highlight: Some(hl), import: Some(import), freq: index.ref_count(&s.name), depth: 3, smart: true, ..Default::default() });
+                let class = s.kind == tenet_core::index::SymbolKind::Class;
+                let (hl, kind) = if class { (Highlight::Type, Kind::Class) } else { (Highlight::Function, Kind::Function) };
+                out.push(CompItem {
+                    label: s.name.clone(),
+                    insert: s.name.clone(),
+                    highlight: Some(hl),
+                    import: Some(import),
+                    freq: index.ref_count(&s.name),
+                    depth: 3,
+                    smart: true,
+                    kind,
+                    scope: Scope::Project,
+                    origin: file_name(&s.path),
+                    place: s.path.display().to_string(),
+                    ..Default::default()
+                });
             }
         }
         _ => {}
     }
+}
+
+/// Le nom court d'un fichier.
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Le nom est-il déjà défini ou importé dans le fichier ?
@@ -399,7 +433,7 @@ mod tests {
             doc: String::new(),
         };
         let c = member_item(&it, &ProjectIndex::default(), ";");
-        assert_eq!((c.insert.as_str(), c.back, c.detail.as_str()), ("send()", 1, "bool · mailer"));
+        assert_eq!((c.insert.as_str(), c.back, c.detail.as_str(), c.origin.as_str(), c.kind), ("send()", 1, "bool", "mailer", Kind::Method));
         let c = member_item(&it, &ProjectIndex::default(), "('a')");
         assert_eq!((c.insert.as_str(), c.back), ("send", 0));
     }

@@ -19,25 +19,84 @@ struct Base {
     sigs: Vec<Signature>,
     /// Nom en minuscules → signatures.
     by_name: HashMap<String, Vec<u32>>,
+    /// Fonctions sans conteneur et classes PHP (connues par leurs méthodes), une par nom, triées
+    /// par nom en minuscules : la complétion y trouve un préfixe par dichotomie. (Nom, rang de
+    /// la signature — le constructeur ou une méthode pour une classe —, classe ?)
+    free: Vec<(Box<str>, u32, bool)>,
+}
+
+/// Un nom intégré proposé par la complétion : une fonction, ou une classe ; `sig` est alors
+/// son constructeur ou l'une de ses méthodes.
+#[derive(Clone, Copy, Debug)]
+pub struct Free {
+    pub name: &'static str,
+    pub sig: &'static Signature,
+    pub class: bool,
 }
 
 fn base(db: Db) -> &'static Base {
-    static BASES: [OnceLock<Base>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
-    let (slot, data): (&OnceLock<Base>, &[u8]) = match db {
-        Db::Php => (&BASES[0], include_bytes!("../docs/php.bin")),
-        Db::Js => (&BASES[1], include_bytes!("../docs/js.bin")),
-        Db::Css => (&BASES[2], include_bytes!("../docs/css.bin")),
-        Db::Html => (&BASES[3], include_bytes!("../docs/html.bin")),
-    };
-    slot.get_or_init(|| {
+    slot(db).get_or_init(|| {
+        let data: &[u8] = match db {
+            Db::Php => include_bytes!("../docs/php.bin"),
+            Db::Js => include_bytes!("../docs/js.bin"),
+            Db::Css => include_bytes!("../docs/css.bin"),
+            Db::Html => include_bytes!("../docs/html.bin"),
+        };
         let raw = miniz_oxide::inflate::decompress_to_vec(data).unwrap_or_default();
         let sigs = decode(&String::from_utf8_lossy(&raw));
         let mut by_name: HashMap<String, Vec<u32>> = HashMap::new();
         for (i, s) in sigs.iter().enumerate() {
             by_name.entry(s.name.to_ascii_lowercase()).or_default().push(i as u32);
         }
-        Base { sigs, by_name }
+        // Les fonctions JS sans conteneur sont des méthodes statiques (AbortSignal.abort) : seul
+        // PHP a des fonctions libres et des classes à proposer.
+        let mut free: Vec<(Box<str>, u32, bool)> = Vec::new();
+        if db == Db::Php {
+            for (i, s) in sigs.iter().enumerate() {
+                match s.kind {
+                    SigKind::Function if s.container.is_empty() => free.push((s.name.to_lowercase().into(), i as u32, false)),
+                    SigKind::Constructor | SigKind::Method if !s.container.is_empty() => free.push((s.container.to_lowercase().into(), i as u32, true)),
+                    _ => {}
+                }
+            }
+        }
+        // Une entrée par nom : la fonction, sinon la classe par son constructeur.
+        let key = |e: &(Box<str>, u32, bool)| (e.0.clone(), e.2, sigs[e.1 as usize].kind != SigKind::Constructor, e.1);
+        free.sort_by_cached_key(key);
+        free.dedup_by(|a, b| a.0 == b.0);
+        Base { sigs, by_name, free }
     })
+}
+
+fn slot(db: Db) -> &'static OnceLock<Base> {
+    static BASES: [OnceLock<Base>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    &BASES[db as usize]
+}
+
+/// La base est-elle déjà décompressée ? La complétion ne l'attend pas (voir `docpop::warm`).
+pub fn loaded(db: Db) -> bool {
+    slot(db).get().is_some()
+}
+
+fn free_entry(b: &'static Base, i: u32, class: bool) -> Free {
+    let sig = &b.sigs[i as usize];
+    Free { name: if class { sig.container.as_str() } else { sig.name.as_str() }, sig, class }
+}
+
+/// Les fonctions et classes intégrées dont le nom commence par `lower` (en minuscules), dans
+/// l'ordre alphabétique.
+pub fn free_with_prefix(db: Db, lower: &str) -> impl Iterator<Item = Free> + '_ {
+    let b = base(db);
+    let start = b.free.partition_point(|(n, _, _)| &**n < lower);
+    b.free[start..].iter().take_while(move |(n, _, _)| n.starts_with(lower)).map(move |&(_, i, class)| free_entry(b, i, class))
+}
+
+/// La fonction ou la classe intégrée de ce nom (casse ignorée, comme PHP).
+pub fn free_named(db: Db, name: &str) -> Option<Free> {
+    let b = base(db);
+    let lower = name.to_lowercase();
+    let i = b.free.partition_point(|(n, _, _)| **n < *lower);
+    b.free.get(i).filter(|(n, _, _)| **n == *lower).map(|&(_, i, class)| free_entry(b, i, class))
 }
 
 /// Toutes les entrées d'un nom (insensible à la casse).
@@ -165,5 +224,20 @@ mod tests {
         assert!(!d.doc.is_empty() && !d.params.is_empty());
         assert!(html_attribute("a", "href").is_some());
         assert!(html_tag("div").is_some());
+    }
+
+    #[test]
+    fn builtins_by_prefix() {
+        let names: Vec<&str> = free_with_prefix(Db::Php, "str_re").map(|f| f.name).collect();
+        assert!(names.contains(&"str_replace") && names.contains(&"str_repeat"), "{names:?}");
+        assert!(names.iter().all(|n| n.starts_with("str_re")));
+        assert!(free_with_prefix(Db::Php, "arrayobj").any(|f| f.class && f.name == "ArrayObject"));
+        let pdo = free_named(Db::Php, "pdo").unwrap();
+        assert!(pdo.class && pdo.name == "PDO" && pdo.sig.kind == SigKind::Constructor, "{pdo:?}");
+        assert!(free_named(Db::Php, "STRLEN").is_some_and(|f| !f.class && f.name == "strlen"));
+        assert!(free_named(Db::Php, "strle").is_none());
+        assert_eq!(free_with_prefix(Db::Js, "a").count(), 0);
+        assert!(loaded(Db::Php));
+        assert_eq!(free_with_prefix(Db::Php, "zzzzqq").count(), 0);
     }
 }
