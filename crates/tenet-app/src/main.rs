@@ -9,6 +9,7 @@ mod textai;
 mod findfiles;
 mod findui;
 mod ai;
+mod aicloud;
 mod aiask;
 mod aiview;
 mod dbhost;
