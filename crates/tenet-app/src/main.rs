@@ -64,6 +64,8 @@ mod sqlcheck;
 mod sheet;
 mod phpmsg;
 mod inspect;
+mod jsonedit;
+mod inspectlist;
 #[cfg(test)]
 mod diagaudit;
 mod magod;
