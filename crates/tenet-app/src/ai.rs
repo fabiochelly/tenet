@@ -1,4 +1,5 @@
-//! Autocomplétion par un modèle local (llama.cpp, `llama-server`, point d'accès `/infill`).
+//! Autocomplétion par un modèle local (llama.cpp, `llama-server`, point d'accès `/infill`), ou
+//! par une IA distante (Gemini, Claude : voir `aicloud`) selon `ai_completion_provider`.
 //!
 //! Un fil de travail envoie la dernière demande seulement (les plus anciennes sont abandonnées,
 //! la connexion coupée : le serveur arrête de générer) et publie le texte au fil de l'eau.
@@ -92,6 +93,9 @@ pub struct Request {
     pub suffix: String,
     /// Nombre de lignes au plus.
     pub max_lines: usize,
+    /// Chemin relatif et langage du fichier (pour l'IA distante).
+    pub path: String,
+    pub lang: String,
 }
 
 /// Le texte reçu pour une demande : (id, texte, terminé).
@@ -110,6 +114,8 @@ pub struct Ai {
     model: PathBuf,
     /// Pourquoi l'autocomplétion est indisponible (affiché une fois).
     pub problem: Option<String>,
+    /// IA distante : son fournisseur et l'état partagé avec son fil (aucun : le modèle local).
+    cloud: Option<(crate::aicloud::Provider, Arc<crate::aicloud::Shared>)>,
 }
 
 pub fn default_model() -> PathBuf {
@@ -117,17 +123,43 @@ pub fn default_model() -> PathBuf {
 }
 
 impl Ai {
-    pub fn new(ctx: &egui::Context, addr: &str, model: &str) -> Self {
+    pub fn new(ctx: &egui::Context, settings: &crate::settings::Settings) -> Self {
+        let (addr, model) = (settings.ai_server.as_str(), settings.ai_model.as_str());
         let (tx, rx) = channel::<Request>();
         let latest = Arc::new(AtomicU64::new(0));
         let answer = Arc::new(Mutex::new(None));
+        // IA distante : son fil à elle, pas de serveur local.
+        if let Some(cfg) = crate::aicloud::Config::from_settings(settings) {
+            let shared = Arc::new(crate::aicloud::Shared::default());
+            let provider = cfg.provider();
+            {
+                let (latest, answer, ctx, shared) = (latest.clone(), answer.clone(), ctx.clone(), shared.clone());
+                std::thread::Builder::new().name("tenet-ai-cloud".into()).spawn(move || crate::aicloud::worker(rx, latest, answer, ctx, shared, cfg)).ok();
+            }
+            return Self { tx, latest, answer, next_id: 0, server: None, started: true, failed: false, addr: String::new(), model: PathBuf::new(), problem: None, cloud: Some((provider, shared)) };
+        }
         let addr = if addr.trim().is_empty() { "127.0.0.1:8012".to_string() } else { addr.trim().trim_start_matches("http://").trim_end_matches('/').to_string() };
         {
             let (latest, answer, ctx, addr) = (latest.clone(), answer.clone(), ctx.clone(), addr.clone());
             std::thread::Builder::new().name("tenet-ai".into()).spawn(move || worker(rx, latest, answer, ctx, addr)).ok();
         }
         let model = if model.trim().is_empty() { default_model() } else { PathBuf::from(model.trim()) };
-        Self { tx, latest, answer, next_id: 0, server: None, started: false, failed: false, addr, model, problem: None }
+        Self { tx, latest, answer, next_id: 0, server: None, started: false, failed: false, addr, model, problem: None, cloud: None }
+    }
+
+    /// Le fournisseur distant actif (aucun : le modèle local).
+    pub fn remote(&self) -> Option<crate::aicloud::Provider> {
+        self.cloud.as_ref().map(|c| c.0)
+    }
+
+    /// Une demande distante attend sa réponse.
+    pub fn busy(&self) -> bool {
+        self.cloud.as_ref().is_some_and(|c| c.1.busy.load(Ordering::SeqCst))
+    }
+
+    /// Pourquoi l'autocomplétion est indisponible, une seule fois.
+    pub fn take_problem(&mut self) -> Option<String> {
+        self.problem.take().or_else(|| self.cloud.as_ref().and_then(|c| c.1.take_problem()))
     }
 
     fn reachable(&self) -> bool {
@@ -205,15 +237,27 @@ impl Ai {
     }
 
     /// Envoie une demande ; les précédentes sont abandonnées. Renvoie son numéro.
-    pub fn request(&mut self, prefix: String, suffix: String, max_lines: usize) -> Option<u64> {
-        self.ensure_server();
+    pub fn request(&mut self, prefix: String, suffix: String, max_lines: usize, path: String, lang: String) -> Option<u64> {
+        match &self.cloud {
+            // Après un échec : plus rien ne part pendant un moment.
+            Some((_, shared)) if shared.blocked() => {
+                self.cancel();
+                return None;
+            }
+            Some(_) => {}
+            None => self.ensure_server(),
+        }
         if self.failed {
             return None;
         }
         self.next_id += 1;
         let id = self.next_id;
         self.latest.store(id, Ordering::SeqCst);
-        self.tx.send(Request { id, prefix, suffix, max_lines }).ok()?;
+        // La demande distante en cours ne sert plus : son processus est arrêté.
+        if let Some((_, shared)) = &self.cloud {
+            shared.cancel();
+        }
+        self.tx.send(Request { id, prefix, suffix, max_lines, path, lang }).ok()?;
         Some(id)
     }
 
@@ -221,6 +265,9 @@ impl Ai {
     pub fn cancel(&mut self) {
         self.next_id += 1;
         self.latest.store(self.next_id, Ordering::SeqCst);
+        if let Some((_, shared)) = &self.cloud {
+            shared.cancel();
+        }
     }
 
     /// Le dernier texte reçu pour cette demande.
@@ -232,6 +279,10 @@ impl Ai {
 
 impl Drop for Ai {
     fn drop(&mut self) {
+        // Réserve et demande de Claude arrêtées tout de suite (le fil finit de lui-même).
+        if let Some((_, shared)) = &self.cloud {
+            shared.shutdown();
+        }
         if let Some(mut c) = self.server.take() {
             let _ = c.kill();
             let _ = c.wait();
