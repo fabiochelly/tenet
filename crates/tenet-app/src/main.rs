@@ -61,6 +61,8 @@ mod sqlcheck;
 mod sheet;
 mod phpmsg;
 mod inspect;
+#[cfg(test)]
+mod diagaudit;
 mod magod;
 mod mdview;
 #[cfg(target_os = "macos")]

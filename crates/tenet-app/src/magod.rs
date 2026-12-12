@@ -87,7 +87,7 @@ fn binary() -> Option<PathBuf> {
 
 /// Exclusions et version de PHP du projet, lues dans `mago.toml` et `phpstan.neon` (copies générées,
 /// caches…), sans quoi Mago analyserait des doublons.
-fn project_args(root: &Path) -> Vec<String> {
+pub(crate) fn project_args(root: &Path) -> Vec<String> {
     let mut args = Vec::new();
     for name in ["phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"] {
         let Ok(text) = std::fs::read_to_string(root.join(name)) else { continue };
@@ -138,7 +138,7 @@ fn project_args(root: &Path) -> Vec<String> {
     args
 }
 
-fn diagnostics(issues: &[Value]) -> Vec<Diagnostic> {
+pub(crate) fn diagnostics(issues: &[Value]) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = issues
         .iter()
         .filter_map(|d| {
