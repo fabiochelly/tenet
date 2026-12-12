@@ -659,6 +659,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Les deux : nôtre puis leur", "Both: yours, then theirs", "Ambas: nuestra y luego la suya"),
     ("Les deux : leur puis nôtre", "Both: theirs, then yours", "Ambas: la suya y luego nuestra"),
     ("exclu", "excluded", "excluido"),
+    ("Des octets invalides ont été remplacés : l'enregistrement écrira de l'UTF-8 propre.", "Invalid bytes were replaced: saving will write clean UTF-8.", "Se reemplazaron bytes no válidos: al guardar se escribirá UTF-8 limpio."),
+    ("Encodage du fichier, gardé à l'enregistrement", "File encoding, kept when saving", "Codificación del archivo, conservada al guardar"),
     ("Ne plus exclure", "Stop excluding", "Dejar de excluir"),
     ("Exclure de la recherche", "Exclude from search", "Excluir de la búsqueda"),
     ("Le serveur de langage {} s'est arrêté", "Language server {} stopped", "El servidor de lenguaje {} se detuvo"),

@@ -930,13 +930,15 @@ fn check_disk(t: DiskTab) -> Option<DiskFound> {
         return found(DiskChange::Stamp);
     }
     let Ok(bytes) = std::fs::read(&t.path) else { return found(DiskChange::Stamp) };
-    let text = String::from_utf8_lossy(&bytes);
+    // Décodé comme à l'ouverture (UTF-16, Windows-1252…), pour comparer et relire sans rien perdre.
+    let (text, encoding) = tenet_core::encoding::decode(&bytes);
     if t.dirty {
         return found(if t.rope == text.as_ref() { DiskChange::Saved } else { DiskChange::Conflict });
     }
     match tenet_core::document::reload_edit(&t.rope, &text) {
         Some(edit) if edit.0.len() > RELOAD_IN_PLACE || edit.1.len() > RELOAD_IN_PLACE => {
-            let doc = Document::new(&text, t.language);
+            let mut doc = Document::new(&text, t.language);
+            doc.encoding = encoding;
             found(DiskChange::Replace(Box::new(doc), text.into_owned()))
         }
         Some(edit) => found(DiskChange::Reload(edit, text.into_owned())),
@@ -7283,6 +7285,17 @@ impl App {
                         ui.label(RichText::new(perf).size(12.0).color(theme::FAINT));
                     }
                     ui.label(RichText::new(t.doc.language.name()).size(12.0).color(theme::MUTED));
+                    // Un encodage autre que l'UTF-8 : affiché (il est gardé à l'enregistrement).
+                    match t.doc.encoding {
+                        tenet_core::encoding::Encoding::Utf8 => {}
+                        tenet_core::encoding::Encoding::Utf8Lossy => {
+                            ui.label(RichText::new(t.doc.encoding.label()).size(12.0).color(theme::WARNING))
+                                .on_hover_text(crate::i18n::t("Des octets invalides ont été remplacés : l'enregistrement écrira de l'UTF-8 propre."));
+                        }
+                        enc => {
+                            ui.label(RichText::new(enc.label()).size(12.0).color(theme::MUTED)).on_hover_text(crate::i18n::t("Encodage du fichier, gardé à l'enregistrement"));
+                        }
+                    }
                     if t.doc.sels.len() > 1 {
                         ui.label(RichText::new(format!("{} curseurs", t.doc.sels.len())).size(12.0).color(theme::ACCENT_TEXT));
                     }
