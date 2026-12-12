@@ -15,7 +15,7 @@ use super::*;
 use crate::settings_help::{self as help, KeyDoc};
 
 /// Les thèmes, dans l'ordre d'affichage : (nom, nom court, couleur de la pastille).
-const GROUPS: [(&str, &str, Color32); 7] = [
+pub(super) const GROUPS: [(&str, &str, Color32); 7] = [
     ("Apparence", "Apparence", Color32::from_rgb(0xbb, 0x9a, 0xf7)),
     ("Édition", "Édition", Color32::from_rgb(0x7d, 0xcf, 0xff)),
     ("Défilement", "Défilement", Color32::from_rgb(0x9e, 0xce, 0x6a)),
@@ -26,7 +26,7 @@ const GROUPS: [(&str, &str, Color32); 7] = [
 ];
 
 /// Le thème d'une clé (indice dans GROUPS).
-fn group_of(key: &str) -> usize {
+pub(super) fn group_of(key: &str) -> usize {
     const LOOK: &[&str] = &["language", "code_font", "ui_font", "code_font_size", "ui_font_size", "terminal_font_size", "line_height", "tab_style", "scrollbar_style", "scrollbar_radius", "selection_style", "syntax_theme", "usage_style", "method_separators", "highlight_current_method", "method_background", "method_border", "breadcrumbs", "diff_framed", "show_frame_time"];
     const EDIT: &[&str] = &["soft_wrap", "surround_selection", "parameter_hints", "hover_docs", "inlay_hints", "highlight_usages", "semantic_marks", "sql_marker", "usage_counts"];
     const SCROLL: &[&str] = &["smooth_scroll", "wheel_lines", "trackpad_speed", "trackpad_inertia"];
@@ -50,7 +50,7 @@ fn group_of(key: &str) -> usize {
 }
 
 /// Minuscules sans accents, pour comparer.
-fn fold(s: &str) -> String {
+pub(super) fn fold(s: &str) -> String {
     s.chars()
         .flat_map(char::to_lowercase)
         .map(|c| match c {

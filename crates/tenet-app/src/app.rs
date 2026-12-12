@@ -38,6 +38,7 @@ mod aifix;
 mod aidoc;
 mod keymapbar;
 mod settingskeys;
+mod settingsform;
 #[cfg(test)]
 mod bench;
 
@@ -1059,6 +1060,8 @@ pub struct App {
     script_recent: Vec<(PathBuf, String)>,
     /// settings.json : le panneau « Ajouter une clé », ouvert.
     key_picker: Option<settingskeys::KeyPicker>,
+    /// Le formulaire des réglages, à droite de settings.json.
+    form: settingsform::Form,
     /// Fichiers extraits d'une archive : copie temporaire → (archive, entrée, remis sans demander).
     zip_links: HashMap<PathBuf, ZipLink>,
     /// Enregistrés, en attente de la question « le remettre dans l'archive ? ».
@@ -1280,6 +1283,7 @@ impl App {
             session_check: Instant::now(),
             recent_files: Vec::new(),
             script_recent: Vec::new(),
+            form: Default::default(),
             key_picker: None,
             zip_links: HashMap::new(),
             zip_pending: Vec::new(),
@@ -5063,6 +5067,9 @@ impl App {
         // fichier ; un exemple de code la montre tant que le curseur est sur la clé.
         // Look des onglets : la valeur survolée s'applique tout de suite (les onglets sont
         // dessinés avant cette barre : une image de plus).
+        let hovered_tab_style = hovered_tab_style.or_else(|| self.form.hover_tab_style.clone());
+        let hovered_scrollbar_style = hovered_scrollbar_style.or_else(|| self.form.hover_scrollbar_style.clone());
+        let hovered_palette = hovered_palette.or_else(|| self.form.hover_palette.clone());
         if self.tab_style_preview != hovered_tab_style {
             self.tab_style_preview = hovered_tab_style;
             ctx.request_repaint();
@@ -9713,6 +9720,8 @@ impl eframe::App for App {
             let action = Panel::right("http-response").frame(Frame::new().fill(theme::FIELD)).resizable(true).default_size(width).size_range(260.0..=1400.0).show(ui, |ui| self.http.panel(ui, &font)).inner;
             self.http_action(&ctx, action);
         }
+        // settings.json : le formulaire des réglages à droite.
+        self.settings_form_panel(&ctx, ui);
         crate::prof::mark(&mut prof, "session");
         let diags = self.active_diagnostics();
         let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));

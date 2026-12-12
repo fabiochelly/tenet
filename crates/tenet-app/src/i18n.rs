@@ -2854,6 +2854,104 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("IA : {}", "AI: {}", "IA: {}"),
     ("IA : {}…", "AI: {}…", "IA: {}…"),
     ("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées", "Completion by a remote AI (ai_completion_provider setting): a few lines around the cursor are sent to it", "Autocompletado por una IA remota (ajuste ai_completion_provider): se le envían unas líneas alrededor del cursor"),
+    // Formulaire des réglages et inspections connues.
+    ("Valeur par défaut", "Default value", "Valor por defecto"),
+    ("Afficher le formulaire des réglages", "Show the settings form", "Mostrar el formulario de ajustes"),
+    ("Inspections du projet", "Project inspections", "Inspecciones del proyecto"),
+    ("Replier le formulaire", "Fold the form", "Plegar el formulario"),
+    ("Rechercher un réglage…", "Search a setting…", "Buscar un ajuste…"),
+    ("Le JSON est invalide : le formulaire montre les dernières valeurs lisibles et attend que le texte soit corrigé.", "The JSON is invalid: the form shows the last readable values and waits for the text to be fixed.", "El JSON no es válido: el formulario muestra los últimos valores legibles y espera a que se corrija el texto."),
+    ("Choisir un fichier", "Choose a file", "Elegir un archivo"),
+    ("Écrit dans le fichier : diffère peut-être du défaut", "Written in the file: may differ from the default", "Escrito en el archivo: quizá difiere del valor por defecto"),
+    ("Remettre par défaut : retire la clé du fichier", "Reset to default: removes the key from the file", "Restablecer: quita la clave del archivo"),
+    ("Erreurs seulement", "Errors only", "Solo errores"),
+    ("Le code ne montre que ce qui casse : erreurs de syntaxe, noms inconnus, mauvais appels.", "The code shows only what breaks: syntax errors, unknown names, wrong calls.", "El código solo muestra lo que rompe: errores de sintaxis, nombres desconocidos, llamadas erróneas."),
+    ("Erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la gouttière.", "Errors and warnings; weak warnings as a discreet dotted line, out of the gutter.", "Errores y advertencias; las advertencias débiles en punteado discreto, fuera del margen."),
+    ("Chaque diagnostic avec son style, jusqu'aux informations.", "Every diagnostic with its style, down to information.", "Cada diagnóstico con su estilo, hasta la información."),
+    ("(défaut)", "(default)", "(por defecto)"),
+    ("défaut", "default", "por defecto"),
+    ("automatique", "automatic", "automático"),
+    ("+ Ajouter", "+ Add", "+ Añadir"),
+    ("Parcourir", "Browse", "Examinar"),
+    ("nouveau", "new", "nuevo"),
+    ("secret, masqué", "secret, hidden", "secreto, oculto"),
+    ("Tous les projets", "All projects", "Todos los proyectos"),
+    ("Ce projet", "This project", "Este proyecto"),
+    ("Portée :", "Scope:", "Alcance:"),
+    ("Filtrer les inspections…", "Filter inspections…", "Filtrar inspecciones…"),
+    ("seulement les modifiées", "changed only", "solo las modificadas"),
+    ("Aucune inspection", "No inspection", "Ninguna inspección"),
+    ("Signalées dans les fichiers ouverts", "Reported in the open files", "Señaladas en los archivos abiertos"),
+    ("Faible", "Weak", "Débil"),
+    ("Info", "Info", "Info"),
+    ("Appel d'une fonction qui n'existe nulle part.", "Call to a function that exists nowhere.", "Llamada a una función que no existe en ninguna parte."),
+    ("Classe inconnue du projet et de vendor/.", "Class unknown to the project and vendor/.", "Clase desconocida en el proyecto y en vendor/."),
+    ("Méthode absente de la classe et de ses parents.", "Method missing from the class and its parents.", "Método ausente de la clase y de sus padres."),
+    ("Constante de classe inconnue.", "Unknown class constant.", "Constante de clase desconocida."),
+    ("Appel avec moins d'arguments que de paramètres obligatoires.", "Call with fewer arguments than required parameters.", "Llamada con menos argumentos que parámetros obligatorios."),
+    ("Argument nommé que la fonction n'a pas.", "Named argument the function does not have.", "Argumento con nombre que la función no tiene."),
+    ("Membre privé utilisé hors de sa classe.", "Private member used outside its class.", "Miembro privado usado fuera de su clase."),
+    ("Membre protégé utilisé hors de sa famille de classes.", "Protected member used outside its class family.", "Miembro protegido usado fuera de su familia de clases."),
+    ("Méthode d'instance appelée en statique (Classe::m()).", "Instance method called statically (Class::m()).", "Método de instancia llamado de forma estática (Clase::m())."),
+    ("new sur une classe abstraite ou une interface.", "new on an abstract class or an interface.", "new sobre una clase abstracta o una interfaz."),
+    ("Méthode abstraite du parent non écrite dans la classe.", "Abstract method of the parent not written in the class.", "Método abstracto del padre no escrito en la clase."),
+    ("Même clé écrite deux fois dans un tableau.", "Same key written twice in an array.", "Misma clave escrita dos veces en un array."),
+    ("Même case deux fois dans un switch.", "Same case twice in a switch.", "Mismo case dos veces en un switch."),
+    ("Affectation (=) là où une comparaison (==) était sans doute voulue.", "Assignment (=) where a comparison (==) was probably meant.", "Asignación (=) donde probablemente se quería una comparación (==)."),
+    ("Valeur comparée à elle-même.", "Value compared with itself.", "Valor comparado consigo mismo."),
+    ("Paramètre facultatif placé avant un obligatoire.", "Optional parameter placed before a required one.", "Parámetro opcional colocado antes de uno obligatorio."),
+    ("Résultat de db::row() utilisé sans vérifier qu'une ligne a été trouvée.", "Result of db::row() used without checking that a row was found.", "Resultado de db::row() usado sin comprobar que se encontró una fila."),
+    ("Code jamais atteint, après un return, throw, exit ou break.", "Code never reached, after a return, throw, exit or break.", "Código nunca alcanzado, tras un return, throw, exit o break."),
+    ("== avec une chaîne comme '0123', que PHP compare comme un nombre.", "== with a string like '0123', which PHP compares as a number.", "== con una cadena como '0123', que PHP compara como número."),
+    ("Méthode ou propriété privée jamais utilisée.", "Private method or property never used.", "Método o propiedad privada nunca usada."),
+    ("Fonction ou méthode marquée @deprecated.", "Function or method marked @deprecated.", "Función o método marcado @deprecated."),
+    ("Requête SQL mal écrite.", "Malformed SQL query.", "Consulta SQL mal escrita."),
+    ("UPDATE ou DELETE sans WHERE : toute la table est touchée.", "UPDATE or DELETE without WHERE: the whole table is affected.", "UPDATE o DELETE sin WHERE: se ve afectada toda la tabla."),
+    ("INSERT avec plus ou moins de valeurs que de colonnes.", "INSERT with more or fewer values than columns.", "INSERT con más o menos valores que columnas."),
+    ("Variable collée dans une requête : risque d'injection SQL.", "Variable pasted into a query: SQL injection risk.", "Variable pegada en una consulta: riesgo de inyección SQL."),
+    ("Table absente de la base.", "Table missing from the database.", "Tabla ausente de la base."),
+    ("Colonne absente de la table.", "Column missing from the table.", "Columna ausente de la tabla."),
+    ("Lecture d'une clé sur une valeur qui peut être null.", "Key read on a value that may be null.", "Lectura de una clave en un valor que puede ser null."),
+    ("Lecture d'une clé sur une valeur qui peut valoir false.", "Key read on a value that may be false.", "Lectura de una clave en un valor que puede ser false."),
+    ("Argument qui peut être null alors que le paramètre ne l'accepte pas.", "Argument that may be null while the parameter does not accept it.", "Argumento que puede ser null aunque el parámetro no lo acepta."),
+    ("Argument qui peut valoir false alors que le paramètre ne l'accepte pas.", "Argument that may be false while the parameter does not accept it.", "Argumento que puede ser false aunque el parámetro no lo acepta."),
+    ("Clé texte peut-être absente du tableau.", "String key possibly missing from the array.", "Clave de texto quizá ausente del array."),
+    ("Indice numérique peut-être absent du tableau.", "Numeric index possibly missing from the array.", "Índice numérico quizá ausente del array."),
+    ("Appel de méthode sur une valeur qui peut être null.", "Method call on a value that may be null.", "Llamada de método en un valor que puede ser null."),
+    ("Accès à une propriété d'une valeur qui peut être null.", "Property access on a value that may be null.", "Acceso a una propiedad de un valor que puede ser null."),
+    ("Variable peut-être pas encore définie à cet endroit.", "Variable possibly not yet defined here.", "Variable quizá aún no definida aquí."),
+    ("catch d'un type d'exception inconnu.", "catch of an unknown exception type.", "catch de un tipo de excepción desconocido."),
+    ("Argument d'un type que le paramètre n'accepte pas.", "Argument of a type the parameter does not accept.", "Argumento de un tipo que el parámetro no acepta."),
+    ("Valeur renvoyée d'un autre type que celui déclaré.", "Returned value of another type than the declared one.", "Valor devuelto de otro tipo que el declarado."),
+    ("Appel de méthode sur une valeur qui n'est pas un objet.", "Method call on a value that is not an object.", "Llamada de método en un valor que no es un objeto."),
+    ("Accès à une propriété d'une valeur qui n'est pas un objet.", "Property access on a value that is not an object.", "Acceso a una propiedad de un valor que no es un objeto."),
+    ("Lecture d'une clé sur une valeur qui n'est pas un tableau.", "Key read on a value that is not an array.", "Lectura de una clave en un valor que no es un array."),
+    ("foreach sur une valeur qui n'est pas itérable.", "foreach on a value that is not iterable.", "foreach sobre un valor que no es iterable."),
+    ("Classe inconnue.", "Unknown class.", "Clase desconocida."),
+    ("Méthode inconnue.", "Unknown method.", "Método desconocido."),
+    ("Fonction inconnue.", "Unknown function.", "Función desconocida."),
+    ("Propriété inconnue.", "Unknown property.", "Propiedad desconocida."),
+    ("Fonction sans type de retour déclaré.", "Function without a declared return type.", "Función sin tipo de retorno declarado."),
+    ("Paramètre sans type déclaré.", "Parameter without a declared type.", "Parámetro sin tipo declarado."),
+    ("Type des éléments d'un tableau non précisé.", "Array element type not specified.", "Tipo de los elementos de un array sin precisar."),
+    ("Code jamais atteint.", "Code never reached.", "Código nunca alcanzado."),
+    ("Type inconnu.", "Unknown type.", "Tipo desconocido."),
+    ("Valeur d'un type autre que celui attendu.", "Value of another type than expected.", "Valor de otro tipo que el esperado."),
+    ("Nom jamais défini.", "Name never defined.", "Nombre nunca definido."),
+    ("Module importé introuvable.", "Imported module not found.", "Módulo importado no encontrado."),
+    ("Attribut inconnu de cet objet.", "Attribute unknown on this object.", "Atributo desconocido en este objeto."),
+    ("Attribut absent d'une partie seulement des types possibles.", "Attribute missing from only some of the possible types.", "Atributo ausente solo en parte de los tipos posibles."),
+    ("Attribut peut-être absent.", "Attribute possibly missing.", "Atributo quizá ausente."),
+    ("Nom peut-être pas encore défini à cet endroit.", "Name possibly not yet defined here.", "Nombre quizá aún no definido aquí."),
+    ("Nom importé peut-être absent du module.", "Imported name possibly missing from the module.", "Nombre importado quizá ausente del módulo."),
+    ("Import jamais utilisé.", "Import never used.", "Import nunca usado."),
+    ("Variable affectée mais jamais lue.", "Variable assigned but never read.", "Variable asignada pero nunca leída."),
+    ("Ligne trop longue.", "Line too long.", "Línea demasiado larga."),
+    ("Variable, fonction ou paramètre jamais utilisé.", "Variable, function or parameter never used.", "Variable, función o parámetro nunca usado."),
+    ("Expression calculée sans effet.", "Expression computed with no effect.", "Expresión calculada sin efecto."),
+    ("Barre oblique inverse inutile dans une chaîne.", "Useless backslash in a string.", "Barra invertida inútil en una cadena."),
+    ("Instruction debugger oubliée.", "Forgotten debugger statement.", "Instrucción debugger olvidada."),
+    ("Variable jamais déclarée.", "Variable never declared.", "Variable nunca declarada."),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -2887,7 +2985,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("aicloud.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("testrun.rs"), include_str!("debug/dap.rs"), include_str!("debug/launch.rs"), include_str!("debug/phpdocker.rs"), include_str!("debug/session.rs"), include_str!("debug/view.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("aicloud.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("app/settingsform.rs"), include_str!("inspectlist.rs"), include_str!("testrun.rs"), include_str!("debug/dap.rs"), include_str!("debug/launch.rs"), include_str!("debug/phpdocker.rs"), include_str!("debug/session.rs"), include_str!("debug/view.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.
@@ -2991,6 +3089,9 @@ mod settings_doc_tests {
         for k in crate::settings_help::keys() {
             let (en, es) = super::table().get(k.doc.as_str()).copied().unwrap_or_else(|| panic!("{} sans traduction : {}", k.key, k.doc));
             assert!(!en.is_empty() && !es.is_empty() && en != k.doc && es != k.doc, "{}", k.key);
+        }
+        for k in crate::inspectlist::KNOWN {
+            assert!(super::table().contains_key(k.doc), "{} sans traduction : {}", k.code, k.doc);
         }
     }
 }
