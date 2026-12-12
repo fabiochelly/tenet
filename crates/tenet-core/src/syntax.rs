@@ -684,7 +684,18 @@ pub struct Syntax {
     /// La dernière analyse sur place a pris plus de SLOW_REPARSE : les suivantes se font sur un
     /// autre fil, même pour un fichier moyen (texte pathologique, grammaire lente).
     slow: bool,
+    /// Modifications reportées sur l'arbre depuis la dernière analyse lancée.
+    edits: usize,
+    /// Plus de MAX_TRACKED_EDITS modifications : l'arbre n'est plus tenu à jour, la prochaine
+    /// analyse repart de zéro.
+    untracked: bool,
 }
+
+/// Au-delà, les modifications d'une même analyse ne sont plus reportées sur l'arbre : chacune
+/// parcourt les enfants des nœuds qu'elle touche, et un nœud aux dizaines de milliers d'enfants
+/// (docblock PHP non fermé : une erreur par ligne) rendait quadratique une modification de toutes
+/// les lignes (commenter 50 000 lignes : plus de 5 minutes). Une analyse complète est linéaire.
+const MAX_TRACKED_EDITS: usize = 1000;
 
 /// Au-delà, une analyse ralentirait la frappe.
 const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
@@ -703,7 +714,7 @@ impl Syntax {
                 (compiling.join().ok().flatten(), tree)
             }),
         };
-        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false })
+        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false, edits: 0, untracked: false })
     }
 
     pub fn tree(&self) -> Option<&Tree> {
@@ -711,6 +722,13 @@ impl Syntax {
     }
 
     pub fn edit(&mut self, edit: &InputEdit) {
+        self.edits += 1;
+        if self.edits > MAX_TRACKED_EDITS {
+            self.untracked = true;
+        }
+        if self.untracked {
+            return;
+        }
         if let Some(tree) = &mut self.tree {
             tree.edit(edit);
         }
@@ -730,7 +748,8 @@ impl Syntax {
         self.job = None;
         self.stale = false;
         let t = std::time::Instant::now();
-        self.tree = parse_lang(self.language, &mut self.parser, rope, self.tree.as_ref());
+        let base = self.base().cloned();
+        self.tree = parse_lang(self.language, &mut self.parser, rope, base.as_ref());
         // Un petit fichier reste analysé sur place (une machine chargée ne doit pas le
         // faire basculer).
         self.slow = rope.len_bytes() > 32 * 1024 && t.elapsed() > SLOW_REPARSE;
@@ -743,9 +762,12 @@ impl Syntax {
         if let Some(job) = &self.job {
             let Some(tree) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
             if let Some(mut tree) = tree {
-                // Les modifications faites pendant l'analyse : reportées, et à réanalyser.
-                for e in &job.edits {
-                    tree.edit(e);
+                // Les modifications faites pendant l'analyse : reportées, et à réanalyser (trop
+                // nombreuses : l'arbre reste tel quel, la prochaine analyse repart de zéro).
+                if !self.untracked {
+                    for e in &job.edits {
+                        tree.edit(e);
+                    }
                 }
                 self.tree = Some(tree);
                 adopted = true;
@@ -757,7 +779,7 @@ impl Syntax {
         {
             self.stale = false;
             let slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>> = Default::default();
-            let (out, old, rope, language) = (slot.clone(), self.tree.clone(), rope.clone(), self.language);
+            let (out, old, rope, language) = (slot.clone(), self.base().cloned(), rope.clone(), self.language);
             std::thread::spawn(move || {
                 let mut parser = Parser::new();
                 let tree = parser.set_language(&lang).ok().and_then(|_| parse_lang(language, &mut parser, &rope, old.as_ref()));
@@ -766,6 +788,14 @@ impl Syntax {
             self.job = Some(Reparse { slot, edits: Vec::new() });
         }
         adopted
+    }
+
+    /// L'arbre de départ d'une nouvelle analyse (None : à refaire en entier), et le compte des
+    /// modifications remis à zéro.
+    fn base(&mut self) -> Option<&Tree> {
+        let untracked = std::mem::take(&mut self.untracked);
+        self.edits = 0;
+        if untracked { None } else { self.tree.as_ref() }
     }
 
     /// Une analyse est en cours sur un autre fil (ou à lancer) : à redemander bientôt.

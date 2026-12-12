@@ -2023,6 +2023,7 @@ impl Document {
     /// continuation (« -> », « . », « && »…) prennent un cran de plus. Renvoie le nombre de
     /// lignes changées, ou None si le langage ne s'y prête pas.
     pub fn reindent(&mut self, only_selection: bool) -> Option<usize> {
+        const MAX_REINDENT_LEVEL: i64 = 200;
         use Language as L;
         if !matches!(self.language, L::Php | L::JavaScript | L::TypeScript | L::Tsx | L::Css | L::Json | L::Rust) {
             return None;
@@ -2032,8 +2033,11 @@ impl Document {
         // Plages ignorées pour le comptage, et celles (sur plusieurs lignes) qu'on ne touche pas.
         let mut skip: Vec<(usize, usize)> = Vec::new();
         let mut keep: Vec<(usize, usize)> = Vec::new();
-        let mut stack = vec![tree.root_node()];
-        while let Some(n) = stack.pop() {
+        let mut stack = vec![(tree.root_node(), 0usize)];
+        let (mut depth, mut widest) = (0, 0);
+        while let Some((n, d)) = stack.pop() {
+            depth = depth.max(d);
+            widest = widest.max(n.child_count());
             let k = n.kind();
             let opaque = k.contains("string") || k.contains("comment") || k.contains("heredoc") || k.contains("nowdoc") || k == "template_string" || k == "regex" || (self.language == L::Php && k == "text");
             if opaque {
@@ -2045,9 +2049,14 @@ impl Document {
             }
             let mut c = n.walk();
             for ch in n.children(&mut c) {
-                stack.push(ch);
+                stack.push((ch, d + 1));
             }
         }
+        // Arbre de milliers de niveaux, ou nœud de milliers d'enfants (erreur qui avale un
+        // fichier, tableau JSON géant) : les ancêtres de chaque ligne coûteraient la profondeur
+        // ou la largeur (quadratique : 100 000 « [1, » non refermés, deux minutes) ; on se passe
+        // alors des crans des « case » et des corps sans accolades.
+        let shallow = depth <= 1000 && widest <= 5000;
         skip.sort_unstable();
         keep.sort_unstable();
         let inside = |list: &[(usize, usize)], b: usize| {
@@ -2076,17 +2085,11 @@ impl Document {
         // (« (function () { ») ne valent qu'un cran.
         // (ligne, cran supplémentaire de cette ligne : continuation, corps sans accolades)
         let mut open: Vec<(usize, i64)> = Vec::new();
-        let levels = |st: &[(usize, i64)]| {
-            let mut n = 0;
-            let mut prev = usize::MAX;
-            for &(x, _) in st {
-                if x != prev {
-                    n += 1;
-                    prev = x;
-                }
-            }
-            n as i64
-        };
+        // runs[i] : lignes distinctes de open[..=i] (les crans), tenu à jour à chaque ouverture :
+        // le recompter à chaque ligne était quadratique (100 000 crochets jamais refermés :
+        // deux minutes).
+        let mut runs: Vec<i64> = Vec::new();
+        let levels = |runs: &[i64], cut: usize| cut.checked_sub(1).map_or(0, |i| runs[i]);
         let mut edits = Vec::new();
         let wanted: std::collections::HashSet<usize> = lines.iter().copied().collect();
         let last = *lines.last().unwrap_or(&0);
@@ -2109,7 +2112,7 @@ impl Document {
                 // (point-virgule implicite) au fond d'une imbrication à gauche de 10 000 niveaux
                 // (`a.b().b()…`), `ts_node_parent` récurse à chaque niveau et dépassait la pile ;
                 // et chaque appel coûte la profondeur.
-                let path = crate::syntax::path_at(tree.root_node(), start + lead);
+                let path = if shallow { crate::syntax::path_at(tree.root_node(), start + lead) } else { Vec::new() };
                 for (i, &x) in path.iter().enumerate().rev() {
                     let parent = i.checked_sub(1).map(|j| path[j]);
                     if matches!(x.kind(), "case_statement" | "default_statement" | "switch_case" | "switch_default") && x.start_position().row < l {
@@ -2137,11 +2140,16 @@ impl Document {
                 if closers > 0 && cut < open.len() {
                     let opener_line = open[cut].0;
                     inherited = open[cut].1;
-                    cut = open.iter().position(|&x| x.0 == opener_line).unwrap_or(cut);
+                    // `open` est trié par ligne.
+                    cut = open.partition_point(|x| x.0 < opener_line);
                 }
-                let level = levels(&open[..cut]) + case_n + flow + inherited;
-                let want = if content.is_empty() { String::new() } else { unit.repeat(level as usize) };
-                if line[..lead] != want {
+                let level = levels(&runs, cut) + case_n + flow + inherited;
+                // Au-delà de MAX_REINDENT_LEVEL crans (parenthèses jamais refermées sur des
+                // milliers de lignes), la ligne reste telle quelle : le retrait voulu grandissait
+                // avec chaque ligne, une mémoire quadratique (des dizaines de Go pour un JSON de
+                // 30 Mo déséquilibré).
+                let want = if content.is_empty() { String::new() } else { unit.repeat(level.clamp(0, MAX_REINDENT_LEVEL) as usize) };
+                if level <= MAX_REINDENT_LEVEL && line[..lead] != want {
                     let a = self.rope.byte_to_char(start);
                     edits.push((a..a + line[..lead].chars().count(), want));
                 }
@@ -2150,9 +2158,13 @@ impl Document {
             for (i, b) in content.bytes().enumerate() {
                 let at = start + lead + i;
                 match b {
-                    b'{' | b'(' | b'[' if !inside(&skip, at) => open.push((l, base_extra + flow)),
+                    b'{' | b'(' | b'[' if !inside(&skip, at) => {
+                        runs.push(runs.last().copied().unwrap_or(0) + i64::from(open.last().is_none_or(|o| o.0 != l)));
+                        open.push((l, base_extra + flow));
+                    }
                     b'}' | b')' | b']' if !inside(&skip, at) => {
                         open.pop();
+                        runs.pop();
                     }
                     _ => {}
                 }
