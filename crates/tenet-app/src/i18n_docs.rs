@@ -63,6 +63,31 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Desplazamiento suave (rueda, teclas, saltos); el panel táctil sigue directo.",
     ),
     (
+        "Défilement collant : les lignes d'en-tête des blocs englobants (classe, méthode, if, foreach, fonction anonyme…) restent figées en haut de l'éditeur quand elles en sortent ; un clic y mène.",
+        "Sticky scroll: the header lines of the enclosing blocks (class, method, if, foreach, anonymous function…) stay pinned at the top of the editor once they scroll out; a click goes to them.",
+        "Desplazamiento fijo: las líneas de cabecera de los bloques que contienen el código (clase, método, if, foreach, función anónima…) quedan fijas arriba del editor cuando salen de la vista; un clic lleva a ellas.",
+    ),
+    (
+        "Nombre maximal de lignes figées par le défilement collant.",
+        "Maximum number of lines pinned by sticky scroll.",
+        "Número máximo de líneas fijadas por el desplazamiento fijo.",
+    ),
+    (
+        "Minimap à droite de l'éditeur, comme Sublime Text : le fichier en miniature, la zone visible surlignée (clic et glisser pour s'y déplacer).",
+        "Minimap on the right of the editor, like Sublime Text: the file in miniature, the visible area highlighted (click and drag to move around).",
+        "Minimapa a la derecha del editor, como en Sublime Text: el archivo en miniatura, con la zona visible resaltada (clic y arrastrar para moverse).",
+    ),
+    (
+        "Largeur de la minimap, en points.",
+        "Minimap width, in points.",
+        "Ancho del minimapa, en puntos.",
+    ),
+    (
+        "Apparence de la minimap : « blocks » (un bloc par caractère, les mots d'un seul tenant) ou « characters » (un pavé par caractère, plus grand).",
+        "Minimap look: “blocks” (one block per character, words in one piece) or “characters” (one larger tile per character).",
+        "Aspecto del minimapa: «blocks» (un bloque por carácter, las palabras de una pieza) o «characters» (una baldosa por carácter, más grande).",
+    ),
+    (
         "Lignes par cran de molette.",
         "Lines per wheel notch.",
         "Líneas por paso de la rueda.",

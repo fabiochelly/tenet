@@ -3450,6 +3450,8 @@ impl App {
                 crate::emmet::configure(&self.settings);
                 self.message = Some((if self.settings.emmet { t("Emmet activé") } else { t("Emmet désactivé") }.into(), false));
             }
+            Cmd::ToggleStickyScroll => self.settings.sticky_scroll = !self.settings.sticky_scroll,
+            Cmd::ToggleMinimap => self.settings.minimap = !self.settings.minimap,
             Cmd::ZoomIn => self.zoom(ctx, 1.0),
             Cmd::ZoomOut => self.zoom(ctx, -1.0),
             Cmd::ZoomReset => {
@@ -4452,7 +4454,7 @@ impl App {
 
     /// Les commandes à cocher dans la barre des menus de macOS.
     #[cfg(target_os = "macos")]
-    const CHECKABLE: [Cmd; 8] = [Cmd::ToggleTree, Cmd::ToggleProblems, Cmd::ToggleTests, Cmd::ToggleDebug, Cmd::ToggleSeparators, Cmd::ToggleEmmet, Cmd::SoftWrap, Cmd::ColumnMode];
+    const CHECKABLE: [Cmd; 10] = [Cmd::ToggleTree, Cmd::ToggleProblems, Cmd::ToggleTests, Cmd::ToggleDebug, Cmd::ToggleSeparators, Cmd::ToggleEmmet, Cmd::SoftWrap, Cmd::ToggleStickyScroll, Cmd::ToggleMinimap, Cmd::ColumnMode];
 
     /// L'état d'une commande à cocher dans les menus ; None pour les autres, et pour celles de
     /// l'éditeur sans onglet d'éditeur actif.
@@ -4464,6 +4466,8 @@ impl App {
             Cmd::ToggleDebug => Some(self.debugger.panel),
             Cmd::ToggleSeparators => Some(self.settings.method_separators),
             Cmd::ToggleEmmet => Some(self.settings.emmet),
+            Cmd::ToggleStickyScroll => Some(self.settings.sticky_scroll),
+            Cmd::ToggleMinimap => Some(self.settings.minimap),
             Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => Some(if cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
                 _ => None,
@@ -10401,6 +10405,8 @@ impl eframe::App for App {
                 debugging: self.debugger.active(),
                 debug_hover: debug_marks.0 && self.settings.debug_hover_values && self.debugger.paused(),
                 debug_card: self.debugger.hover.as_ref().map_or(Rect::NOTHING, |h| h.rect),
+                sticky_lines: if self.settings.sticky_scroll && !simple { self.settings.sticky_scroll_max_lines.min(20) } else { 0 },
+                minimap: self.settings.minimap.then(|| (self.settings.minimap_width as f32, crate::editor::minimap::Render::parse(&self.settings.minimap_render))),
             };
             // L'éditeur hexa a le clavier sauf terminal, bases de données ou fenêtre ouverte.
             let code_size = theme::code_size(self.settings.code_font_size);

@@ -306,6 +306,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Problèmes", "Problems", "Problemas"),
     ("Séparateurs de méthodes", "Method separators", "Separadores de métodos"),
     ("Retour à la ligne automatique", "Soft wrap", "Ajuste de línea automático"),
+    ("Défilement collant", "Sticky scroll", "Desplazamiento fijo"),
+    ("Minimap", "Minimap", "Minimapa"),
     ("Agrandir le code", "Zoom in", "Ampliar código"),
     ("Réduire le code", "Zoom out", "Reducir código"),
     ("Taille du code par défaut", "Reset zoom", "Tamaño de código por defecto"),

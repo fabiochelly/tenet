@@ -594,6 +594,18 @@ impl Document {
         crate::fold::fold_end(tree, line).map(|end| (line, end.min(self.len_lines().saturating_sub(1))))
     }
 
+    /// Défilement collant : les blocs englobants de `line` dont l'en-tête est au-dessus d'elle,
+    /// du plus extérieur au plus intérieur (voir [`crate::sticky`]).
+    pub fn sticky_scopes(&self, line: usize) -> Vec<crate::sticky::Scope> {
+        if self.simplified.is_some() || line >= self.len_lines() {
+            return Vec::new();
+        }
+        match self.syntax.as_ref().and_then(|s| s.tree()) {
+            Some(tree) => crate::sticky::scopes_at(tree, line),
+            None => Vec::new(),
+        }
+    }
+
     pub fn is_folded(&self, line: usize) -> bool {
         self.folds.iter().any(|&(a, _)| a == line)
     }
