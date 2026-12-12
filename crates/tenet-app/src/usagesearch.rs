@@ -355,6 +355,7 @@ fn par_each<T: Sync>(items: &[T], cancel: &AtomicBool, each: &(dyn Fn(&T) + Sync
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
+                crate::platform::background_thread();
                 while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if cancel.load(Ordering::Relaxed) {
                         break;

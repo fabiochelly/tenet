@@ -833,7 +833,11 @@ pub fn optimize(lang: Language, src: &str, remove: bool) -> Result<Edits, &'stat
 /// place de classe : `new X`, `X::`, type, `instanceof`, `catch`, `extends`, attribut.
 pub fn php_class_name_at(src: &str, pos: usize) -> Option<(Range<usize>, String)> {
     let tree = parse(Language::Php, src)?;
-    let root = tree.root_node();
+    php_class_name_at_in(tree.root_node(), src, pos)
+}
+
+/// [`php_class_name_at`] sur un arbre déjà analysé (celui du document : pas de nouvelle analyse).
+pub fn php_class_name_at_in(root: tree_sitter::Node, src: &str, pos: usize) -> Option<(Range<usize>, String)> {
     let at = |p: usize| root.descendant_for_byte_range(p, p);
     let n = at(pos).filter(|n| n.kind() == "name").or_else(|| at(pos.saturating_sub(1)).filter(|n| n.kind() == "name"))?;
     let parent = n.parent()?;
@@ -853,9 +857,15 @@ pub fn php_class_name_at(src: &str, pos: usize) -> Option<(Range<usize>, String)
 
 /// Les noms de classes déjà connus du fichier PHP sans import : déclarés ici ou importés.
 pub fn php_local_names(src: &str) -> HashSet<String> {
+    match parse(Language::Php, src) {
+        Some(tree) => php_local_names_in(tree.root_node(), src),
+        None => HashSet::new(),
+    }
+}
+
+/// [`php_local_names`] sur un arbre déjà analysé.
+pub fn php_local_names_in(root: tree_sitter::Node, src: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Some(tree) = parse(Language::Php, src) else { return out };
-    let root = tree.root_node();
     let (scope, _) = php_scope(root);
     for c in php_uses(scope, src.as_bytes()).iter().flat_map(|u| u.clauses.iter()) {
         out.insert(c.local().to_ascii_lowercase());

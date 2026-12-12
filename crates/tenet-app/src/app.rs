@@ -10037,6 +10037,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_session();
+        crate::settings::State::flush();
         if let Some(db) = &self.db_ui {
             db.save_state();
         }

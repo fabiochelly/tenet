@@ -286,8 +286,18 @@ impl App {
         let pos = t.doc.rope.char_to_byte(t.doc.primary().head);
         match lang {
             Language::Php => {
-                let (_, name) = tenet_core::imports::php_class_name_at(&src, pos)?;
-                if name.contains('\\') || tenet_core::imports::php_local_names(&src).contains(&name.to_ascii_lowercase()) {
+                // L'arbre du document, s'il est à jour : analyser 200 Ko de PHP deux fois de plus
+                // coûtait 70 à 90 ms à chaque Alt-Entrée.
+                let tree = (!t.doc.syntax_pending()).then(|| t.doc.tree()).flatten();
+                let (_, name) = match &tree {
+                    Some(tree) => tenet_core::imports::php_class_name_at_in(tree.root_node(), &src, pos)?,
+                    None => tenet_core::imports::php_class_name_at(&src, pos)?,
+                };
+                let local = match &tree {
+                    Some(tree) => tenet_core::imports::php_local_names_in(tree.root_node(), &src),
+                    None => tenet_core::imports::php_local_names(&src),
+                };
+                if name.contains('\\') || local.contains(&name.to_ascii_lowercase()) {
                     return None;
                 }
                 Some((lang, name))

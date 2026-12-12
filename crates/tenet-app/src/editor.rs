@@ -416,7 +416,7 @@ pub struct EditorView {
     completion: Option<Completion>,
     words: (Option<Instant>, Arc<Vec<String>>),
     /// Noms des symboles du projet, pour la complétion.
-    pub symbols: Arc<Vec<String>>,
+    pub symbols: Arc<crate::project::Names>,
     /// Ctrl-clic : position dont il faut chercher la déclaration.
     pub goto_request: Option<usize>,
     /// Ctrl-molette : pas de zoom demandé (+1 / -1).
@@ -556,7 +556,7 @@ impl Default for EditorView {
             page_lines: 30,
             completion: None,
             words: (None, Arc::new(Vec::new())),
-            symbols: Arc::new(Vec::new()),
+            symbols: Default::default(),
             goto_request: None,
             zoom_request: 0,
             zoom_acc: 0.0,
@@ -3247,11 +3247,11 @@ impl EditorView {
             }
         };
         let variable = prefix.starts_with('$');
-        for w in words.iter().filter(|w| w.to_lowercase().starts_with(&lower)) {
+        for w in words.iter().filter(|w| crate::project::starts_with_lower(w, &lower)) {
             push(w, &mut items, &mut seen);
         }
         if !variable {
-            for w in self.symbols.iter().filter(|w| w.to_lowercase().starts_with(&lower)).take(200) {
+            for w in self.symbols.with_prefix(&lower).take(200) {
                 push(w, &mut items, &mut seen);
             }
         }
