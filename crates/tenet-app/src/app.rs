@@ -1008,6 +1008,8 @@ pub struct App {
     tab_menu_scroll: bool,
     /// Look des onglets survolé dans la barre de settings.json (aperçu).
     tab_style_preview: Option<String>,
+    /// Look de la barre de défilement survolé dans la barre de settings.json (aperçu).
+    scrollbar_style_preview: Option<String>,
     root: PathBuf,
     settings: Settings,
     state: State,
@@ -1336,6 +1338,7 @@ impl App {
             commit_gen: None,
             commit_amend: false,
             tab_style_preview: None,
+            scrollbar_style_preview: None,
             tabs_overflow: false,
             tabs_revealed: usize::MAX,
             tab_menu: false,
@@ -4694,6 +4697,7 @@ impl App {
         let mut rx = bar.max.x - 10.0;
         let mut hovered_palette: Option<String> = None;
         let mut hovered_tab_style: Option<String> = None;
+        let mut hovered_scrollbar_style: Option<String> = None;
         let mut hovered_gemini: Option<String> = None;
 
         // « Ajouter une clé » : le panneau de toutes les clés, avec leur description.
@@ -4797,6 +4801,9 @@ impl App {
                     if resp.hovered() && k.key == "tab_style" {
                         hovered_tab_style = Some(c.trim_matches('"').to_string());
                     }
+                    if resp.hovered() && k.key == "scrollbar_style" {
+                        hovered_scrollbar_style = Some(c.trim_matches('"').to_string());
+                    }
                     if resp.clicked()
                         && !on
                         && let Some(t) = &target
@@ -4890,14 +4897,14 @@ impl App {
                     .and_then(|m| crate::gemini::price_info(&m));
                 let (line2, color2) = match price {
                     Some(p) => (p, theme::ACCENT_TEXT),
-                    None => (if k.doc.is_empty() { t("Pas de description").to_string() } else { k.doc.clone() }, theme::MUTED),
+                    None => (if k.doc.is_empty() { t("Pas de description").to_string() } else { crate::i18n::t_doc(&k.doc) }, theme::MUTED),
                 };
                 let mut job = egui::text::LayoutJob::simple_singleline(line2, FontId::proportional(12.0), color2);
                 job.wrap = egui::text::TextWrapping { max_width: bar.width() - 50.0, max_rows: 1, break_anywhere: false, overflow_character: Some('…') };
                 let g = pt.layout_job(job);
                 let doc_rect = Rect::from_min_size(pos2(bar.min.x + 34.0, y2 - g.size().y / 2.0), g.size());
                 pt.galley(doc_rect.min, g, color2);
-                ui.interact(doc_rect, ui.scope_id().with("settings-doc"), Sense::hover()).on_hover_text(&k.doc);
+                ui.interact(doc_rect, ui.scope_id().with("settings-doc"), Sense::hover()).on_hover_text(crate::i18n::t_doc(&k.doc));
             }
             None => {
                 let g = pt.layout_no_wrap(t("Réglages").to_string(), widgets::medium(12.5), theme::TEXT);
@@ -4913,6 +4920,11 @@ impl App {
         // dessinés avant cette barre : une image de plus).
         if self.tab_style_preview != hovered_tab_style {
             self.tab_style_preview = hovered_tab_style;
+            ctx.request_repaint();
+        }
+        // De même pour la barre de défilement de l'éditeur (settings.json lui-même).
+        if self.scrollbar_style_preview != hovered_scrollbar_style {
+            self.scrollbar_style_preview = hovered_scrollbar_style;
             ctx.request_repaint();
         }
         let want = hovered_palette.clone().unwrap_or_else(|| self.settings.syntax_theme.clone());
@@ -9396,7 +9408,10 @@ impl eframe::App for App {
             crate::prof::mark(&mut prof, "signatures");
             let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
-            let scrollbar_style = std::env::var("TENET_SCROLLBAR_STYLE").unwrap_or_else(|_| self.settings.scrollbar_style.clone());
+            // Barre de défilement : la valeur survolée au-dessus de settings.json (aperçu), sinon
+            // TENET_SCROLLBAR_STYLE / TENET_SCROLLBAR_RADIUS (captures), sinon les réglages.
+            let scrollbar_style = self.scrollbar_style_preview.clone().or_else(|| std::env::var("TENET_SCROLLBAR_STYLE").ok()).unwrap_or_else(|| self.settings.scrollbar_style.clone());
+            let scrollbar_radius = crate::editor::scrollbar_radius(std::env::var("TENET_SCROLLBAR_RADIUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.settings.scrollbar_radius));
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
             crate::prof::mark(&mut prof, "contexte des indications");
             self.update_usage_counts(&ctx);
@@ -9562,6 +9577,7 @@ impl eframe::App for App {
                 usages: self.settings.highlight_usages && !simple,
                 usage_style: &usage_style,
                 scrollbar_style: &scrollbar_style,
+                scrollbar_radius,
                 selection_style: &selection_style,
                 semantic_marks: self.settings.semantic_marks && !simple,
                 sql_marker: self.settings.sql_marker && !simple,

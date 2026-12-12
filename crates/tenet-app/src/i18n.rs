@@ -70,6 +70,16 @@ pub fn t(fr: &'static str) -> &'static str {
     }
 }
 
+/// La description d'une clé de settings.json (tirée des commentaires de `Settings`, donc non
+/// statique) dans la langue choisie ; en français si la table ne la connaît pas.
+pub fn t_doc(fr: &str) -> String {
+    match (lang(), table().get(fr)) {
+        (Lang::En, Some(p)) => p.0.to_string(),
+        (Lang::Es, Some(p)) => p.1.to_string(),
+        _ => fr.to_string(),
+    }
+}
+
 /// Remplit les `{}` d'un modèle, dans l'ordre.
 pub fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
     use std::fmt::Write;
@@ -2716,6 +2726,17 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Remplacement", "Overwrite", "Sobrescritura"),
     ("{} octets par ligne", "{} bytes per row", "{} bytes por fila"),
     ("Les modifications de l'éditeur ne sont pas enregistrées : l'éditeur hexa montre le fichier du disque", "The editor has unsaved changes: the hex editor shows the file on disk", "El editor tiene cambios sin guardar: el editor hexadecimal muestra el archivo del disco"),
+    // Réglages : barre de défilement (descriptions des clés de settings.json)
+    (
+        "Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white » (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol), « minimal » (pouce seul, qui s'efface quand on ne défile plus).",
+        "Scrollbar thumb: “frame” (accent outline, default), “frame-white” (the same outline, in white), “glass” (light glass, one-pixel rim), “pill” (thin pill that widens on hover), “line” (accent line that turns into a thumb on hover), “minimal” (thumb only, fades out when you stop scrolling).",
+        "Control de la barra de desplazamiento: «frame» (marco de acento, por defecto), «frame-white» (el mismo marco, en blanco), «glass» (cristal claro, borde de un píxel), «pill» (píldora fina que se ensancha al pasar el ratón), «line» (trazo de acento que se convierte en control al pasar el ratón), «minimal» (solo el control, que se desvanece al dejar de desplazarse).",
+    ),
+    (
+        "Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).",
+        "Corner radius of the scrollbar thumb, in pixels (0: square corners, 11 at most).",
+        "Radio de las esquinas del control de la barra de desplazamiento, en píxeles (0: esquinas rectas, 11 como máximo).",
+    ),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -2843,5 +2864,17 @@ mod sense_tests {
         assert_eq!((en, es), ("Undo", "Deshacer"));
         assert_eq!(super::table().get("Annuler").map(|p| p.0), Some("Cancel"));
         assert_eq!("Annuler§défaire".split_once('§').map(|(t, _)| t), Some("Annuler"));
+    }
+}
+
+#[cfg(test)]
+mod settings_doc_tests {
+    #[test]
+    fn the_scrollbar_keys_are_described_in_every_language() {
+        for key in ["scrollbar_style", "scrollbar_radius"] {
+            let doc = &crate::settings_help::keys().iter().find(|k| k.key == key).unwrap().doc;
+            let (en, es) = super::table().get(doc.as_str()).copied().unwrap_or_else(|| panic!("sans traduction : {doc}"));
+            assert!(!en.is_empty() && !es.is_empty());
+        }
     }
 }

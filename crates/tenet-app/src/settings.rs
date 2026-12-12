@@ -76,9 +76,13 @@ pub struct Settings {
     /// ou une forme et une couleur : « brackets-white » « brackets-pink » « brackets-gold »
     /// « brackets-blue » « frame-white » « frame-pink » « frame-gold » « frame-blue ».
     pub usage_style: String,
-    /// Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « spotlight »
-    /// (fond d'accent), « glass » (verre clair, ombre portée), « neon » (lame cyan lumineuse).
+    /// Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white »
+    /// (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule
+    /// fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol),
+    /// « minimal » (pouce seul, qui s'efface quand on ne défile plus).
     pub scrollbar_style: String,
+    /// Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).
+    pub scrollbar_radius: u32,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
     pub selection_style: String,
@@ -186,6 +190,7 @@ impl Default for Settings {
             tab_style: "pill".into(),
             usage_style: "brackets-gold".into(),
             scrollbar_style: "frame".into(),
+            scrollbar_radius: 0,
             selection_style: "outline".into(),
             syntax_theme: "graphite".into(),
             ai_completion: true,
