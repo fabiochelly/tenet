@@ -257,4 +257,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "PHP test command (PHPUnit, Pest) when tests only run in a container, per project: key = path or name of the project folder, “*” for all. Tenet appends its arguments (--teamcity, --filter, the file relative to that folder) and runs it from the folder of phpunit.xml or composer.json. E.g.: { \"myproject\": \"docker compose exec -T php vendor/bin/phpunit\" }. Absent: the project's vendor/bin/pest or vendor/bin/phpunit.",
         "Comando de los tests PHP (PHPUnit, Pest) cuando solo se ejecutan en un contenedor, por proyecto: clave = ruta o nombre de la carpeta del proyecto, «*» para todos. Tenet añade sus argumentos (--teamcity, --filter, el archivo relativo a esa carpeta) y lo ejecuta desde la carpeta de phpunit.xml o de composer.json. P. ej.: { \"miproyecto\": \"docker compose exec -T php vendor/bin/phpunit\" }. Ausente: vendor/bin/pest o vendor/bin/phpunit del proyecto.",
     ),
+    (
+        "Diagnostics montrés dans l'éditeur : « errors » (les erreurs seulement), « important » (erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la gouttière et de la barre de défilement), « all » (tout, avec pastille et marque).",
+        "Diagnostics shown in the editor: “errors” (errors only), “important” (errors and warnings; weak warnings as a discreet dotted line, out of the gutter and the scrollbar), “all” (everything, with dot and mark).",
+        "Diagnósticos mostrados en el editor: «errors» (solo los errores), «important» (errores y advertencias; las advertencias débiles en punteado discreto, fuera del margen y de la barra de desplazamiento), «all» (todo, con punto y marca).",
+    ),
+    (
+        "Gravité choisie par code (« possibly-null-array-access »: « weak »…) : « error », « warning », « weak », « info » ou « off ». Remplace celle de l'analyseur et celle de tenet. Par projet : le même objet dans `.tenet/inspections.json` à la racine du projet.",
+        "Severity chosen per code (“possibly-null-array-access”: “weak”…): “error”, “warning”, “weak”, “info” or “off”. Overrides the analyzer's and tenet's. Per project: the same object in `.tenet/inspections.json` at the project root.",
+        "Gravedad elegida por código («possibly-null-array-access»: «weak»…): «error», «warning», «weak», «info» u «off». Sustituye a la del analizador y a la de tenet. Por proyecto: el mismo objeto en `.tenet/inspections.json` en la raíz del proyecto.",
+    ),
 ];
