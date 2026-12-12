@@ -537,7 +537,8 @@ pub struct EditorView {
     pad_velocity: Vec2,
     pad_last: Option<Instant>,
     pad_coast: Vec2,
-    /// Indications en ligne par ligne, pour (version, première, dernière ligne visibles).
+    /// Indications en ligne par ligne, pour (version, première, dernière ligne de la bande
+    /// calculée) ; la bande déborde d'un écran de chaque côté des lignes visibles.
     inlays: (u64, usize, usize, HashMap<usize, Vec<(usize, String)>>),
     /// Variables inutilisées, réaffectées, code mort, par version.
     marks: (u64, Arc<tenet_core::locals::LocalMarks>),
@@ -1462,6 +1463,7 @@ impl EditorView {
     }
 
     /// La cible du défilement (le banc attend que l'animation l'atteigne).
+    #[cfg(test)]
     pub(crate) fn scroll_target(&self) -> Vec2 {
         self.target
     }
@@ -2241,7 +2243,14 @@ impl EditorView {
         let any_long = lines.iter().any(|&l| doc.line_len(l) > LONG_LINE);
         match (opts.param_names, lines.first(), lines.last()) {
             (Some(names_of), Some(&fl), Some(&ll)) if !any_long => {
-                if (self.inlays.0, self.inlays.1, self.inlays.2) != (doc.version(), fl, ll) {
+                // Recalculées quand les lignes visibles sortent de la bande, pas à chaque ligne
+                // gagnée en défilant (le parcours de l'arbre et la copie du texte coûtent).
+                if self.inlays.0 != doc.version() || fl < self.inlays.1 || ll > self.inlays.2 {
+                    // Un saut lointain (pouce, aller à) ne calcule que l'écran : la bande ne sert
+                    // qu'au défilement continu, qui sort de la précédente par un bord.
+                    let near = self.inlays.0 == doc.version() && fl <= self.inlays.2 + 1 && ll + 1 >= self.inlays.1;
+                    let page = if near { ll - fl + 1 } else { 0 };
+                    let (fl, ll) = (fl.saturating_sub(page), (ll + page).min(doc.len_lines().saturating_sub(1)));
                     let mut map: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
                     for call in doc.calls_in_lines(fl..ll + 1) {
                         let Some(names) = names_of(&call) else { continue };
