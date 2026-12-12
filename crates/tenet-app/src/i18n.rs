@@ -2732,6 +2732,10 @@ const TABLE: &[(&str, &str, &str)] = &[
     // La vue Docker.
     ("(terminé)", "(ended)", "(terminado)"),
     ("Autres actions", "More actions", "Más acciones"),
+    ("Construire et lancer", "Build and run", "Construir y ejecutar"),
+    ("Démarrer (up -d)", "Start (up -d)", "Iniciar (up -d)"),
+    ("{} : aucun conteneur pour ce projet", "{}: no container for this project", "{}: ningún contenedor para este proyecto"),
+    ("{} : pas encore d'image ni de conteneur", "{}: no image or container yet", "{}: todavía sin imagen ni contenedor"),
     ("Supprimer…", "Remove…", "Eliminar…"),
     ("Accès refusé au socket Docker", "Access to the Docker socket denied", "Acceso denegado al socket de Docker"),
     ("Ajoutez votre compte au groupe docker, puis fermez et rouvrez votre session.", "Add your account to the docker group, then log out and back in.", "Añada su cuenta al grupo docker y luego cierre y vuelva a abrir la sesión."),
