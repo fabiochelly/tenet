@@ -89,6 +89,7 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         for d in &defines {
             symbols.push(Symbol { name: d.name.clone(), kind: SymbolKind::Constant, line: d.line, container: None });
         }
+        collect_consts(tree.root_node(), text.as_bytes(), &mut symbols);
     }
     let sigs = crate::signature::signatures(&syntax, &rope, lang);
     let types = match syntax.tree() {
@@ -173,6 +174,30 @@ fn collect_defines(root: Node, src: &[u8], out: &mut Vec<Define>) {
     }
 }
 
+/// Les constantes `const X = …` hors des classes (niveau du fichier ou d'un espace de noms) :
+/// des cibles de « aller à la déclaration » et de l'infobulle de survol. PHPStan les connaît
+/// déjà : elles ne vont pas dans `defines`.
+fn collect_consts(root: Node, src: &[u8], out: &mut Vec<Symbol>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            match ch.kind() {
+                "const_declaration" => {
+                    let mut cc = ch.walk();
+                    for el in ch.named_children(&mut cc).filter(|e| e.kind() == "const_element") {
+                        if let Some(nm) = el.named_child(0) {
+                            out.push(Symbol { name: node_text(nm, src).to_string(), kind: SymbolKind::Constant, line: nm.start_position().row, container: None });
+                        }
+                    }
+                }
+                "namespace_definition" | "compound_statement" => stack.push(ch),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Un littéral recopiable tel quel, sinon le type probable de l'expression.
 fn classify(node: Node, src: &[u8]) -> (Option<String>, &'static str) {
     // Les parenthèses sans récursion (`((((…))))` sur des milliers de niveaux).
@@ -225,5 +250,16 @@ mod deep_tests {
         let src = format!("<?php\ndefine('A', {}1{});\n", "(".repeat(20_000), ")".repeat(20_000));
         let index = std::thread::Builder::new().stack_size(256 << 10).spawn(move || super::index_text(crate::Language::Php, &src)).unwrap().join().unwrap();
         assert_eq!(index.defines[0].literal.as_deref(), Some("1"));
+    }
+}
+
+#[cfg(test)]
+mod const_tests {
+    #[test]
+    fn top_level_consts_are_symbols_but_not_defines() {
+        let index = super::index_text(crate::Language::Php, "<?php\nnamespace App {\n    const LIMITS = [1, 2];\n}\nclass A { const B = 1; }\ndefine('C', 2);\n");
+        let consts: Vec<(&str, usize)> = index.symbols.iter().filter(|s| s.kind == super::SymbolKind::Constant).map(|s| (s.name.as_str(), s.line)).collect();
+        assert_eq!(consts, [("C", 5), ("LIMITS", 2)]);
+        assert_eq!(index.defines.len(), 1);
     }
 }

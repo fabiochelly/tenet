@@ -3,6 +3,8 @@
 
 use tenet_core::Language;
 use tenet_core::docs::{self, Db};
+use tenet_core::Highlight;
+use tenet_core::quickinfo::{Info, Value};
 use tenet_core::signature::{CallSite, DocTarget, Receiver, SigKind, Signature};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -28,6 +30,40 @@ pub struct Popup {
     pub anchor: usize,
     /// Ouverte par le survol de la souris (se ferme quand elle s'en va).
     pub hover: bool,
+    /// Ctrl + survol : la forme courte (une ligne), qui s'en va quand Ctrl est lâché.
+    pub short: bool,
+    /// Une variable ou une constante : type et valeur, à la place des signatures.
+    pub quick: Option<Box<Quick>>,
+}
+
+type Spans = Vec<Vec<(usize, usize, Highlight)>>;
+
+/// Infobulle d'une variable ou d'une constante (voir `tenet_core::quickinfo`) : la coloration
+/// de ses valeurs est calculée une fois, à la création, pas à chaque image.
+#[derive(Clone, Debug)]
+pub struct Quick {
+    pub info: Info,
+    /// Sa nature, déjà traduite (« Constante de classe · 12 éléments »).
+    pub kind: String,
+    /// Fichier et ligne de la déclaration (ou de la dernière affectation).
+    pub source: String,
+    value: Spans,
+    value_short: Spans,
+    resolved: Spans,
+    resolved_short: Spans,
+}
+
+impl Quick {
+    pub fn new(lang: Language, info: Info, kind: String, source: String) -> Self {
+        let full = |v: &Option<Value>| v.as_ref().map(|v| crate::mdview::code_highlights(lang, &with_close(v))).unwrap_or_default();
+        let short = |v: &Option<Value>| v.as_ref().map(|v| crate::mdview::code_highlights(lang, &v.short)).unwrap_or_default();
+        Self { value: full(&info.value), value_short: short(&info.value), resolved: full(&info.resolved), resolved_short: short(&info.resolved), info, kind, source }
+    }
+}
+
+/// Le code d'une valeur et, tronquée, sa fermeture sur la ligne suivante (colorés ensemble).
+fn with_close(v: &Value) -> String {
+    if v.more > 0 { format!("{}\n{}", v.code, v.close) } else { v.code.clone() }
 }
 
 /// Décompresse d'avance, sur un autre fil, la documentation intégrée de ces langages (des
@@ -250,8 +286,9 @@ fn best(entries: &[Entry], arg: Option<usize>) -> usize {
 /// Dessine la bulle ; `at` : point d'accroche (coin bas-gauche si `above`, haut-gauche sinon).
 /// Rend le rectangle occupé.
 pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, bounds: Rect) -> Rect {
-    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tenet-docpop"));
-    let p = ui.ctx().layer_painter(layer);
+    if let Some(q) = &popup.quick {
+        return draw_quick(ui, popup.lang, q, popup.short, at, above, code_font, bounds);
+    }
     let i = best(&popup.entries, popup.arg);
     let Some(e) = popup.entries.get(i) else { return Rect::NOTHING };
     let compact = popup.arg.is_some();
@@ -262,7 +299,9 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
     let mut galleys: Vec<(std::sync::Arc<egui::Galley>, f32)> = Vec::new();
     galleys.push((ui.fonts_mut(|f| f.layout_job(signature_job(popup.lang, &e.sig, popup.arg, &mono, inner))), 0.0));
     let para = |text: &str, color: Color32, font: &FontId| ui.fonts_mut(|f| f.layout(text.to_string(), font.clone(), color, inner));
-    if compact {
+    if popup.short {
+        // Ctrl + survol : la signature seule.
+    } else if compact {
         // Le paramètre en cours, puis le résumé.
         let a = popup.arg.unwrap_or(0);
         let last = e.sig.params.len().saturating_sub(1);
@@ -297,10 +336,20 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
         }
     }
     let more = if popup.entries.len() > 1 { format!("  ·  {}/{}", i + 1, popup.entries.len()) } else { String::new() };
-    galleys.push((para(&format!("{}{more}", e.source), theme::FAINT, &FontId::proportional(11.5)), 8.0));
+    if !(popup.short && e.source.is_empty()) {
+        galleys.push((para(&format!("{}{more}", e.source), theme::FAINT, &FontId::proportional(11.5)), if popup.short { 4.0 } else { 8.0 }));
+    }
+    frame(ui, galleys, at, above, bounds, if compact { 240.0 } else { 460.0 })
+}
+
+/// Le cadre d'une bulle et son contenu, des blocs (galley, espace au-dessus) les uns sous les
+/// autres ; un espace d'au moins 6 points porte une fine séparation.
+fn frame(ui: &Ui, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>, at: Pos2, above: bool, bounds: Rect, max_h: f32) -> Rect {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tenet-docpop"));
+    let p = ui.ctx().layer_painter(layer);
     let h: f32 = galleys.iter().map(|(g, gap)| g.size().y + gap).sum::<f32>() + 20.0;
     let w = galleys.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max) + 28.0;
-    let h = h.min(if compact { 240.0 } else { 460.0 });
+    let h = h.min(max_h);
     let mut r = if above { Rect::from_min_size(pos2(at.x, at.y - h), vec2(w, h)) } else { Rect::from_min_size(at, vec2(w, h)) };
     // Dans la zone de l'éditeur.
     let dx = (bounds.right() - 8.0 - r.right()).min(0.0);
@@ -324,6 +373,132 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
         y += gh;
     }
     r
+}
+
+/// La bulle d'une variable ou d'une constante : `const array Config::ROLES = [` suivi des
+/// premiers éléments, « … N éléments de plus », la fermeture ; puis sa nature et son fichier.
+/// Courte (Ctrl + survol) : une ligne.
+#[allow(clippy::too_many_arguments)]
+fn draw_quick(ui: &Ui, lang: Language, q: &Quick, short: bool, at: Pos2, above: bool, code_font: &FontId, bounds: Rect) -> Rect {
+    let width = 620.0_f32.min(bounds.width() - 24.0).max(240.0);
+    let inner = width - 28.0;
+    let mono = FontId::monospace(code_font.size * 0.92);
+    let mut job = LayoutJob { wrap: egui::text::TextWrapping { max_width: inner, ..Default::default() }, ..Default::default() };
+    header_job(&mut job, lang, &q.info, &mono);
+    let punct = TextFormat::simple(mono.clone(), theme::MUTED);
+    let more_label = |n: usize| crate::i18n::tr!("… {} éléments de plus", n);
+    if let Some(v) = &q.info.value {
+        job.append(" = ", 0.0, punct.clone());
+        if short {
+            code_append(&mut job, &v.short, &q.value_short, &mono);
+        } else {
+            value_append(&mut job, v, &q.value, &mono, &more_label(v.more));
+        }
+    }
+    if let Some(r) = &q.info.resolved {
+        job.append(if short { "  → " } else { "\n→ " }, 0.0, punct.clone());
+        if short {
+            code_append(&mut job, &r.short, &q.resolved_short, &mono);
+        } else {
+            value_append(&mut job, r, &q.resolved, &mono, &more_label(r.more));
+        }
+    }
+    let mut galleys = vec![(ui.fonts_mut(|f| f.layout_job(job)), 0.0)];
+    if !short {
+        let body = FontId::proportional(12.5);
+        if !q.info.doc.is_empty() {
+            let doc: String = q.info.doc.chars().take(600).collect();
+            galleys.push((ui.fonts_mut(|f| f.layout(doc, FontId::proportional(13.0), theme::TEXT, inner)), 8.0));
+        }
+        galleys.push((ui.fonts_mut(|f| f.layout(q.kind.clone(), body, theme::MUTED, inner)), 8.0));
+        if !q.source.is_empty() {
+            galleys.push((ui.fonts_mut(|f| f.layout(q.source.clone(), FontId::proportional(11.5), theme::FAINT, inner)), 3.0));
+        }
+    }
+    frame(ui, galleys, at, above, bounds, 460.0)
+}
+
+/// L'en-tête coloré : mot-clé, type, classe, nom (`quickinfo::header`).
+fn header_job(job: &mut LayoutJob, lang: Language, info: &Info, font: &FontId) {
+    let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
+    let (kw, _) = theme::syntax(Highlight::Keyword);
+    let (ty, _) = theme::syntax(Highlight::Type);
+    let (var, _) = theme::syntax(if lang == Language::Php { Highlight::PhpVariable } else { Highlight::Variable });
+    let (constant, _) = theme::syntax(Highlight::Constant);
+    let name_color = |n: &str| if n.starts_with('$') || matches!(info.kind, tenet_core::quickinfo::Kind::Variable | tenet_core::quickinfo::Kind::Parameter) { var } else { constant };
+    let qualified = |job: &mut LayoutJob, q: &str| {
+        let sep = if lang == Language::Php { "::" } else { "." };
+        match q.rsplit_once(sep).filter(|_| info.owner.is_some()) {
+            Some((owner, name)) => {
+                job.append(owner, 0.0, fmt(ty));
+                job.append(sep, 0.0, fmt(theme::MUTED));
+                job.append(name, 0.0, fmt(name_color(name)));
+            }
+            None => job.append(q, 0.0, fmt(name_color(q))),
+        }
+    };
+    let text = tenet_core::quickinfo::header(lang, info);
+    if lang == Language::Php {
+        let words: Vec<&str> = text.split(' ').collect();
+        let last = words.len().saturating_sub(1);
+        for (k, w) in words.iter().enumerate() {
+            if k > 0 {
+                job.append(" ", 0.0, fmt(theme::MUTED));
+            }
+            if k == last {
+                qualified(job, w);
+            } else if k == 0 && matches!(*w, "const" | "static" | "case") {
+                job.append(w, 0.0, fmt(kw));
+            } else {
+                job.append(w, 0.0, fmt(ty));
+            }
+        }
+    } else {
+        match text.split_once(": ") {
+            Some((name, t)) => {
+                qualified(job, name);
+                job.append(": ", 0.0, fmt(theme::MUTED));
+                job.append(t, 0.0, fmt(ty));
+            }
+            None => qualified(job, &text),
+        }
+    }
+}
+
+/// Une valeur : son code coloré ; tronquée, « … N éléments de plus » puis sa fermeture.
+fn value_append(job: &mut LayoutJob, v: &Value, spans: &Spans, font: &FontId, more: &str) {
+    if v.more == 0 {
+        code_append(job, &v.code, spans, font);
+        return;
+    }
+    let n = v.code.split('\n').count();
+    code_append(job, &v.code, &spans[..n.min(spans.len())], font);
+    job.append(&format!("\n    {more}\n"), 0.0, TextFormat { font_id: FontId::proportional(font.size), color: theme::FAINT, italics: true, ..Default::default() });
+    code_append(job, &v.close, spans.get(n..).unwrap_or(&[]), font);
+}
+
+/// Du code coloré par tranches (début, fin en caractères dans la ligne, catégorie).
+fn code_append(job: &mut LayoutJob, code: &str, spans: &[Vec<(usize, usize, Highlight)>], font: &FontId) {
+    for (i, line) in code.split('\n').enumerate() {
+        if i > 0 {
+            job.append("\n", 0.0, TextFormat::simple(font.clone(), theme::code_text()));
+        }
+        let line_spans = spans.get(i).map_or(&[][..], |v| v.as_slice());
+        let chars: Vec<char> = line.chars().collect();
+        let at = |c: usize| line_spans.iter().find(|s| s.0 <= c && c < s.1).map(|s| s.2);
+        let mut col = 0;
+        while col < chars.len() {
+            let hl = at(col);
+            let mut end = col + 1;
+            while end < chars.len() && at(end) == hl {
+                end += 1;
+            }
+            let (color, italics) = hl.map_or((theme::code_text(), false), theme::syntax);
+            let piece: String = chars[col..end].iter().collect();
+            job.append(&piece, 0.0, TextFormat { font_id: font.clone(), color, italics, ..Default::default() });
+            col = end;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -352,5 +527,20 @@ mod tests {
         let d = Document::new("a { display: flex }", Language::Css);
         let target = d.doc_target(5).unwrap();
         assert!(for_target(Language::Css, &target, &[], "", None)[0].sig.doc.contains("display") || !for_target(Language::Css, &target, &[], "", None)[0].sig.doc.is_empty());
+    }
+
+    #[test]
+    fn quick_value_is_highlighted_once_with_its_closing() {
+        // Un tableau tronqué : la fermeture est colorée avec le reste (une ligne de plus).
+        let items: Vec<String> = (0..20).map(|i| format!("'k{i}' => {i}")).collect();
+        let src = format!("<?php\nclass C {{\n    const ALL = [{}];\n}}\n", items.join(",\n"));
+        let d = Document::new(&src, Language::Php);
+        let tree = d.tree().unwrap();
+        let info = tenet_core::quickinfo::member(Language::Php, tree.root_node(), src.as_bytes(), "C", "ALL").unwrap();
+        let v = info.value.clone().unwrap();
+        assert!(v.more > 0);
+        let q = Quick::new(Language::Php, info, String::new(), String::new());
+        assert_eq!(q.value.len(), v.code.lines().count() + 1);
+        assert!(q.value.iter().flatten().any(|s| s.2 == Highlight::String));
     }
 }

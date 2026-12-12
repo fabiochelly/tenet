@@ -29,6 +29,7 @@ use crate::widgets;
 
 mod hier;
 mod nav;
+mod quick;
 mod places;
 mod codegen;
 mod refactor;
@@ -1130,8 +1131,11 @@ pub struct App {
     keymap_checked: u64,
     /// keymap.json : lignes changées (ligne, id), pour cette version du texte.
     keymap_marks: (u64, Vec<(usize, &'static str)>),
-    /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q).
-    hover_pending: bool,
+    /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q) ; la
+    /// forme courte (Ctrl + survol).
+    hover_pending: (bool, bool),
+    /// La dernière infobulle de variable ou de constante (voir `quick`).
+    quick_cache: Option<(quick::QuickKey, Option<crate::docpop::Quick>)>,
     /// Diagnostics des outils, par fichier puis par outil.
     tool_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
     /// Les mêmes, avant le retrait des inspections désactivées (réglage, `@noinspection`).
@@ -1298,7 +1302,8 @@ impl App {
             settings_checked: u64::MAX,
             keymap_checked: u64::MAX,
             keymap_marks: (u64::MAX, Vec::new()),
-            hover_pending: false,
+            hover_pending: (false, false),
+            quick_cache: None,
             tool_diags: HashMap::new(),
             raw_diags: HashMap::new(),
             disk_scopes: HashMap::new(),
@@ -2547,7 +2552,7 @@ impl App {
         let sigs = Self::tab_sigs(t);
         let lang = t.doc.language;
         let entries = crate::docpop::for_call(lang, &call, &sigs, &Self::rel_path(root, t), index);
-        t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false });
+        t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false, short: false, quick: None });
     }
 
     /// Autocomplétion par l'IA : une demande part après une courte pause de frappe, quand le
@@ -2624,8 +2629,16 @@ impl App {
         }
     }
 
-    /// Documentation du nom à cette position (Ctrl-Q, ou survol).
-    fn show_doc(&mut self, ctx: &egui::Context, pos: usize, hover: bool) {
+    /// Documentation du nom à cette position (Ctrl-Q, ou survol ; `short` : Ctrl + survol).
+    /// Une variable ou une constante montre son type et sa valeur.
+    fn show_doc(&mut self, ctx: &egui::Context, pos: usize, hover: bool, short: bool) {
+        if let Some(q) = self.quick_info(pos)
+            && let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+        {
+            let lang = t.doc.language;
+            t.view.doc_popup = Some(crate::docpop::Popup { entries: Vec::new(), lang, arg: None, anchor: pos, hover, short, quick: Some(Box::new(q)) });
+            return;
+        }
         let index = self.indexer.current();
         let root = self.root.clone();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
@@ -2643,7 +2656,7 @@ impl App {
             && let Some(path) = &t.doc.path
             && self.lsp.hover(ctx, path, &t.doc, pos)
         {
-            self.hover_pending = hover;
+            self.hover_pending = (hover, short);
             return;
         }
         if entries.is_empty() {
@@ -2652,7 +2665,7 @@ impl App {
             }
             return;
         }
-        t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover });
+        t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover, short, quick: None });
     }
 
     /// Un outil vient d'être installé (fenêtre des outils) : ce qui en dépend repart.
@@ -3058,7 +3071,7 @@ impl App {
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Cmd::QuickDoc => {
                 if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
-                    self.show_doc(ctx, pos, false);
+                    self.show_doc(ctx, pos, false, false);
                 }
             }
             Cmd::ParameterInfo => {
@@ -5596,7 +5609,7 @@ impl App {
                     }
                 }
                 crate::lsp::Event::Hover { path, pos, text } => {
-                    let hover = std::mem::take(&mut self.hover_pending);
+                    let (hover, short) = std::mem::take(&mut self.hover_pending);
                     let (sig, doc) = crate::lsp::split_hover(&text);
                     if sig.is_empty() && doc.is_empty() {
                         if !hover {
@@ -5610,7 +5623,7 @@ impl App {
                     }
                     let sig = tenet_core::signature::Signature { kind: tenet_core::signature::SigKind::Property, name: sig, doc, ..Default::default() };
                     let lang = t.doc.language;
-                    t.view.doc_popup = Some(crate::docpop::Popup { entries: vec![crate::docpop::Entry { sig, source: String::new() }], lang, arg: None, anchor: pos, hover });
+                    t.view.doc_popup = Some(crate::docpop::Popup { entries: vec![crate::docpop::Entry { sig, source: String::new() }], lang, arg: None, anchor: pos, hover, short, quick: None });
                 }
                 crate::lsp::Event::Definition { path, pos, word, mut targets } => {
                     let excluded = &self.excluded;
@@ -9890,8 +9903,8 @@ impl eframe::App for App {
             Some(Tab::Editor(t)) => t.view.hover_request.take(),
             _ => None,
         };
-        if let Some(pos) = hover {
-            self.show_doc(&ctx, pos, true);
+        if let Some((pos, short)) = hover {
+            self.show_doc(&ctx, pos, true, short);
         }
         // Demandes de l'éditeur : déclaration (Ctrl-clic), zoom (Ctrl-molette).
         let (goto, zoom) = match self.tabs.get_mut(self.active) {
