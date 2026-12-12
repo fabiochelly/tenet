@@ -222,6 +222,25 @@ Toujours une phrase qui dit quoi faire, jamais un code d'erreur seul :
 - l'adaptateur meurt → ses dernières lignes d'erreur dans la console ;
 - point d'arrêt refusé (ligne vide, fichier non chargé) → pastille grise et la raison au survol.
 
+### La validation du débogage
+
+Comme « Web Server Debug Validation » de PhpStorm : une fenêtre (`debug/checkview.rs`, logique
+dans `debug/check.rs`) ouverte par le bouton « Valider la configuration » du panneau, la commande
+`debug_check` de la palette, ou d'elle-même quand une session échoue. Pour PHP : adaptateur, PHP
+(version, NTS/TS, architecture), Xdebug chargé et compatible (table `debug/xdebugver.rs`,
+d'après xdebug.org/docs/compat), `xdebug.mode`, `client_host`/`client_port` effectifs comparés à
+l'adresse d'écoute, port libre ou écouté, **test réel** (écoute temporaire puis `fsockopen` lancé
+dans le conteneur : connecté, refusé, ou délai dépassé = pare-feu), correspondances de chemins,
+déclenchement. Pour Python, Node et Rust : interpréteur et adaptateur.
+
+Pare-feu (`debug/firewall.rs`) : ufw, firewalld (exécutés par `pkexec` sur un clic, puis nouvelle
+vérification ; sans pkexec, la ligne `sudo …` dans le terminal intégré), nftables/iptables
+(commande montrée seulement), macOS et Windows (`netsh`, élevé par `Start-Process -Verb RunAs`).
+Le sous-réseau vient de `docker network inspect`. Xdebug manquant : la ligne `pecl install
+xdebug-<version épinglée>` dans une étape `app-dev` du Dockerfile, le compose et l'ini à monter ;
+le paquet de la distribution ; pecl/brew ; sous Windows le nom exact de la DLL et son
+téléchargement dans le dossier `ext` après accord.
+
 ## 7. Vérifié
 
 Tests `#[ignore]` qui lancent les vrais adaptateurs (`TENET_DEBUG_ADAPTERS=<dossier>` : les
