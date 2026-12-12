@@ -227,17 +227,19 @@ fn scroll_bench(c: &corpus::Corpus, name: &str, minimap: bool) -> Report {
             h.frame(vec![Event::PointerButton { pos: pos2(x, y), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
             notes.push(format!("glisser la minimap, 60 pas : arrivé à {:.0} px", ys(h).0));
             notes.push(format!("   {}", times(h, "glisser la minimap")));
-            // Frappe au milieu du fichier : les morceaux visibles de la minimap se redessinent.
-            h.act("frappe (minimap)");
-            let before = view(h).map_or(0, |v| v.minimap.built);
-            h.move_to(h.editor_point());
-            h.click(h.editor_point());
-            h.text("$abc = 1;");
-            h.settle(Duration::from_secs(3));
-            let built = view(h).map_or(0, |v| v.minimap.built) - before;
-            notes.push(format!("frappe de 9 caractères : {built} morceau(x) de minimap redessiné(s)"));
-            notes.push(format!("   {}", times(h, "frappe (minimap)")));
         }
+        // Frappe au milieu du fichier : les morceaux visibles de la minimap se redessinent.
+        h.act("frappe");
+        let before = view(h).map_or(0, |v| v.minimap.built);
+        h.move_to(h.editor_point());
+        h.click(h.editor_point());
+        h.text("$abc = 1;");
+        h.settle(Duration::from_secs(3));
+        let built = view(h).map_or(0, |v| v.minimap.built) - before;
+        let (all, us) = view(h).map_or((0, 0), |v| (v.minimap.built, v.minimap.build_us));
+        notes.push(format!("minimap : {all} morceau(x) dessiné(s) en tout, {:.2} ms chacun en moyenne", us as f64 / 1000.0 / all.max(1) as f64));
+        notes.push(format!("frappe de 9 caractères : {built} morceau(x) de minimap redessiné(s)"));
+        notes.push(format!("   {}", times(h, "frappe")));
         h.report.notes = notes;
     })
 }

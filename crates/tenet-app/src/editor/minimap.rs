@@ -128,7 +128,8 @@ type Stamp = (u64, usize, Option<usize>, usize);
 
 struct Chunk {
     tex: TextureHandle,
-    stamp: Stamp,
+    /// None : dessiné sans couleurs (en attendant), à refaire.
+    stamp: Option<Stamp>,
 }
 
 #[derive(Default)]
@@ -140,6 +141,8 @@ pub struct Minimap {
     grab: Option<f32>,
     /// Morceaux redessinés depuis la création (le banc et les tests les comptent).
     pub built: usize,
+    /// Leur temps total (µs).
+    pub build_us: u64,
 }
 
 impl Minimap {
@@ -190,30 +193,39 @@ impl Minimap {
         let r0 = (offset / geom.row_h).floor().max(0.0) as usize;
         let r1 = (((offset + geom.view_h) / geom.row_h).ceil() as usize).min(geom.rows).max(r0 + 1);
         let (c0, c1) = (r0 / CHUNK, (r1 - 1) / CHUNK);
-        // Les morceaux absents se calculent tout de suite (sinon un trou) ; les périmés, un par
-        // image, le plus proche de l'écran de l'éditeur d'abord.
+        // Un seul morceau coloré par image (~1 ms), le plus proche de l'écran de l'éditeur
+        // d'abord ; les morceaux absents sont dessinés tout de suite sans couleurs (pas de trou,
+        // presque rien à calculer) et colorés aux images suivantes, comme les périmés.
         let focus = ((scroll / geom.line_h) as usize / CHUNK).clamp(c0, c1);
         let mut order: Vec<usize> = (c0..=c1).collect();
         order.sort_by_key(|&c| c.abs_diff(focus));
-        let mut budget = 1;
+        // Un morceau absent : l'écran saute (glisser, aller à) ; rien n'est coloré à cette
+        // image, les couleurs viendront quand il s'arrêtera.
+        let jumping = order.iter().any(|c| !self.chunks.contains_key(c));
+        let mut budget = if jumping { 0 } else { 1 };
         let mut pending = false;
         for c in order {
             let missing = !self.chunks.contains_key(&c);
-            let stale = self.chunks.get(&c).is_some_and(|k| k.stamp != stamp);
+            let stale = self.chunks.get(&c).is_some_and(|k| k.stamp != Some(stamp));
             if missing || (stale && budget > 0) {
-                if stale {
+                let colored = budget > 0;
+                if colored {
                     budget -= 1;
+                } else {
+                    pending = true;
                 }
-                let image = build(doc, c, cols, render);
+                let t = std::time::Instant::now();
+                let image = build(doc, c, cols, render, colored);
                 self.built += 1;
+                self.build_us += t.elapsed().as_micros() as u64;
                 match self.chunks.get_mut(&c) {
                     Some(k) => {
                         k.tex.set(image, TextureOptions::NEAREST);
-                        k.stamp = stamp;
+                        k.stamp = colored.then_some(stamp);
                     }
                     None => {
                         let tex = ctx.load_texture(format!("minimap-{c}"), image, TextureOptions::NEAREST);
-                        self.chunks.insert(c, Chunk { tex, stamp });
+                        self.chunks.insert(c, Chunk { tex, stamp: colored.then_some(stamp) });
                     }
                 }
             } else if stale {
@@ -251,8 +263,9 @@ fn color_of(hl: Option<Highlight>) -> Color32 {
     c.gamma_multiply(0.78)
 }
 
-/// L'image d'un morceau : les rangées `c * CHUNK…`, un pavé par caractère visible.
-fn build(doc: &Document, c: usize, cols: usize, render: Render) -> ColorImage {
+/// L'image d'un morceau : les rangées `c * CHUNK…`, un pavé par caractère visible ; sans
+/// `colored`, d'une seule couleur (bien plus rapide : pas d'analyse).
+fn build(doc: &Document, c: usize, cols: usize, render: Render, colored: bool) -> ColorImage {
     let (col_tx, col_fill, row_tx, row_fill, _) = render.scale();
     let (w, h) = (cols * col_tx, CHUNK * row_tx);
     let mut px = vec![Color32::TRANSPARENT; w * h];
@@ -266,7 +279,7 @@ fn build(doc: &Document, c: usize, cols: usize, render: Render) -> ColorImage {
     let vrows: Vec<(usize, usize)> = (first..last).map(|r| doc.vrow_to_line(r)).collect();
     // La coloration, par suites de lignes consécutives (un repli en saute) ; une ligne très
     // longue seulement sur ce que la colonne peut montrer.
-    let colored = doc.len_lines() <= GIANT;
+    let colored = colored && doc.len_lines() <= GIANT;
     let mut spans: HashMap<usize, Vec<(usize, usize, Highlight)>> = HashMap::new();
     if colored {
         let mut lines: Vec<usize> = vrows.iter().map(|v| v.0).filter(|&l| doc.line_len(l) <= LONG_LINE).collect();
@@ -389,7 +402,7 @@ mod tests {
     #[test]
     fn blocks_follow_tokens_and_indentation() {
         let doc = Document::new("<?php\n\tif ($a) {}\n", tenet_core::Language::Php);
-        let img = build(&doc, 0, 40, Render::Blocks);
+        let img = build(&doc, 0, 40, Render::Blocks, true);
         assert_eq!([img.width(), img.height()], [40, CHUNK * 2]);
         let at = |x: usize, row: usize| img.pixels()[row * 2 * 40 + x];
         // Ligne 0 : `<?php`, cinq blocs ; la rangée de séparation sous elle reste vide.
@@ -403,7 +416,7 @@ mod tests {
         // Le mot-clé a la couleur des mots-clés, pas celle du texte.
         assert_ne!(at(4, 1), color_of(None));
         // Characters : un pavé par caractère, séparé du suivant.
-        let img = build(&doc, 0, 40, Render::Characters);
+        let img = build(&doc, 0, 40, Render::Characters, true);
         assert_eq!([img.width(), img.height()], [120, CHUNK * 6]);
         assert!(img.pixels()[0].a() > 0 && img.pixels()[1].a() > 0);
         assert_eq!(img.pixels()[2].a(), 0);
