@@ -5166,7 +5166,7 @@ mod scrollbar_tests {
         // Un ancien settings.json se lit sans erreur, et son style retombe sur « line ».
         let s: crate::settings::Settings = serde_json::from_str(r#"{ "scrollbar_style": "neon" }"#).unwrap();
         assert_eq!(scrollbar_style(&s.scrollbar_style), "line");
-        assert_eq!(s.scrollbar_radius, 0);
+        assert_eq!(s.scrollbar_radius, 7);
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub struct Settings {
     /// (le même cadre, en blanc), « pill » (pilule fine qui s'élargit au survol), « line »
     /// (trait d'accent qui devient un pouce au survol, par défaut).
     pub scrollbar_style: String,
-    /// Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).
+    /// Rayon des coins du pouce de la barre de défilement, en pixels (7 par défaut, 0 : angles droits, 11 au plus).
     pub scrollbar_radius: u32,
     /// Apparence des sélections : « classic », « soft », « outline », « glow », « violet »,
     /// « cyan », « graphite ».
@@ -213,7 +213,7 @@ impl Default for Settings {
             tab_style: "neon".into(),
             usage_style: "brackets-gold".into(),
             scrollbar_style: "line".into(),
-            scrollbar_radius: 0,
+            scrollbar_radius: 7,
             selection_style: "outline".into(),
             syntax_theme: "graphite".into(),
             ai_completion: true,
