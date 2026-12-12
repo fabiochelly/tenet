@@ -410,7 +410,9 @@ pub fn dynamic(name: &str) -> Option<String> {
                 [a, b] if b > a => (a, b),
                 _ => (0, 1000),
             };
-            (lo + (random_u64() % (hi - lo) as u64) as i64).to_string()
+            // En arithmétique modulaire : `(i64::MIN, i64::MAX)` débordait (panique en débogage).
+            let span = hi.wrapping_sub(lo) as u64;
+            lo.wrapping_add((random_u64() % span) as i64).to_string()
         }
         _ => return None,
     })

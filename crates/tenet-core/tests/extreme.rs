@@ -957,6 +957,19 @@ fn extreme_regressions() {
     let t = std::time::Instant::now();
     let _ = d.highlight_cols(0, 0..300);
     assert!(t.elapsed() < Duration::from_secs(1), "coloration d'une chaîne d'appels : {:?}", t.elapsed());
+    // Réindenter cette chaîne : `ts_node_parent` sur le point-virgule implicite (vide) récurse
+    // à chaque niveau et dépassait la pile (SIGABRT). Fil de 8 Mo, comme le fil principal.
+    let text2 = text.replace(';', "");
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let mut d = Document::new(&text2, Language::TypeScript);
+            d.select_all();
+            let _ = d.reindent(false);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     // Alignement (`find_sep`) sur une ligne qui commence par un caractère multi-octets.
     let mut d = Document::new("\u{200b}a = 1\néé = 2\n", Language::Plain);
     d.select_all();
@@ -1038,6 +1051,7 @@ fn extreme_regressions() {
     let _ = vars.apply("GET http://x/{{v0}}");
     let _ = vars.lookup("v0");
     assert!(t.elapsed() < Duration::from_secs(10), "variables .http en éventail : {:?}", t.elapsed());
+    let _ = tenet_core::http::dynamic("$random.integer(-9223372036854775808, 9223372036854775807)");
     // Un fichier spécial n'est pas lu : /dev/zero remplirait la mémoire.
     #[cfg(unix)]
     {

@@ -647,25 +647,28 @@ pub fn transform_lines(op: Op, lines: Vec<String>, seed: u64) -> Vec<String> {
 /// (zéros de tête, nombre de décimales).
 pub fn add_to_number(s: &str, delta: i64) -> Option<String> {
     if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        let v = i64::from_str_radix(h, 16).ok()? + delta;
+        // Arithmétique vérifiée : 0x7fffffffffffffff + 1, 19 décimales… débordaient (panique en
+        // débogage, nombre faux en release) ; le nombre reste alors tel quel.
+        let v = i64::from_str_radix(h, 16).ok()?.checked_add(delta)?;
         let upper = h.chars().any(|c| c.is_ascii_uppercase());
         let out = format!("{:0w$x}", v.max(0), w = h.len());
         return Some(format!("{}{}", &s[..2], if upper { out.to_uppercase() } else { out }));
     }
     if let Some((a, b)) = s.split_once('.') {
-        let scale = 10i64.pow(b.len() as u32);
+        let scale = 10i64.checked_pow(u32::try_from(b.len()).ok()?)?;
         let neg = a.starts_with('-');
         let whole: i64 = a.parse().ok()?;
         let frac: i64 = b.parse().ok()?;
-        let v = whole * scale + if neg { -frac } else { frac } + delta * scale;
+        let v = whole.checked_mul(scale)?.checked_add(if neg { -frac } else { frac })?.checked_add(delta.checked_mul(scale)?)?;
         let sign = if v < 0 { "-" } else { "" };
-        return Some(format!("{sign}{}.{:0w$}", v.abs() / scale, v.abs() % scale, w = b.len()));
+        let abs = v.checked_abs()?;
+        return Some(format!("{sign}{}.{:0w$}", abs / scale, abs % scale, w = b.len()));
     }
     let v: i64 = s.parse().ok()?;
     let digits = s.trim_start_matches('-').len();
-    let r = v + delta;
+    let r = v.checked_add(delta)?;
     let pad = if s.trim_start_matches('-').starts_with('0') && digits > 1 { digits } else { 0 };
-    Some(if r < 0 { format!("-{:0pad$}", -r) } else { format!("{r:0pad$}") })
+    Some(if r < 0 { format!("-{:0pad$}", r.unsigned_abs()) } else { format!("{r:0pad$}") })
 }
 
 #[cfg(test)]
@@ -720,5 +723,10 @@ mod tests {
         assert_eq!(add_to_number("-1", 2).unwrap(), "1");
         assert_eq!(add_to_number("1.50", 1).unwrap(), "2.50");
         assert_eq!(add_to_number("0xFF", 1).unwrap(), "0x100");
+        // Débordements : refusés, sans panique.
+        assert_eq!(add_to_number("9223372036854775807", 1), None);
+        assert_eq!(add_to_number("0x7fffffffffffffff", 1), None);
+        assert_eq!(add_to_number("1.0000000000000000000", 1), None);
+        assert_eq!(add_to_number("-9223372036854775807", -1).unwrap(), "-9223372036854775808");
     }
 }

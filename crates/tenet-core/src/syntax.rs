@@ -253,6 +253,22 @@ fn sql_start() -> &'static regex::Regex {
     })
 }
 
+/// Les nœuds qui contiennent l'octet `byte`, de la racine au plus profond, par une descente du
+/// curseur : itératif, sans `Node::parent` (récursif dans Tree-sitter, il dépasse la pile au fond
+/// d'une imbrication de milliers de niveaux et coûte la profondeur à chaque appel).
+pub fn path_at(root: Node<'_>, byte: usize) -> Vec<Node<'_>> {
+    let mut path = vec![root];
+    let mut cursor = root.walk();
+    while cursor.goto_first_child_for_byte(byte).is_some() {
+        let n = cursor.node();
+        if n.start_byte() > byte {
+            break;
+        }
+        path.push(n);
+    }
+    path
+}
+
 /// `node` et ses ancêtres jusqu'à `root` compris, du plus proche au plus lointain, en un
 /// seul passage depuis la racine. `Node::parent` repart de la racine à chaque appel : remonter
 /// ainsi un arbre profond de milliers de niveaux coûterait un temps quadratique.
