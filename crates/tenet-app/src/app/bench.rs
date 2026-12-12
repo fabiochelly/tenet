@@ -401,6 +401,27 @@ fn isolate(dir: &Path) {
     unsafe { std::env::set_var("TENET_TEST_ISOLATED", "1") };
 }
 
+/// Mémoire du processus pendant un scénario (Linux : /proc/self) : résidente au début, pic
+/// (VmHWM remis à zéro avant le scénario par clear_refs) et à la fin, en Mo.
+mod memory {
+    fn status(key: &str) -> Option<f64> {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = s.lines().find(|l| l.starts_with(key))?;
+        Some(line[key.len()..].trim().trim_end_matches("kB").trim().parse::<f64>().ok()? / 1024.0)
+    }
+
+    /// Remet le pic à zéro ; la mémoire résidente au début.
+    pub fn start() -> Option<f64> {
+        let _ = std::fs::write("/proc/self/clear_refs", "5");
+        status("VmRSS:")
+    }
+
+    pub fn report(before: Option<f64>) -> Option<String> {
+        let (b, peak, end) = (before?, status("VmHWM:")?, status("VmRSS:")?);
+        Some(format!("début {b:.0} Mo · pic {peak:.0} Mo · fin {end:.0} Mo"))
+    }
+}
+
 /// Le banc complet : corpus, scénarios, rapport. Échoue s'il y a une panique, ou une image au-
 /// delà du budget (TENET_BENCH_BUDGET, 16 ms par défaut ; 0 : seulement le rapport).
 #[test]
@@ -417,6 +438,7 @@ fn bench_app() {
     let mut out = String::new();
     let mut failures = Vec::new();
     for s in scenarios().into_iter().filter(|s| only.is_empty() || only.iter().any(|o| o == s.name)) {
+        let before = memory::start();
         let t = Instant::now();
         let r = (s.run)(&corpus);
         let (worst, at) = r.max();
@@ -429,6 +451,9 @@ fn bench_app() {
             r.percentile(0.95),
             worst
         ));
+        if let Some(m) = memory::report(before) {
+            out.push_str(&format!("   mémoire : {m}\n"));
+        }
         if let Some(p) = &r.panic {
             out.push_str(&format!("   PANIQUE : {p}\n"));
             failures.push(format!("{} : panique", r.name));
