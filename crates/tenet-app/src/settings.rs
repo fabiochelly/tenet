@@ -60,6 +60,14 @@ pub struct Settings {
     /// Inspections désactivées partout, par code (« possibly-null-array-access »…). Pour un
     /// fichier, une fonction ou une ligne : un commentaire `@noinspection code` (Alt-Entrée).
     pub disabled_inspections: Vec<String>,
+    /// Diagnostics montrés dans l'éditeur : « errors » (les erreurs seulement), « important »
+    /// (erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la
+    /// gouttière et de la barre de défilement), « all » (tout, avec pastille et marque).
+    pub diagnostics_level: String,
+    /// Gravité choisie par code (« possibly-null-array-access »: « weak »…) : « error »,
+    /// « warning », « weak », « info » ou « off ». Remplace celle de l'analyseur et celle de
+    /// tenet. Par projet : le même objet dans `.tenet/inspections.json` à la racine du projet.
+    pub inspection_levels: BTreeMap<String, String>,
     /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
     pub usage_counts: bool,
     /// Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode),
@@ -198,6 +206,8 @@ impl Default for Settings {
             sql_marker: true,
             inspections: true,
             disabled_inspections: Vec::new(),
+            diagnostics_level: "important".into(),
+            inspection_levels: BTreeMap::new(),
             usage_counts: true,
             breadcrumbs: false,
             tab_style: "neon".into(),

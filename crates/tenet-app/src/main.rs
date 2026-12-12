@@ -18,6 +18,7 @@ mod commands;
 mod commitgen;
 mod comppop;
 mod diagview;
+mod diagfilter;
 mod diffview;
 mod docker;
 mod dockerview;
@@ -63,6 +64,8 @@ mod sqlcheck;
 mod sheet;
 mod phpmsg;
 mod inspect;
+#[cfg(test)]
+mod diagaudit;
 mod magod;
 mod mdview;
 #[cfg(target_os = "macos")]

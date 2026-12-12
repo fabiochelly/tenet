@@ -1164,6 +1164,9 @@ pub struct App {
     quick_cache: Option<(quick::QuickKey, Option<crate::docpop::Quick>)>,
     /// Diagnostics des outils, par fichier puis par outil.
     tool_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
+    /// Les règles d'affichage des diagnostics (réglages et `.tenet/inspections.json`), refaites
+    /// quand l'un d'eux change (None : à refaire).
+    diag_rules: Option<Arc<crate::diagfilter::Rules>>,
     /// Les mêmes, avant le retrait des inspections désactivées (réglage, `@noinspection`).
     raw_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
     /// Commentaires `@noinspection` des fichiers non ouverts, par (date, taille) : un balayage
@@ -1338,6 +1341,7 @@ impl App {
             hover_pending: (false, false),
             quick_cache: None,
             tool_diags: HashMap::new(),
+            diag_rules: None,
             raw_diags: HashMap::new(),
             disk_scopes: HashMap::new(),
             tool_errors: BTreeMap::new(),
@@ -1653,6 +1657,10 @@ impl App {
                 if crate::settings::path().as_deref() == Some(path.as_path()) {
                     self.reload_settings(ctx);
                 }
+                if path == crate::diagfilter::project_file(&self.root) {
+                    self.diag_rules = None;
+                    self.refilter_all();
+                }
                 if crate::keymap::path().as_deref() == Some(path.as_path()) {
                     self.reload_keymap(true);
                 }
@@ -1905,7 +1913,7 @@ impl App {
         if s.lsp != self.settings.lsp {
             self.lsp.restart(&s.lsp);
         }
-        let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
+        let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level;
         let linters_changed = s.linters != self.settings.linters;
         let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
         self.settings = s;
@@ -1914,6 +1922,7 @@ impl App {
             self.refresh_keymap_file(false);
         }
         if disabled_changed {
+            self.diag_rules = None;
             self.refilter_all();
         }
         if !self.settings.ai_completion || ai_changed {
@@ -1947,7 +1956,7 @@ impl App {
                 if s.lsp != self.settings.lsp {
                     self.lsp.restart(&s.lsp);
                 }
-                let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
+                let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level;
                 let linters_changed = s.linters != self.settings.linters;
                 let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
                 self.settings = s;
@@ -1955,6 +1964,7 @@ impl App {
                     self.refresh_keymap_file(false);
                 }
                 if disabled_changed {
+                    self.diag_rules = None;
                     self.refilter_all();
                 }
                 if !self.settings.ai_completion || ai_changed {
@@ -2003,6 +2013,7 @@ impl App {
         self.tree.expanded.insert(root.clone());
         self.tool_diags.clear();
         self.raw_diags.clear();
+        self.diag_rules = None;
         self.inspector = Default::default();
         self.magod = Default::default();
         self.find = FindBar::default();
@@ -3772,19 +3783,21 @@ impl App {
                 out.extend(list.iter().cloned());
             }
         }
-        // Pendant la frappe, les erreurs de la ligne du curseur attendent une pause : un mot en
-        // cours (`self::`) n'est pas une faute. Ailleurs, elles restent immédiates.
+        // Pendant la frappe, rien ne s'affiche sur la ligne du curseur avant une pause : un mot en
+        // cours (`self::`) n'est pas une faute, une ligne à moitié écrite n'a pas à clignoter.
+        // Ailleurs, tout reste immédiat.
         if t.edited_at.is_some_and(|at| at.elapsed() < TYPING_GRACE) {
             let here = t.doc.line_of(t.doc.primary().head);
-            out.retain(|d| d.severity != Severity::Error || !(d.line <= here && here <= d.end_line.max(d.line)));
+            out.retain(|d| !(d.line <= here && here <= d.end_line.max(d.line)));
         }
-        dedupe_db_row(&mut out);
+        let mut out = crate::diagfilter::shown(out, self.diag_level());
         out.sort_by_key(|d| (d.line, d.col));
         out
     }
 
     fn goto_problem(&mut self, forward: bool) {
-        let diags = self.active_diagnostics();
+        let level = self.diag_level();
+        let diags: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| level.counts(d)).collect();
         let Some(t) = self.editor() else { return };
         if diags.is_empty() {
             return;
@@ -5703,9 +5716,10 @@ impl App {
                 }
             }
         };
+        let rules = self.diag_rules();
         for source in sources {
             let list = self.raw_diags.get(path).and_then(|m| m.get(source)).cloned().unwrap_or_default();
-            let kept = crate::suppress::filter_with(&scopes, list, &self.settings.disabled_inspections);
+            let kept = rules.classify(crate::suppress::filter_with(&scopes, list, &self.settings.disabled_inspections));
             let entry = self.tool_diags.entry(path.to_path_buf()).or_default();
             if kept.is_empty() {
                 entry.remove(source);
@@ -5731,6 +5745,19 @@ impl App {
             self.tool_errors.remove(t);
             self.tool_ms.remove(t);
         }
+    }
+
+    /// Les règles d'affichage des diagnostics, refaites si besoin.
+    fn diag_rules(&mut self) -> Arc<crate::diagfilter::Rules> {
+        if self.diag_rules.is_none() {
+            self.diag_rules = Some(Arc::new(crate::diagfilter::Rules::new(&self.settings, Some(&self.root))));
+        }
+        self.diag_rules.clone().unwrap_or_default()
+    }
+
+    /// Le niveau d'affichage des diagnostics (réglage `diagnostics_level`, ou celui du projet).
+    fn diag_level(&self) -> crate::diagfilter::Level {
+        self.diag_rules.as_ref().map_or_else(|| crate::diagfilter::Level::parse(&self.settings.diagnostics_level), |r| r.level())
     }
 
     fn refilter_all(&mut self) {
@@ -6503,7 +6530,8 @@ impl App {
 
     fn problems_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         Self::side_head(ctx, ui, t("Problèmes"), &[]);
-        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
+        let level = self.diag_level();
+        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| level.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
         files.sort_by_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), (*p).clone()));
         if files.is_empty() {
             ui.add_space(10.0);
@@ -7324,7 +7352,7 @@ impl App {
         }
         let diags = self.active_diagnostics();
         let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
-        let warnings = diags.len() - errors;
+        let warnings = diags.iter().filter(|d| d.severity == Severity::Warning).count();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             // Les vues du panneau latéral, puis les bases : au début du pied de page, comme les
@@ -9917,6 +9945,7 @@ impl eframe::App for App {
                 git_changes: &git_changes,
                 separators: self.settings.method_separators && !simple,
                 diagnostics: &diags,
+                loud_weak: self.diag_level() == crate::diagfilter::Level::All,
                 smooth_scroll: self.settings.smooth_scroll,
                 wheel_lines: self.settings.wheel_lines,
                 current_member: self.settings.highlight_current_method && !simple,
@@ -10996,19 +11025,6 @@ fn palette_sample(ctx: &egui::Context, right_top: egui::Pos2, preview: bool) {
             pt.text(r.min + vec2(18.0, 14.0), egui::Align2::LEFT_TOP, title, widgets::semibold(12.0), theme::MUTED);
             pt.galley(r.min + vec2(18.0, 38.0), galley, theme::code_text());
         });
-}
-
-/// `db::row()` lu sans vérification : tenet le dit clairement (`unchecked-db-row`), les constats
-/// plus vagues de Mago sur la même ligne (valeur peut-être null ou false, clé peut-être absente)
-/// sont retirés.
-fn dedupe_db_row(list: &mut Vec<Diagnostic>) {
-    let lines: HashSet<usize> = list.iter().filter(|d| crate::suppress::code_of(d) == Some("unchecked-db-row")).map(|d| d.line).collect();
-    if lines.is_empty() {
-        return;
-    }
-    list.retain(|d| {
-        !(d.source == "Mago" && lines.contains(&d.line) && crate::suppress::code_of(d).is_some_and(|c| matches!(c, "possibly-null-array-access" | "possibly-false-array-access" | "possibly-undefined-string-array-index" | "possibly-undefined-int-array-index")))
-    });
 }
 
 /// Les looks des onglets (réglage `tab_style`).
