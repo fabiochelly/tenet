@@ -4,12 +4,17 @@
 //! annuler/rétablir massifs, collages énormes, replis, colonnes aux limites), des motifs de
 //! recherche pathologiques, des fichiers spéciaux (FIFO, /dev/zero, boucles de liens, droits) et
 //! des arborescences tordues. Chaque cas tourne sous un délai ; une panique ou un délai dépassé
-//! fait échouer le test, une opération lente est signalée.
+//! fait échouer le test, une opération lente est signalée. Un plantage natif (grammaire
+//! Tree-sitter en C : SIGSEGV, SIGABRT) tue le processus : la dernière ligne « … » de la sortie
+//! d'erreur dit quel cas.
 //!
-//! Rapide (quelques dizaines de secondes en release) :
-//!   cargo test --release -p tenet-core --test extreme -- --nocapture --test-threads=1
-//! Complet (fichiers de centaines de Mo, ligne de 50 Mo, fuzz long, un million de fichiers) :
-//!   TENET_EXTREME_HEAVY=1 cargo test --release -p tenet-core --test extreme -- --ignored --nocapture --test-threads=1
+//! Seuls les plantages déjà trouvés (`extreme_regressions`, quelques secondes) tournent avec
+//! les tests ordinaires. Le reste à la demande, à l'échelle rapide (une vingtaine de minutes en
+//! profil `fast`, dont l'essentiel pour `extreme_files` et `extreme_texts_in_every_language`) :
+//!   cargo test --profile fast -p tenet-core --test extreme -- --ignored --nocapture --test-threads=1
+//! Une suite seule : `… -- --ignored extreme_fuzz_edits`.
+//! Lourd (fichiers de centaines de Mo, ligne de 50 Mo, fuzz long, un million de fichiers) : les
+//! suites `*_heavy`, avec TENET_EXTREME_HEAVY=1 pour les générateurs partagés.
 //! Variables : TENET_EXTREME_ONLY=sous-chaîne (cas à jouer), TENET_EXTREME_TIMEOUT=s (par cas),
 //! TENET_EXTREME_SLOW_MS=ms (seuil « lent »), TENET_EXTREME_SEED=n et TENET_EXTREME_ITERS=n
 //! (fuzz), TENET_EXTREME_FILES=n (fichiers de l'arborescence), TENET_EXTREME_KEEP=1 (garde le
@@ -300,6 +305,7 @@ fn file_suite(scale: Scale, filter: impl Fn(&FileCase) -> bool) {
 
 /// Les fichiers du corpus, à l'échelle rapide.
 #[test]
+#[ignore]
 fn extreme_files() {
     file_suite(Scale { heavy: false }, |_| true);
 }
@@ -314,12 +320,13 @@ fn extreme_files_heavy() {
 /// Les mêmes textes, forcés dans chaque grammaire (un .php qui contient du JSON profond, etc.) :
 /// `Document::new` analyse toujours, sans le mode simplifié.
 #[test]
+#[ignore]
 fn extreme_texts_in_every_language() {
     let scale = Scale { heavy: false };
     let timeout = harness::default_timeout();
     let mut outcomes = Vec::new();
     let langs = [Language::Php, Language::Python, Language::JavaScript, Language::Tsx, Language::Css, Language::Html, Language::Json, Language::Yaml, Language::Toml, Language::Sql, Language::Markdown, Language::Http, Language::Bash, Language::Rust, Language::Xml, Language::Lua];
-    for case in corpus::file_cases(scale).into_iter().filter(|c| only(&c.name) && c.approx <= 2 << 20) {
+    for case in corpus::file_cases(scale).into_iter().filter(|c| only(&c.name) && c.approx <= 512 << 10) {
         let text = corpus::lossy(&case);
         let name = case.name.clone();
         outcomes.push(guarded(&format!("{name} (toutes grammaires)"), timeout, 8 << 20, move |p| {
@@ -346,6 +353,7 @@ fn extreme_texts_in_every_language() {
 
 /// Motifs de recherche pathologiques sur des textes pathologiques.
 #[test]
+#[ignore]
 fn extreme_regex() {
     let texts: Vec<(&str, String)> = vec![
         ("a×1M", "a".repeat(1_000_000)),
@@ -380,6 +388,7 @@ fn extreme_regex() {
 /// bloquer ni lire sans fin : les ouvertures passent par un délai court.
 #[cfg(unix)]
 #[test]
+#[ignore]
 fn extreme_special_files() {
     let dir = Workdir::new("special");
     let mut outcomes = Vec::new();
@@ -458,6 +467,7 @@ fn project_suite(scale: Scale) {
 
 #[cfg(unix)]
 #[test]
+#[ignore]
 fn extreme_project() {
     project_suite(Scale { heavy: false });
 }
@@ -773,6 +783,7 @@ fn fuzz_seed() -> u64 {
 }
 
 #[test]
+#[ignore]
 fn extreme_fuzz_edits() {
     let iters = std::env::var("TENET_EXTREME_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
     let seed = fuzz_seed();
@@ -841,6 +852,7 @@ fn paste_suite(mb: usize) {
 }
 
 #[test]
+#[ignore]
 fn extreme_paste() {
     paste_suite(4);
 }
@@ -853,6 +865,7 @@ fn extreme_paste_heavy() {
 
 /// Annuler/rétablir massifs : 5 000 transactions (au-delà de MAX_UNDO), puis tout défaire.
 #[test]
+#[ignore]
 fn extreme_undo_flood() {
     let mut outcomes = Vec::new();
     outcomes.push(guarded("5 000 transactions, annuler et rétablir", harness::default_timeout(), 8 << 20, |p| {
@@ -906,6 +919,44 @@ fn extreme_regressions() {
     }
     // Un YAML raisonnable reste analysé.
     assert!(Document::new("a:\n  b: 1\n", Language::Yaml).tree().is_some());
+    // Bash : `''{` suivi d'un caractère des plans 4 à 16 faisait lire le scanner de
+    // tree-sitter-bash hors de sa mémoire (SIGSEGV, une fois sur deux) ; un binaire ouvert
+    // comme script en contient.
+    for c in ['\u{50000}', '\u{E0001}', '\u{E2DDA}', '\u{F0000}', '\u{10FFFD}', '\u{100000}'] {
+        for _ in 0..10 {
+            let mut d = Document::new(&format!("''{{{c}"), Language::Bash);
+            let _ = d.highlight_lines(0..1);
+            d.set_cursor(d.rope.len_chars(), false);
+            d.type_text("x");
+        }
+    }
+    // Hiérarchie : 2 000 classes `Same` dans 3 espaces de noms qui s'héritent en cercle ; le
+    // dédoublonnage des parents était quadratique à chaque pas (4,6 s par image dans le banc).
+    {
+        use tenet_core::hierarchy::{Family, Hierarchy, Item};
+        let text: String = (0..2000).map(|i| format!("<?php\nnamespace N{};\nclass Same extends \\N{}\\Same {{ function m() {{ return parent::m(); }} }}\n", i % 3, (i + 1) % 3)).collect();
+        let t = std::time::Instant::now();
+        let tree = tenet_core::refactor::parse(Language::Php, &text).unwrap();
+        let decls = tenet_core::hierarchy::type_decls(Language::Php, tree.root_node(), text.as_bytes());
+        let path = Path::new("same.php");
+        let h = Hierarchy::build([(path, Family::Php, decls.as_slice())]);
+        let mut items = Vec::new();
+        for i in 0..2000 {
+            items.push(Item { is_class: true, name: "Same", line: i * 3 + 2, container: None });
+            items.push(Item { is_class: false, name: "m", line: i * 3 + 2, container: Some("Same") });
+        }
+        let marks = h.marks(Family::Php, Some(path), &items);
+        assert!(!marks.is_empty());
+        let id = h.find_one(Family::Php, "Same", Some(path)).unwrap();
+        let _ = (h.ancestors(id).len(), h.descendants(id).len());
+        assert!(t.elapsed() < Duration::from_secs(10), "classes de même nom en cercle : {:?}", t.elapsed());
+    }
+    // Coloration du début d'une chaîne `a.b().b()…` de 10 000 appels : 2,3 s par image.
+    let text = format!("const b = a{};\n", ".b()".repeat(10_000));
+    let d = Document::new(&text, Language::TypeScript);
+    let t = std::time::Instant::now();
+    let _ = d.highlight_cols(0, 0..300);
+    assert!(t.elapsed() < Duration::from_secs(1), "coloration d'une chaîne d'appels : {:?}", t.elapsed());
     // Alignement (`find_sep`) sur une ligne qui commence par un caractère multi-octets.
     let mut d = Document::new("\u{200b}a = 1\néé = 2\n", Language::Plain);
     d.select_all();

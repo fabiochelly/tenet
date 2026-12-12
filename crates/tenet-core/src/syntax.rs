@@ -464,6 +464,9 @@ impl<'a> TextProvider<&'a [u8]> for RopeText<'a> {
     }
 }
 
+/// Temps au plus d'une requête de coloration d'une zone affichée (voir `paint`).
+const PAINT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Les requêtes SQL des chaînes de l'arbre (voir `Syntax::sql_strings`).
 pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> Vec<SqlString> {
     let mut cursor = QueryCursor::new();
@@ -560,19 +563,41 @@ fn parse_lang(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tre
     if lang == Language::Yaml && yaml_too_deep(rope) {
         return None;
     }
-    parse(parser, rope, old)
-}
-
-fn parse(parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
+    let bash = lang == Language::Bash;
     let len = rope.len_bytes();
     let mut read = |byte: usize, _: Point| -> std::borrow::Cow<'_, [u8]> {
         if byte >= len {
             return std::borrow::Cow::Borrowed(&[]);
         }
         let (chunk, start, _, _) = rope.chunk_at_byte(byte);
-        patch_reserved_keys(&chunk.as_bytes()[byte - start..])
+        let bytes = &chunk.as_bytes()[byte - start..];
+        if bash { patch_high_planes(bytes) } else { patch_reserved_keys(bytes) }
     };
     parser.parse_with_options(&mut read, old, None)
+}
+
+/// Contourne un défaut du scanner de tree-sitter-bash 0.25 : un caractère des plans 4 à 16
+/// (U+40000 et au-delà, inutilisés ou privés : octet de tête F1 à F4) après `''{` le fait lire
+/// hors de sa mémoire (SIGSEGV, le processus entier tombe ; un binaire ouvert comme script en
+/// contient). Le parseur reçoit à la place « 𝕏 » (U+1D54F, une lettre, quatre octets aussi :
+/// positions et nœuds inchangés) ; le texte affiché reste le vrai.
+fn patch_high_planes(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const X: [u8; 4] = [0xF0, 0x9D, 0x95, 0x8F];
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while let Some(k) = b[i..].iter().position(|&c| (0xF1..=0xF4).contains(&c)) {
+        let at = i + k;
+        let end = (at + 4).min(b.len());
+        // Un caractère coupé en fin de morceau reste tel quel (le suivant commence ailleurs).
+        if end - at == 4 {
+            out.get_or_insert_with(|| b.to_vec())[at..end].copy_from_slice(&X);
+        }
+        i = end;
+    }
+    match out {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => std::borrow::Cow::Borrowed(b),
+    }
 }
 
 /// Les mots réservés que la grammaire PHP refuse comme clé nue interpolée (« "$a[class]" »,
@@ -799,7 +824,14 @@ impl Syntax {
         let mut cursor = QueryCursor::new();
         cursor.set_byte_range(start_byte..end_byte);
         let mut strings: Vec<Node> = Vec::new();
-        let mut captures = cursor.captures(&self.config.highlights, from, RopeText(rope));
+        // Une imbrication à gauche sur des milliers de niveaux (`a.b().b()…`, minifié) : chaque
+        // nœud traversé coûte la profondeur (2,3 s pour 300 colonnes à 10 000 niveaux, à chaque
+        // image). Passé PAINT_BUDGET, la requête s'arrête : la zone reste en partie sans
+        // couleurs plutôt que de figer l'éditeur.
+        let deadline = std::time::Instant::now() + PAINT_BUDGET;
+        let mut progress = |_: &tree_sitter::QueryCursorState| if std::time::Instant::now() > deadline { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) };
+        let options = tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress);
+        let mut captures = cursor.captures_with_options(&self.config.highlights, from, RopeText(rope), options);
         while let Some((m, index)) = captures.next() {
             let cap = m.captures()[*index];
             let Some(hl) = self.config.capture_map[cap.index as usize] else {
