@@ -44,6 +44,7 @@ mod inspectlevel;
 mod gitadv;
 mod gotoany;
 mod multi;
+mod split;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
@@ -706,6 +707,16 @@ impl Tab {
     }
 }
 
+/// Ce que la zone d'édition demande, traité après le dessin (voir `editor_area`).
+#[derive(Default)]
+struct AreaOut {
+    git_popup: Option<Overlay>,
+    usages_wanted: Option<usize>,
+    inherit_wanted: Option<(usize, bool, egui::Pos2)>,
+    diag_click: Option<(usize, egui::Pos2)>,
+    git_pending: Option<usize>,
+}
+
 /// Une ligne de sélecteur.
 #[derive(Default)]
 struct PickRow {
@@ -1080,6 +1091,11 @@ pub struct App {
     bp_seen: (Option<PathBuf>, u64),
     tabs: Vec<Tab>,
     active: usize,
+    /// Éditeurs côte à côte : les groupes d'onglets (None : un seul groupe, la barre unique).
+    split: Option<split::Split>,
+    /// Un onglet glissé (groupe d'origine, 0 sans division ; onglet) : lâché au bord d'un
+    /// groupe, il divise la zone.
+    tab_drag: Option<split::TabDrag>,
     closed: Vec<PathBuf>,
     overlay: Overlay,
     find: FindBar,
@@ -1320,6 +1336,8 @@ impl App {
             breakpoints: Vec::new(),
             bp_seen: (None, u64::MAX),
             tabs: Vec::new(),
+            split: None,
+            tab_drag: None,
             active: 0,
             closed: Vec::new(),
             overlay: Overlay::None,
@@ -1507,7 +1525,7 @@ impl App {
             Some(i) => i,
             None => {
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Hex(Box::new(crate::hexview::HexTab::open(path))));
+                self.insert_tab(at, Tab::Hex(Box::new(crate::hexview::HexTab::open(path))));
                 at
             }
         };
@@ -1545,17 +1563,17 @@ impl App {
             Some(i) => i,
             None if hex => {
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Hex(Box::new(crate::hexview::HexTab::open(path.clone()))));
+                self.insert_tab(at, Tab::Hex(Box::new(crate::hexview::HexTab::open(path.clone()))));
                 at
             }
             None if let Some(kind) = media => {
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Media(Box::new(crate::mediaview::MediaTab::open(path.clone(), kind, ctx))));
+                self.insert_tab(at, Tab::Media(Box::new(crate::mediaview::MediaTab::open(path.clone(), kind, ctx))));
                 at
             }
             None if let Some(text) = route => {
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Sheet(Box::new(crate::sheet::Sheet::open(path.clone(), text, ctx))));
+                self.insert_tab(at, Tab::Sheet(Box::new(crate::sheet::Sheet::open(path.clone(), text, ctx))));
                 at
             }
             // Un document qu'un multibuffer a ouvert en arrière-plan : repris tel quel (avec ses
@@ -1573,7 +1591,7 @@ impl App {
                     tab.view.index = self.indexer.current();
                     tab.view.symbols = tab.view.index.as_ref().map(|i| i.names.clone()).unwrap_or_default();
                     tab.linted = !self.quiet_open;
-                    self.tabs.insert(at, Tab::Editor(Box::new(tab)));
+                    self.insert_tab(at, Tab::Editor(Box::new(tab)));
                     if !self.quiet_open {
                         self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
                 self.magod.text(&path, &text);
@@ -1822,6 +1840,10 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        // Éditeurs côte à côte : un fichier montré par un autre groupe y reste ouvert.
+        if self.close_view_only(index) {
+            return;
+        }
         // Un onglet de données modifié s'enregistre d'abord (en fond) ; il se ferme ensuite.
         if let Tab::Sheet(s) = &mut self.tabs[index] {
             if !s.close(ctx) {
@@ -1861,9 +1883,13 @@ impl App {
                 self.closed.push(p.clone());
             }
         }
-        self.tabs.remove(index);
+        self.remove_tab(index);
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
+        }
+        // Le voisin dans le même groupe, pas dans la liste de tous les onglets.
+        if let Some(sp) = &self.split {
+            self.active = sp.panes[sp.focus].active;
         }
         if let Some(t) = self.editor() {
             t.view.focus();
@@ -1944,7 +1970,7 @@ impl App {
         let mut i = 0;
         while i < self.tabs.len() {
             if matches!(&self.tabs[i], Tab::Editor(e) if e.doc.path.as_deref().is_some_and(gone)) {
-                self.tabs.remove(i);
+                self.remove_tab(i);
                 if self.active > i || self.active >= self.tabs.len() {
                     self.active = self.active.saturating_sub(1);
                 }
@@ -2094,7 +2120,7 @@ impl App {
         self.nav_back.clear();
         self.nav_fwd.clear();
         self.nav_last = None;
-        self.tabs.clear();
+        self.clear_tabs();
         self.active = 0;
         self.closed.clear();
         self.tree = Tree::default();
@@ -2126,7 +2152,7 @@ impl App {
     /// Ouvre un onglet de résultats pour cette recherche (et ce remplacement).
     fn start_search(&mut self, ctx: &egui::Context, q: crate::search::Query, replace: Option<String>, scope: Option<PathBuf>, title: Option<String>) {
         let job = search::grep_query(ctx, &self.root, &q, replace.as_deref(), scope.as_deref(), &self.settings, &self.excluded);
-        self.tabs.push(Tab::Search(Box::new(SearchTab { query: q.text.clone(), job, selected: 0, replace, replaced: None, q, title, auto_apply: false, view: Default::default() })));
+        self.push_tab(Tab::Search(Box::new(SearchTab { query: q.text.clone(), job, selected: 0, replace, replaced: None, q, title, auto_apply: false, view: Default::default() })));
         self.active = self.tabs.len() - 1;
     }
 
@@ -2213,7 +2239,7 @@ impl App {
             self.message = Some((t("Aucune version enregistrée de ce fichier : chaque enregistrement en garde une").into(), false));
         }
         let at = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(at, Tab::History(Box::new(tab)));
+        self.insert_tab(at, Tab::History(Box::new(tab)));
         self.active = at;
     }
 
@@ -2374,6 +2400,7 @@ impl App {
                 Some(i) => i.has_php(),
                 None => self.state.sessions.get(&self.root).is_some_and(|s| s.php),
             },
+            split: self.split_session(),
         }
     }
 
@@ -2542,6 +2569,9 @@ impl App {
             })
         {
             self.active = i;
+        }
+        if let Some(s) = &sess.split {
+            self.restore_split(s);
         }
         self.nav_last = None;
     }
@@ -3113,7 +3143,7 @@ impl App {
             }
             Cmd::NewFile => {
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Editor(Box::new(EditorTab::new(Document::new("", Language::Plain)))));
+                self.insert_tab(at, Tab::Editor(Box::new(EditorTab::new(Document::new("", Language::Plain)))));
                 self.active = at;
             }
             Cmd::OpenFile => self.start_dialog(ctx, DialogKind::OpenFile),
@@ -3346,7 +3376,7 @@ impl App {
                 } else {
                     let tab = crate::logview::LogTab::new(ctx, &top, file);
                     let at = (self.active + 1).min(self.tabs.len());
-                    self.tabs.insert(at, Tab::Log(Box::new(tab)));
+                    self.insert_tab(at, Tab::Log(Box::new(tab)));
                     self.active = at;
                 }
             }
@@ -3358,7 +3388,7 @@ impl App {
                     Some(i) => i,
                     None => {
                         let at = (self.active + 1).min(self.tabs.len());
-                        self.tabs.insert(at, Tab::Docker(Box::default()));
+                        self.insert_tab(at, Tab::Docker(Box::default()));
                         at
                     }
                 };
@@ -3488,6 +3518,12 @@ impl App {
             }
             Cmd::NextProblem => self.goto_problem(true),
             Cmd::PrevProblem => self.goto_problem(false),
+            Cmd::NextTab | Cmd::PrevTab if self.cycle_tab(cmd == Cmd::NextTab) => {}
+            Cmd::SplitRight => self.split_active(true),
+            Cmd::SplitDown => self.split_active(false),
+            Cmd::MoveTabToOtherGroup => self.move_to_other_group(),
+            Cmd::CloseGroup => self.close_group(),
+            Cmd::NextGroup => self.focus_next_group(),
             Cmd::NextTab | Cmd::PrevTab if !self.tabs.is_empty() => {
                 let n = self.tabs.len();
                 self.active = if cmd == Cmd::NextTab { (self.active + 1) % n } else { (self.active + n - 1) % n };
@@ -4678,7 +4714,7 @@ impl App {
                 } else {
                     let tab = crate::logview::LogTab::new(ctx, &top, Some(rel));
                     let at = (self.active + 1).min(self.tabs.len());
-                    self.tabs.insert(at, Tab::Log(Box::new(tab)));
+                    self.insert_tab(at, Tab::Log(Box::new(tab)));
                     self.active = at;
                 }
             }
@@ -5404,7 +5440,7 @@ impl App {
         match action {
             Some(Action::Scratch(text, lang)) => {
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Editor(Box::new(EditorTab::new(Document::new(&text, lang)))));
+                self.insert_tab(at, Tab::Editor(Box::new(EditorTab::new(Document::new(&text, lang)))));
                 self.active = at;
             }
             Some(Action::Open(p)) => self.open(ctx, &p, None),
@@ -5819,7 +5855,7 @@ impl App {
                         && let Tab::Editor(e) = &self.tabs[i]
                         && !e.doc.is_dirty()
                     {
-                        self.tabs.remove(i);
+                        self.remove_tab(i);
                         if self.active >= self.tabs.len() {
                             self.active = self.tabs.len().saturating_sub(1);
                         }
@@ -5830,7 +5866,7 @@ impl App {
                     let lang = Language::from_path(&path);
                     let tab = DiffTab::new(title, path, left_label, &left, right_label, &right, lang);
                     let at = (self.active + 1).min(self.tabs.len());
-                    self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                    self.insert_tab(at, Tab::Diff(Box::new(tab)));
                     self.active = at;
                 }
                 crate::remoteview::Action::Message(m, err) => self.message = Some((m, err)),
@@ -5873,7 +5909,7 @@ impl App {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             let tab = DiffTab::new(format!("{name} ↔ {deploy}"), path.clone(), format!("{deploy} : {remote}"), &remote_text, t("version locale").to_string(), &current, Language::from_path(&path));
                             let at = (self.active + 1).min(self.tabs.len());
-                            self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                            self.insert_tab(at, Tab::Diff(Box::new(tab)));
                             self.active = at;
                             self.message = None;
                         }
@@ -6883,7 +6919,7 @@ impl App {
             }
             None => {
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                self.insert_tab(at, Tab::Diff(Box::new(tab)));
                 self.active = at;
             }
         }
@@ -6984,7 +7020,7 @@ impl App {
             return;
         }
         let at = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(at, Tab::Merge(Box::new(tab)));
+        self.insert_tab(at, Tab::Merge(Box::new(tab)));
         self.active = at;
     }
 
@@ -7019,7 +7055,7 @@ impl App {
         let mut tab = DiffTab::new(format!("{} ↔ {}", name(left), name(&right)), right.clone(), rel(left), &lt, rel(&right), &rt, Language::from_path(&right));
         tab.left_path = Some(left.to_path_buf());
         let at = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+        self.insert_tab(at, Tab::Diff(Box::new(tab)));
         self.active = at;
     }
 
@@ -7027,7 +7063,7 @@ impl App {
     fn compare_folders(&mut self, ctx: &egui::Context, left: Option<PathBuf>) {
         let tab = crate::folderview::FolderTab::new(ctx, left, None);
         let at = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(at, Tab::Folder(Box::new(tab)));
+        self.insert_tab(at, Tab::Folder(Box::new(tab)));
         self.active = at;
     }
 
@@ -7313,9 +7349,481 @@ impl App {
 
     // ------------------------------------------------------------------ onglets
 
+    /// La zone d'un éditeur (ou d'un autre onglet) : barres, puis l'onglet actif (`self.active`).
+    /// Avec des éditeurs côte à côte, appelée pour chaque groupe ; `focused` : le groupe actif,
+    /// le seul qui a la recherche, l'aide aux paramètres et l'IA.
+    fn editor_area(&mut self, ctx: &egui::Context, ui: &mut Ui, metrics: &Metrics, focused: bool, area: &mut AreaOut, prof: &mut Option<crate::prof::Frame>) {
+        let diags = self.active_diagnostics();
+        let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
+        let (git_popup, usages_wanted, inherit_wanted, diag_click, git_pending) = (&mut area.git_popup, &mut area.usages_wanted, &mut area.inherit_wanted, &mut area.diag_click, &mut area.git_pending);
+        if is_editor && focused && self.find.open {
+            self.find_bar(ui);
+        }
+        if is_editor {
+            self.breadcrumbs(ui);
+        }
+        if is_editor && focused {
+            self.docker_bar(&ctx, ui);
+            self.settings_bar(&ctx, ui);
+            self.keymap_bar(&ctx, ui);
+            if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+                && t.doc.language == Language::Http
+            {
+                let action = self.http.bar(ui, &t.doc, &self.root);
+                self.http_action(&ctx, action);
+            }
+        }
+        crate::prof::mark(prof, "fil d'Ariane+barres");
+        let matches = if focused && self.find.open { self.find.cache.as_ref().map(|c| c.2.clone()) } else { None };
+        // Noms des paramètres pour les indications : mêmes sources que l'aide aux paramètres,
+        // et rien quand plusieurs signatures possibles ne s'accordent pas.
+        let names_ctx = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs_relaxed(t, &ctx), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
+            _ => None,
+        };
+        crate::prof::mark(prof, "signatures");
+        let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
+        let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
+        // Barre de défilement : la valeur survolée au-dessus de settings.json (aperçu), sinon
+        // TENET_SCROLLBAR_STYLE / TENET_SCROLLBAR_RADIUS (captures), sinon les réglages.
+        let scrollbar_style = self.scrollbar_style_preview.clone().or_else(|| std::env::var("TENET_SCROLLBAR_STYLE").ok()).unwrap_or_else(|| self.settings.scrollbar_style.clone());
+        let scrollbar_radius = crate::editor::scrollbar_radius(std::env::var("TENET_SCROLLBAR_RADIUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.settings.scrollbar_radius));
+        let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
+        crate::prof::mark(prof, "contexte des indications");
+        self.update_usage_counts(&ctx);
+        crate::prof::mark(prof, "compteurs d'usages");
+        let chips = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => t.nav.chips.2.clone(),
+            _ => Default::default(),
+        };
+        let usage_of = |line: usize, name: &str| chips.get(&line).copied().unwrap_or_else(|| usage_index.as_ref().map_or(0, |i| i.ref_count(name)));
+        let names_of = |call: &tenet_core::signature::CallArgs| -> Option<Vec<String>> {
+            let (sigs, lang, path, index) = names_ctx.as_ref()?;
+            let entries = crate::docpop::resolve(*lang, &call.name, &call.receiver, sigs, path, index.as_deref());
+            let mut it = entries.iter().filter(|e| e.sig.kind != tenet_core::signature::SigKind::Property);
+            let first = it.next()?;
+            let names: Vec<String> = first.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$').to_string()).collect();
+            let same = |e: &crate::docpop::Entry| e.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$')).eq(names.iter().map(String::as_str));
+            (!names.is_empty() && it.all(same)).then_some(names)
+        };
+        crate::prof::mark(prof, "contexte des indications");
+        let mut debug_marks: (bool, Vec<(usize, crate::editor::BreakMark)>, Option<usize>, Vec<(usize, String)>) = (false, Vec::new(), None, Vec::new());
+        if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+            && let Some(path) = t.doc.path.clone()
+            && crate::debug::debuggable(&path)
+            && t.doc.simplified.is_none()
+        {
+            let v = t.doc.version();
+            if self.bp_seen.0.as_ref() != Some(&path) || self.bp_seen.1 != v {
+                let n = t.doc.len_lines();
+                if crate::debug::relocate(&mut self.breakpoints, &path, n, |l| t.doc.line_text(l).into_owned()) {
+                    let list: Vec<crate::debug::Breakpoint> = self.breakpoints.iter().filter(|b| b.path == path).cloned().collect();
+                    self.debugger.send(crate::debug::session::Order::Breakpoints(path.clone(), list));
+                }
+                self.bp_seen = (Some(path.clone()), v);
+            }
+            use crate::editor::BreakMark;
+            let marks = self
+                .breakpoints
+                .iter()
+                .filter(|b| b.path == path)
+                .map(|b| {
+                    let m = if b.disabled {
+                        BreakMark::Disabled
+                    } else if self.debugger.rejected(&path, b.line).is_some() {
+                        BreakMark::Rejected
+                    } else if !b.condition.trim().is_empty() || !b.log.trim().is_empty() {
+                        BreakMark::Conditional
+                    } else {
+                        BreakMark::Normal
+                    };
+                    (b.line, m)
+                })
+                .collect();
+            let exec = self.debugger.exec_line(&path);
+            let inline = if exec.is_some() { self.debugger.inline_values(&path, |l| (l < t.doc.len_lines()).then(|| t.doc.line_text(l).into_owned())) } else { Vec::new() };
+            debug_marks = (true, marks, exec, inline);
+        }
+        let (bookmark_lines, blame_lines) = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => {
+                let marks = Self::bookmark_lines(&mut self.bookmarks, &mut self.numbered, t);
+                let mut blame = None;
+                t.doc.surround = self.settings.surround_selection;
+                if t.git_base.is_none()
+                    && let Some(p) = &t.doc.path
+                {
+                    t.git_base = Some(git_base(&ctx, p));
+                }
+                let base = t.git_base.as_ref().and_then(|b| b.lock().unwrap().clone()).flatten();
+                // Un calcul fini sur l'autre fil : adopté.
+                let arrived = t.git_job.as_ref().and_then(|(v, slot)| slot.lock().unwrap().take().map(|c| (*v, c)));
+                if let Some((v, changes)) = arrived {
+                    t.git_changes = (v, changes, Some(Instant::now()));
+                    t.git_job = None;
+                }
+                match base {
+                    Some(_) if t.git_job.is_some() => ctx.request_repaint_after(Duration::from_millis(30)),
+                    Some(base) if t.git_changes.0 != t.doc.version() => {
+                        // Recalcul à chaque modification, sur un autre fil dès quelques
+                        // centaines de lignes (3 000 lignes : 1,5 ms par touche sur le fil de
+                        // l'interface), comme Zed calcule ses différences en tâche de fond ; un
+                        // seul calcul à la fois, la frappe suivante prend le résultat suivant.
+                        // Espacé sur les gros fichiers (80 000 lignes dont un tiers changé :
+                        // des secondes).
+                        let lines = t.doc.len_lines();
+                        let (small, big) = (lines <= 400, lines > 4000);
+                        if small {
+                            // Les lignes empruntées au texte (une copie seulement pour celles à cheval
+                            // sur deux morceaux de la corde).
+                            let changes = crate::prof::time("gouttière git : différences", || git_line_changes(&base, &t.doc.rope));
+                            t.git_changes = (t.doc.version(), changes, Some(Instant::now()));
+                        } else if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                            let slot: Arc<Mutex<Option<Vec<tenet_core::diff::LineChange>>>> = Default::default();
+                            let (out, rope, ctx) = (slot.clone(), t.doc.rope.clone(), ctx.clone());
+                            std::thread::spawn(move || {
+                                let changes = git_line_changes(&base, &rope);
+                                *out.lock().unwrap() = Some(changes);
+                                ctx.request_repaint();
+                            });
+                            t.git_job = Some((t.doc.version(), slot));
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(260));
+                        }
+                    }
+                    Some(_) => {}
+                    None => t.git_changes.1.clear(),
+                }
+                let mut done = false;
+                if let Some(slot) = &t.blame {
+                    match slot.lock().unwrap().as_ref() {
+                        Some(Ok(lines)) => {
+                            t.blame_shown.0 = Some(lines.clone());
+                            done = true;
+                        }
+                        Some(Err(e)) => self.message = Some((tr!("git blame : {}", e), true)),
+                        None => {}
+                    }
+                    blame = t.blame_shown.0.clone();
+                }
+                // Le texte a changé depuis : nouvelle annotation, sur le texte en cours.
+                if done && t.blame_shown.1 != t.doc.version() {
+                    let wait = Duration::from_millis(400).saturating_sub(t.blame_shown.2.elapsed());
+                    if wait.is_zero() {
+                        if let Some(p) = t.doc.path.clone() {
+                            let contents = t.doc.is_dirty().then(|| t.doc.rope.to_string());
+                            t.blame = Some(crate::history::blame(&ctx, &self.root, &p, contents));
+                            t.blame_shown.1 = t.doc.version();
+                            t.blame_shown.2 = Instant::now();
+                        }
+                    } else {
+                        ctx.request_repaint_after(wait);
+                    }
+                }
+                if matches!(t.blame.as_ref().map(|s| s.lock().unwrap().as_ref().map(|r| r.is_err())), Some(Some(true))) {
+                    t.blame = None;
+                }
+                (marks, blame)
+            }
+            _ => ((Vec::new(), Vec::new()), None),
+        };
+        crate::prof::mark(prof, "gouttière git+blame");
+        let git_changes: Vec<tenet_core::diff::LineChange> = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => t.git_changes.1.clone(),
+            _ => Vec::new(),
+        };
+        let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open;
+        self.update_inherit();
+        if focused {
+            self.track_edits();
+        }
+        crate::prof::mark(prof, "héritage+suivi");
+        let inherit_marks = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => t.nav.inherit.2.clone(),
+            _ => Default::default(),
+        };
+        let mut http_lines = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
+            _ => Vec::new(),
+        };
+        // package.json, composer.json, Makefile : un ▶ devant chaque script.
+        if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+            && let Some(path) = t.doc.path.as_ref().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "package.json" | "composer.json" | "Makefile" | "makefile" | "GNUmakefile")))
+            && t.doc.simplified.is_none()
+        {
+            let version = t.doc.version();
+            if self.script_marks.0 != version || self.script_marks.1.as_ref() != Some(path) {
+                let text = t.doc.rope.to_string();
+                self.script_marks = (version, Some(path.clone()), crate::scripts::scripts_in(path, &text, &self.root));
+            }
+            http_lines.extend(self.script_marks.2.iter().map(|s| s.line));
+            http_lines.dedup();
+        }
+        // Tests : ▶ / ✓ / ✗ des classes et méthodes de test (texte relu au plus toutes les 300 ms).
+        let (test_marks, test_states) = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) if t.doc.path.as_deref().is_some_and(crate::testrun::candidate) => {
+                let path = t.doc.path.clone().unwrap_or_default();
+                let marks = self.tests.marks(&ctx, &path, t.doc.version(), || t.doc.rope.to_string());
+                let states = self.tests.states(&path, &marks);
+                (marks, states)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        // keymap.json : ↺ devant les lignes changées.
+        let revert_lines = self.keymap_marks();
+        crate::prof::mark(prof, "marques de tests+scripts");
+        let mut script_click: Option<crate::scripts::Script> = None;
+        let mut multi_actions: Vec<crate::multibuffer::Action> = Vec::new();
+        let mut bp_click: Option<(PathBuf, usize, Option<egui::Pos2>)> = None;
+        // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
+        // les aides qui lisent la structure ou tout le texte.
+        let simple = matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if t.doc.simplified.is_some());
+        let opts = ViewOptions {
+            tests: &test_states,
+            revert_lines: &revert_lines,
+            blocked,
+            git_changes: &git_changes,
+            separators: self.settings.method_separators && !simple,
+            diagnostics: &diags,
+            loud_weak: self.diag_level() == crate::diagfilter::Level::All,
+            smooth_scroll: self.settings.smooth_scroll,
+            wheel_lines: self.settings.wheel_lines,
+            current_member: self.settings.highlight_current_method && !simple,
+            hover_docs: self.settings.hover_docs && !simple && focused,
+            member_bg: theme::member_bg(&self.settings.method_background),
+            member_bar: match self.settings.method_border.as_str() {
+                "none" => crate::editor::MemberBar::None,
+                "dotted" => crate::editor::MemberBar::Dotted,
+                _ => crate::editor::MemberBar::Thin,
+            },
+            trackpad_speed: self.settings.trackpad_speed.clamp(0.2, 10.0),
+            trackpad_inertia: self.settings.trackpad_inertia,
+            usages: self.settings.highlight_usages && !simple,
+            usage_style: &usage_style,
+            scrollbar_style: &scrollbar_style,
+            scrollbar_radius,
+            selection_style: &selection_style,
+            semantic_marks: self.settings.semantic_marks && !simple,
+            sql_marker: self.settings.sql_marker && !simple,
+            sql_db: self.sql_db.as_ref().map(|d| (d.database.as_str(), d.state())),
+            bookmarks: &bookmark_lines.0,
+            numbered: &bookmark_lines.1,
+            run_lines: &http_lines,
+            blame: blame_lines.as_deref().map(|v| v.as_slice()),
+            param_names: (names_ctx.is_some() && !simple).then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
+            usage_count: (usage_index.is_some() && !simple).then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
+            inherit: &inherit_marks,
+            debuggable: debug_marks.0,
+            breakpoints: &debug_marks.1,
+            exec_line: debug_marks.2,
+            inline_values: &debug_marks.3,
+            debugging: self.debugger.active(),
+            debug_hover: debug_marks.0 && self.settings.debug_hover_values && self.debugger.paused(),
+            debug_card: self.debugger.hover.as_ref().map_or(Rect::NOTHING, |h| h.rect),
+            sticky_lines: if self.settings.sticky_scroll && !simple { self.settings.sticky_scroll_max_lines.min(20) } else { 0 },
+            minimap: self.settings.minimap.then(|| (self.settings.minimap_width as f32, crate::editor::minimap::Render::parse(&self.settings.minimap_render))),
+        };
+        // L'éditeur hexa a le clavier sauf terminal, bases de données ou fenêtre ouverte.
+        let code_size = theme::code_size(self.settings.code_font_size);
+        let hex_keys = !self.term_focused && !self.db_mode && matches!(self.overlay, Overlay::None);
+        match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => {
+                if !t.linted
+                    && t.doc.simplified.is_none()
+                    && let Some(p) = t.doc.path.clone()
+                {
+                    t.linted = true;
+                    let text = t.doc.rope.to_string();
+                    self.linter.request(&ctx, &self.root, &p, t.doc.language, &text, Trigger::Save, &self.settings);
+                    self.magod.text(&p, &text);
+                }
+                let index = self.indexer.current();
+                if focused {
+                    Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
+                }
+                crate::prof::mark(prof, "aide aux paramètres");
+                // Pas dans settings.json : les propositions gênent la saisie des clés.
+                let in_settings = t.doc.path.is_some() && t.doc.path.as_deref() == crate::settings::path().as_deref();
+                if in_settings {
+                    t.view.ghost = None;
+                }
+                if focused && self.settings.ai_completion && !in_settings && !simple {
+                    let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings));
+                    let rel = Self::rel_path(&self.root, t);
+                    Self::update_ai(&ctx, ai, t, &self.settings, rel);
+                    if let Some(p) = ai.take_problem() {
+                        self.message = Some((p, true));
+                    }
+                }
+                t.view.find_matches = matches.unwrap_or_default();
+                crate::prof::mark(prof, "avant l'éditeur");
+                crate::mdview::show(ui, &mut t.view, &mut t.doc, &metrics, &opts);
+                crate::prof::mark(prof, "éditeur");
+                // Débogueur : la valeur au survol, sous le mot et en tête de la documentation ;
+                // elle s'en va quand la souris quitte le mot et la carte.
+                if let Some(h) = &self.debugger.hover {
+                    let over_card = ctx.pointer_hover_pos().is_some_and(|p| h.rect.expand(6.0).contains(p));
+                    let on_word = t.view.hovered().is_some_and(|p| h.range.contains(&p) || p == h.range.end);
+                    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    if t.doc.path.as_ref() != Some(&h.path) || escape || !(over_card || on_word) {
+                        self.debugger.hover = None;
+                    }
+                }
+                t.view.debug_anchor = self.debugger.hover.as_ref().map(|h| h.range.start);
+                if self.debugger.hover.is_some()
+                    && let Some((at, top)) = t.view.debug_card_at
+                {
+                    self.debugger.hover_ui(&ctx, at, top, ui.clip_rect());
+                }
+                if let Some(pos) = t.view.usages_click.take() {
+                    *usages_wanted = Some(pos);
+                }
+                if let Some(click) = t.view.inherit_click.take() {
+                    *inherit_wanted = Some(click);
+                }
+                // Fichier .http : ▶ de la gouttière ou Ctrl-Entrée.
+                if let Some((line, at)) = t.view.diag_click.take() {
+                    *diag_click = Some((line, at));
+                }
+                if let Some((line, at)) = t.view.test_click.take()
+                    && let (Some(path), Some(mark)) = (t.doc.path.clone(), test_marks.iter().find(|m| m.line == line))
+                {
+                    self.tests.open_menu(&ctx, path, mark.clone(), at);
+                }
+                if let Some(line) = t.view.breakpoint_click.take()
+                    && let Some(path) = t.doc.path.clone()
+                {
+                    bp_click = Some((path, line, None));
+                }
+                if let Some((line, at)) = t.view.breakpoint_menu.take()
+                    && let Some(path) = t.doc.path.clone()
+                {
+                    bp_click = Some((path, line, Some(at)));
+                }
+                if let Some(line) = t.view.revert_click.take()
+                    && let Some(&(_, id)) = self.keymap_marks.1.iter().find(|m| m.0 == line)
+                    && let Some(new) = crate::keymap::reverted_line(&t.doc.line_text(line), id)
+                {
+                    let start = t.doc.line_start(line);
+                    let n = t.doc.line_text(line).trim_end_matches(['\n', '\r']).chars().count();
+                    t.doc.seal_history();
+                    t.doc.apply(vec![(start..start + n, new)], Kind::Other);
+                    t.doc.seal_history();
+                }
+                if let Some(line) = t.view.http_run.take() {
+                    if t.doc.language == Language::Http {
+                        if let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root) {
+                            self.message = Some((e, true));
+                        }
+                    } else if let Some(s) = self.script_marks.2.iter().find(|s| s.line == line && t.doc.path.as_ref() == Some(&s.file)) {
+                        script_click = Some(s.clone());
+                    }
+                }
+                // Diagnostic : TENET_TEST_HUNK=n ouvre le bloc git n une fois.
+                if let Some(n) = std::env::var("TENET_TEST_HUNK").ok().and_then(|v| v.parse::<usize>().ok())
+                    && !t.git_changes.1.is_empty()
+                    && t.view.git_click.is_none()
+                    && !TEST_HUNK_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    t.view.git_click = Some((n, pos2(380.0, 205.0)));
+                }
+                let click = t.view.git_click.take().or_else(|| {
+                    git_pending.take().filter(|_| focused).map(|i| {
+                        let n = t.git_changes.1.get(i).map_or(1, |c| c.lines.len().max(1));
+                        (i, t.view.caret_screen + vec2(0.0, (n - 1) as f32 * metrics.line_h))
+                    })
+                });
+                if let Some((i, at)) = click {
+                    *git_popup = open_hunk(t, i, at).map(|h| Overlay::GitHunk(Box::new(h)));
+                }
+            }
+            Some(Tab::Multi(_)) => {
+                // Les problèmes de chaque fichier, filtrés comme dans l'éditeur.
+                let rules = self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)));
+                let tool = &self.tool_diags;
+                let diags_of = |p: &Path| rules.shown(tool.get(p).map(|m| m.values().flatten().cloned().collect()).unwrap_or_default());
+                multi_actions = multi::frame(&mut self.tabs, self.active, ui, &self.root, &metrics, &opts, &diags_of);
+            }
+            Some(Tab::Search(_)) => self.search_tab_ui(&ctx, ui),
+            Some(Tab::Log(l)) => l.show(ui),
+            Some(Tab::Docker(d)) => d.show(ui),
+            Some(Tab::Merge(m)) => m.show(ui, &metrics),
+            Some(Tab::Folder(f)) => f.show(ui),
+            Some(Tab::Sheet(s)) => s.show(ui),
+            Some(Tab::Media(m)) => m.show(ui),
+            Some(Tab::Hex(h)) => h.show(ui, code_size, hex_keys),
+            Some(Tab::History(h)) => {
+                // L'entrée « actuelle » suit le tampon de l'éditeur.
+                let path = h.path.clone();
+                let live = self.tabs.iter().find_map(|t| match t {
+                    Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some((e.doc.version(), e)),
+                    _ => None,
+                });
+                let update = live.filter(|(v, _)| {
+                    let Some(Tab::History(h)) = self.tabs.get(self.active) else { return false };
+                    *v != h.live_version
+                });
+                let update = update.map(|(v, e)| (v, e.doc.rope.to_string()));
+                if let Some(Tab::History(h)) = self.tabs.get_mut(self.active) {
+                    if let Some((v, text)) = update {
+                        h.set_current(&text, v);
+                    }
+                    h.show(ui, &metrics, self.settings.smooth_scroll);
+                }
+            }
+            Some(Tab::Diff(d)) => {
+                if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed, self.settings.trackpad_speed.clamp(0.2, 10.0)) {
+                    self.state.diff_framed = !self.state.diff_framed;
+                    self.state.save();
+                }
+            }
+            None => {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new(
+                            // Les raccourcis en vigueur (keymap.json) ; une commande sans raccourci n'y figure pas.
+                            [(Cmd::GotoFile, t("fichier")), (Cmd::GotoSymbol, t("symbole")), (Cmd::FindInProject, t("chercher dans le projet")), (Cmd::OpenProject, t("projet")), (Cmd::Palette, t("commandes"))]
+                                .iter()
+                                .filter_map(|(c, what)| {
+                                    let k = commands::entry(*c).keys().split(" · ").next().unwrap_or("");
+                                    (!k.is_empty()).then(|| format!("{} : {}", crate::i18n::shortcut(k), what))
+                                })
+                                .collect::<Vec<_>>()
+                                .join("   ·   "),
+                        )
+                            .color(theme::FAINT),
+                    );
+                });
+            }
+        }
+        if let Some(s) = script_click {
+            self.run_script(&ctx, &s);
+        }
+        self.multi_actions(&ctx, std::mem::take(&mut multi_actions));
+        match bp_click {
+            Some((path, line, None)) => self.toggle_breakpoint(&path, line),
+            Some((path, line, Some(at))) => {
+                let b = self.breakpoints.iter().find(|b| b.path == path && b.line == line).cloned().unwrap_or_default();
+                self.debugger.edit = Some(crate::debug::view::BpEdit { path, line, condition: b.condition, log: b.log, disabled: b.disabled, at });
+            }
+            None => {}
+        }
+    }
+
     fn tabs_ui(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+        self.tab_bar(ctx, ui, None);
+    }
+
+    /// La barre d'onglets : de tous les onglets, ou (éditeurs côte à côte) du groupe `pane`.
+    fn tab_bar(&mut self, ctx: &egui::Context, ui: &mut Ui, pane: Option<u64>) {
+        let list = self.bar_tabs(pane);
+        if let Some(id) = pane {
+            self.swap_bar_state(id);
+        }
+        let split = self.split.is_some();
         let mut close = None;
         let mut focus_tab = None;
+        let mut menu_cmd: Option<(usize, Cmd)> = None;
+        let mut drag_start = None;
         let bar = ui.max_rect();
         let style = TabStyle::parse(self.tab_style_preview.as_deref().unwrap_or(&self.settings.tab_style));
         let cy = bar.center().y.round();
@@ -7338,7 +7846,8 @@ impl App {
                 let mut span: Option<Rect> = None;
                 let mut prev_active = true;
                 let mut active_rect: Option<Rect> = None;
-                for (i, tab) in self.tabs.iter().enumerate() {
+                for &i in &list {
+                    let Some(tab) = self.tabs.get(i) else { continue };
                     let active = i == self.active;
                     let dirty = match tab {
                         Tab::Editor(t) => t.doc.is_dirty(),
@@ -7376,7 +7885,7 @@ impl App {
                         TabStyle::GlassSmoke | TabStyle::GlassIce | TabStyle::GlassObsidian => 32.0,
                         _ => 28.0,
                     };
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click_and_drag());
                     let r = match style {
                         // Du haut de la barre jusqu'à l'éditeur : l'onglet actif s'y fond.
                         TabStyle::Chrome => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
@@ -7456,6 +7965,30 @@ impl App {
                     if resp.middle_clicked() {
                         close = Some(i);
                     }
+                    // Glisser un onglet vers le bord d'un groupe divise la zone (voir split.rs).
+                    if resp.drag_started() {
+                        drag_start = Some(i);
+                    }
+                    // Le menu de l'onglet : fermer, diviser, changer de groupe.
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(250.0);
+                        let mut item = |ui: &mut Ui, cmd: Cmd, enabled: bool| {
+                            let e = commands::entry(cmd);
+                            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).enabled(enabled).show(ui).clicked() {
+                                menu_cmd = Some((i, cmd));
+                                ui.close();
+                            }
+                        };
+                        item(ui, Cmd::CloseTab, true);
+                        ui.separator();
+                        item(ui, Cmd::SplitRight, true);
+                        item(ui, Cmd::SplitDown, true);
+                        item(ui, Cmd::MoveTabToOtherGroup, true);
+                        if split {
+                            item(ui, Cmd::NextGroup, true);
+                            item(ui, Cmd::CloseGroup, true);
+                        }
+                    });
                     resp.on_hover_text(match tab {
                         Tab::Editor(t) => {
                             let path = match t.doc.path.as_deref() {
@@ -7524,7 +8057,7 @@ impl App {
             let pt = ui.painter();
             pt.vline(btn.min.x.round() - 4.5, (btn.top() + 4.0)..=(btn.bottom() - 4.0), Stroke::new(1.0, theme::BORDER));
             pt.rect(btn, 7.0, theme::RAISE.gamma_multiply(0.4 + 0.6 * h), Stroke::new(1.0, theme::BORDER_STRONG.gamma_multiply(0.5 + 0.5 * h)), egui::StrokeKind::Inside);
-            pt.text(pos2(btn.min.x + 9.0, btn.center().y), egui::Align2::LEFT_CENTER, self.tabs.len().to_string(), widgets::semibold(11.0), theme::mix(theme::MUTED, theme::TEXT, h));
+            pt.text(pos2(btn.min.x + 9.0, btn.center().y), egui::Align2::LEFT_CENTER, list.len().to_string(), widgets::semibold(11.0), theme::mix(theme::MUTED, theme::TEXT, h));
             icons::paint(pt, Icon::ChevronDown, Rect::from_center_size(pos2(btn.max.x - 11.0, btn.center().y), vec2(12.0, 12.0)), theme::mix(theme::MUTED, theme::TEXT, h));
             if resp.on_hover_text(t("Tous les onglets")).clicked() {
                 self.tab_menu = !self.tab_menu;
@@ -7532,7 +8065,7 @@ impl App {
             }
             if self.tab_menu {
                 let mut pick = None;
-                let area = egui::Area::new(egui::Id::unique("tenet-tab-menu"))
+                let area = egui::Area::new(egui::Id::unique(("tenet-tab-menu", pane)))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pos2(btn.max.x - 300.0, bar.max.y + 4.0))
                     .show(ctx, |ui| {
@@ -7540,7 +8073,8 @@ impl App {
                             ui.set_width(288.0);
                             egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - bar.max.y - 40.0).clamp(120.0, 520.0)).show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                for (i, tab) in self.tabs.iter().enumerate() {
+                                for &i in &list {
+                                    let Some(tab) = self.tabs.get(i) else { continue };
                                     let title = tab.title();
                                     let (r, resp) = ui.allocate_exact_size(vec2(288.0, 28.0), Sense::click());
                                     let on = i == self.active;
@@ -7588,13 +8122,22 @@ impl App {
                 }
             }
         }
+        if let Some(id) = pane {
+            self.swap_bar_state(id);
+        }
+        if let Some(i) = drag_start {
+            self.tab_drag = Some((pane.unwrap_or(0), i));
+        }
         if let Some(i) = focus_tab {
-            self.active = i;
-            if let Some(Tab::Editor(t)) = self.tabs.get_mut(i) {
-                t.view.focus();
-            }
+            self.bar_focus(pane, i);
+        }
+        if let Some((i, cmd)) = menu_cmd {
+            self.bar_focus(pane, i);
+            self.run(ctx, cmd);
         }
         if let Some(i) = close {
+            // Dans le groupe de la barre : c'est sa vue qui se ferme.
+            self.bar_focus(pane, i);
             self.close(ctx, i);
         }
     }
@@ -10116,7 +10659,11 @@ impl eframe::App for App {
                 .show(ui, |ui| self.tree_ui(&ctx, ui));
             self.tree_width = r.response.rect.width();
         }
-        Panel::top("tabs").frame(Frame::new().fill(theme::FIELD)).exact_size(40.0).show_separator_line(false).show(ui, |ui| self.tabs_ui(&ctx, ui));
+        // Éditeurs côte à côte : chaque groupe a sa barre (voir split_ui).
+        if self.split.is_none() {
+            Panel::top("tabs").frame(Frame::new().fill(theme::FIELD)).exact_size(40.0).show_separator_line(false).show(ui, |ui| self.tabs_ui(&ctx, ui));
+        }
+        self.split_sync(&ctx);
 
         crate::prof::mark(&mut prof, "explorateur+onglets");
         self.track_locations();
@@ -10138,460 +10685,16 @@ impl eframe::App for App {
         // settings.json : le formulaire des réglages à droite.
         self.settings_form_panel(&ctx, ui);
         crate::prof::mark(&mut prof, "session");
-        let diags = self.active_diagnostics();
-        let is_editor = matches!(self.tabs.get(self.active), Some(Tab::Editor(_)));
-        let mut git_popup = None;
-        let mut usages_wanted: Option<usize> = None;
-        let mut inherit_wanted: Option<(usize, bool, egui::Pos2)> = None;
-        let mut diag_click: Option<(usize, egui::Pos2)> = None;
-        let mut git_pending = self.git_pending.take();
-        egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: 5, ..Margin::ZERO })).show(ui, |ui| {
-            if is_editor && self.find.open {
-                self.find_bar(ui);
-            }
-            if is_editor {
-                self.breadcrumbs(ui);
-                self.docker_bar(&ctx, ui);
-                self.settings_bar(&ctx, ui);
-                self.keymap_bar(&ctx, ui);
-                if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
-                    && t.doc.language == Language::Http
-                {
-                    let action = self.http.bar(ui, &t.doc, &self.root);
-                    self.http_action(&ctx, action);
-                }
-            }
-            crate::prof::mark(&mut prof, "fil d'Ariane+barres");
-            let matches = if self.find.open { self.find.cache.as_ref().map(|c| c.2.clone()) } else { None };
-            // Noms des paramètres pour les indications : mêmes sources que l'aide aux paramètres,
-            // et rien quand plusieurs signatures possibles ne s'accordent pas.
-            let names_ctx = match self.tabs.get_mut(self.active) {
-                Some(Tab::Editor(t)) if self.settings.inlay_hints => Some((Self::tab_sigs_relaxed(t, &ctx), t.doc.language, Self::rel_path(&self.root, t), self.indexer.current())),
-                _ => None,
-            };
-            crate::prof::mark(&mut prof, "signatures");
-            let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
-            let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
-            // Barre de défilement : la valeur survolée au-dessus de settings.json (aperçu), sinon
-            // TENET_SCROLLBAR_STYLE / TENET_SCROLLBAR_RADIUS (captures), sinon les réglages.
-            let scrollbar_style = self.scrollbar_style_preview.clone().or_else(|| std::env::var("TENET_SCROLLBAR_STYLE").ok()).unwrap_or_else(|| self.settings.scrollbar_style.clone());
-            let scrollbar_radius = crate::editor::scrollbar_radius(std::env::var("TENET_SCROLLBAR_RADIUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.settings.scrollbar_radius));
-            let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
-            crate::prof::mark(&mut prof, "contexte des indications");
-            self.update_usage_counts(&ctx);
-            crate::prof::mark(&mut prof, "compteurs d'usages");
-            let chips = match self.tabs.get(self.active) {
-                Some(Tab::Editor(t)) => t.nav.chips.2.clone(),
-                _ => Default::default(),
-            };
-            let usage_of = |line: usize, name: &str| chips.get(&line).copied().unwrap_or_else(|| usage_index.as_ref().map_or(0, |i| i.ref_count(name)));
-            let names_of = |call: &tenet_core::signature::CallArgs| -> Option<Vec<String>> {
-                let (sigs, lang, path, index) = names_ctx.as_ref()?;
-                let entries = crate::docpop::resolve(*lang, &call.name, &call.receiver, sigs, path, index.as_deref());
-                let mut it = entries.iter().filter(|e| e.sig.kind != tenet_core::signature::SigKind::Property);
-                let first = it.next()?;
-                let names: Vec<String> = first.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$').to_string()).collect();
-                let same = |e: &crate::docpop::Entry| e.sig.params.iter().filter(|p| !p.variadic).map(|p| p.name.trim_start_matches('$')).eq(names.iter().map(String::as_str));
-                (!names.is_empty() && it.all(same)).then_some(names)
-            };
-            crate::prof::mark(&mut prof, "contexte des indications");
-            let mut debug_marks: (bool, Vec<(usize, crate::editor::BreakMark)>, Option<usize>, Vec<(usize, String)>) = (false, Vec::new(), None, Vec::new());
-            if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
-                && let Some(path) = t.doc.path.clone()
-                && crate::debug::debuggable(&path)
-                && t.doc.simplified.is_none()
-            {
-                let v = t.doc.version();
-                if self.bp_seen.0.as_ref() != Some(&path) || self.bp_seen.1 != v {
-                    let n = t.doc.len_lines();
-                    if crate::debug::relocate(&mut self.breakpoints, &path, n, |l| t.doc.line_text(l).into_owned()) {
-                        let list: Vec<crate::debug::Breakpoint> = self.breakpoints.iter().filter(|b| b.path == path).cloned().collect();
-                        self.debugger.send(crate::debug::session::Order::Breakpoints(path.clone(), list));
-                    }
-                    self.bp_seen = (Some(path.clone()), v);
-                }
-                use crate::editor::BreakMark;
-                let marks = self
-                    .breakpoints
-                    .iter()
-                    .filter(|b| b.path == path)
-                    .map(|b| {
-                        let m = if b.disabled {
-                            BreakMark::Disabled
-                        } else if self.debugger.rejected(&path, b.line).is_some() {
-                            BreakMark::Rejected
-                        } else if !b.condition.trim().is_empty() || !b.log.trim().is_empty() {
-                            BreakMark::Conditional
-                        } else {
-                            BreakMark::Normal
-                        };
-                        (b.line, m)
-                    })
-                    .collect();
-                let exec = self.debugger.exec_line(&path);
-                let inline = if exec.is_some() { self.debugger.inline_values(&path, |l| (l < t.doc.len_lines()).then(|| t.doc.line_text(l).into_owned())) } else { Vec::new() };
-                debug_marks = (true, marks, exec, inline);
-            }
-            let (bookmark_lines, blame_lines) = match self.tabs.get_mut(self.active) {
-                Some(Tab::Editor(t)) => {
-                    let marks = Self::bookmark_lines(&mut self.bookmarks, &mut self.numbered, t);
-                    let mut blame = None;
-                    t.doc.surround = self.settings.surround_selection;
-                    if t.git_base.is_none()
-                        && let Some(p) = &t.doc.path
-                    {
-                        t.git_base = Some(git_base(&ctx, p));
-                    }
-                    let base = t.git_base.as_ref().and_then(|b| b.lock().unwrap().clone()).flatten();
-                    // Un calcul fini sur l'autre fil : adopté.
-                    let arrived = t.git_job.as_ref().and_then(|(v, slot)| slot.lock().unwrap().take().map(|c| (*v, c)));
-                    if let Some((v, changes)) = arrived {
-                        t.git_changes = (v, changes, Some(Instant::now()));
-                        t.git_job = None;
-                    }
-                    match base {
-                        Some(_) if t.git_job.is_some() => ctx.request_repaint_after(Duration::from_millis(30)),
-                        Some(base) if t.git_changes.0 != t.doc.version() => {
-                            // Recalcul à chaque modification, sur un autre fil dès quelques
-                            // centaines de lignes (3 000 lignes : 1,5 ms par touche sur le fil de
-                            // l'interface), comme Zed calcule ses différences en tâche de fond ; un
-                            // seul calcul à la fois, la frappe suivante prend le résultat suivant.
-                            // Espacé sur les gros fichiers (80 000 lignes dont un tiers changé :
-                            // des secondes).
-                            let lines = t.doc.len_lines();
-                            let (small, big) = (lines <= 400, lines > 4000);
-                            if small {
-                                // Les lignes empruntées au texte (une copie seulement pour celles à cheval
-                                // sur deux morceaux de la corde).
-                                let changes = crate::prof::time("gouttière git : différences", || git_line_changes(&base, &t.doc.rope));
-                                t.git_changes = (t.doc.version(), changes, Some(Instant::now()));
-                            } else if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
-                                let slot: Arc<Mutex<Option<Vec<tenet_core::diff::LineChange>>>> = Default::default();
-                                let (out, rope, ctx) = (slot.clone(), t.doc.rope.clone(), ctx.clone());
-                                std::thread::spawn(move || {
-                                    let changes = git_line_changes(&base, &rope);
-                                    *out.lock().unwrap() = Some(changes);
-                                    ctx.request_repaint();
-                                });
-                                t.git_job = Some((t.doc.version(), slot));
-                            } else {
-                                ctx.request_repaint_after(Duration::from_millis(260));
-                            }
-                        }
-                        Some(_) => {}
-                        None => t.git_changes.1.clear(),
-                    }
-                    let mut done = false;
-                    if let Some(slot) = &t.blame {
-                        match slot.lock().unwrap().as_ref() {
-                            Some(Ok(lines)) => {
-                                t.blame_shown.0 = Some(lines.clone());
-                                done = true;
-                            }
-                            Some(Err(e)) => self.message = Some((tr!("git blame : {}", e), true)),
-                            None => {}
-                        }
-                        blame = t.blame_shown.0.clone();
-                    }
-                    // Le texte a changé depuis : nouvelle annotation, sur le texte en cours.
-                    if done && t.blame_shown.1 != t.doc.version() {
-                        let wait = Duration::from_millis(400).saturating_sub(t.blame_shown.2.elapsed());
-                        if wait.is_zero() {
-                            if let Some(p) = t.doc.path.clone() {
-                                let contents = t.doc.is_dirty().then(|| t.doc.rope.to_string());
-                                t.blame = Some(crate::history::blame(&ctx, &self.root, &p, contents));
-                                t.blame_shown.1 = t.doc.version();
-                                t.blame_shown.2 = Instant::now();
-                            }
-                        } else {
-                            ctx.request_repaint_after(wait);
-                        }
-                    }
-                    if matches!(t.blame.as_ref().map(|s| s.lock().unwrap().as_ref().map(|r| r.is_err())), Some(Some(true))) {
-                        t.blame = None;
-                    }
-                    (marks, blame)
-                }
-                _ => ((Vec::new(), Vec::new()), None),
-            };
-            crate::prof::mark(&mut prof, "gouttière git+blame");
-            let git_changes: Vec<tenet_core::diff::LineChange> = match self.tabs.get(self.active) {
-                Some(Tab::Editor(t)) => t.git_changes.1.clone(),
-                _ => Vec::new(),
-            };
-            let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open;
-            self.update_inherit();
-            self.track_edits();
-            crate::prof::mark(&mut prof, "héritage+suivi");
-            let inherit_marks = match self.tabs.get(self.active) {
-                Some(Tab::Editor(t)) => t.nav.inherit.2.clone(),
-                _ => Default::default(),
-            };
-            let mut http_lines = match self.tabs.get(self.active) {
-                Some(Tab::Editor(t)) if t.doc.language == Language::Http => self.http.run_lines(&t.doc),
-                _ => Vec::new(),
-            };
-            // package.json, composer.json, Makefile : un ▶ devant chaque script.
-            if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
-                && let Some(path) = t.doc.path.as_ref().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "package.json" | "composer.json" | "Makefile" | "makefile" | "GNUmakefile")))
-                && t.doc.simplified.is_none()
-            {
-                let version = t.doc.version();
-                if self.script_marks.0 != version || self.script_marks.1.as_ref() != Some(path) {
-                    let text = t.doc.rope.to_string();
-                    self.script_marks = (version, Some(path.clone()), crate::scripts::scripts_in(path, &text, &self.root));
-                }
-                http_lines.extend(self.script_marks.2.iter().map(|s| s.line));
-                http_lines.dedup();
-            }
-            // Tests : ▶ / ✓ / ✗ des classes et méthodes de test (texte relu au plus toutes les 300 ms).
-            let (test_marks, test_states) = match self.tabs.get(self.active) {
-                Some(Tab::Editor(t)) if t.doc.path.as_deref().is_some_and(crate::testrun::candidate) => {
-                    let path = t.doc.path.clone().unwrap_or_default();
-                    let marks = self.tests.marks(&ctx, &path, t.doc.version(), || t.doc.rope.to_string());
-                    let states = self.tests.states(&path, &marks);
-                    (marks, states)
-                }
-                _ => (Vec::new(), Vec::new()),
-            };
-            // keymap.json : ↺ devant les lignes changées.
-            let revert_lines = self.keymap_marks();
-            crate::prof::mark(&mut prof, "marques de tests+scripts");
-            let mut script_click: Option<crate::scripts::Script> = None;
-            let mut multi_actions: Vec<crate::multibuffer::Action> = Vec::new();
-            let mut bp_click: Option<(PathBuf, usize, Option<egui::Pos2>)> = None;
-            // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
-            // les aides qui lisent la structure ou tout le texte.
-            let simple = matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if t.doc.simplified.is_some());
-            let opts = ViewOptions {
-                tests: &test_states,
-                revert_lines: &revert_lines,
-                blocked,
-                git_changes: &git_changes,
-                separators: self.settings.method_separators && !simple,
-                diagnostics: &diags,
-                loud_weak: self.diag_level() == crate::diagfilter::Level::All,
-                smooth_scroll: self.settings.smooth_scroll,
-                wheel_lines: self.settings.wheel_lines,
-                current_member: self.settings.highlight_current_method && !simple,
-                hover_docs: self.settings.hover_docs && !simple,
-                member_bg: theme::member_bg(&self.settings.method_background),
-                member_bar: match self.settings.method_border.as_str() {
-                    "none" => crate::editor::MemberBar::None,
-                    "dotted" => crate::editor::MemberBar::Dotted,
-                    _ => crate::editor::MemberBar::Thin,
-                },
-                trackpad_speed: self.settings.trackpad_speed.clamp(0.2, 10.0),
-                trackpad_inertia: self.settings.trackpad_inertia,
-                usages: self.settings.highlight_usages && !simple,
-                usage_style: &usage_style,
-                scrollbar_style: &scrollbar_style,
-                scrollbar_radius,
-                selection_style: &selection_style,
-                semantic_marks: self.settings.semantic_marks && !simple,
-                sql_marker: self.settings.sql_marker && !simple,
-                sql_db: self.sql_db.as_ref().map(|d| (d.database.as_str(), d.state())),
-                bookmarks: &bookmark_lines.0,
-                numbered: &bookmark_lines.1,
-                run_lines: &http_lines,
-                blame: blame_lines.as_deref().map(|v| v.as_slice()),
-                param_names: (names_ctx.is_some() && !simple).then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
-                usage_count: (usage_index.is_some() && !simple).then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
-                inherit: &inherit_marks,
-                debuggable: debug_marks.0,
-                breakpoints: &debug_marks.1,
-                exec_line: debug_marks.2,
-                inline_values: &debug_marks.3,
-                debugging: self.debugger.active(),
-                debug_hover: debug_marks.0 && self.settings.debug_hover_values && self.debugger.paused(),
-                debug_card: self.debugger.hover.as_ref().map_or(Rect::NOTHING, |h| h.rect),
-                sticky_lines: if self.settings.sticky_scroll && !simple { self.settings.sticky_scroll_max_lines.min(20) } else { 0 },
-                minimap: self.settings.minimap.then(|| (self.settings.minimap_width as f32, crate::editor::minimap::Render::parse(&self.settings.minimap_render))),
-            };
-            // L'éditeur hexa a le clavier sauf terminal, bases de données ou fenêtre ouverte.
-            let code_size = theme::code_size(self.settings.code_font_size);
-            let hex_keys = !self.term_focused && !self.db_mode && matches!(self.overlay, Overlay::None);
-            match self.tabs.get_mut(self.active) {
-                Some(Tab::Editor(t)) => {
-                    if !t.linted
-                        && t.doc.simplified.is_none()
-                        && let Some(p) = t.doc.path.clone()
-                    {
-                        t.linted = true;
-                        let text = t.doc.rope.to_string();
-                        self.linter.request(&ctx, &self.root, &p, t.doc.language, &text, Trigger::Save, &self.settings);
-                        self.magod.text(&p, &text);
-                    }
-                    let index = self.indexer.current();
-                    Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
-                    crate::prof::mark(&mut prof, "aide aux paramètres");
-                    // Pas dans settings.json : les propositions gênent la saisie des clés.
-                    let in_settings = t.doc.path.is_some() && t.doc.path.as_deref() == crate::settings::path().as_deref();
-                    if in_settings {
-                        t.view.ghost = None;
-                    }
-                    if self.settings.ai_completion && !in_settings && !simple {
-                        let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings));
-                        let rel = Self::rel_path(&self.root, t);
-                        Self::update_ai(&ctx, ai, t, &self.settings, rel);
-                        if let Some(p) = ai.take_problem() {
-                            self.message = Some((p, true));
-                        }
-                    }
-                    t.view.find_matches = matches.unwrap_or_default();
-                    crate::prof::mark(&mut prof, "avant l'éditeur");
-                    crate::mdview::show(ui, &mut t.view, &mut t.doc, &metrics, &opts);
-                    crate::prof::mark(&mut prof, "éditeur");
-                    // Débogueur : la valeur au survol, sous le mot et en tête de la documentation ;
-                    // elle s'en va quand la souris quitte le mot et la carte.
-                    if let Some(h) = &self.debugger.hover {
-                        let over_card = ctx.pointer_hover_pos().is_some_and(|p| h.rect.expand(6.0).contains(p));
-                        let on_word = t.view.hovered().is_some_and(|p| h.range.contains(&p) || p == h.range.end);
-                        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-                        if t.doc.path.as_ref() != Some(&h.path) || escape || !(over_card || on_word) {
-                            self.debugger.hover = None;
-                        }
-                    }
-                    t.view.debug_anchor = self.debugger.hover.as_ref().map(|h| h.range.start);
-                    if self.debugger.hover.is_some()
-                        && let Some((at, top)) = t.view.debug_card_at
-                    {
-                        self.debugger.hover_ui(&ctx, at, top, ui.clip_rect());
-                    }
-                    if let Some(pos) = t.view.usages_click.take() {
-                        usages_wanted = Some(pos);
-                    }
-                    if let Some(click) = t.view.inherit_click.take() {
-                        inherit_wanted = Some(click);
-                    }
-                    // Fichier .http : ▶ de la gouttière ou Ctrl-Entrée.
-                    if let Some((line, at)) = t.view.diag_click.take() {
-                        diag_click = Some((line, at));
-                    }
-                    if let Some((line, at)) = t.view.test_click.take()
-                        && let (Some(path), Some(mark)) = (t.doc.path.clone(), test_marks.iter().find(|m| m.line == line))
-                    {
-                        self.tests.open_menu(&ctx, path, mark.clone(), at);
-                    }
-                    if let Some(line) = t.view.breakpoint_click.take()
-                        && let Some(path) = t.doc.path.clone()
-                    {
-                        bp_click = Some((path, line, None));
-                    }
-                    if let Some((line, at)) = t.view.breakpoint_menu.take()
-                        && let Some(path) = t.doc.path.clone()
-                    {
-                        bp_click = Some((path, line, Some(at)));
-                    }
-                    if let Some(line) = t.view.revert_click.take()
-                        && let Some(&(_, id)) = self.keymap_marks.1.iter().find(|m| m.0 == line)
-                        && let Some(new) = crate::keymap::reverted_line(&t.doc.line_text(line), id)
-                    {
-                        let start = t.doc.line_start(line);
-                        let n = t.doc.line_text(line).trim_end_matches(['\n', '\r']).chars().count();
-                        t.doc.seal_history();
-                        t.doc.apply(vec![(start..start + n, new)], Kind::Other);
-                        t.doc.seal_history();
-                    }
-                    if let Some(line) = t.view.http_run.take() {
-                        if t.doc.language == Language::Http {
-                            if let Err(e) = self.http.run(&ctx, &t.doc, line, &self.root) {
-                                self.message = Some((e, true));
-                            }
-                        } else if let Some(s) = self.script_marks.2.iter().find(|s| s.line == line && t.doc.path.as_ref() == Some(&s.file)) {
-                            script_click = Some(s.clone());
-                        }
-                    }
-                    // Diagnostic : TENET_TEST_HUNK=n ouvre le bloc git n une fois.
-                    if let Some(n) = std::env::var("TENET_TEST_HUNK").ok().and_then(|v| v.parse::<usize>().ok())
-                        && !t.git_changes.1.is_empty()
-                        && t.view.git_click.is_none()
-                        && !TEST_HUNK_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
-                    {
-                        t.view.git_click = Some((n, pos2(380.0, 205.0)));
-                    }
-                    let click = t.view.git_click.take().or_else(|| {
-                        git_pending.take().map(|i| {
-                            let n = t.git_changes.1.get(i).map_or(1, |c| c.lines.len().max(1));
-                            (i, t.view.caret_screen + vec2(0.0, (n - 1) as f32 * metrics.line_h))
-                        })
-                    });
-                    if let Some((i, at)) = click {
-                        git_popup = open_hunk(t, i, at).map(|h| Overlay::GitHunk(Box::new(h)));
-                    }
-                }
-                Some(Tab::Multi(_)) => {
-                    // Les problèmes de chaque fichier, filtrés comme dans l'éditeur.
-                    let rules = self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)));
-                    let tool = &self.tool_diags;
-                    let diags_of = |p: &Path| rules.shown(tool.get(p).map(|m| m.values().flatten().cloned().collect()).unwrap_or_default());
-                    multi_actions = multi::frame(&mut self.tabs, self.active, ui, &self.root, &metrics, &opts, &diags_of);
-                }
-                Some(Tab::Search(_)) => self.search_tab_ui(&ctx, ui),
-                Some(Tab::Log(l)) => l.show(ui),
-                Some(Tab::Docker(d)) => d.show(ui),
-                Some(Tab::Merge(m)) => m.show(ui, &metrics),
-                Some(Tab::Folder(f)) => f.show(ui),
-                Some(Tab::Sheet(s)) => s.show(ui),
-                Some(Tab::Media(m)) => m.show(ui),
-                Some(Tab::Hex(h)) => h.show(ui, code_size, hex_keys),
-                Some(Tab::History(h)) => {
-                    // L'entrée « actuelle » suit le tampon de l'éditeur.
-                    let path = h.path.clone();
-                    let live = self.tabs.iter().find_map(|t| match t {
-                        Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some((e.doc.version(), e)),
-                        _ => None,
-                    });
-                    let update = live.filter(|(v, _)| {
-                        let Some(Tab::History(h)) = self.tabs.get(self.active) else { return false };
-                        *v != h.live_version
-                    });
-                    let update = update.map(|(v, e)| (v, e.doc.rope.to_string()));
-                    if let Some(Tab::History(h)) = self.tabs.get_mut(self.active) {
-                        if let Some((v, text)) = update {
-                            h.set_current(&text, v);
-                        }
-                        h.show(ui, &metrics, self.settings.smooth_scroll);
-                    }
-                }
-                Some(Tab::Diff(d)) => {
-                    if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed, self.settings.trackpad_speed.clamp(0.2, 10.0)) {
-                        self.state.diff_framed = !self.state.diff_framed;
-                        self.state.save();
-                    }
-                }
-                None => {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(
-                                // Les raccourcis en vigueur (keymap.json) ; une commande sans raccourci n'y figure pas.
-                                [(Cmd::GotoFile, t("fichier")), (Cmd::GotoSymbol, t("symbole")), (Cmd::FindInProject, t("chercher dans le projet")), (Cmd::OpenProject, t("projet")), (Cmd::Palette, t("commandes"))]
-                                    .iter()
-                                    .filter_map(|(c, what)| {
-                                        let k = commands::entry(*c).keys().split(" · ").next().unwrap_or("");
-                                        (!k.is_empty()).then(|| format!("{} : {}", crate::i18n::shortcut(k), what))
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("   ·   "),
-                            )
-                                .color(theme::FAINT),
-                        );
-                    });
-                }
-            }
-            if let Some(s) = script_click {
-                self.run_script(&ctx, &s);
-            }
-            self.multi_actions(&ctx, std::mem::take(&mut multi_actions));
-            match bp_click {
-                Some((path, line, None)) => self.toggle_breakpoint(&path, line),
-                Some((path, line, Some(at))) => {
-                    let b = self.breakpoints.iter().find(|b| b.path == path && b.line == line).cloned().unwrap_or_default();
-                    self.debugger.edit = Some(crate::debug::view::BpEdit { path, line, condition: b.condition, log: b.log, disabled: b.disabled, at });
-                }
-                None => {}
+        let mut area = AreaOut { git_pending: self.git_pending.take(), ..Default::default() };
+        egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: if self.split.is_some() { 0 } else { 5 }, ..Margin::ZERO })).show(ui, |ui| {
+            if self.split.is_some() {
+                self.split_ui(&ctx, ui, &metrics, &mut area, &mut prof);
+            } else {
+                self.editor_area(&ctx, ui, &metrics, true, &mut area, &mut prof);
+                self.tab_drop_ui(&ctx, ui);
             }
         });
+        let AreaOut { git_popup, usages_wanted, inherit_wanted, diag_click, .. } = area;
         // Ce qui change après le dessin (réponse du serveur de langage, travail de fond…) n'est
         // visible qu'à l'image suivante : voir la fin de la fonction.
         let drawn = self.view_key();
@@ -10736,7 +10839,7 @@ impl eframe::App for App {
                         let rel = path.strip_prefix(&top).unwrap_or(&path).to_path_buf();
                         self.start_git(crate::git::mark_resolved(&ctx, &top, rel));
                         let i = self.active;
-                        self.tabs.remove(i);
+                        self.remove_tab(i);
                         self.active = i.min(self.tabs.len().saturating_sub(1));
                     }
                     Err(e) => self.message = Some((tr!("Échec de l'écriture de {} : {}", path.display(), e), true)),
@@ -10779,7 +10882,7 @@ impl eframe::App for App {
             let mut tab = DiffTab::new(format!("{name} @ {}", short(&hash)), top.join(&path), left_label, old.as_deref().unwrap_or(""), short(&hash), new.as_deref().unwrap_or(""), Language::from_path(Path::new(&path)));
             tab.read_only = true;
             let at = (self.active + 1).min(self.tabs.len());
-            self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+            self.insert_tab(at, Tab::Diff(Box::new(tab)));
             self.active = at;
         }
         // Historique local : restaurer une version, ou la comparer à l'actuelle.
@@ -10811,7 +10914,7 @@ impl eframe::App for App {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let tab = DiffTab::new(format!("{name} ↔ {label}"), path.clone(), label, &old, t("version actuelle").to_string(), &current, Language::from_path(&path));
                 let at = (self.active + 1).min(self.tabs.len());
-                self.tabs.insert(at, Tab::Diff(Box::new(tab)));
+                self.insert_tab(at, Tab::Diff(Box::new(tab)));
                 self.active = at;
             }
         }

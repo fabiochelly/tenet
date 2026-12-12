@@ -397,11 +397,45 @@ pub struct ProjectSession {
     pub php: bool,
     /// Explorateur : les dossiers exclus sont masqués.
     pub hide_excluded: bool,
+    /// Éditeurs côte à côte : les groupes d'onglets et leur disposition (None : un seul groupe).
+    pub split: Option<SplitSession>,
+}
+
+/// Les groupes d'onglets d'une zone d'édition divisée.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SplitSession {
+    pub layout: SplitLayout,
+    pub groups: Vec<GroupSession>,
+    /// Le groupe actif.
+    pub focus: usize,
+}
+
+/// La disposition : un groupe (son rang dans `groups`), ou deux parties côte à côte (`side`)
+/// ou l'une sous l'autre, `ratio` étant la part de la première.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum SplitLayout {
+    Group(usize),
+    Split { side: bool, ratio: f32, a: Box<SplitLayout>, b: Box<SplitLayout> },
+}
+
+impl Default for SplitLayout {
+    fn default() -> Self {
+        SplitLayout::Group(0)
+    }
+}
+
+/// Un groupe : ses fichiers dans l'ordre de sa barre, et celui qu'il affiche.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GroupSession {
+    pub files: Vec<PathBuf>,
+    pub active: Option<PathBuf>,
 }
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), breakpoints: Vec::new(), watches: Vec::new(), debug_exceptions: Default::default(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), breakpoints: Vec::new(), watches: Vec::new(), debug_exceptions: Default::default(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false, split: None }
     }
 }
 

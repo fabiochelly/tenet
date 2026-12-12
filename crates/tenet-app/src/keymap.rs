@@ -540,9 +540,10 @@ fn parse_object(text: &str) -> Result<serde_json::Map<String, Value>, Problem> {
     }
 }
 
-/// Des raccourcis, écrits comme dans le fichier : `""`, `"F4"`, `["F4", "Alt-J"]`.
+/// Des raccourcis, écrits comme dans le fichier : `""`, `"F4"`, `["F4", "Alt-J"]` (une chaîne
+/// JSON : « Ctrl-\ » s'y écrit `"Ctrl-\\"`).
 fn value_text(keys: &[Chord]) -> String {
-    let q: Vec<String> = keys.iter().map(|c| format!("\"{}\"", c.written())).collect();
+    let q: Vec<String> = keys.iter().map(|c| serde_json::to_string(&c.written()).unwrap_or_else(|_| "\"\"".into())).collect();
     match q.len() {
         0 => "\"\"".into(),
         1 => q[0].clone(),

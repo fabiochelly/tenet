@@ -578,7 +578,7 @@ impl MultiTab {
                 let ex = &me.buf.excerpts[i];
                 let pt = ui.painter();
                 let hcy = head.center().y;
-                let label_resp = ui.interact(Rect::from_min_max(head.min, pos2(head.max.x - 64.0, head.max.y)), ui.id().with(("mb-head", ex.id)), Sense::click());
+                let label_resp = ui.interact(Rect::from_min_max(head.min, pos2(head.max.x - 64.0, head.max.y)), ui.scope_id().with(("mb-head", ex.id)), Sense::click());
                 let hot = label_resp.hovered();
                 if hot {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -623,7 +623,7 @@ impl MultiTab {
                     if disabled {
                         continue;
                     }
-                    if widgets::icon_button(ui, r, ui.id().with(("mb-expand", ex.id, up)), icon, 12.0, false).on_hover_text(tip).clicked() {
+                    if widgets::icon_button(ui, r, ui.scope_id().with(("mb-expand", ex.id, up)), icon, 12.0, false).on_hover_text(tip).clicked() {
                         expand = Some((i, up));
                     }
                 }

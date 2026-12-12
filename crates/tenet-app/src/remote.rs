@@ -10,7 +10,9 @@
 //! Tout le réseau tourne dans un fil à part (`Worker`), une session gardée par déploiement,
 //! rouverte d'elle-même quand elle est tombée.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
