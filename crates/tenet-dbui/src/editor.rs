@@ -107,7 +107,7 @@ pub(crate) fn highlight(text: &str, size: f32) -> LayoutJob {
     let mut last = 0;
     scan(text, |t| {
         if t.start > last {
-            job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: B(last)..B(t.start), format: TextFormat::simple(font.clone(), theme::TEXT) });
+            job.sections.push(egui::text::LayoutSection { leading_space: 0.0, wrap_indent: 0.0, byte_range: B(last)..B(t.start), format: TextFormat::simple(font.clone(), theme::TEXT) });
         }
         let (color, italics) = theme::syntax(t.kind);
         let format = if italics && crate::fonts::has_code_italic() {
@@ -115,13 +115,13 @@ pub(crate) fn highlight(text: &str, size: f32) -> LayoutJob {
         } else {
             TextFormat { font_id: font.clone(), color, italics, ..Default::default() }
         };
-        job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: B(t.start)..B(t.end), format });
+        job.sections.push(egui::text::LayoutSection { leading_space: 0.0, wrap_indent: 0.0, byte_range: B(t.start)..B(t.end), format });
         last = t.end;
     });
     // Also for an empty text: without a section, its one row would have no height, and the
     // line number would sit on the top edge, half hidden.
     if last < text.len() || job.sections.is_empty() {
-        job.sections.push(egui::text::LayoutSection { leading_space: 0.0, byte_range: B(last)..B(text.len()), format: TextFormat::simple(font, theme::TEXT) });
+        job.sections.push(egui::text::LayoutSection { leading_space: 0.0, wrap_indent: 0.0, byte_range: B(last)..B(text.len()), format: TextFormat::simple(font, theme::TEXT) });
     }
     job
 }
