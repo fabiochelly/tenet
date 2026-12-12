@@ -512,7 +512,7 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
         }
         // Badge.
         let br = Rect::from_center_size(pos2(ir.left() + 8.0 + badge / 2.0, cy), vec2(badge, badge));
-        paint_badge(&clip, it, br, kc, sel);
+        paint_badge(&clip, it, br, if it.faded { kc.gamma_multiply(0.6) } else { kc }, sel);
         // Origine, tout à droite.
         let mut right = ir.right() - 10.0;
         let ow = paint_origin(&clip, it, right, cy, &small, kc, sel);
@@ -524,7 +524,7 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
         let hits = matched(&it.label, s.typed);
         let mut job = LayoutJob::default();
         let strong = theme::mix(base, theme::TEXT, 0.35);
-        let dim = if it.deprecated { 0.55 } else { 1.0 };
+        let dim = if it.deprecated || it.faded { 0.55 } else { 1.0 };
         let mut run = String::new();
         let mut run_hit = false;
         for (ci, ch) in it.label.chars().enumerate() {

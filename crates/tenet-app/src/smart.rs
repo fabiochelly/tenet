@@ -255,6 +255,7 @@ fn member_item(it: &phptypes::Item, index: &ProjectIndex, after: &str) -> CompIt
         kind,
         origin: it.owner.clone(),
         doc: it.doc.clone(),
+        faded: it.secondary,
         highlight,
         params: if method { it.params.clone() } else { String::new() },
         back,
@@ -436,6 +437,7 @@ mod tests {
             deprecated: false,
             magic: false,
             doc: String::new(),
+            secondary: false,
         };
         let c = member_item(&it, &ProjectIndex::default(), ";");
         assert_eq!((c.insert.as_str(), c.back, c.detail.as_str(), c.origin.as_str(), c.kind), ("send()", 1, "bool", "mailer", Kind::Method));
