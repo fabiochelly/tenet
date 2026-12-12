@@ -35,7 +35,7 @@ pub struct Popup {
 pub fn warm(langs: Vec<Language>) {
     let mut dbs: Vec<Db> = Vec::new();
     for db in langs.into_iter().filter_map(db_of) {
-        if !dbs.contains(&db) {
+        if !dbs.contains(&db) && !docs::loaded(db) {
             dbs.push(db);
         }
     }
@@ -140,7 +140,7 @@ pub fn for_target(lang: Language, target: &DocTarget, current: &[Signature], cur
 // ---------------------------------------------------------------- rendu
 
 /// Une signature mise en forme : nom, paramètres (celui en cours en évidence), retour.
-fn signature_job(lang: Language, sig: &Signature, active: Option<usize>, font: &FontId, wrap: f32) -> LayoutJob {
+pub(crate) fn signature_job(lang: Language, sig: &Signature, active: Option<usize>, font: &FontId, wrap: f32) -> LayoutJob {
     let mut job = LayoutJob { wrap: egui::text::TextWrapping { max_width: wrap, ..Default::default() }, ..Default::default() };
     let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
     let (kw, _) = theme::syntax(tenet_core::syntax::Highlight::Keyword);

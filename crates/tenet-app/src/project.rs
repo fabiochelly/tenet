@@ -222,6 +222,24 @@ impl ProjectIndex {
         found.iter().filter_map(|(p, i)| self.files.get_key_value(p).and_then(|(k, f)| f.sigs.get(*i as usize).map(|s| (k, s)))).collect()
     }
 
+    /// Les déclarations de ce nom exact (casse comprise), par dichotomie dans les symboles
+    /// triés : la complétion en cherche une dizaine à chaque frappe.
+    pub fn declared(&self, name: &str) -> &[SymbolRef] {
+        let a = self.symbols.partition_point(|s| s.name.as_str() < name);
+        let b = a + self.symbols[a..].partition_point(|s| s.name == name);
+        &self.symbols[a..b]
+    }
+
+    /// Un index fait de ces textes (chemins relatifs), pour les essais.
+    #[cfg(test)]
+    pub fn insert_for_tests(&mut self, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = PathBuf::from(path);
+            self.files.insert(path.clone(), Arc::new(index_text(Language::from_path(&path), text)));
+        }
+        self.rebuild();
+    }
+
     /// Les déclarations d'un nom (insensible à la casse, comme PHP pour les classes et fonctions).
     pub fn lookup(&self, name: &str) -> Vec<&SymbolRef> {
         let name = name.trim_start_matches('$');
