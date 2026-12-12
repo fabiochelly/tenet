@@ -126,6 +126,61 @@ pub struct ViewOptions<'a> {
     pub usage_count: Option<&'a dyn Fn(usize, &str) -> u32>,
     /// Marques d'héritage de la gouttière (méthodes redéfinies, classes héritées).
     pub inherit: &'a [GutterMark],
+    /// Débogueur : le fichier accepte des points d'arrêt (clic sur les numéros de ligne).
+    pub debuggable: bool,
+    /// Points d'arrêt du fichier : (ligne, apparence).
+    pub breakpoints: &'a [(usize, BreakMark)],
+    /// La ligne où l'exécution est arrêtée (surlignée, flèche dans la gouttière).
+    pub exec_line: Option<usize>,
+    /// Pendant une pause : les valeurs des variables, en fin de ligne (comme IntelliJ).
+    pub inline_values: &'a [(usize, String)],
+}
+
+/// L'apparence d'un point d'arrêt dans la gouttière.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreakMark {
+    Normal,
+    /// Avec une condition ou un message (point de trace).
+    Conditional,
+    Disabled,
+    /// Refusé par l'adaptateur (ligne vide, fichier non chargé…).
+    Rejected,
+}
+
+/// Rouge des points d'arrêt (celui d'IntelliJ, un peu adouci).
+pub const BREAKPOINT: Color32 = Color32::from_rgb(0xe5, 0x53, 0x5b);
+/// Fond de la ligne d'exécution.
+pub const EXEC_LINE_BG: Color32 = Color32::from_rgba_premultiplied(40, 52, 92, 150);
+
+/// Un point d'arrêt : disque rouge (losange orange s'il est conditionnel), anneau s'il est
+/// désactivé, gris barré s'il est refusé.
+pub fn paint_breakpoint(p: &egui::Painter, c: Pos2, r: f32, mark: BreakMark) {
+    match mark {
+        BreakMark::Normal => {
+            p.circle_filled(c, r, BREAKPOINT);
+        }
+        BreakMark::Conditional => {
+            p.circle_filled(c, r, BREAKPOINT);
+            p.circle_filled(c, r * 0.38, Color32::from_rgb(0xff, 0xd8, 0x8a));
+        }
+        BreakMark::Disabled => {
+            p.circle_stroke(c, r - 0.7, Stroke::new(1.4, BREAKPOINT));
+        }
+        BreakMark::Rejected => {
+            p.circle_filled(c, r, theme::FAINT);
+            let d = r * 0.5;
+            p.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], Stroke::new(1.4, theme::EDITOR_BG));
+        }
+    }
+}
+
+/// La flèche de la ligne d'exécution.
+pub fn paint_exec_arrow(p: &egui::Painter, c: Pos2, h: f32) {
+    let w = h * 1.1;
+    let pts = vec![pos2(c.x - w * 0.55, c.y - h * 0.32), pos2(c.x + w * 0.05, c.y - h * 0.32), pos2(c.x + w * 0.05, c.y - h * 0.58), pos2(c.x + w * 0.6, c.y), pos2(c.x + w * 0.05, c.y + h * 0.58), pos2(c.x + w * 0.05, c.y + h * 0.32), pos2(c.x - w * 0.55, c.y + h * 0.32)];
+    // Non convexe : deux morceaux convexes (la tige, puis la pointe).
+    p.add(Shape::convex_polygon(vec![pts[0], pts[1], pts[5], pts[6]], theme::CARET, Stroke::NONE));
+    p.add(Shape::convex_polygon(vec![pts[2], pts[3], pts[4]], theme::CARET, Stroke::NONE));
 }
 
 /// Une marque d'héritage : en haut (redéfinit / implémente un parent) et en bas (redéfinie /
@@ -512,6 +567,10 @@ pub struct EditorView {
     pub test_click: Option<(usize, Pos2)>,
     /// Clic sur ↺ dans la gouttière de keymap.json : la ligne à remettre par défaut.
     pub revert_click: Option<usize>,
+    /// Clic sur un numéro de ligne d'un fichier débogable : point d'arrêt à poser / retirer.
+    pub breakpoint_click: Option<usize>,
+    /// Clic droit sur un numéro de ligne : menu du point d'arrêt (ligne, position à l'écran).
+    pub breakpoint_menu: Option<(usize, Pos2)>,
     /// Clic sur la pastille d'un diagnostic dans la marge : (ligne, position à l'écran) pour
     /// ouvrir le menu Alt-Entrée (ignorer…).
     pub diag_click: Option<(usize, Pos2)>,
@@ -581,6 +640,8 @@ impl Default for EditorView {
             caret_screen: Pos2::ZERO,
             git_click: None,
             http_run: None,
+            breakpoint_click: None,
+            breakpoint_menu: None,
             test_click: None,
             revert_click: None,
             diag_click: None,
@@ -1525,8 +1586,17 @@ impl EditorView {
         let rect = Rect::from_min_max(full.min, pos2(full.right() - SCROLLBAR_W, full.bottom() - if hbar { SCROLLBAR_W * 0.7 } else { 0.0 }));
         let response = ui.interact(rect, ui.scope_id().with("editor"), Sense::click_and_drag());
         let id = response.id;
+        // Débogueur : la colonne des signets et les numéros de ligne reçoivent les points
+        // d'arrêt (clic : poser / retirer ; clic droit : leur menu).
+        let bp_zone = Rect::from_min_max(pos2(rect.left() + gl.bookmark.0 - 2.0, rect.top()), pos2(rect.left() + gl.num_right + 3.0, rect.bottom()));
+        let scroll_y = self.scroll.y;
+        let line_at = |doc: &Document, y: f32| doc.vrow_to_line((((y - rect.top() + scroll_y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
+        let bp_right_click = opts.debuggable && !opts.blocked && response.secondary_clicked() && response.interact_pointer_pos().is_some_and(|p| bp_zone.contains(p));
+        if bp_right_click && let Some(p) = response.interact_pointer_pos() {
+            self.breakpoint_menu = Some((line_at(doc, p.y), p));
+        }
         // Clic droit : édition, actions et demandes à l'IA locale.
-        if !opts.blocked {
+        if !opts.blocked && !bp_right_click {
             response.context_menu(|ui| {
                 use crate::commands::{Cmd, entry};
                 ui.set_min_width(240.0);
@@ -1741,6 +1811,9 @@ impl EditorView {
                 let row = doc.line_to_vrow(last) + doc.line_rows(last) - 1;
                 let bottom = rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y;
                 self.git_click = Some((i, pos2(p.x, bottom)));
+            } else if opts.debuggable && bp_zone.contains(p) {
+                gutter_click = true;
+                self.breakpoint_click = Some(click_line);
             } else if gutter.contains(p) {
                 gutter_click = true;
                 let line = click_line;
@@ -2319,6 +2392,9 @@ impl EditorView {
                     }
                 }
             }
+            if opts.exec_line == Some(line) {
+                painter.rect_filled(row, CornerRadius::ZERO, EXEC_LINE_BG);
+            }
             // Ligne très longue : seule sa fenêtre (partie visible) est copiée, colorée et mise
             // en page ; pas d'indications ni de proposition de l'IA.
             let win = wins[i];
@@ -2687,6 +2763,15 @@ impl EditorView {
                     self.usages_click = Some(doc.line_start(line) + col);
                 }
             }
+            // Pause du débogueur : les valeurs des variables de la ligne, au bout du texte.
+            if let Some((_, vals)) = opts.inline_values.iter().find(|v| v.0 == line) {
+                let font = FontId::new(m.font.size * 0.9, m.font.family.clone());
+                let g = ui.fonts_mut(|f| f.layout_no_wrap(vals.clone(), font, theme::INLAY_TEXT));
+                let x = tail_x + m.char_w * 3.0;
+                let r = Rect::from_min_size(pos2(x, tail_y + (m.line_h - g.size().y) / 2.0), g.size());
+                text_painter.rect_filled(r.expand2(vec2(5.0, 1.0)), CornerRadius::same(4), theme::INLAY_BG);
+                text_painter.galley_with_override_text_color(r.min, g, theme::mix(theme::INLAY_TEXT, theme::ACCENT_TEXT, 0.35));
+            }
             // Une IA rédige pour cette ligne : son logo et son nom, au bout du texte.
             if let Some((_, icon, label)) = self.writing.as_ref().filter(|w| w.0 == line) {
                 let s = (m.line_h * 0.62).round();
@@ -2813,9 +2898,25 @@ impl EditorView {
             }
             // Numéro de ligne et marque de repliage
             let color = if cursor_lines.contains(&line) { theme::LINE_NUMBER_ACTIVE } else { theme::LINE_NUMBER };
-            let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
-            let num_x = rect.left() + gl.num_right - num.size().x;
-            painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
+            let bp = opts.breakpoints.iter().find(|b| b.0 == line).map(|b| b.1);
+            let bp_hot = opts.debuggable && hover_p.is_some_and(|p| bp_zone.contains(p) && p.y >= y && p.y < y + m.line_h);
+            let dot_c = pos2(rect.left() + gl.num_right - m.char_w * 0.9, y + m.line_h / 2.0);
+            let dot_r = (m.line_h * 0.3).clamp(4.0, 7.5);
+            if let Some(mark) = bp {
+                // Comme IntelliJ : le point remplace le numéro de la ligne.
+                paint_breakpoint(&painter, dot_c, dot_r, mark);
+            } else if bp_hot {
+                // Au survol : un point pâle annonce le clic.
+                painter.circle_filled(dot_c, dot_r, crate::widgets::alpha(BREAKPOINT, 0.35));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            } else {
+                let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
+                let num_x = rect.left() + gl.num_right - num.size().x;
+                painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
+            }
+            if opts.exec_line == Some(line) {
+                paint_exec_arrow(&painter, pos2(rect.left() + (gl.bookmark.0 + gl.bookmark.1) / 2.0, y + m.line_h / 2.0), (m.line_h * 0.42).min(gl.badge.x * 0.9));
+            }
             // Rangées suivantes d'une ligne coupée : une petite flèche à la place du numéro.
             // (seulement celles à l'écran : une ligne de plusieurs Mo en a des milliers)
             let top = line_vrows[i];
