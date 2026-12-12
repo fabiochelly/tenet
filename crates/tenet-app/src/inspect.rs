@@ -236,7 +236,14 @@ fn decls_print(ix: &ProjectIndex) -> u64 {
 }
 
 fn to_disk(d: &[Diagnostic]) -> Vec<DiskDiag> {
-    d.iter().map(|d| (d.line, d.col, d.end_line, d.end_col, d.severity as u8, d.message.clone())).collect()
+    // Codes fixes (2 erreur, 1 avertissement, 0 info, 3 faible) : indépendants de l'ordre des gravités.
+    let code = |s: Severity| match s {
+        Severity::Error => 2,
+        Severity::Warning => 1,
+        Severity::Info => 0,
+        Severity::Weak => 3,
+    };
+    d.iter().map(|d| (d.line, d.col, d.end_line, d.end_col, code(d.severity), d.message.clone())).collect()
 }
 
 fn from_disk(d: &[DiskDiag]) -> Vec<Diagnostic> {
@@ -245,6 +252,7 @@ fn from_disk(d: &[DiskDiag]) -> Vec<Diagnostic> {
             let severity = match sev {
                 2 => Severity::Error,
                 1 => Severity::Warning,
+                3 => Severity::Weak,
                 _ => Severity::Info,
             };
             Diagnostic { line: *line, col: *col, end_line: *end_line, end_col: *end_col, severity, message: message.clone(), source: SOURCE }
@@ -414,6 +422,14 @@ impl Inspector {
         }
         out
     }
+}
+
+/// Les inspections de fichiers du disque, avec l'index du projet (audit sans fenêtre).
+#[cfg(test)]
+pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf, Vec<Diagnostic>)> {
+    let view = View { index: Some(ix), skip: None, live: None };
+    let mut by: HashMap<usize, Vec<Finding>> = phpcheck::check_all(files, &view).into_iter().collect();
+    files.iter().enumerate().map(|(i, p)| (p.clone(), diagnostics(&by.remove(&i).unwrap_or_default(), &std::fs::read_to_string(p).unwrap_or_default()))).collect()
 }
 
 #[cfg(test)]

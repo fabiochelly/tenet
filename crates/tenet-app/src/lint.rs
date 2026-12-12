@@ -275,7 +275,7 @@ pub fn venv_python(venv: &Path) -> PathBuf {
     if unix.exists() { unix } else { venv.join("Scripts/python.exe") }
 }
 
-fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: Option<&str>, memory: &str) -> Result<Vec<Diagnostic>, String> {
+pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: Option<&str>, memory: &str) -> Result<Vec<Diagnostic>, String> {
     let mut cmd = crate::platform::command(exe);
     cmd.current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     match tool {

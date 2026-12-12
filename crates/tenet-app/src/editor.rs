@@ -29,6 +29,9 @@ type MarksSlot = Arc<std::sync::Mutex<Option<tenet_core::locals::LocalMarks>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Info,
+    /// Avertissement faible (« weak warning » d'IntelliJ) : style, doute, conséquence probable du
+    /// code dynamique. Souligné d'un pointillé gris, sans pastille ni marque dans la barre.
+    Weak,
     Warning,
     Error,
 }
@@ -67,6 +70,7 @@ impl Severity {
             Severity::Error => theme::DANGER,
             Severity::Warning => theme::WARNING,
             Severity::Info => theme::ACCENT_TEXT,
+            Severity::Weak => theme::MUTED,
         }
     }
 }
@@ -75,6 +79,10 @@ impl Severity {
 pub struct ViewOptions<'a> {
     pub separators: bool,
     pub diagnostics: &'a [Diagnostic],
+    /// Avertissements faibles et informations au même rang que les autres (niveau « all ») :
+    /// pastille dans la gouttière, marque dans la barre de défilement. Sinon, un pointillé
+    /// discret sous le code, rien d'autre.
+    pub loud_weak: bool,
     pub smooth_scroll: bool,
     pub wheel_lines: f32,
     /// Met en valeur la méthode du curseur, entre ses deux séparateurs : fond (None : aucun)
@@ -1247,6 +1255,16 @@ fn vgradient(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
 }
 
 /// Ligne ondulée sous un diagnostic.
+/// Le soulignement discret des avertissements faibles : des points espacés, sans ondulation.
+pub(crate) fn dotted(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let color = crate::widgets::alpha(color, 0.75);
+    let mut x = x0 + 0.5;
+    while x < x1 {
+        painter.rect_filled(Rect::from_min_size(pos2(x, y - 0.5), vec2(1.0, 1.0)), CornerRadius::ZERO, color);
+        x += 3.0;
+    }
+}
+
 pub(crate) fn wavy(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
     if x1 <= x0 {
         return;
@@ -2867,10 +2885,17 @@ impl EditorView {
                     (a, b)
                 };
                 b = b2.max(a + 1);
-                worst = worst.max(Some(d.severity));
+                let quiet = d.severity <= Severity::Weak && !opts.loud_weak;
+                if !quiet {
+                    worst = worst.max(Some(d.severity));
+                }
                 for (x0, x1, ry) in segs(a, b.min(line_len)) {
                     let x1 = x1.max(x0 + m.char_w);
-                    wavy(&text_painter, x0, x1, ry + m.line_h - 3.0, d.severity.color());
+                    if quiet {
+                        dotted(&text_painter, x0, x1, ry + m.line_h - 2.0, d.severity.color());
+                    } else {
+                        wavy(&text_painter, x0, x1, ry + m.line_h - 3.0, d.severity.color());
+                    }
                     if let Some(p) = hover_pos
                         && p.y >= ry
                         && p.y < ry + m.line_h
@@ -3344,7 +3369,10 @@ impl EditorView {
             let y1 = y1.max(y0 + 2.0);
             painter.rect_filled(Rect::from_min_max(pos2(track_r.right() - 6.0, y0 - 1.0), pos2(track_r.right() - 2.0, y1)), 1.0, color);
         }
-        for d in opts.diagnostics {
+        // Les erreurs en dernier : jamais cachées sous un avertissement de la même ligne.
+        let mut marks: Vec<&Diagnostic> = opts.diagnostics.iter().filter(|d| d.severity >= Severity::Warning || opts.loud_weak).collect();
+        marks.sort_by_key(|d| d.severity);
+        for d in marks {
             let y = y_of_line(d.line);
             let (x0, x1) = if d.severity == Severity::Error { (2.0, SCROLLBAR_W - 2.0) } else { (4.0, SCROLLBAR_W - 4.0) };
             lane(x0, x1, y, d.severity.color(), 3.0);

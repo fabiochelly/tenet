@@ -252,6 +252,11 @@ fn natives() -> &'static Natives {
     })
 }
 
+/// Une fonction de PHP ou de l'une de ses extensions (gmp, intl…), quel que soit son nom écrit.
+pub fn is_native_function(name: &str) -> bool {
+    native_function(&key(name.trim_start_matches('\\')))
+}
+
 fn native_function(k: &str) -> bool {
     natives().functions.contains_key(k) || crate::docs::lookup(crate::docs::Db::Php, k, None).iter().any(|s| s.container.is_empty())
 }
