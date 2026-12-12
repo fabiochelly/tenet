@@ -217,6 +217,9 @@ pub struct CompItem {
     pub place: String,
     /// Documentation, quand la source la donne (membres d'une classe).
     pub doc: String,
+    /// Légale mais rare ici (méthode d'instance après `self::`, statique après `->`) : en fin
+    /// de liste, atténuée.
+    pub faded: bool,
 }
 
 impl CompItem {
@@ -255,7 +258,7 @@ struct Snippet {
 fn rank_items(items: &[CompItem], prefix: &str) -> Vec<CompItem> {
     let bare = prefix.trim_start_matches('$');
     let lower = bare.to_lowercase();
-    let mut out: Vec<(bool, u32, u32, std::cmp::Reverse<u32>, usize, CompItem)> = items
+    let mut out: Vec<(bool, bool, u32, u32, std::cmp::Reverse<u32>, usize, CompItem)> = items
         .iter()
         .filter(|it| {
             let l = it.label.trim_start_matches('$');
@@ -264,11 +267,11 @@ fn rank_items(items: &[CompItem], prefix: &str) -> Vec<CompItem> {
         .filter(|it| it.insert != prefix)
         .map(|it| {
             let l = it.label.trim_start_matches('$');
-            (!l.starts_with(bare), it.depth, crate::smart::recency(&it.label), std::cmp::Reverse(it.freq), l.len(), it.clone())
+            (it.faded, !l.starts_with(bare), it.depth, crate::smart::recency(&it.label), std::cmp::Reverse(it.freq), l.len(), it.clone())
         })
         .collect();
-    out.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)).then_with(|| a.5.label.cmp(&b.5.label)));
-    out.into_iter().map(|x| x.5).take(300).collect()
+    out.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4, a.5).cmp(&(b.0, b.1, b.2, b.3, b.4, b.5)).then_with(|| a.6.label.cmp(&b.6.label)));
+    out.into_iter().map(|x| x.6).take(300).collect()
 }
 
 /// Les propositions du serveur de langage qui gardent un préfixe, les plus courtes d'abord à
@@ -4355,6 +4358,11 @@ mod completion_tests {
         assert_eq!(names(rank_items(&items, "gV")), vec!["getValue"]);
         assert_eq!(names(rank_items(&items, "gb")), vec!["get_balance"]);
         assert_eq!(rank_items(&items, "").len(), 4);
+        // Une méthode d'instance après `self::` (atténuée) passe après, même mieux classée.
+        let mut faded = item("getAll", 0, 99);
+        faded.faded = true;
+        let items = vec![faded, item("getTotal", 3, 0)];
+        assert_eq!(names(rank_items(&items, "get")), vec!["getTotal", "getAll"]);
     }
 
     #[test]
