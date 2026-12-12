@@ -434,11 +434,15 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 /// Dessine la liste sous la ligne du curseur (`line` : haut et bas), le nom aligné sur le mot
-/// tapé (`word_x`), au-dessus quand la place manque dessous ; la documentation à côté.
-pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x: f32, line: (f32, f32), bounds: Rect) -> Rect {
+/// tapé (`word_x`), au-dessus quand une liste pleine n'aurait pas la place dessous ; la
+/// documentation à côté. `min_w` et `side` (au-dessus ?) : ceux des images précédentes de la
+/// même liste, pour qu'elle ne rétrécisse ni ne saute d'un côté à l'autre pendant la frappe.
+/// Renvoie le cadre et le côté retenu.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x: f32, line: (f32, f32), bounds: Rect, min_w: f32, side: Option<bool>) -> (Rect, bool) {
     let n = s.items.len();
     if n == 0 {
-        return Rect::NOTHING;
+        return (Rect::NOTHING, side.unwrap_or(false));
     }
     let p = ctx.layer_painter(layer);
     let row_h = (m.line_h + 4.0).max(24.0).round();
@@ -457,7 +461,7 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
     let lead = 8.0 + badge + 8.0;
     let scroll = n > SHOWN;
     let want = PAD * 2.0 + lead + label_w + if detail_w > 0.0 { 24.0 + detail_w } else { 0.0 } + if origin_w > 0.0 { 16.0 + origin_w } else { 0.0 } + 12.0 + if scroll { 6.0 } else { 0.0 };
-    let w = want.max(300.0).min((bounds.width() * 0.7).max(300.0));
+    let w = want.max(300.0).max(min_w).min((bounds.width() * 0.7).max(300.0));
     let foot_h = 24.0;
     let rows_h = visible.len() as f32 * row_h;
     let h = PAD * 2.0 + rows_h + foot_h;
@@ -465,7 +469,10 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
     let mut x = word_x - PAD - lead;
     x = x.min(bounds.right() - w - 6.0).max(bounds.left() + 4.0);
     let below = line.1 + 3.0;
-    let y = if below + h > bounds.bottom() && line.0 - 3.0 - h >= bounds.top() { line.0 - 3.0 - h } else { below };
+    // Le côté se décide pour une liste pleine, une fois : elle grandit et rapetisse sans changer de côté.
+    let full_h = PAD * 2.0 + SHOWN as f32 * row_h + foot_h;
+    let above = side.unwrap_or(below + full_h > bounds.bottom() && line.0 - 3.0 - full_h >= bounds.top());
+    let y = if above { (line.0 - 3.0 - h).max(bounds.top()) } else { below };
     let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
 
     p.add(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(160) }.as_shape(r, RADIUS));
@@ -581,7 +588,7 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
     if let Some(d) = s.doc {
         doc_panel(ctx, layer, d, s, m, r, bounds);
     }
-    r
+    (r, above)
 }
 
 /// La largeur de l'origine d'une proposition (icône comprise).
@@ -626,10 +633,11 @@ fn paint_origin(p: &egui::Painter, it: &CompItem, right: f32, cy: f32, font: &Fo
     };
     match it.scope {
         Scope::Builtin if !it.origin.is_empty() => {
-            let g = p.layout_no_wrap(it.origin.clone(), widgets::semibold(10.5), kc);
+            let ink = kc;
+            let g = p.layout_no_wrap(it.origin.clone(), widgets::semibold(10.5), ink);
             let pr = Rect::from_min_size(pos2(right - g.size().x - 12.0, cy - 8.0), vec2(g.size().x + 12.0, 16.0));
             p.rect_filled(pr, 4.0, widgets::alpha(kc, 0.14));
-            p.galley(pos2(pr.left() + 6.0, cy - g.size().y / 2.0), g, kc);
+            p.galley(pos2(pr.left() + 6.0, cy - g.size().y / 2.0), g, ink);
             pr.width()
         }
         Scope::Here => {
