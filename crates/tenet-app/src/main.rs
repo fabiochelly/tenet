@@ -18,6 +18,7 @@ mod commands;
 mod commitgen;
 mod comppop;
 mod diagview;
+mod diagfilter;
 mod diffview;
 mod docker;
 mod docpop;
