@@ -858,16 +858,35 @@ impl Col {
 /// Les colonnes de chaque onglet : (colonne, largeur fixe, part de la place restante).
 fn columns(section: Section) -> &'static [(Col, f32, f32)] {
     match section {
-        Section::Containers => &[(Col::Name, 0.0, 1.2), (Col::Image, 0.0, 1.0), (Col::State, 124.0, 0.0), (Col::Cpu, 70.0, 0.0), (Col::Mem, 84.0, 0.0), (Col::Ports, 150.0, 0.0), (Col::Uptime, 74.0, 0.0), (Col::Actions, 196.0, 0.0)],
+        Section::Containers => &[(Col::Name, 0.0, 1.3), (Col::Image, 0.0, 1.0), (Col::State, 104.0, 0.0), (Col::Cpu, 62.0, 0.0), (Col::Mem, 74.0, 0.0), (Col::Ports, 128.0, 0.0), (Col::Uptime, 48.0, 0.0), (Col::Actions, 196.0, 0.0)],
         Section::Images => &[(Col::Name, 0.0, 1.4), (Col::Tag, 0.0, 0.8), (Col::Id, 116.0, 0.0), (Col::Size, 84.0, 0.0), (Col::Created, 110.0, 0.0), (Col::Usage, 110.0, 0.0), (Col::Actions, 70.0, 0.0)],
         Section::Volumes => &[(Col::Name, 0.0, 1.4), (Col::Driver, 90.0, 0.0), (Col::Project, 0.0, 0.7), (Col::Usage, 110.0, 0.0), (Col::Actions, 70.0, 0.0)],
         Section::Networks => &[(Col::Name, 0.0, 1.2), (Col::Driver, 90.0, 0.0), (Col::Scope, 80.0, 0.0), (Col::Project, 0.0, 0.7), (Col::Usage, 110.0, 0.0), (Col::Actions, 70.0, 0.0)],
     }
 }
 
+/// Les colonnes qui tiennent dans `width` : les moins utiles s'effacent quand la place manque
+/// (l'image passe alors sous le nom du conteneur), pour que les colonnes souples gardent au
+/// moins 110 px par unité de poids.
+fn fit(section: Section, width: f32) -> Vec<(Col, f32, f32)> {
+    let mut cols: Vec<(Col, f32, f32)> = columns(section).to_vec();
+    let drop = [Col::Image, Col::Ports, Col::Created, Col::Id, Col::Scope, Col::Mem, Col::Driver, Col::Cpu, Col::Uptime, Col::Project, Col::Tag];
+    for d in drop {
+        let fixed: f32 = cols.iter().map(|c| c.1 + GAP).sum();
+        let weights: f32 = cols.iter().map(|c| c.2).sum();
+        if width - fixed >= weights * 110.0 {
+            break;
+        }
+        cols.retain(|c| c.0 != d);
+    }
+    place(&cols, width)
+}
+
+const GAP: f32 = 12.0;
+
 /// La place de chaque colonne dans `width` : (x, largeur), en partant de 0.
 fn place(cols: &[(Col, f32, f32)], width: f32) -> Vec<(Col, f32, f32)> {
-    let gap = 12.0;
+    let gap = GAP;
     let fixed: f32 = cols.iter().map(|c| c.1).sum::<f32>() + gap * cols.len() as f32;
     let weights: f32 = cols.iter().map(|c| c.2).sum();
     let free = (width - fixed).max(weights * 60.0);
@@ -1339,7 +1358,7 @@ impl DockerTab {
         painter.hline(head.x_range(), head.max.y - 0.5, Stroke::new(1.0, theme::BORDER));
         let indent = if self.section == Section::Containers { 26.0 } else { 0.0 };
         let inner_w = area.width() - 28.0 - indent - 10.0;
-        let cols = place(columns(self.section), inner_w);
+        let cols = fit(self.section, inner_w);
         let x0 = area.min.x + 14.0 + indent;
         for &(c, cx, w) in &cols {
             let label = c.label(self.section);
@@ -1574,6 +1593,7 @@ impl DockerTab {
         let state = c.state();
         let busy = self.busy.get(&c.name);
         let stats = self.stats.get(&c.name).filter(|_| state.is_up() || state == State::Paused);
+        let image_shown = cols.iter().any(|c| c.0 == Col::Image);
         for &(col, cx, w) in cols {
             let cell = Rect::from_min_size(pos2(x0 + cx, r.min.y), vec2(w, r.height()));
             match col {
@@ -1584,9 +1604,20 @@ impl DockerTab {
                     } else {
                         status_dot(&pt, dot, state.color(), state.is_up());
                     }
-                    let sub = if c.service.is_empty() || c.project.is_none() { String::new() } else { c.service.clone() };
-                    let g = pt.layout_job(single_line(&c.name, widgets::medium(13.0), theme::TEXT, w));
-                    if sub.is_empty() || sub == c.name {
+                    // Dans un projet : le service en principal (le projet est dans l'en-tête du
+                    // groupe) ; le nom complet en dessous seulement s'il sort de l'ordinaire.
+                    // Sans colonne Image, l'image passe en dessous.
+                    let (main, mut sub) = match (&c.project, c.service.is_empty()) {
+                        (Some(p), false) => (c.service.clone(), if is_default_name(&c.name, p, &c.service) { String::new() } else { c.name.clone() }),
+                        _ => (c.name.clone(), String::new()),
+                    };
+                    if sub.is_empty() && !image_shown {
+                        sub = short_image(&c.image);
+                    }
+                    let hover = ui.interact(cell, Id::unique(("docker-name", &c.id)), Sense::hover());
+                    hover.on_hover_text(format!("{}\n{}", c.name, c.image));
+                    let g = pt.layout_job(single_line(&main, widgets::medium(13.0), theme::TEXT, w));
+                    if sub.is_empty() {
                         pt.galley(pos2(cell.min.x, cy - g.size().y / 2.0), g, theme::TEXT);
                     } else {
                         pt.galley(pos2(cell.min.x, cy - g.size().y + 1.0), g, theme::TEXT);
@@ -1594,7 +1625,8 @@ impl DockerTab {
                     }
                 }
                 Col::Image => {
-                    pt.galley(pos2(cell.min.x, cy - 8.0), pt.layout_job(single_line(&c.image, FontId::proportional(12.5), theme::MUTED, w)), theme::MUTED);
+                    pt.galley(pos2(cell.min.x, cy - 8.0), pt.layout_job(single_line(&short_image(&c.image), FontId::proportional(12.5), theme::MUTED, w)), theme::MUTED);
+                    ui.interact(cell, Id::unique(("docker-image", &c.id)), Sense::hover()).on_hover_text(&c.image);
                 }
                 Col::State => {
                     let (label, color) = match (busy, c.exit_code()) {
@@ -1664,7 +1696,7 @@ impl DockerTab {
                         pt.text(pos2(cell.min.x, cy), Align2::LEFT_CENTER, fmt_duration(d), FontId::proportional(12.0), theme::MUTED);
                     }
                     Some((d, false)) => {
-                        pt.text(pos2(cell.min.x, cy), Align2::LEFT_CENTER, tr!("il y a {}", fmt_duration(d)), FontId::proportional(12.0), theme::FAINT);
+                        pt.text(pos2(cell.min.x, cy), Align2::LEFT_CENTER, fmt_duration(d), FontId::proportional(12.0), theme::FAINT);
                     }
                     None => dash(&pt, cell),
                 },
@@ -1759,8 +1791,11 @@ impl DockerTab {
             let cell = Rect::from_min_size(pos2(x0 + cx, r.min.y), vec2(w, r.height()));
             match col {
                 Col::Name => {
-                    let (text, color) = if img.dangling() { ("<none>".to_string(), theme::FAINT) } else { (img.repo.clone(), theme::TEXT) };
+                    let (text, color) = if img.dangling() { ("<none>".to_string(), theme::FAINT) } else { (short_image(&img.repo), theme::TEXT) };
                     pt.galley(pos2(cell.min.x, cy - 8.0), pt.layout_job(single_line(&text, widgets::medium(13.0), color, w)), color);
+                    if !img.dangling() {
+                        ui.interact(cell, Id::unique(("docker-repo", &img.id, &img.tag)), Sense::hover()).on_hover_text(img.reference());
+                    }
                 }
                 Col::Tag => {
                     pt.galley(pos2(cell.min.x, cy - 8.0), pt.layout_job(single_line(&img.tag, FontId::proportional(12.5), theme::MUTED, w)), theme::MUTED);
@@ -2050,6 +2085,17 @@ fn compose_args(project: &str, dir: &str, files: &[String], sub: &[&str]) -> (Ve
     (args, cwd)
 }
 
+/// La fin utile d'une image : « registre/org/app:1.2 » → « app:1.2 » (sans empreinte).
+pub fn short_image(image: &str) -> String {
+    let image = image.split('@').next().unwrap_or(image);
+    image.rsplit('/').next().unwrap_or(image).to_string()
+}
+
+/// « projet-service-1 » (ou « projet_service_1 », compose v1) : le nom que compose donne.
+pub fn is_default_name(name: &str, project: &str, service: &str) -> bool {
+    ['-', '_'].iter().any(|sep| name.strip_prefix(&format!("{project}{sep}{service}{sep}")).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
+}
+
 fn short_home(dir: &str) -> String {
     match crate::platform::home() {
         Some(h) if Path::new(dir).starts_with(&h) => format!("~{}{}", std::path::MAIN_SEPARATOR, Path::new(dir).strip_prefix(&h).unwrap_or(Path::new(dir)).display()),
@@ -2332,6 +2378,23 @@ mod tests {
         assert!(matches!(classify("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"), Problem::Daemon(_)));
         assert_eq!(classify("Error response from daemon: No such container: x"), Problem::Other("Error response from daemon: No such container: x".into()));
         assert_eq!(strip_ansi("\u{1b}[32mok\u{1b}[0m fin"), "ok fin");
+        assert_eq!(short_image("rg.fr-par.scw.cloud/org/app:71c528e0"), "app:71c528e0");
+        assert_eq!(short_image("rustfs/rustfs:latest"), "rustfs:latest");
+        assert_eq!(short_image("mysql:8.4"), "mysql:8.4");
+        assert_eq!(short_image("nginx@sha256:abc"), "nginx");
+        assert!(is_default_name("shop-web-1", "shop", "web"));
+        assert!(is_default_name("shop_web_12", "shop", "web"));
+        assert!(!is_default_name("mon-web", "shop", "web"));
+        // Rien ne déborde : les colonnes tiennent dans la largeur, à 960 comme à 1440 px.
+        for w in [500.0, 700.0, 872.0, 1350.0] {
+            for sec in SECTIONS {
+                let c = fit(sec, w);
+                let last = c.last().unwrap();
+                assert!(last.1 + last.2 <= w + 0.5, "{sec:?} {w}");
+                assert!(c.iter().all(|c| c.2 > 0.0));
+            }
+        }
+        assert!(fit(Section::Containers, 1350.0).iter().any(|c| c.0 == Col::Image));
         assert_eq!(short_id("0d3ca763eea28328181581d6b0da52f4af489bf4de97a7e3a13a7117f2f9132e"), "0d3ca763eea2");
         assert_eq!(pretty_json("[{\"a\":1}]"), "{\n  \"a\": 1\n}");
     }
