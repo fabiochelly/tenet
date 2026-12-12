@@ -374,8 +374,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("déjà présente", "already set", "ya presente"),
     ("ajouter", "add", "añadir"),
     ("thème suivant", "next topic", "tema siguiente"),
-    ("Chercher dans ce thème…", "Search this topic…", "Buscar en este tema…"),
-    ("Thèmes", "Topics", "Temas"),
     ("Analyse", "Analysis", "Análisis"),
     ("IA", "AI", "IA"),
     ("Type", "Type", "Tipo"),

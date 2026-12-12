@@ -4,28 +4,25 @@
 //! Entrée ajoute la clé (avec sa valeur par défaut, curseur sur la valeur) ; une clé déjà
 //! présente y amène le curseur.
 //!
-//! Plusieurs présentations, le temps de choisir (variable `TENET_KEYPICKER_STYLE`) : « aurora »
-//! (liste et détail côte à côte), « split » (thèmes en colonne), « clean » (onglets textuels),
-//! « minimal » (palette de commandes) ; sans variable, la présentation d'origine. La recherche,
-//! le score, le clavier et le choix sont communs : seul le dessin change.
-
-use std::sync::OnceLock;
+//! Deux volets : à gauche la liste compacte (une coche pour les clés déjà là), à droite le
+//! détail de la clé choisie (type, défaut, valeurs possibles, description entière, bouton).
+//! La couleur se limite à l'accent et à une pastille par thème.
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align2, Color32, FontId, Galley, Key, Modifiers, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Color32, FontId, Galley, Key, Modifiers, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use super::*;
 use crate::settings_help::{self as help, KeyDoc};
 
-/// Les thèmes, dans l'ordre d'affichage : (nom, nom court, icône, couleur).
-const GROUPS: [(&str, &str, Icon, Color32); 7] = [
-    ("Apparence", "Apparence", Icon::Sparkle, Color32::from_rgb(0xbb, 0x9a, 0xf7)),
-    ("Édition", "Édition", Icon::Edit, Color32::from_rgb(0x7d, 0xcf, 0xff)),
-    ("Défilement", "Défilement", Icon::Rows, Color32::from_rgb(0x9e, 0xce, 0x6a)),
-    ("Analyse du code", "Analyse", Icon::Problems, Color32::from_rgb(0xf0, 0xa4, 0x5a)),
-    ("Recherche", "Recherche", Icon::Magnifier, Color32::from_rgb(0x73, 0xda, 0xca)),
-    ("Intelligence artificielle", "IA", Icon::Sparkles, Color32::from_rgb(0xf7, 0x76, 0x8e)),
-    ("Divers", "Divers", Icon::Sliders, Color32::from_rgb(0x9b, 0x9d, 0xa6)),
+/// Les thèmes, dans l'ordre d'affichage : (nom, nom court, couleur de la pastille).
+const GROUPS: [(&str, &str, Color32); 7] = [
+    ("Apparence", "Apparence", Color32::from_rgb(0xbb, 0x9a, 0xf7)),
+    ("Édition", "Édition", Color32::from_rgb(0x7d, 0xcf, 0xff)),
+    ("Défilement", "Défilement", Color32::from_rgb(0x9e, 0xce, 0x6a)),
+    ("Analyse du code", "Analyse", Color32::from_rgb(0xf0, 0xa4, 0x5a)),
+    ("Recherche", "Recherche", Color32::from_rgb(0x73, 0xda, 0xca)),
+    ("Intelligence artificielle", "IA", Color32::from_rgb(0xf7, 0x76, 0x8e)),
+    ("Divers", "Divers", Color32::from_rgb(0x9b, 0x9d, 0xa6)),
 ];
 
 /// Le thème d'une clé (indice dans GROUPS).
@@ -87,39 +84,6 @@ fn score(k: &KeyDoc, words: &[String]) -> Option<u32> {
         };
     }
     Some(total)
-}
-
-/// La présentation du panneau.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Style {
-    /// Celle d'origine : pastilles colorées.
-    Current,
-    /// Liste compacte à gauche, détail de la clé à droite.
-    Aurora,
-    /// Thèmes en colonne à gauche, liste à droite.
-    Split,
-    /// Un volet, thèmes en onglets textuels.
-    Clean,
-    /// Palette de commandes : une ligne par clé.
-    Minimal,
-}
-
-impl Style {
-    fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "aurora" => Self::Aurora,
-            "split" => Self::Split,
-            "clean" => Self::Clean,
-            "minimal" => Self::Minimal,
-            _ => Self::Current,
-        }
-    }
-}
-
-/// La présentation choisie par `TENET_KEYPICKER_STYLE` (lue une fois).
-fn style() -> Style {
-    static S: OnceLock<Style> = OnceLock::new();
-    *S.get_or_init(|| Style::parse(&std::env::var("TENET_KEYPICKER_STYLE").unwrap_or_default()))
 }
 
 /// Le panneau ouvert : sa recherche, la clé choisie au clavier, le thème retenu.
@@ -245,7 +209,6 @@ fn keyboard(ctx: &egui::Context, p: &mut KeyPicker, m: &Model, present: &[String
 
 /// Dessine le panneau. Renvoie (choix, fermer).
 pub(super) fn show(ctx: &egui::Context, p: &mut KeyPicker, present: &[String]) -> (Option<Picked>, bool) {
-    let style = style();
     let before = p.group;
     let m = Model::new(p, present);
     let (mut picked, mut close) = keyboard(ctx, p, &m, present);
@@ -253,37 +216,17 @@ pub(super) fn show(ctx: &egui::Context, p: &mut KeyPicker, present: &[String]) -
     let m = if p.group != before { Model::new(p, present) } else { m };
 
     let screen = ctx.content_rect();
-    let want: f32 = match style {
-        Style::Current => 620.0,
-        Style::Aurora => 780.0,
-        Style::Split => 720.0,
-        Style::Clean => 640.0,
-        Style::Minimal => 580.0,
-    };
-    let width = want.min(screen.width() - 24.0);
+    let width = 780.0_f32.min(screen.width() - 24.0);
     let room = screen.bottom() - p.anchor.y - 16.0;
-    let height = match style {
-        Style::Current => 540.0_f32.min(room).max(240.0),
-        _ => (screen.height() * 0.7).min(room).max(260.0),
-    };
+    let height = (screen.height() * 0.7).min(room).max(260.0);
     let pos = pos2((p.anchor.x - width).max(screen.left() + 8.0), p.anchor.y);
-    let (radius, shadow) = match style {
-        Style::Aurora => (18, egui::Shadow { offset: [0, 28], blur: 72, spread: 0, color: Color32::from_black_alpha(150) }),
-        Style::Current => (14, egui::Shadow { offset: [0, 24], blur: 60, spread: 0, color: Color32::from_black_alpha(160) }),
-        _ => (14, egui::Shadow { offset: [0, 20], blur: 56, spread: 0, color: Color32::from_black_alpha(140) }),
-    };
+    let shadow = egui::Shadow { offset: [0, 28], blur: 72, spread: 0, color: Color32::from_black_alpha(150) };
     let area = egui::Area::new(egui::Id::unique("settings-key-picker")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
-        Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(radius).shadow(shadow).show(ui, |ui| {
+        Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(18).shadow(shadow).show(ui, |ui| {
             ui.set_width(width);
             ui.set_max_height(height);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let clicked = match style {
-                Style::Current => current(ui, p, &m, present, width, height),
-                Style::Aurora => aurora(ui, p, &m, present, width, height),
-                Style::Split => split(ui, p, &m, present, width, height),
-                Style::Clean => clean(ui, p, &m, present, width, height),
-                Style::Minimal => minimal(ui, p, &m, present, width, height),
-            };
+            let clicked = aurora(ui, p, &m, present, width, height);
             if clicked.is_some() {
                 picked = clicked;
             }
@@ -295,8 +238,6 @@ pub(super) fn show(ctx: &egui::Context, p: &mut KeyPicker, present: &[String]) -
     }
     (picked, close)
 }
-
-// ---- pièces communes
 
 /// La valeur par défaut, en JSON.
 fn default_text(k: &KeyDoc) -> String {
@@ -343,11 +284,6 @@ fn caps(pt: &Painter, text: &str, color: Color32) -> Arc<Galley> {
     pt.layout_job(j)
 }
 
-/// « type · défaut », en un texte discret.
-fn meta_text(k: &KeyDoc) -> String {
-    format!("{}  ·  {}", k.type_name(), default_text(k))
-}
-
 /// Dessine un galley centré verticalement sur `cy`.
 fn at(pt: &Painter, x: f32, cy: f32, g: Arc<Galley>) -> Rect {
     let r = Rect::from_min_size(pos2(x, cy - g.size().y / 2.0), g.size());
@@ -390,28 +326,6 @@ fn search_field(ui: &mut Ui, field: Rect, p: &mut KeyPicker, size: f32, hint: &s
 
 /// Une rangée de recherche sobre : loupe, champ, compte à droite ; un filet dessous.
 /// `token` : un mot posé avant le champ (le thème retenu, pour « minimal »).
-fn search_row(ui: &mut Ui, p: &mut KeyPicker, m: &Model, width: f32, h: f32, token: Option<&str>) -> Rect {
-    let (row, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
-    let pt = ui.painter().clone();
-    icons::paint(&pt, Icon::Magnifier, Rect::from_center_size(pos2(row.min.x + 22.0, row.center().y), vec2(15.0, 15.0)), theme::MUTED);
-    let count = one_line(&pt, m.count_label(p), FontId::proportional(11.5), theme::FAINT, 160.0);
-    let right = row.max.x - 16.0 - count.size().x;
-    at(&pt, right, row.center().y, count);
-    let mut x = row.min.x + 40.0;
-    if let Some(token) = token {
-        let g = pt.layout_no_wrap(token.to_string(), widgets::medium(12.0), theme::ACCENT_TEXT);
-        let r = Rect::from_min_size(pos2(x, row.center().y - 11.0), vec2(g.size().x + 16.0, 22.0));
-        pt.rect_filled(r, 6.0, widgets::alpha(theme::ACCENT, 0.16));
-        at(&pt, r.min.x + 8.0, r.center().y, g);
-        x = r.max.x + 8.0;
-    }
-    let hint = if token.is_some() { t("Chercher dans ce thème…") } else { t("Chercher une clé : police, défilement, IA…") };
-    search_field(ui, Rect::from_min_max(pos2(x, row.min.y), pos2(right - 12.0, row.max.y)), p, 15.0, hint);
-    pt.hline(row.x_range(), row.max.y - 0.5, Stroke::new(1.0, theme::BORDER));
-    row
-}
-
-/// Le pied : les touches, tant qu'elles tiennent dans la largeur.
 fn footer(ui: &mut Ui, width: f32, h: f32, enter: &str) {
     let (foot, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let pt = ui.painter();
@@ -429,10 +343,9 @@ fn footer(ui: &mut Ui, width: f32, h: f32, enter: &str) {
     }
 }
 
-/// Une rangée d'onglets de thème (Tout, puis chacun) ; le clic choisit, un second clic revient à
-/// Tout. `dots` : la pastille de 6 px de chaque thème. Les écarts se resserrent si la place manque.
-/// Renvoie les rectangles des onglets.
-fn theme_tabs(ui: &mut Ui, p: &mut KeyPicker, row: Rect, pill: bool, dots: bool) {
+/// Les onglets de thème (Tout, puis chacun) : des pilules, une pastille de 6 px par thème. Le
+/// clic choisit, un second clic revient à Tout. Les écarts se resserrent si la place manque.
+fn theme_tabs(ui: &mut Ui, p: &mut KeyPicker, row: Rect) {
     let pt = ui.painter().clone();
     let font = widgets::medium(12.0);
     let labels: Vec<(Option<usize>, Arc<Galley>)> = std::iter::once(None)
@@ -442,37 +355,31 @@ fn theme_tabs(ui: &mut Ui, p: &mut KeyPicker, row: Rect, pill: bool, dots: bool)
             (g, pt.layout_no_wrap(name.to_string(), font.clone(), theme::MUTED))
         })
         .collect();
-    let dot_w = |g: &Option<usize>| if dots && g.is_some() { 12.0 } else { 0.0 };
+    let dot_w = |g: &Option<usize>| if g.is_some() { 12.0 } else { 0.0 };
     let text_w: f32 = labels.iter().map(|(g, l)| l.size().x + dot_w(g)).sum();
     let avail = row.width() - 24.0;
-    let pad = ((avail - text_w) / labels.len() as f32).clamp(8.0, if pill { 22.0 } else { 26.0 });
+    let pad = ((avail - text_w) / labels.len() as f32).clamp(8.0, 22.0);
     let mut x = row.min.x + 12.0;
     let cy = row.center().y;
     for (g, label) in labels {
         let w = label.size().x + dot_w(&g) + pad;
         let r = Rect::from_min_size(pos2(x, cy - 12.0), vec2(w, 24.0));
-        x += w + if pill { 4.0 } else { 0.0 };
+        x += w + 4.0;
         let resp = ui.interact(r, ui.scope_id().with(("kp-tab", g)), Sense::click());
         let on = p.group == g;
         let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
         let color = if on { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h * 0.6) };
-        if pill {
-            if on {
-                pt.rect(r, 12.0, widgets::alpha(theme::ACCENT, 0.16), Stroke::new(1.0, widgets::alpha(theme::ACCENT, 0.45)), StrokeKind::Inside);
-            } else if h > 0.0 {
-                pt.rect_filled(r, 12.0, theme::RAISE_2.gamma_multiply(0.7 * h));
-            }
-        } else if on {
-            // Le trait d'accent, posé sur le filet du bas de la rangée.
-            pt.rect_filled(Rect::from_min_max(pos2(r.min.x + 4.0, row.max.y - 2.0), pos2(r.max.x - 4.0, row.max.y)), 1.0, theme::ACCENT);
+        if on {
+            pt.rect(r, 12.0, widgets::alpha(theme::ACCENT, 0.16), Stroke::new(1.0, widgets::alpha(theme::ACCENT, 0.45)), StrokeKind::Inside);
+        } else if h > 0.0 {
+            pt.rect_filled(r, 12.0, theme::RAISE_2.gamma_multiply(0.7 * h));
         }
         let mut tx = r.min.x + pad / 2.0;
-        if dot_w(&g) > 0.0 && let Some(gi) = g {
-            pt.circle_filled(pos2(tx + 3.0, cy), 3.0, GROUPS[gi].3);
+        if let Some(gi) = g {
+            pt.circle_filled(pos2(tx + 3.0, cy), 3.0, GROUPS[gi].2);
             tx += 12.0;
         }
-        let g2 = pt.layout_no_wrap(label.text().to_string(), font.clone(), color);
-        at(&pt, tx, cy, g2);
+        at(&pt, tx, cy, pt.layout_no_wrap(label.text().to_string(), font.clone(), color));
         if resp.clicked() {
             p.set_group(if on { None } else { g });
         }
@@ -486,38 +393,36 @@ fn empty(ui: &mut Ui, p: &KeyPicker, width: f32) {
     at(ui.painter(), r.center().x - g.size().x / 2.0, r.center().y, g);
 }
 
-/// Un titre de thème (petites capitales grises), avec la pastille du thème si `dot`.
-fn group_title(ui: &mut Ui, g: usize, width: f32, h: f32, dot: bool) {
+/// Un titre de thème : la pastille du thème, puis son nom en petites capitales grises.
+fn group_title(ui: &mut Ui, g: usize, width: f32, h: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let pt = ui.painter();
     let cy = r.max.y - 11.0;
-    let mut x = r.min.x + 22.0;
-    if dot {
-        pt.circle_filled(pos2(x + 3.0, cy), 3.0, GROUPS[g].3);
-        x += 13.0;
-    }
-    at(pt, x, cy, caps(pt, t(GROUPS[g].0), theme::FAINT));
+    let x = r.min.x + 22.0;
+    pt.circle_filled(pos2(x + 3.0, cy), 3.0, GROUPS[g].2);
+    at(pt, x + 13.0, cy, caps(pt, t(GROUPS[g].0), theme::FAINT));
 }
 
-/// Le fond d'une ligne : sélection teintée d'accent, survol discret.
-fn row_fill(ui: &Ui, card: Rect, resp: &Response, sel: bool, radius: f32) {
+/// Le fond d'une ligne : sélection teintée d'accent, marquée d'une barre d'accent à gauche (qui
+/// grandit en apparaissant) ; survol discret.
+fn row_fill(ui: &Ui, card: Rect, resp: &Response, sel: bool) {
+    let pt = ui.painter();
     let h = widgets::ease(ui.ctx(), resp.id, resp.hovered() && !sel);
     if sel {
-        ui.painter().rect_filled(card, radius, widgets::alpha(theme::ACCENT, 0.16));
+        pt.rect_filled(card, 8.0, widgets::alpha(theme::ACCENT, 0.16));
     } else if h > 0.0 {
-        ui.painter().rect_filled(card, radius, theme::RAISE_2.gamma_multiply(0.6 * h));
+        pt.rect_filled(card, 8.0, theme::RAISE_2.gamma_multiply(0.6 * h));
+    }
+    let b = widgets::ease(ui.ctx(), resp.id.with("bar"), sel);
+    if b > 0.0 {
+        let bar_h = (card.height() - 14.0).max(4.0) * b;
+        let bar = Rect::from_center_size(pos2(card.min.x + 3.5, card.center().y), vec2(3.0, bar_h));
+        pt.rect_filled(bar, 1.5, theme::ACCENT.gamma_multiply(b));
     }
 }
 
-/// La description entière au survol, si la ligne la coupe.
-fn doc_tooltip(resp: &Response, k: &KeyDoc, elided: bool) {
-    if resp.hovered() && elided {
-        resp.clone().on_hover_text(doc_text(k));
-    }
-}
-
-// ---- « aurora » : liste compacte et détail
-
+/// Le panneau : recherche dans un en-tête teinté d'accent, onglets de thème, liste compacte à
+/// gauche et détail de la clé choisie à droite, touches en pied.
 fn aurora(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: f32, height: f32) -> Option<Picked> {
     let mut picked = None;
     // En-tête : un dégradé d'accent qui s'éteint vers le bas.
@@ -535,7 +440,7 @@ fn aurora(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: 
     search_field(ui, Rect::from_min_max(pos2(row.min.x + 56.0, row.min.y), pos2(right - 12.0, row.max.y)), p, 16.5, t("Chercher une clé : police, défilement, IA…"));
     // Les thèmes : des pilules, une pastille de couleur chacune.
     let (tabs, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
-    theme_tabs(ui, p, tabs, true, true);
+    theme_tabs(ui, p, tabs);
     pt.hline(tabs.x_range(), tabs.max.y - 0.5, Stroke::new(1.0, theme::BORDER));
 
     let footer_h = 36.0;
@@ -557,12 +462,12 @@ fn aurora(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: 
         for (i, (k, g, _)) in m.shown.iter().enumerate() {
             if m.grouped(p) && *g != last {
                 last = *g;
-                group_title(ui, *g, left_w, if i == 0 { 24.0 } else { 34.0 }, true);
+                group_title(ui, *g, left_w, if i == 0 { 24.0 } else { 34.0 });
             }
             let sel = i == p.selected;
             let (r, resp) = ui.allocate_exact_size(vec2(left_w, 30.0), Sense::click());
             let card = r.shrink2(vec2(10.0, 1.0));
-            row_fill(ui, card, &resp, sel, 8.0);
+            row_fill(ui, card, &resp, sel);
             let pt = ui.painter();
             let here = present.contains(&k.key);
             let check_w = if here { 20.0 } else { 0.0 };
@@ -601,7 +506,7 @@ fn detail_body(ui: &mut Ui, k: &'static KeyDoc, g: usize, present: &[String], w:
     // Thème
     let (r, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
     let pt = ui.painter().clone();
-    pt.circle_filled(pos2(r.min.x + 3.0, r.center().y), 3.0, GROUPS[g].3);
+    pt.circle_filled(pos2(r.min.x + 3.0, r.center().y), 3.0, GROUPS[g].2);
     at(&pt, r.min.x + 13.0, r.center().y, caps(&pt, t(GROUPS[g].0), theme::FAINT));
     ui.add_space(10.0);
     // Nom, en grand
@@ -679,316 +584,9 @@ fn detail_body(ui: &mut Ui, k: &'static KeyDoc, g: usize, present: &[String], w:
     resp.clicked().then(|| pick(k, present))
 }
 
-// ---- « split » : thèmes en colonne, liste à droite
-
-fn split(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: f32, height: f32) -> Option<Picked> {
-    let mut picked = None;
-    let head = search_row(ui, p, m, width, 52.0, None);
-    let footer_h = 34.0;
-    let body_h = (height - head.height() - footer_h).max(160.0);
-    let (body, _) = ui.allocate_exact_size(vec2(width, body_h), Sense::hover());
-    let side_w = (width * 0.27).clamp(170.0, 200.0);
-    let side = Rect::from_min_size(body.min, vec2(side_w, body_h));
-    let list_r = Rect::from_min_max(pos2(side.max.x, body.min.y), body.max);
-    let pt = ui.painter().clone();
-    pt.rect_filled(side, 0.0, widgets::alpha(Color32::BLACK, 0.14));
-    pt.vline(side.max.x - 0.5, side.y_range(), Stroke::new(1.0, theme::BORDER));
-    // ---- la barre des thèmes
-    at(&pt, side.min.x + 18.0, side.min.y + 20.0, caps(&pt, t("Thèmes"), theme::FAINT));
-    let mut y = side.min.y + 34.0;
-    let total: usize = m.counts.iter().sum();
-    for g in std::iter::once(None).chain((0..GROUPS.len()).map(Some)) {
-        let r = Rect::from_min_size(pos2(side.min.x + 8.0, y), vec2(side_w - 16.0, 30.0));
-        y += 32.0;
-        let resp = ui.interact(r, ui.scope_id().with(("kp-side", g)), Sense::click());
-        let on = p.group == g;
-        let h = widgets::ease(ui.ctx(), resp.id, resp.hovered() && !on);
-        if on {
-            pt.rect_filled(r, 8.0, widgets::alpha(theme::ACCENT, 0.16));
-            pt.rect_filled(Rect::from_min_size(pos2(r.min.x, r.min.y + 8.0), vec2(3.0, r.height() - 16.0)), 1.5, theme::ACCENT);
-        } else if h > 0.0 {
-            pt.rect_filled(r, 8.0, theme::RAISE_2.gamma_multiply(0.6 * h));
-        }
-        let n = g.map_or(total, |g| m.counts[g]);
-        let cnt = pt.layout_no_wrap(n.to_string(), FontId::proportional(11.5), if on { theme::ACCENT_TEXT } else { theme::FAINT });
-        let cx = r.max.x - 10.0 - cnt.size().x;
-        at(&pt, cx, r.center().y, cnt);
-        let color = if on { theme::TEXT } else if n == 0 { theme::FAINT } else { theme::MUTED };
-        let name = g.map_or(t("Tout"), |g| t(GROUPS[g].0));
-        at(&pt, r.min.x + 12.0, r.center().y, one_line(&pt, name.to_string(), FontId::proportional(12.5), color, cx - r.min.x - 18.0));
-        if resp.clicked() {
-            p.set_group(if on && g.is_some() { None } else { g });
-        }
-    }
-    // ---- la liste
-    let lw = list_r.width();
-    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(list_r).layout(Layout::top_down(Align::Min)));
-    egui::ScrollArea::vertical().id_salt("kp-split-list").max_height(body_h).min_scrolled_height(body_h).auto_shrink([false, false]).show(&mut list, |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.add_space(6.0);
-        if m.shown.is_empty() {
-            empty(ui, p, lw);
-            return;
-        }
-        let mut last = usize::MAX;
-        for (i, (k, g, _)) in m.shown.iter().enumerate() {
-            if m.grouped(p) && *g != last {
-                last = *g;
-                group_title(ui, *g, lw, if i == 0 { 22.0 } else { 32.0 }, false);
-            }
-            if let Some(c) = two_line_row(ui, p, m, i, k, present, lw) {
-                picked = Some(c);
-            }
-        }
-        ui.add_space(8.0);
-    });
-    footer(ui, width, footer_h, t("ajouter"));
-    picked
-}
-
-/// Une ligne sur deux lignes de texte (« split », « clean ») : le nom (et une coche si la clé
-/// est là), type et défaut discrets à droite ; la description d'une ligne dessous.
-fn two_line_row(ui: &mut Ui, p: &mut KeyPicker, m: &Model, i: usize, k: &'static KeyDoc, present: &[String], w: f32) -> Option<Picked> {
-    let mut picked = None;
-    let sel = i == p.selected;
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
-    let card = r.shrink2(vec2(10.0, 2.0));
-    row_fill(ui, card, &resp, sel, 9.0);
-    let pt = ui.painter();
-    let x0 = card.min.x + 14.0;
-    let y1 = card.min.y + 16.0;
-    let meta = one_line(pt, meta_text(k), FontId::proportional(11.5), theme::FAINT, (card.width() * 0.42).min(240.0));
-    let mx = card.max.x - 14.0 - meta.size().x;
-    at(pt, mx, y1, meta);
-    let here = present.contains(&k.key);
-    let name = truncated(pt, name_job(k, &m.words, FontId::monospace(13.0), if sel { Color32::WHITE } else { theme::TEXT }), mx - x0 - if here { 34.0 } else { 14.0 });
-    let nr = at(pt, x0, y1, name);
-    if here {
-        icons::paint(pt, Icon::Check, Rect::from_center_size(pos2(nr.max.x + 12.0, y1), vec2(11.0, 11.0)), if sel { theme::ACCENT_TEXT } else { theme::FAINT });
-    }
-    let doc = one_line(pt, doc_text(k), FontId::proportional(12.0), theme::MUTED, card.width() - 28.0);
-    let elided = doc.elided;
-    at(pt, x0, card.min.y + 35.0, doc);
-    doc_tooltip(&resp, k, elided);
-    row_events(ui, p, i, r, &resp, k, present, &mut picked);
-    picked
-}
-
-// ---- « clean » : un volet, onglets textuels
-
-fn clean(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: f32, height: f32) -> Option<Picked> {
-    let mut picked = None;
-    let head = search_row(ui, p, m, width, 52.0, None);
-    let (tabs, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
-    ui.painter().hline(tabs.x_range(), tabs.max.y - 0.5, Stroke::new(1.0, theme::BORDER));
-    theme_tabs(ui, p, tabs, false, false);
-    let footer_h = 34.0;
-    let list_h = (height - head.height() - tabs.height() - footer_h).max(160.0);
-    egui::ScrollArea::vertical().id_salt("kp-clean-list").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_width(width);
-        ui.add_space(6.0);
-        if m.shown.is_empty() {
-            empty(ui, p, width);
-            return;
-        }
-        let mut last = usize::MAX;
-        for (i, (k, g, _)) in m.shown.iter().enumerate() {
-            if m.grouped(p) && *g != last {
-                last = *g;
-                group_title(ui, *g, width, if i == 0 { 22.0 } else { 32.0 }, false);
-            }
-            if let Some(c) = two_line_row(ui, p, m, i, k, present, width) {
-                picked = Some(c);
-            }
-        }
-        ui.add_space(8.0);
-    });
-    footer(ui, width, footer_h, t("ajouter"));
-    picked
-}
-
-// ---- « minimal » : palette de commandes
-
-fn minimal(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: f32, height: f32) -> Option<Picked> {
-    let mut picked = None;
-    let token = p.group.map(|g| t(GROUPS[g].1));
-    let head = search_row(ui, p, m, width, 52.0, token);
-    let footer_h = 34.0;
-    let list_h = (height - head.height() - footer_h).max(160.0);
-    egui::ScrollArea::vertical().id_salt("kp-minimal-list").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_width(width);
-        ui.add_space(6.0);
-        if m.shown.is_empty() {
-            empty(ui, p, width);
-            return;
-        }
-        for (i, (k, _, _)) in m.shown.iter().enumerate() {
-            let sel = i == p.selected;
-            // Seule la ligne choisie déplie sa description.
-            let doc = sel.then(|| {
-                let mut j = LayoutJob::default();
-                j.append(&doc_text(k), 0.0, TextFormat { line_height: Some(18.0), ..TextFormat::simple(FontId::proportional(12.5), theme::MUTED) });
-                j.wrap.max_width = width - 20.0 - 28.0;
-                ui.painter().layout_job(j)
-            });
-            let h = 32.0 + doc.as_ref().map_or(0.0, |d| d.size().y + 10.0);
-            let (r, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-            let card = r.shrink2(vec2(10.0, 1.0));
-            row_fill(ui, card, &resp, sel, 8.0);
-            let pt = ui.painter();
-            let y1 = card.min.y + 15.0;
-            let def = one_line(pt, default_text(k), FontId::monospace(11.5), theme::FAINT, (card.width() * 0.4).min(220.0));
-            let dx = card.max.x - 14.0 - def.size().x;
-            at(pt, dx, y1, def);
-            let here = present.contains(&k.key);
-            let name = truncated(pt, name_job(k, &m.words, FontId::monospace(13.0), if sel { Color32::WHITE } else { theme::TEXT }), dx - card.min.x - 14.0 - if here { 34.0 } else { 14.0 });
-            let nr = at(pt, card.min.x + 14.0, y1, name);
-            if here {
-                icons::paint(pt, Icon::Check, Rect::from_center_size(pos2(nr.max.x + 12.0, y1), vec2(11.0, 11.0)), if sel { theme::ACCENT_TEXT } else { theme::FAINT });
-            }
-            if let Some(d) = doc {
-                pt.galley(pos2(card.min.x + 14.0, card.min.y + 30.0), d, theme::MUTED);
-            }
-            row_events(ui, p, i, r, &resp, k, present, &mut picked);
-        }
-        ui.add_space(8.0);
-    });
-    footer(ui, width, footer_h, t("ajouter"));
-    picked
-}
-
-// ---- la présentation d'origine : pastilles colorées
-
-fn current(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: f32, height: f32) -> Option<Picked> {
-    let mut picked = None;
-    let ctx = ui.ctx().clone();
-    // ---- recherche
-    let (row, _) = ui.allocate_exact_size(vec2(width, 50.0), Sense::hover());
-    let pt = ui.painter().clone();
-    let badge = Rect::from_center_size(pos2(row.min.x + 26.0, row.center().y), vec2(28.0, 28.0));
-    pt.rect_filled(badge, 8.0, widgets::alpha(theme::ACCENT, if p.query.is_empty() { 0.12 } else { 0.22 }));
-    icons::paint(&pt, Icon::Settings, Rect::from_center_size(badge.center(), vec2(15.0, 15.0)), theme::ACCENT_TEXT);
-    let g = pt.layout_no_wrap(m.count_label(p), FontId::proportional(12.0), theme::FAINT);
-    let right = row.max.x - 16.0 - g.size().x;
-    pt.galley(pos2(right, row.center().y - g.size().y / 2.0), g, theme::FAINT);
-    search_field(ui, Rect::from_min_max(pos2(row.min.x + 50.0, row.min.y), pos2(right - 12.0, row.max.y)), p, 15.5, t("Chercher une clé : police, défilement, IA…"));
-    widgets::gradient_rule(&pt, Rect::from_min_size(pos2(row.min.x, row.max.y - 1.0), vec2(row.width(), 1.0)), theme::ACCENT, theme::SQL_SPINE_BOTTOM);
-    // ---- pastilles des thèmes
-    ui.add_space(8.0);
-    // Une marge des deux côtés : une ligne de pastilles qui passe à la ligne reste alignée.
-    Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| {
-        ui.set_width(width - 24.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            let chip = |ui: &mut egui::Ui, label: &str, icon: Option<Icon>, color: Color32, on: bool| -> bool {
-                let g = ui.painter().layout_no_wrap(label.to_string(), widgets::medium(12.0), if on { Color32::WHITE } else { theme::MUTED });
-                let iw = if icon.is_some() { 18.0 } else { 0.0 };
-                let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 20.0 + iw, 26.0), Sense::click());
-                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
-                let pt = ui.painter();
-                let fill = if on { widgets::alpha(color, 0.32) } else { theme::mix(theme::RAISE, theme::RAISE_2, h) };
-                pt.rect(r, 13.0, fill, Stroke::new(1.0, if on { widgets::alpha(color, 0.8) } else { theme::BORDER }), StrokeKind::Inside);
-                if let Some(icon) = icon {
-                    icons::paint(pt, icon, Rect::from_center_size(pos2(r.min.x + 16.0, r.center().y), vec2(13.0, 13.0)), if on { Color32::WHITE } else { color });
-                }
-                pt.galley(pos2(r.min.x + 10.0 + iw, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
-                resp.clicked()
-            };
-            if chip(ui, t("Tout"), None, theme::ACCENT, p.group.is_none()) {
-                p.set_group(None);
-            }
-            for (gi, (name, _, icon, color)) in GROUPS.iter().enumerate() {
-                if chip(ui, t(name), Some(*icon), *color, p.group == Some(gi)) {
-                    p.set_group(if p.group == Some(gi) { None } else { Some(gi) });
-                }
-            }
-        });
-    });
-    ui.add_space(8.0);
-    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y, Stroke::new(1.0, theme::BORDER));
-    // ---- la liste
-    let footer_h = 34.0;
-    let list_h = (height - ui.min_rect().height() - footer_h).max(120.0);
-    egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_width(width);
-        if m.shown.is_empty() {
-            let (r, _) = ui.allocate_exact_size(vec2(width, 90.0), Sense::hover());
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, tr!("Aucune clé ne correspond à « {} »", p.query.trim()), FontId::proportional(13.0), theme::FAINT);
-            return;
-        }
-        let mut last_group = usize::MAX;
-        for (i, (k, g, _)) in m.shown.iter().enumerate() {
-            // Titre du thème (liste rangée, sans recherche).
-            if m.words.is_empty() && *g != last_group {
-                last_group = *g;
-                let (name, _, icon, color) = GROUPS[*g];
-                let (r, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
-                let pt = ui.painter();
-                icons::paint(pt, icon, Rect::from_center_size(pos2(r.min.x + 22.0, r.center().y + 3.0), vec2(13.0, 13.0)), color);
-                pt.text(pos2(r.min.x + 36.0, r.center().y + 3.0), Align2::LEFT_CENTER, t(name).to_uppercase(), widgets::semibold(11.0), widgets::alpha(color, 0.9));
-            }
-            let here = present.contains(&k.key);
-            let sel = i == p.selected;
-            let row_h = 58.0;
-            let (r, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-            let card = r.shrink2(vec2(8.0, 2.0));
-            let h = widgets::ease(&ctx, resp.id, resp.hovered() && !sel);
-            let pt = ui.painter();
-            let color = GROUPS[*g].3;
-            if sel {
-                pt.rect(card, 9.0, theme::mix(theme::SOLID, theme::ACCENT, 0.16), Stroke::new(1.0, widgets::alpha(theme::ACCENT, 0.55)), StrokeKind::Inside);
-                pt.rect_filled(Rect::from_min_size(pos2(card.min.x + 1.0, card.min.y + 10.0), vec2(3.0, card.height() - 20.0)), 1.5, theme::ACCENT);
-            } else if h > 0.0 {
-                pt.rect_filled(card, 9.0, theme::RAISE_2.gamma_multiply(0.7 * h));
-            }
-            let x0 = card.min.x + 14.0;
-            let y1 = card.min.y + 17.0;
-            // Nom (la partie cherchée en évidence), type, et valeur par défaut à droite.
-            let name_color = if here { theme::MUTED } else { theme::TEXT };
-            let g = pt.layout_job(name_job(k, &m.words, FontId::monospace(13.0), name_color));
-            pt.galley(pos2(x0, y1 - g.size().y / 2.0), g.clone(), name_color);
-            let mut x = x0 + g.size().x + 10.0;
-            let ty = pt.layout_no_wrap(k.type_name().to_string(), FontId::proportional(11.0), widgets::alpha(color, 0.95));
-            let tr_ = Rect::from_min_size(pos2(x, y1 - 9.0), vec2(ty.size().x + 14.0, 18.0));
-            pt.rect_filled(tr_, 9.0, widgets::alpha(color, 0.13));
-            pt.galley(pos2(tr_.min.x + 7.0, y1 - ty.size().y / 2.0), ty, color);
-            x = tr_.max.x + 6.0;
-            if here {
-                let pg = pt.layout_no_wrap(t("déjà présente").to_string(), FontId::proportional(11.0), theme::SUCCESS);
-                let pr = Rect::from_min_size(pos2(x, y1 - 9.0), vec2(pg.size().x + 22.0, 18.0));
-                pt.rect_filled(pr, 9.0, widgets::alpha(theme::SUCCESS, 0.12));
-                icons::paint(pt, Icon::Check, Rect::from_center_size(pos2(pr.min.x + 10.0, y1), vec2(10.0, 10.0)), theme::SUCCESS);
-                pt.galley(pos2(pr.min.x + 17.0, y1 - pg.size().y / 2.0), pg, theme::SUCCESS);
-                x = pr.max.x + 6.0;
-            }
-            let dg = one_line(pt, default_text(k), FontId::monospace(11.5), theme::FAINT, (card.max.x - 14.0 - x - 10.0).clamp(0.0, 200.0));
-            pt.galley(pos2(card.max.x - 14.0 - dg.size().x, y1 - dg.size().y / 2.0), dg, theme::FAINT);
-            // Description, une ligne (entière au survol).
-            let dgal = one_line(pt, doc_text(k), FontId::proportional(12.5), theme::MUTED, card.width() - 28.0);
-            let elided = dgal.elided;
-            pt.galley(pos2(x0, card.min.y + 39.0 - dgal.size().y / 2.0), dgal, theme::MUTED);
-            doc_tooltip(&resp, k, elided);
-            row_events(ui, p, i, r, &resp, k, present, &mut picked);
-        }
-    });
-    // ---- pied : les touches
-    footer(ui, width, footer_h, t("ajouter"));
-    picked
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_style_comes_from_its_name() {
-        assert_eq!(Style::parse("aurora"), Style::Aurora);
-        assert_eq!(Style::parse(" Split "), Style::Split);
-        assert_eq!(Style::parse("clean"), Style::Clean);
-        assert_eq!(Style::parse("minimal"), Style::Minimal);
-        assert_eq!(Style::parse(""), Style::Current);
-        assert_eq!(Style::parse("autre"), Style::Current);
-    }
 
     #[test]
     fn the_search_ignores_accents_and_filters_by_theme() {
