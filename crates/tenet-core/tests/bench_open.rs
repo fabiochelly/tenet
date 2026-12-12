@@ -53,6 +53,39 @@ fn bench_open() {
     time("local_marks après frappe", 1, || doc.local_marks().unused.len());
     time("separator_lines après frappe", 1, || doc.separator_lines().len());
     time("find_all $this", 5, || doc.find_all(&re, usize::MAX).len());
+    // Une ligne tapée caractère par caractère, puis Entrée : le coût moyen par touche de ce que
+    // l'éditeur recalcule à chaque version.
+    let line = doc.len_lines() / 2;
+    let p = doc.line_start(line);
+    doc.set_cursor(p, false);
+    let typed = "$total = $this->compute($client, 42) + strlen('abc');\n";
+    let (mut t_type, mut t_outline, mut t_hl60, mut t_hl120, mut t_calls, mut t_sep) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut worst_outline: f64 = 0.0;
+    for c in typed.chars() {
+        let t = Instant::now();
+        doc.type_text(&c.to_string());
+        t_type += ms(t);
+        let t = Instant::now();
+        doc.outline();
+        let o = ms(t);
+        worst_outline = worst_outline.max(o);
+        t_outline += o;
+        let t = Instant::now();
+        let _ = doc.highlight_lines(line.saturating_sub(30)..line + 30);
+        t_hl60 += ms(t);
+        let t = Instant::now();
+        let _ = doc.highlight_lines(line.saturating_sub(60)..line + 60);
+        t_hl120 += ms(t);
+        let t = Instant::now();
+        let _ = doc.calls_in_lines(line.saturating_sub(30)..line + 30);
+        t_calls += ms(t);
+        let t = Instant::now();
+        let _ = doc.separator_lines();
+        t_sep += ms(t);
+    }
+    let n = typed.chars().count() as f64;
+    eprintln!("par touche ({n} touches) : frappe {:.3} · outline {:.3} (pire {worst_outline:.3}) · coloration 60 l. {:.3} · 120 l. {:.3} · appels {:.3} · séparateurs {:.3} ms", t_type / n, t_outline / n, t_hl60 / n, t_hl120 / n, t_calls / n, t_sep / n);
 }
 
 /// Ouverture de plusieurs fichiers (rétablissement de la session) : l'un après l'autre, puis en
