@@ -1057,7 +1057,9 @@ mod tests {
         use std::time::Duration;
         let path = crate::settings::path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "{\n  \"breadcrumbs\": false,\n  \"tab_style\": \"pill\"\n}\n").unwrap();
+        // Le fichier de réglages des tests est partagé ; « fr » : la langue des autres tests.
+        let _lock = crate::i18n::TEST_LANG.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::write(&path, "{\n  \"breadcrumbs\": false,\n  \"tab_style\": \"pill\",\n  \"language\": \"fr\"\n}\n").unwrap();
         let dir = std::env::temp_dir().join(format!("tenet-form-ui-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let mut h = Harness::new(&dir, Some(&path));
