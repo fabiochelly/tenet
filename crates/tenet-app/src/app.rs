@@ -6579,12 +6579,21 @@ impl App {
                 let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), font, color);
                 job.wrap = egui::text::TextWrapping { max_width: (rect.right() - x - 48.0).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                 let g = painter.layout_job(job);
+                let name_end = x + 40.0 + g.size().x;
                 painter.galley(pos2(x + 40.0, widgets::snap(ui.ctx(), cy - g.size().y / 2.0)), g, color);
                 if errors {
                     painter.circle_filled(pos2(rect.right() - 14.0, cy), 3.0, theme::DANGER);
                 }
                 if is_excluded {
-                    painter.text(pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, t("exclu"), FontId::proportional(11.0), theme::FAINT);
+                    // Le nom passe d'abord : la mention prend la place qui reste, tronquée (…),
+                    // et disparaît s'il n'en reste presque pas.
+                    let room = rect.right() - 12.0 - (name_end + 8.0);
+                    if room >= 14.0 {
+                        let mut job = egui::text::LayoutJob::simple_singleline(t("exclu").to_string(), FontId::proportional(11.0), theme::FAINT);
+                        job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        let l = painter.layout_job(job);
+                        painter.galley(pos2(rect.right() - 12.0 - l.size().x, widgets::snap(ui.ctx(), cy - l.size().y / 2.0)), l, theme::FAINT);
+                    }
                 }
             }
             let mods = ui.input(|i| i.modifiers);
