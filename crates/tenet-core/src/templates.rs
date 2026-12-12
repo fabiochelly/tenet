@@ -330,8 +330,10 @@ const JS_POSTFIX: &[Postfix] = &[
     pf("if", "if (expr)", "if ($EXPR$) {\n\t$END$\n}"),
     pf("else", "if (!expr)", "if (!$EXPR$) {\n\t$END$\n}"),
     pf("not", "!expr", "!$EXPR$$END$"),
-    pf("for", "for (const v of expr)", "for (const $VALUE$ of $EXPR$) {\n\t$END$\n}"),
-    pf("foreach", "for (const v of expr)", "for (const $VALUE$ of $EXPR$) {\n\t$END$\n}"),
+    // Les trois boucles : par indice (longueur lue une fois), méthode forEach, for … of.
+    pf("for", "for (let i = 0, len = expr.length; i < len; i++)", "for (let i = 0, len = $EXPR$.length; i < len; i++) {\n\t$END$\n}"),
+    pf("forEach", "expr.forEach(v => {})", "$EXPR$.forEach($VALUE$ => {\n\t$END$\n});"),
+    pf("forof", "for (const v of expr)", "for (const $VALUE$ of $EXPR$) {\n\t$END$\n}"),
     pf("var", "const nom = expr;", "const $NAME$ = $EXPR$;$END$"),
     pf("let", "let nom = expr;", "let $NAME$ = $EXPR$;$END$"),
     pf("return", "return expr;", "return $EXPR$;$END$"),
@@ -679,5 +681,14 @@ mod tests {
 
     fn byte(s: &str, chars: usize) -> usize {
         s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
+    }
+
+    #[test]
+    fn javascript_has_the_three_loops() {
+        let get = |k: &str| postfixes(Language::JavaScript).iter().find(|p| p.key == k).unwrap();
+        let x = |k: &str| expand_postfix(get(k), Language::JavaScript, "users", "", "\t").text;
+        assert_eq!(x("for"), "for (let i = 0, len = users.length; i < len; i++) {\n\t\n}");
+        assert_eq!(x("forEach"), "users.forEach(user => {\n\t\n});");
+        assert_eq!(x("forof"), "for (const user of users) {\n\t\n}");
     }
 }
