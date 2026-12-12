@@ -136,6 +136,7 @@ pub enum Cmd {
     Tools,
     SqlDatabase,
     Databases,
+    Docker,
     // Déploiement
     Deployments,
     DeployUploadChanged,
@@ -331,6 +332,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::InstallServers, "install_servers", "Installer les serveurs de langage (LSP)", "", App),
     e(Cmd::Tools, "tools", "Outils externes (télécharger ruff, llama-server…)", "", App),
     e(Cmd::Databases, "databases", "Bases de données", "Alt-8", App),
+    e(Cmd::Docker, "docker", "Docker", "", App),
     e(Cmd::DeployMenu, "deploy_menu", "Menu de déploiement (puis Ctrl-U envoyer, Ctrl-D comparer)", "Ctrl-D", App),
     e(Cmd::Deployments, "deployments", "Déploiements…", "", App),
     e(Cmd::DeployUploadChanged, "deploy_upload_changed", "Envoyer les fichiers non commités", "", App),
@@ -482,7 +484,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
-    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::HttpRun), None, Some(Cmd::RunFile), Some(Cmd::RunScript), Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Settings), Some(Cmd::Keymap), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
+    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::Docker), Some(Cmd::HttpRun), None, Some(Cmd::RunFile), Some(Cmd::RunScript), Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Settings), Some(Cmd::Keymap), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Guide), Some(Cmd::Palette), None, Some(Cmd::SlowLog), Some(Cmd::About)]),
 ];
 
@@ -614,6 +616,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::InstallServers | Cmd::Tools => I::Pull,
         Cmd::SqlDatabase => I::IjSql,
         Cmd::Databases => I::Database,
+        Cmd::Docker => I::IjDocker,
         Cmd::Deployments | Cmd::DeployMenu | Cmd::DeployUploadChanged | Cmd::DeployUploadFile => I::Push,
         Cmd::DeployDownloadFile => I::Pull,
         Cmd::DeployCompare => I::Compare,
@@ -650,6 +653,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::DeployDownloadFile => "deploy download récupérer télécharger fichier sftp serveur",
         Cmd::DeployCompare => "deploy compare comparer serveur distant remote diff",
         Cmd::Databases => "database base donnees mysql sql requete table grid",
+        Cmd::Docker => "docker conteneurs containers compose images volumes réseaux networks podman ps logs journaux",
         Cmd::SqlDatabase => "sql database base mysql schema requete query validation",
         Cmd::GitCommit => "git commit valider message",
         Cmd::CompareWith => "diff compare comparer fichier deux fichiers",

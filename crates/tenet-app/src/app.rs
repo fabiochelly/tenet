@@ -262,6 +262,8 @@ enum Tab {
     Media(Box<crate::mediaview::MediaTab>),
     /// L'éditeur hexadécimal : les binaires, et tout fichier à la demande.
     Hex(Box<crate::hexview::HexTab>),
+    /// La vue Docker : conteneurs, images, volumes, réseaux.
+    Docker(Box<crate::dockerview::DockerTab>),
 }
 
 /// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
@@ -666,6 +668,7 @@ impl Tab {
             Tab::Sheet(s) => s.title(),
             Tab::Media(m) => m.title(),
             Tab::Hex(h) => h.title(),
+            Tab::Docker(d) => d.title(),
         }
     }
 }
@@ -3153,6 +3156,18 @@ impl App {
                     self.active = at;
                 }
             }
+            Cmd::Docker => {
+                if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Docker(_))) {
+                    self.active = i;
+                    if let Some(Tab::Docker(d)) = self.tabs.get_mut(i) {
+                        d.reload();
+                    }
+                } else {
+                    let at = (self.active + 1).min(self.tabs.len());
+                    self.tabs.insert(at, Tab::Docker(Box::default()));
+                    self.active = at;
+                }
+            }
             Cmd::GitOperations => {
                 let top = self.git_top();
                 self.overlay = Overlay::Git { query: String::new(), selected: 0, refs: crate::git::refs(ctx, &top) };
@@ -3566,6 +3581,7 @@ impl App {
             Some(Tab::Sheet(_)) => "tableau".into(),
             Some(Tab::Media(_)) => "aperçu".into(),
             Some(Tab::Hex(h)) => format!("éditeur hexa ({} octets)", h.len()),
+            Some(Tab::Docker(_)) => "docker".into(),
             None => "aucun onglet".into(),
         };
         let title = self.tabs.get(self.active).map(|t| t.title()).unwrap_or_default();
@@ -6946,6 +6962,7 @@ impl App {
                         Tab::Hex(h) => h.path.display().to_string(),
                         Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
+                        Tab::Docker(_) => t("Conteneurs, images, volumes et réseaux Docker").to_string(),
                     });
                 }
                 // Onglet dessiné : une ligne de base de part et d'autre de l'onglet actif, qui
@@ -8493,7 +8510,7 @@ impl App {
                         Tab::Log(_) => Icon::IjCommit,
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
-                        Tab::Media(_) | Tab::Hex(_) => tab_icon(t, &title),
+                        Tab::Media(_) | Tab::Hex(_) | Tab::Docker(_) => tab_icon(t, &title),
                     };
                     all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
                 }
@@ -9144,6 +9161,7 @@ impl eframe::App for App {
                 }
                 "deploy" => self.run(&ctx, Cmd::Deployments),
                 "databases" => self.run(&ctx, Cmd::Databases),
+                "docker" => self.run(&ctx, Cmd::Docker),
                 "about" => self.run(&ctx, Cmd::About),
                 "softwrap" => self.run(&ctx, Cmd::SoftWrap),
                 "tools" => self.run(&ctx, Cmd::Tools),
@@ -9660,6 +9678,7 @@ impl eframe::App for App {
                 }
                 Some(Tab::Search(_)) => self.search_tab_ui(&ctx, ui),
                 Some(Tab::Log(l)) => l.show(ui),
+                Some(Tab::Docker(d)) => d.show(ui),
                 Some(Tab::Merge(m)) => m.show(ui, &metrics),
                 Some(Tab::Folder(f)) => f.show(ui),
                 Some(Tab::Sheet(s)) => s.show(ui),
@@ -9865,6 +9884,17 @@ impl eframe::App for App {
             }
             if open {
                 self.open(&ctx, &path, None);
+            }
+        }
+        // Docker : un shell ou des journaux dans un terminal intégré.
+        let docker_term = match self.tabs.get_mut(self.active) {
+            Some(Tab::Docker(d)) => d.terminal_request.take(),
+            _ => None,
+        };
+        if let Some((name, cmd)) = docker_term {
+            self.new_terminal(&ctx, Some(&cmd));
+            if let Some(term) = self.terminals.last_mut() {
+                term.rename(&name);
             }
         }
         // Journal git : comparer un fichier entre un commit et son parent (lecture seule).
@@ -10871,6 +10901,7 @@ fn tab_icon(tab: &Tab, title: &str) -> Icon {
             crate::mediaview::Kind::Binary => Icon::IjUnknown,
         },
         Tab::Hex(_) => Icon::IjUnknown,
+        Tab::Docker(_) => Icon::IjDocker,
     }
 }
 
