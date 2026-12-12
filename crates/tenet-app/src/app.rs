@@ -1022,6 +1022,12 @@ pub struct App {
     show_problems: bool,
     /// Les tests : dernière exécution, panneau des résultats, marques de la gouttière.
     tests: crate::testrun::Tests,
+    /// Le débogueur : session, panneau, expressions surveillées.
+    debugger: crate::debug::view::Debugger,
+    /// Points d'arrêt du projet (gardés dans sa session).
+    breakpoints: Vec<crate::debug::Breakpoint>,
+    /// Le dernier texte relu pour replacer les points d'arrêt : (fichier, version).
+    bp_seen: (Option<PathBuf>, u64),
     tabs: Vec<Tab>,
     active: usize,
     closed: Vec<PathBuf>,
@@ -1241,6 +1247,9 @@ impl App {
             show_tree: true,
             show_problems: false,
             tests: crate::testrun::Tests::default(),
+            debugger: Default::default(),
+            breakpoints: Vec::new(),
+            bp_seen: (None, u64::MAX),
             tabs: Vec::new(),
             active: 0,
             closed: Vec::new(),
@@ -1949,6 +1958,8 @@ impl App {
         self.recent_files.clear();
         self.bookmarks.clear();
         self.numbered.clear();
+        self.breakpoints.clear();
+        self.debugger.session = None;
         self.excluded.clear();
         self.sql_db = None;
         self.sql_checked.clear();
@@ -2225,6 +2236,8 @@ impl App {
             recent_files: self.recent_files.clone(),
             bookmarks: self.bookmarks.clone(),
             numbered: self.numbered.clone(),
+            breakpoints: self.breakpoints.clone(),
+            watches: self.debugger.watches.clone(),
             excluded: self.excluded.clone(),
             hide_excluded: self.hide_excluded,
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
@@ -2338,6 +2351,8 @@ impl App {
         self.recent_files = sess.recent_files.into_iter().filter(|p| p.is_file()).collect();
         self.bookmarks = sess.bookmarks.into_iter().filter(|b| b.0.is_file()).collect();
         self.numbered = sess.numbered.into_iter().filter(|b| b.1.is_file()).collect();
+        self.breakpoints = sess.breakpoints.into_iter().filter(|b| b.path.is_file()).collect();
+        self.debugger.watches = sess.watches;
         self.hide_excluded = sess.hide_excluded;
         self.excluded = sess.excluded.into_iter().filter(|d| d.starts_with(&self.root) && d.is_dir()).collect();
         self.sql_db = sess.sql_db.map(|(c, d)| crate::sqlcheck::SqlDb::open(ctx, &c, &d));
@@ -2695,7 +2710,13 @@ impl App {
     }
 
     /// Un outil vient d'être installé (fenêtre des outils) : ce qui en dépend repart.
-    fn tool_installed(&mut self, id: &str) {
+    fn tool_installed(&mut self, ctx: &egui::Context, id: &str) {
+        // Un débogage attendait cet adaptateur (ou Node.js) : il part.
+        if let Some((want, req)) = self.debugger.waiting.clone()
+            && (want == id || id == "node")
+        {
+            self.debugger.start(ctx, req, self.breakpoints.clone());
+        }
         match id {
             // L'autocomplétion relance son serveur avec le nouveau programme ou modèle.
             "llama" | "model-fim" | "model-instruct" => self.ai = None,
@@ -2749,8 +2770,12 @@ impl App {
             let db_mode = self.db_mode;
             // Onglet de données : il garde ses touches (Ctrl-S, Ctrl-Z, Ctrl-F, Ctrl-G, F2, F3,
             // Ctrl-D, Ctrl-E, Ctrl-B…) ; à tenet, celles de la fenêtre, des onglets et du projet.
+            let debugging = self.debugger.active();
             let allow = |cmd: Cmd| {
-                !(term_focused && cmd != Cmd::Terminal)
+                // F7, F8, Maj-F8, Ctrl-F2, Ctrl-F5 : au débogueur seulement pendant une session
+                // (la comparaison garde F7 pour aller à la différence suivante).
+                !(!debugging && matches!(cmd, Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugStop | Cmd::DebugRestart | Cmd::DebugResume))
+                    && !(term_focused && cmd != Cmd::Terminal)
                     && !(db_mode && !matches!(cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::Keymap | Cmd::FindInProject))
                     && !(sheet_mode && !SHEET_KEEPS.contains(&cmd))
             };
@@ -3201,6 +3226,37 @@ impl App {
                 }
             }
             Cmd::ToggleTests => self.tests.panel = !self.tests.panel,
+            Cmd::Debug => self.debug_current(ctx, false),
+            Cmd::DebugListen => {
+                if self.debugger.listening() {
+                    self.debugger.send(crate::debug::session::Order::Stop);
+                } else {
+                    self.debug_current(ctx, true);
+                }
+            }
+            Cmd::ToggleBreakpoint => {
+                if let Some(t) = self.editor()
+                    && let Some(path) = t.doc.path.clone()
+                {
+                    let line = t.doc.line_of(t.doc.primary().head);
+                    self.toggle_breakpoint(&path, line);
+                }
+            }
+            Cmd::DebugResume => {
+                self.debugger.control(crate::debug::view::Control::Continue);
+            }
+            Cmd::DebugStepOver => {
+                self.debugger.control(crate::debug::view::Control::StepOver);
+            }
+            Cmd::DebugStepInto => {
+                self.debugger.control(crate::debug::view::Control::StepInto);
+            }
+            Cmd::DebugStepOut => {
+                self.debugger.control(crate::debug::view::Control::StepOut);
+            }
+            Cmd::DebugStop => self.debugger.send(crate::debug::session::Order::Stop),
+            Cmd::DebugRestart => self.debug_restart(ctx),
+            Cmd::ToggleDebug => self.debugger.panel = !self.debugger.panel,
             Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
             Cmd::ZoomIn => self.zoom(ctx, 1.0),
             Cmd::ZoomOut => self.zoom(ctx, -1.0),
@@ -3244,6 +3300,10 @@ impl App {
                 if let Some(t) = self.editor() {
                     t.view.focus();
                 }
+            }
+            // F9 pendant une pause du débogueur : reprendre (comme IntelliJ).
+            Cmd::Analyze if self.debugger.paused() => {
+                self.debugger.control(crate::debug::view::Control::Continue);
             }
             Cmd::Analyze => {
                 if let Some(t) = self.editor()
@@ -4195,7 +4255,7 @@ impl App {
 
     /// Les commandes à cocher dans la barre des menus de macOS.
     #[cfg(target_os = "macos")]
-    const CHECKABLE: [Cmd; 6] = [Cmd::ToggleTree, Cmd::ToggleProblems, Cmd::ToggleTests, Cmd::ToggleSeparators, Cmd::SoftWrap, Cmd::ColumnMode];
+    const CHECKABLE: [Cmd; 7] = [Cmd::ToggleTree, Cmd::ToggleProblems, Cmd::ToggleTests, Cmd::ToggleDebug, Cmd::ToggleSeparators, Cmd::SoftWrap, Cmd::ColumnMode];
 
     /// L'état d'une commande à cocher dans les menus ; None pour les autres, et pour celles de
     /// l'éditeur sans onglet d'éditeur actif.
@@ -4204,6 +4264,7 @@ impl App {
             Cmd::ToggleTree => Some(self.show_tree),
             Cmd::ToggleProblems => Some(self.show_problems),
             Cmd::ToggleTests => Some(self.tests.panel),
+            Cmd::ToggleDebug => Some(self.debugger.panel),
             Cmd::ToggleSeparators => Some(self.settings.method_separators),
             Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => Some(if cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
@@ -4977,6 +5038,82 @@ impl App {
         let command = self.settings.test_command(&self.root);
         let req = crate::testrun::Request { root: self.root.clone(), file, scope, command };
         self.tests.start(ctx, req);
+    }
+
+    /// Maj-F9 : déboguer le test sous le curseur, le fichier, le script de package.json ; ou
+    /// (`listen`) écouter les connexions Xdebug. Tout le reste (devinettes, adaptateur) se fait
+    /// sur le fil de la session.
+    fn debug_current(&mut self, ctx: &egui::Context, listen: bool) {
+        let (file, line, text) = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => (t.doc.path.clone(), t.doc.line_of(t.doc.primary().head), t.doc.rope.to_string()),
+            _ => (None, 0, String::new()),
+        };
+        // Pas de fichier débogable sous la main : le dernier débogage.
+        let usable = file.as_deref().is_some_and(|f| crate::debug::debuggable(f) || f.file_name().is_some_and(|n| n == "package.json"));
+        if !listen
+            && !usable
+            && let Some(last) = self.debugger.session.as_ref().map(|s| s.request.clone())
+        {
+            self.debugger.start(ctx, last, self.breakpoints.clone());
+            return;
+        }
+        if !listen {
+            let active = self.active;
+            self.save_tab(ctx, active);
+        }
+        let req = crate::debug::launch::Request { root: self.root.clone(), file, line, text, listen };
+        self.debugger.start(ctx, req, self.breakpoints.clone());
+    }
+
+    fn debug_restart(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.debugger.session.as_ref().map(|s| s.request.clone()) else {
+            self.debug_current(ctx, false);
+            return;
+        };
+        self.save_all(ctx);
+        self.debugger.start(ctx, req, self.breakpoints.clone());
+    }
+
+    fn debug_action(&mut self, ctx: &egui::Context, a: crate::debug::view::Action) {
+        use crate::debug::view::Action as A;
+        match a {
+            A::Open(path, line) => self.open(ctx, &path, Some((line, 0))),
+            A::Restart => self.debug_restart(ctx),
+            A::Close => self.debugger.panel = false,
+        }
+    }
+
+    /// Pose ou retire un point d'arrêt ; la session en cours l'apprend aussitôt.
+    fn toggle_breakpoint(&mut self, path: &Path, line: usize) {
+        if !crate::debug::debuggable(path) {
+            self.message = Some((t("Points d'arrêt : Python, JavaScript, TypeScript, PHP et Rust seulement.").into(), false));
+            return;
+        }
+        let text = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) if t.doc.path.as_deref() == Some(path) && line < t.doc.len_lines() => t.doc.line_text(line).into_owned(),
+            _ => String::new(),
+        };
+        crate::debug::toggle(&mut self.breakpoints, path, line, &text);
+        self.breakpoints_changed(path);
+    }
+
+    /// Condition, message, activation d'un point d'arrêt (None : le retirer).
+    fn edit_breakpoint(&mut self, path: &Path, line: usize, change: Option<(String, String, bool)>) {
+        self.breakpoints.retain(|b| !(b.path == path && b.line == line));
+        if let Some((condition, log, disabled)) = change {
+            let text = match self.tabs.get(self.active) {
+                Some(Tab::Editor(t)) if t.doc.path.as_deref() == Some(path) && line < t.doc.len_lines() => t.doc.line_text(line).trim().to_string(),
+                _ => String::new(),
+            };
+            self.breakpoints.push(crate::debug::Breakpoint { path: path.to_path_buf(), line, text, condition: condition.trim().to_string(), log: log.trim().to_string(), disabled });
+        }
+        self.breakpoints_changed(path);
+    }
+
+    fn breakpoints_changed(&mut self, path: &Path) {
+        let list: Vec<crate::debug::Breakpoint> = self.breakpoints.iter().filter(|b| b.path == path).cloned().collect();
+        self.debugger.send(crate::debug::session::Order::Breakpoints(path.to_path_buf(), list));
+        self.save_session();
     }
 
     fn tests_action(&mut self, ctx: &egui::Context, action: crate::testrun::Action) {
@@ -7211,6 +7348,11 @@ impl App {
                 let tip = format!("{reason}\n{}", t("Ouvert en texte brut : ni coloration, ni analyse, ni structure, ni serveur de langage. L'édition reste complète."));
                 ui.label(RichText::new(t("Mode simplifié")).size(12.0).color(theme::MUTED)).on_hover_text(tip);
             }
+            if let Some((text, color)) = self.debugger.status()
+                && ui.add(egui::Label::new(RichText::new(format!("◆ {text}")).size(12.0).color(color)).sense(Sense::click())).on_hover_text(t("Débogueur (Alt-5)")).clicked()
+            {
+                self.debugger.panel = !self.debugger.panel;
+            }
             if let Some((text, color)) = self.tests.status()
                 && ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click())).on_hover_text(t("Résultats des tests")).clicked()
             {
@@ -9322,7 +9464,7 @@ impl eframe::App for App {
         self.about.show(&ctx);
         self.tools_win.show(&ctx);
         for id in self.tools_win.take_installed() {
-            self.tool_installed(id);
+            self.tool_installed(&ctx, id);
         }
         for req in self.deploy_win.show(&ctx, &self.root.clone()) {
             match req {
@@ -9357,6 +9499,25 @@ impl eframe::App for App {
             self.tests.height = r.response.rect.height();
             if let Some(a) = r.inner {
                 self.tests_action(&ctx, a);
+            }
+        }
+        if let Some(a) = self.debugger.poll() {
+            self.debug_action(&ctx, a);
+        }
+        if let Some((path, line, change)) = self.debugger.edit_ui(&ctx) {
+            self.edit_breakpoint(&path, line, change);
+        }
+        if self.debugger.panel {
+            let height = if self.debugger.height < 80.0 { 300.0 } else { self.debugger.height };
+            let r = Panel::bottom("debugger")
+                .frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(10, 6)))
+                .resizable(true)
+                .default_size(height)
+                .size_range(120.0..=800.0)
+                .show(ui, |ui| self.debugger.panel_ui(ui));
+            self.debugger.height = r.response.rect.height();
+            if let Some(a) = r.inner {
+                self.debug_action(&ctx, a);
             }
         }
         if self.show_terminal && !self.terminals.is_empty() {
@@ -9463,6 +9624,43 @@ impl eframe::App for App {
                 (!names.is_empty() && it.all(same)).then_some(names)
             };
             crate::prof::mark(&mut prof, "contexte des indications");
+            let mut debug_marks: (bool, Vec<(usize, crate::editor::BreakMark)>, Option<usize>, Vec<(usize, String)>) = (false, Vec::new(), None, Vec::new());
+            if let Some(Tab::Editor(t)) = self.tabs.get(self.active)
+                && let Some(path) = t.doc.path.clone()
+                && crate::debug::debuggable(&path)
+                && t.doc.simplified.is_none()
+            {
+                let v = t.doc.version();
+                if self.bp_seen.0.as_ref() != Some(&path) || self.bp_seen.1 != v {
+                    let n = t.doc.len_lines();
+                    if crate::debug::relocate(&mut self.breakpoints, &path, n, |l| t.doc.line_text(l).into_owned()) {
+                        let list: Vec<crate::debug::Breakpoint> = self.breakpoints.iter().filter(|b| b.path == path).cloned().collect();
+                        self.debugger.send(crate::debug::session::Order::Breakpoints(path.clone(), list));
+                    }
+                    self.bp_seen = (Some(path.clone()), v);
+                }
+                use crate::editor::BreakMark;
+                let marks = self
+                    .breakpoints
+                    .iter()
+                    .filter(|b| b.path == path)
+                    .map(|b| {
+                        let m = if b.disabled {
+                            BreakMark::Disabled
+                        } else if self.debugger.rejected(&path, b.line).is_some() {
+                            BreakMark::Rejected
+                        } else if !b.condition.trim().is_empty() || !b.log.trim().is_empty() {
+                            BreakMark::Conditional
+                        } else {
+                            BreakMark::Normal
+                        };
+                        (b.line, m)
+                    })
+                    .collect();
+                let exec = self.debugger.exec_line(&path);
+                let inline = if exec.is_some() { self.debugger.inline_values(&path, |l| (l < t.doc.len_lines()).then(|| t.doc.line_text(l).into_owned())) } else { Vec::new() };
+                debug_marks = (true, marks, exec, inline);
+            }
             let (bookmark_lines, blame_lines) = match self.tabs.get_mut(self.active) {
                 Some(Tab::Editor(t)) => {
                     let marks = Self::bookmark_lines(&mut self.bookmarks, &mut self.numbered, t);
@@ -9584,6 +9782,7 @@ impl eframe::App for App {
             // keymap.json : ↺ devant les lignes changées.
             let revert_lines = self.keymap_marks();
             let mut script_click: Option<crate::scripts::Script> = None;
+            let mut bp_click: Option<(PathBuf, usize, Option<egui::Pos2>)> = None;
             // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
             // les aides qui lisent la structure ou tout le texte.
             let simple = matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if t.doc.simplified.is_some());
@@ -9621,6 +9820,10 @@ impl eframe::App for App {
                 param_names: (names_ctx.is_some() && !simple).then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
                 usage_count: (usage_index.is_some() && !simple).then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
                 inherit: &inherit_marks,
+                debuggable: debug_marks.0,
+                breakpoints: &debug_marks.1,
+                exec_line: debug_marks.2,
+                inline_values: &debug_marks.3,
             };
             // L'éditeur hexa a le clavier sauf terminal, bases de données ou fenêtre ouverte.
             let code_size = theme::code_size(self.settings.code_font_size);
@@ -9669,6 +9872,16 @@ impl eframe::App for App {
                         && let (Some(path), Some(mark)) = (t.doc.path.clone(), test_marks.iter().find(|m| m.line == line))
                     {
                         self.tests.open_menu(&ctx, path, mark.clone(), at);
+                    }
+                    if let Some(line) = t.view.breakpoint_click.take()
+                        && let Some(path) = t.doc.path.clone()
+                    {
+                        bp_click = Some((path, line, None));
+                    }
+                    if let Some((line, at)) = t.view.breakpoint_menu.take()
+                        && let Some(path) = t.doc.path.clone()
+                    {
+                        bp_click = Some((path, line, Some(at)));
                     }
                     if let Some(line) = t.view.revert_click.take()
                         && let Some(&(_, id)) = self.keymap_marks.1.iter().find(|m| m.0 == line)
@@ -9760,6 +9973,14 @@ impl eframe::App for App {
             }
             if let Some(s) = script_click {
                 self.run_script(&ctx, &s);
+            }
+            match bp_click {
+                Some((path, line, None)) => self.toggle_breakpoint(&path, line),
+                Some((path, line, Some(at))) => {
+                    let b = self.breakpoints.iter().find(|b| b.path == path && b.line == line).cloned().unwrap_or_default();
+                    self.debugger.edit = Some(crate::debug::view::BpEdit { path, line, condition: b.condition, log: b.log, disabled: b.disabled, at });
+                }
+                None => {}
             }
         });
         // Ce qui change après le dessin (réponse du serveur de langage, travail de fond…) n'est

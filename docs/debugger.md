@@ -46,7 +46,7 @@ en Rust :
 | Geste | Effet |
 |---|---|
 | Clic dans la gouttière (numéros de ligne) d'un fichier débogable | pose / retire un point d'arrêt |
-| Clic droit sur un point d'arrêt | condition, nombre de passages, message (point de trace), désactiver, retirer |
+| Clic droit sur un numéro de ligne | condition, message (point de trace), désactiver, retirer |
 | `Ctrl-F8` | point d'arrêt sur la ligne du curseur |
 | `Maj-F9` | **déboguer** : le test sous le curseur, sinon le fichier courant, sinon le dernier débogage |
 | `F9` (pendant une pause) | reprendre (hors pause, `F9` reste « Analyser ») |
@@ -56,6 +56,10 @@ en Rust :
 | Menu Outils › « Écouter les connexions Xdebug » | le combiné téléphone de PhpStorm : attend les requêtes web PHP |
 
 ### Pendant une pause
+
+(`F9` reprend ; `F7`, `F8`, `Maj-F8`, `Ctrl-F2`, `Ctrl-F5` ne vont au débogueur que pendant une
+session : hors session, la comparaison garde `F7`.)
+
 
 - La ligne d'exécution est surlignée, une flèche dans la gouttière ; l'onglet du fichier
   s'ouvre de lui-même.
@@ -72,18 +76,18 @@ en Rust :
 `Maj-F9` regarde l'onglet actif :
 
 1. **Test sous le curseur** (les ▶ de la gouttière, `testrun.rs`) : PHPUnit / Pest, Jest /
-   Vitest, `cargo test`, pytest → on débogue ce test seul.
+   Vitest, `cargo test`, pytest (`def test_…` d'un `test_*.py`) → on débogue ce test seul.
 2. **Sinon le fichier** selon son langage.
-3. **Sinon** (package.json…) : le script sous le curseur ; sinon le dernier débogage.
+3. **Sinon** : dans package.json, le script de la ligne ; ailleurs, la première configuration
+   de `.tenet/debug.json`, ou le dernier débogage.
 
 | Langage | Programme | Interpréteur cherché |
 |---|---|---|
 | Python | `program` = fichier courant (ou `module: "pytest"` + `fichier::test`) ; `cwd` = racine | `.venv`, `venv`, `env` du projet, `$VIRTUAL_ENV`, `poetry`/`uv` (`.venv`), sinon `python3` / `python` / `py` |
-| JS / TS | `pwa-node`, `program` = fichier ; un `.ts` passe par `tsx` / `ts-node` du projet s'il existe, sinon les source maps du `.js` compilé ; un script de package.json → `runtimeExecutable: npm`, `runtimeArgs: ["run", nom]` | `node` du PATH, de `.nvmrc` / mise, sinon celui de Tenet |
+| JS / TS | `pwa-node`, `program` = fichier ; un `.ts` passe par `tsx` du projet s'il existe, sinon Node (23.6 et plus retire les types) ; un script de package.json → `runtimeExecutable: npm` (ou pnpm, yarn, bun), `runtimeArgs: ["run", nom]` | `node` du PATH (mise, nvm…), sinon celui de Tenet |
 | PHP (local) | Tenet lance `php -dxdebug.mode=debug -dxdebug.start_with_request=yes -dxdebug.client_port=<port> fichier` ; vscode-php-debug écoute | `php` du PATH |
 | PHP (Docker) | voir § 4 | `docker compose exec` |
 | Rust | `cargo build --message-format=json` (ou `cargo test --no-run` pour un test), le binaire trouvé dans les messages | `cargo` |
-| C / C++ | l'exécutable du même nom que le fichier, à côté ou dans `build/` | — |
 
 Pas de choix à faire : quand il manque quelque chose, Tenet le dit (§ 6).
 
@@ -118,8 +122,10 @@ format de VS Code (`launch.json`), plus deux clés de Tenet :
 }
 ```
 
-`${workspaceFolder}`, `${file}`, `${fileDirname}` sont remplacés. Une configuration dont le
-`name` est choisi par la palette (« Déboguer : API ») part comme un débogage ordinaire.
+`${workspaceFolder}`, `${file}`, `${fileDirname}`, `${env:NOM}` sont remplacés. La première
+configuration part quand `Maj-F9` ne trouve rien à déboguer dans l'onglet (Chrome, attache à
+un processus, programme compilé à part…). `php` accepte aussi `port` (écoute) et `local: true`
+(ignorer Docker).
 
 ## 4. PHP
 
@@ -161,8 +167,7 @@ Tenet ne modifie **aucun** fichier de l'utilisateur et ne touche pas aux contene
      `internal: true`** (le cas de crmchelly : le réseau `back` n'a pas de sortie, mais le poste
      a bien `172.30.53.1` sur le pont, et le trafic vers lui ne passe pas par le routage bloqué).
      Tenet écoute alors sur `0.0.0.0` ;
-   - pare-feu du poste : si rien n'arrive au bout de 10 s, Tenet le signale et donne la règle à
-     ajouter.
+   - pare-feu du poste : il doit laisser entrer le port 9003 depuis le pont Docker (ufw, firewalld).
 5. **Script CLI dans le conteneur** : `docker compose exec -T app php -dxdebug.mode=debug
    -dxdebug.start_with_request=yes -dxdebug.client_host=<passerelle>
    -dxdebug.client_port=<port> /var/www/crm/chemin/du/script.php`.
@@ -213,6 +218,22 @@ Toujours une phrase qui dit quoi faire, jamais un code d'erreur seul :
 - `node` introuvable → proposé à l'installation (outil Node.js) ;
 - Xdebug absent (local ou conteneur) → la commande ou les lignes à ajouter (§ 4) ;
 - conteneur arrêté → « Le service app ne tourne pas : `docker compose up -d app` » ;
-- aucune connexion Xdebug au bout de 10 s → adresse et port attendus, pare-feu, `xdebug.mode` ;
+- écoute Xdebug : l'adresse et le port attendus sont écrits dans la console ;
 - l'adaptateur meurt → ses dernières lignes d'erreur dans la console ;
 - point d'arrêt refusé (ligne vide, fichier non chargé) → pastille grise et la raison au survol.
+
+## 7. Vérifié
+
+Tests `#[ignore]` qui lancent les vrais adaptateurs (`TENET_DEBUG_ADAPTERS=<dossier>` : les
+archives dépaquetées, rangées comme dans `<données>/tools/`) :
+
+```
+TENET_DEBUG_ADAPTERS=… cargo test --profile fast -p tenet-app dap_real -- --ignored
+```
+
+- Python (debugpy 1.8.22), Node (js-debug 1.151.0, session fille comprise), Rust (CodeLLDB
+  1.12.3, après `cargo build`) : arrêt au point d'arrêt, cadre, variable, valeurs en ligne,
+  expression surveillée, sortie du programme, fin ;
+- PHP : l'écoute de vscode-php-debug ; le script avec Xdebug seulement si `php -m` le cite ;
+- Docker (lecture seule, `TENET_DEBUG_DOCKER_ROOT=<projet>`) : service, correspondances de
+  chemins et `client_host` d'un vrai projet compose.
