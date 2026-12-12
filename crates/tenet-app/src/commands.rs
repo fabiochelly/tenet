@@ -73,6 +73,8 @@ pub enum Cmd {
     PrevTab,
     // Code
     Complete,
+    EmmetExpand,
+    ToggleEmmet,
     Fold,
     Unfold,
     FoldAll,
@@ -318,6 +320,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::SurroundWith, "surround_with", "Entourer de…", "Ctrl-Alt-T", App),
     e(Cmd::InsertTemplate, "insert_template", "Insérer un modèle…", "Ctrl-Alt-J", App),
     e(Cmd::EditTemplates, "edit_templates", "Modèles de code…", "", App),
+    e(Cmd::EmmetExpand, "emmet_expand", "Développer l'abréviation Emmet", "Ctrl-Alt-Maj-J", Editor),
+    e(Cmd::ToggleEmmet, "toggle_emmet", "Emmet (Tab déploie les abréviations)", "", App),
     e(Cmd::ImportClass, "import_class", "Importer la classe…", "", App),
     e(Cmd::RecentFiles, "recent_files", "Fichiers récents…", "Ctrl-E", App),
     e(Cmd::NavBack, "nav_back", "Retour", "Alt-← · Ctrl-Alt-←", App),
@@ -511,7 +515,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
             Some(Cmd::PrevTab),
         ],
     ),
-    ("Code", &[Some(Cmd::Complete), Some(Cmd::Generate), Some(Cmd::SurroundWith), Some(Cmd::InsertTemplate), Some(Cmd::OptimizeImports), Some(Cmd::EditTemplates), None, Some(Cmd::Rename), Some(Cmd::Reformat), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None, Some(Cmd::Analyze), Some(Cmd::CompareWith), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)]),
+    ("Code", &[Some(Cmd::Complete), Some(Cmd::Generate), Some(Cmd::SurroundWith), Some(Cmd::InsertTemplate), Some(Cmd::EmmetExpand), Some(Cmd::ToggleEmmet), Some(Cmd::OptimizeImports), Some(Cmd::EditTemplates), None, Some(Cmd::Rename), Some(Cmd::Reformat), None, Some(Cmd::Fold), Some(Cmd::Unfold), Some(Cmd::FoldAll), Some(Cmd::UnfoldAll), None, Some(Cmd::Analyze), Some(Cmd::CompareWith), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)]),
     (
         "Refactoriser",
         &[Some(Cmd::Rename), Some(Cmd::ChangeSignature), None, Some(Cmd::ExtractVariable), Some(Cmd::ExtractConstant), Some(Cmd::ExtractMethod), Some(Cmd::InlineVariable), None, Some(Cmd::MoveClass)],
@@ -625,7 +629,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::Rename => I::Edit,
         Cmd::ExtractVariable | Cmd::ExtractConstant | Cmd::ExtractMethod | Cmd::InlineVariable | Cmd::ChangeSignature => I::Code,
         Cmd::MoveClass => I::FilePlus,
-        Cmd::Generate | Cmd::InsertTemplate | Cmd::SurroundWith => I::Code,
+        Cmd::Generate | Cmd::InsertTemplate | Cmd::SurroundWith | Cmd::EmmetExpand | Cmd::ToggleEmmet => I::Code,
         Cmd::OptimizeImports | Cmd::ImportClass => I::Rows,
         Cmd::EditTemplates => I::Edit,
         Cmd::NavBack => I::Undo,
@@ -682,6 +686,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
     match cmd {
         Cmd::DiffHead => "diff git head compare différences",
         Cmd::SoftWrap => "soft wrap word wrap retour ligne lignes longues coupure",
+        Cmd::EmmetExpand | Cmd::ToggleEmmet => "emmet zen coding html css jsx abréviation abbreviation expand développer balises tags",
         Cmd::ColumnMode => "column selection colonne rectangle bloc block multicurseur",
         Cmd::InstallServers => "lsp language server intelephense typescript pyright basedpyright npm node installer serveur",
         Cmd::Tools => "outils tools dépendances dependencies télécharger download installer install llama llama-server modèle model gguf ruff ty oxlint node npm police font emoji git",

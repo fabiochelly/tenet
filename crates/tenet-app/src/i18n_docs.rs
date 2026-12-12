@@ -73,6 +73,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Una comilla o un paréntesis escrito sobre una selección la rodea.",
     ),
     (
+        "Emmet : Tab déploie l'abréviation avant le curseur (`ul>li*3`, `div.a#b`, `m10`, `df`) en HTML, en JSX et en CSS ; la liste de complétion la montre déployée.",
+        "Emmet: Tab expands the abbreviation before the cursor (`ul>li*3`, `div.a#b`, `m10`, `df`) in HTML, JSX and CSS; the completion list shows it expanded.",
+        "Emmet: Tab despliega la abreviatura antes del cursor (`ul>li*3`, `div.a#b`, `m10`, `df`) en HTML, JSX y CSS; la lista de autocompletado la muestra desplegada.",
+    ),
+    (
+        "Où Emmet s'applique : « html », « php » (hors de `<?php ?>`), « twig », « blade », « vue », « jsx », « tsx », « js », « css », « scss », « sass », « less ».",
+        "Where Emmet applies: “html”, “php” (outside `<?php ?>`), “twig”, “blade”, “vue”, “jsx”, “tsx”, “js”, “css”, “scss”, “sass”, “less”.",
+        "Dónde se aplica Emmet: «html», «php» (fuera de `<?php ?>`), «twig», «blade», «vue», «jsx», «tsx», «js», «css», «scss», «sass», «less».",
+    ),
+    (
         "Durées de frappe et d'image dans la barre d'état (diagnostic).",
         "Keystroke and frame times in the status bar (diagnostics).",
         "Tiempos de tecleo y de fotograma en la barra de estado (diagnóstico).",
