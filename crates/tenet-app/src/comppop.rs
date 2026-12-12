@@ -371,6 +371,11 @@ pub fn documentation(it: &CompItem, lang: Language, index: Option<&ProjectIndex>
 
 /// La couleur d'une proposition : sa catégorie de syntaxe, sinon celle de sa sorte.
 fn colors(it: &CompItem) -> (Color32, Color32) {
+    // Ce qui est intégré au langage prend la couleur de son logo (pas celle, plus criarde, des
+    // fonctions natives dans le code) ; le nom, éclairci pour le fond sombre.
+    if let Some((logo, light)) = lang_colors(it) {
+        return (logo, light);
+    }
     let (_, hl) = it.kind.badge(&it.label);
     let kind = hl.map_or(theme::MUTED, |h| theme::syntax(h).0);
     let label = match it.highlight.or(hl) {
@@ -378,6 +383,19 @@ fn colors(it: &CompItem) -> (Color32, Color32) {
         None => theme::code_text(),
     };
     (kind, label)
+}
+
+/// Couleur du logo du langage et sa version éclaircie, pour une proposition intégrée.
+fn lang_colors(it: &CompItem) -> Option<(Color32, Color32)> {
+    if it.scope != Scope::Builtin {
+        return None;
+    }
+    match it.origin.as_str() {
+        "PHP" => Some((theme::rgb(0x777bb4), theme::rgb(0x9a9dd0))),
+        "JavaScript" => Some((theme::rgb(0xc9b54a), theme::rgb(0xe0cf6a))),
+        "Python" => Some((theme::rgb(0x3776ab), theme::rgb(0x6c9fd0))),
+        _ => None,
+    }
 }
 
 /// Les caractères de `label` que le texte tapé désigne : son début, ou les initiales des mots
@@ -611,7 +629,7 @@ fn paint_badge(p: &egui::Painter, it: &CompItem, br: Rect, kc: Color32, sel: boo
     }
     let (letter, _) = it.kind.badge(&it.label);
     let builtin = it.scope == Scope::Builtin;
-    let (fill, ink) = if builtin { (theme::mix(theme::SOLID, kc, 0.88), theme::SOLID) } else { (theme::mix(theme::SOLID, kc, if sel { 0.30 } else { 0.17 }), kc) };
+    let (fill, ink) = if builtin { (kc, Color32::from_rgb(0xf4, 0xf4, 0xfa)) } else { (theme::mix(theme::SOLID, kc, if sel { 0.30 } else { 0.17 }), kc) };
     p.rect(br, 5.0, fill, Stroke::new(1.0, widgets::alpha(kc, if builtin { 0.0 } else { 0.30 })), StrokeKind::Inside);
     let size = if letter.chars().count() > 1 { br.height() * 0.5 } else { br.height() * 0.62 };
     p.text(br.center() + vec2(0.0, 0.5), Align2::CENTER_CENTER, letter, widgets::semibold(size), ink);
@@ -633,10 +651,10 @@ fn paint_origin(p: &egui::Painter, it: &CompItem, right: f32, cy: f32, font: &Fo
     };
     match it.scope {
         Scope::Builtin if !it.origin.is_empty() => {
-            let ink = kc;
+            let ink = lang_colors(it).map_or(kc, |c| c.1);
             let g = p.layout_no_wrap(it.origin.clone(), widgets::semibold(10.5), ink);
             let pr = Rect::from_min_size(pos2(right - g.size().x - 12.0, cy - 8.0), vec2(g.size().x + 12.0, 16.0));
-            p.rect_filled(pr, 4.0, widgets::alpha(kc, 0.14));
+            p.rect_filled(pr, 4.0, widgets::alpha(kc, 0.22));
             p.galley(pos2(pr.left() + 6.0, cy - g.size().y / 2.0), g, ink);
             pr.width()
         }
@@ -676,7 +694,7 @@ fn doc_panel(ctx: &egui::Context, layer: LayerId, d: &Doc, s: &Shown, m: &Metric
     let body = FontId::proportional(12.5);
     let mut parts: Vec<(std::sync::Arc<egui::Galley>, f32)> = Vec::new();
     // En-tête : la sorte, dans une pastille de sa couleur.
-    let chip = p.layout_no_wrap(it.kind.name().to_uppercase(), widgets::semibold(10.0), kc);
+    let chip = p.layout_no_wrap(it.kind.name().to_uppercase(), widgets::semibold(10.0), lang_colors(it).map_or(kc, |c| c.1));
     let sig_job = match &d.sig {
         Some(sig) => crate::docpop::signature_job(s.lang, sig, None, &mono, inner),
         None => {
@@ -748,6 +766,14 @@ mod tests {
         assert_eq!(family_at(&doc, 8), Some(Family::Php));
         doc = tenet_core::Document::new("<script>a</script>\n<?php $x", Language::Php);
         assert_eq!(family_at(&doc, doc.rope.len_chars()), Some(Family::Php));
+    }
+
+    #[test]
+    fn php_builtins_take_the_logo_mauve() {
+        let it = CompItem { label: "strlen".into(), kind: Kind::Builtin, scope: Scope::Builtin, origin: "PHP".into(), ..Default::default() };
+        assert_eq!(colors(&it), (theme::rgb(0x777bb4), theme::rgb(0x9a9dd0)));
+        let local = CompItem { label: "go".into(), kind: Kind::Function, scope: Scope::Here, ..Default::default() };
+        assert_eq!(colors(&local).0, theme::syntax(Highlight::Function).0);
     }
 
     #[test]
