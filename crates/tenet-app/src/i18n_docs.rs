@@ -263,8 +263,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Diagnósticos mostrados en el editor: «errors» (solo los errores), «important» (errores y advertencias; las advertencias débiles en punteado discreto, fuera del margen y de la barra de desplazamiento), «all» (todo, con punto y marca).",
     ),
     (
-        "Gravité choisie par code (« possibly-null-array-access »: « weak »…) : « error », « warning », « weak », « info » ou « off ». Remplace celle de l'analyseur et celle de tenet. Par projet : le même objet dans `.tenet/inspections.json` à la racine du projet.",
-        "Severity chosen per code (“possibly-null-array-access”: “weak”…): “error”, “warning”, “weak”, “info” or “off”. Overrides the analyzer's and tenet's. Per project: the same object in `.tenet/inspections.json` at the project root.",
-        "Gravedad elegida por código («possibly-null-array-access»: «weak»…): «error», «warning», «weak», «info» u «off». Sustituye a la del analizador y a la de tenet. Por proyecto: el mismo objeto en `.tenet/inspections.json` en la raíz del proyecto.",
+        "Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en cochant. Par projet : le même objet dans `.tenet/inspections.json`.",
+        "Severity of each inspection, by code: “error”, “warning”, “weak”, “info” or “off”. The easiest way: the form to the right of settings.json, where you pick it with a click. Per project: the same object in `.tenet/inspections.json`.",
+        "Gravedad de cada inspección, por código: «error», «warning», «weak», «info» u «off». Lo más sencillo: el formulario a la derecha de settings.json, donde se elige marcando. Por proyecto: el mismo objeto en `.tenet/inspections.json`.",
     ),
 ];
