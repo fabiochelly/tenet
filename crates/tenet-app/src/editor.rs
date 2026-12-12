@@ -2096,6 +2096,10 @@ impl EditorView {
             doc.outline();
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
+        if opts.separators {
+            doc.outline();
+            crate::prof::mark(&mut sp, "structure");
+        }
         if opts.separators && self.separators.0 != (doc.version(), doc.outline_stamp()) {
             let lines = doc.separator_lines().into_iter().collect();
             self.separators = ((doc.version(), doc.outline_stamp()), lines);
