@@ -55,7 +55,7 @@ fn system() -> String {
 
 fn table() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
     static T: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
-    T.get_or_init(|| TABLE.iter().chain(crate::i18n_code::TABLE).map(|&(fr, en, es)| (fr, (en, es))).collect())
+    T.get_or_init(|| TABLE.iter().chain(crate::i18n_code::TABLE).chain(crate::i18n_docs::TABLE).map(|&(fr, en, es)| (fr, (en, es))).collect())
 }
 
 /// Un texte de l'interface dans la langue choisie.
@@ -374,6 +374,15 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("déjà présente", "already set", "ya presente"),
     ("ajouter", "add", "añadir"),
     ("thème suivant", "next topic", "tema siguiente"),
+    ("Chercher dans ce thème…", "Search this topic…", "Buscar en este tema…"),
+    ("Thèmes", "Topics", "Temas"),
+    ("Analyse", "Analysis", "Análisis"),
+    ("IA", "AI", "IA"),
+    ("Type", "Type", "Tipo"),
+    ("Défaut", "Default", "Por defecto"),
+    ("Valeurs", "Values", "Valores"),
+    ("Ajouter", "Add", "Añadir"),
+    ("Aller à la clé", "Go to the key", "Ir a la clave"),
     ("Scripts du projet", "Project scripts", "Scripts del proyecto"),
     ("Script…", "Script…", "Script…"),
     ("Aucun script trouvé (package.json, composer.json, Makefile).", "No script found (package.json, composer.json, Makefile).", "No se encontró ningún script (package.json, composer.json, Makefile)."),
@@ -2729,17 +2738,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Remplacement", "Overwrite", "Sobrescritura"),
     ("{} octets par ligne", "{} bytes per row", "{} bytes por fila"),
     ("Les modifications de l'éditeur ne sont pas enregistrées : l'éditeur hexa montre le fichier du disque", "The editor has unsaved changes: the hex editor shows the file on disk", "El editor tiene cambios sin guardar: el editor hexadecimal muestra el archivo del disco"),
-    // Réglages : barre de défilement (descriptions des clés de settings.json)
-    (
-        "Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white » (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol), « minimal » (pouce seul, qui s'efface quand on ne défile plus).",
-        "Scrollbar thumb: “frame” (accent outline, default), “frame-white” (the same outline, in white), “glass” (light glass, one-pixel rim), “pill” (thin pill that widens on hover), “line” (accent line that turns into a thumb on hover), “minimal” (thumb only, fades out when you stop scrolling).",
-        "Control de la barra de desplazamiento: «frame» (marco de acento, por defecto), «frame-white» (el mismo marco, en blanco), «glass» (cristal claro, borde de un píxel), «pill» (píldora fina que se ensancha al pasar el ratón), «line» (trazo de acento que se convierte en control al pasar el ratón), «minimal» (solo el control, que se desvanece al dejar de desplazarse).",
-    ),
-    (
-        "Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).",
-        "Corner radius of the scrollbar thumb, in pixels (0: square corners, 11 at most).",
-        "Radio de las esquinas del control de la barra de desplazamiento, en píxeles (0: esquinas rectas, 11 como máximo).",
-    ),
     ("IA : {}", "AI: {}", "IA: {}"),
     ("IA : {}…", "AI: {}…", "IA: {}…"),
     ("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées", "Completion by a remote AI (ai_completion_provider setting): a few lines around the cursor are sent to it", "Autocompletado por una IA remota (ajuste ai_completion_provider): se le envían unas líneas alrededor del cursor"),
@@ -2839,7 +2837,7 @@ mod tests {
         keys.extend(["Propriétés promues (PHP 8)".to_string(), "Setters chaînables (return $this)".to_string()]);
         let missing: Vec<&String> = keys.iter().filter(|k| !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "sans traduction : {missing:#?}");
-        assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len(), "entrée en double dans la table");
+        assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len() + crate::i18n_docs::TABLE.len(), "entrée en double dans la table");
     }
 
     #[test]
@@ -2876,11 +2874,10 @@ mod sense_tests {
 #[cfg(test)]
 mod settings_doc_tests {
     #[test]
-    fn the_scrollbar_keys_are_described_in_every_language() {
-        for key in ["scrollbar_style", "scrollbar_radius"] {
-            let doc = &crate::settings_help::keys().iter().find(|k| k.key == key).unwrap().doc;
-            let (en, es) = super::table().get(doc.as_str()).copied().unwrap_or_else(|| panic!("sans traduction : {doc}"));
-            assert!(!en.is_empty() && !es.is_empty());
+    fn every_key_is_described_in_every_language() {
+        for k in crate::settings_help::keys() {
+            let (en, es) = super::table().get(k.doc.as_str()).copied().unwrap_or_else(|| panic!("{} sans traduction : {}", k.key, k.doc));
+            assert!(!en.is_empty() && !es.is_empty() && en != k.doc && es != k.doc, "{}", k.key);
         }
     }
 }
