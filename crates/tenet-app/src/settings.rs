@@ -165,6 +165,8 @@ pub struct Settings {
     pub search_ignored: bool,
     /// Dossiers jamais parcourus par la recherche ni l'index (motifs fd / rg).
     pub search_exclude: Vec<String>,
+    /// Réappliquer une mise de côté (shelf) en retire les fichiers réappliqués, comme IntelliJ ; false : elle reste entière dans la liste.
+    pub shelf_remove_applied: bool,
     /// Analyseurs actifs : mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Les erreurs de syntaxe (tous langages)
     /// sont toujours signalées.
     pub linters: Vec<String>,
@@ -241,6 +243,7 @@ impl Default for Settings {
             method_background: "glass".into(),
             method_border: "thin".into(),
             search_ignored: true,
+            shelf_remove_applied: true,
             search_exclude: vec![".git".into(), "node_modules".into(), ".venv".into(), "__pycache__".into(), ".idea".into(), "target".into(), ".tenet".into()],
             linters: vec!["mago".into(), "phpstan".into(), "ruff".into(), "ty".into(), "oxlint".into()],
             lsp: BTreeMap::new(),
