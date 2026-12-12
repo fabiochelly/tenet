@@ -375,6 +375,8 @@ pub enum Outcome {
     None,
     Open(PathBuf, usize, usize),
     Replace,
+    /// Les résultats en multibuffer (extraits éditables).
+    Multibuffer,
 }
 
 #[derive(Clone, Copy)]
@@ -589,6 +591,21 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
         let g = painter.layout_no_wrap(e.clone(), FontId::proportional(12.0), theme::DANGER);
         rx -= g.size().x;
         painter.galley(pos2(rx, cy - g.size().y / 2.0), g, theme::DANGER);
+    }
+    // Les résultats en multibuffer : un extrait éditable autour de chacun.
+    if head.replace.is_none() && count > 0 {
+        let label = crate::i18n::t("Ouvrir en multibuffer");
+        let g = painter.layout_no_wrap(label.to_string(), widgets::semibold(12.5), theme::TEXT);
+        let r = Rect::from_min_max(pos2(rx - g.size().x - 44.0, cy - 14.0), pos2(rx, cy + 14.0));
+        let resp = ui.interact(r, ui.scope_id().with("open-multibuffer"), Sense::click());
+        let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+        painter.rect_filled(r, 8.0, theme::mix(theme::RAISE_2, theme::ACCENT_FILL, h * 0.6));
+        icons::paint(&painter, Icon::Layers, Rect::from_center_size(pos2(r.min.x + 18.0, cy), vec2(14.0, 14.0)), theme::ACCENT_TEXT);
+        painter.galley(pos2(r.min.x + 32.0, cy - g.size().y / 2.0), g, theme::TEXT);
+        let tip = crate::commands::with_keys(crate::i18n::t("Chaque résultat dans un extrait modifiable en place"), crate::commands::Cmd::OpenMultibuffer);
+        if resp.on_hover_text(tip).clicked() {
+            outcome = Outcome::Multibuffer;
+        }
     }
     if head.replace.is_some() {
         match head.replaced {

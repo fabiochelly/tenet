@@ -61,6 +61,11 @@ pub struct Settings {
     /// Requêtes SQL écrites sur plusieurs lignes : trait lumineux à leur gauche et étiquette
     /// « SQL » (avec la base qui les valide).
     pub sql_marker: bool,
+    /// Multibuffer (résultats, problèmes, modifications réunis dans un onglet éditable) : lignes
+    /// de contexte montrées de part et d'autre de chaque endroit.
+    pub multibuffer_context_lines: usize,
+    /// Multibuffer : lignes ajoutées à un extrait par ses boutons ↑ et ↓.
+    pub multibuffer_expand_lines: usize,
     /// Inspections de tenet (PHP) : appels, noms inconnus, erreurs fatales, fautes de frappe.
     pub inspections: bool,
     /// Inspections désactivées partout, par code (« possibly-null-array-access »…). Pour un
@@ -218,6 +223,8 @@ impl Default for Settings {
             highlight_usages: true,
             semantic_marks: true,
             sql_marker: true,
+            multibuffer_context_lines: 2,
+            multibuffer_expand_lines: 5,
             inspections: true,
             disabled_inspections: Vec::new(),
             diagnostics_level: "all".into(),

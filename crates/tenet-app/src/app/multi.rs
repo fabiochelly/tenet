@@ -1,0 +1,360 @@
+//! Le multibuffer dans l'application : ouvert depuis les résultats d'une recherche ou des
+//! usages, le panneau Problèmes ou les modifications git non commitées ; dessiné ; enregistré.
+//! Le modèle et la vue sont dans `crate::multibuffer`.
+
+use super::*;
+use crate::multibuffer::{self, Loc, MultiTab, Origin, Sources};
+
+/// Les documents des onglets de l'éditeur, de part et d'autre du multibuffer dessiné.
+pub(super) struct TabDocs<'a>(pub [&'a mut [Tab]; 2]);
+
+impl Sources for TabDocs<'_> {
+    fn doc(&mut self, path: &Path) -> Option<&mut Document> {
+        self.0.iter_mut().flat_map(|p| p.iter_mut()).find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some(&mut e.doc),
+            _ => None,
+        })
+    }
+}
+
+/// Au plus ce nombre de fichiers dans un multibuffer : chacun est ouvert et analysé.
+const MAX_FILES: usize = 300;
+/// Deux extraits d'un même fichier séparés d'au plus ces lignes n'en font qu'un.
+const MERGE_GAP: usize = 2;
+/// Un fichier nouveau (pas dans HEAD) : ses premières lignes seulement.
+const NEW_FILE_LINES: usize = 400;
+
+/// Le multibuffer actif dessiné ; ce qu'il demande (ouvrir, commande) revient à l'application.
+pub(super) fn frame(tabs: &mut [Tab], active: usize, ui: &mut Ui, root: &Path, m: &crate::editor::Metrics, opts: &ViewOptions, diags: &dyn Fn(&Path) -> Vec<Diagnostic>) -> Vec<multibuffer::Action> {
+    let (before, rest) = tabs.split_at_mut(active);
+    let Some((Tab::Multi(mt), after)) = rest.split_first_mut() else { return Vec::new() };
+    mt.show(ui, root, m, opts, diags, &mut TabDocs([before, after]))
+}
+
+impl App {
+    /// Ouvre un onglet multibuffer sur ces endroits. `bases` : le fichier dans HEAD (marques git
+    /// de la gouttière).
+    pub(super) fn open_multibuffer(&mut self, title: String, origin: Origin, locs: Vec<Loc>, bases: HashMap<PathBuf, Arc<Vec<String>>>) {
+        if locs.is_empty() {
+            self.message = Some((t("Rien à montrer en multibuffer").into(), false));
+            return;
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for l in &locs {
+            if seen.insert(l.path.clone()) {
+                files.push(l.path.clone());
+            }
+        }
+        let kept: HashSet<PathBuf> = files.iter().take(MAX_FILES).cloned().collect();
+        let dropped = locs.iter().filter(|l| !kept.contains(&l.path)).count();
+        let locs: Vec<Loc> = locs.into_iter().filter(|l| kept.contains(&l.path)).collect();
+        // Un fichier déjà ouvert en arrière-plan par un autre multibuffer passe dans un onglet :
+        // les deux le partagent (deux copies se contrediraient).
+        for p in &files {
+            if let Some(doc) = self.take_multi_own(p) {
+                let mut tab = EditorTab::new(doc);
+                tab.view.index = self.indexer.current();
+                self.tabs.push(Tab::Editor(Box::new(tab)));
+            }
+        }
+        // Les fichiers sans onglet : lus et analysés en parallèle.
+        let open: HashSet<PathBuf> = self.tabs.iter().filter_map(|t| if let Tab::Editor(e) = t { e.doc.path.clone() } else { None }).collect();
+        let missing: Vec<PathBuf> = files.iter().filter(|p| kept.contains(*p) && !open.contains(*p)).cloned().collect();
+        let own = preload(&missing);
+        let mut lens: HashMap<PathBuf, usize> = own.iter().map(|(p, d)| (p.clone(), d.len_lines())).collect();
+        for t in &self.tabs {
+            if let Tab::Editor(e) = t
+                && let Some(p) = &e.doc.path
+                && kept.contains(p)
+            {
+                lens.insert(p.clone(), e.doc.len_lines());
+            }
+        }
+        let spans = multibuffer::group(&locs, self.settings.multibuffer_context_lines, MERGE_GAP, &mut |p| lens.get(p).copied());
+        let expand = self.settings.multibuffer_expand_lines;
+        let mut tab = MultiTab::new(title, origin, spans, &mut TabDocs([&mut self.tabs[..], &mut []]), own, expand);
+        tab.bases = bases;
+        tab.dropped = dropped;
+        if let Some(e) = tab.buf.excerpts.first_mut() {
+            e.view.focus();
+        }
+        self.tabs.push(Tab::Multi(Box::new(tab)));
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Le document qu'un multibuffer a ouvert en arrière-plan pour ce fichier (repris par un
+    /// onglet qui s'ouvre).
+    pub(super) fn take_multi_own(&mut self, path: &Path) -> Option<Document> {
+        self.tabs.iter_mut().find_map(|t| if let Tab::Multi(m) = t { m.take_own(path) } else { None })
+    }
+
+    /// « Ouvrir en multibuffer » selon ce qui est affiché : les résultats de l'onglet de
+    /// recherche (ou d'usages) actif, sinon le panneau Problèmes ou Modifications ouvert,
+    /// sinon les problèmes.
+    pub(super) fn multibuffer_here(&mut self) {
+        if matches!(self.tabs.get(self.active), Some(Tab::Search(_))) {
+            self.multibuffer_from_search(self.active);
+        } else if self.show_tree && self.side_view == SideView::Changes {
+            self.multibuffer_from_changes();
+        } else {
+            self.multibuffer_from_problems();
+        }
+    }
+
+    /// Les résultats d'une recherche dans le projet ou des usages.
+    pub(super) fn multibuffer_from_search(&mut self, index: usize) {
+        let Some(Tab::Search(s)) = self.tabs.get(index) else { return };
+        let items = s.job.shared.lock().unwrap().items.clone();
+        let title = s.title.clone().unwrap_or_else(|| format!("« {} »", s.query));
+        let locs = items.iter().map(|h| Loc { path: self.root.join(&h.path), lines: h.line..h.line + 1, marks: h.ranges.iter().map(|&(a, b)| (h.line, a..b)).collect() }).collect();
+        self.open_multibuffer(title, Origin::Search, locs, HashMap::new());
+    }
+
+    /// Les problèmes du panneau Problèmes (ceux que les réglages montrent).
+    pub(super) fn multibuffer_from_problems(&mut self) {
+        let rules = self.diag_rules();
+        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> =
+            self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| rules.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
+        files.sort_by_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), (*p).clone()));
+        let mut locs = Vec::new();
+        for (path, mut diags) in files {
+            diags.sort_by_key(|d| (d.line, d.col));
+            for d in diags {
+                let end = d.end_line.max(d.line);
+                let marks = if end == d.line && d.end_col > d.col { vec![(d.line, d.col..d.end_col)] } else { Vec::new() };
+                locs.push(Loc { path: path.clone(), lines: d.line..(end + 1).min(d.line + 12), marks });
+            }
+        }
+        if locs.is_empty() {
+            self.message = Some((t("Aucun problème dans les fichiers analysés").into(), false));
+            return;
+        }
+        self.open_multibuffer(t("Problèmes").into(), Origin::Problems, locs, HashMap::new());
+    }
+
+    /// Les modifications git non commitées : un extrait par bloc modifié, éditable, avec ses
+    /// marques git dans la gouttière.
+    pub(super) fn multibuffer_from_changes(&mut self) {
+        use rayon::prelude::*;
+        let files = self.uncommitted_files();
+        if files.is_empty() {
+            self.message = Some((t("Aucune modification non commitée").into(), false));
+            return;
+        }
+        // Le texte actuel : celui de l'onglet s'il est ouvert, sinon le disque.
+        let current: Vec<(PathBuf, Option<String>)> = files
+            .iter()
+            .map(|p| {
+                let open = self.tabs.iter().find_map(|t| match t {
+                    Tab::Editor(e) if e.doc.path.as_deref() == Some(p.as_path()) => Some(e.doc.rope.to_string()),
+                    Tab::Multi(m) => m.own.get(p).map(|d| d.rope.to_string()),
+                    _ => None,
+                });
+                (p.clone(), open)
+            })
+            .collect();
+        let found: Vec<(PathBuf, Option<Arc<Vec<String>>>, Vec<Loc>)> = current
+            .into_par_iter()
+            .filter_map(|(path, text)| {
+                let text = text.or_else(|| std::fs::read_to_string(&path).ok())?;
+                let (dir, name) = (path.parent()?, path.file_name()?);
+                let spec = format!("HEAD:./{}", name.to_string_lossy());
+                let out = crate::platform::command("git").arg("-C").arg(dir).args(["show", &spec]).output().ok();
+                let base = out.filter(|o| o.status.success()).map(|o| Arc::new(String::from_utf8_lossy(&o.stdout).split('\n').map(str::to_string).collect::<Vec<_>>()));
+                let lines: Vec<&str> = text.split('\n').collect();
+                let locs = match &base {
+                    Some(b) => {
+                        tenet_core::diff::line_changes(b, &lines).into_iter().map(|c| Loc { path: path.clone(), lines: c.lines.start..c.lines.end.max(c.lines.start + 1), marks: Vec::new() }).collect()
+                    }
+                    None => vec![Loc { path: path.clone(), lines: 0..lines.len().min(NEW_FILE_LINES), marks: Vec::new() }],
+                };
+                Some((path, base, locs))
+            })
+            .collect();
+        let mut bases = HashMap::new();
+        let mut locs = Vec::new();
+        for (p, b, l) in found {
+            if let Some(b) = b {
+                bases.insert(p, b);
+            }
+            locs.extend(l);
+        }
+        if locs.is_empty() {
+            self.message = Some((t("Aucune modification non commitée").into(), false));
+            return;
+        }
+        self.open_multibuffer(t("Modifications non commitées").into(), Origin::Changes, locs, bases);
+    }
+
+    /// Ce que demande le multibuffer dessiné.
+    pub(super) fn multi_actions(&mut self, ctx: &egui::Context, actions: Vec<multibuffer::Action>) {
+        for a in actions {
+            match a {
+                multibuffer::Action::Open(p, line, col) => self.open(ctx, &p, Some((line, col))),
+                multibuffer::Action::Menu(cmd) => self.run(ctx, cmd),
+            }
+        }
+    }
+
+    /// Projette ce qui reste à projeter des multibuffers (avant un enregistrement).
+    pub(super) fn sync_multis(&mut self) {
+        for i in 0..self.tabs.len() {
+            let (before, rest) = self.tabs.split_at_mut(i);
+            if let Some((Tab::Multi(m), after)) = rest.split_first_mut() {
+                m.sync(&mut TabDocs([before, after]));
+            }
+        }
+    }
+
+    /// Enregistre les documents que les multibuffers ont ouverts en arrière-plan et modifiés.
+    /// Renvoie le nombre de fichiers enregistrés.
+    pub(super) fn save_multi_docs(&mut self, ctx: &egui::Context) -> usize {
+        self.sync_multis();
+        let mut saved: Vec<(PathBuf, Language, String)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for t in &mut self.tabs {
+            let Tab::Multi(m) = t else { continue };
+            for (p, d) in m.own.iter_mut().filter(|(_, d)| d.is_dirty()) {
+                match d.save() {
+                    Ok(()) => saved.push((p.clone(), d.language, d.rope.to_string())),
+                    Err(e) => errors.push(tr!("Échec de l'enregistrement de {} : {}", p.display(), e)),
+                }
+            }
+        }
+        for (path, lang, text) in &saved {
+            crate::history::record(path, text.clone());
+            self.linter.request(ctx, &self.root, path, *lang, text, Trigger::Save, &self.settings);
+            self.magod.text(path, text);
+            self.indexer.update_file(&self.root, path);
+        }
+        if !saved.is_empty() {
+            self.git_status = git_status(ctx, &self.root, &self.git_status);
+        }
+        if let Some(e) = errors.pop() {
+            self.message = Some((e, true));
+        }
+        saved.len()
+    }
+
+    /// Ctrl-S dans un multibuffer : tous les fichiers touchés, ouverts ou non.
+    pub(super) fn save_multi(&mut self, ctx: &egui::Context) {
+        let touched: Vec<PathBuf> = match self.tabs.get(self.active) {
+            Some(Tab::Multi(m)) => m.buf.touched.iter().cloned().collect(),
+            _ => return,
+        };
+        let mut n = self.save_multi_docs(ctx);
+        for p in touched {
+            if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_deref() == Some(p.as_path()) && e.doc.is_dirty())) {
+                n += usize::from(self.save_tab(ctx, i));
+            }
+        }
+        if !self.message.as_ref().is_some_and(|m| m.1) {
+            self.message = Some((tr!("Enregistré : {} fichier(s)", n), false));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bench::Harness;
+    use super::*;
+    use egui::{Key, Modifiers};
+    use std::time::Duration;
+
+    /// Le multibuffer d'une recherche, piloté comme dans l'application : ouvert depuis l'onglet
+    /// de résultats, une frappe au clavier dans un extrait va dans le fichier (non ouvert), une
+    /// ligne de plus décale l'extrait suivant, Ctrl-S enregistre, et le fichier ouvert ensuite
+    /// reprend le document.
+    #[test]
+    fn search_results_become_an_editable_multibuffer() {
+        let dir = std::env::temp_dir().join(format!("tenet-multibuffer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = |tag: &str| (0..60).map(|i| if i == 10 || i == 40 { format!("let {tag}_needle_{i} = {i};") } else { format!("// {tag} {i}") }).collect::<Vec<_>>().join("\n") + "\n";
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        std::fs::write(&a, body("a")).unwrap();
+        std::fs::write(&b, body("b")).unwrap();
+        let mut h = Harness::new(&dir, None);
+        let ctx = h.ctx.clone();
+        h.app.start_grep(&ctx, "needle".into(), None, false, None, None);
+        h.settle(Duration::from_secs(10));
+        let idx = h.app.active;
+        assert!(matches!(h.app.tabs.get(idx), Some(Tab::Search(_))));
+        h.cmd(Cmd::OpenMultibuffer);
+        h.settle(Duration::from_secs(5));
+        let Some(Tab::Multi(m)) = h.app.tabs.get(h.app.active) else { panic!("pas de multibuffer") };
+        // Deux fichiers, deux extraits chacun (lignes 10 et 40, loin l'une de l'autre).
+        assert_eq!(m.buf.excerpts.len(), 4, "{:?}", m.buf.excerpts.iter().map(|e| (e.path.clone(), e.lines.clone())).collect::<Vec<_>>());
+        let ctxl = h.app.settings.multibuffer_context_lines;
+        assert_eq!(m.buf.excerpts[0].lines, 10 - ctxl..11 + ctxl);
+        assert!(m.own.contains_key(&a) || m.own.contains_key(&b), "fichiers ouverts en arrière-plan");
+        let first = m.buf.excerpts[0].path.clone();
+        // Le premier extrait a le clavier : on va au bout de sa ligne de résultat et on tape.
+        h.frame(Vec::new());
+        assert_eq!(h.app.tabs.get(h.app.active).and_then(|t| if let Tab::Multi(m) = t { m.buf.focused() } else { None }), Some(0), "le premier extrait n'a pas le clavier");
+        h.keys(Key::ArrowDown, Modifiers::NONE, ctxl);
+        h.key(Key::End, Modifiers::NONE);
+        h.text(" // ok");
+        h.key(Key::Enter, Modifiers::NONE);
+        h.text("added();");
+        h.frame(Vec::new());
+        let Some(Tab::Multi(m)) = h.app.tabs.get_mut(h.app.active) else { panic!() };
+        let doc = m.own.get(&first).expect("document en arrière-plan");
+        assert_eq!(doc.line_text(10), format!("let {}_needle_10 = 10; // ok", if first == a { "a" } else { "b" }));
+        assert_eq!(doc.line_text(11).trim(), "added();");
+        // L'extrait suivant du même fichier a glissé d'une ligne.
+        assert_eq!(m.buf.excerpts[1].path, first);
+        assert_eq!(m.buf.excerpts[1].lines, 41 - ctxl..42 + ctxl);
+        // Ctrl-S : sur le disque.
+        h.key(Key::S, Modifiers::COMMAND);
+        let disk = std::fs::read_to_string(&first).unwrap();
+        assert!(disk.contains("needle_10 = 10; // ok\n"), "{disk}");
+        // Le fichier ouvert dans un onglet reprend le document du multibuffer.
+        h.open(&first);
+        let Some(Tab::Multi(m)) = h.app.tabs.iter().find(|t| matches!(t, Tab::Multi(_))) else { panic!() };
+        assert!(!m.own.contains_key(&first));
+        // Une frappe dans le multibuffer va maintenant dans l'onglet.
+        let mi = h.app.tabs.iter().position(|t| matches!(t, Tab::Multi(_))).unwrap();
+        h.app.active = mi;
+        if let Some(Tab::Multi(m)) = h.app.tabs.get_mut(mi) {
+            let e = &mut m.buf.excerpts[1];
+            let p = e.doc.pos(e.anchor - e.lines.start, 0);
+            e.doc.set_cursor(p, false);
+            e.doc.type_text("X");
+        }
+        h.frame(Vec::new());
+        let tab = h.app.tabs.iter().find_map(|t| if let Tab::Editor(e) = t { (e.doc.path.as_deref() == Some(first.as_path())).then_some(e) } else { None }).expect("onglet");
+        assert!(tab.doc.line_text(41).starts_with("Xlet "), "{}", tab.doc.line_text(41));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Les modifications git non commitées : un extrait par bloc, avec la base HEAD pour les
+    /// marques de la gouttière.
+    #[test]
+    fn uncommitted_changes_become_hunks() {
+        let dir = std::env::temp_dir().join(format!("tenet-multibuffer-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("c.txt");
+        let lines: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        std::fs::write(&f, lines.join("\n") + "\n").unwrap();
+        let git = |args: &[&str]| crate::platform::command("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "x"]);
+        let mut changed = lines.clone();
+        changed[20] = "changed 20".into();
+        changed[50] = "changed 50".into();
+        std::fs::write(&f, changed.join("\n") + "\n").unwrap();
+        let mut h = Harness::new(&dir, None);
+        h.settle(Duration::from_secs(5));
+        h.cmd(Cmd::MultibufferChanges);
+        let Some(Tab::Multi(m)) = h.app.tabs.get(h.app.active) else { panic!("pas de multibuffer : {:?}", h.app.message) };
+        let c = h.app.settings.multibuffer_context_lines;
+        assert_eq!(m.buf.excerpts.iter().map(|e| e.lines.clone()).collect::<Vec<_>>(), vec![20 - c..21 + c, 50 - c..51 + c]);
+        assert!(m.bases.contains_key(&f));
+        h.frame(Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

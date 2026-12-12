@@ -42,6 +42,7 @@ mod settingsform;
 mod inspectlevel;
 mod gitadv;
 mod gotoany;
+mod multi;
 #[cfg(test)]
 mod bench;
 
@@ -268,6 +269,8 @@ enum Tab {
     Hex(Box<crate::hexview::HexTab>),
     /// La vue Docker : conteneurs, images, volumes, réseaux.
     Docker(Box<crate::dockerview::DockerTab>),
+    /// Multibuffer : des extraits de plusieurs fichiers, modifiables en place.
+    Multi(Box<crate::multibuffer::MultiTab>),
 }
 
 /// Les vues du panneau de gauche, choisies par les mini-icônes du bas.
@@ -695,6 +698,7 @@ impl Tab {
             Tab::Media(m) => m.title(),
             Tab::Hex(h) => h.title(),
             Tab::Docker(d) => d.title(),
+            Tab::Multi(m) => m.title.clone(),
         }
     }
 }
@@ -1551,7 +1555,9 @@ impl App {
                 self.tabs.insert(at, Tab::Sheet(Box::new(crate::sheet::Sheet::open(path.clone(), text, ctx))));
                 at
             }
-            None => match self.preloaded.remove(&path).map_or_else(|| crate::prof::time("Document::open", || self.open_document(ctx, &path)), Ok) {
+            // Un document qu'un multibuffer a ouvert en arrière-plan : repris tel quel (avec ses
+            // modifications), le multibuffer le retrouve dans l'onglet.
+            None => match self.preloaded.remove(&path).or_else(|| self.take_multi_own(&path)).map_or_else(|| crate::prof::time("Document::open", || self.open_document(ctx, &path)), Ok) {
                 Ok(doc) => {
                     let text = doc.rope.to_string();
                     let lang = doc.language;
@@ -1798,6 +1804,7 @@ impl App {
     }
 
     fn save_all(&mut self, ctx: &egui::Context) {
+        self.save_multi_docs(ctx);
         for i in 0..self.tabs.len() {
             if matches!(&self.tabs[i], Tab::Editor(t) if t.doc.is_dirty() && t.doc.path.is_some()) {
                 self.save_tab(ctx, i);
@@ -1829,6 +1836,16 @@ impl App {
                 return;
             }
             self.closed.push(h.path.clone());
+        }
+        // Multibuffer : les fichiers qu'il a ouverts en arrière-plan et modifiés sont enregistrés.
+        if let Tab::Multi(m) = &self.tabs[index]
+            && m.dirty()
+        {
+            self.save_multi_docs(ctx);
+            if matches!(&self.tabs[index], Tab::Multi(m) if m.dirty()) {
+                self.active = index;
+                return;
+            }
         }
         if let Tab::Editor(t) = &self.tabs[index] {
             // Comme IntelliJ : un fichier modifié est enregistré, jamais perdu.
@@ -2928,8 +2945,18 @@ impl App {
 
     /// Commandes d'édition, sur le document actif. Faux si la commande n'en est pas une.
     fn run_edit(&mut self, ctx: &egui::Context, cmd: Cmd) -> bool {
-        let Some(t) = self.editor() else { return false };
-        let doc = &mut t.doc;
+        // L'éditeur actif, ou l'extrait de multibuffer qui a le clavier.
+        let (doc, view) = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => (&mut t.doc, &mut t.view),
+            Some(Tab::Multi(m)) => match m.buf.focused() {
+                Some(i) => {
+                    let e = &mut m.buf.excerpts[i];
+                    (&mut e.doc, &mut e.view)
+                }
+                None => return false,
+            },
+            _ => return false,
+        };
         match cmd {
             Cmd::Undo => {
                 doc.undo();
@@ -2954,11 +2981,11 @@ impl App {
             Cmd::ExpandSelection => {
                 let before = doc.sels.clone();
                 if doc.expand_selection() {
-                    t.view.sel_stack.push(before);
+                    view.sel_stack.push(before);
                 }
             }
             Cmd::ShrinkSelection => {
-                if let Some(prev) = t.view.sel_stack.pop() {
+                if let Some(prev) = view.sel_stack.pop() {
                     doc.primary = doc.primary.min(prev.len().saturating_sub(1));
                     doc.sels = prev;
                 }
@@ -2969,8 +2996,8 @@ impl App {
             Cmd::AllOccurrences => doc.select_all_occurrences(),
             Cmd::CursorAbove => doc.add_cursor_vertical(false),
             Cmd::CursorBelow => doc.add_cursor_vertical(true),
-            Cmd::ColumnMode => t.view.column_mode = !t.view.column_mode,
-            Cmd::SoftWrap => t.view.soft_wrap = !t.view.soft_wrap,
+            Cmd::ColumnMode => view.column_mode = !view.column_mode,
+            Cmd::SoftWrap => view.soft_wrap = !view.soft_wrap,
             Cmd::MoveLineUp => doc.move_lines(false),
             Cmd::MoveLineDown => doc.move_lines(true),
             Cmd::Indent => doc.indent(false),
@@ -2981,14 +3008,14 @@ impl App {
             Cmd::Unfold => doc.unfold_at_cursor(),
             Cmd::FoldAll => doc.fold_all(),
             Cmd::UnfoldAll => doc.unfold_all(),
-            Cmd::Complete => t.view.update_completion(&t.doc, true),
+            Cmd::Complete => view.update_completion(doc, true),
             Cmd::EmmetExpand => {
-                t.view.expand_emmet_at_cursor(doc);
+                view.expand_emmet_at_cursor(doc);
             }
             _ => return false,
         }
-        t.view.reveal();
-        t.view.focus();
+        view.reveal();
+        view.focus();
         true
     }
 
@@ -3097,8 +3124,14 @@ impl App {
                 if matches!(self.tabs.get(i), Some(Tab::Editor(_))) {
                     self.save_tab(ctx, i);
                 }
+                if matches!(self.tabs.get(i), Some(Tab::Multi(_))) {
+                    self.save_multi(ctx);
+                }
                 self.save_all(ctx);
             }
+            Cmd::OpenMultibuffer => self.multibuffer_here(),
+            Cmd::MultibufferProblems => self.multibuffer_from_problems(),
+            Cmd::MultibufferChanges => self.multibuffer_from_changes(),
             Cmd::SaveAs => self.start_dialog(ctx, DialogKind::SaveAs),
             Cmd::SaveAll => self.save_all(ctx),
             Cmd::CloseTab => self.close(ctx, self.active),
@@ -3796,6 +3829,7 @@ impl App {
             Some(Tab::Media(_)) => "aperçu".into(),
             Some(Tab::Hex(h)) => format!("éditeur hexa ({} octets)", h.len()),
             Some(Tab::Docker(_)) => "docker".into(),
+            Some(Tab::Multi(m)) => format!("multibuffer ({} extraits)", m.buf.excerpts.len()),
             None => "aucun onglet".into(),
         };
         let title = self.tabs.get(self.active).map(|t| t.title()).unwrap_or_default();
@@ -6368,12 +6402,14 @@ impl App {
         let push_tip = commands::with_keys(&if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer", ahead) } else { t("Pousser (push)").to_string() }, Cmd::GitPush);
         let ops_tip = &commands::with_keys(t("Branches, mises de côté…"), Cmd::GitOperations);
         let shelve_tip = &commands::with_keys(t("Mettre de côté des fichiers ou des blocs (shelve)…"), Cmd::GitShelve);
-        match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip), (Icon::Stash, shelve_tip)]) {
+        let multi_tip = commands::with_keys(t("Ouvrir les modifications en multibuffer"), Cmd::MultibufferChanges);
+        match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip), (Icon::Stash, shelve_tip), (Icon::Layers, &multi_tip)]) {
             Some(0) => self.refresh_git(ctx),
             Some(1) => self.run(ctx, Cmd::GitPush),
             Some(2) => self.run(ctx, Cmd::GitPull),
             Some(3) => self.run(ctx, Cmd::GitOperations),
             Some(4) => self.run(ctx, Cmd::GitShelve),
+            Some(5) => self.multibuffer_from_changes(),
             _ => {}
         }
         // Pastilles « à pousser / à tirer » sur les boutons.
@@ -6685,7 +6721,11 @@ impl App {
     }
 
     fn problems_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
-        Self::side_head(ctx, ui, t("Problèmes"), &[]);
+        let multi_tip = commands::with_keys(t("Ouvrir en multibuffer"), Cmd::MultibufferProblems);
+        if Self::side_head(ctx, ui, t("Problèmes"), &[(Icon::Layers, &multi_tip)]) == Some(0) {
+            self.multibuffer_from_problems();
+            return;
+        }
         let rules = self.diag_rules();
         let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| rules.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
         files.sort_by_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), (*p).clone()));
@@ -7234,6 +7274,7 @@ impl App {
                     let active = i == self.active;
                     let dirty = match tab {
                         Tab::Editor(t) => t.doc.is_dirty(),
+                        Tab::Multi(m) => m.dirty(),
                         Tab::Sheet(s) => s.dirty(),
                         Tab::Hex(h) => h.dirty(),
                         _ => false,
@@ -7371,6 +7412,7 @@ impl App {
                         Tab::Sheet(s) => s.path().map(|p| p.display().to_string()).unwrap_or_else(|| s.title()),
                         Tab::Log(l) => l.file.as_ref().map_or_else(|| l.top.display().to_string(), |f| f.display().to_string()),
                         Tab::Docker(_) => t("Conteneurs, images, volumes et réseaux Docker").to_string(),
+                        Tab::Multi(m) => m.buf.paths().iter().map(|p| p.strip_prefix(&self.root).unwrap_or(p).display().to_string()).take(12).collect::<Vec<_>>().join("\n"),
                     });
                 }
                 // Onglet dessiné : une ligne de base de part et d'autre de l'onglet actif, qui
@@ -8098,6 +8140,10 @@ impl App {
         match outcome {
             crate::searchview::Outcome::Open(p, l, c) => open = Some((p, l, c)),
             crate::searchview::Outcome::Replace => do_replace = true,
+            crate::searchview::Outcome::Multibuffer => {
+                self.multibuffer_from_search(index);
+                return;
+            }
             crate::searchview::Outcome::None => {}
         }
         if let Some(Tab::Search(tab)) = self.tabs.get_mut(index)
@@ -9089,7 +9135,7 @@ impl App {
                         Tab::Log(_) => Icon::IjCommit,
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
-                        Tab::Media(_) | Tab::Hex(_) | Tab::Docker(_) => tab_icon(t, &title),
+                        Tab::Media(_) | Tab::Hex(_) | Tab::Docker(_) | Tab::Multi(_) => tab_icon(t, &title),
                     };
                     all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
                 }
@@ -10239,6 +10285,7 @@ impl eframe::App for App {
             let revert_lines = self.keymap_marks();
             crate::prof::mark(&mut prof, "marques de tests+scripts");
             let mut script_click: Option<crate::scripts::Script> = None;
+            let mut multi_actions: Vec<crate::multibuffer::Action> = Vec::new();
             let mut bp_click: Option<(PathBuf, usize, Option<egui::Pos2>)> = None;
             // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
             // les aides qui lisent la structure ou tout le texte.
@@ -10379,6 +10426,13 @@ impl eframe::App for App {
                         git_popup = open_hunk(t, i, at).map(|h| Overlay::GitHunk(Box::new(h)));
                     }
                 }
+                Some(Tab::Multi(_)) => {
+                    // Les problèmes de chaque fichier, filtrés comme dans l'éditeur.
+                    let rules = self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)));
+                    let tool = &self.tool_diags;
+                    let diags_of = |p: &Path| rules.shown(tool.get(p).map(|m| m.values().flatten().cloned().collect()).unwrap_or_default());
+                    multi_actions = multi::frame(&mut self.tabs, self.active, ui, &self.root, &metrics, &opts, &diags_of);
+                }
                 Some(Tab::Search(_)) => self.search_tab_ui(&ctx, ui),
                 Some(Tab::Log(l)) => l.show(ui),
                 Some(Tab::Docker(d)) => d.show(ui),
@@ -10434,6 +10488,7 @@ impl eframe::App for App {
             if let Some(s) = script_click {
                 self.run_script(&ctx, &s);
             }
+            self.multi_actions(&ctx, std::mem::take(&mut multi_actions));
             match bp_click {
                 Some((path, line, None)) => self.toggle_breakpoint(&path, line),
                 Some((path, line, Some(at))) => {
@@ -10898,6 +10953,11 @@ impl eframe::App for App {
                 && t.doc.path.is_some()
             {
                 let _ = t.doc.save();
+            }
+            if let Tab::Multi(m) = tab {
+                for d in m.own.values_mut().filter(|d| d.is_dirty()) {
+                    let _ = d.save();
+                }
             }
         }
     }
@@ -11617,6 +11677,7 @@ fn tab_icon(tab: &Tab, title: &str) -> Icon {
         },
         Tab::Hex(_) => Icon::IjUnknown,
         Tab::Docker(_) => Icon::IjDocker,
+        Tab::Multi(_) => Icon::Layers,
     }
 }
 

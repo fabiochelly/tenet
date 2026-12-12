@@ -76,6 +76,7 @@ impl Severity {
 }
 
 /// Ce que l'application fournit à l'éditeur pour une image.
+#[derive(Clone, Copy)]
 pub struct ViewOptions<'a> {
     pub separators: bool,
     pub diagnostics: &'a [Diagnostic],
@@ -626,6 +627,17 @@ pub struct EditorView {
     /// Sélection en colonne au clavier : ancre et tête (ligne, colonne visuelle), et les
     /// sélections produites (si elles ont changé depuis, on repart du curseur).
     column: Option<((usize, usize), (usize, usize), Vec<Selection>)>,
+    /// Extrait d'un multibuffer : ni défilement vertical (la vue qui le contient défile), ni
+    /// barres de défilement ; la hauteur donnée est celle de toutes ses lignes.
+    pub embedded: bool,
+    /// Extrait : numéro (à partir de 0) de sa première ligne dans le fichier, pour la gouttière.
+    pub line_offset: usize,
+    /// Largeur de la gouttière calculée pour au moins ce nombre de lignes : les extraits d'un
+    /// multibuffer s'alignent.
+    pub gutter_lines: usize,
+    /// La coloration vient d'ailleurs (`set_highlights` : celle du fichier entier, pour un
+    /// extrait) ; une modification ne l'efface pas, la suivante la remplace.
+    pub external_highlights: bool,
 }
 
 /// Une proposition de l'IA, à insérer à `pos` ; valable tant que le document est à `version`.
@@ -709,6 +721,10 @@ impl Default for EditorView {
             goto_request: None,
             zoom_request: 0,
             zoom_acc: 0.0,
+            embedded: false,
+            line_offset: 0,
+            gutter_lines: 0,
+            external_highlights: false,
         }
     }
 }
@@ -1288,6 +1304,17 @@ fn is_word_char(c: char) -> bool {
 }
 
 impl EditorView {
+    /// La vue d'un extrait de multibuffer (voir `embedded`) : elle ne prend pas le clavier
+    /// d'elle-même.
+    pub fn embedded() -> Self {
+        Self { embedded: true, want_focus: false, external_highlights: true, ..Default::default() }
+    }
+
+    /// Coloration fournie pour la version `version` du document (ligne → tranches).
+    pub fn set_highlights(&mut self, version: u64, lines: HashMap<usize, Vec<(usize, usize, Highlight)>>) {
+        self.highlights = (version, lines);
+    }
+
     pub fn reveal(&mut self) {
         self.reveal_cursor = true;
     }
@@ -1326,7 +1353,12 @@ impl EditorView {
         // défilement, doublait le coût de chaque frappe. Elle revient au premier défilement.
         let mut margin = 30;
         if self.highlights.0 != doc.version() {
-            self.highlights = (doc.version(), HashMap::new());
+            if self.external_highlights {
+                // Gardée jusqu'à la prochaine fournie (l'image suivante) : pas de clignotement.
+                self.highlights.0 = doc.version();
+            } else {
+                self.highlights = (doc.version(), HashMap::new());
+            }
             margin = 0;
         }
         let missing: Vec<usize> = lines.iter().copied().filter(|l| !self.highlights.1.contains_key(l)).collect();
@@ -1592,7 +1624,7 @@ impl EditorView {
         let blame_w = if opts.blame.is_some() { (16.0 * m.char_w * 0.82).round() + 10.0 } else { 0.0 };
         let run_w = if opts.run_lines.is_empty() && opts.tests.is_empty() && opts.revert_lines.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
         let mark_w = if opts.inherit.is_empty() { 0.0 } else { (m.char_w * 2.6).round().max(22.0) };
-        let gl = GutterLayout::new(doc.len_lines(), m.char_w, m.font.size, m.line_h, blame_w, run_w, mark_w);
+        let gl = GutterLayout::new(doc.len_lines().max(self.gutter_lines), m.char_w, m.font.size, m.line_h, blame_w, run_w, mark_w);
         let gutter_w = gl.width;
         let content_w = (self.max_width + m.char_w * 8.0).max(0.0);
         // Retour à la ligne : pas de défilement horizontal ; les lignes se coupent au bord
@@ -1600,7 +1632,7 @@ impl EditorView {
         // Mode simplifié (fichier minifié…) : toujours coupé, à 120 colonnes au plus, comme un
         // affichage d'octets ; l'affichage seul, le texte n'est pas touché.
         let wrapping = self.soft_wrap || doc.simplified.is_some();
-        let hbar = !wrapping && content_w > full.width() - gutter_w - SCROLLBAR_W;
+        let hbar = !self.embedded && !wrapping && content_w > full.width() - gutter_w - SCROLLBAR_W;
         let wrap_cols = ((full.width() - gutter_w - SCROLLBAR_W - m.char_w * 2.5) / m.char_w).floor().max(0.0) as usize;
         let wrap_cols = if doc.simplified.is_some() { wrap_cols.clamp(20, 120) } else { wrap_cols };
         doc.set_wrap(wrapping.then_some(wrap_cols.max(20)));
@@ -2083,7 +2115,7 @@ impl EditorView {
         // ---- défilement : curseur principal visible, bornes, animation
         let rows = doc.visible_vrows();
         let content_h = rows as f32 * m.line_h;
-        let max_y = (content_h - text_rect.height() * 0.5).max(0.0);
+        let max_y = if self.embedded { 0.0 } else { (content_h - text_rect.height() * 0.5).max(0.0) };
         let max_x = (content_w - text_rect.width()).max(0.0);
         if self.reveal_cursor {
             self.reveal_cursor = false;
@@ -2117,7 +2149,7 @@ impl EditorView {
         // Barre verticale : le pouce saisi ou un clic dans la bande déplacent le défilement
         // avant la mise en page des lignes, pas après (l'image suivante seulement les aurait
         // montrées : une image de retard sur le pointeur).
-        let vbar = self.vertical_scrollbar_input(ui, full, rect, max_y, content_h, opts.smooth_scroll);
+        let vbar = (!self.embedded).then(|| self.vertical_scrollbar_input(ui, full, rect, max_y, content_h, opts.smooth_scroll));
         // Élan du pavé tactile : décroît en ~0,3 s (frottement exponentiel).
         if self.pad_coast != Vec2::ZERO {
             let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
@@ -2946,7 +2978,7 @@ impl EditorView {
                 painter.circle_filled(dot_c, dot_r, crate::widgets::alpha(BREAKPOINT, 0.35));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             } else {
-                let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
+                let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1 + self.line_offset).to_string(), m.font.clone(), color));
                 let num_x = rect.left() + gl.num_right - num.size().x;
                 painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
             }
@@ -3244,7 +3276,9 @@ impl EditorView {
 
         crate::prof::mark(&mut sp, "bulles d'aide");
         // ---- barres de défilement
-        self.vertical_scrollbar(ui, &vbar, doc, rect, m, opts, max_y, content_h);
+        if let Some(vbar) = &vbar {
+            self.vertical_scrollbar(ui, vbar, doc, rect, m, opts, max_y, content_h);
+        }
         if hbar {
             self.horizontal_scrollbar(ui, full, rect, text_rect, max_x);
         }
