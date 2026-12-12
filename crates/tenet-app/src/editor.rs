@@ -964,6 +964,50 @@ fn screen_of(doc: &Document, pos: usize) -> (usize, usize) {
     (doc.line_to_vrow(line) + k, doc.screen_col(pos))
 }
 
+/// Colonnes de la gouttière, en abscisses depuis son bord gauche. De gauche à droite : blame,
+/// lancement (requête, test), pastille de diagnostic, signet, numéros de ligne (alignés à
+/// droite), marques d'héritage, barre git, repliage. Le signet a sa propre colonne, toujours
+/// réservée : la largeur ne saute pas quand on en pose un, et sa pastille ne mord ni sur les
+/// numéros (même à 4 ou 5 chiffres) ni sur le bord de l'éditeur.
+#[derive(Clone, Copy, Debug)]
+struct GutterLayout {
+    width: f32,
+    /// Centre de la pastille de diagnostic.
+    diag_x: f32,
+    /// La colonne du signet (pastille numérotée ou ruban) : `bookmark.0..bookmark.1`.
+    bookmark: (f32, f32),
+    /// Taille de la pastille d'un signet numéroté ; police de son chiffre.
+    badge: Vec2,
+    badge_font: f32,
+    /// Bord droit des numéros de ligne.
+    num_right: f32,
+    /// Bord gauche des marques d'héritage, puis de la zone de repliage.
+    mark_left: f32,
+    fold_left: f32,
+}
+
+impl GutterLayout {
+    /// `lines` : nombre de lignes du document ; les largeurs `blame_w`, `run_w` et `mark_w`
+    /// sont celles des colonnes facultatives (0 si absentes).
+    fn new(lines: usize, char_w: f32, font_size: f32, line_h: f32, blame_w: f32, run_w: f32, mark_w: f32) -> Self {
+        // Au moins 3 chiffres : la largeur ne bouge pas pour les petits fichiers.
+        let digits = lines.max(1).to_string().len().max(3) as f32;
+        let diag_w = (char_w * 1.2).max(9.0);
+        // Le chiffre (police à 80 %) et un peu d'air de chaque côté, jamais plus haut que la ligne.
+        let badge_font = (font_size * 0.8).max(7.0);
+        let badge_w = (char_w * 1.3).max(badge_font * 0.6 + 4.0).round();
+        let badge_h = (line_h * 0.8).max(badge_w).min(line_h).round();
+        let bm_left = blame_w + run_w + diag_w;
+        let bm_right = bm_left + badge_w;
+        let num_left = bm_right + (char_w * 0.3).max(2.0);
+        let num_right = num_left + digits * char_w;
+        let mark_left = num_right + char_w * 0.6;
+        let fold_left = mark_left + if mark_w > 0.0 { mark_w + 5.0 } else { 0.0 };
+        let width = fold_left + char_w * 1.8;
+        Self { width, diag_x: blame_w + run_w + diag_w / 2.0, bookmark: (bm_left, bm_right), badge: vec2(badge_w, badge_h), badge_font, num_right, mark_left, fold_left }
+    }
+}
+
 /// Abscisse des marques git : entre les numéros de ligne et la zone de repliage.
 fn git_bar_x(fold_zone: Rect) -> f32 {
     fold_zone.left() - 3.0
@@ -1374,11 +1418,11 @@ impl EditorView {
         let mut sp = crate::prof::Frame::new();
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        let digits = doc.len_lines().max(1).to_string().len().max(3) as f32;
         let blame_w = if opts.blame.is_some() { (16.0 * m.char_w * 0.82).round() + 10.0 } else { 0.0 };
         let run_w = if opts.run_lines.is_empty() && opts.tests.is_empty() && opts.revert_lines.is_empty() { 0.0 } else { (m.char_w * 2.2).round() };
         let mark_w = if opts.inherit.is_empty() { 0.0 } else { (m.char_w * 2.6).round().max(22.0) };
-        let gutter_w = (digits + 4.0) * m.char_w + blame_w + run_w + mark_w;
+        let gl = GutterLayout::new(doc.len_lines(), m.char_w, m.font.size, m.line_h, blame_w, run_w, mark_w);
+        let gutter_w = gl.width;
         let content_w = (self.max_width + m.char_w * 8.0).max(0.0);
         // Retour à la ligne : pas de défilement horizontal ; les lignes se coupent au bord
         // (les rangées ne sont calculées qu'au changement de largeur ou de texte).
@@ -1419,10 +1463,10 @@ impl EditorView {
         }
         let text_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.top()), rect.max);
         let gutter = Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom()));
-        let fold_zone = Rect::from_min_max(pos2(gutter.right() - m.char_w * 1.8, gutter.top()), gutter.max);
+        let fold_zone = Rect::from_min_max(pos2(gutter.left() + gl.fold_left, gutter.top()), gutter.max);
         let run_zone = Rect::from_min_max(pos2(gutter.left() + blame_w, gutter.top()), pos2(gutter.left() + blame_w + run_w, gutter.bottom()));
         // Marques d'héritage : entre les numéros de ligne et la barre git.
-        let mark_zone = Rect::from_min_max(pos2(fold_zone.left() - 5.0 - mark_w, gutter.top()), pos2(fold_zone.left() - 5.0, gutter.bottom()));
+        let mark_zone = Rect::from_min_max(pos2(gutter.left() + gl.mark_left, gutter.top()), pos2(gutter.left() + gl.mark_left + mark_w, gutter.bottom()));
         self.page_lines = ((rect.height() / m.line_h) as usize).saturating_sub(2).max(1);
         // Une fenêtre (sélecteur, menu…) est ouverte : pas de survol ni de clic dans l'éditeur.
         let hover_p = if opts.blocked { None } else { response.hover_pos().filter(|p| ui.ctx().layer_id_at(*p).is_none_or(|l| l == ui.layer_id())) };
@@ -1560,7 +1604,7 @@ impl EditorView {
             let click_line = doc.vrow_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
             let run_hit = run_zone.contains(p).then_some(click_line).filter(|l| opts.run_lines.contains(l) || opts.tests.iter().any(|t| t.0 == *l) || opts.revert_lines.contains(l));
             // La pastille d'un diagnostic : toute la hauteur de la ligne, un peu de marge.
-            let dot_x = rect.left() + blame_w + run_w + m.char_w * 0.7;
+            let dot_x = rect.left() + gl.diag_x;
             let diag_hit = ((p.x - dot_x).abs() <= m.char_w.max(6.0))
                 .then_some(click_line)
                 .filter(|&l| opts.diagnostics.iter().any(|d| d.line <= l && l <= d.end_line.max(d.line)));
@@ -2617,7 +2661,7 @@ impl EditorView {
                 }
             }
             if let Some(sev) = worst {
-                let c = pos2(rect.left() + blame_w + run_w + m.char_w * 0.7, y + m.line_h / 2.0);
+                let c = pos2(rect.left() + gl.diag_x, y + m.line_h / 2.0);
                 // Cliquable : un halo au survol annonce le menu (ignorer…).
                 let hot = hover_p.is_some_and(|p| (p.x - c.x).abs() <= m.char_w.max(6.0) && p.y >= y && p.y < y + m.line_h);
                 if hot {
@@ -2641,28 +2685,30 @@ impl EditorView {
             // Numéro de ligne et marque de repliage
             let color = if cursor_lines.contains(&line) { theme::LINE_NUMBER_ACTIVE } else { theme::LINE_NUMBER };
             let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1).to_string(), m.font.clone(), color));
-            let num_x = if mark_w > 0.0 { mark_zone.left() } else { fold_zone.left() } - m.char_w * 0.6 - num.size().x;
+            let num_x = rect.left() + gl.num_right - num.size().x;
             painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
             // Rangées suivantes d'une ligne coupée : une petite flèche à la place du numéro.
             // (seulement celles à l'écran : une ligne de plusieurs Mo en a des milliers)
             let top = line_vrows[i];
             for k in first_row.saturating_sub(top).max(1)..nrows.min(last_row.saturating_sub(top) + 1) {
                 let cy = y + (k as f32 + 0.5) * m.line_h;
-                let right = if mark_w > 0.0 { mark_zone.left() } else { fold_zone.left() } - m.char_w * 0.6;
+                let right = rect.left() + gl.num_right;
                 painter.text(pos2(right, cy), egui::Align2::RIGHT_CENTER, "↪", FontId::proportional(m.font.size * 0.8), theme::GUIDE_ACTIVE);
             }
-            // Signet : un petit ruban devant le numéro.
+            // Signet : dans sa colonne, devant les numéros (à la taille du texte).
+            let bm_c = pos2(rect.left() + (gl.bookmark.0 + gl.bookmark.1) / 2.0, y + m.line_h / 2.0);
             if let Some(&(_, digit)) = opts.numbered.iter().find(|b| b.0 == line) {
                 // Signet numéroté : son chiffre dans une pastille.
-                let r = Rect::from_center_size(pos2(num_x - 10.0, y + m.line_h / 2.0), vec2(13.0, 14.0));
-                painter.rect_filled(r, 3.0, theme::ACCENT);
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, digit.to_string(), FontId::monospace(10.5), theme::EDITOR_BG);
+                let r = Rect::from_center_size(bm_c, gl.badge);
+                painter.rect_filled(r, (gl.badge.x * 0.22).round(), theme::ACCENT);
+                painter.text(r.center(), egui::Align2::CENTER_CENTER, digit.to_string(), FontId::monospace(gl.badge_font), theme::EDITOR_BG);
             } else if opts.bookmarks.contains(&line) {
-                let (x, cy) = (num_x - 9.0, y + m.line_h / 2.0);
                 // Ruban à encoche : deux quadrilatères convexes.
-                let (top, bot, notch) = (cy - 5.5, cy + 5.5, cy + 2.5);
-                painter.add(Shape::convex_polygon(vec![pos2(x - 3.0, top), pos2(x, top), pos2(x, notch), pos2(x - 3.0, bot)], theme::ACCENT, Stroke::NONE));
-                painter.add(Shape::convex_polygon(vec![pos2(x, top), pos2(x + 3.0, top), pos2(x + 3.0, bot), pos2(x, notch)], theme::ACCENT, Stroke::NONE));
+                let (x, cy) = (bm_c.x, bm_c.y);
+                let (hw, hh) = ((gl.badge.x * 0.25).round(), (gl.badge.y * 0.4).round());
+                let (top, bot, notch) = (cy - hh, cy + hh, cy + hh * 0.45);
+                painter.add(Shape::convex_polygon(vec![pos2(x - hw, top), pos2(x, top), pos2(x, notch), pos2(x - hw, bot)], theme::ACCENT, Stroke::NONE));
+                painter.add(Shape::convex_polygon(vec![pos2(x, top), pos2(x + hw, top), pos2(x + hw, bot), pos2(x, notch)], theme::ACCENT, Stroke::NONE));
             }
             // Héritage : ↑ redéfinit / implémente, ↓ redéfinie / implémentée ailleurs.
             if mark_w > 0.0
@@ -4370,5 +4416,56 @@ mod text_drag_tests {
         assert_eq!(doc.rope.to_string(), " def ghiabc");
         assert!(doc.undo());
         assert_eq!(doc.rope.to_string(), "abc def ghi");
+    }
+}
+
+#[cfg(test)]
+mod gutter_tests {
+    use super::GutterLayout;
+
+    /// La pastille d'un signet numéroté tient dans la gouttière, n'atteint ni les numéros de
+    /// ligne (au plus large : autant de chiffres que la dernière ligne) ni la pastille de
+    /// diagnostic, et son chiffre y tient en entier ; pour toutes les tailles de police.
+    #[test]
+    fn bookmark_badge_fits_beside_line_numbers() {
+        for size in [8.0_f32, 10.0, 11.0, 13.0, 14.0, 16.0, 20.0, 28.0, 40.0] {
+            // Chasse d'un caractère de la police de code (≈ 0,6 de la taille) ; de 1 à 1,8 d'interligne.
+            let char_w = size * 0.6;
+            for line_height in [1.0_f32, 1.3, 1.5, 1.8] {
+                let line_h = (size * line_height).round();
+                for lines in [1, 9, 99, 999, 1739, 9999, 12_345, 123_456] {
+                    for (blame_w, run_w, mark_w) in [(0.0, 0.0, 0.0), (120.0, 18.0, 22.0), (0.0, 18.0, 0.0)] {
+                        let g = GutterLayout::new(lines, char_w, size, line_h, blame_w, run_w, mark_w);
+                        let ctx = format!("taille {size}, interligne {line_height}, {lines} lignes, colonnes {blame_w}/{run_w}/{mark_w}");
+                        let (bl, br) = g.bookmark;
+                        assert!((br - bl - g.badge.x).abs() < 0.01, "{ctx}");
+                        // Dans la gouttière, après blame, lancement et diagnostic.
+                        assert!(bl >= blame_w + run_w + 0.0, "{ctx}");
+                        assert!(g.diag_x + 3.6 <= bl, "diagnostic sous le signet : {ctx}");
+                        assert!(br <= g.width, "{ctx}");
+                        // Pas plus haut que la ligne.
+                        assert!(g.badge.y <= line_h, "{ctx}");
+                        // Le chiffre (≈ 0,6 de sa police en largeur, 0,75 en hauteur) entre en entier.
+                        assert!(g.badge.x >= g.badge_font * 0.6 + 2.0, "{ctx}");
+                        assert!(g.badge.y >= g.badge_font * 0.75, "{ctx}");
+                        // Le numéro le plus large (tous les chiffres de la dernière ligne) laisse de l'air.
+                        let widest = lines.to_string().len() as f32 * char_w;
+                        assert!(g.num_right - widest >= br + 2.0, "numéro sur le signet : {ctx}");
+                        // Puis héritage et repliage, dans l'ordre et dans la gouttière.
+                        assert!(g.num_right < g.mark_left && g.mark_left + mark_w <= g.fold_left && g.fold_left < g.width, "{ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// La largeur ne dépend pas des signets et ne bouge pas en dessous de 1000 lignes.
+    #[test]
+    fn gutter_width_is_stable() {
+        let w = |lines| GutterLayout::new(lines, 7.8, 13.0, 18.0, 0.0, 0.0, 0.0).width;
+        assert_eq!(w(1), w(999));
+        assert!(w(1000) > w(999));
+        // Compacte : à peine plus de 5 caractères en plus des chiffres.
+        assert!(w(1739) <= (4.0 + 5.5) * 7.8, "{}", w(1739));
     }
 }
