@@ -50,6 +50,51 @@ lancements à chaud, médiane de 3 :
 
 <sub>Linux (Hyprland), même machine. VS Code et Zed avec un profil vierge, IntelliJ avec une configuration habituelle.</sub>
 
+## Mémoire
+
+Mémoire réellement occupée (PSS, tous les processus de l'éditeur additionnés) 60 s après
+l'ouverture du même dépôt Laravel :
+
+| Éditeur | Mémoire | Pic |
+|---|---|---|
+| **Tenet** 0.1.3 | **196 Mo** | 246 Mo |
+| Zed 1.32 | 218 Mo | 218 Mo |
+| VS Code 1.150 | 825 Mo | 1 209 Mo |
+| IntelliJ IDEA 2026.3 | 3 853 Mo | 3 853 Mo |
+
+<sub>Tenet a indexé tout le projet (35 000 symboles) et analyse le PHP. Zed et VS Code, en profil
+vierge, n'avaient aucune extension PHP.</sub>
+
+## Très gros fichiers
+
+Le même fichier ouvert dans chaque éditeur ; mémoire après 40 s, et ce que l'éditeur en fait :
+
+| Fichier | Tenet | Zed | VS Code | IntelliJ IDEA |
+|---|---|---|---|---|
+| PHP, 10 Mo | **600 Mo** · analyse complète (couleurs, structure, erreurs) | 249 Mo · texte brut¹ | 795 Mo · repliage et coloration coupés | 3 265 Mo · coloré |
+| PHP, 100 Mo | **155 Mo** · coloré, modifiable | 454 Mo | 841 Mo · coloration coupée | 2 333 Mo · **lecture seule** |
+| PHP, 1 Go | **1 354 Mo** · modifiable | 2 586 Mo | 1 896 Mo | 2 363 Mo · **lecture seule** |
+| CSV, 1 Go | **1 142 Mo** · **tableur** : 14,6 millions de lignes, 8 colonnes typées | 2 565 Mo · texte | 1 809 Mo · texte | 2 461 Mo · **lecture seule** |
+| CSV, 5 Go | 4 150 Mo² · **tableur** : 71,7 millions de lignes | — | — | — |
+
+<sub>¹ Sans extension PHP en profil vierge. ² Surtout le fichier projeté en mémoire (mmap), que
+le système reprend à volonté. Au-delà de 32 Mo, Tenet passe en mode « texte brut » : coloration des
+seules lignes affichées, modification et enregistrement complets, analyse coupée. IntelliJ refuse de
+modifier un fichier de plus de 20 Mo ; VS Code coupe la coloration et le repliage dès 20 Mo ou
+300 000 lignes.</sub>
+
+## Le tableur pour fichiers géants
+
+Un CSV ou un TSV s'ouvre dans une vraie grille, quelle que soit sa taille : le fichier est projeté
+en mémoire et indexé en parallèle, le premier écran s'affiche avant la fin de la lecture.
+
+- Séparateur, encodage et ligne de titres reconnus seuls ; colonnes typées (nombres, dates, booléens).
+- Filtre, tri, statistiques par colonne, dédoublonnage, regroupement, comparaison de deux fichiers,
+  fusion, découpage, anonymisation, colonnes calculées.
+- Modifications, annuler / rétablir, enregistrement atomique avec copie de secours.
+- Export Excel, SQLite, Parquet, JSON, HTML, Markdown ; lecture directe des `.gz` et `.zst` ;
+  suivi en direct d'un fichier qui grandit (`tail -f`).
+
 ## En images
 
 ### Palette de commandes et fichiers
@@ -128,8 +173,15 @@ Code et rendu côte à côte, défilement synchronisé (`Ctrl-Maj-V`).
 - Client HTTP : fichiers `.http` exécutés avec `Ctrl-Entrée`.
 
 ### Bases de données et déploiement
-- Explorateur de bases MySQL / MariaDB et SQLite, tunnel SSH, grille de résultats, correction
-  d'une requête en erreur avec l'IA.
+- Client MySQL / MariaDB et SQLite intégré, tunnel SSH, mots de passe chiffrés dans le trousseau
+  du système, import des connexions d'IntelliJ / DataGrip.
+- Complétion et vérification SQL ; requêtes écrites dans le code (PHP, JS…) vérifiées contre le
+  schéma réel.
+- Résultats en continu dans une grille modifiable (modifications appliquées en transaction),
+  arrêt d'une requête longue, plan d'exécution (EXPLAIN) en arbre.
+- Export CSV, JSON, SQL, Markdown, Excel ; sauvegarde et restauration parallèles (zstd / gzip) ;
+  comparaison de structures et génération des `ALTER`.
+- Correction et explication d'une requête en erreur avec l'IA.
 - Déploiement SFTP : correspondances local / distant, envoi des fichiers non commités,
   comparaison avec la version du serveur.
 
