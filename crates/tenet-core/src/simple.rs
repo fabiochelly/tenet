@@ -24,6 +24,7 @@ fn rules(lang: Language) -> &'static [Rule] {
     static CONF: OnceLock<Vec<Rule>> = OnceLock::new();
     static MD: OnceLock<Vec<Rule>> = OnceLock::new();
     static HTTP: OnceLock<Vec<Rule>> = OnceLock::new();
+    static CRON: OnceLock<Vec<Rule>> = OnceLock::new();
     match lang {
         Language::Dockerfile => DOCKER.get_or_init(|| {
             vec![
@@ -84,6 +85,21 @@ fn rules(lang: Language) -> &'static [Rule] {
                 r(r"^\s*###.*$", 0, Highlight::Keyword),
             ]
         }),
+        // crontab : les cinq champs de la planification (ou @daily…), les variables
+        // d'environnement en tête, puis la commande colorée comme un script shell.
+        Language::Crontab => CRON.get_or_init(|| {
+            vec![
+                r(r"&&|\|\||[|;>]|2>&1", 0, Highlight::Operator),
+                r(r"\s(--?[\w-]+)", 1, Highlight::Attribute),
+                r(r"\b(cd|php|python3?|node|bash|sh|curl|wget|find|rm|test|flock|nice|timeout|docker|echo)\b", 1, Highlight::FunctionBuiltin),
+                r(r#""(?:[^"\\]|\\.)*"|'[^']*'"#, 0, Highlight::String),
+                r(r"\$\{?\w+\}?|\$\(|%", 0, Highlight::PhpVariable),
+                r(r"^\s*((?:[\d*/,\-]+|[A-Za-z]{3}(?:-[A-Za-z]{3})?)(?:\s+(?:[\d*/,\-]+|[A-Za-z]{3}(?:-[A-Za-z]{3})?)){4})\s", 1, Highlight::Number),
+                r(r"^\s*(@(?:reboot|yearly|annually|monthly|weekly|daily|midnight|hourly))\b", 1, Highlight::Keyword),
+                r(r"^\s*([A-Za-z_]\w*)\s*=", 1, Highlight::Property),
+                r(r"^\s*#.*$", 0, Highlight::Comment),
+            ]
+        }),
         _ => &[],
     }
 }
@@ -142,5 +158,20 @@ mod tests {
         assert_eq!(highlight_line(Language::Http, "Content-Type: x")[0], (0, 12, Highlight::Property));
         assert_eq!(highlight_line(Language::Http, "### Connexion"), vec![(0, 13, Highlight::Keyword)]);
         assert_eq!(highlight_line(Language::Http, "# @name login")[1], (2, 7, Highlight::Decorator));
+    }
+
+    #[test]
+    fn crontab_lines() {
+        let c = highlight_line(Language::Crontab, "*/5 2-4 * * mon-fri cd /app && php run.php > /dev/null 2>&1");
+        assert_eq!(c[0], (0, 19, Highlight::Number));
+        assert!(c.iter().any(|s| s.2 == Highlight::Operator));
+        assert!(c.iter().any(|s| s.2 == Highlight::FunctionBuiltin));
+        assert_eq!(highlight_line(Language::Crontab, "@daily /x.sh")[0], (0, 6, Highlight::Keyword));
+        assert_eq!(highlight_line(Language::Crontab, "MAILTO=\"\"")[0], (0, 6, Highlight::Property));
+        assert_eq!(highlight_line(Language::Crontab, "# 0 * * * * x"), vec![(0, 13, Highlight::Comment)]);
+        use std::path::Path;
+        for p in ["crontab", "app.crontab", "jobs.cron", "/etc/cron.d/backup"] {
+            assert_eq!(Language::from_path(Path::new(p)), Language::Crontab, "{p}");
+        }
     }
 }

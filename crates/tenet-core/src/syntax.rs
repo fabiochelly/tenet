@@ -420,7 +420,7 @@ fn grammar(lang: Language) -> Option<tree_sitter::Language> {
         Language::Nginx => tree_sitter_nginx::LANGUAGE.into(),
         Language::Pascal => tree_sitter_pascal::LANGUAGE.into(),
         Language::Lua => tree_sitter_lua::LANGUAGE.into(),
-        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Plain => return None,
+        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Crontab | Language::Plain => return None,
     })
 }
 
@@ -449,7 +449,7 @@ fn build_config(lang: Language) -> Option<&'static LangConfig> {
         Language::Nginx => try_build(tree_sitter_nginx::LANGUAGE.into(), include_str!("../queries/nginx.scm"), ""),
         Language::Pascal => try_build(tree_sitter_pascal::LANGUAGE.into(), include_str!("../queries/pascal.scm"), ""),
         Language::Lua => try_build(tree_sitter_lua::LANGUAGE.into(), tree_sitter_lua::HIGHLIGHTS_QUERY, ""),
-        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Plain => None,
+        Language::Dockerfile | Language::Conf | Language::Markdown | Language::Http | Language::Crontab | Language::Plain => None,
     };
     built.map(|c| &*Box::leak(Box::new(c)))
 }

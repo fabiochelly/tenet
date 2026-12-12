@@ -607,7 +607,7 @@ pub struct EditorView {
     marks: (u64, Arc<tenet_core::locals::LocalMarks>),
     /// Leur calcul en cours sur un autre fil (gros fichiers) : version, résultat.
     marks_job: Option<(u64, MarksSlot)>,
-    /// Ctrl-W : les sélections d'avant chaque extension, pour Ctrl-Maj-W.
+    /// Étendre la sélection (Alt-Maj-→) : les sélections d'avant chaque extension, pour la réduire.
     pub sel_stack: Vec<Vec<Selection>>,
     /// Proposition de l'IA en attente (texte fantôme), et ses couleurs (par texte).
     pub ghost: Option<Ghost>,

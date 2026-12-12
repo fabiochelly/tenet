@@ -29,6 +29,8 @@ pub enum Language {
     Markdown,
     /// Requêtes du client HTTP (`.http`, `.rest`, format d'IntelliJ).
     Http,
+    /// Tables cron (`crontab`, `*.crontab`, `/etc/cron.d/*`), coloration ligne par ligne.
+    Crontab,
     Plain,
 }
 
@@ -43,6 +45,11 @@ impl Language {
         }
         if under_nginx && (ext == "conf" || name.ends_with(".conf.template") || ext == "template") || name == "nginx.conf" {
             return Self::Nginx;
+        }
+        // crontab : le fichier de la commande, ses variantes, et ceux de /etc/cron.d.
+        let under_cron_d = path.parent().and_then(|p| p.file_name()).is_some_and(|d| d == "cron.d");
+        if name == "crontab" || ext == "crontab" || ext == "cron" || under_cron_d && !name.contains('.') {
+            return Self::Crontab;
         }
         match name.as_str() {
             ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".env" | "pkgbuild" => {
@@ -109,6 +116,7 @@ impl Language {
             Self::Conf => "Conf",
             Self::Markdown => "Markdown",
             Self::Http => "HTTP",
+            Self::Crontab => "Crontab",
             Self::Plain => "Text",
         }
     }
@@ -117,7 +125,7 @@ impl Language {
     pub fn line_comment(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Php | Self::JavaScript | Self::TypeScript | Self::Tsx | Self::Rust | Self::Pascal => Some(("//", "")),
-            Self::Python | Self::Bash | Self::Yaml | Self::Toml | Self::Nginx | Self::Dockerfile | Self::Conf | Self::Properties | Self::Http => Some(("#", "")),
+            Self::Python | Self::Bash | Self::Yaml | Self::Toml | Self::Nginx | Self::Dockerfile | Self::Conf | Self::Properties | Self::Http | Self::Crontab => Some(("#", "")),
             Self::Ini => Some((";", "")),
             Self::Sql | Self::Lua => Some(("--", "")),
             Self::Css => Some(("/*", "*/")),
@@ -134,7 +142,7 @@ impl Language {
 
     /// Un langage de programmation, où les guillemets encadrés s'échappent.
     pub fn is_code(self) -> bool {
-        !matches!(self, Self::Plain | Self::Markdown | Self::Html | Self::Ini | Self::Properties | Self::Conf | Self::Dockerfile | Self::Yaml | Self::Toml | Self::Http)
+        !matches!(self, Self::Plain | Self::Markdown | Self::Html | Self::Ini | Self::Properties | Self::Conf | Self::Dockerfile | Self::Yaml | Self::Toml | Self::Http | Self::Crontab)
     }
 
     pub fn opens_block(self, trimmed_line: &str) -> bool {
