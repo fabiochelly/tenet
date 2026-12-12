@@ -2507,9 +2507,12 @@ impl App {
         if t.doc.simplified.is_some() {
             return Default::default();
         }
-        // Gros fichier : le parcours (des dizaines de ms) se fait sur un autre fil ; les
-        // signatures précédentes servent en attendant.
-        if t.doc.outline_heavy() && !t.doc.awaits_syntax() {
+        // Fichier de plus de 32 Ko : le parcours (3 ms pour 3 000 lignes, des dizaines de ms
+        // pour un gros fichier) se fait sur un autre fil, comme Zed calcule ce qui dérive du
+        // texte en tâche de fond ; les signatures précédentes servent en attendant. Pendant la
+        // frappe, un calcul au plus toutes les 300 ms (sauf gros fichier : dès le précédent
+        // fini, comme avant).
+        if (t.doc.outline_heavy() || t.doc.rope.len_bytes() > 32 * 1024) && !t.doc.awaits_syntax() {
             let v = t.doc.version();
             let done = t.sigs_job.as_ref().and_then(|(jv, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| (*jv, s)));
             if let Some((jv, sigs)) = done {
@@ -2517,7 +2520,11 @@ impl App {
                 t.sigs_at = Instant::now();
                 t.sigs_job = None;
             }
-            if t.sigs.0 != v && t.sigs_job.is_none() {
+            let age = t.sigs_at.elapsed();
+            let wait = !t.doc.outline_heavy() && t.sigs.0 != u64::MAX && age < EVERY;
+            if t.sigs.0 != v && t.sigs_job.is_none() && wait {
+                ctx.request_repaint_after(EVERY - age);
+            } else if t.sigs.0 != v && t.sigs_job.is_none() {
                 let slot: SigsSlot = Default::default();
                 let (out, ctx, snap) = (slot.clone(), ctx.clone(), t.doc.snapshot());
                 std::thread::spawn(move || {
