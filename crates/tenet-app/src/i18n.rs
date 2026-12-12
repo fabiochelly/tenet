@@ -737,6 +737,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Erreur", "Error", "Error"),
     ("Avertissement", "Warning", "Advertencia"),
     ("Information", "Information", "Información"),
+    ("Avertissement faible", "Weak warning", "Advertencia leve"),
     ("Table inconnue « {} » dans {}", "Unknown table “{}” in {}", "Tabla desconocida «{}» en {}"),
     ("Colonne inconnue « {} » dans « {} »", "Unknown column “{}” in “{}”", "Columna desconocida «{}» en «{}»"),
     ("connexion introuvable", "connection not found", "conexión no encontrada"),

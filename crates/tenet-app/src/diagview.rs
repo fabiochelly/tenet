@@ -33,6 +33,7 @@ pub fn label(s: Severity) -> &'static str {
     match s {
         Severity::Error => t("Erreur"),
         Severity::Warning => t("Avertissement"),
+        Severity::Weak => t("Avertissement faible"),
         Severity::Info => t("Information"),
     }
 }
@@ -58,7 +59,7 @@ pub fn badge(p: &Painter, c: Pos2, size: f32, sev: Severity) {
             p.line_segment([c + vec2(0.0, -r * 0.38), c + vec2(0.0, r * 0.22)], s);
             p.circle_filled(c + vec2(0.0, r * 0.55), s.width * 0.6, ink);
         }
-        Severity::Info => {
+        Severity::Info | Severity::Weak => {
             p.circle_filled(c, r, color);
             let s = Stroke::new((size * 0.13).max(1.3), ink);
             p.line_segment([c + vec2(0.0, -r * 0.08), c + vec2(0.0, r * 0.5)], s);

@@ -449,9 +449,14 @@ impl Server {
                                     col: col(line, g("/range/start/character")),
                                     end_line,
                                     end_col: col(end_line, g("/range/end/character")),
+                                    // Code inutile ou déprécié (étiquettes LSP 1 et 2) et simples
+                                    // indices (gravité 4) : avertissements faibles, comme dans Zed
+                                    // où ils sont estompés plutôt que soulignés.
                                     severity: match d["severity"].as_u64() {
+                                        _ if d["tags"].as_array().is_some_and(|t| !t.is_empty()) && d["severity"].as_u64() != Some(1) => Severity::Weak,
                                         Some(1) => Severity::Error,
                                         Some(2) => Severity::Warning,
+                                        Some(4) => Severity::Weak,
                                         _ => Severity::Info,
                                     },
                                     message: {
