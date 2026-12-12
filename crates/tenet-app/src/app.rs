@@ -1020,6 +1020,8 @@ pub struct App {
     state: State,
     base_code_size: f32,
     message: Option<(String, bool)>,
+    /// Le refus d'une refactorisation, en bulle près du curseur (voir `refactor::Refusal`).
+    refusal: Option<refactor::Refusal>,
     tree: Tree,
     show_tree: bool,
     show_problems: bool,
@@ -1245,6 +1247,7 @@ impl App {
             settings,
             state,
             message: message.map(|e| (e, true)),
+            refusal: None,
             tree: Tree::default(),
             show_tree: true,
             show_problems: false,
@@ -7962,6 +7965,11 @@ impl App {
             Some(Tab::Editor(e)) => e.doc.language,
             _ => Language::Plain,
         };
+        // Les fenêtres de refactorisation s'ouvrent sous le curseur (position de l'image d'avant).
+        let refactor_at = match self.tabs.get(self.active) {
+            Some(Tab::Editor(e)) if e.view.caret_screen != egui::Pos2::ZERO => Some(e.view.caret_screen),
+            _ => None,
+        };
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Files { query, job, selected, cache, compare } => {
@@ -8759,7 +8767,7 @@ impl App {
                 }
             }
             Overlay::Refactor(d) => {
-                if let Some(done) = refactor::show(ctx, &root, d) {
+                if let Some(done) = refactor::show(ctx, &root, d, refactor_at) {
                     action = Some(Action::Refactor(done));
                 }
             }
@@ -9395,6 +9403,7 @@ impl eframe::App for App {
         }
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
+        self.refusal_ui(&ctx);
         self.ai_poll(&ctx);
         self.doc_fill_poll();
         self.poll_deploy(&ctx);
