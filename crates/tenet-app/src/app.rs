@@ -9583,6 +9583,7 @@ impl eframe::App for App {
             };
             // keymap.json : ↺ devant les lignes changées.
             let revert_lines = self.keymap_marks();
+            crate::prof::mark(&mut prof, "marques de tests+scripts");
             let mut script_click: Option<crate::scripts::Script> = None;
             // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
             // les aides qui lisent la structure ou tout le texte.
@@ -9638,6 +9639,7 @@ impl eframe::App for App {
                     }
                     let index = self.indexer.current();
                     Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
+                    crate::prof::mark(&mut prof, "aide aux paramètres");
                     // Pas dans settings.json : les propositions gênent la saisie des clés.
                     let in_settings = t.doc.path.is_some() && t.doc.path.as_deref() == crate::settings::path().as_deref();
                     if in_settings {
