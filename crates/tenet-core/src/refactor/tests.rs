@@ -256,6 +256,38 @@ fn extract_method_js_python() {
     assert_eq!(em(PY, src, "show").unwrap(), "class K:\n    def m(self, a):\n        self.show(a)\n\n    def show(self, a):\n        print(self.z, a)\n");
 }
 
+/// La sélection ajustée avant d'extraire une méthode, en texte (`None` : refus).
+fn adj(lang: Language, src: &str) -> Option<String> {
+    let (src, sel) = marked(src);
+    let tree = parse(lang, &src);
+    adjust_method_selection(lang, tree.root_node(), src.as_bytes(), sel).map(|r| src[r].to_string())
+}
+
+#[test]
+fn extract_method_widens_the_selection() {
+    // Du milieu d'une instruction au milieu de la suivante : les deux, entières.
+    assert_eq!(adj(P, "<?php\nfunction f($a) {\n    $x = «$a + 1;\n    $y = $x» * 2;\n    return $y;\n}\n").as_deref(), Some("$x = $a + 1;\n    $y = $x * 2;"));
+    assert_eq!(adj(J, "function f(a) {\n  const x = «a + 1;\n  const y = x» * 2;\n  return y;\n}\n").as_deref(), Some("const x = a + 1;\n  const y = x * 2;"));
+    assert_eq!(adj(PY, "def f(a):\n    x = «a + 1\n    y = x» * 2\n    return y\n").as_deref(), Some("x = a + 1\n    y = x * 2"));
+    // Du premier caractère d'une ligne au milieu de la suivante, commentaire au bord ignoré.
+    assert_eq!(adj(P, "<?php\nfunction f($a) {\n    «// début\n    $x = $a + 1;\n    $y = $x» * 2;\n    return $y;\n}\n").as_deref(), Some("$x = $a + 1;\n    $y = $x * 2;"));
+    // Dans une expression : la plus petite expression qui contient la sélection.
+    assert_eq!(adj(P, "<?php\nfunction f($a, $b) {\n    return strlen($a) + tr«im($b»);\n}\n").as_deref(), Some("trim($b)"));
+    assert_eq!(adj(J, "function f(a, b) {\n  return a * (b«.length + 1») ;\n}\n").as_deref(), Some("b.length + 1"));
+    assert_eq!(adj(PY, "def f(a, b):\n    return len(a) + b.st«ri»p()\n").as_deref(), Some("b.strip()"));
+    // Une sélection qui traverse la fin d'un bloc : refus.
+    assert_eq!(adj(P, "<?php\nfunction f($a) {\n    if ($a) {\n        $x = «1;\n    }\n    $y» = 2;\n}\n"), None);
+    assert_eq!(adj(J, "function f(a) {\n  if (a) {\n    x = «1;\n  }\n  y» = 2;\n}\n"), None);
+    assert_eq!(adj(PY, "def f(a):\n    if a:\n        x = «1\n    y» = 2\n"), None);
+    // Déjà bonne : inchangée ; et l'extraction marche sur la sélection élargie.
+    assert_eq!(adj(P, "<?php\nfunction f($a) {\n    «$x = 1;\n    echo $x;»\n}\n").as_deref(), Some("$x = 1;\n    echo $x;"));
+    let (s, sel) = marked("<?php\nfunction f($a) {\n    $x = «1;\n    $y» = 2;\n}\n");
+    let tree = parse(P, &s);
+    let r = adjust_method_selection(P, tree.root_node(), s.as_bytes(), sel.clone()).unwrap();
+    assert!(extract_method(P, tree.root_node(), s.as_bytes(), r, "g").is_ok());
+    assert!(available(P, tree.root_node(), s.as_bytes(), sel).contains(&"Extraire une méthode…"));
+}
+
 // ------------------------------------------------------------------ changer la signature
 
 #[test]
