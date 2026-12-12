@@ -674,7 +674,8 @@ mod tests {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let t = Terminal::spawn(&ctx, 1, &dir, "test", Some("echo tenet-$((40+2))")).unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // PowerShell démarre lentement sur les machines de la CI Windows : 10 s ne suffisaient pas.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut found = false;
         while std::time::Instant::now() < until && !found {
             std::thread::sleep(std::time::Duration::from_millis(50));
