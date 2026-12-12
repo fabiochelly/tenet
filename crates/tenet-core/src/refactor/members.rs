@@ -495,14 +495,45 @@ pub fn class_named(lang: Language, root: Node, src: &[u8], name: &str) -> Option
 }
 
 /// Le curseur est-il sur le nom de la classe ou sur celui d'un membre ? (Alt-Entrée.)
+/// Sans analyser la classe (`class_info` relit tous ses membres : 30 ms pour une classe de
+/// 4 600 lignes, à chaque Alt-Entrée) : le nœud sous le curseur et ses ancêtres suffisent.
 pub fn on_class_or_member_name(lang: Language, root: Node, src: &[u8], pos: usize) -> bool {
-    let Some(c) = class_at(lang, root, src, pos) else { return false };
-    if c.name_range.start <= pos && pos <= c.name_range.end {
+    let _ = src;
+    if lang != Language::Php {
+        return false;
+    }
+    let Some(n0) = root.descendant_for_byte_range(pos, pos) else { return false };
+    let Some(c) = ancestors_in(root, n0).find(|a| class_kind(a.kind()).is_some()) else { return false };
+    if c.child_by_field_name("name").is_some_and(|nm| nm.start_byte() <= pos && pos <= nm.end_byte()) {
         return true;
     }
     let Some(n) = root.descendant_for_byte_range(pos, pos) else { return false };
     let n = if n.kind() == "name" && n.parent().is_some_and(|p| p.kind() == "variable_name") { n.parent().unwrap_or(n) } else { n };
     n.parent().is_some_and(|p| (p.kind() == "method_declaration" && field_is(p, "name", n)) || p.kind() == "property_element" || p.kind() == "const_element") && ancestors_in(root, n).filter(|a| class_kind(a.kind()).is_some()).count() == 1
+}
+
+/// Ce qu'Alt-Entrée propose sur une classe, lu dans l'arbre sans `class_info` : (une classe,
+/// pas une interface ni un trait ; elle a un parent ; elle a des méthodes publiques à extraire).
+pub fn quick_offers(lang: Language, root: Node, src: &[u8], pos: usize) -> Option<(bool, bool)> {
+    if lang != Language::Php {
+        return None;
+    }
+    let n = root.descendant_for_byte_range(pos, pos)?;
+    let c = ancestors_in(root, n).find(|a| class_kind(a.kind()).is_some())?;
+    if c.kind() != "class_declaration" {
+        return None;
+    }
+    let parent = has_kid(c, "base_clause").is_some();
+    // Comme `interface_candidates` : une méthode publique (ou sans visibilité), hors __construct
+    // et méthodes magiques.
+    let public = c.child_by_field_name("body").is_some_and(|b| {
+        named_children(b).into_iter().filter(|m| m.kind() == "method_declaration").any(|m| {
+            let vis_ok = has_kid(m, "visibility_modifier").is_none_or(|v| text(v, src).eq_ignore_ascii_case("public"));
+            let name_ok = m.child_by_field_name("name").is_some_and(|nm| !text(nm, src).starts_with("__"));
+            vis_ok && name_ok
+        })
+    });
+    Some((parent, public))
 }
 
 /// Le membre sous le curseur (à cocher d'office dans la liste).

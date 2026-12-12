@@ -2137,14 +2137,12 @@ pub fn available(lang: Language, root: Node, src: &[u8], sel: Range<usize>) -> V
         out.push("Intégrer la méthode…");
     }
     if sel.start == sel.end && members::on_class_or_member_name(lang, root, src, sel.start) {
-        if let Some(c) = members::class_at(lang, root, src, sel.start)
-            && c.kind == "class"
-        {
-            if c.parent.is_some() {
+        if let Some((parent, public)) = members::quick_offers(lang, root, src, sel.start) {
+            if parent {
                 out.push("Monter des membres…");
             }
             out.push("Descendre des membres…");
-            if !members::interface_candidates(&c).is_empty() {
+            if public {
                 out.push("Extraire une interface…");
             }
         }
