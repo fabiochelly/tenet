@@ -629,7 +629,8 @@ impl MultiTab {
                 }
 
                 // ---- le code : la vue de l'éditeur sur le petit document de l'extrait.
-                let code = Rect::from_min_max(pos2(head.min.x, head.max.y), pos2(head.max.x, tops[i + 1] - GAP));
+                // Les hauteurs (`tops`) sont relatives au contenu défilé : `origin` les place à l'écran.
+                let code = Rect::from_min_max(pos2(head.min.x, head.max.y), pos2(head.max.x, origin.y + tops[i + 1] - GAP));
                 let ex = &mut me.buf.excerpts[i];
                 let path = ex.path.clone();
                 let Some(source) = src.doc(&path) else { continue };

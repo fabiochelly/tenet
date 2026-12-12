@@ -357,4 +357,42 @@ mod tests {
         h.frame(Vec::new());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Un bloc git de 7 lignes ajoutées au milieu d'un fichier de 158 lignes : l'extrait (11
+    /// lignes) est dessiné en entier, le premier a le clavier, et le suivant commence après lui.
+    #[test]
+    fn a_focused_first_excerpt_draws_all_its_lines() {
+        let dir = std::env::temp_dir().join(format!("tenet-multibuffer-draw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (f, g) = (dir.join("Dockerfile"), dir.join("docker-compose.dev.yml"));
+        let lines: Vec<String> = (0..151).map(|i| format!("RUN echo {i}")).collect();
+        std::fs::write(&f, lines.join("\n") + "\n").unwrap();
+        std::fs::write(&g, "services:\n  app:\n    image: x\n").unwrap();
+        let git = |args: &[&str]| crate::platform::command("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "x"]);
+        let mut changed = lines.clone();
+        for k in 0..7 {
+            changed.insert(131 + k, format!("ENV ADDED_{k}=1"));
+        }
+        std::fs::write(&f, changed.join("\n") + "\n").unwrap();
+        std::fs::write(&g, "services:\n  app:\n    image: y\n").unwrap();
+        let mut h = Harness::new(&dir, None);
+        h.settle(Duration::from_secs(5));
+        h.cmd(Cmd::MultibufferChanges);
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
+        let Some(Tab::Multi(m)) = h.app.tabs.get(h.app.active) else { panic!("pas de multibuffer : {:?}", h.app.message) };
+        let e = &m.buf.excerpts[0];
+        assert_eq!(e.path, f);
+        assert_eq!(e.lines.len(), 11, "{:?}", e.lines);
+        assert_eq!(m.buf.focused(), Some(0));
+        assert_eq!(e.view.drawn_lines, 11, "lignes dessinées du premier extrait");
+        let e2 = &m.buf.excerpts[1];
+        assert_eq!(e2.view.drawn_lines, e2.doc.len_lines(), "lignes dessinées du second extrait");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

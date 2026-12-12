@@ -656,6 +656,8 @@ pub struct EditorView {
     /// Extrait d'un multibuffer : ni défilement vertical (la vue qui le contient défile), ni
     /// barres de défilement ; la hauteur donnée est celle de toutes ses lignes.
     pub embedded: bool,
+    /// Lignes dessinées à la dernière image (tests).
+    pub(crate) drawn_lines: usize,
     /// Extrait : numéro (à partir de 0) de sa première ligne dans le fichier, pour la gouttière.
     pub line_offset: usize,
     /// Largeur de la gouttière calculée pour au moins ce nombre de lignes : les extraits d'un
@@ -764,6 +766,7 @@ impl Default for EditorView {
             zoom_request: 0,
             zoom_acc: 0.0,
             embedded: false,
+            drawn_lines: 0,
             line_offset: 0,
             gutter_lines: 0,
             external_highlights: false,
@@ -2317,6 +2320,7 @@ impl EditorView {
                 l = doc.folds.iter().find(|f| f.0 == l).map_or(l, |f| f.1) + 1;
             }
         }
+        self.drawn_lines = lines.len();
         self.ensure_highlights(doc, &lines);
         // Coupures des lignes visibles, et fenêtre des lignes très longues (voir line_window) :
         // colonnes visibles, ou rangées visibles d'une ligne coupée.
