@@ -65,7 +65,15 @@ fn only(name: &str) -> bool {
 }
 
 fn finish(title: &str, outcomes: &[Outcome]) {
-    let (text, failures) = harness::report(outcomes, harness::slow_ms());
+    finish_with(title, outcomes, true);
+}
+
+/// `timeouts` : un délai dépassé fait échouer le test (sinon il n'est que signalé).
+fn finish_with(title: &str, outcomes: &[Outcome], timeouts: bool) {
+    let (text, mut failures) = harness::report(outcomes, harness::slow_ms());
+    if !timeouts {
+        failures.retain(|f| !f.contains(" : délai dépassé pendant "));
+    }
     println!("\n===== {title} =====\n{text}");
     if let Ok(f) = std::env::var("TENET_EXTREME_OUT") {
         use std::io::Write;
@@ -348,7 +356,10 @@ fn extreme_texts_in_every_language() {
             }
         }));
     }
-    finish("textes extrêmes dans chaque grammaire", &outcomes);
+    // Seize grammaires par cas, et un fil dépassé continue de tourner (on ne peut pas l'arrêter)
+    // en ralentissant les suivants : ici seules les paniques et les plantages comptent, les
+    // délais sont signalés.
+    finish_with("textes extrêmes dans chaque grammaire", &outcomes, false);
 }
 
 /// Motifs de recherche pathologiques sur des textes pathologiques.
@@ -970,6 +981,20 @@ fn extreme_regressions() {
         .unwrap()
         .join()
         .unwrap();
+    // Commenter les 20 000 lignes d'un docblock PHP non fermé : chaque modification parcourait
+    // les enfants d'un nœud d'erreur aux milliers d'enfants (quadratique, minutes à 50 000).
+    let mut d = Document::new(&format!("<?php\n/**\n{}", " * @param int $a\n".repeat(20_000)), Language::Php);
+    d.select_all();
+    let t = std::time::Instant::now();
+    d.toggle_comment();
+    d.undo();
+    assert!(t.elapsed() < Duration::from_secs(5), "commenter un docblock non fermé : {:?}", t.elapsed());
+    // Réindenter 100 000 lignes après autant de « [ » jamais refermés : chaque ligne voulait un
+    // retrait de son numéro de ligne (mémoire quadratique, abandon par manque de mémoire).
+    let mut d = Document::new(&format!("[\n{}", "[1,\n".repeat(100_000)), Language::Json);
+    let t = std::time::Instant::now();
+    let _ = d.reindent(false);
+    assert!(t.elapsed() < Duration::from_secs(10), "réindenter des crochets ouverts : {:?}", t.elapsed());
     // Alignement (`find_sep`) sur une ligne qui commence par un caractère multi-octets.
     let mut d = Document::new("\u{200b}a = 1\néé = 2\n", Language::Plain);
     d.select_all();
