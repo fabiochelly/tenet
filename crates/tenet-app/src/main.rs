@@ -44,6 +44,7 @@ mod i18n;
 mod i18n_code;
 mod i18n_docs;
 mod i18n_debug;
+mod i18n_split;
 mod i18n_remote;
 mod icons;
 mod keymap;

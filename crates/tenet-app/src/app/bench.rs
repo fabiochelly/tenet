@@ -318,6 +318,42 @@ fn scenarios() -> Vec<Scenario> {
             },
         },
         Scenario {
+            name: "cote_a_cote",
+            run: |c| {
+                play("cote_a_cote", &c.root, None, |h| {
+                    // Éditeurs côte à côte : le même fichier dans deux groupes, la frappe dans
+                    // l'un redessine les deux.
+                    for f in c.editor_files.iter().take(6) {
+                        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        h.act(&format!("ouvrir {name}"));
+                        h.open(f);
+                        h.settle(Duration::from_secs(15));
+                        h.act(&format!("diviser {name}"));
+                        h.cmd(Cmd::SplitRight);
+                        h.cmd(Cmd::SplitDown);
+                        h.settle(Duration::from_secs(5));
+                        let p = h.editor_point();
+                        h.move_to(p);
+                        h.act(&format!("molette {name}"));
+                        h.wheel(-20);
+                        h.act(&format!("frappe {name}"));
+                        h.text("abc");
+                        h.key(Key::Enter, Modifiers::NONE);
+                        h.act(&format!("groupe suivant {name}"));
+                        h.cmd(Cmd::NextGroup);
+                        h.keys(Key::PageDown, Modifiers::NONE, 5);
+                        h.act(&format!("annuler {name}"));
+                        h.keys(Key::Z, Modifiers::COMMAND, 2);
+                        h.act("fermer les groupes");
+                        h.cmd(Cmd::CloseGroup);
+                        h.cmd(Cmd::CloseGroup);
+                        h.key(Key::W, Modifiers::COMMAND);
+                        h.settle(Duration::from_secs(5));
+                    }
+                })
+            },
+        },
+        Scenario {
             name: "recherche_projet",
             run: |c| {
                 play("recherche_projet", &c.root, None, |h| {

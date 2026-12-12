@@ -55,7 +55,7 @@ fn system() -> String {
 
 fn table() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
     static T: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
-    T.get_or_init(|| TABLE.iter().chain(crate::i18n_code::TABLE).chain(crate::i18n_docs::TABLE).chain(crate::i18n_debug::TABLE).chain(crate::i18n_remote::TABLE).map(|&(fr, en, es)| (fr, (en, es))).collect())
+    T.get_or_init(|| TABLE.iter().chain(crate::i18n_code::TABLE).chain(crate::i18n_docs::TABLE).chain(crate::i18n_debug::TABLE).chain(crate::i18n_remote::TABLE).chain(crate::i18n_split::TABLE).map(|&(fr, en, es)| (fr, (en, es))).collect())
 }
 
 /// Un texte de l'interface dans la langue choisie.
@@ -3071,7 +3071,7 @@ mod tests {
         keys.extend(["Propriétés promues (PHP 8)".to_string(), "Setters chaînables (return $this)".to_string()]);
         let missing: Vec<&String> = keys.iter().filter(|k| !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "sans traduction : {missing:#?}");
-        assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len() + crate::i18n_docs::TABLE.len() + crate::i18n_debug::TABLE.len() + crate::i18n_remote::TABLE.len(), "entrée en double dans la table");
+        assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len() + crate::i18n_docs::TABLE.len() + crate::i18n_debug::TABLE.len() + crate::i18n_remote::TABLE.len() + crate::i18n_split::TABLE.len(), "entrée en double dans la table");
     }
 
     #[test]

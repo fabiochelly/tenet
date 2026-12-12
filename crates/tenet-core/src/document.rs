@@ -104,6 +104,17 @@ pub struct Document {
     pub simplified: Option<Simplified>,
     /// Encodage du fichier, gardé à l'enregistrement (UTF-16 et Windows-1252 compris).
     pub encoding: crate::encoding::Encoding,
+    /// Les autres vues du même texte (éditeurs côte à côte), par clé : leurs sélections et
+    /// replis suivent les modifications faites dans la vue active (`swap_view` les échange).
+    pub views: Vec<(u64, ViewMarks)>,
+}
+
+/// Ce qui est propre à une vue d'un document : sélections et replis.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ViewMarks {
+    pub sels: Vec<Selection>,
+    pub primary: usize,
+    pub folds: Vec<(usize, usize)>,
 }
 
 /// Pourquoi un fichier est ouvert en mode simplifié.
@@ -261,7 +272,32 @@ impl Document {
             wrap: None,
             simplified: None,
             encoding: crate::encoding::Encoding::Utf8,
+            views: Vec::new(),
         }
+    }
+
+    /// Une autre vue : les sélections et replis de la vue active, copiés, sous la clé `key`.
+    pub fn add_view(&mut self, key: u64) {
+        self.views.retain(|v| v.0 != key);
+        self.views.push((key, ViewMarks { sels: self.sels.clone(), primary: self.primary, folds: self.folds.clone() }));
+    }
+
+    pub fn remove_view(&mut self, key: u64) {
+        self.views.retain(|v| v.0 != key);
+    }
+
+    /// Échange la vue active et la vue `key` (sans effet si elle n'existe pas) : ses sélections
+    /// et replis deviennent ceux du document, les actuels sont rangés sous cette clé.
+    pub fn swap_view(&mut self, key: u64) -> bool {
+        let Some(i) = self.views.iter().position(|v| v.0 == key) else { return false };
+        let m = &mut self.views[i].1;
+        std::mem::swap(&mut self.sels, &mut m.sels);
+        std::mem::swap(&mut self.primary, &mut m.primary);
+        std::mem::swap(&mut self.folds, &mut m.folds);
+        let lines = self.len_lines();
+        self.folds.retain(|&(a, b)| a < b && b < lines);
+        self.clamp_sels();
+        true
     }
 
     /// Un fichier pathologique. Minifié : analysé (`parse`) ou à analyser ailleurs, pour la
@@ -404,6 +440,7 @@ impl Document {
         other.sels = std::mem::take(&mut self.sels);
         other.primary = self.primary;
         other.surround = self.surround;
+        other.views = std::mem::take(&mut self.views);
         other.version = version;
         other.saved_version = version;
         *self = other;
@@ -569,6 +606,16 @@ impl Document {
     /// la plage remplacée, lignes ajoutées moins lignes ôtées). Une région touchée est dépliée.
     fn shift_folds(&mut self, line_edits: &[(usize, usize, isize)]) {
         let mut folds = std::mem::take(&mut self.folds);
+        shift_fold_list(&mut folds, line_edits);
+        self.folds = folds;
+        for v in &mut self.views {
+            shift_fold_list(&mut v.1.folds, line_edits);
+        }
+    }
+}
+
+fn shift_fold_list(folds: &mut Vec<(usize, usize)>, line_edits: &[(usize, usize, isize)]) {
+    {
         folds.retain_mut(|(a, b)| {
             let mut delta: isize = 0;
             for &(s, e, d) in line_edits {
@@ -582,9 +629,10 @@ impl Document {
             *b = (*b as isize + delta) as usize;
             true
         });
-        self.folds = folds;
     }
+}
 
+impl Document {
     /// Fin de la région repliable qui commence sur `line`, si elle existe.
     pub fn fold_range(&self, line: usize) -> Option<(usize, usize)> {
         if self.simplified.is_some() {
@@ -1219,6 +1267,15 @@ impl Document {
             s.goal = None;
         }
         self.primary = selection::normalize(&mut self.sels, self.primary);
+        // Les autres vues : leurs curseurs restent devant un texte inséré à leur place.
+        for (_, v) in &mut self.views {
+            for s in &mut v.sels {
+                s.anchor = map_pos_before(&mapping, s.anchor);
+                s.head = map_pos_before(&mapping, s.head);
+                s.goal = None;
+            }
+            v.primary = selection::normalize(&mut v.sels, v.primary);
+        }
         if let Some(w) = &mut self.wrap {
             w.refresh(&self.rope);
         }
@@ -1250,6 +1307,15 @@ impl Document {
             self.rope.remove(start..end);
             self.rope.insert(start, insert);
             self.map_tracked(start, end, start + insert.chars().count());
+            if !self.views.is_empty() {
+                let mapping = [(start..end, insert.chars().count())];
+                for (_, v) in &mut self.views {
+                    for s in &mut v.sels {
+                        s.anchor = map_pos_before(&mapping, s.anchor);
+                        s.head = map_pos_before(&mapping, s.head);
+                    }
+                }
+            }
             if let (Some(w), Some((a, b))) = (&mut self.wrap, lines_before) {
                 w.replace_lines(a, b, self.rope.char_to_line(start + insert.chars().count()));
             }
@@ -3553,5 +3619,36 @@ mod reload_tests {
         assert_eq!(d.path.as_deref(), Some(Path::new("/x/a.txt")));
         assert!(d.primary().head <= 5);
         assert!(!d.undo());
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    /// Deux vues du même texte : une frappe dans l'une décale les curseurs et les replis de
+    /// l'autre ; l'échange rend à chacune les siens.
+    #[test]
+    fn other_views_follow_edits() {
+        let mut d = Document::new("a\nb\nc\nd\ne\n", Language::Plain);
+        d.set_cursor(4, false); // début de « c »
+        d.add_view(7);
+        d.folds = vec![(3, 4)];
+        d.set_cursor(0, false);
+        d.type_text("xy\n");
+        // La vue rangée : son curseur a suivi (3 caractères insérés avant lui).
+        assert!(d.swap_view(7));
+        assert_eq!(d.primary().head, 7);
+        assert!(d.folds.is_empty());
+        // Retour : la vue active retrouve son curseur et son repli (décalé d'une ligne).
+        assert!(d.swap_view(7));
+        assert_eq!(d.primary().head, 3);
+        assert_eq!(d.folds, vec![(4, 5)]);
+        // Annuler décale aussi l'autre vue.
+        d.undo();
+        d.swap_view(7);
+        assert_eq!(d.primary().head, 4);
+        d.remove_view(7);
+        assert!(!d.swap_view(7));
     }
 }

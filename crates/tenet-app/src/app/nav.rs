@@ -498,7 +498,7 @@ impl App {
         let job = crate::search::job_all(ctx, move |cancel| crate::usagesearch::search(index, cache, root, target, dirty, cancel));
         let q = crate::search::Query { text: name, case: true, word: true, ..Default::default() };
         let title = tr!("Usages de « {} »", label);
-        self.tabs.push(Tab::Search(Box::new(SearchTab { query: label, job, selected: 0, replace: None, replaced: None, q, title: Some(title), auto_apply: false, view: Default::default() })));
+        self.push_tab(Tab::Search(Box::new(SearchTab { query: label, job, selected: 0, replace: None, replaced: None, q, title: Some(title), auto_apply: false, view: Default::default() })));
         self.active = self.tabs.len() - 1;
     }
 
