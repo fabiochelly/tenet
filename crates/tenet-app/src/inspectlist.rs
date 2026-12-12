@@ -126,6 +126,7 @@ pub const KNOWN: &[Known] = &[
 ];
 
 /// Les groupes, dans l'ordre de la liste.
+#[cfg(test)]
 pub fn tools() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = Vec::new();
     for k in KNOWN {

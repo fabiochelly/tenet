@@ -39,6 +39,7 @@ mod aidoc;
 mod keymapbar;
 mod settingskeys;
 mod settingsform;
+mod inspectlevel;
 #[cfg(test)]
 mod bench;
 
@@ -749,8 +750,8 @@ enum Overlay {
         version: u64,
         selected: usize,
         at: egui::Pos2,
-        /// Code de l'inspection sous le curseur, à désactiver partout.
-        disable: Option<String>,
+        /// Gravités à choisir pour l'inspection sous le curseur (tous les projets, ce projet).
+        levels: Vec<(String, inspectlevel::LevelPick)>,
         /// Problème de la ligne (ligne, message) : « Corriger avec l'IA ».
         ai: Option<(usize, String)>,
     },
@@ -1066,6 +1067,8 @@ pub struct App {
     key_picker: Option<settingskeys::KeyPicker>,
     /// Le formulaire des réglages, à droite de settings.json.
     form: settingsform::Form,
+    /// Le dernier changement de gravité d'une inspection, pour « Annuler » dans la barre d'état.
+    level_undo: Option<inspectlevel::LevelUndo>,
     /// Fichiers extraits d'une archive : copie temporaire → (archive, entrée, remis sans demander).
     zip_links: HashMap<PathBuf, ZipLink>,
     /// Enregistrés, en attente de la question « le remettre dans l'archive ? ».
@@ -1291,6 +1294,7 @@ impl App {
             recent_files: Vec::new(),
             script_recent: Vec::new(),
             form: Default::default(),
+            level_undo: None,
             key_picker: None,
             zip_links: HashMap::new(),
             zip_pending: Vec::new(),
@@ -1852,7 +1856,15 @@ impl App {
             }
             let version = t.doc.version();
             let at = at.unwrap_or(t.view.caret_screen);
-            self.overlay = Overlay::Intentions { items, version, selected: 0, at, disable: code, ai };
+            let levels = match here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
+                Some(d) => {
+                    let code = code.clone().unwrap_or_default();
+                    let (global, project, default) = inspectlevel::levels_for(&self.settings, &self.root, &code, d.severity);
+                    inspectlevel::entries(&code, &global, project.as_deref(), &default)
+                }
+                None => Vec::new(),
+            };
+            self.overlay = Overlay::Intentions { items, version, selected: 0, at, levels, ai };
         }
     }
 
@@ -6606,6 +6618,7 @@ impl App {
             return;
         }
         let mut open = None;
+        let mut level_pick = None;
         let root = self.root.clone();
         egui::ScrollArea::vertical().id_salt("side-problems").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -6636,12 +6649,24 @@ impl App {
                     if let Some(pos) = resp.hover_pos() {
                         crate::diagview::card(ui, pos + vec2(0.0, 12.0), &[*d]);
                     }
+                    // Clic droit : la gravité de cette inspection.
+                    if let Some(code) = crate::suppress::code_of(d) {
+                        resp.context_menu(|ui| {
+                            let (g, p, def) = inspectlevel::levels_for(&self.settings, &root, code, d.severity);
+                            if let Some(pick) = inspectlevel::level_menu(ui, code, &g, p.as_deref(), &def) {
+                                level_pick = Some(pick);
+                            }
+                        });
+                    }
                 }
             }
             ui.add_space(12.0);
         });
         if let Some((p, at)) = open {
             self.open(ctx, &p, at);
+        }
+        if let Some(p) = level_pick {
+            self.set_inspection_level(ctx, &p);
         }
     }
 
@@ -7410,6 +7435,7 @@ impl App {
     }
 
     fn status_ui(&mut self, ui: &mut Ui) {
+        let mut undo_level = false;
         // Essais : TENET_TEST_IGNORE=chemin l'ajoute au .gitignore (une fois).
         if let Some(p) = std::env::var_os("TENET_TEST_IGNORE")
             && self.git_status.lock().unwrap().is_some()
@@ -7651,9 +7677,14 @@ impl App {
                     p.galley(pos2(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, theme::TEXT);
                     resp.on_hover_text(msg.as_str());
                 } else {
-                    ui.allocate_ui(vec2(room, 20.0), |ui| {
+                    let undo = self.level_undo.as_ref().is_some_and(|u| u.message == *msg);
+                    ui.allocate_ui(vec2(if undo { (room - 70.0).max(40.0) } else { room }, 20.0), |ui| {
                         ui.add(egui::Label::new(RichText::new(first).size(12.0).color(theme::MUTED)).truncate()).on_hover_text(msg.as_str());
                     });
+                    // Gravité d'une inspection changée : « Annuler ».
+                    if undo && ui.link(RichText::new(t("Annuler")).size(12.0)).clicked() {
+                        undo_level = true;
+                    }
                 }
             } else if let Some((tool, e)) = self.tool_errors.iter().next() {
                 ui.allocate_ui(vec2(room, 20.0), |ui| {
@@ -7691,12 +7722,17 @@ impl App {
                 }
             });
         });
+        if undo_level {
+            let ctx = ui.ctx().clone();
+            self.undo_inspection_level(&ctx);
+        }
     }
 
     fn problems_ui(&mut self, ui: &mut Ui) {
         let mut diags = self.active_diagnostics();
         // Par importance : erreurs, avertissements, infos ; puis dans l'ordre du fichier.
         diags.sort_by_key(|d| (std::cmp::Reverse(d.severity), d.line, d.col));
+        let mut level_pick: Option<inspectlevel::LevelPick> = None;
         let mut goto = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("PROBLÈMES").size(11.5).color(theme::MUTED).strong());
@@ -7732,8 +7768,21 @@ impl App {
                 if let Some(pos) = resp.hover_pos() {
                     crate::diagview::card(ui, pos + vec2(0.0, 12.0), &[d]);
                 }
+                // Clic droit : la gravité de cette inspection.
+                if let Some(code) = crate::suppress::code_of(d) {
+                    resp.context_menu(|ui| {
+                        let (g, p, def) = inspectlevel::levels_for(&self.settings, &self.root, code, d.severity);
+                        if let Some(pick) = inspectlevel::level_menu(ui, code, &g, p.as_deref(), &def) {
+                            level_pick = Some(pick);
+                        }
+                    });
+                }
             }
         });
+        if let Some(p) = level_pick {
+            let ctx = ui.ctx().clone();
+            self.set_inspection_level(&ctx, &p);
+        }
         if let Some((line, col)) = goto
             && let Some(t) = self.editor()
         {
@@ -8650,10 +8699,10 @@ impl App {
                     return;
                 }
             }
-            Overlay::Intentions { items, version, selected, at, disable, ai } => {
+            Overlay::Intentions { items, version, selected, at, levels, ai } => {
                 // Après les intentions : « Corriger avec l'IA », « Désactiver partout », « Manipulation de texte… ».
                 let with_ai = usize::from(ai.is_some());
-                let extra = with_ai + usize::from(disable.is_some());
+                let extra = with_ai + levels.len();
                 let n = items.len() + extra + 1;
                 let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
                 if down {
@@ -8673,7 +8722,7 @@ impl App {
                             .iter()
                             .map(|i| t(i.title).to_string())
                             .chain(ai.iter().map(|_| t("Corriger avec l'IA").to_string()))
-                            .chain(disable.iter().map(|c| tr!("Désactiver « {} » partout", c)))
+                            .chain(levels.iter().map(|(l, _)| l.clone()))
                             .chain(std::iter::once(t("Manipulation de texte…").to_string()))
                             .collect();
                         if items.is_empty() {
@@ -8707,7 +8756,7 @@ impl App {
                         let (line, problem) = ai.clone().unwrap_or_default();
                         Action::AiFix(line, problem)
                     } else if i < items.len() + extra {
-                        Action::DisableInspection(disable.clone().unwrap_or_default())
+                        Action::InspectionLevel(levels[i - items.len() - with_ai].1.clone())
                     } else {
                         Action::StringsMenu
                     });
@@ -9204,25 +9253,7 @@ impl App {
                     }
                 }
             }
-            Action::DisableInspection(code) => {
-                let Some(path) = crate::settings::path() else { return };
-                let mut v: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
-                if let Some(obj) = v.as_object_mut() {
-                    let list = obj.entry("disabled_inspections").or_insert_with(|| serde_json::json!([]));
-                    if let Some(a) = list.as_array_mut()
-                        && !a.iter().any(|x| x.as_str() == Some(code.as_str()))
-                    {
-                        a.push(serde_json::Value::String(code.clone()));
-                    }
-                }
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                if std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n").is_ok() {
-                    self.reload_settings(ctx);
-                    self.message = Some((tr!("« {} » désactivé partout (réglage disabled_inspections)", code), false));
-                }
-            }
+            Action::InspectionLevel(p) => self.set_inspection_level(ctx, &p),
             Action::Goto(line, col) => {
                 if let Some(t) = self.editor() {
                     let line = line.min(t.doc.len_lines().saturating_sub(1));
@@ -9275,8 +9306,8 @@ enum Action {
     Codegen(codegen::Done),
     StringOp(tenet_core::strmanip::Op),
     Intention(tenet_core::intentions::Intention, u64),
-    /// Ajoute un code d'inspection au réglage `disabled_inspections`.
-    DisableInspection(String),
+    /// Change la gravité d'une inspection (inspection_levels).
+    InspectionLevel(inspectlevel::LevelPick),
     /// Demande à l'IA de corriger le problème (ligne, message).
     AiFix(usize, String),
     /// Applique la correction proposée par l'IA.

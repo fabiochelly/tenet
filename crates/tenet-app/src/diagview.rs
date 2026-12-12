@@ -172,7 +172,9 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
         .fold(0.0, f32::max)
         .min(inner);
     let w = content_w + pad.x * 2.0 + 4.0;
-    let h = blocks.iter().map(block_h).sum::<f32>() + (blocks.len() - 1) as f32 * 17.0 + pad.y * 2.0;
+    // Une inspection avec code : comment changer sa gravité.
+    let hint = blocks.iter().any(|b| b.code.is_some()).then(|| ctx.fonts_mut(|f| f.layout_no_wrap(t("Alt-Entrée ou clic droit dans Problèmes : changer la gravité").to_string(), FontId::proportional(11.5), theme::FAINT)));
+    let h = blocks.iter().map(block_h).sum::<f32>() + (blocks.len() - 1) as f32 * 17.0 + pad.y * 2.0 + hint.as_ref().map_or(0.0, |g| g.size().y + 10.0);
     let mut min = anchor + vec2(-8.0, 6.0);
     min.x = min.x.min(screen.right() - w - 8.0).max(screen.left() + 8.0);
     if min.y + h > screen.bottom() - 8.0 {
@@ -220,6 +222,9 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
                 y += n.size().y + 4.0;
             }
         }
+    }
+    if let Some(g) = hint {
+        p.galley(pos2(x0, y + 8.0), g, theme::FAINT);
     }
 }
 
