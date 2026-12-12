@@ -572,9 +572,12 @@ impl Hierarchy {
     pub fn supers(&self, id: usize) -> Vec<(usize, Rel)> {
         let t = &self.types[id];
         let mut out = Vec::new();
+        // Ensemble à part : des centaines de classes du même nom (une par espace de noms)
+        // rendaient le dédoublonnage quadratique, à chaque pas de `ancestors`.
+        let mut seen: HashSet<usize> = HashSet::new();
         for (s, rel) in &t.decl.supers {
             for &p in self.find(t.family, s) {
-                if p != id && !out.iter().any(|(x, _)| *x == p) {
+                if p != id && seen.insert(p) {
                     out.push((p, *rel));
                 }
             }
@@ -661,6 +664,7 @@ impl Hierarchy {
     pub fn marks(&self, family: Family, path: Option<&Path>, items: &[Item]) -> Vec<Mark> {
         let mut out = Vec::new();
         let mut desc_cache: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut member_cache: HashMap<(usize, &str), (Vec<MethodTarget>, usize)> = HashMap::new();
         for it in items {
             if it.is_class {
                 let Some(id) = self.find_one(family, it.name, path) else { continue };
@@ -670,16 +674,22 @@ impl Hierarchy {
                 }
                 let k = self.types[id].decl.kind;
                 let down = Some(matches!(k, TypeKind::Interface | TypeKind::Trait));
-                out.push(Mark { line: it.line, up: None, down, class: it.name.to_string(), member: None, up_types: Vec::new(), down_n: self.descendants(id).len() });
+                let down_n = desc_cache.entry(id).or_insert_with(|| self.descendants(id)).len();
+                out.push(Mark { line: it.line, up: None, down, class: it.name.to_string(), member: None, up_types: Vec::new(), down_n });
                 continue;
             }
             let Some(class) = it.container else { continue };
             let Some(id) = self.find_one(family, class, path) else { continue };
             // Constructeurs : pas de marque (IntelliJ n'en met pas non plus sur __construct).
-            let ups = self.super_methods(id, it.name);
+            // Même classe, même nom (fichier généré, classes homonymes) : calculé une fois.
+            let (ups, down_n) = member_cache
+                .entry((id, it.name))
+                .or_insert_with(|| {
+                    let desc = desc_cache.entry(id).or_insert_with(|| self.descendants(id));
+                    (self.super_methods(id, it.name), desc.iter().filter(|&&d| self.target(d, it.name).is_some()).count())
+                })
+                .clone();
             let up = if ups.is_empty() { None } else { Some(ups.iter().all(|&m| self.is_abstract(m))) };
-            let desc = desc_cache.entry(id).or_insert_with(|| self.descendants(id));
-            let down_n = desc.iter().filter(|&&d| self.target(d, it.name).is_some()).count();
             let own_abstract = self.target(id, it.name).is_some_and(|m| self.is_abstract(m));
             let down = (down_n > 0).then_some(own_abstract);
             if up.is_some() || down.is_some() {

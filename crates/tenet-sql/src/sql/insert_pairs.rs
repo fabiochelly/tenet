@@ -211,7 +211,7 @@ pub fn suspicious(value: &str, column_type: &str, nullable: bool, key: &str) -> 
             _ => None,
         },
         "liste" => {
-            let allowed: Vec<String> = ty.find('(').map(|a| parse_list(&column_type.trim()[a + 1..column_type.trim().len().saturating_sub(1)])).unwrap_or_default();
+            let allowed: Vec<String> = ty.find('(').and_then(|a| column_type.trim().get(a + 1..column_type.trim().len().saturating_sub(1))).map(parse_list).unwrap_or_default();
             let given = string.clone().unwrap_or_else(|| v.to_string());
             let parts: Vec<&str> = if base == "set" { given.split(',').filter(|p| !p.is_empty()).collect() } else { vec![given.as_str()] };
             let bad = parts.iter().find(|p| !allowed.iter().any(|a| a.eq_ignore_ascii_case(p)));
