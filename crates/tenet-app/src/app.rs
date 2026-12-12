@@ -1117,6 +1117,11 @@ pub struct App {
     sql_db: Option<crate::sqlcheck::SqlDb>,
     /// le module base de données dans la fenêtre : créé au premier affichage (connexions, trousseau), puis gardé.
     db_ui: Option<Box<tenet_dbui::app::App>>,
+    /// Le Docker du projet (icône du pied de page) : lu dans un fil à l'ouverture du projet.
+    docker_hint: Option<crate::dockerview::Hint>,
+    docker_probe: Option<(PathBuf, Arc<Mutex<Option<crate::dockerview::Hint>>>)>,
+    /// L'onglet d'avant la vue Docker : un second clic sur l'icône y revient.
+    docker_back: Option<usize>,
     /// Le mode Bases de données occupe la place de l'explorateur et de l'éditeur.
     db_mode: bool,
     /// Fichiers déjà vérifiés : (version du document, génération du catalogue).
@@ -1277,6 +1282,9 @@ impl App {
             hide_excluded: false,
             sql_db: None,
             db_ui: None,
+            docker_hint: None,
+            docker_probe: None,
+            docker_back: None,
             db_mode: false,
             sql_checked: HashMap::new(),
             sql_pending: None,
@@ -3173,15 +3181,24 @@ impl App {
                 }
             }
             Cmd::Docker => {
-                if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Docker(_))) {
-                    self.active = i;
-                    if let Some(Tab::Docker(d)) = self.tabs.get_mut(i) {
-                        d.reload();
+                if !matches!(self.tabs.get(self.active), Some(Tab::Docker(_))) {
+                    self.docker_back = Some(self.active);
+                }
+                let at = match self.tabs.iter().position(|t| matches!(t, Tab::Docker(_))) {
+                    Some(i) => i,
+                    None => {
+                        let at = (self.active + 1).min(self.tabs.len());
+                        self.tabs.insert(at, Tab::Docker(Box::default()));
+                        at
                     }
-                } else {
-                    let at = (self.active + 1).min(self.tabs.len());
-                    self.tabs.insert(at, Tab::Docker(Box::default()));
-                    self.active = at;
+                };
+                self.active = at;
+                let file = self.docker_hint.as_ref().and_then(|h| h.file.clone());
+                if let Some(Tab::Docker(d)) = self.tabs.get_mut(at) {
+                    match file {
+                        Some((f, k)) => d.focus(f, k),
+                        None => d.reload(),
+                    }
                 }
             }
             Cmd::GitOperations => {
@@ -7108,6 +7125,26 @@ impl App {
 
     // ------------------------------------------------------------------ panneaux
 
+    /// Cherche le Docker du projet (dans un fil), une fois par projet ouvert.
+    fn poll_docker_hint(&mut self, ctx: &egui::Context) {
+        if self.docker_probe.as_ref().is_none_or(|(root, _)| *root != self.root) {
+            self.docker_hint = None;
+            let slot: Arc<Mutex<Option<crate::dockerview::Hint>>> = Default::default();
+            let (s2, root, skip, excluded, ctx) = (slot.clone(), self.root.clone(), self.settings.search_exclude.clone(), self.excluded.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let hint = crate::dockerview::probe(&root, &skip, &excluded);
+                *s2.lock().unwrap() = Some(hint);
+                ctx.request_repaint();
+            });
+            self.docker_probe = Some((self.root.clone(), slot));
+        }
+        if let Some((_, slot)) = &self.docker_probe
+            && let Some(h) = slot.lock().unwrap().take()
+        {
+            self.docker_hint = Some(h);
+        }
+    }
+
     fn status_ui(&mut self, ui: &mut Ui) {
         // Essais : TENET_TEST_IGNORE=chemin l'ajoute au .gitignore (une fois).
         if let Some(p) = std::env::var_os("TENET_TEST_IGNORE")
@@ -7186,6 +7223,30 @@ impl App {
                 if resp.on_hover_text(commands::with_keys(if self.db_mode { t("Retour au code") } else { t("Bases de données") }, Cmd::Databases)).clicked() {
                     let ctx = ui.ctx().clone();
                     self.run(&ctx, Cmd::Databases);
+                }
+                // Docker : seulement si le projet a un compose, un Dockerfile, ou des conteneurs
+                // qui tournent. Ouvre la vue centrée sur le projet ; un second clic revient à
+                // l'onglet d'avant.
+                self.poll_docker_hint(ui.ctx());
+                if self.docker_hint.as_ref().is_some_and(|h| h.file.is_some() || h.running) {
+                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+                    crate::guide::anchor(ui.ctx(), || "side:docker".into(), r);
+                    let on = matches!(self.tabs.get(self.active), Some(Tab::Docker(_)));
+                    let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                    if on {
+                        ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.24));
+                    } else if h > 0.0 {
+                        ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
+                    }
+                    let color = if on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+                    icons::paint(ui.painter(), Icon::Docker, Rect::from_center_size(r.center(), vec2(16.0, 16.0)), color);
+                    if resp.on_hover_text(commands::with_keys(t("Docker"), Cmd::Docker)).clicked() {
+                        let ctx = ui.ctx().clone();
+                        match self.docker_back.filter(|&b| on && b < self.tabs.len() && b != self.active) {
+                            Some(b) => self.active = b,
+                            None => self.run(&ctx, Cmd::Docker),
+                        }
+                    }
                 }
                 // Terminal : l'icône montre ou cache le panneau des terminaux.
                 let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());

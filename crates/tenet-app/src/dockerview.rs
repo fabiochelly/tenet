@@ -19,7 +19,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, CursorIcon, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::Value;
 
-use crate::docker::shell_quote;
+use crate::docker::{Kind, shell_quote};
 use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
 use crate::{theme, widgets};
@@ -561,6 +561,93 @@ impl Problem {
     }
 }
 
+// ---------------------------------------------------------------- le Docker du projet
+
+/// Le fichier Docker le plus parlant du projet, comme si on l'ouvrait : un compose à la racine
+/// (compose.yaml, compose.yml, docker-compose.yml, docker-compose.yaml, puis les autres), sinon
+/// le compose le moins profond, sinon un Dockerfile, le moins profond. Quatre niveaux au plus,
+/// sans node_modules, vendor, .git, les dossiers exclus ni les noms de `skip`.
+pub fn find_docker_file(root: &Path, skip: &[String], excluded: &[PathBuf]) -> Option<(PathBuf, Kind)> {
+    const PREFERRED: [&str; 4] = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
+    let mut best: Option<((u8, usize, usize, PathBuf), Kind)> = None;
+    let mut level = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    for depth in 0..=4usize {
+        let mut next = Vec::new();
+        for dir in &level {
+            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                seen += 1;
+                if seen > 50_000 {
+                    break;
+                }
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    let skipped = matches!(name.as_str(), ".git" | "node_modules" | "vendor") || skip.iter().any(|s| s == &name) || excluded.iter().any(|x| x == &path);
+                    if !skipped && depth < 4 {
+                        next.push(path);
+                    }
+                } else if let Some(kind) = crate::docker::kind_of(&path) {
+                    let lower = name.to_ascii_lowercase();
+                    let rank = match kind {
+                        Kind::Compose => PREFERRED.iter().position(|p| *p == lower).unwrap_or(PREFERRED.len()),
+                        Kind::Dockerfile => usize::from(lower != "dockerfile"),
+                    };
+                    let key = (u8::from(kind == Kind::Dockerfile), depth, rank, path.clone());
+                    if best.as_ref().is_none_or(|(b, _)| key < *b) {
+                        best = Some((key, kind));
+                    }
+                }
+            }
+        }
+        // Un compose trouvé à ce niveau : plus profond ne peut pas faire mieux.
+        if best.as_ref().is_some_and(|(_, k)| *k == Kind::Compose) {
+            break;
+        }
+        level = next;
+    }
+    best.map(|((_, _, _, p), k)| (p, k))
+}
+
+/// Le nom de projet que compose donne à un dossier : en minuscules, sans ce qui n'est ni
+/// lettre, ni chiffre, ni « - », ni « _ ».
+pub fn compose_project_name(dir: &Path) -> String {
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let clean: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    clean.trim_start_matches(['-', '_']).to_string()
+}
+
+/// Ce groupe est-il le projet compose de ce fichier ? Son dossier de travail, l'un de ses
+/// fichiers, ou à défaut le nom que compose donne au dossier.
+pub fn matches_project(g: &Group, file: &Path) -> bool {
+    let Some(project) = &g.project else { return false };
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let same = |a: &Path, b: &Path| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y);
+    (!g.dir.is_empty() && same(Path::new(&g.dir), dir)) || g.files.iter().any(|f| same(Path::new(f), file)) || (g.dir.is_empty() && *project == compose_project_name(dir))
+}
+
+/// Ce qui dit à l'application s'il faut l'icône Docker : le fichier du projet, et des
+/// conteneurs du projet en marche.
+#[derive(Clone, Debug, Default)]
+pub struct Hint {
+    pub file: Option<(PathBuf, Kind)>,
+    pub running: bool,
+}
+
+/// À lancer dans un fil (lit le disque, et docker si aucun fichier n'est trouvé).
+pub fn probe(root: &Path, skip: &[String], excluded: &[PathBuf]) -> Hint {
+    let file = find_docker_file(root, skip, excluded);
+    let running = file.is_none()
+        && run_docker(&sv(&["ps", "--no-trunc", "--format", "json"]), None, Duration::from_secs(5))
+            .map(|o| parse_containers(&o).iter().any(|c| !c.working_dir.is_empty() && Path::new(&c.working_dir).starts_with(root)))
+            .unwrap_or(false);
+    Hint { file, running }
+}
+
 // ---------------------------------------------------------------- docker en arrière-plan
 
 #[cfg(unix)]
@@ -951,6 +1038,9 @@ pub struct DockerTab {
     /// La rangée choisie (clic ou flèches) : ses actions restent affichées. Clé : nom du
     /// conteneur, ou « project:nom ».
     selected: Option<String>,
+    /// Le fichier Docker du projet (icône du pied de page) : son groupe passe en tête, déplié.
+    focus: Option<(PathBuf, Kind)>,
+    focus_applied: bool,
     /// Faire défiler jusqu'à la rangée choisie (après une flèche).
     reveal: std::cell::Cell<bool>,
     /// Demande à l'application : un terminal (nom, commande).
@@ -992,6 +1082,8 @@ impl DockerTab {
             panel: None,
             panel_h: 260.0,
             selected: None,
+            focus: None,
+            focus_applied: false,
             reveal: Default::default(),
             terminal_request: None,
         }
@@ -999,6 +1091,16 @@ impl DockerTab {
 
     pub fn title(&self) -> String {
         "Docker".into()
+    }
+
+    /// Centrer la vue sur le fichier Docker du projet.
+    pub fn focus(&mut self, file: PathBuf, kind: Kind) {
+        if self.focus.as_ref().map(|f| &f.0) != Some(&file) {
+            self.focus_applied = false;
+        }
+        self.focus = Some((file, kind));
+        self.section = Section::Containers;
+        self.reload();
     }
 
     /// Relire tout de suite (à l'ouverture, après une action).
@@ -1036,6 +1138,20 @@ impl DockerTab {
                         }
                     }
                     let _ = section;
+                    // Première lecture centrée sur le projet : son groupe déplié et choisi, les
+                    // autres repliés.
+                    if let Some((file, Kind::Compose)) = self.focus.clone().filter(|_| !self.focus_applied) {
+                        self.focus_applied = true;
+                        for g in groups(&self.containers) {
+                            let Some(p) = g.project.clone() else { continue };
+                            if matches_project(&g, &file) {
+                                self.collapsed.remove(&p);
+                                self.selected = Some(format!("project:{p}"));
+                            } else {
+                                self.collapsed.insert(p);
+                            }
+                        }
+                    }
                 }
                 Err(p) => {
                     self.problem = Some(p);
@@ -1392,7 +1508,10 @@ impl DockerTab {
                 }
             }
         }
-        let rows_rect = Rect::from_min_max(pos2(area.min.x + 1.0, head.max.y + 2.0), pos2(area.max.x - 1.0, area.max.y - 2.0));
+        let mut rows_rect = Rect::from_min_max(pos2(area.min.x + 1.0, head.max.y + 2.0), pos2(area.max.x - 1.0, area.max.y - 2.0));
+        if self.section == Section::Containers && self.focus_banner(ui, Rect::from_min_size(rows_rect.min, vec2(rows_rect.width(), 50.0)), intents) {
+            rows_rect.min.y += 50.0;
+        }
         let rows = self.rows();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rows_rect).id_salt(("docker-rows", self.section as u8)));
         child.set_clip_rect(rows_rect);
@@ -1546,8 +1665,59 @@ impl DockerTab {
         }
     }
 
+    /// Les groupes, celui du projet en tête.
     fn groups(&self) -> Vec<Group> {
-        groups(&self.containers)
+        let mut g = groups(&self.containers);
+        if let Some((file, Kind::Compose)) = &self.focus {
+            g.sort_by_key(|x| !matches_project(x, file));
+        }
+        g
+    }
+
+    /// Le bandeau en tête de liste : le compose du projet sans conteneur (le démarrer), ou un
+    /// Dockerfile seul (le construire, le lancer).
+    fn focus_banner(&self, ui: &mut Ui, r: Rect, intents: &mut Vec<Intent>) -> bool {
+        let Some((file, kind)) = &self.focus else { return false };
+        if *kind == Kind::Compose && self.groups().iter().any(|g| matches_project(g, file)) {
+            return false;
+        }
+        let pt = ui.painter().clone();
+        let card = r.shrink2(vec2(8.0, 5.0));
+        pt.rect(card, 7.0, widgets::alpha(theme::ACCENT, 0.08), Stroke::new(1.0, widgets::alpha(theme::ACCENT, 0.35)), StrokeKind::Inside);
+        let cy = card.center().y;
+        icons::paint(&pt, Icon::Docker, Rect::from_center_size(pos2(card.min.x + 20.0, cy), vec2(16.0, 16.0)), theme::ACCENT_TEXT);
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let rel = short_home(&file.to_string_lossy());
+        let text = match kind {
+            Kind::Compose => tr!("{} : aucun conteneur pour ce projet", name),
+            Kind::Dockerfile => tr!("{} : pas encore d'image ni de conteneur", name),
+        };
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(card.min.x + 300.0, card.min.y + 4.0), pos2(card.max.x - 8.0, card.max.y - 4.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        child.spacing_mut().item_spacing.x = 6.0;
+        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        let fq = shell_quote(&file.to_string_lossy());
+        match kind {
+            Kind::Compose => {
+                if small_button(&mut child, t("Démarrer (up -d)")).clicked() {
+                    intents.push(Intent::Run(Job { key: format!("file:{}", file.display()), label: tr!("docker compose up -d : {}…", name), args: vec!["compose".into(), "-f".into(), file.to_string_lossy().into_owned(), "up".into(), "-d".into()], cwd: Some(dir), timeout: UP_TIMEOUT }));
+                }
+            }
+            Kind::Dockerfile => {
+                let image = crate::docker::image_name(file);
+                let build = format!("docker build -t {image} -f {fq} {}", shell_quote(&dir.to_string_lossy()));
+                if small_button(&mut child, t("Construire et lancer")).clicked() {
+                    intents.push(Intent::Terminal(image.clone(), format!("{build} && docker run --rm -it {image}")));
+                }
+                if small_button(&mut child, t("Construire")).clicked() {
+                    intents.push(Intent::Terminal(tr!("Construction de {}", image), build));
+                }
+            }
+        }
+        let busy = self.busy.contains_key(&format!("file:{}", file.display()));
+        let tw = (child.min_rect().min.x - card.min.x - 44.0).max(40.0);
+        pt.galley(pos2(card.min.x + 36.0, cy - 15.0), pt.layout_job(single_line(&text, widgets::medium(12.5), theme::TEXT, tw)), theme::TEXT);
+        pt.galley(pos2(card.min.x + 36.0, cy + 1.0), pt.layout_job(single_line(if busy { t("En cours…") } else { &rel }, FontId::proportional(11.0), theme::FAINT, tw)), theme::FAINT);
+        true
     }
 
     fn group_row(&self, ui: &mut Ui, r: Rect, gi: usize, active: bool, intents: &mut Vec<Intent>) {
@@ -2480,6 +2650,58 @@ mod tests {
         assert_eq!(narrow, vec![Col::Name, Col::State, Col::Cpu, Col::Mem, Col::Ports, Col::Uptime]);
         assert_eq!(short_id("0d3ca763eea28328181581d6b0da52f4af489bf4de97a7e3a13a7117f2f9132e"), "0d3ca763eea2");
         assert_eq!(pretty_json("[{\"a\":1}]"), "{\n  \"a\": 1\n}");
+    }
+
+    #[test]
+    fn the_most_relevant_docker_file() {
+        let root = std::env::temp_dir().join(format!("tenet-docker-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "services: {}\n").unwrap();
+        };
+        let find = || find_docker_file(&root, &[], &[]).map(|(p, k)| (p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), k));
+        assert_eq!(find(), None);
+        mk("node_modules/x/docker-compose.yml");
+        mk("vendor/y/compose.yaml");
+        mk("a/b/c/d/e/compose.yaml");
+        assert_eq!(find(), None, "dossiers ignorés, et trop profond");
+        mk("Dockerfile.dev");
+        mk("app/Dockerfile");
+        assert_eq!(find(), Some(("Dockerfile.dev".into(), Kind::Dockerfile)));
+        mk("Dockerfile");
+        assert_eq!(find(), Some(("Dockerfile".into(), Kind::Dockerfile)));
+        mk("deploy/prod/docker-compose.yml");
+        mk("deploy/compose.yml");
+        assert_eq!(find(), Some(("deploy/compose.yml".into(), Kind::Compose)), "le compose le moins profond passe avant un Dockerfile");
+        mk("docker-compose.dev.yml");
+        assert_eq!(find(), Some(("docker-compose.dev.yml".into(), Kind::Compose)));
+        mk("docker-compose.yml");
+        assert_eq!(find(), Some(("docker-compose.yml".into(), Kind::Compose)));
+        mk("compose.yaml");
+        assert_eq!(find(), Some(("compose.yaml".into(), Kind::Compose)));
+        // Un dossier exclu n'est pas parcouru.
+        let _ = std::fs::remove_file(root.join("compose.yaml"));
+        let _ = std::fs::remove_file(root.join("docker-compose.yml"));
+        let _ = std::fs::remove_file(root.join("docker-compose.dev.yml"));
+        assert_eq!(find_docker_file(&root, &[], &[root.join("deploy")]).map(|f| f.1), Some(Kind::Dockerfile));
+        assert_eq!(find_docker_file(&root, &["deploy".into()], &[]).map(|f| f.1), Some(Kind::Dockerfile));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compose_project_of_a_folder() {
+        let cs = parse_containers(PS);
+        let g = groups(&cs);
+        assert!(matches_project(&g[0], Path::new("/home/user/shop/docker-compose.yml")));
+        assert!(matches_project(&g[0], Path::new("/home/user/shop/compose.yaml")), "même dossier de travail");
+        assert!(!matches_project(&g[0], Path::new("/home/user/other/docker-compose.yml")));
+        assert!(!matches_project(&g[1], Path::new("/x/docker-compose.yml")), "hors projet");
+        // Sans dossier connu : le nom que compose donne au dossier.
+        let bare = Group { project: Some("mon_app-2".into()), ..Default::default() };
+        assert!(matches_project(&bare, Path::new("/w/Mon_App-2/compose.yml")));
+        assert_eq!(compose_project_name(Path::new("/w/Mon Projet.v2")), "monprojetv2");
     }
 
     /// Essai réel (`cargo test -- --ignored docker_for_real`) : un conteneur à soi, manipulé
