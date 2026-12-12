@@ -19,10 +19,10 @@ tenet-dbui = { path = "../tenet-dbui" }
 russh = "0.66"
 russh-sftp = "4"
 tenet-core = { path = "../tenet-core" }
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
-egui = "0.37.0"
-epaint_default_fonts = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
-egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
+egui = "0.38.0"
+epaint_default_fonts = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 # Recherche de nombreux noms d'un seul passage (compteurs d'usages ; déjà là, via regex).
 aho-corasick = "1"
 mimalloc = { version = "0.1.52", default-features = false }

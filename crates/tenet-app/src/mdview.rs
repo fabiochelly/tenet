@@ -1157,7 +1157,7 @@ impl Preview {
                 let Some(res) = slot.lock().unwrap().take() else { continue };
                 *img = match res {
                     Ok((ci, scale)) => {
-                        let size = vec2(ci.size[0] as f32, ci.size[1] as f32) * scale;
+                        let size = vec2(ci.resolution()[0] as f32, ci.resolution()[1] as f32) * scale;
                         Img::Ready(ctx.load_texture(format!("md:{}", path.display()), ci, TextureOptions::LINEAR), size)
                     }
                     Err(_) => Img::Failed,

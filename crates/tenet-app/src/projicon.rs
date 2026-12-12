@@ -119,7 +119,7 @@ pub fn paint(ctx: &Context, painter: &egui::Painter, path: &Path, rect: Rect) ->
         c.entry(key).or_insert_with(|| rasterize(path, px).map(|img| ctx.load_texture(format!("project-icon-{}-{px}", path.display()), img, TextureOptions::LINEAR))).clone()
     };
     let Some(tex) = tex else { return false };
-    let [w, h] = tex.size();
+    let [w, h] = tex.resolution();
     let scale = (rect.width() / w as f32).min(rect.height() / h as f32);
     let size = egui::vec2(w as f32 * scale, h as f32 * scale);
     painter.image(tex.id(), Rect::from_center_size(rect.center(), size), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -129,8 +129,8 @@ pub fn paint(ctx: &Context, painter: &egui::Painter, path: &Path, rect: Rect) ->
 /// L'icône pour la fenêtre (barre des tâches, Dock), 128 pixels.
 pub fn window_icon(path: &Path) -> Option<egui::IconData> {
     let img = rasterize(path, 128)?;
-    let [w, h] = img.size;
-    let rgba = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let [w, h] = img.resolution();
+    let rgba = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
     Some(egui::IconData { rgba, width: w as u32, height: h as u32 })
 }
 
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(resolve(Some(&String::new()), &root), None);
         assert_eq!(resolve(None, &root), Some(root.join("public/favicon.svg")));
         let img = rasterize(&root.join("public/favicon.svg"), 32).unwrap();
-        assert_eq!(img.size, [32, 32]);
+        assert_eq!(img.resolution(), [32, 32]);
         assert!(rasterize(&root.join("public/brand.png"), 32).is_none());
         assert!(window_icon(&root.join("public/favicon.svg")).is_some_and(|i| i.width == 128));
         let _ = std::fs::remove_dir_all(&root);
