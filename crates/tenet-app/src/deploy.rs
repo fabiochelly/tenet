@@ -239,6 +239,11 @@ pub fn seal(plain: &str) -> Result<Sealed, String> {
     Ok(vault()?.seal(plain))
 }
 
+/// Ouvre un secret scellé (mot de passe, phrase de passe).
+pub fn unseal(s: &Sealed) -> Result<String, String> {
+    vault()?.unseal(s)
+}
+
 /// Importe les déploiements SFTP d'IntelliJ (projets sous ~/Work, ~/IdeaProjects…, plus
 /// `project`), avec leurs mots de passe du trousseau ; chacun est rattaché à son projet.
 pub fn import_intellij(config: &mut Config, project: &Path) -> Result<Imported, String> {
