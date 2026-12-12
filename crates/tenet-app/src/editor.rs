@@ -221,9 +221,9 @@ impl CompItem {
     }
 
     /// Un mot du fichier ou un nom du projet, avec sa sorte et son origine.
-    fn named(w: &str, lang: tenet_core::Language, index: Option<&crate::project::ProjectIndex>, current: Option<&std::path::Path>) -> Self {
+    fn named(w: &str, lang: tenet_core::Language, family: Option<crate::comppop::Family>, index: Option<&crate::project::ProjectIndex>, current: Option<&std::path::Path>) -> Self {
         let mut it = Self::word(w);
-        crate::comppop::classify(&mut it, lang, index, current);
+        crate::comppop::classify(&mut it, lang, family, index, current);
         it
     }
 }
@@ -3140,9 +3140,17 @@ impl EditorView {
             const AROUND: usize = 100_000;
             let (len, head) = (doc.rope.len_chars(), doc.primary().head.min(doc.rope.len_chars()));
             let (a, b) = if len > 2 * AROUND { (head.saturating_sub(AROUND), (head + AROUND).min(len)) } else { (0, len) };
+            // PHP : un `$` au milieu commence une variable ("status$type" : `status`, `$type`).
+            let php = doc.language == tenet_core::Language::Php;
             for chunk in doc.rope.slice(a..b).chunks() {
                 for c in chunk.chars() {
-                    if is_word_char(c) {
+                    if php && c == '$' && !word.is_empty() {
+                        if word.chars().count() >= 3 && !word.starts_with(|c: char| c.is_ascii_digit()) {
+                            set.insert(std::mem::take(&mut word));
+                        }
+                        word.clear();
+                        word.push(c);
+                    } else if is_word_char(c) {
                         word.push(c);
                     } else if !word.is_empty() {
                         if word.chars().count() >= 3 && !word.starts_with(|c: char| c.is_ascii_digit()) {
@@ -3172,8 +3180,18 @@ impl EditorView {
         // proposer, et pas de parcours de toute la ligne.
         let limit = head.saturating_sub(256).max(line_start);
         let mut back = doc.rope.chars_at(head);
-        while start > limit && back.prev().is_some_and(is_word_char) {
-            start -= 1;
+        // PHP : le mot commence au plus tard à son `$`.
+        let php = doc.language == tenet_core::Language::Php;
+        while start > limit {
+            match back.prev() {
+                Some(c) if is_word_char(c) => {
+                    start -= 1;
+                    if php && c == '$' {
+                        break;
+                    }
+                }
+                _ => break,
+            }
         }
         if start == limit && limit > line_start && is_word_char(doc.rope.char(limit - 1)) {
             self.completion = None;
@@ -3250,9 +3268,20 @@ impl EditorView {
         // Les mots qui commencent avec la même casse d'abord, puis les plus courts, ceux du
         // fichier et du projet avant ceux du langage.
         items.sort_by_key(|&(w, src)| (!w.starts_with(&prefix), w.len(), src));
-        items.truncate(10);
         let current = doc.path.as_deref();
         let index = self.index.as_deref();
+        // Les noms du projet de la même famille de langage seulement (pas de fonctions JS dans
+        // un fichier PHP) : vérifié dans l'ordre, jusqu'aux dix premiers retenus.
+        let family = crate::comppop::family_at(doc, head);
+        let mut kept = 0;
+        items.retain(|&(w, src)| {
+            if kept >= 10 {
+                return false;
+            }
+            let ok = src != 1 || index.is_none_or(|ix| ix.declared(w).iter().any(|s| crate::comppop::path_family(&s.path) == family && family.is_some()));
+            kept += usize::from(ok);
+            ok
+        });
         let mut list: Vec<CompItem> = Vec::new();
         // Une proposition de l'analyse déjà là (classe à importer, argument nommé) reste devant.
         if let Some(c) = &self.completion
@@ -3262,7 +3291,7 @@ impl EditorView {
         }
         for &(w, _) in &items {
             if !list.iter().any(|k| k.label == w) {
-                list.push(CompItem::named(w, doc.language, index, current));
+                list.push(CompItem::named(w, doc.language, family, index, current));
             }
         }
         // Puis les modèles de code dont l'abréviation commence par le préfixe, et les postfixes.
@@ -4292,7 +4321,10 @@ mod completion_tests {
     fn word_items_carry_their_kind() {
         use crate::comppop::{Kind, Scope};
         let mut ix = crate::project::ProjectIndex::default();
-        ix.insert_for_tests(&[("lib/Mailer.php", "<?php\nclass Mailer { public function sendMail(string $to): bool { return true; } }\n")]);
+        ix.insert_for_tests(&[
+            ("lib/Mailer.php", "<?php\nclass Mailer { public function sendMail(string $to): bool { return true; } }\n"),
+            ("public/vendor.js", "function mailArrow() {}\nfunction sendMailJs() {}\n"),
+        ]);
         let ix = Arc::new(ix);
         let mut view = EditorView { symbols: ix.names.clone(), index: Some(ix.clone()), ..Default::default() };
         let mut doc = Document::new("<?php\nfunction mailbox_local() {}\n$mailbox = 1;\nmai", Language::Php);
@@ -4304,6 +4336,20 @@ mod completion_tests {
         assert_eq!((get("Mailer").kind, get("Mailer").scope), (Kind::Class, Scope::Project));
         assert_eq!(get("Mailer").origin, "Mailer.php");
         assert_eq!(get("mailbox_local").kind, Kind::Word);
+        // Une fonction d'un fichier JS n'a rien à faire dans un fichier PHP…
+        assert!(!items.iter().any(|i| i.label == "mailArrow"), "{items:?}");
+        // … mais dans un <script>, si.
+        let mut js = Document::new("<?php ?>\n<script>\nmai", Language::Php);
+        js.set_cursor(js.rope.len_chars(), false);
+        view.update_completion(&js, true);
+        assert!(view.completion.as_ref().unwrap().items.iter().any(|i| i.label == "mailArrow" && i.kind == Kind::Function));
+        // Un `$` au milieu d'un mot PHP commence une variable ("status$type").
+        let mut interp = Document::new("<?php\n$s = \"status$type\";\nsta", Language::Php);
+        interp.set_cursor(interp.rope.len_chars(), false);
+        let mut fresh = EditorView::default();
+        fresh.update_completion(&interp, true);
+        let labels: Vec<String> = fresh.completion.as_ref().map(|c| c.items.iter().map(|i| i.label.clone()).collect()).unwrap_or_default();
+        assert!(labels.contains(&"status".to_string()) && !labels.iter().any(|l| l.contains("status$")), "{labels:?}");
         // Une méthode d'un autre fichier : sa classe, ses paramètres, son type.
         let mut view2 = EditorView { symbols: ix.names.clone(), index: Some(ix.clone()), ..Default::default() };
         let mut d3 = Document::new("<?php\nsendM", Language::Php);
@@ -4370,7 +4416,7 @@ mod completion_tests {
             let t = Instant::now();
             for _ in 0..1000 {
                 it.kind = Default::default();
-                crate::comppop::classify(&mut it, Language::Php, Some(&ix), doc.path.as_deref());
+                crate::comppop::classify(&mut it, Language::Php, Some(crate::comppop::Family::Php), Some(&ix), doc.path.as_deref());
             }
             let one = t.elapsed().as_secs_f64() * 1e3;
             println!("« {typed:>4} » : {a:6.1} µs sans sortes, {b:6.1} µs avec ({n} propositions) ; classify : {one:.2} µs le nom");
