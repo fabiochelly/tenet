@@ -55,7 +55,7 @@ pub(super) fn entries(code: &str, global: &str, project: Option<&str>, default: 
     let mut out = Vec::new();
     for (proj, cur) in [(false, global), (true, project.unwrap_or(global))] {
         let scope = if proj { t("ce projet") } else { t("tous les projets") };
-        for l in inspectlist::LEVELS {
+        for l in inspectlist::allowed_levels(code) {
             let mark = if l == cur { "✓ " } else { "" };
             let def = if l == default { format!(" ({})", t("défaut")) } else { String::new() };
             out.push((format!("{mark}{}{def} · {scope}", tr!("Gravité de « {} » : {}", code, inspectlist::level_label(l))), LevelPick { code: code.into(), level: l.into(), default: default.into(), project: proj }));
@@ -70,7 +70,7 @@ pub(super) fn level_menu(ui: &mut Ui, code: &str, global: &str, project: Option<
     ui.menu_button(tr!("Gravité de « {} » ▸", code), |ui| {
         widgets::width(ui, 380.0);
         for (i, (label, pick)) in entries(code, global, project, default).into_iter().enumerate() {
-            if i == inspectlist::LEVELS.len() {
+            if i == inspectlist::allowed_levels(code).len() {
                 widgets::sep(ui);
             }
             if widgets::Item::new(&label).show(ui).clicked() {
@@ -175,9 +175,9 @@ mod tests {
     fn entries_cover_both_scopes_and_check_the_current_level() {
         let e = entries("unreachable", "off", None, "warning");
         assert_eq!(e.len(), 10);
-        assert!(e[4].0.starts_with("✓ ") && !e[4].1.project && e[4].1.level == "off");
-        assert!(e[1].0.contains(t("défaut")));
-        assert!(e[9].0.starts_with("✓ ") && e[9].1.project);
+        assert!(e[0].0.starts_with("✓ ") && !e[0].1.project && e[0].1.level == "off");
+        assert!(e[2].0.contains(t("défaut")) && e[2].1.level == "warning");
+        assert!(e[5].0.starts_with("✓ ") && e[5].1.project);
         assert!(e.iter().filter(|x| x.0.starts_with('✓')).count() == 2);
     }
 
@@ -227,6 +227,9 @@ mod tests {
             _ => panic!("pas de menu d'Alt-Entrée"),
         };
         assert_eq!(levels.len(), 10, "{levels:?}");
+        // Une erreur sûre : seulement aucun / erreur, pour chaque portée.
+        assert_eq!(entries("unknown-function", "error", None, "error").len(), 4);
+        assert!(entries("syntax", "error", None, "error").is_empty());
         // Ce projet : « Faible ».
         let ctx = h.ctx.clone();
         let weak = levels.iter().find(|(_, p)| p.project && p.level == "weak").unwrap().1.clone();

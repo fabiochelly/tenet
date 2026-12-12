@@ -161,7 +161,7 @@ fn diag_audit() {
     let root = root.canonicalize().unwrap();
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
     let disabled: Vec<String> = env("TENET_AUDIT_DISABLED", "").split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
-    let level = Level::parse(&env("TENET_AUDIT_LEVEL", "important"));
+    let level = Level::parse(&env("TENET_AUDIT_LEVEL", "weak"));
     let mut php = Vec::new();
     for d in env("TENET_AUDIT_PHP", "classes").split(',') {
         files_in(&root.join(d.trim()), ".php", &mut php);

@@ -13,36 +13,78 @@ use std::path::Path;
 use crate::editor::{Diagnostic, Severity};
 use crate::suppress::code_of;
 
-/// Le niveau d'affichage choisi (réglage `diagnostics_level`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Le niveau d'affichage choisi (réglage `diagnostics_level`, et par analyseur
+/// `diagnostics_level_by_source`), du plus laxiste au plus sévère.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
+    /// Plus rien, sauf la syntaxe.
+    None,
     /// Les erreurs seulement.
     Errors,
     /// Erreurs et avertissements ; les faibles et les informations cachés tout à fait.
     Warnings,
-    /// Erreurs et avertissements ; les avertissements faibles et les informations en discret.
-    Important,
-    /// Tout, chaque gravité avec son style.
+    /// En plus, les avertissements faibles en pointillé discret (ancien nom : « important »).
+    Weak,
+    /// Tout, jusqu'aux informations (le défaut).
     All,
 }
 
 impl Level {
+    pub const ALL: [Level; 5] = [Level::None, Level::Errors, Level::Warnings, Level::Weak, Level::All];
+
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Self::None,
             "errors" | "error" => Self::Errors,
             "warnings" | "warning" => Self::Warnings,
-            "all" => Self::All,
-            _ => Self::Important,
+            "weak" | "important" => Self::Weak,
+            _ => Self::All,
         }
     }
 
-    /// Ce diagnostic compte-t-il (pastille, barre de défilement, panneau, F2) ?
-    pub fn counts(self, d: &Diagnostic) -> bool {
+    /// Le mot du réglage.
+    pub fn key(self) -> &'static str {
         match self {
-            Self::Errors => d.severity == Severity::Error,
-            Self::Warnings | Self::Important => d.severity >= Severity::Warning,
-            Self::All => true,
+            Self::None => "none",
+            Self::Errors => "errors",
+            Self::Warnings => "warnings",
+            Self::Weak => "weak",
+            Self::All => "all",
         }
+    }
+
+    /// Le niveau qui s'arrête à cette gravité (« error » : Errors…).
+    pub fn up_to(severity: &str) -> Self {
+        match severity {
+            "off" => Self::None,
+            "error" => Self::Errors,
+            "warning" => Self::Warnings,
+            "weak" => Self::Weak,
+            _ => Self::All,
+        }
+    }
+
+    /// Ce diagnostic est-il montré ? La syntaxe l'est toujours.
+    pub fn admits(self, d: &Diagnostic) -> bool {
+        d.breaks_syntax()
+            || match self {
+                Self::None => false,
+                Self::Errors => d.severity == Severity::Error,
+                Self::Warnings => d.severity >= Severity::Warning,
+                Self::Weak => d.severity >= Severity::Weak,
+                Self::All => true,
+            }
+    }
+
+    /// Ce diagnostic compte-t-il (pastille, barre de défilement, panneau, F2) ? Les faibles
+    /// montrés en pointillé ne comptent qu'au niveau « all ».
+    pub fn counts(self, d: &Diagnostic) -> bool {
+        self.admits(d)
+            && match self {
+                Self::None | Self::Errors => true,
+                Self::Warnings | Self::Weak => d.severity >= Severity::Warning,
+                Self::All => true,
+            }
     }
 }
 
@@ -174,6 +216,8 @@ pub struct Rules {
     pub overrides: HashMap<String, Option<Severity>>,
     /// Classes des paquets de composer.lock absents de vendor/ (voir `missing_vendor`).
     pub missing_vendor: Vec<String>,
+    /// Seuil propre à un analyseur (source en minuscules : « mago », « tenet »…).
+    pub by_source: HashMap<String, Level>,
 }
 
 /// Une gravité écrite dans les réglages (« error », « warning », « weak », « info », « off »).
@@ -194,6 +238,7 @@ pub fn parse_severity(s: &str) -> Option<Option<Severity>> {
 #[serde(default)]
 struct ProjectFile {
     diagnostics_level: Option<String>,
+    diagnostics_level_by_source: BTreeMap<String, String>,
     inspection_levels: BTreeMap<String, String>,
     disabled_inspections: Vec<String>,
 }
@@ -205,7 +250,8 @@ pub fn project_file(root: &Path) -> std::path::PathBuf {
 impl Rules {
     /// Les réglages, puis le fichier du projet par-dessus.
     pub fn new(settings: &crate::settings::Settings, root: Option<&Path>) -> Self {
-        let mut r = Rules { level: Some(Level::parse(&settings.diagnostics_level)), overrides: HashMap::new(), missing_vendor: root.map(missing_vendor).unwrap_or_default() };
+        let mut r = Rules::light(settings);
+        r.missing_vendor = root.map(missing_vendor).unwrap_or_default();
         r.add(&settings.inspection_levels, &[]);
         if let Some(text) = root.and_then(|root| std::fs::read_to_string(project_file(root)).ok())
             && let Ok(p) = serde_json::from_str::<ProjectFile>(&text)
@@ -214,8 +260,40 @@ impl Rules {
                 r.level = Some(Level::parse(l));
             }
             r.add(&p.inspection_levels, &p.disabled_inspections);
+            for (src, l) in &p.diagnostics_level_by_source {
+                r.by_source.insert(src.trim().to_lowercase(), Level::parse(l));
+            }
         }
         r
+    }
+
+    /// Les seuils des réglages seulement, sans lire de fichier.
+    pub fn light(settings: &crate::settings::Settings) -> Self {
+        let mut r = Rules { level: Some(Level::parse(&settings.diagnostics_level)), ..Default::default() };
+        r.add(&settings.inspection_levels, &[]);
+        for (src, l) in &settings.diagnostics_level_by_source {
+            r.by_source.insert(src.trim().to_lowercase(), Level::parse(l));
+        }
+        r
+    }
+
+    /// Le seuil d'un analyseur : le plus laxiste du global et du sien.
+    pub fn level_for(&self, source: &str) -> Level {
+        let g = self.level();
+        self.by_source.get(&source.to_lowercase()).map_or(g, |l| (*l).min(g))
+    }
+
+    /// Ce diagnostic compte-t-il, au seuil de son analyseur ?
+    pub fn counts(&self, d: &Diagnostic) -> bool {
+        self.level_for(d.source).counts(d)
+    }
+
+    /// Les diagnostics montrés : doublons retirés, chacun au seuil de son analyseur.
+    pub fn shown(&self, mut list: Vec<Diagnostic>) -> Vec<Diagnostic> {
+        dedupe_db_row(&mut list);
+        dedupe_sources(&mut list);
+        list.retain(|d| self.level_for(d.source).admits(d));
+        list
     }
 
     fn add(&mut self, levels: &BTreeMap<String, String>, off: &[String]) {
@@ -239,7 +317,7 @@ impl Rules {
     }
 
     pub fn level(&self) -> Level {
-        self.level.unwrap_or(Level::Important)
+        self.level.unwrap_or(Level::All)
     }
 
     /// Les diagnostics d'un analyseur, gravité revue : choix de l'utilisateur, sinon les codes
@@ -286,17 +364,11 @@ impl Rules {
     }
 }
 
-/// Les diagnostics montrés au niveau `level` : doublons retirés ; au niveau « errors », les
-/// erreurs seulement ; à « warnings », ni faibles ni informations (les autres niveaux gardent
-/// tout, le style fait la différence).
+/// Les diagnostics montrés au niveau `level` : doublons retirés, puis ceux que le niveau admet.
 pub fn shown(mut list: Vec<Diagnostic>, level: Level) -> Vec<Diagnostic> {
     dedupe_db_row(&mut list);
     dedupe_sources(&mut list);
-    match level {
-        Level::Errors => list.retain(|d| d.severity == Severity::Error),
-        Level::Warnings => list.retain(|d| d.severity >= Severity::Warning),
-        _ => {}
-    }
+    list.retain(|d| level.admits(d));
     list
 }
 
@@ -402,27 +474,38 @@ mod tests {
             d(4, Severity::Error, "unknown-method", crate::inspect::SOURCE),
             d(3, Severity::Warning, "possibly-null-array-access", "Mago"),
         ];
-        let out = shown(list, Level::Important);
+        let out = shown(list, Level::All);
         assert_eq!(out.len(), 3, "{out:?}");
         let kept = out.iter().find(|x| x.line == 3 && x.severity == Severity::Error).unwrap();
         assert_eq!(kept.source, crate::inspect::SOURCE);
         assert!(kept.message.contains("Mago") && kept.message.contains("intelephense"), "{}", kept.message);
         // Le plus grave l'emporte sur le plus clair.
-        let out = shown(vec![d(1, Severity::Warning, "unknown-class", crate::inspect::SOURCE), d(1, Severity::Error, "non-existent-class", "Mago")], Level::Important);
+        let out = shown(vec![d(1, Severity::Warning, "unknown-class", crate::inspect::SOURCE), d(1, Severity::Error, "non-existent-class", "Mago")], Level::All);
         assert_eq!((out.len(), out[0].source), (1, "Mago"));
     }
 
     #[test]
     fn levels_and_user_overrides() {
         let list = || vec![d(1, Severity::Error, "x", "Mago"), d(2, Severity::Warning, "y", "Mago"), d(3, Severity::Weak, "z", "Mago")];
+        assert_eq!(shown(list(), Level::None).len(), 0);
         assert_eq!(shown(list(), Level::Errors).len(), 1);
-        let imp: Vec<_> = shown(list(), Level::Important).into_iter().filter(|x| Level::Important.counts(x)).collect();
-        assert_eq!(imp.len(), 2);
         // « warnings » : les faibles ne sont même plus dans la liste (ni pointillé, ni compte).
         assert_eq!(shown(list(), Level::Warnings).len(), 2);
-        assert_eq!(shown(list(), Level::Important).len(), 3);
-        assert_eq!(Level::parse("warnings"), Level::Warnings);
+        let weak = shown(list(), Level::Weak);
+        assert_eq!((weak.len(), weak.iter().filter(|x| Level::Weak.counts(x)).count()), (3, 2));
         assert_eq!(shown(list(), Level::All).into_iter().filter(|x| Level::All.counts(x)).count(), 3);
+        assert_eq!(Level::parse("important"), Level::Weak);
+        assert_eq!(Level::parse("none"), Level::None);
+        assert_eq!(Level::parse(""), Level::All);
+        // Par analyseur : le plus laxiste des deux.
+        let mut s = crate::settings::Settings::default();
+        s.diagnostics_level_by_source.insert("Mago".into(), "errors".into());
+        let r = Rules::light(&s);
+        assert_eq!((r.level_for("mago"), r.level_for("tenet")), (Level::Errors, Level::All));
+        let mixed = vec![d(1, Severity::Warning, "a", "Mago"), d(2, Severity::Warning, "b", "tenet")];
+        assert_eq!(r.shown(mixed).iter().map(|x| x.source).collect::<Vec<_>>(), vec!["tenet"]);
+        s.diagnostics_level = "none".into();
+        assert_eq!(Rules::light(&s).level_for("mago"), Level::None);
         let mut s = crate::settings::Settings::default();
         s.inspection_levels.insert("Y".into(), "weak".into());
         s.inspection_levels.insert("x".into(), "off".into());

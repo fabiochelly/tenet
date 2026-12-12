@@ -58,6 +58,8 @@ pub(super) struct Form {
     pub hover_tab_style: Option<String>,
     pub hover_scrollbar_style: Option<String>,
     pub hover_palette: Option<String>,
+    /// Nombre de diagnostics des fichiers ouverts montrés à chaque cran du curseur global.
+    pub level_counts: [usize; 5],
     /// Une action groupée qui attend confirmation (plus de 20 inspections) : les retouches, le
     /// nombre d'inspections touchées.
     pending: Option<(Vec<Change>, usize)>,
@@ -164,25 +166,97 @@ pub(super) fn bulk_changes(rows: &[inspectlist::Row], level: Option<&str>, proje
     (out, n)
 }
 
-/// La rangée « Erreur | Avertissement | Faible | Info | Désactivé | Défaut » : None, rien de
-/// cliqué ; Some(None) : défaut ; Some(Some(l)) : gravité l.
-fn bulk_row(ui: &mut Ui, id: &str, hits: &mut Vec<(String, Rect)>) -> Option<Option<String>> {
-    let mut out = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for l in inspectlist::LEVELS.iter().map(|l| Some(*l)).chain([None]) {
-            let label = l.map_or(t("Défaut"), inspectlist::level_label);
-            let resp = ui.add(egui::Button::new(RichText::new(label).size(10.5).color(theme::MUTED)).fill(theme::RAISE).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(4.0).min_size(vec2(0.0, 17.0)));
-            hits.push((format!("{id}:{}", l.unwrap_or("default")), resp.rect));
-            if resp.clicked() {
-                out = Some(l.map(String::from));
-            }
+/// Un curseur à crans (du plus laxiste au plus sévère) : `steps` (valeur, libellé), la valeur
+/// en cours, celle par défaut (marquée d'un point), et sous chaque cran une ligne facultative
+/// (`notes`). Renvoie le cran choisi (clic ou glissé). Zones de test : « id:valeur ».
+fn notches(ui: &mut Ui, id: &str, steps: &[(String, String)], current: &str, default: &str, notes: Option<&[String]>, compact: bool, hits: &mut Vec<(String, Rect)>) -> Option<String> {
+    let n = steps.len().max(1);
+    let width = if compact { ui.available_width().min(70.0 * n as f32) } else { ui.available_width() };
+    let label_h = if compact { 13.0 } else { 15.0 };
+    let note_h = if notes.is_some() { 14.0 } else { 0.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 16.0 + label_h + note_h + 2.0), Sense::click_and_drag());
+    let pad = if compact { 22.0 } else { 30.0 };
+    let x_of = |i: usize| if n == 1 { r.center().x } else { egui::lerp(r.left() + pad..=r.right() - pad, i as f32 / (n - 1) as f32) };
+    let cy = r.top() + 8.0;
+    let cur = steps.iter().position(|(v, _)| v == current);
+    let pt = ui.painter();
+    pt.line_segment([egui::pos2(x_of(0), cy), egui::pos2(x_of(n - 1), cy)], Stroke::new(3.0, theme::BORDER_STRONG));
+    if let Some(c) = cur {
+        pt.line_segment([egui::pos2(x_of(0), cy), egui::pos2(x_of(c), cy)], Stroke::new(3.0, theme::ACCENT_FILL));
+    }
+    let font = FontId::proportional(if compact { 10.5 } else { 11.5 });
+    for (i, (v, label)) in steps.iter().enumerate() {
+        let x = x_of(i);
+        let on = cur == Some(i);
+        let reached = cur.is_some_and(|c| i <= c);
+        pt.circle_filled(egui::pos2(x, cy), 4.0, if reached { theme::ACCENT } else { theme::BORDER_STRONG });
+        pt.text(egui::pos2(x, cy + 9.0), egui::Align2::CENTER_TOP, label, font.clone(), if on { theme::ACCENT_TEXT } else { theme::MUTED });
+        // Le cran par défaut : un point sous le libellé.
+        if v == default {
+            pt.circle_filled(egui::pos2(x, cy + 9.0 + label_h + 1.0), 2.0, theme::FAINT);
         }
-    });
-    out
+        if let Some(notes) = notes
+            && let Some(note) = notes.get(i)
+        {
+            pt.text(egui::pos2(x, cy + 9.0 + label_h + 4.0), egui::Align2::CENTER_TOP, note, FontId::proportional(10.5), theme::FAINT);
+        }
+        let half = if n == 1 { r.width() / 2.0 } else { (x_of(1) - x_of(0)) / 2.0 };
+        hits.push((format!("{id}:{v}"), Rect::from_center_size(egui::pos2(x, cy), vec2(half.max(8.0), 14.0))));
+    }
+    if let Some(c) = cur {
+        pt.circle_filled(egui::pos2(x_of(c), cy), 7.0, Color32::WHITE);
+        pt.circle_stroke(egui::pos2(x_of(c), cy), 7.0, Stroke::new(2.0, theme::ACCENT));
+    }
+    hits.push((id.to_string(), r));
+    if (resp.clicked() || resp.dragged())
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let i = (0..n).min_by(|a, b| (x_of(*a) - p.x).abs().total_cmp(&(x_of(*b) - p.x).abs())).unwrap_or(0);
+        if steps.get(i).is_some_and(|(v, _)| v != current) {
+            return steps.get(i).map(|(v, _)| v.clone());
+        }
+    }
+    None
 }
 
-/// Un interrupteur.
+/// Le nom d'un niveau d'affichage (cran des curseurs globaux et par analyseur).
+fn level_name(l: crate::diagfilter::Level) -> &'static str {
+    use crate::diagfilter::Level;
+    match l {
+        Level::None => t("Aucun"),
+        Level::Errors => t("Erreurs"),
+        Level::Warnings => t("Avertissements"),
+        Level::Weak => t("Faibles"),
+        Level::All => t("Infos"),
+    }
+}
+
+/// Le seuil d'un analyseur : un curseur sur les crans qu'il produit (plus « aucun »), un
+/// interrupteur s'il n'en produit qu'un. Écrit `diagnostics_level_by_source.<clé>` ; le cran le
+/// plus sévère retire l'entrée.
+fn group_slider(ui: &mut Ui, form: &mut Form, key: &str, by_source: &serde_json::Map<String, Value>, project: bool, changes: &mut Vec<Change>) {
+    use crate::diagfilter::Level;
+    let levels = inspectlist::group_levels(key);
+    let steps: Vec<(String, String)> = std::iter::once(Level::None).chain(levels.iter().map(|l| Level::up_to(l))).map(|l| (l.key().to_string(), level_name(l).to_string())).collect();
+    let top = steps.last().map(|s| s.0.clone()).unwrap_or_default();
+    let set = by_source.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.as_str()).map(|v| Level::parse(v));
+    // Un seuil plus sévère que ce que produit l'analyseur : son cran le plus haut.
+    let cur = set.map_or(top.clone(), |l| steps.iter().find(|(v, _)| Level::parse(v) >= l).map_or(top.clone(), |s| s.0.clone()));
+    let path = vec!["diagnostics_level_by_source".to_string(), key.to_string()];
+    let pick = if steps.len() == 2 {
+        let on = cur != "none";
+        let resp = toggle(ui, on);
+        form.hits.push((format!("source:{key}"), resp.rect));
+        resp.clicked().then(|| if on { "none".to_string() } else { top.clone() })
+    } else {
+        notches(ui, &format!("source:{key}"), &steps, &cur, &top, None, true, &mut form.hits)
+    };
+    if let Some(v) = pick {
+        changes.push(Change::Set { project, path, value: (v != top).then(|| Value::from(v).to_string()) });
+    }
+}
+
+/// Un interrupteur./// Un interrupteur.
 fn toggle(ui: &mut Ui, on: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
     let k = ui.ctx().animate_bool(resp.id, on);
@@ -324,6 +398,13 @@ impl App {
         ui.separator();
 
         let seen = seen_codes(&self.raw_diags);
+        // Pour le curseur global : combien de diagnostics des fichiers ouverts à chaque cran.
+        {
+            let all: Vec<&Diagnostic> = self.tool_diags.values().flat_map(|m| m.values().flatten()).collect();
+            for (i, l) in crate::diagfilter::Level::ALL.iter().enumerate() {
+                self.form.level_counts[i] = all.iter().filter(|d| l.admits(d)).count();
+            }
+        }
         let root = self.root.clone();
         let theme_names: Vec<String> = theme::PALETTES.iter().map(|p| p.name.to_string()).collect();
         let mut browse_req: Option<Vec<String>> = None;
@@ -577,54 +658,41 @@ fn control(
     match key {
         "inspection_levels" => return inspections(ui, form, obj, in_project_file, seen, root, changes),
         "diagnostics_level" => {
-            let cur = value.as_str().unwrap_or("important").to_string();
-            for (v, title, desc) in [
-                ("errors", t("Erreurs seulement"), t("Le code ne montre que ce qui casse : erreurs de syntaxe, noms inconnus, mauvais appels.")),
-                ("warnings", t("Erreurs et avertissements"), t("Rien d'autre : ni faibles, ni informations, ni pointillés.")),
-                ("important", t("Important"), t("Erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la gouttière.")),
-                ("all", t("Tout"), t("Chaque diagnostic avec son style, jusqu'aux informations.")),
-            ] {
-                let on = cur == v;
-                let resp = Frame::new()
-                    .fill(if on { widgets::alpha(theme::ACCENT, 0.16) } else { theme::RAISE })
-                    .stroke(Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER }))
-                    .corner_radius(6.0)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            // L'illustration : ce qui reste visible à ce niveau.
-                            let (r, _) = ui.allocate_exact_size(vec2(42.0, 14.0), Sense::hover());
-                            let pt = ui.painter();
-                            let dots = [theme::DANGER, theme::WARNING, theme::FAINT, theme::ACCENT_TEXT];
-                            let n = match v {
-                                "errors" => 1,
-                                "warnings" => 2,
-                                "important" => 3,
-                                _ => 4,
-                            };
-                            for (i, c) in dots.iter().enumerate() {
-                                let c = if i < n { *c } else { widgets::alpha(*c, 0.18) };
-                                pt.circle_filled(egui::pos2(r.min.x + 5.0 + i as f32 * 11.0, r.center().y), 4.0, c);
-                            }
-                            ui.label(RichText::new(title).font(widgets::semibold(12.0)).color(if on { theme::ACCENT_TEXT } else { theme::TEXT }));
-                            if v == "warnings" {
-                                ui.label(RichText::new(t("le plus simple pour ne plus voir les faibles")).size(10.5).color(theme::SUCCESS).background_color(widgets::alpha(theme::SUCCESS, 0.14)));
-                            }
-                        });
-                        ui.label(RichText::new(desc).size(11.0).color(theme::MUTED));
-                    })
-                    .response;
-                let resp = ui.interact(resp.rect, ui.scope_id().with(("diag-level", v)), Sense::click());
-                form.hits.push((format!("diagnostics_level:{v}"), resp.rect));
-                if resp.clicked() && !on {
-                    changes.push(put(Value::from(v)));
-                }
-                ui.add_space(3.0);
+            use crate::diagfilter::Level;
+            let cur = Level::parse(value.as_str().unwrap_or("all"));
+            let steps: Vec<(String, String)> = Level::ALL.iter().map(|l| (l.key().to_string(), level_name(*l).to_string())).collect();
+            let notes: Vec<String> = form.level_counts.iter().map(|n| tr!("{} diag.", n)).collect();
+            if let Some(v) = notches(ui, "diagnostics_level", &steps, cur.key(), "all", Some(&notes), false, &mut form.hits) {
+                changes.push(put(Value::from(v)));
+            }
+            // Ce que montre le cran choisi.
+            let desc = match cur {
+                Level::None => t("Plus aucun diagnostic, sauf les erreurs de syntaxe."),
+                Level::Errors => t("Le code ne montre que ce qui casse : erreurs de syntaxe, noms inconnus, mauvais appels."),
+                Level::Warnings => t("Rien d'autre : ni faibles, ni informations, ni pointillés."),
+                Level::Weak => t("Erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la gouttière."),
+                Level::All => t("Chaque diagnostic avec son style, jusqu'aux informations."),
+            };
+            ui.add_space(4.0);
+            ui.label(RichText::new(desc).size(11.5).color(theme::TEXT));
+            if cur != Level::Warnings {
+                ui.label(RichText::new(tr!("« {} » : {}", level_name(Level::Warnings), t("le plus simple pour ne plus voir les faibles"))).size(10.5).color(theme::SUCCESS));
+            }
+            return;
+        }
+        "diagnostics_level_by_source" => {
+            let by = value.as_object().cloned().unwrap_or_default();
+            for (tool, key) in [("Tenet · PHP", "tenet"), ("Tenet · SQL", "sql"), ("Mago", "mago"), ("PHPStan", "phpstan"), ("intelephense", "intelephense"), ("ty", "ty"), ("basedpyright", "basedpyright"), ("ruff", "ruff"), ("oxlint", "oxlint")] {
+                ui.horizontal(|ui| {
+                    ui.add_sized(vec2(90.0, 18.0), egui::Label::new(RichText::new(tool).size(11.5).color(theme::TEXT)));
+                    group_slider(ui, form, key, &by, false, changes);
+                });
             }
             return;
         }
         _ => {}
+    }
+    match &k.default {        _ => {}
     }
     match &k.default {
         Value::Bool(_) => {
@@ -897,12 +965,6 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
         });
         ui.add_space(4.0);
     }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(t("Tout mettre en :")).size(11.0).color(theme::MUTED));
-        if let Some(l) = bulk_row(ui, "bulk", &mut form.hits) {
-            bulk = Some(bulk_changes(&rows, l.as_deref(), project, &disabled));
-        }
-    });
     // Par gravité actuelle : « Toutes les faibles → Désactivé ».
     {
         let all = inspectlist::rows(&levels, &disabled, seen, "", false);
@@ -938,7 +1000,7 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
     }
     let mut last_tool = String::new();
     let mut seen_header = false;
-    let rows_all = rows.clone();
+    let by_source = source.get("diagnostics_level_by_source").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     for r in rows {
         // En tête, celles qui sont signalées ; puis par analyseur.
         if r.count > 0 && !seen_header {
@@ -947,13 +1009,10 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
         } else if r.count == 0 && r.tool != last_tool {
             last_tool = r.tool.clone();
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&r.tool).font(widgets::semibold(11.0)).color(theme::MUTED));
-                // Le groupe entier (ses lignes visibles).
-                if let Some(l) = bulk_row(ui, &format!("group:{}", r.tool), &mut form.hits) {
-                    let group: Vec<inspectlist::Row> = rows_all.iter().filter(|x| x.count == 0 && x.tool == r.tool).cloned().collect();
-                    bulk = Some(bulk_changes(&group, l.as_deref(), project, &disabled));
-                }
+            ui.horizontal(|ui| {
+                ui.add_sized(vec2(90.0, 18.0), egui::Label::new(RichText::new(&r.tool).font(widgets::semibold(11.0)).color(theme::MUTED)));
+                // Le seuil de tout l'analyseur.
+                group_slider(ui, form, &inspectlist::group_key(&r.tool), &by_source, project, changes);
             });
         }
         let cur = r.current.clone().unwrap_or_else(|| r.default.to_string());
@@ -972,8 +1031,13 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
             if !r.doc.is_empty() {
                 ui.label(RichText::new(&r.doc).size(11.0).color(theme::MUTED));
             }
-            let items: Vec<(String, String)> = inspectlist::LEVELS.iter().map(|l| (l.to_string(), inspectlist::level_label(l).to_string())).collect();
-            let (clicked, _) = segmented(ui, &format!("level:{}", r.code), &items, &cur, r.default, &mut form.hits);
+            // Les seules gravités qui ont un sens pour ce code (plus celle choisie à la main).
+            let mut allowed = inspectlist::allowed_levels(&r.code);
+            if !allowed.contains(&cur.as_str()) {
+                allowed.push(inspectlist::LEVELS.iter().copied().find(|l| *l == cur).unwrap_or("warning"));
+            }
+            let items: Vec<(String, String)> = allowed.iter().map(|l| (l.to_string(), if *l == "off" { t("Aucun").to_string() } else { inspectlist::level_label(l).to_string() })).collect();
+            let clicked = notches(ui, &format!("level:{}", r.code), &items, &cur, r.default, None, true, &mut form.hits);
             if let Some(l) = clicked
                 && l != cur
             {

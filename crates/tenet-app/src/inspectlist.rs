@@ -21,6 +21,61 @@ pub fn level_label(l: &str) -> &'static str {
     }
 }
 
+/// Codes de syntaxe : toujours montrés, jamais dans la liste.
+const SYNTAX: &[&str] = &["syntax", "syntax-error", "invalid-syntax", "parse", "phpstan.parse", "e999"];
+
+/// Erreurs sûres signalées par défaut en erreur, mais qui relèvent du style ou du typage
+/// (déplaçables vers le bas).
+fn soft_error(code: &str) -> bool {
+    code.starts_with("missingtype.") || code.starts_with("deadcode.") || matches!(code, "argument.type" | "return.type" | "p1006")
+}
+
+/// Un « peut-être » : null ou false possibles, union, attribut ou nom peut-être absent.
+fn maybe(code: &str, default: &str) -> bool {
+    default == "weak" || code.contains("possibly") || code.contains("possible-") || crate::diagfilter::WEAK_BY_DEFAULT.contains(&code)
+}
+
+/// Les gravités qui ont un sens pour ce code, de « aucun » au plus sévère dans l'ordre du
+/// curseur (off, error, warning, weak, info) : une erreur sûre n'a que aucun / erreur, un
+/// « peut-être » ni erreur, la syntaxe rien du tout (elle n'est pas dans la liste).
+pub fn allowed_levels(code: &str) -> Vec<&'static str> {
+    let code = code.to_lowercase();
+    if SYNTAX.contains(&code.as_str()) {
+        return Vec::new();
+    }
+    let default = find(&code).map(|k| k.default);
+    let keep: &[&str] = match default {
+        None => &LEVELS,
+        Some(d) if maybe(&code, d) => &["off", "warning", "weak", "info"],
+        Some("error") if !soft_error(&code) => &["off", "error"],
+        Some("info") => &["off", "warning", "weak", "info"],
+        Some(_) => &LEVELS,
+    };
+    ["off", "error", "warning", "weak", "info"].into_iter().filter(|l| keep.contains(l)).collect()
+}
+
+/// Le groupe (analyseur) d'une ligne : la clé de `diagnostics_level_by_source`, c'est-à-dire
+/// la source des diagnostics en minuscules.
+pub fn group_key(tool: &str) -> String {
+    match tool {
+        "Tenet · PHP" => "tenet".into(),
+        "Tenet · SQL" => "sql".into(),
+        t => t.to_lowercase(),
+    }
+}
+
+/// Les gravités qu'un analyseur produit réellement, reclassements de Tenet compris (lint.rs,
+/// diagfilter.rs) ; la syntaxe, toujours montrée, n'en fait pas partie.
+pub fn group_levels(key: &str) -> &'static [&'static str] {
+    match key {
+        "tenet" | "intelephense" | "ruff" => &["error", "warning", "info"],
+        "sql" => &["error", "warning"],
+        // PHPStan ne classe en erreur que la syntaxe : le reste est un avertissement.
+        "phpstan" => &["warning"],
+        _ => &["error", "warning", "weak", "info"],
+    }
+}
+
 /// Une inspection connue.
 #[derive(Debug, Clone, Copy)]
 pub struct Known {
@@ -188,6 +243,7 @@ pub fn rows(levels: &BTreeMap<String, String>, disabled: &[String], seen: &BTree
         r.count = seen.get(&r.code.to_lowercase()).map_or(0, |s| s.1);
     }
     let f = filter.trim().to_lowercase();
+    out.retain(|r| !allowed_levels(&r.code).is_empty());
     out.retain(|r| (!only_changed || r.current.is_some()) && (f.is_empty() || r.code.to_lowercase().contains(&f) || r.tool.to_lowercase().contains(&f) || r.doc.to_lowercase().contains(&f)));
     // Tri stable : les signalés en tête.
     out.sort_by_key(|r| std::cmp::Reverse(r.count));
@@ -213,6 +269,24 @@ mod tests {
         codes.sort();
         codes.dedup();
         assert_eq!(codes.len(), KNOWN.len());
+    }
+
+    #[test]
+    fn only_meaningful_levels_are_offered() {
+        assert_eq!(allowed_levels("unknown-function"), vec!["off", "error"]);
+        assert_eq!(allowed_levels("possibly-null-array-access"), vec!["off", "warning", "weak", "info"]);
+        assert_eq!(allowed_levels("missing-union-attribute"), vec!["off", "warning", "weak", "info"]);
+        assert_eq!(allowed_levels("unknown-class"), vec!["off", "error", "warning", "weak", "info"]);
+        assert_eq!(allowed_levels("missingtype.return"), vec!["off", "error", "warning", "weak", "info"]);
+        assert_eq!(allowed_levels("unused-private"), vec!["off", "warning", "weak", "info"]);
+        assert!(allowed_levels("syntax").is_empty() && allowed_levels("E999").is_empty());
+        assert_eq!(allowed_levels("my-own-rule").len(), 5);
+        // Chaque défaut est proposé.
+        for k in KNOWN {
+            assert!(allowed_levels(k.code).contains(&k.default), "{}", k.code);
+        }
+        assert_eq!(group_key("Tenet · SQL"), "sql");
+        assert_eq!(group_levels("phpstan"), &["warning"]);
     }
 
     #[test]

@@ -1943,7 +1943,7 @@ impl App {
         if s.lsp != self.settings.lsp {
             self.lsp.restart(&s.lsp);
         }
-        let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level;
+        let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level || s.diagnostics_level_by_source != self.settings.diagnostics_level_by_source;
         let linters_changed = s.linters != self.settings.linters;
         let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
         self.settings = s;
@@ -1986,7 +1986,7 @@ impl App {
                 if s.lsp != self.settings.lsp {
                     self.lsp.restart(&s.lsp);
                 }
-                let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level;
+                let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level || s.diagnostics_level_by_source != self.settings.diagnostics_level_by_source;
                 let linters_changed = s.linters != self.settings.linters;
                 let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
                 self.settings = s;
@@ -3821,14 +3821,15 @@ impl App {
             let here = t.doc.line_of(t.doc.primary().head);
             out.retain(|d| !(d.line <= here && here <= d.end_line.max(d.line)));
         }
-        let mut out = crate::diagfilter::shown(out, self.diag_level());
+        let rules = self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)));
+        let mut out = rules.shown(out);
         out.sort_by_key(|d| (d.line, d.col));
         out
     }
 
     fn goto_problem(&mut self, forward: bool) {
-        let level = self.diag_level();
-        let diags: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| level.counts(d)).collect();
+        let rules = self.diag_rules();
+        let diags: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| rules.counts(d)).collect();
         let Some(t) = self.editor() else { return };
         if diags.is_empty() {
             return;
@@ -6609,8 +6610,8 @@ impl App {
 
     fn problems_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         Self::side_head(ctx, ui, t("Problèmes"), &[]);
-        let level = self.diag_level();
-        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| level.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
+        let rules = self.diag_rules();
+        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| rules.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
         files.sort_by_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), (*p).clone()));
         if files.is_empty() {
             ui.add_space(10.0);

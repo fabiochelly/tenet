@@ -2870,6 +2870,13 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Gravité de « {} » ▸", "Severity of “{}” ▸", "Gravedad de «{}» ▸"),
     ("Gravité de « {} » : {}", "Severity of “{}”: {}", "Gravedad de «{}»: {}"),
     ("tous les projets", "all projects", "todos los proyectos"),
+    ("« {} » : {}", "“{}”: {}", "«{}»: {}"),
+    ("Plus aucun diagnostic, sauf les erreurs de syntaxe.", "No diagnostics at all, except syntax errors.", "Ningún diagnóstico, salvo los errores de sintaxis."),
+    ("{} diag.", "{} diag.", "{} diag."),
+    ("Infos", "Info", "Info"),
+    ("Faibles", "Weak", "Débiles"),
+    ("Avertissements", "Warnings", "Advertencias"),
+    ("Erreurs", "Errors", "Errores"),
     // Formulaire des réglages et inspections connues.
     ("Valeur par défaut", "Default value", "Valor por defecto"),
     ("Afficher le formulaire des réglages", "Show the settings form", "Mostrar el formulario de ajustes"),

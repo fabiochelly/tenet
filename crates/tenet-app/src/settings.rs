@@ -60,11 +60,14 @@ pub struct Settings {
     /// Inspections désactivées partout, par code (« possibly-null-array-access »…). Pour un
     /// fichier, une fonction ou une ligne : un commentaire `@noinspection code` (Alt-Entrée).
     pub disabled_inspections: Vec<String>,
-    /// Diagnostics montrés : « errors » (les erreurs seulement), « warnings » (erreurs et
-    /// avertissements, rien d'autre : le plus simple pour ne plus voir les faibles), « important »
-    /// (en plus, les avertissements faibles en pointillé discret, hors de la gouttière et de la
-    /// barre de défilement), « all » (tout, avec pastille et marque).
+    /// Diagnostics montrés, du plus laxiste au plus sévère : « none » (aucun, sauf la syntaxe),
+    /// « errors », « warnings » (erreurs et avertissements : le plus simple pour ne plus voir les
+    /// faibles), « weak » (en plus, les faibles en pointillé discret ; ancien nom « important »),
+    /// « all » (tout, jusqu'aux informations).
     pub diagnostics_level: String,
+    /// Seuil propre à un analyseur, par nom de source (mago, phpstan, tenet, sql, ty, ruff,
+    /// oxlint…) : mêmes mots que diagnostics_level ; le plus laxiste des deux s'applique.
+    pub diagnostics_level_by_source: BTreeMap<String, String>,
     /// Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou
     /// « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en
     /// cochant. Par projet : le même objet dans `.tenet/inspections.json`.
@@ -207,7 +210,8 @@ impl Default for Settings {
             sql_marker: true,
             inspections: true,
             disabled_inspections: Vec::new(),
-            diagnostics_level: "important".into(),
+            diagnostics_level: "all".into(),
+            diagnostics_level_by_source: BTreeMap::new(),
             inspection_levels: BTreeMap::new(),
             usage_counts: true,
             breadcrumbs: false,
