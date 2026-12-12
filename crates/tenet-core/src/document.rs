@@ -156,6 +156,83 @@ pub fn simplified_reason(text: &str) -> Option<Simplified> {
     (text.len() / lines > 300 || longest > 10_000).then_some(Simplified::LongLines)
 }
 
+/// Au-delà, l'éditeur refuse un fichier (l'application ouvre les gros fichiers dans la vue
+/// texte du moteur de tableaux, qui ne charge rien en entier) : le texte, la copie en `Rope` et
+/// la conversion prendraient plusieurs fois sa taille en mémoire.
+pub const MAX_OPEN_BYTES: u64 = 1 << 30;
+
+/// Un fichier ordinaire (liens suivis) : ni FIFO, ni périphérique (`/dev/zero`), ni socket, ni
+/// dossier. Lire les autres bloque (une FIFO sans écrivain bloque dès l'ouverture) ou ne finit
+/// jamais (`/dev/zero` remplit la mémoire).
+pub fn is_readable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Le contenu d'un fichier ordinaire ; les autres sont refusés avant d'être ouverts.
+fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_OPEN_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, "fichier trop gros pour l'éditeur"));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, if meta.is_dir() { "c'est un dossier" } else { "pas un fichier ordinaire (FIFO, périphérique, socket)" }));
+    }
+    let mut file = std::fs::File::open(path)?;
+    // Remplacé entre-temps par autre chose (course entre metadata et open) : refusé aussi.
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "pas un fichier ordinaire"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(1 << 30) as usize);
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Balises ouvertes (non fermées) au-delà desquelles un HTML ou un XML est ouvert en mode
+/// simplifié : le scanner de tree-sitter-html y devient quadratique (290 Ko de balises jamais
+/// fermées : 18 s d'analyse à chaque modification).
+pub const SIMPLIFIED_TAG_DEPTH: usize = 2000;
+
+/// Les éléments HTML sans fermeture.
+const VOID_TAGS: &[&[u8]] = &[b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta", b"param", b"source", b"track", b"wbr", b"keygen", b"command"];
+
+/// L'imbrication des balises d'un HTML ou d'un XML dépasse-t-elle SIMPLIFIED_TAG_DEPTH ? Un
+/// passage sur les octets ; `<br>`, `<x/>`, `<!…>` et `<?…?>` ne comptent pas.
+pub fn markup_too_deep(text: &str, lang: Language) -> bool {
+    if !matches!(lang, Language::Html | Language::Xml) || text.len() < 4096 {
+        return false;
+    }
+    let b = text.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while let Some(off) = b[i..].iter().position(|&c| c == b'<') {
+        i += off + 1;
+        match b.get(i) {
+            Some(b'/') => depth = depth.saturating_sub(1),
+            Some(c) if c.is_ascii_alphabetic() => {
+                let name_end = b[i..].iter().position(|&c| !(c.is_ascii_alphanumeric() || matches!(c, b'-' | b':' | b'_'))).map_or(b.len(), |n| i + n);
+                let name = b[i..name_end].to_ascii_lowercase();
+                // Jusqu'au `>` (ou au `<` suivant : « <a<a<a… » resterait linéaire).
+                let close = b[name_end..].iter().position(|&c| c == b'>' || c == b'<').map(|n| name_end + n);
+                let self_closing = close.is_some_and(|c| b[c] == b'>' && c > 0 && b[c - 1] == b'/');
+                if !self_closing && !(lang == Language::Html && VOID_TAGS.contains(&name.as_slice())) {
+                    depth += 1;
+                    if depth > SIMPLIFIED_TAG_DEPTH {
+                        return true;
+                    }
+                }
+                i = name_end;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// La raison du mode simplifié d'un fichier : [`simplified_reason`], et les balises trop
+/// imbriquées d'un HTML ou d'un XML.
+fn simplified_for(text: &str, path: &Path) -> Option<Simplified> {
+    simplified_reason(text).or_else(|| markup_too_deep(text, Language::from_path(path)).then_some(Simplified::DeepNesting))
+}
+
 impl Document {
     pub fn new(text: &str, language: Language) -> Self {
         let rope = Rope::from_str(text);
@@ -199,9 +276,9 @@ impl Document {
     }
 
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_regular(path)?;
         let text = String::from_utf8_lossy(&bytes);
-        if let Some(why) = simplified_reason(&text) {
+        if let Some(why) = simplified_for(&text, path) {
             return Ok(Self::new_simplified(&text, path, why, true));
         }
         let mut doc = Self::new(&text, Language::from_path(path));
@@ -212,9 +289,9 @@ impl Document {
     /// Le texte seul, sans analyse : de quoi l'afficher tout de suite (sans couleurs) pendant
     /// qu'un autre fil l'analyse. [`Self::adopt_syntax`] y mettra l'analyse.
     pub fn open_plain(path: &Path) -> std::io::Result<Self> {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_regular(path)?;
         let text = String::from_utf8_lossy(&bytes);
-        if let Some(why) = simplified_reason(&text) {
+        if let Some(why) = simplified_for(&text, path) {
             return Ok(Self::new_simplified(&text, path, why, false));
         }
         let mut doc = Self::new(&text, Language::Plain);
@@ -431,7 +508,7 @@ impl Document {
         let tree = self.syntax.as_ref()?.tree()?;
         let len = self.rope.len_chars();
         // Le caractère sous le curseur d'abord, puis celui qui le précède (comme IntelliJ).
-        for at in [Some(pos).filter(|&p| p < len), pos.checked_sub(1)].into_iter().flatten() {
+        for at in [Some(pos).filter(|&p| p < len), pos.checked_sub(1).filter(|&p| p < len)].into_iter().flatten() {
             let c = self.rope.char(at);
             if !"(){}[]\"'`".contains(c) {
                 continue;
@@ -1104,14 +1181,20 @@ impl Document {
         }
         // Report des sélections.
         let mapping: Vec<(Range<usize>, usize)> = edits.iter().map(|(r, s)| (r.clone(), s.chars().count())).collect();
+        // Des milliers de curseurs (toutes les occurrences d'un mot) : chaque report en
+        // O(log n) plutôt qu'un parcours des modifications par sélection (quadratique : une
+        // frappe sur 100 000 occurrences prenait des minutes).
+        let fast = Mapper::new(&mapping);
         for s in &mut self.sels {
             // Une sélection remplacée par le texte saisi devient un curseur après ce texte.
-            if !s.is_empty() && edits.iter().any(|(r, _)| *r == s.range()) {
-                s.anchor = map_pos(&mapping, s.end());
+            let range = s.range();
+            let from = edits.partition_point(|(r, _)| r.start < range.start);
+            if !s.is_empty() && edits[from..].iter().take_while(|(r, _)| r.start == range.start).any(|(r, _)| *r == range) {
+                s.anchor = fast.map(&mapping, s.end());
                 s.head = s.anchor;
             } else {
-                s.anchor = map_pos(&mapping, s.anchor);
-                s.head = map_pos(&mapping, s.head);
+                s.anchor = fast.map(&mapping, s.anchor);
+                s.head = fast.map(&mapping, s.head);
             }
             s.goal = None;
         }
@@ -1832,9 +1915,16 @@ impl Document {
         let mut edits = Vec::new();
         for b in &blocks {
             let mut r = self.lines_range(b);
-            if r.end == len && r.start > 0 && !self.rope.slice(r.clone()).to_string().ends_with('\n') {
-                r.start -= 1; // dernière ligne : on retire le saut de ligne qui la précède
-            } else if r.end < len && self.char_at(r.end.saturating_sub(1)) != Some('\n') {
+            // Tous les sauts de ligne que la Rope reconnaît (\r seul compris : sur un fichier
+            // en \r, ne voir que \n effaçait le premier caractère de la ligne suivante).
+            let is_break = |c: Option<char>| matches!(c, Some('\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'));
+            if r.end == len && r.start > 0 && !is_break(self.char_at(r.end.saturating_sub(1)).filter(|_| r.end > r.start)) {
+                // Dernière ligne : on retire le saut de ligne qui la précède (\r\n entier).
+                r.start -= 1;
+                if r.start > 0 && self.char_at(r.start) == Some('\n') && self.char_at(r.start - 1) == Some('\r') {
+                    r.start -= 1;
+                }
+            } else if r.end < len && !is_break(self.char_at(r.end.saturating_sub(1))) {
                 r.end += 1;
             }
             edits.push((r, String::new()));
@@ -1899,12 +1989,15 @@ impl Document {
             let (a, b) = (self.line_of(s.start()), self.line_of(s.end()));
             let last = if b > a { b - 1 } else { a };
             for l in a..=last {
-                if l + 1 < self.len_lines() && !lines.contains(&l) {
+                if l + 1 < self.len_lines() {
                     lines.push(l);
                 }
             }
         }
+        // Trié puis dédoublonné (un `contains` par ligne était quadratique : tout
+        // sélectionner sur 200 000 lignes figeait l'éditeur).
         lines.sort_unstable();
+        lines.dedup();
         let edits: Vec<(Range<usize>, String)> = lines
             .iter()
             .map(|&l| {
@@ -2463,6 +2556,46 @@ impl Document {
 }
 
 /// Report d'une position à travers des remplacements (plages d'origine, longueur insérée).
+/// [`map_pos`] en O(log n) quand les plages sont triées et disjointes (fins croissantes, le
+/// cas des modifications de plusieurs curseurs) : sommes des décalages précalculées.
+struct Mapper {
+    /// Décalage cumulé avant chaque plage ; vide si les plages ne s'y prêtent pas.
+    prefix: Vec<isize>,
+}
+
+impl Mapper {
+    fn new(mapping: &[(Range<usize>, usize)]) -> Self {
+        let sorted = mapping.windows(2).all(|w| w[0].0.end <= w[1].0.start && w[0].0.start <= w[0].0.end);
+        if !sorted || mapping.len() < 16 {
+            return Self { prefix: Vec::new() };
+        }
+        let mut prefix = Vec::with_capacity(mapping.len() + 1);
+        let mut delta = 0isize;
+        prefix.push(0);
+        for (r, n) in mapping {
+            delta += *n as isize - r.len() as isize;
+            prefix.push(delta);
+        }
+        Self { prefix }
+    }
+
+    fn map(&self, mapping: &[(Range<usize>, usize)], pos: usize) -> usize {
+        if self.prefix.is_empty() {
+            return map_pos(mapping, pos);
+        }
+        // Comme map_pos : les plages finies avant `pos` décalent ; la suivante, si elle
+        // contient `pos`, y renvoie après son nouveau texte.
+        let k = mapping.partition_point(|(r, _)| r.end <= pos);
+        let delta = self.prefix[k];
+        if let Some((r, new_len)) = mapping.get(k)
+            && r.start < pos
+        {
+            return (r.start as isize + delta) as usize + new_len;
+        }
+        (pos as isize + delta).max(0) as usize
+    }
+}
+
 fn map_pos(mapping: &[(Range<usize>, usize)], pos: usize) -> usize {
     let mut delta: isize = 0;
     for (r, new_len) in mapping {
@@ -2624,6 +2757,32 @@ pub fn reload_edit(rope: &Rope, text: &str) -> Option<(Range<usize>, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapper_matches_map_pos() {
+        use super::{Mapper, map_pos};
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..300 {
+            let mut mapping = Vec::new();
+            let mut at = 0;
+            for _ in 0..rnd(60) {
+                at += rnd(4);
+                let len = rnd(3);
+                mapping.push((at..at + len, rnd(4)));
+                at += len;
+            }
+            let m = Mapper::new(&mapping);
+            for pos in 0..at + 3 {
+                assert_eq!(m.map(&mapping, pos), map_pos(&mapping, pos), "{mapping:?} @ {pos}");
+            }
+        }
+    }
+
     use super::*;
 
     fn doc(text: &str) -> Document {

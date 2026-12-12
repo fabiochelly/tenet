@@ -1415,6 +1415,13 @@ impl App {
         // Un fichier ouvert (Ctrl-P, recherche…) ramène au code.
         self.db_mode = false;
         let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        // Ni FIFO, ni périphérique, ni socket (liens suivis) : les sonder ci-dessous (aperçu,
+        // tableau) bloquerait l'interface dès l'ouverture (une FIFO sans écrivain) ou lirait
+        // sans fin (`/dev/zero`). Un fichier absent garde son message d'erreur habituel.
+        if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) {
+            self.message = Some((tr!("Pas un fichier ordinaire (FIFO, périphérique, dossier) : {}", path.display()), true));
+            return;
+        }
         // Un tableau, ou un fichier au-delà de `sheet::BIG_FILE` : un onglet de données, lu par le
         // moteur (jamais chargé en entier) et pas analysé. « Ouvrir comme texte » : l'éditeur,
         // sauf pour un gros fichier (le texte brut du moteur, alors).

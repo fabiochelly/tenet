@@ -298,7 +298,8 @@ fn unescape_html(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         o.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // En octets : la 12e peut tomber au milieu d'un caractère.
+        let Some(end) = rest.as_bytes()[..rest.len().min(12)].iter().position(|&b| b == b';') else {
             o.push('&');
             rest = &rest[1..];
             continue;
@@ -586,7 +587,8 @@ fn find_sep(l: &str, sep: &str) -> Option<usize> {
                 }
             }
             None if c == b'\'' || c == b'"' => quote = Some(c),
-            None if l[i..].starts_with(sep) => {
+            // En octets : `i` peut tomber au milieu d'un caractère (é, emoji…).
+            None if b[i..].starts_with(sep.as_bytes()) => {
                 let before = if i > 0 { b[i - 1] } else { b' ' };
                 let after = b.get(i + sep.len()).copied().unwrap_or(b' ');
                 let ok = sep != "=" || (!b"=!<>+-*/.?%&|^:".contains(&before) && !b"=>".contains(&after));

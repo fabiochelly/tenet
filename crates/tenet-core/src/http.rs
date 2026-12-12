@@ -310,6 +310,11 @@ pub fn substitute(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<St
     if missing.is_empty() { Ok(out) } else { Err(missing) }
 }
 
+/// Remplacements de variables au plus, pour une substitution (au-delà : variable introuvable).
+const MAX_EXPANSIONS: usize = 100_000;
+/// Taille au plus de la valeur d'une variable une fois développée.
+const MAX_EXPANDED: usize = 16 << 20;
+
 /// Les variables d'un fichier, d'un environnement et les variables dynamiques, dans l'ordre
 /// d'IntelliJ : fichier, puis environnement ; une variable de fichier peut citer les autres.
 pub struct Vars {
@@ -319,10 +324,17 @@ pub struct Vars {
 
 impl Vars {
     pub fn lookup(&self, name: &str) -> Option<String> {
-        self.lookup_depth(name, 0)
+        self.lookup_depth(name, 0, &std::cell::Cell::new(MAX_EXPANSIONS))
     }
 
-    fn lookup_depth(&self, name: &str, depth: usize) -> Option<String> {
+    /// `budget` : les remplacements qui restent pour toute la substitution. Sans lui, des
+    /// variables qui citent chacune 50 fois la suivante sur 8 niveaux (`@v0 = {{v1}}{{v1}}…`)
+    /// demanderaient 50⁸ remplacements et un texte exponentiel : l'envoi gelait.
+    fn lookup_depth(&self, name: &str, depth: usize, budget: &std::cell::Cell<usize>) -> Option<String> {
+        if budget.get() == 0 {
+            return None;
+        }
+        budget.set(budget.get() - 1);
         if let Some(d) = dynamic(name) {
             return Some(d);
         }
@@ -333,11 +345,12 @@ impl Vars {
         if !raw.contains("{{") {
             return Some(raw.clone());
         }
-        substitute(raw, &|n| self.lookup_depth(n, depth + 1)).ok()
+        substitute(raw, &|n| self.lookup_depth(n, depth + 1, budget)).ok().filter(|v| v.len() <= MAX_EXPANDED)
     }
 
     pub fn apply(&self, s: &str) -> Result<String, Vec<String>> {
-        substitute(s, &|n| self.lookup(n))
+        let budget = std::cell::Cell::new(MAX_EXPANSIONS);
+        substitute(s, &|n| self.lookup_depth(n, 0, &budget))
     }
 }
 
