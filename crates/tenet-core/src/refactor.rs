@@ -1290,6 +1290,78 @@ fn selected_statements<'a>(f: Fam, root: Node<'a>, src: &[u8], sel: Range<usize>
     }
 }
 
+fn is_comment(kind: &str) -> bool {
+    kind == "comment"
+}
+
+/// La position `p` est-elle dans une instruction d'un bloc imbriqué dans `outer` (le corps d'un
+/// `if`, d'une boucle, d'une fonction anonyme…) ? Les accolades du bloc n'en font pas partie.
+fn in_nested_block(f: Fam, root: Node, outer: Node, p: usize) -> bool {
+    let Some(leaf) = root.descendant_for_byte_range(p, p + 1) else { return false };
+    let mut prev: Option<Node> = None;
+    for x in ancestors_in(root, leaf) {
+        if x.id() == outer.id() {
+            return false;
+        }
+        if is_block(f, x.kind()) && prev.is_some_and(|c| c.is_named()) {
+            return true;
+        }
+        prev = Some(x);
+    }
+    false
+}
+
+/// La sélection ajustée pour extraire une méthode, comme IntelliJ : telle quelle si elle
+/// convient ; sinon élargie aux instructions entières du même bloc qu'elle touche (blancs et
+/// commentaires des bords ignorés), ou à la plus petite expression qui la contient. `None` :
+/// pas d'ajustement possible (la sélection traverse la fin d'un bloc, par exemple).
+pub fn adjust_method_selection(lang: Language, root: Node, src: &[u8], sel: Range<usize>) -> Option<Range<usize>> {
+    let f = fam(lang)?;
+    if sel.start >= sel.end || sel.end > src.len() {
+        return None;
+    }
+    if selected_statements(f, root, src, sel.clone()).is_some() {
+        return Some(sel);
+    }
+    let s = std::str::from_utf8(&src[sel.clone()]).ok()?;
+    let a = sel.start + (s.len() - s.trim_start().len());
+    let b = sel.end - (s.len() - s.trim_end().len());
+    if a >= b {
+        return None;
+    }
+    let ok = |c: Node| !in_nested_block(f, root, c, a) && !in_nested_block(f, root, c, b - 1);
+    let mut n = node_at(root, a..b)?;
+    loop {
+        if is_block(f, n.kind()) {
+            // Les instructions du bloc que la sélection touche, sans les commentaires des bords.
+            let mut stmts: Vec<Node> = named_children(n).into_iter().filter(|c| c.end_byte() > a && c.start_byte() < b && !field_is(n, "value", *c)).collect();
+            while stmts.first().is_some_and(|c| is_comment(c.kind())) {
+                stmts.remove(0);
+            }
+            while stmts.last().is_some_and(|c| is_comment(c.kind())) {
+                stmts.pop();
+            }
+            let (first, last) = (stmts.first()?, stmts.last()?);
+            if !ok(n) {
+                return None;
+            }
+            let r = first.start_byte()..last.end_byte();
+            return matches!(selected_statements(f, root, src, r.clone()), Some(Extracted::Statements(_))).then_some(r);
+        }
+        let statement = n.parent().is_some_and(|p| is_block(f, p.kind()));
+        if (extractable(f, n) || statement) && ok(n) {
+            let r = n.byte_range();
+            if selected_statements(f, root, src, r.clone()).is_some() {
+                return Some(r);
+            }
+        }
+        if is_function(f, n.kind()) && !extractable(f, n) {
+            return None;
+        }
+        n = n.parent()?;
+    }
+}
+
 /// Un `return`, un `break` ou un `continue` qui sortirait des instructions extraites.
 fn escapes(f: Fam, nodes: &[Node]) -> bool {
     let mut stack: Vec<(Node, bool)> = nodes.iter().map(|n| (*n, false)).collect();
@@ -1978,14 +2050,12 @@ pub fn append_class(existing: &str, m: &ClassMove) -> String {
 pub fn available(lang: Language, root: Node, src: &[u8], sel: Range<usize>) -> Vec<&'static str> {
     let Some(f) = fam(lang) else { return Vec::new() };
     let mut out = Vec::new();
-    if sel.start != sel.end && matches!(selected_statements(f, root, src, sel.clone()), Some(Extracted::Statements(_))) {
+    // Des instructions ou une expression, au besoin élargies (voir `adjust_method_selection`).
+    if sel.start != sel.end && adjust_method_selection(lang, root, src, sel.clone()).is_some() {
         out.push("Extraire une méthode…");
     }
     if !expression_candidates(lang, root, src, sel.clone()).is_empty() {
         out.push("Extraire une variable…");
-        if sel.start != sel.end {
-            out.push("Extraire une méthode…");
-        }
     }
     if literal_at(lang, root, src, sel.clone()).is_some() {
         out.push("Extraire une constante…");

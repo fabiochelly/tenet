@@ -120,17 +120,46 @@ fn same_family(a: Language, b: Language) -> bool {
     a == b || (js(a) && js(b))
 }
 
+/// Le refus d'une refactorisation : une bulle près du curseur, qui disparaît au clic ou à la
+/// frappe (le message reste aussi dans la barre d'état).
+pub(super) struct Refusal {
+    text: String,
+    at: egui::Pos2,
+    /// Image où la bulle est apparue : la touche ou le clic qui l'a provoquée ne la ferme pas.
+    since: u64,
+}
+
 impl App {
-    /// Le document actif : langage, arbre, texte, sélection (octets), version.
-    fn refactor_source(&mut self) -> Option<(Language, rf::Tree, String, Range<usize>, u64)> {
-        let t = self.editor()?;
-        let tree = t.doc.tree()?;
+    /// Le document actif : langage, arbre, texte, sélection (octets), version. Sinon, pourquoi.
+    fn refactor_source(&mut self) -> Result<(Language, rf::Tree, String, Range<usize>, u64), &'static str> {
+        let t = self.editor().ok_or("Pas de fichier ouvert")?;
+        let tree = t.doc.tree().ok_or("Analyse en cours, réessayez dans un instant")?;
         let s = t.doc.primary();
         let sel = t.doc.rope.char_to_byte(s.start())..t.doc.rope.char_to_byte(s.end());
-        Some((t.doc.language, tree, t.doc.rope.to_string(), sel, t.doc.version()))
+        Ok((t.doc.language, tree, t.doc.rope.to_string(), sel, t.doc.version()))
     }
 
-    fn refactor_apply(&mut self, it: Intention, version: u64) -> bool {
+    /// Un refus : dans la barre d'état et dans une bulle sous le curseur.
+    pub(super) fn refuse(&mut self, ctx: &egui::Context, why: String) {
+        let at = self.editor().map(|t| t.view.caret_screen).filter(|p| *p != egui::Pos2::ZERO).unwrap_or_else(|| ctx.content_rect().center());
+        self.message = Some((why.clone(), true));
+        self.refusal = Some(Refusal { text: why, at, since: ctx.cumulative_frame_nr() });
+        ctx.request_repaint();
+    }
+
+    /// La bulle de refus ; fermée au clic, à la frappe, ou si une fenêtre s'ouvre.
+    pub(super) fn refusal_ui(&mut self, ctx: &egui::Context) {
+        let Some(r) = &self.refusal else { return };
+        let later = ctx.cumulative_frame_nr() > r.since;
+        let touched = ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_))));
+        if (later && touched) || !matches!(self.overlay, Overlay::None) {
+            self.refusal = None;
+            return;
+        }
+        refusal_bubble(ctx, &r.text, r.at);
+    }
+
+    fn refactor_apply(&mut self, ctx: &egui::Context, it: Intention, version: u64) -> bool {
         match self.editor() {
             Some(t) if t.doc.version() == version => {
                 t.doc.apply_intention(&it);
@@ -139,22 +168,35 @@ impl App {
                 true
             }
             _ => {
-                self.message = Some((t("Le fichier a changé entre-temps : recommencez").into(), true));
+                self.refuse(ctx, t("Le fichier a changé entre-temps : recommencez").into());
                 false
             }
         }
     }
 
+    /// Sélectionne `range` (octets) dans l'éditeur actif et le montre.
+    fn refactor_select(&mut self, range: Range<usize>) {
+        if let Some(t) = self.editor() {
+            let (a, b) = (t.doc.rope.byte_to_char(range.start), t.doc.rope.byte_to_char(range.end));
+            t.doc.set_cursor(a, false);
+            t.doc.set_cursor(b, true);
+            t.doc.reveal_cursors();
+            t.view.reveal();
+        }
+    }
+
     /// Une commande du groupe Refactoriser.
     pub(super) fn refactor(&mut self, ctx: &egui::Context, cmd: Cmd) {
-        let Some((lang, tree, src, sel, version)) = self.refactor_source() else { return };
+        let (lang, tree, src, sel, version) = match self.refactor_source() {
+            Ok(s) => s,
+            Err(why) => return self.refuse(ctx, t(why).into()),
+        };
         if !rf::supported(lang) {
-            self.message = Some((t("Refactorisations : PHP, JavaScript, TypeScript et Python").into(), false));
-            return;
+            return self.refuse(ctx, t("Refactorisations : PHP, JavaScript, TypeScript et Python").into());
         }
         let root = tree.root_node();
         let b = src.as_bytes();
-        let fail = |app: &mut Self, why: &'static str| app.message = Some((t(why).into(), false));
+        let fail = |app: &mut Self, why: &'static str| app.refuse(ctx, t(why).into());
         match cmd {
             Cmd::ExtractVariable => {
                 let items = rf::expression_candidates(lang, root, b, sel);
@@ -175,24 +217,35 @@ impl App {
                 if sel.is_empty() {
                     return fail(self, "Sélectionnez les instructions à extraire");
                 }
-                let name = rf::suggest_method(lang, root, b, sel.clone());
-                match rf::extract_method(lang, root, b, sel.clone(), &name) {
-                    Ok(_) => self.overlay = Overlay::Refactor(Box::new(Dialog::Name { kind: Kind::Method, range: sel, name, count: 1, all: false, version, fresh: true })),
+                // Comme IntelliJ : élargie aux instructions entières, ou à l'expression qui la contient.
+                let Some(range) = rf::adjust_method_selection(lang, root, b, sel.clone()) else {
+                    return fail(self, "Sélectionnez des instructions entières ou une expression");
+                };
+                let name = rf::suggest_method(lang, root, b, range.clone());
+                match rf::extract_method(lang, root, b, range.clone(), &name) {
+                    Ok(_) => {
+                        if range != sel {
+                            self.refactor_select(range.clone());
+                        }
+                        self.overlay = Overlay::Refactor(Box::new(Dialog::Name { kind: Kind::Method, range, name, count: 1, all: false, version, fresh: true }));
+                    }
                     Err(e) => fail(self, e),
                 }
             }
             Cmd::InlineVariable => match rf::inline_variable(lang, root, b, sel.start) {
                 Ok(it) => {
                     let n = it.edits.len().saturating_sub(1);
-                    if self.refactor_apply(it, version) {
+                    if self.refactor_apply(ctx, it, version) {
                         self.message = Some((tr!("Variable intégrée ({} usage(s))", n), false));
                     }
                 }
                 Err(e) => fail(self, e),
             },
-            Cmd::ChangeSignature => self.start_change_signature(lang, &tree, &src, sel.start),
+            Cmd::ChangeSignature => self.start_change_signature(ctx, lang, &tree, &src, sel.start),
             Cmd::MoveClass => {
-                let Some(path) = self.editor().and_then(|t| t.doc.path.clone()) else { return };
+                let Some(path) = self.editor().and_then(|t| t.doc.path.clone()) else {
+                    return fail(self, "Enregistrez d'abord le fichier");
+                };
                 if lang != Language::Php {
                     return fail(self, "Déplacer une classe : PHP seulement");
                 }
@@ -213,7 +266,7 @@ impl App {
     }
 
     /// Ctrl-F6 : la déclaration sous le curseur (ou celle de la fonction appelée), puis la fenêtre.
-    fn start_change_signature(&mut self, lang: Language, tree: &rf::Tree, src: &str, pos: usize) {
+    fn start_change_signature(&mut self, ctx: &egui::Context, lang: Language, tree: &rf::Tree, src: &str, pos: usize) {
         let root = tree.root_node();
         let here = self.editor().and_then(|t| t.doc.path.clone()).unwrap_or_default();
         let mut found = None;
@@ -239,8 +292,7 @@ impl App {
             found = rf::signature_at(lang, root, src.as_bytes(), pos).map(|s| (here, lang, s));
         }
         let Some((path, lang, sig)) = found else {
-            self.message = Some((t("Placez le curseur dans une fonction ou sur un appel").into(), false));
-            return;
+            return self.refuse(ctx, t("Placez le curseur dans une fonction ou sur un appel").into());
         };
         let rows = sig.params.iter().enumerate().map(|(i, p)| Row { origin: Some(i), text: p.text.clone(), value: String::new() }).collect();
         let name = sig.name.clone();
@@ -252,9 +304,12 @@ impl App {
         match done {
             Done::Open(path, line) => self.open(ctx, &path, Some((line, 0))),
             Done::Pick(kind, range, version) => {
-                let Some((lang, tree, src, _, v)) = self.refactor_source() else { return };
+                let (lang, tree, src, _, v) = match self.refactor_source() {
+                    Ok(s) => s,
+                    Err(why) => return self.refuse(ctx, t(why).into()),
+                };
                 if v != version {
-                    return;
+                    return self.refuse(ctx, t("Le fichier a changé entre-temps : recommencez").into());
                 }
                 let (root, b) = (tree.root_node(), src.as_bytes());
                 let (name, count) = match kind {
@@ -265,9 +320,12 @@ impl App {
                 self.overlay = Overlay::Refactor(Box::new(Dialog::Name { kind, range, name, count, all: false, version, fresh: true }));
             }
             Done::Name(kind, range, name, all, version) => {
-                let Some((lang, tree, src, _, v)) = self.refactor_source() else { return };
+                let (lang, tree, src, _, v) = match self.refactor_source() {
+                    Ok(s) => s,
+                    Err(why) => return self.refuse(ctx, t(why).into()),
+                };
                 if v != version {
-                    return;
+                    return self.refuse(ctx, t("Le fichier a changé entre-temps : recommencez").into());
                 }
                 let (root, b) = (tree.root_node(), src.as_bytes());
                 let res = match kind {
@@ -277,9 +335,9 @@ impl App {
                 };
                 match res {
                     Ok(it) => {
-                        self.refactor_apply(it, version);
+                        self.refactor_apply(ctx, it, version);
                     }
-                    Err(e) => self.message = Some((t(e).into(), true)),
+                    Err(e) => self.refuse(ctx, t(e).into()),
                 }
             }
             Done::Signature(d) => self.run_change_signature(ctx, *d),
@@ -292,12 +350,10 @@ impl App {
     fn run_change_signature(&mut self, ctx: &egui::Context, d: SigDialog) {
         let params: Vec<rf::NewParam> = d.rows.iter().filter(|r| !r.text.trim().is_empty()).map(|r| rf::NewParam { origin: r.origin, text: r.text.clone(), value: r.value.clone() }).collect();
         if params.iter().any(|p| p.origin.is_none() && p.value.trim().is_empty() && !p.text.contains('=')) {
-            self.message = Some((t("Un paramètre ajouté sans valeur par défaut demande une valeur pour les appels").into(), true));
-            return;
+            return self.refuse(ctx, t("Un paramètre ajouté sans valeur par défaut demande une valeur pour les appels").into());
         }
         let Some(index) = self.indexer.current() else {
-            self.message = Some((t("Indexation en cours…").into(), false));
-            return;
+            return self.refuse(ctx, t("Indexation en cours…").into());
         };
         let mut files: Vec<PathBuf> = index.files.keys().map(|p| self.root.join(p)).filter(|p| same_family(Language::from_path(p), d.lang)).collect();
         if !files.contains(&d.path) {
@@ -404,12 +460,10 @@ impl App {
         let target = PathBuf::from(m.target.trim());
         let target = if target.is_absolute() { target } else { self.root.join(target) };
         if target == m.source || m.target.trim().is_empty() {
-            self.message = Some((t("Choisissez un autre fichier").into(), true));
-            return;
+            return self.refuse(ctx, t("Choisissez un autre fichier").into());
         }
         if self.editor().and_then(|t| t.doc.path.clone()) != Some(m.source.clone()) || self.editor().is_none_or(|t| t.doc.version() != m.version) {
-            self.message = Some((t("Le fichier a changé entre-temps : recommencez").into(), true));
-            return;
+            return self.refuse(ctx, t("Le fichier a changé entre-temps : recommencez").into());
         }
         let open_target = self.tabs.iter_mut().find_map(|t| match t {
             Tab::Editor(e) if e.doc.path.as_deref() == Some(&target) => Some(e),
@@ -433,12 +487,11 @@ impl App {
             None => target.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&target, rf::new_class_file(&m.class)).is_ok(),
         };
         if !written {
-            self.message = Some((tr!("Impossible d'écrire {}", target.display()), true));
-            return;
+            return self.refuse(ctx, tr!("Impossible d'écrire {}", target.display()));
         }
         self.indexer.update_file(&self.root, &target);
         let it = Intention { title: "Déplacer la classe dans son fichier…", edits: vec![(m.class.range.clone(), String::new())], caret: None };
-        self.refactor_apply(it, m.version);
+        self.refactor_apply(ctx, it, m.version);
         let rel = target.strip_prefix(&self.root).unwrap_or(&target).display().to_string();
         self.message = Some((tr!("Classe « {} » déplacée dans {} (le fichier d'origine reste à enregistrer)", m.class.name, rel), false));
         // Les require/include du fichier d'origine : signalés, pas corrigés.
@@ -487,6 +540,52 @@ fn centered(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)
         .response
 }
 
+/// Une fenêtre sous le curseur `at` (ou centrée, sans curseur), gardée dans l'écran : au-dessus
+/// de la ligne quand la place manque en dessous. `height` : hauteur estimée.
+fn near(ctx: &egui::Context, id: &str, width: f32, height: f32, at: Option<egui::Pos2>, add: impl FnOnce(&mut Ui)) -> egui::Response {
+    let Some(at) = at else { return centered(ctx, id, width, add) };
+    let screen = ctx.content_rect();
+    let width = width.min(screen.width() - 40.0);
+    // La hauteur réelle de l'image d'avant, si la fenêtre était déjà là.
+    let area = egui::Id::unique(("tenet-refactor-near", id));
+    let height = ctx.memory(|m| m.area_rect(area)).map_or(height, |r| r.height());
+    let x = at.x.min(screen.right() - width - 28.0).max(screen.left() + 8.0);
+    let below = at.y + 4.0;
+    // `at` est sous la ligne du curseur : au-dessus, on remonte d'une ligne (environ).
+    let y = if below + height > screen.bottom() - 8.0 { (at.y - 26.0 - height).max(screen.top() + 8.0) } else { below };
+    egui::Area::new(area)
+        .fixed_pos(pos2(x, y))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            overlay_frame().show(ui, |ui| {
+                ui.set_width(width);
+                add(ui);
+            });
+        })
+        .response
+}
+
+/// La bulle d'un refus, sous le curseur, dans le style des bulles de diagnostic : fond teinté,
+/// liseré d'avertissement à gauche.
+fn refusal_bubble(ctx: &egui::Context, text: &str, at: egui::Pos2) {
+    let screen = ctx.content_rect();
+    let pad = vec2(14.0, 9.0);
+    let max_w = 460.0f32.min(screen.width() - 32.0);
+    let galley = ctx.fonts_mut(|f| f.layout(text.to_string(), FontId::proportional(13.5), theme::TEXT, max_w - pad.x * 2.0 - 4.0));
+    let size = galley.size() + pad * 2.0 + vec2(4.0, 0.0);
+    let mut min = at + vec2(-8.0, 6.0);
+    min.x = min.x.min(screen.right() - size.x - 8.0).max(screen.left() + 8.0);
+    if min.y + size.y > screen.bottom() - 8.0 {
+        min.y = (at.y - size.y - 30.0).max(screen.top() + 8.0);
+    }
+    let r = egui::Rect::from_min_size(min, size);
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tenet-refactor-refusal")));
+    p.add(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(150) }.as_shape(r, 8.0));
+    p.rect(r, 8.0, theme::mix(theme::SOLID, theme::WARNING, 0.05), Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+    p.rect_filled(egui::Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(3.0, r.height() - 2.0)), egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, theme::WARNING);
+    p.galley(r.min + pad + vec2(4.0, 0.0), galley, theme::TEXT);
+}
+
 /// Un champ sur une ligne ; au premier affichage, focus et texte sélectionné (sans le `$`).
 fn name_field(ui: &mut Ui, id: &str, value: &mut String, fresh: &mut bool, hint: &str) -> egui::Response {
     let id = egui::Id::unique(id);
@@ -502,7 +601,9 @@ fn name_field(ui: &mut Ui, id: &str, value: &mut String, fresh: &mut bool, hint:
 }
 
 /// Dessine la fenêtre ; renvoie la suite quand l'utilisateur valide.
-pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog) -> Option<Done> {
+/// `at` : la position du curseur à l'écran, où s'ouvrent les fenêtres de nom, de signature et
+/// de déplacement (centrées sans curseur).
+pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog, at: Option<egui::Pos2>) -> Option<Done> {
     match dialog {
         Dialog::Pick { kind, items, selected, version, at } => {
             let n = items.len();
@@ -543,7 +644,7 @@ pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog) -> Opt
             if toggle && *count > 1 {
                 *all = !*all;
             }
-            centered(ctx, "refactor-name", 480.0, |ui| {
+            near(ctx, "refactor-name", 480.0, if *count > 1 { 120.0 } else { 92.0 }, at, |ui| {
                 ui.label(RichText::new(t(kind.title())).size(12.0).color(theme::MUTED));
                 name_field(ui, "refactor-name-field", name, fresh, t("Nom"));
                 if *count > 1 {
@@ -554,7 +655,7 @@ pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog) -> Opt
             });
             enter.then(|| Done::Name(*kind, range.clone(), name.clone(), *all, *version))
         }
-        Dialog::Signature(d) => signature_ui(ctx, d),
+        Dialog::Signature(d) => signature_ui(ctx, d, at),
         Dialog::Running { name, slot } => {
             if let Some(files) = slot.lock().unwrap().take() {
                 return Some(Done::Apply(name.clone(), files));
@@ -569,7 +670,7 @@ pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog) -> Opt
         }
         Dialog::Move(m) => {
             let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            centered(ctx, "refactor-move", 560.0, |ui| {
+            near(ctx, "refactor-move", 560.0, 110.0, at, |ui| {
                 ui.label(RichText::new(tr!("Déplacer la classe « {} » vers le fichier", m.class.name)).size(12.0).color(theme::MUTED));
                 name_field(ui, "refactor-move-field", &mut m.target, &mut m.fresh, t("Chemin dans le projet"));
                 let exists = root.join(m.target.trim()).exists();
@@ -624,12 +725,12 @@ pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog) -> Opt
     }
 }
 
-fn signature_ui(ctx: &egui::Context, d: &mut SigDialog) -> Option<Done> {
+fn signature_ui(ctx: &egui::Context, d: &mut SigDialog, at: Option<egui::Pos2>) -> Option<Done> {
     let enter = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
     let mut go = enter;
     let mut action: Option<(usize, i32)> = None; // (ligne, -1 monter / 1 descendre / 0 retirer)
     let mut add = false;
-    centered(ctx, "refactor-signature", 640.0, |ui| {
+    near(ctx, "refactor-signature", 640.0, 200.0 + 30.0 * d.rows.len() as f32, at, |ui| {
         ui.label(RichText::new(tr!("Changer la signature de « {} »", d.sig.name)).size(12.0).color(theme::MUTED));
         ui.horizontal(|ui| {
             ui.label(t("Nom"));
@@ -691,4 +792,108 @@ fn signature_ui(ctx: &egui::Context, d: &mut SigDialog) -> Option<Done> {
         return Some(Done::Signature(Box::new(taken)));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bench::Harness;
+    use super::*;
+    use egui::{Key, Modifiers};
+    use std::time::Duration;
+
+    const SRC: &str = "<?php\nclass Clients {\n    public function liste($a)\n    {\n        $x = $a + 1;\n        $y = $x * 2;\n        return $y;\n    }\n}\n";
+
+    /// Sélectionne de `from` (inclus) à `to` (exclu), deux bouts du texte, puis une image.
+    fn select(h: &mut Harness, from: &str, to: &str) {
+        let a = SRC.find(from).unwrap();
+        let b = SRC.find(to).unwrap() + to.len();
+        let t = h.app.editor().unwrap();
+        let (a, b) = (t.doc.rope.byte_to_char(a), t.doc.rope.byte_to_char(b));
+        t.doc.set_cursor(a, false);
+        t.doc.set_cursor(b, true);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+    }
+
+    fn selected(h: &mut Harness) -> String {
+        let t = h.app.editor().unwrap();
+        let s = t.doc.primary();
+        t.doc.rope.slice(s.start()..s.end()).to_string()
+    }
+
+    fn name_dialog(h: &Harness) -> Option<(Kind, egui::Pos2)> {
+        match &h.app.overlay {
+            Overlay::Refactor(d) => match &**d {
+                Dialog::Name { kind, .. } => Some((*kind, h.ctx.memory(|m| m.area_rect(egui::Id::unique(("tenet-refactor-near", "refactor-name")))).map_or(egui::Pos2::ZERO, |r| r.min))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Alt-Entrée puis « Extraire une méthode… », à la souris puis au clavier : la fenêtre de nom
+    /// est ouverte à l'image suivante, et le reste ; près du curseur ; la sélection partielle est
+    /// élargie aux deux instructions.
+    #[test]
+    fn extract_method_from_alt_enter_opens_the_name_dialog() {
+        let dir = std::env::temp_dir().join(format!("tenet-refactor-ui-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("clients.php");
+        std::fs::write(&file, SRC).unwrap();
+        let mut h = Harness::new(&dir, Some(&file));
+        h.open(&file);
+        h.settle(Duration::from_secs(5));
+        for mouse in [true, false] {
+            // Du premier caractère de la ligne au milieu de l'instruction suivante.
+            select(&mut h, "$x = $a", "$y = $x");
+            h.cmd(Cmd::ShowIntentions);
+            let (items, at) = match &h.app.overlay {
+                Overlay::Intentions { items, at, .. } => (items.iter().map(|i| i.title).collect::<Vec<_>>(), *at),
+                _ => panic!("pas de menu d'Alt-Entrée"),
+            };
+            let i = items.iter().position(|t| *t == "Extraire une méthode…").unwrap_or_else(|| panic!("pas d'extraction de méthode : {items:?}"));
+            if mouse {
+                let screen = h.ctx.content_rect();
+                let x = at.x.min(screen.right() - 380.0).max(screen.left() + 4.0) + 60.0;
+                let y = at.y + 2.0 + 1.0 + 4.0 + 26.0 * i as f32 + 13.0;
+                h.click(egui::pos2(x, y));
+            } else {
+                h.keys(Key::ArrowDown, Modifiers::NONE, i);
+                h.key(Key::Enter, Modifiers::NONE);
+            }
+            for _ in 0..3 {
+                h.frame(Vec::new());
+            }
+            let (kind, pos) = name_dialog(&h).unwrap_or_else(|| panic!("pas de fenêtre de nom (souris : {mouse}) ; message : {:?}", h.app.message));
+            assert_eq!(kind, Kind::Method);
+            assert_eq!(selected(&mut h), "$x = $a + 1;\n        $y = $x * 2;");
+            let caret = h.app.editor().unwrap().view.caret_screen;
+            assert!((pos.y - caret.y).abs() < 60.0 && pos.y > 0.0, "fenêtre loin du curseur : {pos:?} / {caret:?}");
+            h.key(Key::Escape, Modifiers::NONE);
+            assert!(matches!(h.app.overlay, Overlay::None));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un refus s'affiche en bulle, qui disparaît à la frappe.
+    #[test]
+    fn refusal_shows_a_bubble_until_a_key() {
+        let dir = std::env::temp_dir().join(format!("tenet-refactor-refusal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("a.php");
+        std::fs::write(&file, SRC).unwrap();
+        let mut h = Harness::new(&dir, Some(&file));
+        h.open(&file);
+        h.settle(Duration::from_secs(5));
+        let t = h.app.editor().unwrap();
+        t.doc.set_cursor(0, false);
+        h.frame(Vec::new());
+        h.cmd(Cmd::ExtractMethod);
+        assert!(h.app.refusal.is_some(), "pas de bulle");
+        h.frame(Vec::new());
+        assert!(h.app.refusal.is_some(), "bulle fermée trop tôt");
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        assert!(h.app.refusal.is_none(), "bulle restée après la frappe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
