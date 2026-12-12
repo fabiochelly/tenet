@@ -262,7 +262,9 @@ pub fn remove_from_list(text: &str, key: &str, item: &Value) -> Option<String> {
 pub fn key_at(text: &str, at: usize) -> Option<String> {
     let (_, o) = root(text)?;
     let b = text.as_bytes();
-    o.members.iter().rev().find(|m| line_start(b, m.key_start) <= at && at <= o.close).map(|m| m.key.clone())
+    // De la ligne du nom à la fin de la ligne où finit la valeur (virgule comprise).
+    let line_end = |i: usize| b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p);
+    o.members.iter().find(|m| line_start(b, m.key_start) <= at && at <= line_end(m.val_end)).map(|m| m.key.clone())
 }
 
 /// Où est la valeur de la clé de premier niveau `key` (octet), pour y mettre le curseur.
@@ -351,6 +353,9 @@ mod tests {
         let at = SRC.find("\"weak\"").unwrap();
         assert_eq!(key_at(SRC, at).as_deref(), Some("inspection_levels"));
         assert_eq!(key_at(SRC, SRC.find("Ma police").unwrap()), None);
+        assert_eq!(key_at(SRC, SRC.rfind('}').unwrap()), None);
+        assert_eq!(key_at(SRC, SRC.find("fin */").unwrap()), None);
+        assert_eq!(key_at(SRC, SRC.find("\"weak\"").unwrap() + 7).as_deref(), Some("inspection_levels"));
         let off = value_offset(SRC, "soft_wrap").unwrap();
         assert!(SRC[off..].starts_with("true"));
         assert!(root("{ pas du json").is_none());
