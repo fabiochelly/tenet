@@ -791,7 +791,7 @@ pub fn find_def(path: &Path, r: &TestResult) -> Option<usize> {
 /// Le dossier parent le plus proche qui contient l'un de ces fichiers : dans le projet, puis
 /// au-dessus (un fichier ouvert seul a pour racine son dossier), sans dépasser le dossier
 /// personnel.
-fn nearest(_root: &Path, file: &Path, markers: &[&str]) -> Option<PathBuf> {
+pub(crate) fn nearest(_root: &Path, file: &Path, markers: &[&str]) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for d in file.ancestors().skip(1) {
         if home.as_deref().is_some_and(|h| d == h) {
@@ -818,7 +818,7 @@ fn rel(base: &Path, p: &Path) -> String {
 
 /// Rust : le chemin de module d'un fichier de src/ (src/a/b.rs → a::b), ou la cible
 /// d'intégration (tests/x.rs → --test x).
-fn rust_target(krate: &Path, file: &Path) -> (Vec<String>, String) {
+pub(crate) fn rust_target(krate: &Path, file: &Path) -> (Vec<String>, String) {
     let r = file.strip_prefix(krate).unwrap_or(file);
     let parts: Vec<String> = r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     match parts.first().map(String::as_str) {

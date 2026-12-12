@@ -43,6 +43,9 @@ pub enum Kind {
     Npm { packages: &'static [&'static str], bins: &'static [&'static str] },
     /// À installer soi-même (git) : Tenet le cherche et montre où le prendre.
     Guide { exe: &'static str, url: &'static str },
+    /// Un adaptateur de débogage : l'archive (.tar.gz, .zip, .vsix, .whl) dépaquetée telle
+    /// quelle dans `tools/<id>/` ; `entry`, le fichier qu'on lance (relatif à ce dossier).
+    Adapter { entry: &'static str },
 }
 
 pub struct Tool {
@@ -226,6 +229,52 @@ pub static TOOLS: &[Tool] = &[
         homepage: "https://github.com/googlefonts/noto-emoji",
     },
     Tool {
+        id: "debugpy",
+        name: "debugpy",
+        purpose: "Débogueur Python (Microsoft)",
+        group: "Débogage",
+        version: "1.8.22",
+        kind: Kind::Adapter { entry: "debugpy/adapter/__init__.py" },
+        assets: &[a("any", "https://files.pythonhosted.org/packages/56/3d/c7dc9f35bc9e22cdb53679f844bee40fd5cff871862f60595869a433400d/debugpy-1.8.22-py2.py3-none-any.whl", "a9e9d3550e15ca479c59333e90845029190531f0cacfedab3b815a57bd913947", 5374857)],
+        homepage: "https://github.com/microsoft/debugpy",
+    },
+    Tool {
+        id: "js-debug",
+        name: "vscode-js-debug",
+        purpose: "Débogueur JavaScript et TypeScript (Node.js, Chrome)",
+        group: "Débogage",
+        version: "1.151.0",
+        kind: Kind::Adapter { entry: "js-debug/src/dapDebugServer.js" },
+        assets: &[a("any", "https://github.com/microsoft/vscode-js-debug/releases/download/v1.151.0/js-debug-dap-v1.151.0.tar.gz", "e106f4b93e28240a6d02587709c9b243b866f0fa4a2db3fc44d6e7f69bef27d4", 1265567)],
+        homepage: "https://github.com/microsoft/vscode-js-debug",
+    },
+    Tool {
+        id: "php-debug",
+        name: "vscode-php-debug",
+        purpose: "Débogueur PHP (Xdebug 3)",
+        group: "Débogage",
+        version: "1.40.2",
+        kind: Kind::Adapter { entry: "extension/out/phpDebug.js" },
+        assets: &[a("any", "https://github.com/xdebug/vscode-php-debug/releases/download/v1.40.2/php-debug-1.40.2.vsix", "17631993fe800083a2fc89a6782c8bf58a79603ad201ddff60d9b59ba2345d5f", 1797181)],
+        homepage: "https://github.com/xdebug/vscode-php-debug",
+    },
+    Tool {
+        id: "codelldb",
+        name: "CodeLLDB",
+        purpose: "Débogueur Rust, C et C++ (LLDB)",
+        group: "Débogage",
+        version: "1.12.3",
+        kind: Kind::Adapter { entry: CODELLDB },
+        assets: &[
+            a("linux-x86_64", "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-linux-x64.vsix", "1cd7f386598022b51a5b93b9ffa23e812b23f519cfe1833384ec4bef4bfd1be1", 55571094),
+            a("linux-aarch64", "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-linux-arm64.vsix", "0887f67d440554617894266f80706b700907c36b95e6e49d23b95a0e05318101", 54544514),
+            a("macos-aarch64", "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-darwin-arm64.vsix", "2f114a990e1b368dd1dbd33c80c0e719767af2d228391ec0df0571c957f9ac91", 45390048),
+            a("macos-x86_64", "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-darwin-x64.vsix", "e25cc716b94c62c07fec268ff2785d2b797245b160502baef8b9c970a0c4d8e8", 47735596),
+            a("windows-x86_64", "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-win32-x64.vsix", "a916e509308dac817732f63ca604a8b93ed29cd16f38a2fa9f0b64ed58e8f51a", 50943475),
+        ],
+        homepage: "https://github.com/vadimcn/codelldb",
+    },
+    Tool {
         id: "git",
         name: "Git",
         purpose: "Historique, différences, commits, branches",
@@ -236,6 +285,12 @@ pub static TOOLS: &[Tool] = &[
         homepage: GIT_URL,
     },
 ];
+
+/// Le programme de CodeLLDB dans son .vsix.
+#[cfg(windows)]
+const CODELLDB: &str = "extension/adapter/codelldb.exe";
+#[cfg(not(windows))]
+const CODELLDB: &str = "extension/adapter/codelldb";
 
 #[cfg(windows)]
 const GIT_URL: &str = "https://git-scm.com/downloads/win";
@@ -374,6 +429,10 @@ pub fn status(t: &Tool) -> Status {
             in_system_path(bins[0]).map_or(Status::Missing, Status::System)
         }
         Kind::Guide { exe, .. } => in_system_path(exe).map_or(Status::Missing, Status::System),
+        Kind::Adapter { entry } => {
+            let p = tools_dir().join(t.id).join(entry);
+            if p.is_file() { Status::Tenet(p) } else { Status::Missing }
+        }
     }
 }
 
@@ -612,7 +671,44 @@ fn place(t: &Tool, part: &Path, file_name: &str, cancel: &AtomicBool) -> Result<
             }
             std::fs::rename(&fresh, &dest).map_err(|e| e.to_string())
         }
+        Kind::Adapter { entry } => {
+            let dest = tools_dir().join(t.id);
+            let fresh = tools_dir().join(format!(".{}-new", t.id));
+            let _ = std::fs::remove_dir_all(&fresh);
+            std::fs::create_dir_all(&fresh).map_err(|e| e.to_string())?;
+            let gz = file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz");
+            let unpacked = if gz { untar_gz(part, &fresh, cancel) } else { unzip(part, &fresh, None, cancel) };
+            let checked = unpacked.and_then(|()| if fresh.join(entry).is_file() { Ok(()) } else { Err(crate::i18n::tr!("{} absent de l'archive", entry)) });
+            if let Err(e) = checked {
+                let _ = std::fs::remove_dir_all(&fresh);
+                return Err(e);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(fresh.join(entry), std::fs::Permissions::from_mode(0o755));
+            }
+            let m = Manifest { version: t.version.to_string(), bin: String::new() };
+            std::fs::write(fresh.join(MANIFEST), serde_json::to_vec_pretty(&m).unwrap_or_default()).map_err(|e| e.to_string())?;
+            if dest.exists() {
+                std::fs::remove_dir_all(&dest).map_err(|e| format!("{} : {e}", dest.display()))?;
+            }
+            std::fs::rename(&fresh, &dest).map_err(|e| e.to_string())
+        }
         _ => Ok(()),
+    }
+}
+
+/// Le fichier lancé d'un adaptateur de débogage installé par Tenet.
+pub fn adapter_entry(id: &str) -> Option<PathBuf> {
+    // Tests d'intégration : les adaptateurs téléchargés à part (TENET_DEBUG_ADAPTERS/<id>/…).
+    #[cfg(test)]
+    let base = std::env::var_os("TENET_DEBUG_ADAPTERS").map(PathBuf::from).unwrap_or_else(tools_dir);
+    #[cfg(not(test))]
+    let base = tools_dir();
+    match tool(id)?.kind {
+        Kind::Adapter { entry } => Some(base.join(id).join(entry)).filter(|p| p.is_file()),
+        _ => None,
     }
 }
 
