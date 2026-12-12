@@ -7610,6 +7610,8 @@ impl App {
             run_lines: &http_lines,
             blame: blame_lines.as_deref().map(|v| v.as_slice()),
             param_names: (names_ctx.is_some() && !simple).then_some(&names_of as &dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>),
+            // L'index relu (fin de l'indexation, fichier enregistré) : d'autres noms possibles.
+            hints_epoch: names_ctx.as_ref().and_then(|c| c.3.as_ref()).map_or(0, |i| Arc::as_ptr(i) as usize as u64),
             usage_count: (usage_index.is_some() && !simple).then_some(&usage_of as &dyn Fn(usize, &str) -> u32),
             inherit: &inherit_marks,
             debuggable: debug_marks.0,
@@ -10949,10 +10951,10 @@ impl eframe::App for App {
         }
         // Survol : la documentation du nom sous la souris.
         let hover = match self.tabs.get_mut(self.active) {
-            Some(Tab::Editor(t)) => t.view.hover_request.take(),
+            Some(Tab::Editor(t)) => t.view.hover_request.take().map(|(p, s)| (p, s, t.view.diag_card_shown())),
             _ => None,
         };
-        if let Some((pos, short)) = hover {
+        if let Some((pos, short, diag_card)) = hover {
             // Pendant une pause : la valeur sous la souris (la sélection si on la survole).
             if self.settings.debug_hover_values
                 && self.debugger.paused()
@@ -10960,7 +10962,8 @@ impl eframe::App for App {
             {
                 self.debugger.hover_expr(&path, range, expr);
             }
-            if self.settings.hover_docs || short {
+            // Une bulle de diagnostic ouverte : seule la valeur du débogueur est demandée.
+            if (self.settings.hover_docs || short) && !diag_card {
                 self.show_doc(&ctx, pos, true, short);
             }
         }

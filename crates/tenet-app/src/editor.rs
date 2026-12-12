@@ -134,6 +134,9 @@ pub struct ViewOptions<'a> {
     pub blame: Option<&'a [String]>,
     /// Noms des paramètres devant les valeurs littérales : l'application les trouve.
     pub param_names: Option<&'a dyn Fn(&tenet_core::signature::CallArgs) -> Option<Vec<String>>>,
+    /// Change quand les noms des paramètres peuvent changer sans que le texte change (index du
+    /// projet relu, signatures chargées) : les indications sont recalculées.
+    pub hints_epoch: u64,
     /// Compteurs d'usages en fin de ligne des déclarations : références au nom dans le projet.
     /// (ligne, nom) → nombre d'usages.
     pub usage_count: Option<&'a dyn Fn(usize, &str) -> u32>,
@@ -628,6 +631,7 @@ pub struct EditorView {
     /// Indications en ligne par ligne, pour (version, première, dernière ligne de la bande
     /// calculée) ; la bande déborde d'un écran de chaque côté des lignes visibles.
     inlays: (u64, usize, usize, HashMap<usize, Vec<(usize, String)>>),
+    inlays_epoch: u64,
     /// Variables inutilisées, réaffectées, code mort, par version.
     marks: (u64, Arc<tenet_core::locals::LocalMarks>),
     /// Leur calcul en cours sur un autre fil (gros fichiers) : version, résultat.
@@ -712,6 +716,7 @@ impl Default for EditorView {
             painted: Vec2::ZERO,
             vbar: Rect::NOTHING,
             inlays: (u64::MAX, 0, 0, HashMap::new()),
+            inlays_epoch: 0,
             marks: (u64::MAX, Default::default()),
             marks_job: None,
             sel_stack: Vec::new(),
@@ -1791,7 +1796,7 @@ impl EditorView {
                     }
                     if let Some((h, since, asked)) = &mut self.hover
                         && !*asked
-                        && !self.diag_card_shown
+                        && (!self.diag_card_shown || opts.debug_hover)
                     {
                         let wait = Duration::from_millis(if ctrl { 150 } else { 450 });
                         if since.elapsed() >= wait {
@@ -2483,6 +2488,10 @@ impl EditorView {
             (Some(names_of), Some(&fl), Some(&ll)) if !any_long => {
                 // Recalculées quand les lignes visibles sortent de la bande, pas à chaque ligne
                 // gagnée en défilant (le parcours de l'arbre et la copie du texte coûtent).
+                if self.inlays_epoch != opts.hints_epoch {
+                    self.inlays_epoch = opts.hints_epoch;
+                    self.inlays.0 = u64::MAX;
+                }
                 if self.inlays.0 != doc.version() || fl < self.inlays.1 || ll > self.inlays.2 {
                     // Un saut lointain (pouce, aller à) ne calcule que l'écran : la bande ne sert
                     // qu'au défilement continu, qui sort de la précédente par un bord.
@@ -3309,9 +3318,12 @@ impl EditorView {
         }
 
         // Bulle du diagnostic survolé
-        self.diag_card_shown = hover_pos.is_some() && !hovered_diag.is_empty();
+        // Pendant une pause, la valeur du débogueur arrivée sur ce mot prend sa place.
+        let value_card = opts.debug_hover && opts.debug_card != Rect::NOTHING;
+        self.diag_card_shown = hover_pos.is_some() && !hovered_diag.is_empty() && !value_card;
         if let Some(p) = hover_pos
             && !hovered_diag.is_empty()
+            && !value_card
         {
             hovered_diag.sort_by_key(|d| std::cmp::Reverse(d.severity));
             hovered_diag.truncate(4);
@@ -3429,6 +3441,11 @@ impl EditorView {
         if let Some(p) = sp {
             p.finish("  éditeur");
         }
+    }
+
+    /// Une bulle de diagnostic est affichée sous la souris.
+    pub fn diag_card_shown(&self) -> bool {
+        self.diag_card_shown
     }
 
     /// La position survolée par la souris (dans le texte), s'il y en a une.

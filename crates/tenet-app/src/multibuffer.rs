@@ -694,6 +694,7 @@ impl MultiTab {
                     revert_lines: &[],
                     blame: None,
                     param_names: None,
+                    hints_epoch: 0,
                     usage_count: None,
                     inherit: &[],
                     debuggable: false,
