@@ -40,6 +40,7 @@ mod keymapbar;
 mod settingskeys;
 mod settingsform;
 mod inspectlevel;
+mod gitadv;
 #[cfg(test)]
 mod bench;
 
@@ -301,6 +302,8 @@ struct GitStatus {
     marks: Arc<HashMap<PathBuf, Color32>>,
     /// Conflits, modifiés, non suivis, rangés en arbres (`change_groups`).
     groups: Arc<ChangeGroups>,
+    /// Rebase, cherry-pick, revert ou fusion arrêté (conflit, « edit ») : le bandeau.
+    op: Option<crate::gitops::OpState>,
 }
 
 /// Conflits, modifiés, non suivis : la liste et son arbre.
@@ -416,7 +419,8 @@ fn git_status_from(wake: Wake, root: &Path, known: Option<GitStatus>) -> GitSlot
                 match out {
                     Ok(o) if o.status.success() => {
                         let st = crate::git::parse_status_v2(&String::from_utf8_lossy(&o.stdout));
-                        GitStatus { top, head: st.head, files: st.files, error: None, ahead: st.ahead, behind: st.behind, read: 0, marks: Default::default(), groups: Default::default() }
+                        let op = crate::gitops::op_state(&top);
+                        GitStatus { top, head: st.head, files: st.files, error: None, ahead: st.ahead, behind: st.behind, read: 0, marks: Default::default(), groups: Default::default(), op }
                     }
                     Ok(o) => GitStatus { top, error: Some(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or(t("git a échoué")).to_string()), ..Default::default() },
                     Err(e) => GitStatus { top, error: Some(tr!("git introuvable : {}", e)), ..Default::default() },
@@ -518,8 +522,10 @@ impl ChangeTree {
             let (label, color) = git_code(code);
             let resp = App::side_row(ctx, ui, indent(depth), Some(icons::file_icon(&name)), &name, "", Some((label, color)), active == Some(path.as_path()));
             let on = app.commit_checked(code, rel);
-            if check_box(ui, &resp, depth as f32 * 14.0, Some(on)) {
-                ev.check.push((vec![(code.clone(), rel.clone())], !on));
+            // Des blocs écartés : le fichier n'est validé qu'en partie.
+            let partial = on && app.commit_hunks.get(rel).is_some_and(|x| !x.is_empty());
+            if check_box(ui, &resp, depth as f32 * 14.0, if partial { None } else { Some(on) }) {
+                ev.check.push((vec![(code.clone(), rel.clone())], !on || partial));
             } else if resp.clicked() {
                 if is_conflict(code) {
                     ev.merge = Some(path.clone());
@@ -540,6 +546,17 @@ impl ChangeTree {
                 if untracked && ui.button(t("Ajouter au .gitignore")).clicked() {
                     ev.ignore = Some((path.clone(), false));
                     ui.close();
+                }
+                if !is_conflict(code) {
+                    ui.separator();
+                    if !untracked && ui.button(t("Choisir les blocs à valider…")).clicked() {
+                        ev.hunks = Some(rel.clone());
+                        ui.close();
+                    }
+                    if ui.button(t("Mettre de côté (shelve)…")).clicked() {
+                        ev.shelve = Some(rel.clone());
+                        ui.close();
+                    }
                 }
                 if !untracked {
                     ui.separator();
@@ -588,6 +605,10 @@ struct ChangeEvents {
     merge: Option<PathBuf>,
     /// À ajouter au .gitignore : chemin et « c'est un dossier ».
     ignore: Option<(PathBuf, bool)>,
+    /// Choisir les blocs à valider de ce fichier (relatif au dépôt).
+    hunks: Option<PathBuf>,
+    /// Mettre de côté, ce fichier coché d'avance.
+    shelve: Option<PathBuf>,
 }
 
 /// État git d'un fichier en conflit (UU, AA, DD, AU…).
@@ -741,9 +762,17 @@ enum Overlay {
         query: String,
         selected: usize,
         refs: crate::git::RefsSlot,
+        /// Choisir la branche sur laquelle rebaser la branche courante.
+        rebase: bool,
     },
     /// Clic sur une marque git de la gouttière : avant / après, et annuler le bloc.
     GitHunk(Box<crate::hunkview::Hunk>),
+    /// Rebase interactif : le plan à composer.
+    Rebase(Box<crate::rebaseview::RebaseDialog>),
+    /// Fichiers et blocs à cocher : mettre de côté, ou choisir les blocs à valider.
+    HunkPick(Box<crate::shelfview::PickDialog>),
+    /// Les mises de côté (shelf de Tenet, stash de git).
+    Shelf(Box<crate::shelfview::ShelfList>),
     /// Alt-Entrée : actions contextuelles, en liste sous le curseur.
     Intentions {
         items: Vec<tenet_core::intentions::Intention>,
@@ -1225,6 +1254,9 @@ pub struct App {
     commit_below_h: f32,
     commit_excluded: HashSet<PathBuf>,
     commit_included: HashSet<PathBuf>,
+    /// Blocs écartés du commit, par fichier (identifiants de `shelf::HunkText::id`) : le
+    /// fichier n'est validé qu'en partie.
+    commit_hunks: HashMap<PathBuf, HashSet<u64>>,
     focus_commit: bool,
     /// Dernière vérification des fichiers ouverts sur le disque.
     disk_checked: Instant,
@@ -1392,6 +1424,7 @@ impl App {
             commit_below_h: 70.0,
             commit_excluded: HashSet::new(),
             commit_included: HashSet::new(),
+            commit_hunks: HashMap::new(),
             focus_commit: false,
             disk_checked: Instant::now(),
             disk_job: None,
@@ -3292,9 +3325,17 @@ impl App {
                     }
                 }
             }
+            Cmd::GitShelve => self.open_shelve(ctx, None),
+            Cmd::GitShelf => self.open_shelf_list(ctx),
+            Cmd::GitRebase => {
+                let top = self.git_top();
+                self.overlay = Overlay::Git { query: String::new(), selected: 0, refs: crate::git::refs(ctx, &top), rebase: true };
+            }
+            Cmd::GitContinue => self.git_next(ctx, crate::gitops::Next::Continue),
+            Cmd::GitAbort => self.git_next(ctx, crate::gitops::Next::Abort),
             Cmd::GitOperations => {
                 let top = self.git_top();
-                self.overlay = Overlay::Git { query: String::new(), selected: 0, refs: crate::git::refs(ctx, &top) };
+                self.overlay = Overlay::Git { query: String::new(), selected: 0, refs: crate::git::refs(ctx, &top), rebase: false };
             }
             Cmd::ShowStructure => self.set_side_view(ctx, SideView::Structure),
             Cmd::DiffHead => match self.editor().and_then(|t| t.doc.path.clone()) {
@@ -3754,7 +3795,7 @@ impl App {
             Overlay::Scripts { .. } => "scripts",
             Overlay::ProjectIcon { .. } => "icône",
             Overlay::ZipPut(_) => "archive",
-            Overlay::Git { .. } | Overlay::GitHunk { .. } => "git",
+            Overlay::Git { .. } | Overlay::GitHunk { .. } | Overlay::Rebase(_) | Overlay::HunkPick(_) | Overlay::Shelf(_) => "git",
             Overlay::Intentions { .. } | Overlay::AiFix { .. } => "intentions",
             Overlay::Strings { .. } => "textes",
             Overlay::Symbols { .. } => "symboles",
@@ -4667,6 +4708,7 @@ impl App {
                     self.commit_amend = false;
                     self.commit_excluded.clear();
                     self.commit_included.clear();
+                    self.commit_hunks.clear();
                 }
             }
             Err(e) if matches!(kind, crate::git::JobKind::Install | crate::git::JobKind::Docker) => self.message = Some((e, true)),
@@ -4684,6 +4726,7 @@ impl App {
         }
         self.refresh_git(ctx);
         self.git.0 = None;
+        self.git_job_done(ctx, kind);
         // Checkout, pull, stash : les fichiers ouverts ont pu changer.
         self.disk_checked = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
     }
@@ -6310,11 +6353,13 @@ impl App {
         let pull_tip = commands::with_keys(&if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer", behind) } else { t("Mettre à jour (pull)").to_string() }, Cmd::GitPull);
         let push_tip = commands::with_keys(&if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer", ahead) } else { t("Pousser (push)").to_string() }, Cmd::GitPush);
         let ops_tip = &commands::with_keys(t("Branches, mises de côté…"), Cmd::GitOperations);
-        match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip)]) {
+        let shelve_tip = &commands::with_keys(t("Mettre de côté des fichiers ou des blocs (shelve)…"), Cmd::GitShelve);
+        match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip), (Icon::Stash, shelve_tip)]) {
             Some(0) => self.refresh_git(ctx),
             Some(1) => self.run(ctx, Cmd::GitPush),
             Some(2) => self.run(ctx, Cmd::GitPull),
             Some(3) => self.run(ctx, Cmd::GitOperations),
+            Some(4) => self.run(ctx, Cmd::GitShelve),
             _ => {}
         }
         // Pastilles « à pousser / à tirer » sur les boutons.
@@ -6347,6 +6392,9 @@ impl App {
             ui.add_space(10.0);
             ui.label(RichText::new(format!("   {e}")).color(theme::FAINT));
             return;
+        }
+        if let Some(op) = &status.op {
+            self.op_banner(ctx, ui, op, status.groups[0].0.len());
         }
         let active = match self.tabs.get(self.active) {
             Some(Tab::Diff(d)) => Some(d.path.clone()),
@@ -6395,6 +6443,7 @@ impl App {
         }
         for (files, on) in ev.check {
             for (code, rel) in files {
+                self.commit_hunks.remove(&rel);
                 self.set_commit_checked(&code, &rel, on);
             }
         }
@@ -6409,6 +6458,12 @@ impl App {
         }
         if let Some((p, dir)) = ev.ignore {
             self.add_to_gitignore(ctx, &p, dir);
+        }
+        if let Some(rel) = ev.hunks {
+            self.open_commit_hunks(ctx, &rel);
+        }
+        if let Some(rel) = ev.shelve {
+            self.open_shelve(ctx, Some(rel));
         }
         if let Some(files) = ev.rollback {
             // Les onglets ouverts ont des modifications non enregistrées ? On les enregistre
@@ -6558,7 +6613,14 @@ impl App {
             } else {
                 // git valide ce qui est sur le disque : on enregistre d'abord les onglets modifiés.
                 self.save_all(ctx);
-                let job = crate::git::commit(ctx, &status.top, chosen, self.commit_msg.trim().to_string(), self.commit_amend, push);
+                let partial = chosen.iter().any(|p| self.commit_hunks.get(p).is_some_and(|x| !x.is_empty()));
+                let job = if partial {
+                    // Des blocs écartés : seuls les blocs gardés sont validés.
+                    let sels = chosen_codes.iter().map(|(c, p)| crate::shelf::Sel { path: p.clone(), untracked: c.trim() == "??", exclude: self.commit_hunks.get(p).cloned().unwrap_or_default() }).collect();
+                    crate::shelf::commit_partial(ctx, &status.top, sels, self.commit_msg.trim().to_string(), self.commit_amend, push)
+                } else {
+                    crate::git::commit(ctx, &status.top, chosen, self.commit_msg.trim().to_string(), self.commit_amend, push)
+                };
                 self.start_git(job);
             }
         }
@@ -8284,6 +8346,9 @@ impl App {
             }
             return;
         }
+        if self.git_overlay(ctx) {
+            return;
+        }
         let mut action: Option<Action> = None;
         let index = self.indexer.current();
         let root = self.root.clone();
@@ -8301,7 +8366,7 @@ impl App {
             _ => None,
         };
         match &mut self.overlay {
-            Overlay::None => {}
+            Overlay::None | Overlay::Rebase(_) | Overlay::HunkPick(_) | Overlay::Shelf(_) => {}
             Overlay::Files { query, job, selected, cache, compare } => {
                 let (total, done, err) = {
                     let s = job.shared.lock().unwrap();
@@ -8777,7 +8842,8 @@ impl App {
                     return;
                 }
             }
-            Overlay::Git { query, selected, refs } => {
+            Overlay::Git { query, selected, refs, rebase } => {
+                let rebase = *rebase;
                 let refs = refs.lock().unwrap().clone();
                 let q = query.trim().to_lowercase();
                 let keep = |text: &str| q.is_empty() || q.split_whitespace().all(|w| text.to_lowercase().contains(w));
@@ -8785,7 +8851,7 @@ impl App {
                 let name = query.trim().to_string();
                 let refs_ready = refs.is_some();
                 let refs = refs.unwrap_or_default();
-                if !name.is_empty() && !name.contains(' ') && !refs.local.iter().any(|b| b.0 == name) {
+                if !rebase && !name.is_empty() && !name.contains(' ') && !refs.local.iter().any(|b| b.0 == name) {
                     all.push((PickRow { main: tr!("Nouvelle branche « {} »", name), detail: t("créée ici et activée").to_string(), icon: Some((Icon::Plus, theme::SUCCESS)), group: t("Actions"), ..Default::default() }, GitPick::NewBranch(name.clone())));
                 }
                 let sync = |n: usize, word: &str| if n > 0 { format!("{n} {word}") } else { String::new() };
@@ -8794,32 +8860,49 @@ impl App {
                     (t("Pousser (push)"), sync(refs.ahead, t("à envoyer")), Icon::Push, GitPick::Push),
                     (t("Récupérer les dépôts distants (fetch)"), String::new(), Icon::IjRefresh, GitPick::Fetch),
                     (t("Mettre de côté les modifications (stash)"), String::new(), Icon::Stash, GitPick::Stash),
+                    (t("Mettre de côté des fichiers ou des blocs (shelve)…"), String::new(), Icon::Stash, GitPick::Shelve),
+                    (t("Mises de côté (shelf, stash)…"), String::new(), Icon::Stash, GitPick::ShelfList),
+                    (t("Rebaser la branche courante sur…"), String::new(), Icon::GitBranch, GitPick::RebaseMenu),
                 ] {
-                    if keep(label) {
+                    if !rebase && keep(label) {
                         all.push((PickRow { main: label.to_string(), detail, icon: Some((icon, theme::ACCENT_TEXT)), group: t("Actions"), ..Default::default() }, pick));
                     }
                 }
+                let pick = |b: &String| if rebase { GitPick::RebaseOnto(b.clone()) } else { GitPick::Checkout(b.clone()) };
                 for (b, up, track, when) in &refs.local {
-                    if keep(b) {
+                    if keep(b) && !(rebase && *b == refs.current) {
                         let cur = *b == refs.current;
                         let detail = [up.as_str(), track.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ");
-                        all.push((PickRow { main: b.clone(), detail, icon: Some((if cur { Icon::Check } else { Icon::GitBranch }, if cur { theme::SUCCESS } else { theme::MUTED })), group: t("Branches locales"), right: when.clone(), ..Default::default() }, GitPick::Checkout(b.clone())));
+                        all.push((PickRow { main: b.clone(), detail, icon: Some((if cur { Icon::Check } else { Icon::GitBranch }, if cur { theme::SUCCESS } else { theme::MUTED })), group: t("Branches locales"), right: when.clone(), ..Default::default() }, pick(b)));
                     }
                 }
                 for (b, when) in &refs.remote {
                     if keep(b) {
-                        all.push((PickRow { main: b.clone(), icon: Some((Icon::GitBranch, theme::FAINT)), group: t("Branches distantes"), right: when.clone(), ..Default::default() }, GitPick::Checkout(b.clone())));
+                        all.push((PickRow { main: b.clone(), icon: Some((Icon::GitBranch, theme::FAINT)), group: t("Branches distantes"), right: when.clone(), ..Default::default() }, pick(b)));
                     }
                 }
                 for (id, msg, when) in &refs.stashes {
-                    if keep(msg) || keep(id) {
+                    if !rebase && (keep(msg) || keep(id)) {
                         all.push((PickRow { main: msg.clone(), detail: id.clone(), icon: Some((Icon::Stash, theme::WARNING)), group: t("Mises de côté"), right: when.clone(), ..Default::default() }, GitPick::Unstash(id.clone())));
                     }
                 }
                 let rows: Vec<PickRow> = all.iter().map(|(r, _)| PickRow { main: r.main.clone(), detail: r.detail.clone(), icon: r.icon, group: r.group, right: r.right.clone(), ..Default::default() }).collect();
-                let title = if refs.current.is_empty() { t("Git").to_string() } else { tr!("Git — branche {}", refs.current) };
-                let hint = if refs_ready { t("Branche, action ou nom d'une nouvelle branche…") } else { t("Lecture des branches…") };
-                if let Some((i, shift)) = Self::picker(ctx, &title, hint, query, &rows, selected, t("Entrée : passer sur la branche ou lancer  ·  sur une mise de côté, Maj-Entrée : l'appliquer sans la retirer"), 640.0) {
+                let title = if rebase {
+                    tr!("Rebaser {} sur…", refs.current)
+                } else if refs.current.is_empty() {
+                    t("Git").to_string()
+                } else {
+                    tr!("Git — branche {}", refs.current)
+                };
+                let hint = if !refs_ready {
+                    t("Lecture des branches…")
+                } else if rebase {
+                    t("Branche sur laquelle rejouer vos commits…")
+                } else {
+                    t("Branche, action ou nom d'une nouvelle branche…")
+                };
+                let footer = if rebase { t("Entrée : composer le rebase interactif sur cette branche") } else { t("Entrée : passer sur la branche ou lancer  ·  sur une mise de côté, Maj-Entrée : l'appliquer sans la retirer") };
+                if let Some((i, shift)) = Self::picker(ctx, &title, hint, query, &rows, selected, footer, 640.0) {
                     action = Some(Action::Git(all[i].1.clone(), shift));
                 }
             }
@@ -9238,6 +9321,22 @@ impl App {
                     GitPick::NewBranch(b) => crate::git::checkout(ctx, &top, b, true),
                     GitPick::Checkout(b) => crate::git::checkout(ctx, &top, b, false),
                     GitPick::Unstash(id) => crate::git::stash_apply(ctx, &top, id, !shift),
+                    GitPick::RebaseMenu => {
+                        self.overlay = Overlay::Git { query: String::new(), selected: 0, refs: crate::git::refs(ctx, &top), rebase: true };
+                        return;
+                    }
+                    GitPick::RebaseOnto(b) => {
+                        self.overlay = Overlay::Rebase(Box::new(crate::rebaseview::RebaseDialog::new(ctx, &top, crate::gitops::Base::Onto(b))));
+                        return;
+                    }
+                    GitPick::Shelve => {
+                        self.open_shelve(ctx, None);
+                        return;
+                    }
+                    GitPick::ShelfList => {
+                        self.open_shelf_list(ctx);
+                        return;
+                    }
                 };
                 self.start_git(job);
             }
@@ -9410,6 +9509,11 @@ enum GitPick {
     NewBranch(String),
     Checkout(String),
     Unstash(String),
+    /// Choisir ensuite la branche sur laquelle rebaser.
+    RebaseMenu,
+    RebaseOnto(String),
+    Shelve,
+    ShelfList,
 }
 
 /// La fenêtre du bloc git `i` d'un onglet : lignes de HEAD et lignes actuelles.
@@ -10461,6 +10565,14 @@ impl eframe::App for App {
             if let Some(term) = self.terminals.last_mut() {
                 term.rename(&name);
             }
+        }
+        // Journal git : rebase, cherry-pick, revert demandés par le menu d'un commit.
+        let log_git = match self.tabs.get_mut(self.active) {
+            Some(Tab::Log(l)) => l.git_request.take().map(|r| (l.top.clone(), r)),
+            _ => None,
+        };
+        if let Some((top, r)) = log_git {
+            self.log_git_request(&ctx, &top, r);
         }
         // Journal git : comparer un fichier entre un commit et son parent (lecture seule).
         let log_diff = match self.tabs.get_mut(self.active) {

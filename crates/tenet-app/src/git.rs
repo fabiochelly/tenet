@@ -19,6 +19,11 @@ pub enum JobKind {
     Stash,
     Rollback,
     Resolve,
+    /// Rebase, cherry-pick, revert, et leur suite (continuer, passer, abandonner) : peut
+    /// s'arrêter sur des conflits.
+    Sequence,
+    /// Mise de côté (shelf) : création, réapplication.
+    Shelve,
     /// Installation des serveurs de langage (npm), pas une opération git.
     Install,
     /// Commande docker compose.
@@ -33,15 +38,20 @@ pub struct Job {
     pub slot: JobSlot,
 }
 
-fn git(top: &Path) -> Command {
+pub(crate) fn git(top: &Path) -> Command {
     let mut c = crate::platform::command("git");
     c.arg("-C").arg(top).env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env("GIT_SEQUENCE_EDITOR", "true").env("LC_ALL", "C");
     c
 }
 
 /// Lance `git args` ; Ok(sortie) ou Err(la première ligne d'erreur utile).
-fn run(top: &Path, args: &[&str]) -> Result<String, String> {
-    let out = git(top).args(args).output().map_err(|e| tr!("git introuvable : {}", e))?;
+pub(crate) fn run(top: &Path, args: &[&str]) -> Result<String, String> {
+    run_cmd(git(top).args(args))
+}
+
+/// Comme `run`, pour une commande déjà préparée (variables d'environnement…).
+pub(crate) fn run_cmd(cmd: &mut Command) -> Result<String, String> {
+    let out = cmd.output().map_err(|e| tr!("git introuvable : {}", e))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if out.status.success() {
@@ -69,7 +79,7 @@ pub fn spawn(ctx: &egui::Context, kind: JobKind, label: String, f: impl FnOnce()
 }
 
 /// Pousse la branche courante ; sans branche amont, la crée sur `origin`.
-fn push_now(top: &Path) -> Result<String, String> {
+pub(crate) fn push_now(top: &Path) -> Result<String, String> {
     let has_upstream = run(top, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_ok();
     let args: &[&str] = if has_upstream { &["push"] } else { &["push", "-u", "origin", "HEAD"] };
     let out = git(top).args(args).output().map_err(|e| tr!("git introuvable : {}", e))?;

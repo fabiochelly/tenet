@@ -207,7 +207,22 @@ pub struct LogTab {
     details: HashMap<String, DetailSlot>,
     /// Demande à l'application : comparer un fichier entre un commit et son parent.
     pub diff_request: Option<(String, String, String)>,
+    /// Demande à l'application : rebase, cherry-pick ou revert (menu du clic droit).
+    pub git_request: Option<LogRequest>,
+    /// Les autres commits choisis (Ctrl-clic, Maj-clic), en plus de `selected` : rangs dans
+    /// `shown`.
+    pub marked: std::collections::BTreeSet<usize>,
     reveal: bool,
+}
+
+/// Ce que le menu d'un commit demande.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LogRequest {
+    /// Rebase interactif depuis ce commit (compris).
+    Rebase(String),
+    /// Ces commits, du plus ancien au plus récent.
+    CherryPick(Vec<String>),
+    Revert(String),
 }
 
 impl LogTab {
@@ -231,6 +246,8 @@ impl LogTab {
             scroll: 0.0,
             details: HashMap::new(),
             diff_request: None,
+            git_request: None,
+            marked: Default::default(),
             reveal: false,
         }
     }
@@ -252,6 +269,41 @@ impl LogTab {
             })
             .collect();
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
+        self.marked.clear();
+    }
+
+    /// Les commits choisis (`selected` et les autres marqués), du plus ancien au plus récent.
+    pub fn chosen(&self) -> Vec<String> {
+        let mut rows: Vec<usize> = self.marked.iter().copied().chain(std::iter::once(self.selected)).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.iter().rev().filter_map(|&k| self.shown.get(k).map(|&ci| self.commits[ci].hash.clone())).collect()
+    }
+
+    /// Le menu du clic droit sur un commit.
+    fn commit_menu(&mut self, ui: &mut Ui) {
+        let chosen = self.chosen();
+        let Some(&ci) = self.shown.get(self.selected) else { return };
+        let hash = self.commits[ci].hash.clone();
+        widgets::width(ui, 300.0);
+        if widgets::Item::new(t("Rebase interactif à partir d'ici…")).icon(Some(icons::Icon::GitBranch)).show(ui).clicked() {
+            self.git_request = Some(LogRequest::Rebase(hash.clone()));
+            ui.close();
+        }
+        let pick = if chosen.len() > 1 { tr!("Cherry-pick ({} commits)", chosen.len()) } else { t("Cherry-pick").to_string() };
+        if widgets::Item::new(&pick).icon(Some(icons::Icon::Duplicates)).show(ui).clicked() {
+            self.git_request = Some(LogRequest::CherryPick(chosen.clone()));
+            ui.close();
+        }
+        if widgets::Item::new(t("Annuler ce commit (revert)")).icon(Some(icons::Icon::Revert)).enabled(chosen.len() <= 1).show(ui).clicked() {
+            self.git_request = Some(LogRequest::Revert(hash.clone()));
+            ui.close();
+        }
+        widgets::sep(ui);
+        if widgets::Item::new(t("Copier le hash")).icon(Some(icons::Icon::Copy)).show(ui).clicked() {
+            ui.ctx().copy_text(chosen.join(" "));
+            ui.close();
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -332,6 +384,7 @@ impl LogTab {
 
         // ---- liste
         let resp = ui.interact(list, ui.scope_id().with("log-list"), Sense::click());
+        let mods = ui.input(|i| i.modifiers);
         if resp.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             self.scroll -= dy / row_h;
@@ -348,14 +401,43 @@ impl LogTab {
             self.reveal = false;
         }
         self.scroll = self.scroll.clamp(0.0, max_scroll);
-        if resp.clicked()
+        if (resp.clicked() || resp.secondary_clicked())
             && let Some(p) = resp.interact_pointer_pos()
         {
             let k = self.scroll.floor() as usize + ((p.y - list.top() - 4.0) / row_h).floor().max(0.0) as usize;
             if k < n {
-                self.selected = k;
+                if resp.secondary_clicked() {
+                    // Clic droit hors de la sélection : il la remplace.
+                    if k != self.selected && !self.marked.contains(&k) {
+                        self.marked.clear();
+                        self.selected = k;
+                    }
+                } else if mods.command {
+                    // Ctrl-clic : ajoute ou retire ce commit.
+                    if k == self.selected {
+                        if let Some(&m) = self.marked.iter().next() {
+                            self.marked.remove(&m);
+                            self.selected = m;
+                        }
+                    } else if !self.marked.remove(&k) {
+                        self.marked.insert(self.selected);
+                        self.selected = k;
+                    }
+                } else if mods.shift {
+                    let (a, b) = (self.selected.min(k), self.selected.max(k));
+                    self.marked.extend(a..=b);
+                    self.marked.remove(&k);
+                    self.selected = k;
+                } else {
+                    self.marked.clear();
+                    self.selected = k;
+                }
             }
         }
+        if self.selected != before && !mods.command && !mods.shift && !resp.secondary_clicked() && (up || down || pgup || pgdn || home || end) {
+            self.marked.clear();
+        }
+        resp.context_menu(|ui| self.commit_menu(ui));
         let pt = painter.with_clip_rect(list.shrink(1.0));
         let first = self.scroll.floor() as usize;
         let lane_w = 14.0;
@@ -369,8 +451,8 @@ impl LogTab {
             let y = list.top() + 4.0 + (k - first) as f32 * row_h;
             let r = Rect::from_min_size(pos2(list.min.x + 1.0, y), vec2(list.width() - 2.0, row_h));
             let c = &self.commits[ci];
-            if k == self.selected {
-                pt.rect_filled(r, 0.0, theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.2));
+            if k == self.selected || self.marked.contains(&k) {
+                pt.rect_filled(r, 0.0, theme::mix(theme::EDITOR_BG, theme::ACCENT, if k == self.selected { 0.2 } else { 0.13 }));
             } else if resp.hover_pos().is_some_and(|p| r.contains(p)) {
                 pt.rect_filled(r, 0.0, theme::mix(theme::EDITOR_BG, theme::RAISE_2, 0.6));
             }

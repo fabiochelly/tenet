@@ -223,6 +223,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Marco redondeado del método resaltado: «thin» (trazo fino), «dotted», «none».",
     ),
     (
+        "Réappliquer une mise de côté (shelf) en retire les fichiers réappliqués, comme IntelliJ ; false : elle reste entière dans la liste.",
+        "Reapplying a shelf removes the reapplied files from it, as IntelliJ does; false: it stays whole in the list.",
+        "Volver a aplicar un cambio apartado (shelf) quita de él los archivos aplicados, como IntelliJ; false: se queda entero en la lista.",
+    ),
+    (
         "Ctrl-Maj-N et Ctrl-Maj-F cherchent aussi dans les fichiers ignorés par git.",
         "Ctrl-Shift-N and Ctrl-Shift-F also search files ignored by git.",
         "Ctrl-Mayús-N y Ctrl-Mayús-F buscan también en los archivos ignorados por git.",
