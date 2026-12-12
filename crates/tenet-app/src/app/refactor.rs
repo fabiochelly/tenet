@@ -1,4 +1,5 @@
-//! Refactorisations (Ctrl-Alt-V, Ctrl-Alt-C, Ctrl-Alt-M, Ctrl-Alt-Maj-N, Ctrl-F6, F6) : les
+//! Refactorisations (Ctrl-Alt-V, Ctrl-Alt-C, Ctrl-Alt-M, Ctrl-Alt-Maj-N, Ctrl-F6, F6 ; les autres
+//! dans `refactor_more`) : les
 //! fenêtres (nom, choix de l'expression, signature, déplacement) et l'application des
 //! remplacements, annulables par fichier. La logique est dans `tenet_core::refactor`.
 
@@ -72,6 +73,9 @@ pub(super) enum Dialog {
     Move(Box<MoveDialog>),
     /// Après un déplacement : les require/include du fichier d'origine, à vérifier.
     Includes { file: String, job: Job<Hit> },
+    /// Suppression sûre, intégrer une méthode, monter / descendre des membres, extraire une
+    /// interface (`refactor_more`).
+    More(super::refactor_more::Dialog),
 }
 
 pub(super) enum Done {
@@ -81,6 +85,7 @@ pub(super) enum Done {
     Apply(String, Vec<FileEdits>),
     Move(Box<MoveDialog>),
     Open(PathBuf, usize),
+    More(super::refactor_more::Done),
 }
 
 /// Les refactorisations d'Alt-Entrée : des actions sans remplacement, qui lancent la commande.
@@ -100,11 +105,11 @@ pub(super) fn command_of(it: &Intention) -> Option<Cmd> {
     if !it.edits.is_empty() {
         return None;
     }
-    [Cmd::ExtractVariable, Cmd::ExtractConstant, Cmd::ExtractMethod, Cmd::InlineVariable, Cmd::ChangeSignature, Cmd::MoveClass, Cmd::ImportClass].into_iter().find(|c| commands::entry(*c).fr == it.title)
+    [Cmd::ExtractVariable, Cmd::ExtractConstant, Cmd::ExtractMethod, Cmd::InlineVariable, Cmd::InlineMethod, Cmd::ChangeSignature, Cmd::MoveClass, Cmd::SafeDelete, Cmd::PullMembersUp, Cmd::PushMembersDown, Cmd::ExtractInterface, Cmd::ImportClass].into_iter().find(|c| commands::entry(*c).fr == it.title)
 }
 
 /// Écrit un fichier en passant par un fichier temporaire (droits gardés).
-fn write_file(path: &Path, text: &str) -> bool {
+pub(super) fn write_file(path: &Path, text: &str) -> bool {
     let tmp = path.with_extension("tenet-tmp");
     let perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
     let ok = std::fs::write(&tmp, text).is_ok() && perms.is_none_or(|p| std::fs::set_permissions(&tmp, p).is_ok()) && std::fs::rename(&tmp, path).is_ok();
@@ -239,8 +244,14 @@ impl App {
                         self.message = Some((tr!("Variable intégrée ({} usage(s))", n), false));
                     }
                 }
+                // Comme « Inline » d'IntelliJ : hors d'une variable, la méthode sous le curseur.
+                Err("Placez le curseur sur une variable") if rf::inline::inline_offered(lang, root, b, sel.start) => self.start_inline_method(ctx, lang, &tree, &src, sel.start),
                 Err(e) => fail(self, e),
             },
+            Cmd::InlineMethod => self.start_inline_method(ctx, lang, &tree, &src, sel.start),
+            Cmd::SafeDelete => self.start_safe_delete(ctx, lang, &tree, &src, sel.start),
+            Cmd::PullMembersUp | Cmd::PushMembersDown => self.start_members(ctx, cmd == Cmd::PullMembersUp, lang, &tree, &src, sel.start),
+            Cmd::ExtractInterface => self.start_extract_interface(ctx, lang, &tree, &src, sel.start),
             Cmd::ChangeSignature => self.start_change_signature(ctx, lang, &tree, &src, sel.start),
             Cmd::MoveClass => {
                 let Some(path) = self.editor().and_then(|t| t.doc.path.clone()) else {
@@ -343,6 +354,7 @@ impl App {
             Done::Signature(d) => self.run_change_signature(ctx, *d),
             Done::Apply(name, files) => self.apply_file_edits(&name, files),
             Done::Move(m) => self.move_class(ctx, *m),
+            Done::More(d) => self.more_done(ctx, d),
         }
     }
 
@@ -525,7 +537,7 @@ fn merge_edits(src: &[u8], decl: rf::Edits, calls: rf::Edits) -> rf::Edits {
 
 // ------------------------------------------------------------------ fenêtres
 
-fn centered(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> egui::Response {
+pub(super) fn centered(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> egui::Response {
     let screen = ctx.content_rect();
     let width = width.min(screen.width() - 40.0);
     egui::Area::new(egui::Id::unique(id))
@@ -587,7 +599,7 @@ fn refusal_bubble(ctx: &egui::Context, text: &str, at: egui::Pos2) {
 }
 
 /// Un champ sur une ligne ; au premier affichage, focus et texte sélectionné (sans le `$`).
-fn name_field(ui: &mut Ui, id: &str, value: &mut String, fresh: &mut bool, hint: &str) -> egui::Response {
+pub(super) fn name_field(ui: &mut Ui, id: &str, value: &mut String, fresh: &mut bool, hint: &str) -> egui::Response {
     let id = egui::Id::unique(id);
     let out = egui::TextEdit::singleline(value).id(id).hint_text(hint).desired_width(f32::INFINITY).font(FontId::monospace(15.0)).show(ui);
     if std::mem::take(fresh) {
@@ -684,6 +696,7 @@ pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog, at: Op
             }
             None
         }
+        Dialog::More(d) => super::refactor_more::show(ctx, root, d, at).map(Done::More),
         Dialog::Includes { file, job } => {
             let (items, done) = {
                 let s = job.shared.lock().unwrap();

@@ -108,6 +108,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Inspecciones desactivadas en todas partes, por código («possibly-null-array-access»…). Para un archivo, una función o una línea: un comentario `@noinspection code` (Alt-Intro).",
     ),
     (
+        "Aperçu des changements, fichier par fichier, avant d'appliquer une suppression sûre, une intégration de méthode, un déplacement de membres ou une extraction d'interface.",
+        "Preview of the changes, file by file, before applying a safe delete, an inline method, a member move or an interface extraction.",
+        "Vista previa de los cambios, archivo por archivo, antes de aplicar una eliminación segura, una integración de método, un movimiento de miembros o una extracción de interfaz.",
+    ),
+    (
         "Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).",
         "Number of usages at the end of the line of classes, functions and methods (click: the usages).",
         "Número de usos al final de la línea de clases, funciones y métodos (clic: los usos).",
