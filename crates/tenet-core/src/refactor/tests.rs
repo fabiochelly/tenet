@@ -256,6 +256,38 @@ fn extract_method_js_python() {
     assert_eq!(em(PY, src, "show").unwrap(), "class K:\n    def m(self, a):\n        self.show(a)\n\n    def show(self, a):\n        print(self.z, a)\n");
 }
 
+#[test]
+fn extract_method_ending_with_return() {
+    // Le return final : `return $this->…;`, avec le type de retour d'origine.
+    let src = "<?php\nclass Clients {\n    public function search($q): array\n    {\n        $x = 1;\n«        $fallback = $q ?: 'tous';\n        return search::where($fallback, $x);\n»    }\n}\n";
+    assert_eq!(
+        em(P, src, "where").unwrap(),
+        "<?php\nclass Clients {\n    public function search($q): array\n    {\n        $x = 1;\n        return $this->where($q, $x);\n    }\n\n    private function where($q, $x): array\n    {\n        $fallback = $q ?: 'tous';\n        return search::where($fallback, $x);\n    }\n}\n"
+    );
+    // Méthode statique : self:: ; un if/else dont chaque branche rend.
+    let src = "<?php\nclass K {\n    static function f($a): int {\n        «if ($a > 1) {\n            return $a;\n        } else {\n            return 0;\n        }»\n    }\n}\n";
+    assert_eq!(
+        em(P, src, "g").unwrap(),
+        "<?php\nclass K {\n    static function f($a): int {\n        return self::g($a);\n    }\n\n    private static function g($a): int {\n        if ($a > 1) {\n            return $a;\n        } else {\n            return 0;\n        }\n    }\n}\n"
+    );
+    // return vide : l'appel, puis return.
+    assert_eq!(em(P, "<?php\nfunction f($a): void {\n    «echo $a;\n    return;»\n}\n", "g").unwrap(), "<?php\nfunction f($a): void {\n    g($a);\n    return;\n}\n\nfunction g($a): void {\n    echo $a;\n    return;\n}\n");
+    // Refus : return au milieu (if sans else), break, continue.
+    assert!(em(P, "<?php\nfunction f($a) {\n    «if ($a) return 1;\n    $x = 2;»\n    return $x;\n}\n", "g").is_err());
+    assert!(em(P, "<?php\nfunction f($l) {\n    foreach ($l as $a) {\n        «echo $a;\n        break;»\n    }\n}\n", "g").is_err());
+    assert!(em(J, "function f(l) {\n  for (const a of l) {\n    «console.log(a);\n    continue;»\n  }\n}\n", "g").is_err());
+    // JavaScript : this.… ; TypeScript : le type de retour.
+    let src = "class K {\n  m(a) {\n    const b = a * 2;\n    «const c = b + 1;\n    return c;»\n  }\n}\n";
+    assert_eq!(em(J, src, "g").unwrap(), "class K {\n  m(a) {\n    const b = a * 2;\n    return this.g(b);\n  }\n\n  g(b) {\n    const c = b + 1;\n    return c;\n  }\n}\n");
+    let src = "function f(a: number): number {\n  «const b = a + 1;\n  return b;»\n}\n";
+    assert_eq!(em(Language::TypeScript, src, "g").unwrap(), "function f(a: number): number {\n  return g(a);\n}\n\nfunction g(a): number {\n  const b = a + 1;\n  return b;\n}\n");
+    // Python : return g(…), avec -> type.
+    let src = "def f(a) -> int:\n    b = a + 1\n    «c = b * 2\n    return c»\n";
+    assert_eq!(em(PY, src, "g").unwrap(), "def f(a) -> int:\n    b = a + 1\n    return g(b)\n\n\ndef g(b) -> int:\n    c = b * 2\n    return c\n");
+    let src = "class K:\n    def m(self, a):\n        «if a:\n            return 1\n        else:\n            return a»\n";
+    assert_eq!(em(PY, src, "g").unwrap(), "class K:\n    def m(self, a):\n        return self.g(a)\n\n    def g(self, a):\n        if a:\n            return 1\n        else:\n            return a\n");
+}
+
 /// La sélection ajustée avant d'extraire une méthode, en texte (`None` : refus).
 fn adj(lang: Language, src: &str) -> Option<String> {
     let (src, sel) = marked(src);
