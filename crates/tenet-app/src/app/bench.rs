@@ -27,6 +27,7 @@ pub(super) mod navigation;
 pub(super) mod views;
 pub(super) mod hex;
 pub(super) mod extreme;
+pub(super) mod scroll;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];
@@ -40,6 +41,8 @@ pub(super) struct Report {
     pub panic: Option<String>,
     /// Actions qui ne se sont pas calmées (l'app demande des images sans fin).
     pub unsettled: Vec<String>,
+    /// Mesures propres au scénario (retards du défilement…), ajoutées telles quelles au rapport.
+    pub notes: Vec<String>,
 }
 
 impl Report {
@@ -81,6 +84,9 @@ pub(super) struct Harness {
     /// L'action en cours, pour étiqueter les images.
     action: String,
     pointer: Pos2,
+    /// Cadence imposée (voir `pace`) : la période en secondes, l'horloge simulée et l'instant
+    /// de la dernière image.
+    pace: Option<(f64, f64, Instant)>,
 }
 
 impl Harness {
@@ -93,17 +99,29 @@ impl Harness {
         let state = crate::settings::State::default();
         let early = Early::start(root, open, &state, &settings);
         let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
-        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0) };
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None };
         h.settle(Duration::from_secs(20));
         h
     }
 
     /// Une image, avec ces événements ; renvoie (ms, une autre image est demandée tout de suite).
     pub fn frame(&mut self, events: Vec<Event>) -> (f64, bool) {
+        // Cadence imposée : une image par période d'écran, comme sous la synchronisation
+        // verticale (l'horloge d'egui avance d'une période, le temps réel aussi).
+        let time = match &mut self.pace {
+            Some((period, sim, last)) => {
+                let wait = Duration::from_secs_f64(*period).saturating_sub(last.elapsed());
+                std::thread::sleep(wait);
+                *last = Instant::now();
+                *sim += *period;
+                *sim
+            }
+            None => self.start.elapsed().as_secs_f64(),
+        };
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SCREEN[0], SCREEN[1]))),
-            time: Some(self.start.elapsed().as_secs_f64()),
-            predicted_dt: 1.0 / 60.0,
+            time: Some(time),
+            predicted_dt: self.pace.map_or(1.0 / 60.0, |p| p.0 as f32),
             focused: true,
             events,
             ..Default::default()
@@ -140,6 +158,13 @@ impl Harness {
             std::thread::sleep(Duration::from_millis(8));
         }
         self.report.unsettled.push(self.action.clone());
+    }
+
+    /// Images suivantes à `hz` images par seconde (None : au plus vite, horloge réelle).
+    pub fn pace(&mut self, hz: Option<f64>) {
+        let now = self.start.elapsed().as_secs_f64();
+        let sim = self.pace.map_or(now, |p| p.1).max(now);
+        self.pace = hz.map(|hz| (1.0 / hz, sim, Instant::now()));
     }
 
     /// Nomme les images suivantes.
@@ -225,6 +250,7 @@ pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(
         Ok(r) => {
             report.frames = r.frames;
             report.unsettled = r.unsettled;
+            report.notes = r.notes;
         }
         Err(e) => report.panic = Some(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "panique".into())),
     }
@@ -376,6 +402,7 @@ fn scenarios() -> Vec<Scenario> {
     v.extend(views::scenarios());
     v.extend(hex::scenarios());
     v.extend(extreme::scenarios());
+    v.extend(scroll::scenarios());
     v
 }
 
@@ -464,6 +491,9 @@ fn bench_app() {
         if let Some(p) = &r.panic {
             out.push_str(&format!("   PANIQUE : {p}\n"));
             failures.push(format!("{} : panique", r.name));
+        }
+        for n in &r.notes {
+            out.push_str(&format!("   {n}\n"));
         }
         for u in &r.unsettled {
             out.push_str(&format!("   jamais calme : {u}\n"));

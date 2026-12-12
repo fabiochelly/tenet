@@ -430,6 +430,10 @@ pub struct EditorView {
     /// Défilement affiché, et sa cible (l'animation rapproche l'un de l'autre).
     pub scroll: Vec2,
     target: Vec2,
+    /// Le défilement avec lequel les lignes de la dernière image ont été dessinées, et la bande
+    /// de la barre verticale : le banc y mesure le retard entre un geste et l'image.
+    pub(crate) painted: Vec2,
+    pub(crate) vbar: Rect,
     max_width: f32,
     highlights: (u64, HashMap<usize, Vec<(usize, usize, Highlight)>>),
     /// Coloration des parties affichées des lignes très longues : (ligne, colonnes).
@@ -592,6 +596,8 @@ impl Default for EditorView {
             pad_velocity: Vec2::ZERO,
             pad_last: None,
             pad_coast: Vec2::ZERO,
+            painted: Vec2::ZERO,
+            vbar: Rect::NOTHING,
             inlays: (u64::MAX, 0, 0, HashMap::new()),
             marks: (u64::MAX, Default::default()),
             marks_job: None,
@@ -1455,6 +1461,11 @@ impl EditorView {
         (line, vcol + extra)
     }
 
+    /// La cible du défilement (le banc attend que l'animation l'atteigne).
+    pub(crate) fn scroll_target(&self) -> Vec2 {
+        self.target
+    }
+
     fn scroll_to(&mut self, y: f32, animate: bool) {
         self.target.y = y;
         if !animate {
@@ -2045,6 +2056,7 @@ impl EditorView {
         self.scroll.x = self.scroll.x.clamp(0.0, max_x);
 
         crate::prof::mark(&mut sp, "défilement");
+        self.painted = self.scroll;
         // ---- lignes visibles
         let painter = ui.painter_at(full);
         painter.rect_filled(full, CornerRadius::ZERO, theme::EDITOR_BG);
@@ -3089,6 +3101,7 @@ impl EditorView {
     #[allow(clippy::too_many_arguments)]
     fn vertical_scrollbar(&mut self, ui: &Ui, doc: &Document, full: Rect, rect: Rect, m: &Metrics, opts: &ViewOptions, max_y: f32, content_h: f32) {
         let track_r = Rect::from_min_max(pos2(full.right() - SCROLLBAR_W, full.top()), pos2(full.right(), rect.bottom()));
+        self.vbar = track_r;
         let painter = ui.painter_at(track_r);
         let style = scrollbar_style(opts.scrollbar_style);
         let radius = opts.scrollbar_radius;
