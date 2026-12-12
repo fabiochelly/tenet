@@ -64,9 +64,9 @@ pub struct Settings {
     /// (erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la
     /// gouttière et de la barre de défilement), « all » (tout, avec pastille et marque).
     pub diagnostics_level: String,
-    /// Gravité choisie par code (« possibly-null-array-access »: « weak »…) : « error »,
-    /// « warning », « weak », « info » ou « off ». Remplace celle de l'analyseur et celle de
-    /// tenet. Par projet : le même objet dans `.tenet/inspections.json` à la racine du projet.
+    /// Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou
+    /// « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en
+    /// cochant. Par projet : le même objet dans `.tenet/inspections.json`.
     pub inspection_levels: BTreeMap<String, String>,
     /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
     pub usage_counts: bool,
@@ -310,6 +310,8 @@ pub struct State {
     pub diff_framed: bool,
     /// Icône choisie par projet : chemin de l'image, ou "" pour le dossier. Absent : détectée.
     pub project_icons: std::collections::BTreeMap<PathBuf, String>,
+    /// Le formulaire à droite de settings.json est replié.
+    pub settings_form_hidden: bool,
 }
 
 /// Ce qu'on retrouve en rouvrant un projet : onglets (curseur, défilement, replis), onglet
