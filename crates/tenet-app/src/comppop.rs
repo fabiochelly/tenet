@@ -371,6 +371,11 @@ pub fn documentation(it: &CompItem, lang: Language, index: Option<&ProjectIndex>
 
 /// La couleur d'une proposition : sa catégorie de syntaxe, sinon celle de sa sorte.
 fn colors(it: &CompItem) -> (Color32, Color32) {
+    // Ce qui est intégré au langage prend la couleur de son logo (pas celle, plus criarde, des
+    // fonctions natives dans le code) ; le nom, éclairci pour le fond sombre.
+    if let Some((logo, light)) = lang_colors(it) {
+        return (logo, light);
+    }
     let (_, hl) = it.kind.badge(&it.label);
     let kind = hl.map_or(theme::MUTED, |h| theme::syntax(h).0);
     let label = match it.highlight.or(hl) {
@@ -378,6 +383,19 @@ fn colors(it: &CompItem) -> (Color32, Color32) {
         None => theme::code_text(),
     };
     (kind, label)
+}
+
+/// Couleur du logo du langage et sa version éclaircie, pour une proposition intégrée.
+fn lang_colors(it: &CompItem) -> Option<(Color32, Color32)> {
+    if it.scope != Scope::Builtin {
+        return None;
+    }
+    match it.origin.as_str() {
+        "PHP" => Some((theme::rgb(0x777bb4), theme::rgb(0x9a9dd0))),
+        "JavaScript" => Some((theme::rgb(0xc9b54a), theme::rgb(0xe0cf6a))),
+        "Python" => Some((theme::rgb(0x3776ab), theme::rgb(0x6c9fd0))),
+        _ => None,
+    }
 }
 
 /// Les caractères de `label` que le texte tapé désigne : son début, ou les initiales des mots
@@ -434,11 +452,15 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 /// Dessine la liste sous la ligne du curseur (`line` : haut et bas), le nom aligné sur le mot
-/// tapé (`word_x`), au-dessus quand la place manque dessous ; la documentation à côté.
-pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x: f32, line: (f32, f32), bounds: Rect) -> Rect {
+/// tapé (`word_x`), au-dessus quand une liste pleine n'aurait pas la place dessous ; la
+/// documentation à côté. `min_w` et `side` (au-dessus ?) : ceux des images précédentes de la
+/// même liste, pour qu'elle ne rétrécisse ni ne saute d'un côté à l'autre pendant la frappe.
+/// Renvoie le cadre et le côté retenu.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x: f32, line: (f32, f32), bounds: Rect, min_w: f32, side: Option<bool>) -> (Rect, bool) {
     let n = s.items.len();
     if n == 0 {
-        return Rect::NOTHING;
+        return (Rect::NOTHING, side.unwrap_or(false));
     }
     let p = ctx.layer_painter(layer);
     let row_h = (m.line_h + 4.0).max(24.0).round();
@@ -457,7 +479,7 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
     let lead = 8.0 + badge + 8.0;
     let scroll = n > SHOWN;
     let want = PAD * 2.0 + lead + label_w + if detail_w > 0.0 { 24.0 + detail_w } else { 0.0 } + if origin_w > 0.0 { 16.0 + origin_w } else { 0.0 } + 12.0 + if scroll { 6.0 } else { 0.0 };
-    let w = want.max(300.0).min((bounds.width() * 0.7).max(300.0));
+    let w = want.max(300.0).max(min_w).min((bounds.width() * 0.7).max(300.0));
     let foot_h = 24.0;
     let rows_h = visible.len() as f32 * row_h;
     let h = PAD * 2.0 + rows_h + foot_h;
@@ -465,7 +487,10 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
     let mut x = word_x - PAD - lead;
     x = x.min(bounds.right() - w - 6.0).max(bounds.left() + 4.0);
     let below = line.1 + 3.0;
-    let y = if below + h > bounds.bottom() && line.0 - 3.0 - h >= bounds.top() { line.0 - 3.0 - h } else { below };
+    // Le côté se décide pour une liste pleine, une fois : elle grandit et rapetisse sans changer de côté.
+    let full_h = PAD * 2.0 + SHOWN as f32 * row_h + foot_h;
+    let above = side.unwrap_or(below + full_h > bounds.bottom() && line.0 - 3.0 - full_h >= bounds.top());
+    let y = if above { (line.0 - 3.0 - h).max(bounds.top()) } else { below };
     let r = Rect::from_min_size(pos2(x, y), vec2(w, h));
 
     p.add(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(160) }.as_shape(r, RADIUS));
@@ -581,7 +606,7 @@ pub fn draw(ctx: &egui::Context, layer: LayerId, s: &Shown, m: &Metrics, word_x:
     if let Some(d) = s.doc {
         doc_panel(ctx, layer, d, s, m, r, bounds);
     }
-    r
+    (r, above)
 }
 
 /// La largeur de l'origine d'une proposition (icône comprise).
@@ -604,7 +629,7 @@ fn paint_badge(p: &egui::Painter, it: &CompItem, br: Rect, kc: Color32, sel: boo
     }
     let (letter, _) = it.kind.badge(&it.label);
     let builtin = it.scope == Scope::Builtin;
-    let (fill, ink) = if builtin { (theme::mix(theme::SOLID, kc, 0.88), theme::SOLID) } else { (theme::mix(theme::SOLID, kc, if sel { 0.30 } else { 0.17 }), kc) };
+    let (fill, ink) = if builtin { (kc, Color32::from_rgb(0xf4, 0xf4, 0xfa)) } else { (theme::mix(theme::SOLID, kc, if sel { 0.30 } else { 0.17 }), kc) };
     p.rect(br, 5.0, fill, Stroke::new(1.0, widgets::alpha(kc, if builtin { 0.0 } else { 0.30 })), StrokeKind::Inside);
     let size = if letter.chars().count() > 1 { br.height() * 0.5 } else { br.height() * 0.62 };
     p.text(br.center() + vec2(0.0, 0.5), Align2::CENTER_CENTER, letter, widgets::semibold(size), ink);
@@ -626,10 +651,11 @@ fn paint_origin(p: &egui::Painter, it: &CompItem, right: f32, cy: f32, font: &Fo
     };
     match it.scope {
         Scope::Builtin if !it.origin.is_empty() => {
-            let g = p.layout_no_wrap(it.origin.clone(), widgets::semibold(10.5), kc);
+            let ink = lang_colors(it).map_or(kc, |c| c.1);
+            let g = p.layout_no_wrap(it.origin.clone(), widgets::semibold(10.5), ink);
             let pr = Rect::from_min_size(pos2(right - g.size().x - 12.0, cy - 8.0), vec2(g.size().x + 12.0, 16.0));
-            p.rect_filled(pr, 4.0, widgets::alpha(kc, 0.14));
-            p.galley(pos2(pr.left() + 6.0, cy - g.size().y / 2.0), g, kc);
+            p.rect_filled(pr, 4.0, widgets::alpha(kc, 0.22));
+            p.galley(pos2(pr.left() + 6.0, cy - g.size().y / 2.0), g, ink);
             pr.width()
         }
         Scope::Here => {
@@ -668,7 +694,7 @@ fn doc_panel(ctx: &egui::Context, layer: LayerId, d: &Doc, s: &Shown, m: &Metric
     let body = FontId::proportional(12.5);
     let mut parts: Vec<(std::sync::Arc<egui::Galley>, f32)> = Vec::new();
     // En-tête : la sorte, dans une pastille de sa couleur.
-    let chip = p.layout_no_wrap(it.kind.name().to_uppercase(), widgets::semibold(10.0), kc);
+    let chip = p.layout_no_wrap(it.kind.name().to_uppercase(), widgets::semibold(10.0), lang_colors(it).map_or(kc, |c| c.1));
     let sig_job = match &d.sig {
         Some(sig) => crate::docpop::signature_job(s.lang, sig, None, &mono, inner),
         None => {
@@ -740,6 +766,14 @@ mod tests {
         assert_eq!(family_at(&doc, 8), Some(Family::Php));
         doc = tenet_core::Document::new("<script>a</script>\n<?php $x", Language::Php);
         assert_eq!(family_at(&doc, doc.rope.len_chars()), Some(Family::Php));
+    }
+
+    #[test]
+    fn php_builtins_take_the_logo_mauve() {
+        let it = CompItem { label: "strlen".into(), kind: Kind::Builtin, scope: Scope::Builtin, origin: "PHP".into(), ..Default::default() };
+        assert_eq!(colors(&it), (theme::rgb(0x777bb4), theme::rgb(0x9a9dd0)));
+        let local = CompItem { label: "go".into(), kind: Kind::Function, scope: Scope::Here, ..Default::default() };
+        assert_eq!(colors(&local).0, theme::syntax(Highlight::Function).0);
     }
 
     #[test]
