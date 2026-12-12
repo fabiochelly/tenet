@@ -102,6 +102,25 @@ static MIMALLOC_OPTIONS: extern "C" fn() = {
     set
 };
 
+unsafe extern "C" {
+    fn mi_malloc(size: usize) -> *mut std::ffi::c_void;
+    fn mi_calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
+    fn mi_realloc(p: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void;
+    fn mi_free(p: *mut std::ffi::c_void);
+}
+
+/// La bibliothèque C de tree-sitter alloue avec mimalloc comme le reste (sinon avec le malloc du
+/// système : analyses à la frappe, indexation sur plusieurs fils). Appelé au tout début de
+/// `main`, avant le premier analyseur : rien n'a encore été alloué par l'ancien allocateur.
+/// (Les scanners des grammaires gardent leur malloc, pour ce qu'ils allouent et libèrent eux-mêmes.)
+fn tree_sitter_allocator() {
+    // SAFETY: fonctions de mimalloc compatibles avec malloc/calloc/realloc/free ; aucune
+    // allocation de tree-sitter n'existe encore.
+    unsafe {
+        tree_sitter::set_allocator(Some(tree_sitter::Allocator { malloc: mi_malloc, calloc: mi_calloc, realloc: mi_realloc, free: mi_free }));
+    }
+}
+
 /// Garde les tampons d'une image dans le tas (repris du module base de données) : sans cela, glibc mappe et
 /// démappe les gros blocs de sommets à chaque image.
 fn tune_allocator() {
@@ -114,6 +133,7 @@ fn tune_allocator() {
 }
 
 fn main() -> eframe::Result {
+    tree_sitter_allocator();
     tune_allocator();
     prof::startup("main");
     prof::startup_logger();

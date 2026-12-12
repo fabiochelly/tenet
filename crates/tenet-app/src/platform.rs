@@ -370,3 +370,26 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     std::thread::spawn(move || child.wait());
     Ok(())
 }
+
+/// Le fil appelant passe en priorité basse (index, recherche, usages) : il ne prend plus le
+/// processeur au fil de l'interface quand les cœurs sont tous occupés. Linux : `nice` 10 pour ce
+/// seul fil ; macOS : qualité de service « utility » (et les cœurs économes) ; Windows : mode
+/// arrière-plan du fil.
+pub fn background_thread() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: change la priorité du seul fil appelant (identifié par son tid).
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: règle la qualité de service du seul fil appelant.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(windows)]
+    // SAFETY: GetCurrentThread renvoie un pseudo-handle du fil appelant, sans rien à fermer.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}

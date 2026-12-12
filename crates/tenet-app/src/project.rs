@@ -28,13 +28,46 @@ pub struct SymbolRef {
     pub container: Option<String>,
 }
 
+/// Noms du projet pour la complétion, avec leur ordre sans tenir compte de la casse : les noms
+/// qui commencent par un préfixe se trouvent par dichotomie, sans parcourir ni copier la liste.
+#[derive(Default, Debug)]
+pub struct Names {
+    pub list: Vec<String>,
+    /// Rangs dans `list`, triés par nom en minuscules.
+    by_lower: Vec<u32>,
+}
+
+impl Names {
+    pub fn new(list: Vec<String>) -> Self {
+        let mut by_lower: Vec<u32> = (0..list.len() as u32).collect();
+        by_lower.sort_by(|&a, &b| lower_chars(&list[a as usize]).cmp(lower_chars(&list[b as usize])));
+        Self { list, by_lower }
+    }
+
+    /// Les noms qui commencent par `lower` (déjà en minuscules), sans tenir compte de la casse.
+    pub fn with_prefix<'a>(&'a self, lower: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+        let start = self.by_lower.partition_point(|&i| lower_chars(&self.list[i as usize]).lt(lower.chars()));
+        self.by_lower[start..].iter().map(|&i| &self.list[i as usize]).take_while(move |n| starts_with_lower(n, lower))
+    }
+}
+
+fn lower_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().flat_map(char::to_lowercase)
+}
+
+/// `s` commence par `lower` (en minuscules) sans tenir compte de la casse, sans allocation.
+pub fn starts_with_lower(s: &str, lower: &str) -> bool {
+    let mut it = lower_chars(s);
+    lower.chars().all(|c| it.next() == Some(c))
+}
+
 #[derive(Default)]
 pub struct ProjectIndex {
     /// Partagés d'une version de l'index à la suivante : réindexer un fichier n'en copie aucun.
     pub files: HashMap<PathBuf, Arc<FileIndex>>,
     pub symbols: Vec<SymbolRef>,
     /// Noms distincts, triés, pour la complétion.
-    pub names: Arc<Vec<String>>,
+    pub names: Arc<Names>,
     /// Nom de fonction ou de méthode (minuscules) → (fichier, rang de la signature).
     sig_names: HashMap<String, Vec<(PathBuf, u32)>>,
     /// PHP, clé de `phpcheck::key` → (fichier, rang) des fonctions et des classes.
@@ -122,7 +155,7 @@ impl ProjectIndex {
             }
         }
         self.symbols = symbols;
-        self.names = Arc::new(names);
+        self.names = Arc::new(Names::new(names));
         self.sig_names = sig_names;
         self.php_fns = fns;
         self.php_classes = classes;
@@ -263,6 +296,7 @@ impl Indexer {
         std::thread::Builder::new()
             .name("tenet-index".into())
             .spawn(move || {
+                crate::platform::background_thread();
                 let started = Instant::now();
                 let cache_file = cache_file(&root);
                 // Le cache se lit pendant que les fichiers se listent.
@@ -304,6 +338,7 @@ impl Indexer {
                     for worker in 0..workers {
                         let (next, files, results, root) = (&next, &files, &results, &root);
                         s.spawn(move || {
+                            crate::platform::background_thread();
                             // Au lancement, deux fils seulement tant que la première image
                             // n'est pas affichée ; les autres attendent.
                             if worker >= 2 {
@@ -360,6 +395,7 @@ pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
+                crate::platform::background_thread();
                 let mut local = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -635,6 +671,20 @@ fn write_if_changed(path: &Path, content: &[u8]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn names_by_prefix_ignore_case() {
+        let n = Names::new(["getUser", "GetUsers", "get", "Getaway", "setUser", "Éclair", "éclat", "zeta"].map(String::from).to_vec());
+        let mut got: Vec<&str> = n.with_prefix("getu").map(String::as_str).collect();
+        got.sort();
+        assert_eq!(got, ["GetUsers", "getUser"]);
+        assert_eq!(n.with_prefix("get").count(), 4);
+        assert_eq!(n.with_prefix("écl").count(), 2);
+        assert_eq!(n.with_prefix("x").count(), 0);
+        assert_eq!(n.with_prefix("").count(), 8);
+        assert!(super::starts_with_lower("ÉCLAIR", "écl"));
+        assert!(!super::starts_with_lower("ec", "écl"));
+    }
+
     /// Les symboles sont triés par nom, puis chemin (ordre de `Path`, composant par composant),
     /// puis ligne ; les noms, sans doublon.
     #[test]
@@ -653,7 +703,7 @@ mod tests {
         assert!(ix.symbols.windows(2).all(|w| key(&w[0]) <= key(&w[1])), "{:?}", ix.symbols.iter().map(key).collect::<Vec<_>>());
         let mut names: Vec<String> = ix.symbols.iter().map(|s| s.name.clone()).collect();
         names.dedup();
-        assert_eq!(*ix.names, names);
+        assert_eq!(ix.names.list, names);
         std::fs::remove_dir_all(&root).ok();
     }
 }

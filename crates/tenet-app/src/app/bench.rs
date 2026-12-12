@@ -341,6 +341,34 @@ fn scenarios() -> Vec<Scenario> {
             },
         },
     ];
+    v.push(Scenario {
+        name: "alt_entree",
+        run: |c| {
+            // TENET_BENCH_ALT_FILE=chemin : un vrai fichier (copié dans le projet du banc).
+            let Some(src) = std::env::var("TENET_BENCH_ALT_FILE").ok().map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
+                return Report { name: "alt_entree (TENET_BENCH_ALT_FILE absent)".into(), ..Default::default() };
+            };
+            let dst = c.root.join(src.file_name().unwrap_or_default());
+            let _ = std::fs::copy(&src, &dst);
+            play("alt_entree", &c.root, None, |h| {
+                h.act("ouvrir");
+                h.open(&dst);
+                h.settle(Duration::from_secs(15));
+                let p = h.editor_point();
+                h.move_to(p);
+                for k in 0..12 {
+                    h.act("descendre");
+                    h.keys(Key::PageDown, Modifiers::NONE, 3);
+                    h.keys(Key::ArrowRight, Modifiers::NONE, 6 + k);
+                    h.settle(Duration::from_secs(2));
+                    h.act("Alt-Entrée");
+                    h.key(Key::Enter, Modifiers::ALT);
+                    h.act("fermer le menu");
+                    h.key(Key::Escape, Modifiers::NONE);
+                }
+            })
+        },
+    });
     v.extend(navigation::scenarios());
     v.extend(views::scenarios());
     v.extend(hex::scenarios());

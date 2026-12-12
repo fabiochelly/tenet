@@ -329,6 +329,9 @@ pub struct FileSession {
     pub soft_wrap: Option<bool>,
 }
 
+/// État à écrire par le fil d'écriture (voir `State::save`).
+static STATE_PENDING: (std::sync::Mutex<Option<State>>, std::sync::Condvar) = (std::sync::Mutex::new(None), std::sync::Condvar::new());
+
 fn state_path() -> Option<PathBuf> {
     let base = crate::platform::state_dir()?;
     Some(base.join("tenet").join("state.json"))
@@ -339,9 +342,44 @@ impl State {
         state_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
+    /// Enregistre l'état sur un fil d'écriture : l'interface n'attend ni la sérialisation ni le
+    /// disque. Seul le dernier état demandé est écrit. Voir `flush` pour la sortie.
+    pub fn save(&self) {
+        static WRITER: std::sync::Once = std::sync::Once::new();
+        *STATE_PENDING.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
+        STATE_PENDING.1.notify_one();
+        WRITER.call_once(|| {
+            let _ = std::thread::Builder::new().name("state-writer".into()).spawn(|| {
+                loop {
+                    {
+                        let mut p = STATE_PENDING.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while p.is_none() {
+                            p = STATE_PENDING.1.wait(p).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                    Self::write_pending();
+                }
+            });
+        });
+    }
+
+    /// Écrit tout de suite l'état en attente (à la sortie de l'application).
+    pub fn flush() {
+        Self::write_pending();
+    }
+
+    /// Prend l'état en attente et l'écrit, sous le verrou d'écriture : un état plus ancien ne peut
+    /// pas être écrit après un plus récent.
+    fn write_pending() {
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _w = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = STATE_PENDING.0.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        state.write();
+    }
+
     /// Écrit l'état d'un coup (fichier temporaire puis renommage : jamais à moitié écrit). La
     /// première écriture d'un lancement garde la version précédente dans state.json.bak.
-    pub fn save(&self) {
+    fn write(&self) {
         static BACKED_UP: std::sync::Once = std::sync::Once::new();
         let Some(p) = state_path() else { return };
         if let Some(dir) = p.parent() {
