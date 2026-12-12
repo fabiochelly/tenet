@@ -877,6 +877,13 @@ pub fn php_local_names_in(root: tree_sitter::Node, src: &str) -> HashSet<String>
     out
 }
 
+/// Les `use` de classes d'un fichier PHP : (nom local, nom complet).
+pub fn php_class_imports(src: &str) -> Vec<(String, String)> {
+    let Some(tree) = parse(Language::Php, src) else { return Vec::new() };
+    let (scope, _) = php_scope(tree.root_node());
+    php_uses(scope, src.as_bytes()).into_iter().flat_map(|u| u.clauses).filter(|c| c.kind.is_empty()).map(|c| (c.local().to_string(), c.fqn.clone())).collect()
+}
+
 /// L'espace de noms d'un fichier PHP.
 pub fn php_file_namespace(src: &str) -> String {
     parse(Language::Php, src).map(|t| php_namespace(t.root_node(), src.as_bytes())).unwrap_or_default()

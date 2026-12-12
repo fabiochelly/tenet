@@ -1,6 +1,7 @@
 //! Refactorisations à la IntelliJ : extraire une variable, une constante, une méthode ;
-//! intégrer une variable ; changer une signature (déclaration et appels) ; déplacer une classe
-//! dans son fichier. PHP d'abord, JavaScript / TypeScript et Python quand c'est la même chose.
+//! intégrer une variable ou une méthode (`inline`) ; changer une signature (déclaration et
+//! appels) ; déplacer une classe dans son fichier ; suppression sûre (`safedelete`) ; monter,
+//! descendre des membres, extraire une interface (`members`). PHP d'abord, JavaScript / TypeScript et Python quand c'est la même chose.
 //! Tout se calcule sur l'arbre Tree-sitter, en octets, et rend des remplacements comme les
 //! actions d'Alt-Entrée ; l'application les convertit et les annule d'un coup (Ctrl-Z).
 
@@ -2129,9 +2130,38 @@ pub fn available(lang: Language, root: Node, src: &[u8], sel: Range<usize>) -> V
     {
         out.push("Déplacer la classe dans son fichier…");
     }
+    if sel.start == sel.end && safedelete::delete_target(lang, root, src, sel.start).is_some() {
+        out.push("Suppression sûre…");
+    }
+    if sel.start == sel.end && !out.contains(&"Intégrer la variable") && inline::inline_offered(lang, root, src, sel.start) {
+        out.push("Intégrer la méthode…");
+    }
+    if sel.start == sel.end && members::on_class_or_member_name(lang, root, src, sel.start) {
+        if let Some(c) = members::class_at(lang, root, src, sel.start)
+            && c.kind == "class"
+        {
+            if c.parent.is_some() {
+                out.push("Monter des membres…");
+            }
+            out.push("Descendre des membres…");
+            if !members::interface_candidates(&c).is_empty() {
+                out.push("Extraire une interface…");
+            }
+        }
+    }
     out.dedup();
     out
 }
 
+pub mod inline;
+pub mod members;
+pub mod safedelete;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_inline;
+#[cfg(test)]
+mod tests_members;
+#[cfg(test)]
+mod tests_safedelete;
