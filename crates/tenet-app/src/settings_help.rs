@@ -72,11 +72,21 @@ fn parse(src: &str) -> Vec<KeyDoc> {
             // Les valeurs « » ne valent liste que pour un texte.
             let values = if default.is_string() { values } else { Vec::new() };
             let ty = ty.trim().trim_end_matches(',');
+            let default = if ty == "f32" || ty == "Option<f32>" { shortest_f32(default) } else { default };
             let numeric = ["f32", "f64", "u8", "u16", "u32", "u64", "usize", "i32", "i64"].iter().any(|n| ty == format!("Option<{n}>"));
             out.push(KeyDoc { key: name.trim().to_string(), doc: last_doc.clone(), default, values, nullable: ty.starts_with("Option<"), numeric });
         }
     }
     out
+}
+
+/// Un f32 passé en f64 par serde s'écrit 1.5499999523162842 : on reprend l'écriture la plus
+/// courte qui redonne le même f32 (1.55), pour l'affichage comme pour l'insertion.
+fn shortest_f32(v: Value) -> Value {
+    match v.as_f64() {
+        Some(f) if v.is_f64() => (f as f32).to_string().parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(v, Value::Number),
+        _ => v,
+    }
 }
 
 /// Les « valeurs » citées dans une description.
@@ -245,6 +255,14 @@ mod tests {
         assert!(get("code_font").unwrap().nullable);
         assert_eq!(get("method_border").unwrap().values, vec!["thin", "dotted", "none"]);
         assert_eq!(keys().len(), serde_json::to_value(Settings::default()).unwrap().as_object().unwrap().len());
+    }
+
+    #[test]
+    fn float_defaults_are_written_short() {
+        assert_eq!(serde_json::to_string(&get("line_height").unwrap().default).unwrap(), "1.55");
+        assert_eq!(serde_json::to_string(&get("trackpad_speed").unwrap().default).unwrap(), "2.5");
+        assert_eq!(serde_json::to_string(&get("wheel_lines").unwrap().default).unwrap(), "5.0");
+        assert_eq!(get("line_height").unwrap().type_name(), get("wheel_lines").unwrap().type_name());
     }
 
     #[test]
