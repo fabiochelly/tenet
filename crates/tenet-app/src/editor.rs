@@ -318,7 +318,7 @@ pub const SCROLLBAR_RADIUS_MAX: u32 = (SCROLLBAR_W as u32) / 2;
 /// frappe) retombe sur « frame », sans erreur.
 pub fn scrollbar_style(name: &str) -> &'static str {
     let name = name.trim().to_ascii_lowercase();
-    SCROLLBAR_STYLES.iter().copied().find(|s| *s == name).unwrap_or("frame")
+    SCROLLBAR_STYLES.iter().copied().find(|s| *s == name).unwrap_or("line")
 }
 
 /// Le rayon réglé, borné de 0 à la moitié de la largeur de la bande.
@@ -4951,17 +4951,17 @@ mod scrollbar_tests {
     use super::*;
 
     #[test]
-    fn an_old_or_unknown_style_falls_back_to_frame() {
+    fn an_old_or_unknown_style_falls_back_to_line() {
         for old in ["spotlight", "neon", "glass", "minimal", "", "n'importe quoi"] {
-            assert_eq!(scrollbar_style(old), "frame", "{old}");
+            assert_eq!(scrollbar_style(old), "line", "{old}");
         }
         for s in SCROLLBAR_STYLES {
             assert_eq!(scrollbar_style(s), s);
         }
         assert_eq!(scrollbar_style(" Frame-White "), "frame-white");
-        // Un ancien settings.json se lit sans erreur, et son style retombe sur « frame ».
+        // Un ancien settings.json se lit sans erreur, et son style retombe sur « line ».
         let s: crate::settings::Settings = serde_json::from_str(r#"{ "scrollbar_style": "neon" }"#).unwrap();
-        assert_eq!(scrollbar_style(&s.scrollbar_style), "frame");
+        assert_eq!(scrollbar_style(&s.scrollbar_style), "line");
         assert_eq!(s.scrollbar_radius, 0);
     }
 

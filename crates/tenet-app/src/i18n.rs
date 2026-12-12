@@ -2731,9 +2731,9 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Les modifications de l'éditeur ne sont pas enregistrées : l'éditeur hexa montre le fichier du disque", "The editor has unsaved changes: the hex editor shows the file on disk", "El editor tiene cambios sin guardar: el editor hexadecimal muestra el archivo del disco"),
     // Réglages : barre de défilement (descriptions des clés de settings.json)
     (
-        "Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white » (le même cadre, en blanc), « pill » (pilule fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol).",
-        "Scrollbar thumb: “frame” (accent outline, default), “frame-white” (the same outline, in white), “pill” (thin pill that widens on hover), “line” (accent line that turns into a thumb on hover).",
-        "Control de la barra de desplazamiento: «frame» (marco de acento, por defecto), «frame-white» (el mismo marco, en blanco), «pill» (píldora fina que se ensancha al pasar el ratón), «line» (trazo de acento que se convierte en control al pasar el ratón).",
+        "Pouce de la barre de défilement : « frame » (cadre d'accent), « frame-white » (le même cadre, en blanc), « pill » (pilule fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol, par défaut).",
+        "Scrollbar thumb: “frame” (accent outline), “frame-white” (the same outline, in white), “pill” (thin pill that widens on hover), “line” (accent line that turns into a thumb on hover, default).",
+        "Control de la barra de desplazamiento: «frame» (marco de acento), «frame-white» (el mismo marco, en blanco), «pill» (píldora fina que se ensancha al pasar el ratón), «line» (trazo de acento que se convierte en control al pasar el ratón, por defecto).",
     ),
     (
         "Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).",
