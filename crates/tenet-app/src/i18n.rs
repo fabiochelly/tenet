@@ -738,6 +738,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Avertissement", "Warning", "Advertencia"),
     ("Information", "Information", "Información"),
     ("Avertissement faible", "Weak warning", "Advertencia leve"),
+    ("aussi signalé par {}", "also reported by {}", "también señalado por {}"),
     ("paquet de composer.lock absent de vendor/ (composer install)", "composer.lock package missing from vendor/ (composer install)", "paquete de composer.lock ausente de vendor/ (composer install)"),
     ("fonction de PHP (extension) : connue de tenet et de Mago", "PHP function (extension): known to tenet and Mago", "función de PHP (extensión): conocida por tenet y Mago"),
     ("Table inconnue « {} » dans {}", "Unknown table “{}” in {}", "Tabla desconocida «{}» en {}"),

@@ -3,6 +3,8 @@
 //! - la gravité est revue par code : les avertissements qui, sur du PHP dynamique (statiques,
 //!   globales, `$_SESSION`, tableaux sans forme), tombent presque toujours à côté deviennent
 //!   « faibles » (un pointillé gris), réglable par code et par projet ;
+//! - un même problème signalé par plusieurs analyseurs (tenet, Mago, PHPStan, intelephense)
+//!   n'est montré qu'une fois ;
 //! - le niveau d'affichage (réglage `diagnostics_level`) cache ce qui ne compte pas.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -259,10 +261,83 @@ impl Rules {
 /// erreurs seulement (les autres niveaux gardent tout, le style fait la différence).
 pub fn shown(mut list: Vec<Diagnostic>, level: Level) -> Vec<Diagnostic> {
     dedupe_db_row(&mut list);
+    dedupe_sources(&mut list);
     if level == Level::Errors {
         list.retain(|d| d.severity == Severity::Error);
     }
     list
+}
+
+/// La famille d'un problème, commune aux analyseurs : un même nom inconnu, un même appel au
+/// mauvais nombre d'arguments… (codes de tenet, Mago, PHPStan, intelephense).
+fn family(d: &Diagnostic) -> Option<&'static str> {
+    let code = code_of(d)?;
+    Some(match code {
+        "unknown-function" | "non-existent-function" | "function.notFound" | "P1010" => "function",
+        "unknown-method" | "non-existent-method" | "method.notFound" | "staticMethod.notFound" | "P1013" => "method",
+        "unknown-class" | "non-existent-class" | "non-existent-class-like" | "class.notFound" | "P1009" => "class",
+        "unknown-constant" | "non-existent-class-constant" | "classConstant.notFound" | "P1011" => "constant",
+        "too-few-args" | "too-few-arguments" | "arguments.count" | "P1005" => "arity",
+        "too-many-args" | "too-many-arguments" | "P1006" => "arity",
+        "static-call-instance" | "non-static-method-call" | "method.staticCall" => "static",
+        "deprecated" | "deprecated-function" | "deprecated-method" | "deprecated-class" | "P1007" => "deprecated",
+        "instantiate-abstract" | "abstract-instantiation" | "interface-instantiation" | "P1001" => "abstract",
+        "unreachable" | "unreachable-code" | "deadCode.unreachable" => "unreachable",
+        _ => return None,
+    })
+}
+
+/// L'analyseur dont on garde le message quand plusieurs disent la même chose : le plus clair.
+fn rank(source: &str) -> u8 {
+    match source {
+        crate::inspect::SOURCE => 0,
+        "Mago" => 1,
+        "PHPStan" => 2,
+        _ => 3,
+    }
+}
+
+/// Un même problème, au même endroit, signalé par plusieurs analyseurs : un seul reste (le
+/// plus grave, puis le plus clair), avec les autres sources en note. Deux constats d'un même
+/// analyseur ne se fondent jamais (deux méthodes inconnues sur une ligne restent deux).
+pub fn dedupe_sources(list: &mut Vec<Diagnostic>) {
+    // Même ligne, même famille, analyseurs différents, colonnes qui se chevauchent (ou une
+    // ligne entière : PHPStan ne donne pas de colonne). Appelé à chaque image : les familles
+    // sont lues une fois, et seuls les constats d'une même ligne sont comparés.
+    let fam: Vec<Option<&'static str>> = list.iter().map(family).collect();
+    let mut groups: HashMap<(usize, &'static str), Vec<usize>> = HashMap::new();
+    for (i, f) in fam.iter().enumerate() {
+        if let Some(f) = f {
+            groups.entry((list[i].line, f)).or_default().push(i);
+        }
+    }
+    let mut drop = vec![false; list.len()];
+    let mut also: HashMap<usize, Vec<&'static str>> = HashMap::new();
+    let whole = |d: &Diagnostic| d.end_col <= d.col && d.end_line == d.line;
+    let overlap = |a: &Diagnostic, b: &Diagnostic| whole(a) || whole(b) || (a.col < b.end_col.max(b.col + 1) && b.col < a.end_col.max(a.col + 1));
+    let better = |a: &Diagnostic, b: &Diagnostic| (std::cmp::Reverse(a.severity), rank(a.source)) < (std::cmp::Reverse(b.severity), rank(b.source));
+    for ids in groups.values().filter(|g| g.len() > 1) {
+        for &i in ids {
+            let best = ids.iter().copied().filter(|&j| j == i || (list[j].source != list[i].source && overlap(&list[i], &list[j]))).fold(i, |b, j| if better(&list[j], &list[b]) { j } else { b });
+            if best != i {
+                drop[i] = true;
+                also.entry(best).or_default().push(list[i].source);
+            }
+        }
+    }
+    if !drop.contains(&true) {
+        return;
+    }
+    for (i, mut srcs) in also {
+        srcs.sort_unstable();
+        srcs.dedup();
+        list[i].message.push_str(&format!("\n→ {}", crate::i18n::tr!("aussi signalé par {}", srcs.join(", "))));
+    }
+    let mut k = 0;
+    list.retain(|_| {
+        k += 1;
+        !drop[k - 1]
+    });
 }
 
 /// `db::row()` lu sans vérification : tenet le dit clairement (`unchecked-db-row`), les constats
@@ -284,6 +359,25 @@ mod tests {
 
     fn d(line: usize, sev: Severity, code: &str, source: &'static str) -> Diagnostic {
         Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: format!("m [{code}]"), source }
+    }
+
+    #[test]
+    fn same_problem_from_several_tools_is_shown_once() {
+        let list = vec![
+            d(3, Severity::Error, "non-existent-method", "Mago"),
+            d(3, Severity::Error, "unknown-method", crate::inspect::SOURCE),
+            d(3, Severity::Error, "P1013", "intelephense"),
+            d(4, Severity::Error, "unknown-method", crate::inspect::SOURCE),
+            d(3, Severity::Warning, "possibly-null-array-access", "Mago"),
+        ];
+        let out = shown(list, Level::Important);
+        assert_eq!(out.len(), 3, "{out:?}");
+        let kept = out.iter().find(|x| x.line == 3 && x.severity == Severity::Error).unwrap();
+        assert_eq!(kept.source, crate::inspect::SOURCE);
+        assert!(kept.message.contains("Mago") && kept.message.contains("intelephense"), "{}", kept.message);
+        // Le plus grave l'emporte sur le plus clair.
+        let out = shown(vec![d(1, Severity::Warning, "unknown-class", crate::inspect::SOURCE), d(1, Severity::Error, "non-existent-class", "Mago")], Level::Important);
+        assert_eq!((out.len(), out[0].source), (1, "Mago"));
     }
 
     #[test]
