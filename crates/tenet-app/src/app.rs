@@ -1869,6 +1869,7 @@ impl App {
         }
         let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
         let linters_changed = s.linters != self.settings.linters;
+        let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
         self.settings = s;
         // keymap.json : libellés et raccourcis écrits dans la nouvelle langue.
         if lang_changed {
@@ -1877,7 +1878,7 @@ impl App {
         if disabled_changed {
             self.refilter_all();
         }
-        if !self.settings.ai_completion {
+        if !self.settings.ai_completion || ai_changed {
             self.stop_ai();
         }
         if linters_changed {
@@ -1910,6 +1911,7 @@ impl App {
                 }
                 let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
                 let linters_changed = s.linters != self.settings.linters;
+                let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
                 self.settings = s;
                 if lang_changed {
                     self.refresh_keymap_file(false);
@@ -1917,7 +1919,7 @@ impl App {
                 if disabled_changed {
                     self.refilter_all();
                 }
-                if !self.settings.ai_completion {
+                if !self.settings.ai_completion || ai_changed {
                     self.stop_ai();
                 }
                 if linters_changed {
@@ -2590,7 +2592,7 @@ impl App {
         }
     }
 
-    fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings) {
+    fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings, rel: String) {
         let (version, head) = (t.doc.version(), t.doc.primary().head);
         // Échap : tout s'arrête tout de suite, demande en cours comme demande prévue.
         if std::mem::take(&mut t.view.ai_stop) {
@@ -2623,7 +2625,9 @@ impl App {
             t.ai_seen = version;
             t.ai_due = None;
             if t.view.ghost.is_none() && t.view.typed_version == Some(version) && eligible(&t.doc) {
-                let delay = Duration::from_millis(settings.ai_delay_ms.clamp(0, 2000));
+                // IA distante : une pause plus longue, chaque demande compte dans le quota.
+                let ms = if ai.remote().is_some() { settings.ai_delay_ms.max(350) } else { settings.ai_delay_ms };
+                let delay = Duration::from_millis(ms.clamp(0, 2000));
                 t.ai_due = Some((Instant::now() + delay, version, head));
                 ctx.request_repaint_after(delay);
             }
@@ -2642,7 +2646,7 @@ impl App {
                 let b = if end_line >= t.doc.len_lines() { t.doc.rope.len_chars() } else { t.doc.line_start(end_line) };
                 let prefix = t.doc.rope.slice(a..head).to_string();
                 let suffix = t.doc.rope.slice(head..b).to_string();
-                if let Some(id) = ai.request(prefix, suffix, settings.ai_max_lines.clamp(1, 40)) {
+                if let Some(id) = ai.request(prefix, suffix, settings.ai_max_lines.clamp(1, 40), rel, t.doc.language.name().to_string()) {
                     t.ai_req = Some((id, head, version));
                 }
             } else {
@@ -4901,7 +4905,7 @@ impl App {
                 }
                 // Modèle Gemini : le tarif du modèle survolé, sinon de celui choisi.
                 let default_model = if k.key == "gemini_commit_model" { crate::gemini::DEFAULT_COMMIT_MODEL } else { crate::gemini::DEFAULT_MODEL };
-                let price = (k.key == "gemini_model" || k.key == "gemini_commit_model")
+                let price = (k.key == "gemini_model" || k.key == "gemini_commit_model" || k.key == "gemini_completion_model")
                     .then(|| hovered_gemini.clone().or_else(|| current.as_ref().map(|c| c.trim_matches('"').to_string())).filter(|m| !m.is_empty()).unwrap_or_else(|| default_model.to_string()))
                     .and_then(|m| crate::gemini::price_info(&m));
                 let (line2, color2) = match price {
@@ -7218,6 +7222,14 @@ impl App {
             }
             if self.indexer.is_busy() {
                 ui.label(RichText::new(t("indexation…")).size(12.0).color(theme::ACCENT_TEXT));
+            }
+            // Autocomplétion par une IA distante : discret, plus vif pendant une demande.
+            if let Some(ai) = &self.ai
+                && let Some(p) = ai.remote()
+            {
+                let busy = ai.busy();
+                let text = if busy { tr!("IA : {}…", p.name()) } else { tr!("IA : {}", p.name()) };
+                ui.label(RichText::new(text).size(12.0).color(if busy { theme::ACCENT_TEXT } else { theme::FAINT })).on_hover_text(t("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées"));
             }
             for (name, work) in self.lsp.status() {
                 let (text, color) = match work {
@@ -9632,9 +9644,10 @@ impl eframe::App for App {
                         t.view.ghost = None;
                     }
                     if self.settings.ai_completion && !in_settings && !simple {
-                        let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings.ai_server, &self.settings.ai_model));
-                        Self::update_ai(&ctx, ai, t, &self.settings);
-                        if let Some(p) = ai.problem.take() {
+                        let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings));
+                        let rel = Self::rel_path(&self.root, t);
+                        Self::update_ai(&ctx, ai, t, &self.settings, rel);
+                        if let Some(p) = ai.take_problem() {
                             self.message = Some((p, true));
                         }
                     }
@@ -10165,6 +10178,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // L'autocomplétion arrête ses processus (serveur local, réserve de Claude).
+        self.ai = None;
         self.save_session();
         crate::settings::State::flush();
         if let Some(db) = &self.db_ui {
@@ -10190,6 +10205,11 @@ impl eframe::App for App {
 
 /// Le curseur se prête-t-il à une proposition de l'IA : un seul curseur, sans sélection, et
 /// après lui sur la ligne seulement des espaces ou des fermetures.
+/// Ce qui décide de l'autocomplétion par l'IA : changé, elle repart (réserve de Claude comprise).
+fn ai_choice(s: &Settings) -> (String, String, String, String, String, String) {
+    (s.ai_completion_provider.trim().to_lowercase(), s.gemini_completion_model.clone(), s.claude_completion_model.clone(), s.gemini_key.clone(), s.ai_server.clone(), s.ai_model.clone())
+}
+
 fn eligible(doc: &Document) -> bool {
     if doc.sels.len() != 1 || !doc.primary().is_empty() {
         return false;
