@@ -2105,9 +2105,13 @@ impl Document {
             let (case_n, flow) = {
                 let mut case_n = 0;
                 let mut n = i64::from(continuation);
-                let mut node = tree.root_node().descendant_for_byte_range(start + lead, start + lead);
-                while let Some(x) = node {
-                    let parent = x.parent();
+                // Les ancêtres par une descente du curseur, sans `parent()` : sur un nœud vide
+                // (point-virgule implicite) au fond d'une imbrication à gauche de 10 000 niveaux
+                // (`a.b().b()…`), `ts_node_parent` récurse à chaque niveau et dépassait la pile ;
+                // et chaque appel coûte la profondeur.
+                let path = crate::syntax::path_at(tree.root_node(), start + lead);
+                for (i, &x) in path.iter().enumerate().rev() {
+                    let parent = i.checked_sub(1).map(|j| path[j]);
                     if matches!(x.kind(), "case_statement" | "default_statement" | "switch_case" | "switch_default") && x.start_position().row < l {
                         case_n += 1;
                     }
@@ -2120,7 +2124,6 @@ impl Document {
                     {
                         n += 1;
                     }
-                    node = parent;
                 }
                 (case_n, n)
             };
