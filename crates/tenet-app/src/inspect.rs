@@ -424,6 +424,14 @@ impl Inspector {
     }
 }
 
+/// Les inspections de fichiers du disque, avec l'index du projet (audit sans fenêtre).
+#[cfg(test)]
+pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf, Vec<Diagnostic>)> {
+    let view = View { index: Some(ix), skip: None, live: None };
+    let mut by: HashMap<usize, Vec<Finding>> = phpcheck::check_all(files, &view).into_iter().collect();
+    files.iter().enumerate().map(|(i, p)| (p.clone(), diagnostics(&by.remove(&i).unwrap_or_default(), &std::fs::read_to_string(p).unwrap_or_default()))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
