@@ -19,6 +19,7 @@ mod comppop;
 mod diagview;
 mod diffview;
 mod docker;
+mod dockerview;
 mod docpop;
 mod editor;
 #[allow(dead_code)]
