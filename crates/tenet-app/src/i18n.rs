@@ -2854,6 +2854,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("IA : {}", "AI: {}", "IA: {}"),
     ("IA : {}…", "AI: {}…", "IA: {}…"),
     ("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées", "Completion by a remote AI (ai_completion_provider setting): a few lines around the cursor are sent to it", "Autocompletado por una IA remota (ajuste ai_completion_provider): se le envían unas líneas alrededor del cursor"),
+    ("← Tous les réglages", "← All settings", "← Todos los ajustes"),
     // Formulaire des réglages et inspections connues.
     ("Valeur par défaut", "Default value", "Valor por defecto"),
     ("Afficher le formulaire des réglages", "Show the settings form", "Mostrar el formulario de ajustes"),

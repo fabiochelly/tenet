@@ -50,6 +50,8 @@ pub(super) struct Form {
     /// La clé sous le curseur du JSON à l'image précédente ; celle vers laquelle défiler.
     pub cursor_key: Option<String>,
     scroll_to: Option<String>,
+    /// La liste complète demandée alors que le curseur est sur une clé (« ← Tous les réglages »).
+    pub show_all: bool,
     /// La dernière valeur lisible du JSON (le formulaire la montre quand le texte est invalide).
     last_good: Option<Value>,
     /// Aperçus survolés (onglets, barre de défilement, palette).
@@ -218,18 +220,27 @@ impl App {
         let head = tab.doc.primary().head;
         let head_byte = tab.doc.rope.char_to_byte(head.min(tab.doc.rope.len_chars()));
         // La clé sous le curseur : mise en valeur, et le formulaire y défile quand elle change.
-        let cursor_key = jsonedit::key_at(&text, head_byte);
+        // Texte illisible (une clé en cours de frappe) : la vue ne change pas, pour ne pas
+        // clignoter.
+        let cursor_key = if jsonedit::root(&text).is_some() { jsonedit::key_at(&text, head_byte) } else { self.form.cursor_key.clone() };
         if cursor_key != self.form.cursor_key {
             self.form.scroll_to = cursor_key.clone();
             self.form.cursor_key = cursor_key.clone();
+            self.form.show_all = false;
         }
+        let project_file = matches!(target, Target::Project(_));
+        // La clé seule à montrer : celle du curseur (les clés d'inspection : leur éditeur).
+        let single: Option<&'static KeyDoc> = if project_file || self.form.show_all {
+            None
+        } else {
+            cursor_key.as_deref().map(|k| if k == "disabled_inspections" { "inspection_levels" } else { k }).and_then(help::get)
+        };
         let parsed: Option<Value> = serde_json::from_str(&text).ok().filter(Value::is_object);
         let valid = parsed.is_some();
         if let Some(v) = &parsed {
             self.form.last_good = Some(v.clone());
         }
         let current = parsed.or_else(|| self.form.last_good.clone()).unwrap_or_else(|| Value::Object(Default::default()));
-        let project_file = matches!(target, Target::Project(_));
 
         // En-tête : titre, repli, recherche.
         let mut changes: Vec<Change> = Vec::new();
@@ -248,7 +259,14 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        if !project_file {
+        if single.is_some() {
+            let resp = ui.add(egui::Button::new(RichText::new(t("← Tous les réglages")).size(11.5).color(theme::ACCENT_TEXT)).frame(false));
+            self.form.hits.push(("all".into(), resp.rect));
+            if resp.clicked() {
+                self.form.show_all = true;
+            }
+            ui.add_space(4.0);
+        } else if !project_file {
             ui.add(egui::TextEdit::singleline(&mut self.form.search).hint_text(t("Rechercher un réglage…")).desired_width(f32::INFINITY));
             ui.add_space(4.0);
         }
@@ -268,6 +286,11 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width());
             ui.add_enabled_ui(valid, |ui| {
+                if let Some(k) = single {
+                    let obj = current.as_object().cloned().unwrap_or_default();
+                    field(ui, form, k, &obj, false, Some(k.key.as_str()), &seen, &root, &theme_names, &mut changes, &mut goto, &mut browse_req);
+                    return;
+                }
                 if project_file {
                     let obj = current.as_object().cloned().unwrap_or_default();
                     for key in ["diagnostics_level", "inspection_levels"] {
@@ -324,7 +347,11 @@ impl App {
             }
         }
         self.apply_form_changes(changes);
-        if let Some(key) = goto {
+        // Depuis la liste seulement : dans la vue d'une clé, le curseur y est déjà (et une clé
+        // remise par défaut ne doit pas revenir).
+        if let Some(key) = goto
+            && single.is_none()
+        {
             self.form_goto(&key);
         }
     }
@@ -391,7 +418,19 @@ impl App {
     /// Met le curseur du JSON sur la valeur de `key`.
     pub(super) fn form_goto(&mut self, key: &str) {
         let Some(Tab::Editor(tab)) = self.tabs.get_mut(self.active) else { return };
-        let text = tab.doc.rope.to_string();
+        let mut text = tab.doc.rope.to_string();
+        // Absente : ajoutée avec sa valeur par défaut.
+        if jsonedit::value_offset(&text, key).is_none()
+            && let Some(k) = help::get(key)
+            && let Some(new) = jsonedit::set(&text, &[key], Some(&k.default.to_string()))
+        {
+            let (a, b, with) = jsonedit::char_diff(&text, &new);
+            tab.doc.seal_history();
+            tab.doc.apply(vec![(a..b, with)], Kind::Other);
+            tab.doc.seal_history();
+            text = new;
+        }
+        self.form.show_all = false;
         let Some(off) = jsonedit::value_offset(&text, key) else { return };
         let c = tab.doc.rope.byte_to_char(off);
         tab.doc.set_cursor(c, false);
@@ -463,8 +502,9 @@ fn field(
         ui.scroll_to_rect(r, Some(Align::Center));
         form.scroll_to = None;
     }
-    // Un clic dans le champ : le curseur du JSON sur la clé.
-    if ui.input(|i| i.pointer.primary_pressed()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| r.contains(p)) && ui.is_rect_visible(r) {
+    // Un clic dans le champ (au relâché, après celui du contrôle) : le curseur du JSON sur
+    // la clé.
+    if ui.input(|i| i.pointer.primary_clicked()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| r.contains(p)) && ui.is_rect_visible(r) {
         *goto = Some(key.to_string());
     }
     ui.add_space(6.0);
@@ -878,12 +918,31 @@ mod tests {
         h.settle(Duration::from_secs(5));
         let hit = |h: &Harness, id: &str| h.app.form.hits.iter().find(|(k, _)| k == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("pas de {id}"));
         let text = |h: &mut Harness| h.app.editor().unwrap().doc.rope.to_string();
-        // Curseur sur tab_style : le champ est mis en valeur.
+        let ids = |h: &Harness| h.app.form.hits.iter().filter(|(k, _)| k.starts_with("field:")).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        // Curseur hors de toute clé : la liste complète.
+        h.frame(Vec::new());
+        assert!(ids(&h).len() > 10, "{:?}", ids(&h));
+        // Curseur sur tab_style : cette clé seule.
         let at = text(&mut h).find("\"tab_style\"").unwrap();
         h.app.editor().unwrap().doc.set_cursor(at, false);
         h.frame(Vec::new());
         h.frame(Vec::new());
         assert_eq!(h.app.form.cursor_key.as_deref(), Some("tab_style"));
+        assert_eq!(ids(&h), vec!["field:tab_style".to_string()]);
+        // Sur l'accolade fermante : la liste revient.
+        let end = text(&mut h).rfind('}').unwrap();
+        h.app.editor().unwrap().doc.set_cursor(end, false);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert!(ids(&h).len() > 10);
+        // De retour sur tab_style, puis « ← Tous les réglages ».
+        h.app.editor().unwrap().doc.set_cursor(at, false);
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let r = hit(&h, "all");
+        h.click(r.center());
+        h.frame(Vec::new());
+        assert!(ids(&h).len() > 10);
         h.app.form.search = "breadcrumbs".into();
         h.frame(Vec::new());
         h.frame(Vec::new());
@@ -897,6 +956,23 @@ mod tests {
         let byte = h.app.editor().unwrap().doc.rope.char_to_byte(head);
         assert_eq!(jsonedit::key_at(&t, byte).as_deref(), Some("breadcrumbs"));
         assert!(h.app.settings.breadcrumbs, "pas appliqué en direct");
+        // Le clic dans la liste ramène à la vue de cette clé seule.
+        h.frame(Vec::new());
+        assert_eq!(ids(&h), vec!["field:breadcrumbs".to_string()]);
+        // Une clé absente cliquée dans la liste : ajoutée, puis seule.
+        let r = hit(&h, "all");
+        h.click(r.center());
+        h.app.form.search = "usage_counts".into();
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        let r = hit(&h, "field:usage_counts");
+        h.click(r.left_top() + vec2(4.0, 4.0));
+        h.frame(Vec::new());
+        assert!(text(&mut h).contains("\"usage_counts\":"));
+        assert_eq!(ids(&h), vec!["field:usage_counts".to_string()]);
+        // L'éditeur des inspections : depuis la liste complète.
+        let r = hit(&h, "all");
+        h.click(r.center());
         // L'éditeur des inspections : « Désactivé » pour unreachable.
         h.app.form.search = "inspection_levels".into();
         h.frame(Vec::new());
@@ -906,6 +982,8 @@ mod tests {
         h.frame(Vec::new());
         let r = hit(&h, "level:unreachable:off");
         h.click(r.center());
+        h.frame(Vec::new());
+        h.frame(Vec::new());
         h.frame(Vec::new());
         let t = text(&mut h);
         assert!(t.contains("\"inspection_levels\": {\n    \"unreachable\": \"off\"\n  }"), "{t}");
