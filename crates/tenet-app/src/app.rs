@@ -1532,9 +1532,24 @@ impl App {
         if std::fs::metadata(path).is_ok_and(|m| m.len() <= ASYNC_PARSE_BYTES) {
             return Document::open(path);
         }
-        let doc = Document::open_plain(path)?;
+        let mut doc = Document::open_plain(path)?;
         if doc.awaits_syntax() {
-            self.parsing.push((path.to_path_buf(), parse_in_background(ctx, &doc)));
+            let slot = parse_in_background(ctx, &doc);
+            // Comme Zed (block_with_timeout) : l'analyse finie à temps est prise tout de suite,
+            // couleurs dès la première image ; sinon le texte s'affiche brut et les couleurs
+            // arrivent avec elle (adopt_parsed), sans figer l'interface.
+            let until = Instant::now() + PARSE_WAIT;
+            loop {
+                if let Some(parsed) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    doc.adopt_syntax(parsed);
+                    return Ok(doc);
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            self.parsing.push((path.to_path_buf(), slot));
         }
         Ok(doc)
     }
@@ -9014,7 +9029,11 @@ static TEST_HUNK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Les raccourcis de tenet qui restent les siens sur un onglet de données : la fenêtre, les
 /// onglets, le projet, git. Les autres touches vont à la grille.
 /// Au-delà (octets), un fichier ouvert dans l'éditeur est analysé sur un autre fil.
-const ASYNC_PARSE_BYTES: u64 = 512 * 1024;
+/// (3 000 lignes de PHP, 150 Ko : 30 à 80 ms d'analyse et de structure, qui figeaient
+/// l'interface à l'ouverture.)
+const ASYNC_PARSE_BYTES: u64 = 48 * 1024;
+/// Ce qu'une ouverture attend l'analyse faite en fond avant d'afficher le texte sans couleurs.
+const PARSE_WAIT: Duration = Duration::from_millis(8);
 /// L'analyse d'un gros fichier, faite sur un autre fil.
 type ParseSlot = Arc<Mutex<Option<Document>>>;
 /// Les signatures d'un gros fichier, calculées sur un autre fil.
@@ -9025,7 +9044,12 @@ fn parse_in_background(ctx: &egui::Context, doc: &Document) -> ParseSlot {
     let slot: ParseSlot = Default::default();
     let (out, ctx, rope, lang) = (slot.clone(), ctx.clone(), doc.rope.clone(), doc.language);
     std::thread::spawn(move || {
-        let parsed = Document::new(&rope.to_string(), lang);
+        let mut parsed = Document::new(&rope.to_string(), lang);
+        // La structure aussi (des dizaines de ms pour un gros fichier), sinon calculée par la
+        // première image qui la demande.
+        if !parsed.outline_heavy() {
+            parsed.outline();
+        }
         *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
         ctx.request_repaint();
     });
