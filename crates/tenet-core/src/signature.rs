@@ -852,9 +852,11 @@ pub fn calls_in(lang: Language, root: Node, src: &[u8], range: Range<usize>) -> 
         }
         let args_field = if lang == Language::Php && n.kind() == "object_creation_expression" { None } else { n.child_by_field_name("arguments") };
         let args = args_field.or_else(|| {
+            if n.kind() != "object_creation_expression" {
+                return None;
+            }
             let mut c = n.walk();
-            let found = n.named_children(&mut c).find(|ch| ch.kind() == "arguments");
-            found.filter(|_| n.kind() == "object_creation_expression")
+            n.named_children(&mut c).find(|ch| ch.kind() == "arguments")
         });
         if let Some(args) = args
             && args.start_byte() >= range.start
@@ -880,9 +882,22 @@ pub fn calls_in(lang: Language, root: Node, src: &[u8], range: Range<usize>) -> 
                 out.push(CallArgs { name, receiver, args: list });
             }
         }
+        // Seulement les enfants qui touchent la plage : le corps d'une grosse classe (des
+        // milliers de méthodes) n'est pas parcouru en entier à chaque image du défilement.
         let mut c = n.walk();
-        for ch in n.named_children(&mut c) {
-            stack.push(ch);
+        if c.goto_first_child_for_byte(range.start).is_some() {
+            loop {
+                let ch = c.node();
+                if ch.start_byte() > range.end {
+                    break;
+                }
+                if ch.is_named() {
+                    stack.push(ch);
+                }
+                if !c.goto_next_sibling() {
+                    break;
+                }
+            }
         }
     }
     out

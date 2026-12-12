@@ -309,6 +309,8 @@ fn camel_match(label: &str, typed: &str) -> bool {
 }
 
 const SCROLLBAR_W: f32 = 23.0;
+/// Vitesse minimale de l'animation du défilement (points par seconde), vers sa fin.
+const SCROLL_MIN_SPEED: f32 = 600.0;
 /// Les looks du pouce de la barre verticale (réglage `scrollbar_style`), « frame » en tête.
 pub const SCROLLBAR_STYLES: [&str; 4] = ["frame", "frame-white", "pill", "line"];
 /// Le rayon des coins du pouce au plus : la moitié de la largeur de la bande.
@@ -428,6 +430,10 @@ pub struct EditorView {
     /// Défilement affiché, et sa cible (l'animation rapproche l'un de l'autre).
     pub scroll: Vec2,
     target: Vec2,
+    /// Le défilement avec lequel les lignes de la dernière image ont été dessinées, et la bande
+    /// de la barre verticale : le banc y mesure le retard entre un geste et l'image.
+    pub(crate) painted: Vec2,
+    pub(crate) vbar: Rect,
     max_width: f32,
     highlights: (u64, HashMap<usize, Vec<(usize, usize, Highlight)>>),
     /// Coloration des parties affichées des lignes très longues : (ligne, colonnes).
@@ -527,7 +533,8 @@ pub struct EditorView {
     pad_velocity: Vec2,
     pad_last: Option<Instant>,
     pad_coast: Vec2,
-    /// Indications en ligne par ligne, pour (version, première, dernière ligne visibles).
+    /// Indications en ligne par ligne, pour (version, première, dernière ligne de la bande
+    /// calculée) ; la bande déborde d'un écran de chaque côté des lignes visibles.
     inlays: (u64, usize, usize, HashMap<usize, Vec<(usize, String)>>),
     /// Variables inutilisées, réaffectées, code mort, par version.
     marks: (u64, Arc<tenet_core::locals::LocalMarks>),
@@ -586,6 +593,8 @@ impl Default for EditorView {
             pad_velocity: Vec2::ZERO,
             pad_last: None,
             pad_coast: Vec2::ZERO,
+            painted: Vec2::ZERO,
+            vbar: Rect::NOTHING,
             inlays: (u64::MAX, 0, 0, HashMap::new()),
             marks: (u64::MAX, Default::default()),
             marks_job: None,
@@ -1447,6 +1456,12 @@ impl EditorView {
         (line, vcol + extra)
     }
 
+    /// La cible du défilement (le banc attend que l'animation l'atteigne).
+    #[cfg(test)]
+    pub(crate) fn scroll_target(&self) -> Vec2 {
+        self.target
+    }
+
     fn scroll_to(&mut self, y: f32, animate: bool) {
         self.target.y = y;
         if !animate {
@@ -1616,6 +1631,9 @@ impl EditorView {
 
         crate::prof::mark(&mut sp, "survol");
         // ---- molette : lignes (molette) animées, points (pavé tactile) directs, Ctrl = zoom
+        // Un cran de molette reçu à cette image : l'animation ne garde pas plus d'un cran de
+        // retard (voir plus bas).
+        let mut wheel_notch: Option<f32> = None;
         if ui.rect_contains_pointer(full) {
             let events = ui.input(|i| i.events.clone());
             for e in events {
@@ -1628,6 +1646,7 @@ impl EditorView {
                     match unit {
                         egui::MouseWheelUnit::Line => {
                             self.target -= delta * opts.wheel_lines * m.line_h;
+                            wheel_notch = Some(opts.wheel_lines * m.line_h);
                             if !opts.smooth_scroll {
                                 self.scroll = self.target;
                             }
@@ -1997,6 +2016,10 @@ impl EditorView {
                 self.scroll.x = self.target.x;
             }
         }
+        // Barre verticale : le pouce saisi ou un clic dans la bande déplacent le défilement
+        // avant la mise en page des lignes, pas après (l'image suivante seulement les aurait
+        // montrées : une image de retard sur le pointeur).
+        let vbar = self.vertical_scrollbar_input(ui, full, rect, max_y, content_h, opts.smooth_scroll);
         // Élan du pavé tactile : décroît en ~0,3 s (frottement exponentiel).
         if self.pad_coast != Vec2::ZERO {
             let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
@@ -2024,7 +2047,22 @@ impl EditorView {
             if lag.y.abs() > screen {
                 self.scroll.y = self.target.y - lag.y.signum() * screen;
             }
-            self.scroll += (self.target - self.scroll) * k;
+            // Molette tournée vite (un cran avant la fin du précédent) : le retard ne s'accumule
+            // pas au-delà d'un cran ; la vitesse suit alors la molette, sans traîne à l'arrêt.
+            if let Some(notch) = wheel_notch
+                && (self.target.y - self.scroll.y).abs() > notch
+            {
+                self.scroll.y = self.target.y - (self.target.y - self.scroll.y).signum() * notch;
+            }
+            // Pas exponentiel, mais jamais plus lent que SCROLL_MIN_SPEED : la fin n'avance pas
+            // d'un pixel par image pendant des dizaines de millisecondes (la « traîne »).
+            let lag = self.target - self.scroll;
+            let floor = SCROLL_MIN_SPEED * dt;
+            let step = |d: f32| {
+                let s = d * k;
+                if s.abs() < floor { d.signum() * floor.min(d.abs()) } else { s }
+            };
+            self.scroll += vec2(step(lag.x), step(lag.y));
             if (self.target - self.scroll).length() < 0.5 {
                 self.scroll = self.target;
             } else {
@@ -2037,6 +2075,7 @@ impl EditorView {
         self.scroll.x = self.scroll.x.clamp(0.0, max_x);
 
         crate::prof::mark(&mut sp, "défilement");
+        self.painted = self.scroll;
         // ---- lignes visibles
         let painter = ui.painter_at(full);
         painter.rect_filled(full, CornerRadius::ZERO, theme::EDITOR_BG);
@@ -2221,7 +2260,14 @@ impl EditorView {
         let any_long = lines.iter().any(|&l| doc.line_len(l) > LONG_LINE);
         match (opts.param_names, lines.first(), lines.last()) {
             (Some(names_of), Some(&fl), Some(&ll)) if !any_long => {
-                if (self.inlays.0, self.inlays.1, self.inlays.2) != (doc.version(), fl, ll) {
+                // Recalculées quand les lignes visibles sortent de la bande, pas à chaque ligne
+                // gagnée en défilant (le parcours de l'arbre et la copie du texte coûtent).
+                if self.inlays.0 != doc.version() || fl < self.inlays.1 || ll > self.inlays.2 {
+                    // Un saut lointain (pouce, aller à) ne calcule que l'écran : la bande ne sert
+                    // qu'au défilement continu, qui sort de la précédente par un bord.
+                    let near = self.inlays.0 == doc.version() && fl <= self.inlays.2 + 1 && ll + 1 >= self.inlays.1;
+                    let page = if near { ll - fl + 1 } else { 0 };
+                    let (fl, ll) = (fl.saturating_sub(page), (ll + page).min(doc.len_lines().saturating_sub(1)));
                     let mut map: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
                     for call in doc.calls_in_lines(fl..ll + 1) {
                         let Some(names) = names_of(&call) else { continue };
@@ -3061,7 +3107,7 @@ impl EditorView {
 
         crate::prof::mark(&mut sp, "bulles d'aide");
         // ---- barres de défilement
-        self.vertical_scrollbar(ui, doc, full, rect, m, opts, max_y, content_h);
+        self.vertical_scrollbar(ui, &vbar, doc, rect, m, opts, max_y, content_h);
         if hbar {
             self.horizontal_scrollbar(ui, full, rect, text_rect, max_x);
         }
@@ -3075,16 +3121,57 @@ impl EditorView {
         }
     }
 
+    /// La bande de la barre verticale, et la hauteur du pouce.
+    fn vertical_track(full: Rect, rect: Rect, content_h: f32) -> (Rect, f32) {
+        let track = Rect::from_min_max(pos2(full.right() - SCROLLBAR_W, full.top()), pos2(full.right(), rect.bottom()));
+        let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(40.0, track.height());
+        (track, th)
+    }
+
+    /// Ce que fait le pointeur sur la barre verticale (saisir et glisser le pouce, cliquer dans
+    /// la bande), appliqué au défilement de cette image ; la réponse sert ensuite au dessin.
+    fn vertical_scrollbar_input(&mut self, ui: &Ui, full: Rect, rect: Rect, max_y: f32, content_h: f32, smooth: bool) -> egui::Response {
+        let (track, th) = Self::vertical_track(full, rect, content_h);
+        self.vbar = track;
+        let r = ui.interact(track, ui.scope_id().with("vscroll"), Sense::click_and_drag());
+        if max_y > 0.0 {
+            let ty = track.top() + (track.height() - th) * (self.scroll.y / max_y).clamp(0.0, 1.0);
+            let thumb = Rect::from_min_size(pos2(track.left() + 1.0, ty), vec2(SCROLLBAR_W - 1.0, th));
+            if r.drag_started()
+                && let Some(q) = r.interact_pointer_pos()
+            {
+                self.thumb_grab = Some(if thumb.contains(q) { q.y - thumb.top() } else { th / 2.0 });
+            }
+            if let (Some(grab), Some(q)) = (self.thumb_grab, r.interact_pointer_pos())
+                && (r.dragged() || r.drag_started())
+            {
+                let f = ((q.y - grab - track.top()) / (track.height() - th)).clamp(0.0, 1.0);
+                self.scroll_to(f * max_y, false);
+            }
+            if r.clicked()
+                && let Some(q) = r.interact_pointer_pos()
+            {
+                let f = ((q.y - th / 2.0 - track.top()) / (track.height() - th)).clamp(0.0, 1.0);
+                self.scroll_to(f * max_y, smooth);
+                ui.ctx().request_repaint();
+            }
+        }
+        if r.drag_stopped() {
+            self.thumb_grab = None;
+        }
+        r
+    }
+
     /// Barre verticale à la csvfab : glisser le pouce défile sans délai, un clic dans la bande y
     /// saute ; la bande porte des repères (erreurs, avertissements, occurrences, curseurs,
     /// méthodes) et, au survol, une bulle dit la ligne et la méthode qui s'y trouvent.
+    /// (Le pointeur est traité avant, par `vertical_scrollbar_input`.)
     #[allow(clippy::too_many_arguments)]
-    fn vertical_scrollbar(&mut self, ui: &Ui, doc: &Document, full: Rect, rect: Rect, m: &Metrics, opts: &ViewOptions, max_y: f32, content_h: f32) {
-        let track_r = Rect::from_min_max(pos2(full.right() - SCROLLBAR_W, full.top()), pos2(full.right(), rect.bottom()));
+    fn vertical_scrollbar(&mut self, ui: &Ui, r: &egui::Response, doc: &Document, rect: Rect, m: &Metrics, opts: &ViewOptions, max_y: f32, content_h: f32) {
+        let track_r = self.vbar;
         let painter = ui.painter_at(track_r);
         let style = scrollbar_style(opts.scrollbar_style);
         let radius = opts.scrollbar_radius;
-        let r = ui.interact(track_r, ui.scope_id().with("vscroll"), Sense::click_and_drag());
         let hot = r.hovered() || r.dragged();
         // Transitions : survol et saisie animés (le cadre d'origine garde ses trois paliers).
         let ctx = ui.ctx();
@@ -3156,28 +3243,7 @@ impl EditorView {
             lane(1.0, 4.0, y_of_line(doc.line_of(s.head)), theme::ACCENT, 3.0);
         }
 
-        if let Some((th, thumb)) = geom {
-            if r.drag_started()
-                && let Some(q) = r.interact_pointer_pos()
-            {
-                self.thumb_grab = Some(if thumb.contains(q) { q.y - thumb.top() } else { th / 2.0 });
-            }
-            if let (Some(grab), Some(q)) = (self.thumb_grab, r.interact_pointer_pos())
-                && (r.dragged() || r.drag_started())
-            {
-                let f = ((q.y - grab - track.top()) / (track.height() - th)).clamp(0.0, 1.0);
-                self.scroll_to(f * max_y, false);
-            }
-            if r.clicked()
-                && let Some(q) = r.interact_pointer_pos()
-            {
-                let f = ((q.y - th / 2.0 - track.top()) / (track.height() - th)).clamp(0.0, 1.0);
-                self.scroll_to(f * max_y, opts.smooth_scroll);
-                ui.ctx().request_repaint();
-            }
-            if r.drag_stopped() {
-                self.thumb_grab = None;
-            }
+        if let Some((_, thumb)) = geom {
             if r.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
