@@ -1239,8 +1239,13 @@ impl EditorView {
     /// Coloration des lignes demandées, gardée tant que le document ne change pas. Les lignes
     /// manquantes sont colorées par séries contiguës, avec de la marge pour le défilement.
     fn ensure_highlights(&mut self, doc: &Document, lines: &[usize]) {
+        // Après une modification, seules les lignes affichées sont colorées (comme Zed, qui ne
+        // colore que les rangées visibles) : la marge de 30 lignes de part et d'autre, utile au
+        // défilement, doublait le coût de chaque frappe. Elle revient au premier défilement.
+        let mut margin = 30;
         if self.highlights.0 != doc.version() {
             self.highlights = (doc.version(), HashMap::new());
+            margin = 0;
         }
         let missing: Vec<usize> = lines.iter().copied().filter(|l| !self.highlights.1.contains_key(l)).collect();
         let mut i = 0;
@@ -1252,8 +1257,8 @@ impl EditorView {
                 end = missing[i];
             }
             i += 1;
-            let from = start.saturating_sub(30);
-            let to = (end + 31).min(doc.len_lines());
+            let from = start.saturating_sub(margin);
+            let to = (end + 1 + margin).min(doc.len_lines());
             // Les lignes très longues sont colorées à part, partie visible seulement
             // (long_spans) : les séries s'arrêtent à elles.
             let mut a = from;
