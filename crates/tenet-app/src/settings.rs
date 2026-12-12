@@ -77,9 +77,8 @@ pub struct Settings {
     /// « brackets-blue » « frame-white » « frame-pink » « frame-gold » « frame-blue ».
     pub usage_style: String,
     /// Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white »
-    /// (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule
-    /// fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol),
-    /// « minimal » (pouce seul, qui s'efface quand on ne défile plus).
+    /// (le même cadre, en blanc), « pill » (pilule fine qui s'élargit au survol), « line »
+    /// (trait d'accent qui devient un pouce au survol).
     pub scrollbar_style: String,
     /// Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).
     pub scrollbar_radius: u32,

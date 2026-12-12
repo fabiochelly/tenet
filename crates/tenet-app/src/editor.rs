@@ -91,7 +91,7 @@ pub struct ViewOptions<'a> {
     pub usages: bool,
     /// Leur style : « fill » (pastilles), « frame », « underline », « halo », « brackets ».
     pub usage_style: &'a str,
-    /// Barre de défilement : « frame », « frame-white », « glass », « pill », « line », « minimal ».
+    /// Barre de défilement : « frame », « frame-white », « pill », « line ».
     pub scrollbar_style: &'a str,
     /// Rayon des coins du pouce, en pixels (déjà borné par `scrollbar_radius`).
     pub scrollbar_radius: f32,
@@ -310,11 +310,9 @@ fn camel_match(label: &str, typed: &str) -> bool {
 
 const SCROLLBAR_W: f32 = 23.0;
 /// Les looks du pouce de la barre verticale (réglage `scrollbar_style`), « frame » en tête.
-pub const SCROLLBAR_STYLES: [&str; 6] = ["frame", "frame-white", "glass", "pill", "line", "minimal"];
+pub const SCROLLBAR_STYLES: [&str; 4] = ["frame", "frame-white", "pill", "line"];
 /// Le rayon des coins du pouce au plus : la moitié de la largeur de la bande.
 pub const SCROLLBAR_RADIUS_MAX: u32 = (SCROLLBAR_W as u32) / 2;
-/// Le minimal s'efface après autant de secondes sans défilement.
-const SCROLLBAR_IDLE: f64 = 1.5;
 
 /// Le look de la barre ; un nom inconnu (ancien style « spotlight » ou « neon », faute de
 /// frappe) retombe sur « frame », sans erreur.
@@ -454,10 +452,6 @@ pub struct EditorView {
     text_drag: Option<TextDrag>,
     thumb_grab: Option<f32>,
     hthumb_grab: Option<f32>,
-    /// Barre « minimal » : le défilement vu à la dernière image, et l'heure (temps d'egui) où
-    /// il a bougé pour la dernière fois.
-    sb_seen_y: f32,
-    sb_moved_at: f64,
     reveal_cursor: bool,
     /// Prendre le focus à la prochaine image (fichier ouvert, superposition fermée). Une seule
     /// fois : redemander le focus à chaque image réinitialise la méthode de saisie.
@@ -617,8 +611,6 @@ impl Default for EditorView {
             text_drag: None,
             thumb_grab: None,
             hthumb_grab: None,
-            sb_seen_y: 0.0,
-            sb_moved_at: f64::NEG_INFINITY,
             reveal_cursor: true,
             want_focus: true,
             typed_version: None,
@@ -3098,17 +3090,6 @@ impl EditorView {
         let ctx = ui.ctx();
         let hover_k = ctx.animate_bool_with_time(r.id.with("sb-hover"), hot, 0.14);
         let drag_k = ctx.animate_bool_with_time(r.id.with("sb-drag"), r.dragged(), 0.14);
-        // Le minimal se montre au survol et pendant SCROLLBAR_IDLE s après un défilement.
-        let now = ui.input(|i| i.time);
-        if (self.scroll.y - self.sb_seen_y).abs() > 0.5 {
-            self.sb_seen_y = self.scroll.y;
-            self.sb_moved_at = now;
-        }
-        let awake = hot || now - self.sb_moved_at < SCROLLBAR_IDLE;
-        let shown = if style == "minimal" { ctx.animate_bool_with_time(r.id.with("sb-awake"), awake, 0.3) } else { 1.0 };
-        if style == "minimal" && awake && !hot {
-            ctx.request_repaint_after(Duration::from_secs_f64((SCROLLBAR_IDLE - (now - self.sb_moved_at)).max(0.0) + 0.02));
-        }
         track_bg(&painter, style, track_r, hover_k);
         let track = track_r;
         let total_lines = doc.len_lines().max(1) as f32;
@@ -3125,7 +3106,7 @@ impl EditorView {
             (th, Rect::from_min_size(pos2(track_r.left() + 1.0, ty), vec2(SCROLLBAR_W - 1.0, th)))
         });
         let level = if r.dragged() { 2u8 } else if hot { 1 } else { 0 };
-        let look = ThumbLook { style, k: if style == "frame" { [0.0f32, 0.5, 1.0][level as usize] } else { 0.5 * hover_k + 0.5 * drag_k }, hover: hover_k, drag: drag_k, shown, radius };
+        let look = ThumbLook { style, k: if style == "frame" { [0.0f32, 0.5, 1.0][level as usize] } else { 0.5 * hover_k + 0.5 * drag_k }, hover: hover_k, drag: drag_k, radius };
         if let Some((_, thumb)) = geom {
             thumb_body(&painter, &look, look.shape(thumb));
             // Survol hors du pouce : son fantôme là où un clic l'amènera.
@@ -4259,8 +4240,6 @@ struct ThumbLook {
     /// Survol (glisser compris) et saisie, animés de 0 à 1.
     hover: f32,
     drag: f32,
-    /// Opacité d'ensemble : le minimal s'efface quand on ne défile plus.
-    shown: f32,
     /// Rayon réglé (`scrollbar_radius`).
     radius: f32,
 }
@@ -4273,10 +4252,8 @@ impl ThumbLook {
         // Une colonne centrée, de cette largeur, un peu en retrait en haut et en bas.
         let column = |w: f32, inset: f32| Rect::from_center_size(t.center(), vec2(w, (t.height() - 2.0 * inset).max(w)));
         match self.style {
-            "glass" => t.shrink2(vec2(3.0, 2.0)),
             "pill" => column(lerp(4.0, 9.0, self.hover), 3.0),
             "line" => column(lerp(2.0, t.width() - 4.0, self.hover), 2.0),
-            "minimal" => column(lerp(6.0, 10.0, self.hover), 3.0),
             _ => t,
         }
     }
@@ -4289,8 +4266,8 @@ impl ThumbLook {
     }
 }
 
-/// Le fond de la bande. « frame », « frame-white », « glass » : la bande sombre bordée d'un
-/// filet ; « pill », « line » : invisible, elle n'apparaît qu'au survol ; « minimal » : jamais.
+/// Le fond de la bande. « frame », « frame-white » : la bande sombre bordée d'un filet ;
+/// « pill », « line » : invisible, elle n'apparaît qu'au survol.
 fn track_bg(p: &egui::Painter, style: &str, track: Rect, hover: f32) {
     match style {
         "pill" | "line" => {
@@ -4298,9 +4275,6 @@ fn track_bg(p: &egui::Painter, style: &str, track: Rect, hover: f32) {
             if hover > 0.0 {
                 p.vline(track.left() + 0.5, track.y_range(), Stroke::new(1.0, crate::widgets::alpha(theme::BORDER, hover)));
             }
-        }
-        "minimal" => {
-            p.rect_filled(track, 0.0, theme::EDITOR_BG);
         }
         _ => {
             p.rect_filled(track, 0.0, theme::FIELD);
@@ -4322,11 +4296,6 @@ fn thumb_body(p: &egui::Painter, look: &ThumbLook, t: Rect) {
         "frame-white" => {
             p.rect_filled(t, c, alpha(SNOW, 0.05 + 0.06 * k));
         }
-        // Verre : un voile clair un rien plus dense en haut qu'en bas.
-        "glass" => {
-            let w = |a: f32| Color32::from_white_alpha((255.0 * a) as u8);
-            gradient_fill(p, t, c, w(0.11 + 0.07 * k), w(0.04 + 0.05 * k));
-        }
         // Pilule : la couleur du texte, plus franche au survol et au glisser.
         "pill" => {
             p.rect_filled(t, c, alpha(theme::TEXT, 0.20 + 0.30 * k));
@@ -4335,10 +4304,6 @@ fn thumb_body(p: &egui::Painter, look: &ThumbLook, t: Rect) {
         "line" => {
             let a = 0.85 + (0.16 + 0.10 * look.drag - 0.85) * look.hover;
             p.rect_filled(t, c, alpha(theme::ACCENT, a));
-        }
-        // Minimal : un pouce gris clair, rien d'autre ; il s'efface avec `shown`.
-        "minimal" => {
-            p.rect_filled(t, c, alpha(theme::TEXT, (0.16 + 0.22 * k) * look.shown));
         }
         _ => {}
     }
@@ -4354,14 +4319,6 @@ fn thumb_edges(p: &egui::Painter, look: &ThumbLook, t: Rect) {
         "frame" => line(theme::mix(theme::ACCENT, Color32::WHITE, 0.25 * k)),
         // Discret au repos, net au survol, franc pendant le glisser.
         "frame-white" => line(crate::widgets::alpha(SNOW, 0.32 + 0.58 * k)),
-        // Liseré clair d'un pixel, et un reflet sous l'arête haute.
-        "glass" => {
-            line(Color32::from_white_alpha((42.0 + 60.0 * k) as u8));
-            let inset = c.max(2.0);
-            if t.width() > 2.0 * inset && t.height() > 4.0 {
-                p.hline((t.left() + inset)..=(t.right() - inset), t.top() + 1.5, Stroke::new(1.0, Color32::from_white_alpha((26.0 + 40.0 * k) as u8)));
-            }
-        }
         // Le contour d'accent n'apparaît qu'en devenant pouce.
         "line" if look.hover > 0.0 => line(crate::widgets::alpha(theme::mix(theme::ACCENT, Color32::WHITE, 0.25 * look.drag), 0.85 * look.hover)),
         _ => {}
@@ -4384,7 +4341,7 @@ fn thumb_ghost(p: &egui::Painter, look: &ThumbLook, g: Rect) {
             }
         }
         // Arrondis : le même voile, cerclé d'un trait pâle.
-        "frame" | "frame-white" | "glass" => {
+        "frame" | "frame-white" => {
             p.rect_filled(g, c, Color32::from_white_alpha(8));
             p.rect_stroke(g, c, Stroke::new(1.0, Color32::from_white_alpha(45)), StrokeKind::Inside);
         }
@@ -4392,22 +4349,6 @@ fn thumb_ghost(p: &egui::Painter, look: &ThumbLook, g: Rect) {
             p.rect_filled(g, c, Color32::from_white_alpha(14));
         }
     }
-}
-
-/// Un rectangle arrondi rempli d'un dégradé vertical (de `top` à `bottom`) : la forme est
-/// découpée par egui (bords lissés compris), puis chaque sommet prend la couleur de sa hauteur.
-fn gradient_fill(p: &egui::Painter, t: Rect, radius: f32, top: Color32, bottom: Color32) {
-    let ctx = p.ctx();
-    let options = ctx.tessellation_options(|o| *o);
-    let mut tess = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
-    let mut mesh = egui::Mesh::default();
-    tess.tessellate_shape(Shape::rect_filled(t, radius, Color32::WHITE), &mut mesh);
-    for v in &mut mesh.vertices {
-        let f = ((v.pos.y - t.top()) / t.height().max(1.0)).clamp(0.0, 1.0);
-        let a = v.color.a() as f32 / 255.0;
-        v.color = theme::mix(top, bottom, f).gamma_multiply(a);
-    }
-    p.add(mesh);
 }
 
 /// Une occurrence du nom sous le curseur ; `origin` : celle où est le curseur.
@@ -5011,7 +4952,7 @@ mod scrollbar_tests {
 
     #[test]
     fn an_old_or_unknown_style_falls_back_to_frame() {
-        for old in ["spotlight", "neon", "", "n'importe quoi"] {
+        for old in ["spotlight", "neon", "glass", "minimal", "", "n'importe quoi"] {
             assert_eq!(scrollbar_style(old), "frame", "{old}");
         }
         for s in SCROLLBAR_STYLES {
@@ -5031,12 +4972,12 @@ mod scrollbar_tests {
         assert_eq!(scrollbar_radius(SCROLLBAR_RADIUS_MAX), 11.0);
         assert_eq!(scrollbar_radius(500), SCROLLBAR_RADIUS_MAX as f32);
         // Sur un pouce plus étroit que le rayon, les coins s'arrêtent à la moitié de sa largeur.
-        let look = |style, radius| ThumbLook { style, k: 0.0, hover: 0.0, drag: 0.0, shown: 1.0, radius };
+        let look = |style, radius| ThumbLook { style, k: 0.0, hover: 0.0, drag: 0.0, radius };
         let t = Rect::from_min_size(pos2(0.0, 0.0), vec2(22.0, 100.0));
         assert_eq!(look("frame", 0.0).corner(t), 0.0);
         assert_eq!(look("frame", 11.0).corner(t), 11.0);
-        let thin = look("minimal", 11.0);
-        assert_eq!(thin.corner(thin.shape(t)), 3.0);
+        let thin = look("line", 11.0);
+        assert_eq!(thin.corner(thin.shape(t)), 1.0);
         // Le cadre garde sa forme ; la pilule, fine au repos, est toujours ronde.
         assert_eq!(look("frame", 0.0).shape(t), t);
         let pill = look("pill", 0.0);
