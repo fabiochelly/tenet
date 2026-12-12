@@ -9483,16 +9483,20 @@ impl eframe::App for App {
                     match base {
                         Some(_) if t.git_job.is_some() => ctx.request_repaint_after(Duration::from_millis(30)),
                         Some(base) if t.git_changes.0 != t.doc.version() => {
-                            // Recalcul à chaque modification, espacé sur les gros fichiers, et
-                            // fait sur un autre fil pour eux (80 000 lignes dont un tiers changé :
+                            // Recalcul à chaque modification, sur un autre fil dès quelques
+                            // centaines de lignes (3 000 lignes : 1,5 ms par touche sur le fil de
+                            // l'interface), comme Zed calcule ses différences en tâche de fond ; un
+                            // seul calcul à la fois, la frappe suivante prend le résultat suivant.
+                            // Espacé sur les gros fichiers (80 000 lignes dont un tiers changé :
                             // des secondes).
-                            let big = t.doc.len_lines() > 4000;
-                            if !big {
+                            let lines = t.doc.len_lines();
+                            let (small, big) = (lines <= 400, lines > 4000);
+                            if small {
                                 // Les lignes empruntées au texte (une copie seulement pour celles à cheval
                                 // sur deux morceaux de la corde).
                                 let changes = crate::prof::time("gouttière git : différences", || git_line_changes(&base, &t.doc.rope));
                                 t.git_changes = (t.doc.version(), changes, Some(Instant::now()));
-                            } else if t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                            } else if !big || t.git_changes.2.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
                                 let slot: Arc<Mutex<Option<Vec<tenet_core::diff::LineChange>>>> = Default::default();
                                 let (out, rope, ctx) = (slot.clone(), t.doc.rope.clone(), ctx.clone());
                                 std::thread::spawn(move || {
