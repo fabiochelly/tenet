@@ -249,7 +249,7 @@ pub fn startup(label: &str) {
 
 /// Temps de processeur consommé par le fil courant : ce qu'il a calculé, attentes exclues (une
 /// machine chargée allonge l'heure, pas ce chiffre).
-fn thread_cpu_ms() -> f64 {
+pub(crate) fn thread_cpu_ms() -> f64 {
     #[cfg(target_os = "linux")]
     {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

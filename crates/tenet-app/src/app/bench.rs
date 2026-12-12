@@ -38,6 +38,9 @@ pub(super) struct Report {
     pub name: String,
     /// (étiquette de l'action, ms) pour chaque image.
     pub frames: Vec<(String, f64)>,
+    /// Temps processeur du fil de l'image (ms), dans le même ordre : moins sensible que le
+    /// temps écoulé à une machine chargée.
+    pub cpu: Vec<f64>,
     pub panic: Option<String>,
     /// Actions qui ne se sont pas calmées (l'app demande des images sans fin).
     pub unsettled: Vec<String>,
@@ -127,6 +130,7 @@ impl Harness {
             ..Default::default()
         };
         let t = Instant::now();
+        let cpu = crate::prof::thread_cpu_ms();
         let app = &mut self.app;
         let frame = &mut self.frame;
         let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
@@ -134,6 +138,7 @@ impl Harness {
         let _ = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.report.frames.push((self.action.clone(), ms));
+        self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu);
         let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
         (ms, again)
     }
@@ -249,6 +254,7 @@ pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(
     match result {
         Ok(r) => {
             report.frames = r.frames;
+            report.cpu = r.cpu;
             report.unsettled = r.unsettled;
             report.notes = r.notes;
         }

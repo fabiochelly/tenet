@@ -66,15 +66,28 @@ fn pad(dy: f32, phase: TouchPhase) -> Event {
     Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, dy), phase, source: MouseWheelSource::Trackpad, modifiers: Modifiers::NONE }
 }
 
-/// Médiane, p95 et pire des images étiquetées `label`.
+/// Médiane, p95 et pire des images étiquetées `label` : temps écoulé, puis processeur.
 fn times(h: &Harness, label: &str) -> String {
-    let mut v: Vec<f64> = h.report.frames.iter().filter(|f| f.0 == label).map(|f| f.1).collect();
-    if v.is_empty() {
+    let pick = |cpu: bool| -> Vec<f64> {
+        let mut v: Vec<f64> = h.report.frames.iter().zip(&h.report.cpu).filter(|(f, _)| f.0 == label).map(|(f, c)| if cpu { *c } else { f.1 }).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let (wall, cpu) = (pick(false), pick(true));
+    if wall.is_empty() {
         return String::new();
     }
-    v.sort_by(f64::total_cmp);
-    let at = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-    format!("{} images · médiane {:.2} ms · p95 {:.2} ms · pire {:.2} ms", v.len(), at(0.5), at(0.95), v[v.len() - 1])
+    let at = |v: &[f64], p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    format!(
+        "{} images · médiane {:.2} ms · p95 {:.2} ms · pire {:.2} ms · processeur : médiane {:.2} ms · p95 {:.2} ms · pire {:.2} ms",
+        wall.len(),
+        at(&wall, 0.5),
+        at(&wall, 0.95),
+        wall[wall.len() - 1],
+        at(&cpu, 0.5),
+        at(&cpu, 0.95),
+        cpu[cpu.len() - 1]
+    )
 }
 
 fn to_top(h: &mut Harness) {
