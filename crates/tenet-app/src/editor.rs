@@ -1637,6 +1637,9 @@ impl EditorView {
 
         crate::prof::mark(&mut sp, "survol");
         // ---- molette : lignes (molette) animées, points (pavé tactile) directs, Ctrl = zoom
+        // Un cran de molette reçu à cette image : l'animation ne garde pas plus d'un cran de
+        // retard (voir plus bas).
+        let mut wheel_notch: Option<f32> = None;
         if ui.rect_contains_pointer(full) {
             let events = ui.input(|i| i.events.clone());
             for e in events {
@@ -1649,6 +1652,7 @@ impl EditorView {
                     match unit {
                         egui::MouseWheelUnit::Line => {
                             self.target -= delta * opts.wheel_lines * m.line_h;
+                            wheel_notch = Some(opts.wheel_lines * m.line_h);
                             if !opts.smooth_scroll {
                                 self.scroll = self.target;
                             }
@@ -2048,6 +2052,13 @@ impl EditorView {
             let screen = rect.height().max(1.0);
             if lag.y.abs() > screen {
                 self.scroll.y = self.target.y - lag.y.signum() * screen;
+            }
+            // Molette tournée vite (un cran avant la fin du précédent) : le retard ne s'accumule
+            // pas au-delà d'un cran ; la vitesse suit alors la molette, sans traîne à l'arrêt.
+            if let Some(notch) = wheel_notch
+                && (self.target.y - self.scroll.y).abs() > notch
+            {
+                self.scroll.y = self.target.y - (self.target.y - self.scroll.y).signum() * notch;
             }
             self.scroll += (self.target - self.scroll) * k;
             if (self.target - self.scroll).length() < 0.5 {
