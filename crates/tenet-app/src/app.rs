@@ -5351,7 +5351,10 @@ impl App {
         if text.len() > 4000 {
             return None;
         }
-        let (a, b) = crate::debug::hover_expr(&text, pos - start)?;
+        // Le curseur (pas la souris) au début d'une variable PHP, sur son « $ » : la variable.
+        let col = pos - start;
+        let col = if at.is_none() && text.chars().nth(col) == Some('$') { col + 1 } else { col };
+        let (a, b) = crate::debug::hover_expr(&text, col)?;
         let expr: String = text.chars().skip(a).take(b - a).collect();
         Some((path, start + a..start + b, expr))
     }

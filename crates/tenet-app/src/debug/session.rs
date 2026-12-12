@@ -336,6 +336,9 @@ struct Worker {
     ex_choice: ExChoice,
     /// « Exécuter jusqu'au curseur » en cours : la ligne du point d'arrêt temporaire.
     run_to: Option<(PathBuf, usize)>,
+    /// Le point temporaire pas encore posé chez le débogueur (php-debug répond à
+    /// setBreakpoints avant de l'avoir envoyé à Xdebug) : son id, attendu avant de reprendre.
+    run_to_wait: Option<i64>,
 }
 
 const SHORT: Duration = Duration::from_secs(10);
@@ -360,6 +363,7 @@ impl Worker {
             adapter: None,
             ex_choice,
             run_to: None,
+            run_to_wait: None,
         }
     }
 
@@ -702,6 +706,9 @@ impl Worker {
                 }
             }
             "breakpoint" => {
+                if self.run_to_wait.is_some() && body.pointer("/breakpoint/id").and_then(Value::as_i64) == self.run_to_wait {
+                    self.run_to_wait = None;
+                }
                 let bp = body.get("breakpoint").cloned().unwrap_or(Value::Null);
                 if let Some(id) = bp.get("id").and_then(Value::as_i64)
                     && let Some(at) = self.bp_ids.get(&id).cloned()
@@ -826,6 +833,10 @@ impl Worker {
         for (k, a) in answers.iter().enumerate() {
             let Some(&line) = lines.get(k) else { break };
             if temp == Some(line) {
+                // Pas encore vérifié, sans refus : l'adaptateur le pose plus tard (événement).
+                if a.get("verified").and_then(Value::as_bool) == Some(false) && a.get("message").and_then(Value::as_str).is_none_or(str::is_empty) {
+                    self.run_to_wait = a.get("id").and_then(Value::as_i64);
+                }
                 // Le point temporaire n'a pas de pastille : un refus va dans la console.
                 if a.get("verified").and_then(Value::as_bool) == Some(false)
                     && let Some(m) = a.get("message").and_then(Value::as_str).filter(|m| !m.is_empty())
@@ -964,7 +975,13 @@ impl Worker {
                 }
                 self.run_to = Some((path.clone(), line));
                 self.with(|s| s.run_to = Some((path.clone(), line)));
+                self.run_to_wait = None;
                 self.resend_breakpoints(&path);
+                // Le point temporaire posé avant de reprendre (sinon la reprise passe devant).
+                if self.run_to_wait.is_some() {
+                    let _ = self.pump(Duration::from_millis(1500), |s| s.run_to_wait.is_none().then_some(()));
+                    self.run_to_wait = None;
+                }
                 let paused = self.state.lock().is_ok_and(|s| s.paused());
                 if paused
                     && let Some(c) = c
