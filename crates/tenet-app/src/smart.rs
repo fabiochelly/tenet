@@ -114,13 +114,18 @@ fn worker(rx: Receiver<Request>, out: Arc<Mutex<Vec<Reply>>>, ctx: egui::Context
         while let Ok(next) = rx.try_recv() {
             req = next;
         }
-        let started = Instant::now();
-        let reply = compute(&req).map(|(anchor, items, exclusive, receiver)| Reply { version: req.snap.version, head: req.head, anchor, items, exclusive, receiver, micros: started.elapsed().as_micros() });
-        // Une réponse vide compte aussi : elle dit qu'il n'y a rien à attendre.
-        let reply = reply.unwrap_or(Reply { version: req.snap.version, head: req.head, anchor: usize::MAX, items: Vec::new(), exclusive: false, receiver: String::new(), micros: started.elapsed().as_micros() });
+        let reply = answer(&req);
         out.lock().unwrap_or_else(|e| e.into_inner()).push(reply);
         ctx.request_repaint();
     }
+}
+
+/// La réponse à une demande (vide : rien à attendre).
+pub(crate) fn answer(req: &Request) -> Reply {
+    let started = Instant::now();
+    let reply = compute(req).map(|(anchor, items, exclusive, receiver)| Reply { version: req.snap.version, head: req.head, anchor, items, exclusive, receiver, micros: started.elapsed().as_micros() });
+    // Une réponse vide compte aussi : elle dit qu'il n'y a rien à attendre.
+    reply.unwrap_or(Reply { version: req.snap.version, head: req.head, anchor: usize::MAX, items: Vec::new(), exclusive: false, receiver: String::new(), micros: started.elapsed().as_micros() })
 }
 
 type Computed = (usize, Vec<CompItem>, bool, String);
