@@ -41,11 +41,17 @@ mod settingskeys;
 #[cfg(test)]
 mod bench;
 
+/// Délai sans frappe avant d'afficher une erreur sur la ligne qu'on écrit.
+const TYPING_GRACE: Duration = Duration::from_millis(1000);
+
 struct EditorTab {
     doc: Document,
     view: EditorView,
     /// Erreurs de syntaxe (Tree-sitter) de la version indiquée.
     syntax: (u64, Vec<Diagnostic>),
+    /// Heure de la dernière modification vue : les erreurs de la ligne du curseur attendent une
+    /// pause dans la frappe (`TYPING_GRACE`) avant de s'afficher.
+    edited_at: Option<Instant>,
     /// Version vue à la dernière image, et analyse rapide (ruff) à lancer à cette échéance.
     seen_version: u64,
     lint_due: Option<Instant>,
@@ -222,7 +228,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), edited_at: None, seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
     }
 }
 
@@ -3618,6 +3624,12 @@ impl App {
                 out.extend(list.iter().cloned());
             }
         }
+        // Pendant la frappe, les erreurs de la ligne du curseur attendent une pause : un mot en
+        // cours (`self::`) n'est pas une faute. Ailleurs, elles restent immédiates.
+        if t.edited_at.is_some_and(|at| at.elapsed() < TYPING_GRACE) {
+            let here = t.doc.line_of(t.doc.primary().head);
+            out.retain(|d| d.severity != Severity::Error || !(d.line <= here && here <= d.end_line.max(d.line)));
+        }
         dedupe_db_row(&mut out);
         out.sort_by_key(|d| (d.line, d.col));
         out
@@ -3866,6 +3878,8 @@ impl App {
             let v = t.doc.version();
             if v != t.seen_version {
                 t.seen_version = v;
+                t.edited_at = Some(now);
+                ctx.request_repaint_after(TYPING_GRACE + Duration::from_millis(20));
                 // Réglages : appliqués dès qu'ils sont valides, sans attendre l'enregistrement.
                 if t.doc.path.is_some() && t.doc.path == crate::settings::path() {
                     live_settings = Some(t.doc.rope.to_string());
@@ -3885,7 +3899,13 @@ impl App {
                     .take(50)
                     .map(|(r, m)| {
                         let (line, col) = t.doc.line_col(r.start);
-                        let (end_line, end_col) = t.doc.line_col(r.end);
+                        let (mut end_line, mut end_col) = t.doc.line_col(r.end);
+                        // Une zone d'erreur de plusieurs lignes (un `self::` inachevé avale tout
+                        // ce qui suit) : soulignée sur sa première ligne seulement.
+                        if end_line > line {
+                            end_line = line;
+                            end_col = t.doc.line_text(line).trim_end_matches(['\n', '\r']).chars().count().max(col + 1);
+                        }
                         // Le cœur écrit en français : traduit ici.
                         let message = match m.strip_prefix("Syntaxe : « ").and_then(|r| r.strip_suffix(" » manquant")) {
                             Some(kind) => tr!("Syntaxe : « {} » manquant", kind),
