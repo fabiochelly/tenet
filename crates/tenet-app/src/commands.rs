@@ -153,6 +153,7 @@ pub enum Cmd {
     // Débogage
     Debug,
     DebugListen,
+    DebugCheck,
     ToggleBreakpoint,
     DebugResume,
     DebugStepOver,
@@ -360,6 +361,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::RunFile, "run_file", "Lancer le fichier courant", "F5", App),
     e(Cmd::Debug, "debug", "Déboguer le fichier ou le test courant", "Maj-F9", App),
     e(Cmd::DebugListen, "debug_listen", "Écouter les connexions Xdebug (PHP)", "", App),
+    e(Cmd::DebugCheck, "debug_check", "Valider la configuration du débogage", "", App),
     e(Cmd::ToggleBreakpoint, "toggle_breakpoint", "Point d'arrêt sur la ligne", "Ctrl-F8", App),
     // F9 reprend aussi pendant une pause (comme IntelliJ) ; hors pause, F9 reste « Analyser ».
     e(Cmd::DebugResume, "debug_resume", "Continuer (débogage)", "", App),
@@ -506,7 +508,7 @@ pub const MENUS: &[(&str, &[Option<Cmd>])] = &[
     ),
     ("Git", &[Some(Cmd::GitCommit), Some(Cmd::GitPush), Some(Cmd::GitPull), None, Some(Cmd::GitOperations), Some(Cmd::GitLog), Some(Cmd::FileHistory), None, Some(Cmd::DiffHead), Some(Cmd::ToggleBlame), Some(Cmd::LocalHistory)]),
     ("Déploiement", &[Some(Cmd::DeployUploadChanged), Some(Cmd::DeployUploadFile), Some(Cmd::DeployDownloadFile), Some(Cmd::DeployCompare), None, Some(Cmd::DeployMenu), Some(Cmd::Deployments)]),
-    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::Docker), Some(Cmd::HttpRun), None, Some(Cmd::RunFile), Some(Cmd::RunScript), Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Debug), Some(Cmd::DebugListen), Some(Cmd::ToggleBreakpoint), Some(Cmd::ToggleDebug), None, Some(Cmd::Settings), Some(Cmd::Keymap), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
+    ("Outils", &[Some(Cmd::Terminal), Some(Cmd::ClaudeCode), Some(Cmd::ExternalTerminal), Some(Cmd::Databases), Some(Cmd::Docker), Some(Cmd::HttpRun), None, Some(Cmd::RunFile), Some(Cmd::RunScript), Some(Cmd::RunTestsFile), Some(Cmd::RerunTests), Some(Cmd::RerunFailedTests), Some(Cmd::ToggleTests), None, Some(Cmd::Debug), Some(Cmd::DebugListen), Some(Cmd::DebugCheck), Some(Cmd::ToggleBreakpoint), Some(Cmd::ToggleDebug), None, Some(Cmd::Settings), Some(Cmd::Keymap), Some(Cmd::Reindex), Some(Cmd::Tools), Some(Cmd::InstallServers), Some(Cmd::SqlDatabase), Some(Cmd::PhpstanBootstrap)]),
     ("Aide", &[Some(Cmd::Guide), Some(Cmd::Palette), None, Some(Cmd::SlowLog), Some(Cmd::About)]),
 ];
 
@@ -649,7 +651,7 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::RunScript | Cmd::RunFile => I::Bolt,
         Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests => I::Bolt,
         Cmd::ToggleTests => I::IjTestRoot,
-        Cmd::Debug | Cmd::DebugListen | Cmd::ToggleBreakpoint | Cmd::DebugResume | Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugStop | Cmd::DebugRestart | Cmd::ToggleDebug => I::Bolt,
+        Cmd::Debug | Cmd::DebugListen | Cmd::DebugCheck | Cmd::ToggleBreakpoint | Cmd::DebugResume | Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugStop | Cmd::DebugRestart | Cmd::ToggleDebug => I::Bolt,
         Cmd::Guide => I::Help,
         Cmd::SlowLog => I::Bolt,
         Cmd::About => I::Info,
@@ -679,6 +681,7 @@ pub fn keywords(cmd: Cmd) -> &'static str {
         Cmd::Docker => "docker conteneurs containers compose images volumes réseaux networks podman ps logs journaux",
         Cmd::Debug => "debug debugger déboguer débogueur breakpoint point arrêt xdebug debugpy node lldb",
         Cmd::DebugListen => "xdebug php listen écouter téléphone phone web requête debug",
+        Cmd::DebugCheck => "debug validation valider diagnostic xdebug pare-feu firewall port ufw docker",
         Cmd::ToggleBreakpoint => "breakpoint point arrêt debug",
         Cmd::SqlDatabase => "sql database base mysql schema requete query validation",
         Cmd::GitCommit => "git commit valider message",

@@ -1,11 +1,15 @@
 //! Le débogueur : client DAP ([`dap`]), devinettes du lancement ([`launch`]), PHP dans Docker
 //! ([`phpdocker`]), sessions ([`session`]) et interface ([`view`]). Voir docs/debugger.md.
 
+pub mod check;
+pub mod checkview;
 pub mod dap;
+pub mod firewall;
 pub mod launch;
 pub mod phpdocker;
 pub mod session;
 pub mod view;
+pub mod xdebugver;
 
 use std::path::{Path, PathBuf};
 

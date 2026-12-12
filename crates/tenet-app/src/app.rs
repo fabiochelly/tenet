@@ -1030,6 +1030,8 @@ pub struct App {
     tests: crate::testrun::Tests,
     /// Le débogueur : session, panneau, expressions surveillées.
     debugger: crate::debug::view::Debugger,
+    /// La fenêtre « Validation du débogage ».
+    debug_check: crate::debug::checkview::Checker,
     /// Points d'arrêt du projet (gardés dans sa session).
     breakpoints: Vec<crate::debug::Breakpoint>,
     /// Le dernier texte relu pour replacer les points d'arrêt : (fichier, version).
@@ -1265,6 +1267,7 @@ impl App {
             show_problems: false,
             tests: crate::testrun::Tests::default(),
             debugger: Default::default(),
+            debug_check: Default::default(),
             breakpoints: Vec::new(),
             bp_seen: (None, u64::MAX),
             tabs: Vec::new(),
@@ -3329,6 +3332,7 @@ impl App {
             Cmd::DebugStop => self.debugger.send(crate::debug::session::Order::Stop),
             Cmd::DebugRestart => self.debug_restart(ctx),
             Cmd::ToggleDebug => self.debugger.panel = !self.debugger.panel,
+            Cmd::DebugCheck => self.open_debug_check(ctx, None),
             Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
             Cmd::ZoomIn => self.zoom(ctx, 1.0),
             Cmd::ZoomOut => self.zoom(ctx, -1.0),
@@ -5143,6 +5147,15 @@ impl App {
         self.debugger.start(ctx, req, self.breakpoints.clone());
     }
 
+    /// La validation du débogage : pour le langage donné, sinon celui du fichier courant, sinon PHP.
+    fn open_debug_check(&mut self, ctx: &egui::Context, lang: Option<crate::debug::launch::Lang>) {
+        let current = self.editor().and_then(|t| t.doc.path.as_deref().and_then(crate::debug::launch::lang_of));
+        let lang = lang.or(current).unwrap_or(crate::debug::launch::Lang::Php);
+        let listening = self.debugger.listening();
+        let root = self.root.clone();
+        self.debug_check.show(ctx, &root, lang, listening);
+    }
+
     fn debug_restart(&mut self, ctx: &egui::Context) {
         let Some(req) = self.debugger.session.as_ref().map(|s| s.request.clone()) else {
             self.debug_current(ctx, false);
@@ -5158,6 +5171,7 @@ impl App {
             A::Open(path, line) => self.open(ctx, &path, Some((line, 0))),
             A::Restart => self.debug_restart(ctx),
             A::Close => self.debugger.panel = false,
+            A::Check(lang) => self.open_debug_check(ctx, lang),
         }
     }
 
@@ -9657,6 +9671,18 @@ impl eframe::App for App {
         }
         if let Some(a) = self.debugger.poll() {
             self.debug_action(&ctx, a);
+        }
+        match self.debug_check.ui(&ctx) {
+            Some(crate::debug::checkview::CheckAction::Terminal(line)) => {
+                let root = self.root.clone();
+                self.run_in_terminal(&ctx, &root, t("Pare-feu"), &line);
+            }
+            Some(crate::debug::checkview::CheckAction::Listen) => {
+                if !self.debugger.listening() {
+                    self.debug_current(&ctx, true);
+                }
+            }
+            None => {}
         }
         if let Some((path, line, change)) = self.debugger.edit_ui(&ctx) {
             self.edit_breakpoint(&path, line, change);

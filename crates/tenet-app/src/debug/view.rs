@@ -19,6 +19,8 @@ pub enum Action {
     Open(PathBuf, usize),
     Restart,
     Close,
+    /// Ouvrir la validation du débogage (pour ce langage).
+    Check(Option<launch::Lang>),
 }
 
 /// Les boutons de la barre de contrôle.
@@ -52,6 +54,8 @@ pub struct Debugger {
     snap: Option<State>,
     /// Édition d'un point d'arrêt (clic droit sur la gouttière).
     pub edit: Option<BpEdit>,
+    /// L'échec de la session a déjà ouvert la validation.
+    failure_seen: bool,
 }
 
 /// La fenêtre d'un point d'arrêt.
@@ -71,6 +75,7 @@ impl Debugger {
         self.expanded.clear();
         self.seen_stops = 0;
         self.waiting = None;
+        self.failure_seen = false;
         self.session = Some(Session::start(ctx, req, breakpoints, self.watches.clone()));
         self.panel = true;
     }
@@ -106,6 +111,13 @@ impl Debugger {
             let why = s.adapter.map(|a| a.why()).unwrap_or("Débogage");
             crate::tools::want(id, t(why));
             self.waiting = Some((id, sess.request.clone()));
+        }
+        if let Status::Ended(Some(e)) = &s.status
+            && !e.is_empty()
+            && !self.failure_seen
+        {
+            self.failure_seen = true;
+            return Some(Action::Check(s.adapter.map(lang_of_adapter)));
         }
         if s.stops != self.seen_stops {
             self.seen_stops = s.stops;
@@ -178,6 +190,9 @@ impl Debugger {
                     if tool(ui, "close", Glyph::Close, t("Fermer"), true) {
                         action = Some(Action::Close);
                     }
+                    if ui.small_button(t("Valider la configuration")).on_hover_text(t("Ce qui manque pour déboguer, et comment le compléter")).clicked() {
+                        action = Some(Action::Check(None));
+                    }
                 });
             });
             return action;
@@ -224,6 +239,9 @@ impl Debugger {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if tool(ui, "close", Glyph::Close, t("Fermer"), true) {
                     action = Some(Action::Close);
+                }
+                if ui.small_button(t("Valider la configuration")).on_hover_text(t("Ce qui manque pour déboguer, et comment le compléter")).clicked() {
+                    action = Some(Action::Check(s.adapter.map(lang_of_adapter)));
                 }
             });
         });
@@ -502,6 +520,16 @@ impl Debugger {
             self.edit = Some(BpEdit { path, line, condition: cond, log, disabled, at });
         }
         out
+    }
+}
+
+/// Le langage d'un adaptateur.
+pub fn lang_of_adapter(a: launch::Adapter) -> launch::Lang {
+    match a {
+        launch::Adapter::Debugpy => launch::Lang::Python,
+        launch::Adapter::JsDebug => launch::Lang::Js,
+        launch::Adapter::PhpDebug => launch::Lang::Php,
+        launch::Adapter::CodeLldb => launch::Lang::Rust,
     }
 }
 
