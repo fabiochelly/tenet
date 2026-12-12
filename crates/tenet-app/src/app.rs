@@ -3527,8 +3527,22 @@ impl App {
     }
 
     /// Ouvre un fichier sur une ligne, le curseur sur `name` s'il y figure.
+    /// `line` vient de l'index, donc du fichier sur le disque : si le fichier est ouvert et modifié
+    /// sans être enregistré (des lignes ajoutées plus haut), la ligne est recalée sur l'onglet.
     fn open_at_name(&mut self, ctx: &egui::Context, path: &Path, line: usize, name: &str) {
-        let col = std::fs::read_to_string(path).ok().and_then(|t| t.lines().nth(line).and_then(|l| l.find(name).map(|b| l[..b].chars().count()))).unwrap_or(0);
+        let disk = std::fs::read_to_string(path).ok();
+        let live = self.tabs.iter_mut().find_map(|t| match t {
+            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some(&mut e.doc),
+            _ => None,
+        });
+        let (line, col) = match live {
+            Some(doc) => {
+                let line = relocate_line(doc, disk.as_deref(), line, name);
+                let text = doc.line_text(line);
+                (line, text.find(name).map_or(0, |b| text[..b].chars().count()))
+            }
+            None => (line, disk.as_deref().and_then(|t| t.lines().nth(line).and_then(|l| l.find(name).map(|b| l[..b].chars().count()))).unwrap_or(0)),
+        };
         self.open(ctx, path, Some((line, col)));
     }
 
@@ -10914,5 +10928,45 @@ mod nav_tests {
         tree.flat(&dir, &[], &mut flat);
         assert_eq!(flat.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// La ligne `line` du fichier sur le disque, retrouvée dans le document ouvert (qui peut avoir des
+/// lignes en plus ou en moins) : la même ligne de texte, la plus proche ; sinon la déclaration de
+/// `name` la plus proche dans le plan ; sinon `line`, bornée.
+fn relocate_line(doc: &mut Document, disk: Option<&str>, line: usize, name: &str) -> usize {
+    let last = doc.len_lines().saturating_sub(1);
+    if let Some(want) = disk.and_then(|t| t.lines().nth(line)).map(str::trim).filter(|w| !w.is_empty()) {
+        if line <= last && doc.line_text(line).trim() == want {
+            return line;
+        }
+        let found = (0..=last).filter(|&l| doc.line_text(l).trim() == want).min_by_key(|&l| l.abs_diff(line));
+        if let Some(l) = found {
+            return l;
+        }
+    }
+    doc.outline_sync().iter().filter(|i| i.name == name).map(|i| i.line).min_by_key(|l| l.abs_diff(line)).unwrap_or(line.min(last))
+}
+
+#[cfg(test)]
+mod relocate_tests {
+    use super::relocate_line;
+    use tenet_core::Document;
+
+    /// Cinq lignes tapées plus haut, pas encore enregistrées : la ligne de l'index (le disque) est
+    /// recalée sur l'onglet ; une méthode homonyme plus loin n'attire pas le saut.
+    #[test]
+    fn index_line_follows_unsaved_lines() {
+        let disk = "<?php\nclass A {\n    function f() { return $this->g(); }\n    public function g() {}\n}\nclass B { public function g() {} }\n";
+        let live = disk.replacen("class A {\n", "class A {\n// 1\n// 2\n// 3\n// 4\n// 5\n", 1);
+        let mut doc = Document::new(&live, tenet_core::Language::Php);
+        assert_eq!(relocate_line(&mut doc, Some(disk), 3, "g"), 8);
+        // Ligne enlevée au-dessus.
+        let shorter = disk.replacen("<?php\n", "", 1);
+        let mut doc = Document::new(&shorter, tenet_core::Language::Php);
+        assert_eq!(relocate_line(&mut doc, Some(disk), 3, "g"), 2);
+        // Sans le disque : le plan, au plus proche.
+        let mut doc = Document::new(&live, tenet_core::Language::Php);
+        assert_eq!(relocate_line(&mut doc, None, 3, "g"), 8);
     }
 }
