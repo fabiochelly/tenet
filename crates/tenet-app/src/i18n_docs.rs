@@ -1,0 +1,260 @@
+//! Traductions des descriptions des clés de settings.json (tirées des commentaires de
+//! `Settings`) : anglais et espagnol, lues par `t_doc`.
+
+pub const TABLE: &[(&str, &str, &str)] = &[
+    (
+        "Langue de l'interface : « auto » (celle du système), « fr », « en » ou « es ».",
+        "Interface language: “auto” (the system's), “fr”, “en” or “es”.",
+        "Idioma de la interfaz: «auto» (el del sistema), «fr», «en» o «es».",
+    ),
+    (
+        "Police de code (famille fontconfig) ; à défaut, la première de MonoLisa, JetBrains Mono…",
+        "Code font (fontconfig family); otherwise the first of MonoLisa, JetBrains Mono…",
+        "Fuente del código (familia fontconfig); si no, la primera de MonoLisa, JetBrains Mono…",
+    ),
+    (
+        "Police de l'interface (menus, onglets, panneaux) : un nom de famille installée. À défaut, celle du système : San Francisco sur macOS, Segoe UI sur Windows, Inter sur Linux.",
+        "Interface font (menus, tabs, panels): the name of an installed family. Otherwise the system's: San Francisco on macOS, Segoe UI on Windows, Inter on Linux.",
+        "Fuente de la interfaz (menús, pestañas, paneles): el nombre de una familia instalada. Si no, la del sistema: San Francisco en macOS, Segoe UI en Windows, Inter en Linux.",
+    ),
+    (
+        "Taille de la police de code, en points (Ctrl-molette la change le temps de la session).",
+        "Code font size, in points (Ctrl-wheel changes it for the session).",
+        "Tamaño de la fuente del código, en puntos (Ctrl-rueda lo cambia durante la sesión).",
+    ),
+    (
+        "Taille de la police de l'interface, en points.",
+        "Interface font size, in points.",
+        "Tamaño de la fuente de la interfaz, en puntos.",
+    ),
+    (
+        "Taille de la police du terminal, en points ; à défaut, celle du code.",
+        "Terminal font size, in points; otherwise the code's.",
+        "Tamaño de la fuente del terminal, en puntos; si no, el del código.",
+    ),
+    (
+        "Hauteur de ligne de l'éditeur, en multiple de la taille de police.",
+        "Editor line height, as a multiple of the font size.",
+        "Altura de línea del editor, como múltiplo del tamaño de la fuente.",
+    ),
+    (
+        "Fine ligne entre les méthodes, comme IntelliJ.",
+        "Thin line between methods, like IntelliJ.",
+        "Línea fina entre los métodos, como en IntelliJ.",
+    ),
+    (
+        "Retour à la ligne automatique : extensions des fichiers dont les longues lignes se coupent au bord de la fenêtre dès l'ouverture (ex. : [\"md\", \"txt\"]). Pour un onglet, Affichage › Retour à la ligne automatique l'active ou le désactive.",
+        "Soft wrap: extensions of the files whose long lines wrap at the window edge when opened (e.g. [\"md\", \"txt\"]). For one tab, View › Soft Wrap turns it on or off.",
+        "Ajuste de línea: extensiones de los archivos cuyas líneas largas se cortan en el borde de la ventana al abrirlos (p. ej. [\"md\", \"txt\"]). Para una pestaña, Ver › Ajuste de línea lo activa o desactiva.",
+    ),
+    (
+        "Défilement amorti (molette, touches, sauts) ; le pavé tactile reste direct.",
+        "Smooth scrolling (wheel, keys, jumps); the trackpad stays direct.",
+        "Desplazamiento suave (rueda, teclas, saltos); el panel táctil sigue directo.",
+    ),
+    (
+        "Lignes par cran de molette.",
+        "Lines per wheel notch.",
+        "Líneas por paso de la rueda.",
+    ),
+    (
+        "Pavé tactile : multiplicateur de vitesse, et élan au lâcher.",
+        "Trackpad: speed multiplier, and inertia on release.",
+        "Panel táctil: multiplicador de velocidad e inercia al soltar.",
+    ),
+    (
+        "Aide aux paramètres pendant la saisie d'un appel, et documentation au survol.",
+        "Parameter hints while typing a call, and documentation on hover.",
+        "Ayuda de parámetros al escribir una llamada, y documentación al pasar el ratón.",
+    ),
+    (
+        "Un guillemet ou une parenthèse tapé sur une sélection l'encadre.",
+        "A quote or bracket typed over a selection wraps it.",
+        "Una comilla o un paréntesis escrito sobre una selección la rodea.",
+    ),
+    (
+        "Durées de frappe et d'image dans la barre d'état (diagnostic).",
+        "Keystroke and frame times in the status bar (diagnostics).",
+        "Tiempos de tecleo y de fotograma en la barra de estado (diagnóstico).",
+    ),
+    (
+        "Noms des paramètres devant les valeurs littérales des appels.",
+        "Parameter names before the literal values of calls.",
+        "Nombres de los parámetros delante de los valores literales de las llamadas.",
+    ),
+    (
+        "Pastilles sur les occurrences du nom sous le curseur.",
+        "Marks on the occurrences of the name under the cursor.",
+        "Marcas en las apariciones del nombre bajo el cursor.",
+    ),
+    (
+        "Variables inutilisées et code mort atténués, variables réaffectées soulignées.",
+        "Unused variables and dead code dimmed, reassigned variables underlined.",
+        "Variables sin usar y código muerto atenuados, variables reasignadas subrayadas.",
+    ),
+    (
+        "Requêtes SQL écrites sur plusieurs lignes : trait lumineux à leur gauche et étiquette « SQL » (avec la base qui les valide).",
+        "SQL queries written over several lines: a glowing line on their left and an “SQL” label (with the database that validates them).",
+        "Consultas SQL escritas en varias líneas: trazo luminoso a su izquierda y etiqueta «SQL» (con la base que las valida).",
+    ),
+    (
+        "Inspections de tenet (PHP) : appels, noms inconnus, erreurs fatales, fautes de frappe.",
+        "Tenet's inspections (PHP): calls, unknown names, fatal errors, typos.",
+        "Inspecciones de Tenet (PHP): llamadas, nombres desconocidos, errores fatales, erratas.",
+    ),
+    (
+        "Inspections désactivées partout, par code (« possibly-null-array-access »…). Pour un fichier, une fonction ou une ligne : un commentaire `@noinspection code` (Alt-Entrée).",
+        "Inspections disabled everywhere, by code (“possibly-null-array-access”…). For a file, a function or a line: a `@noinspection code` comment (Alt-Enter).",
+        "Inspecciones desactivadas en todas partes, por código («possibly-null-array-access»…). Para un archivo, una función o una línea: un comentario `@noinspection code` (Alt-Intro).",
+    ),
+    (
+        "Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).",
+        "Number of usages at the end of the line of classes, functions and methods (click: the usages).",
+        "Número de usos al final de la línea de clases, funciones y métodos (clic: los usos).",
+    ),
+    (
+        "Fil d'Ariane au-dessus de l'éditeur (fichier › espace de noms › classe › méthode), en PHP, Python, JavaScript et TypeScript. Désactivé par défaut.",
+        "Breadcrumbs above the editor (file › namespace › class › method), in PHP, Python, JavaScript and TypeScript. Off by default.",
+        "Ruta de navegación sobre el editor (archivo › espacio de nombres › clase › método), en PHP, Python, JavaScript y TypeScript. Desactivada por defecto.",
+    ),
+    (
+        "Look des onglets : « pill » (boutons), « neon » (lueur néon bleue au pied), « ember » (lueur orange au pied), « chrome » (onglet actif fondu dans l'éditeur), « segmented » (contrôle segmenté), « minimal » (texte seul, trait fondu au pied), « prism » (contour dégradé), « inset » (onglet enfoncé), « glass » (verre fumé), « ice » (verre teinté cyan), « obsidian » (verre noir, lumière d'accent). Survoler une valeur au-dessus de settings.json montre un aperçu.",
+        "Tab look: “pill” (buttons), “neon” (blue neon glow at the bottom), “ember” (orange glow at the bottom), “chrome” (active tab blended into the editor), “segmented” (segmented control), “minimal” (text only, faded line at the bottom), “prism” (gradient outline), “inset” (sunken tab), “glass” (smoked glass), “ice” (cyan-tinted glass), “obsidian” (black glass, accent light). Hovering a value above settings.json shows a preview.",
+        "Aspecto de las pestañas: «pill» (botones), «neon» (brillo neón azul abajo), «ember» (brillo naranja abajo), «chrome» (pestaña activa fundida con el editor), «segmented» (control segmentado), «minimal» (solo texto, trazo difuminado abajo), «prism» (contorno degradado), «inset» (pestaña hundida), «glass» (cristal ahumado), «ice» (cristal teñido de cian), «obsidian» (cristal negro, luz de acento). Pasar el ratón sobre un valor encima de settings.json muestra una vista previa.",
+    ),
+    (
+        "Occurrences du nom sous le curseur : « fill », « underline », « halo », « frame », « brackets », ou une forme et une couleur : « brackets-white » « brackets-pink » « brackets-gold » « brackets-blue » « frame-white » « frame-pink » « frame-gold » « frame-blue ».",
+        "Occurrences of the name under the cursor: “fill”, “underline”, “halo”, “frame”, “brackets”, or a shape and a color: “brackets-white” “brackets-pink” “brackets-gold” “brackets-blue” “frame-white” “frame-pink” “frame-gold” “frame-blue”.",
+        "Apariciones del nombre bajo el cursor: «fill», «underline», «halo», «frame», «brackets», o una forma y un color: «brackets-white» «brackets-pink» «brackets-gold» «brackets-blue» «frame-white» «frame-pink» «frame-gold» «frame-blue».",
+    ),
+    (
+        "Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white » (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol), « minimal » (pouce seul, qui s'efface quand on ne défile plus).",
+        "Scrollbar thumb: “frame” (accent outline, default), “frame-white” (the same outline, in white), “glass” (light glass, one-pixel rim), “pill” (thin pill that widens on hover), “line” (accent line that turns into a thumb on hover), “minimal” (thumb only, fades out when you stop scrolling).",
+        "Control de la barra de desplazamiento: «frame» (marco de acento, por defecto), «frame-white» (el mismo marco, en blanco), «glass» (cristal claro, borde de un píxel), «pill» (píldora fina que se ensancha al pasar el ratón), «line» (trazo de acento que se convierte en control al pasar el ratón), «minimal» (solo el control, que se desvanece al dejar de desplazarse).",
+    ),
+    (
+        "Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).",
+        "Corner radius of the scrollbar thumb, in pixels (0: square corners, 11 at most).",
+        "Radio de las esquinas del control de la barra de desplazamiento, en píxeles (0: esquinas rectas, 11 como máximo).",
+    ),
+    (
+        "Apparence des sélections : « classic », « soft », « outline », « glow », « violet », « cyan », « graphite ».",
+        "Look of selections: “classic”, “soft”, “outline”, “glow”, “violet”, “cyan”, “graphite”.",
+        "Aspecto de las selecciones: «classic», «soft», «outline», «glow», «violet», «cyan», «graphite».",
+    ),
+    (
+        "Couleurs du code : « graphite », « tokyo », « darcula », « vscode », « catppuccin », « rosepine », « kanagawa », « neon », « onedark », « dracula », « alabaster ». Survoler une valeur au-dessus de settings.json montre un aperçu.",
+        "Code colors: “graphite”, “tokyo”, “darcula”, “vscode”, “catppuccin”, “rosepine”, “kanagawa”, “neon”, “onedark”, “dracula”, “alabaster”. Hovering a value above settings.json shows a preview.",
+        "Colores del código: «graphite», «tokyo», «darcula», «vscode», «catppuccin», «rosepine», «kanagawa», «neon», «onedark», «dracula», «alabaster». Pasar el ratón sobre un valor encima de settings.json muestra una vista previa.",
+    ),
+    (
+        "Autocomplétion par l'IA (texte fantôme, Tab), jamais dans settings.json ; modèle local (llama.cpp) par défaut, voir ai_completion_provider : serveur (hôte:port, démarré par tenet s'il ne répond pas), modèle GGUF (vide : Qwen2.5-Coder 1.5B dans ~/.local/share/tenet), lignes au plus, pause de frappe avant la demande (350 ms au moins pour une IA distante).",
+        "AI completion (ghost text, Tab), never in settings.json; local model (llama.cpp) by default, see ai_completion_provider: server (host:port, started by tenet if it does not answer), GGUF model (empty: Qwen2.5-Coder 1.5B in ~/.local/share/tenet), max lines, typing pause before the request (at least 350 ms for a remote AI).",
+        "Autocompletado por IA (texto fantasma, Tab), nunca en settings.json; modelo local (llama.cpp) por defecto, ver ai_completion_provider: servidor (host:puerto, lo inicia tenet si no responde), modelo GGUF (vacío: Qwen2.5-Coder 1.5B en ~/.local/share/tenet), líneas como máximo, pausa de tecleo antes de la petición (350 ms como mínimo para una IA remota).",
+    ),
+    (
+        "Qui propose l'autocomplétion : « local » (modèle sur la machine, rien n'en sort), « gemini » (clé gemini_key, modèle gemini_completion_model) ou « claude » (Claude Code et votre abonnement, sans clé ; modèle claude_completion_model). Seules quelques dizaines de lignes autour du curseur partent, jamais le fichier entier ; chaque demande compte dans le quota ou les limites de l'abonnement.",
+        "Who provides completion: “local” (model on the machine, nothing leaves it), “gemini” (key gemini_key, model gemini_completion_model) or “claude” (Claude Code and your subscription, no key; model claude_completion_model). Only a few dozen lines around the cursor are sent, never the whole file; each request counts against the quota or the subscription limits.",
+        "Quién propone el autocompletado: «local» (modelo en la máquina, nada sale de ella), «gemini» (clave gemini_key, modelo gemini_completion_model) o «claude» (Claude Code y tu suscripción, sin clave; modelo claude_completion_model). Solo se envían unas decenas de líneas alrededor del cursor, nunca el archivo entero; cada petición cuenta en la cuota o en los límites de la suscripción.",
+    ),
+    (
+        "Modèle Gemini de l'autocomplétion (tout identifiant accepté ; tarif affiché au survol). Vide : gemini-3.1-flash-lite. Proposés : « gemini-3.1-flash-lite » « gemini-3.5-flash-lite » « gemini-2.5-flash-lite » « gemini-3-flash-preview ».",
+        "Gemini model for completion (any identifier accepted; price shown on hover). Empty: gemini-3.1-flash-lite. Suggested: “gemini-3.1-flash-lite” “gemini-3.5-flash-lite” “gemini-2.5-flash-lite” “gemini-3-flash-preview”.",
+        "Modelo Gemini del autocompletado (se acepta cualquier identificador; precio al pasar el ratón). Vacío: gemini-3.1-flash-lite. Propuestos: «gemini-3.1-flash-lite» «gemini-3.5-flash-lite» «gemini-2.5-flash-lite» «gemini-3-flash-preview».",
+    ),
+    (
+        "Modèle Claude de l'autocomplétion : « haiku » « sonnet » (ou un identifiant complet). Vide : haiku, le plus rapide.",
+        "Claude model for completion: “haiku” “sonnet” (or a full identifier). Empty: haiku, the fastest.",
+        "Modelo Claude del autocompletado: «haiku» «sonnet» (o un identificador completo). Vacío: haiku, el más rápido.",
+    ),
+    (
+        "Qui rédige les messages de commit (plus rares, ils demandent un meilleur texte) : « local » (modèle sur la machine, rien n'en sort), « gemini » (clé gemini_key, modèle gemini_commit_model) ou « claude » (Claude Code et votre abonnement, sans clé ; modèle claude_commit_model).",
+        "Who writes commit messages (rarer, they call for better text): “local” (model on the machine, nothing leaves it), “gemini” (key gemini_key, model gemini_commit_model) or “claude” (Claude Code and your subscription, no key; model claude_commit_model).",
+        "Quién redacta los mensajes de commit (más escasos, piden un texto mejor): «local» (modelo en la máquina, nada sale de ella), «gemini» (clave gemini_key, modelo gemini_commit_model) o «claude» (Claude Code y tu suscripción, sin clave; modelo claude_commit_model).",
+    ),
+    (
+        "Qui rédige les textes courants, fréquents (PHPDoc, corriger, expliquer, failles) : « local », « gemini » (modèle gemini_model) ou « claude » (modèle claude_doc_model). L'autocomplétion a son propre choix : ai_completion_provider.",
+        "Who writes everyday, frequent texts (PHPDoc, fix, explain, vulnerabilities): “local”, “gemini” (model gemini_model) or “claude” (model claude_doc_model). Completion has its own choice: ai_completion_provider.",
+        "Quién redacta los textos habituales, frecuentes (PHPDoc, corregir, explicar, vulnerabilidades): «local», «gemini» (modelo gemini_model) o «claude» (modelo claude_doc_model). El autocompletado tiene su propia elección: ai_completion_provider.",
+    ),
+    (
+        "Fichier du modèle local instruct (chemin d'un .gguf), quand commit_model ou doc_model vaut local. Vide : le plus petit fichier dont le nom contient instruct dans ~/.local/share/tenet/models, sinon le modèle de l'autocomplétion (plus sommaire).",
+        "Local instruct model file (path to a .gguf), when commit_model or doc_model is local. Empty: the smallest file whose name contains instruct in ~/.local/share/tenet/models, otherwise the completion model (more basic).",
+        "Archivo del modelo local instruct (ruta de un .gguf), cuando commit_model o doc_model vale local. Vacío: el archivo más pequeño cuyo nombre contiene instruct en ~/.local/share/tenet/models; si no, el modelo del autocompletado (más sencillo).",
+    ),
+    (
+        "Clé de l'API Gemini (aistudio.google.com). Vide : la variable d'environnement GEMINI_API_KEY.",
+        "Gemini API key (aistudio.google.com). Empty: the GEMINI_API_KEY environment variable.",
+        "Clave de la API de Gemini (aistudio.google.com). Vacía: la variable de entorno GEMINI_API_KEY.",
+    ),
+    (
+        "Modèle Gemini des textes courants (tout identifiant accepté ; tarif affiché au survol). Vide : gemini-3.1-flash-lite. Proposés : « gemini-3.1-flash-lite » « gemini-3.5-flash-lite » « gemini-2.5-flash-lite » « gemini-3-flash-preview » « gemini-3.6-flash » « gemini-3.8-flash » « gemini-4-hydrogen » « gemini-4-neon » « gemini-4-carbon » « gemini-3.1-pro-preview ».",
+        "Gemini model for everyday texts (any identifier accepted; price shown on hover). Empty: gemini-3.1-flash-lite. Suggested: “gemini-3.1-flash-lite” “gemini-3.5-flash-lite” “gemini-2.5-flash-lite” “gemini-3-flash-preview” “gemini-3.6-flash” “gemini-3.8-flash” “gemini-4-hydrogen” “gemini-4-neon” “gemini-4-carbon” “gemini-3.1-pro-preview”.",
+        "Modelo Gemini de los textos habituales (se acepta cualquier identificador; precio al pasar el ratón). Vacío: gemini-3.1-flash-lite. Propuestos: «gemini-3.1-flash-lite» «gemini-3.5-flash-lite» «gemini-2.5-flash-lite» «gemini-3-flash-preview» «gemini-3.6-flash» «gemini-3.8-flash» «gemini-4-hydrogen» «gemini-4-neon» «gemini-4-carbon» «gemini-3.1-pro-preview».",
+    ),
+    (
+        "Modèle Gemini des messages de commit (tout identifiant accepté ; tarif affiché au survol). Vide : gemini-3.8-flash. Proposés : « gemini-3.8-flash » « gemini-3.6-flash » « gemini-3.5-flash-lite » « gemini-3.1-flash-lite » « gemini-4-hydrogen » « gemini-4-neon » « gemini-4-carbon » « gemini-3.1-pro-preview ».",
+        "Gemini model for commit messages (any identifier accepted; price shown on hover). Empty: gemini-3.8-flash. Suggested: “gemini-3.8-flash” “gemini-3.6-flash” “gemini-3.5-flash-lite” “gemini-3.1-flash-lite” “gemini-4-hydrogen” “gemini-4-neon” “gemini-4-carbon” “gemini-3.1-pro-preview”.",
+        "Modelo Gemini de los mensajes de commit (se acepta cualquier identificador; precio al pasar el ratón). Vacío: gemini-3.8-flash. Propuestos: «gemini-3.8-flash» «gemini-3.6-flash» «gemini-3.5-flash-lite» «gemini-3.1-flash-lite» «gemini-4-hydrogen» «gemini-4-neon» «gemini-4-carbon» «gemini-3.1-pro-preview».",
+    ),
+    (
+        "Modèle Claude des messages de commit : « sonnet » « opus » « haiku » (ou un identifiant complet). Vide : sonnet.",
+        "Claude model for commit messages: “sonnet” “opus” “haiku” (or a full identifier). Empty: sonnet.",
+        "Modelo Claude de los mensajes de commit: «sonnet» «opus» «haiku» (o un identificador completo). Vacío: sonnet.",
+    ),
+    (
+        "Modèle Claude des textes courants : « haiku » « sonnet » « opus ». Vide : haiku.",
+        "Claude model for everyday texts: “haiku” “sonnet” “opus”. Empty: haiku.",
+        "Modelo Claude de los textos habituales: «haiku» «sonnet» «opus». Vacío: haiku.",
+    ),
+    (
+        "Met en valeur la méthode où se trouve le curseur.",
+        "Highlights the method the cursor is in.",
+        "Resalta el método donde está el cursor.",
+    ),
+    (
+        "Fond de la méthode mise en valeur : « glass » (carte vitrée), « raised » (carte pleine un rien plus claire), « dark », « tint », « none ».",
+        "Background of the highlighted method: “glass” (glass card), “raised” (solid card, slightly lighter), “dark”, “tint”, “none”.",
+        "Fondo del método resaltado: «glass» (tarjeta de cristal), «raised» (tarjeta sólida algo más clara), «dark», «tint», «none».",
+    ),
+    (
+        "Cadre arrondi de la méthode mise en valeur : « thin » (trait fin), « dotted », « none ».",
+        "Rounded frame of the highlighted method: “thin” (thin line), “dotted”, “none”.",
+        "Marco redondeado del método resaltado: «thin» (trazo fino), «dotted», «none».",
+    ),
+    (
+        "Ctrl-Maj-N et Ctrl-Maj-F cherchent aussi dans les fichiers ignorés par git.",
+        "Ctrl-Shift-N and Ctrl-Shift-F also search files ignored by git.",
+        "Ctrl-Mayús-N y Ctrl-Mayús-F buscan también en los archivos ignorados por git.",
+    ),
+    (
+        "Dossiers jamais parcourus par la recherche ni l'index (motifs fd / rg).",
+        "Folders never walked by search or the index (fd / rg patterns).",
+        "Carpetas que nunca recorren la búsqueda ni el índice (patrones fd / rg).",
+    ),
+    (
+        "Analyseurs actifs : mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Les erreurs de syntaxe (tous langages) sont toujours signalées.",
+        "Active analyzers: mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Syntax errors (all languages) are always reported.",
+        "Analizadores activos: mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Los errores de sintaxis (todos los lenguajes) siempre se señalan.",
+    ),
+    (
+        "Serveurs de langage, par famille (« php », « typescript », « python », « rust ») : la commande à lancer, ou [] pour n'en utiliser aucun. Absent : le premier trouvé.",
+        "Language servers, by family (“php”, “typescript”, “python”, “rust”): the command to run, or [] to use none. Absent: the first one found.",
+        "Servidores de lenguaje, por familia («php», «typescript», «python», «rust»): el comando que se ejecuta, o [] para no usar ninguno. Ausente: el primero que se encuentre.",
+    ),
+    (
+        "Mémoire donnée à PHPStan.",
+        "Memory given to PHPStan.",
+        "Memoria asignada a PHPStan.",
+    ),
+    (
+        "Chemins des outils, quand ils ne sont ni dans le PATH ni dans les dossiers habituels (vendor/bin, node_modules/.bin, Mason, Zed). Ex. : { \"phpstan\": \"/opt/phpstan.phar\" }.",
+        "Tool paths, when they are neither in the PATH nor in the usual folders (vendor/bin, node_modules/.bin, Mason, Zed). E.g.: { \"phpstan\": \"/opt/phpstan.phar\" }.",
+        "Rutas de las herramientas, cuando no están ni en el PATH ni en las carpetas habituales (vendor/bin, node_modules/.bin, Mason, Zed). P. ej.: { \"phpstan\": \"/opt/phpstan.phar\" }.",
+    ),
+    (
+        "Commande des tests PHP (PHPUnit, Pest) quand ils ne tournent que dans un conteneur, par projet : clé = chemin ou nom du dossier du projet, « * » pour tous. Tenet y ajoute ses arguments (--teamcity, --filter, le fichier relatif à ce dossier) et la lance depuis le dossier de phpunit.xml ou de composer.json. Ex. : { \"monprojet\": \"docker compose exec -T php vendor/bin/phpunit\" }. Absent : vendor/bin/pest ou vendor/bin/phpunit du projet.",
+        "PHP test command (PHPUnit, Pest) when tests only run in a container, per project: key = path or name of the project folder, “*” for all. Tenet appends its arguments (--teamcity, --filter, the file relative to that folder) and runs it from the folder of phpunit.xml or composer.json. E.g.: { \"myproject\": \"docker compose exec -T php vendor/bin/phpunit\" }. Absent: the project's vendor/bin/pest or vendor/bin/phpunit.",
+        "Comando de los tests PHP (PHPUnit, Pest) cuando solo se ejecutan en un contenedor, por proyecto: clave = ruta o nombre de la carpeta del proyecto, «*» para todos. Tenet añade sus argumentos (--teamcity, --filter, el archivo relativo a esa carpeta) y lo ejecuta desde la carpeta de phpunit.xml o de composer.json. P. ej.: { \"miproyecto\": \"docker compose exec -T php vendor/bin/phpunit\" }. Ausente: vendor/bin/pest o vendor/bin/phpunit del proyecto.",
+    ),
+];
