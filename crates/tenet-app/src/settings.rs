@@ -60,9 +60,10 @@ pub struct Settings {
     /// Inspections désactivées partout, par code (« possibly-null-array-access »…). Pour un
     /// fichier, une fonction ou une ligne : un commentaire `@noinspection code` (Alt-Entrée).
     pub disabled_inspections: Vec<String>,
-    /// Diagnostics montrés dans l'éditeur : « errors » (les erreurs seulement), « important »
-    /// (erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la
-    /// gouttière et de la barre de défilement), « all » (tout, avec pastille et marque).
+    /// Diagnostics montrés : « errors » (les erreurs seulement), « warnings » (erreurs et
+    /// avertissements, rien d'autre : le plus simple pour ne plus voir les faibles), « important »
+    /// (en plus, les avertissements faibles en pointillé discret, hors de la gouttière et de la
+    /// barre de défilement), « all » (tout, avec pastille et marque).
     pub diagnostics_level: String,
     /// Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou
     /// « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en

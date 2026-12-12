@@ -18,6 +18,8 @@ use crate::suppress::code_of;
 pub enum Level {
     /// Les erreurs seulement.
     Errors,
+    /// Erreurs et avertissements ; les faibles et les informations cachés tout à fait.
+    Warnings,
     /// Erreurs et avertissements ; les avertissements faibles et les informations en discret.
     Important,
     /// Tout, chaque gravité avec son style.
@@ -28,6 +30,7 @@ impl Level {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "errors" | "error" => Self::Errors,
+            "warnings" | "warning" => Self::Warnings,
             "all" => Self::All,
             _ => Self::Important,
         }
@@ -37,7 +40,7 @@ impl Level {
     pub fn counts(self, d: &Diagnostic) -> bool {
         match self {
             Self::Errors => d.severity == Severity::Error,
-            Self::Important => d.severity >= Severity::Warning,
+            Self::Warnings | Self::Important => d.severity >= Severity::Warning,
             Self::All => true,
         }
     }
@@ -284,12 +287,15 @@ impl Rules {
 }
 
 /// Les diagnostics montrés au niveau `level` : doublons retirés ; au niveau « errors », les
-/// erreurs seulement (les autres niveaux gardent tout, le style fait la différence).
+/// erreurs seulement ; à « warnings », ni faibles ni informations (les autres niveaux gardent
+/// tout, le style fait la différence).
 pub fn shown(mut list: Vec<Diagnostic>, level: Level) -> Vec<Diagnostic> {
     dedupe_db_row(&mut list);
     dedupe_sources(&mut list);
-    if level == Level::Errors {
-        list.retain(|d| d.severity == Severity::Error);
+    match level {
+        Level::Errors => list.retain(|d| d.severity == Severity::Error),
+        Level::Warnings => list.retain(|d| d.severity >= Severity::Warning),
+        _ => {}
     }
     list
 }
@@ -412,6 +418,10 @@ mod tests {
         assert_eq!(shown(list(), Level::Errors).len(), 1);
         let imp: Vec<_> = shown(list(), Level::Important).into_iter().filter(|x| Level::Important.counts(x)).collect();
         assert_eq!(imp.len(), 2);
+        // « warnings » : les faibles ne sont même plus dans la liste (ni pointillé, ni compte).
+        assert_eq!(shown(list(), Level::Warnings).len(), 2);
+        assert_eq!(shown(list(), Level::Important).len(), 3);
+        assert_eq!(Level::parse("warnings"), Level::Warnings);
         assert_eq!(shown(list(), Level::All).into_iter().filter(|x| Level::All.counts(x)).count(), 3);
         let mut s = crate::settings::Settings::default();
         s.inspection_levels.insert("Y".into(), "weak".into());

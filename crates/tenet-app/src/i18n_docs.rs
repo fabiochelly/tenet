@@ -258,9 +258,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Comando de los tests PHP (PHPUnit, Pest) cuando solo se ejecutan en un contenedor, por proyecto: clave = ruta o nombre de la carpeta del proyecto, «*» para todos. Tenet añade sus argumentos (--teamcity, --filter, el archivo relativo a esa carpeta) y lo ejecuta desde la carpeta de phpunit.xml o de composer.json. P. ej.: { \"miproyecto\": \"docker compose exec -T php vendor/bin/phpunit\" }. Ausente: vendor/bin/pest o vendor/bin/phpunit del proyecto.",
     ),
     (
-        "Diagnostics montrés dans l'éditeur : « errors » (les erreurs seulement), « important » (erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la gouttière et de la barre de défilement), « all » (tout, avec pastille et marque).",
-        "Diagnostics shown in the editor: “errors” (errors only), “important” (errors and warnings; weak warnings as a discreet dotted line, out of the gutter and the scrollbar), “all” (everything, with dot and mark).",
-        "Diagnósticos mostrados en el editor: «errors» (solo los errores), «important» (errores y advertencias; las advertencias débiles en punteado discreto, fuera del margen y de la barra de desplazamiento), «all» (todo, con punto y marca).",
+        "Diagnostics montrés : « errors » (les erreurs seulement), « warnings » (erreurs et avertissements, rien d'autre : le plus simple pour ne plus voir les faibles), « important » (en plus, les avertissements faibles en pointillé discret, hors de la gouttière et de la barre de défilement), « all » (tout, avec pastille et marque).",
+        "Diagnostics shown: “errors” (errors only), “warnings” (errors and warnings, nothing else: the simplest way to stop seeing weak ones), “important” (plus weak warnings as a discreet dotted line, out of the gutter and the scrollbar), “all” (everything, with dot and mark).",
+        "Diagnósticos mostrados: «errors» (solo los errores), «warnings» (errores y advertencias, nada más: lo más sencillo para dejar de ver las débiles), «important» (además, las advertencias débiles en punteado discreto, fuera del margen y de la barra de desplazamiento), «all» (todo, con punto y marca).",
     ),
     (
         "Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en cochant. Par projet : le même objet dans `.tenet/inspections.json`.",
