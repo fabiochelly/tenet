@@ -148,7 +148,9 @@ fn french(what: &str, at_end: bool) -> String {
 
 /// Close to a keyword: one letter off, or two swapped.
 fn near(w: &str, k: &str) -> bool {
-    if w == k {
+    // Une distance de 1 exige des longueurs voisines : sans ce test, un premier mot de 10 Mo
+    // allouait une matrice de 10 M lignes par mot-clé.
+    if w == k || w.len().abs_diff(k.len()) > 1 {
         return false;
     }
     let (a, b) = (w.as_bytes(), k.as_bytes());

@@ -8,6 +8,8 @@
 //!   cargo test --release -p tenet-app bench_ -- --ignored --nocapture --test-threads=1
 //! Variables : TENET_BENCH_ONLY=nom[,nom] (scénarios à jouer), TENET_BENCH_BUDGET=ms (défaut 16),
 //! TENET_BENCH_OUT=fichier (le rapport, en plus de la sortie).
+//! Le corpus extrême partagé avec tenet-core (scénarios `extreme_*`, voir bench/extreme.rs) :
+//! TENET_EXTREME_HEAVY=1 pour l'échelle lourde.
 //!
 //! Le test met HOME et les dossiers XDG dans un dossier temporaire : réglages, état, caches et
 //! journaux de l'utilisateur ne sont ni lus ni touchés ; aucun serveur de langage n'y est trouvé.
@@ -24,6 +26,7 @@ pub(super) mod corpus;
 pub(super) mod navigation;
 pub(super) mod views;
 pub(super) mod hex;
+pub(super) mod extreme;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];
@@ -344,6 +347,7 @@ fn scenarios() -> Vec<Scenario> {
     v.extend(navigation::scenarios());
     v.extend(views::scenarios());
     v.extend(hex::scenarios());
+    v.extend(extreme::scenarios());
     v
 }
 
@@ -356,6 +360,9 @@ fn remove_bench_dir(base: &Path) {
         use std::os::unix::fs::PermissionsExt;
         for locked in ["projet/weird/locked_dir", "projet/weird/locked.php"] {
             let _ = std::fs::set_permissions(base.join(locked), std::fs::Permissions::from_mode(0o755));
+        }
+        for dir in ["extreme/speciaux", "extreme/projet", "extreme/projet/tree"] {
+            extreme::xcorpus::unlock(&base.join(dir));
         }
     }
     let _ = std::fs::remove_dir_all(base);

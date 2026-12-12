@@ -513,6 +513,56 @@ pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> V
     out
 }
 
+/// Profondeur (en colonnes de structure de bloc) au-delà de laquelle le texte YAML n'est pas
+/// analysé. Le scanner de tree-sitter-yaml 0.7 sérialise sa pile d'indentations (4 octets par
+/// niveau) en ne vérifiant la taille du tampon (1 024 octets) qu'avant chaque niveau : dès 254
+/// niveaux il déborde, et l'assertion `length <= 1024` de tree-sitter fait avorter le processus
+/// entier (SIGABRT, impossible à rattraper). Chaque niveau de bloc commence à une colonne
+/// strictement plus grande que le précédent, à la fin du préfixe d'indentation et d'indicateurs
+/// (`- `, `? `, `: `) de sa ligne : borner ce préfixe borne la pile.
+pub const YAML_MAX_BLOCK_COLUMN: usize = 200;
+
+/// Le texte YAML ferait-il avorter le scanner (voir YAML_MAX_BLOCK_COLUMN) ?
+pub fn yaml_too_deep(rope: &Rope) -> bool {
+    yaml_too_deep_chunks(rope.chunks().map(str::as_bytes))
+}
+
+/// [`yaml_too_deep`] sur un texte d'un seul tenant.
+pub fn yaml_text_too_deep(text: &str) -> bool {
+    yaml_too_deep_chunks(std::iter::once(text.as_bytes()))
+}
+
+pub fn yaml_too_deep_chunks<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut prefix = 0usize;
+    let mut in_prefix = true;
+    for chunk in chunks {
+        for &b in chunk {
+            if b == b'\n' || b == b'\r' {
+                prefix = 0;
+                in_prefix = true;
+            } else if in_prefix {
+                if matches!(b, b' ' | b'\t' | b'-' | b'?' | b':') {
+                    prefix += 1;
+                    if prefix > YAML_MAX_BLOCK_COLUMN {
+                        return true;
+                    }
+                } else {
+                    in_prefix = false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// L'analyse, sauf pour un texte qui ferait avorter la grammaire (YAML trop profond).
+fn parse_lang(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
+    if lang == Language::Yaml && yaml_too_deep(rope) {
+        return None;
+    }
+    parse(parser, rope, old)
+}
+
 fn parse(parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
     let len = rope.len_bytes();
     let mut read = |byte: usize, _: Point| -> std::borrow::Cow<'_, [u8]> {
@@ -603,12 +653,12 @@ impl Syntax {
         let mut parser = Parser::new();
         parser.set_language(&grammar(lang)?).ok()?;
         let (config, tree) = match config_cell(lang).get() {
-            Some(config) => (*config, parse(&mut parser, rope, None)),
+            Some(config) => (*config, parse_lang(lang, &mut parser, rope, None)),
             // Premier fichier de ce langage : ses requêtes se compilent (75 ms pour PHP) sur un
             // autre fil pendant que celui-ci analyse le texte, qui n'en a pas besoin.
             None => std::thread::scope(|s| {
                 let compiling = s.spawn(|| config(lang));
-                let tree = parse(&mut parser, rope, None);
+                let tree = parse_lang(lang, &mut parser, rope, None);
                 (compiling.join().ok().flatten(), tree)
             }),
         };
@@ -639,7 +689,7 @@ impl Syntax {
         self.job = None;
         self.stale = false;
         let t = std::time::Instant::now();
-        self.tree = parse(&mut self.parser, rope, self.tree.as_ref());
+        self.tree = parse_lang(self.language, &mut self.parser, rope, self.tree.as_ref());
         // Un petit fichier reste analysé sur place (une machine chargée ne doit pas le
         // faire basculer).
         self.slow = rope.len_bytes() > 32 * 1024 && t.elapsed() > SLOW_REPARSE;
@@ -666,10 +716,10 @@ impl Syntax {
         {
             self.stale = false;
             let slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>> = Default::default();
-            let (out, old, rope) = (slot.clone(), self.tree.clone(), rope.clone());
+            let (out, old, rope, language) = (slot.clone(), self.tree.clone(), rope.clone(), self.language);
             std::thread::spawn(move || {
                 let mut parser = Parser::new();
-                let tree = parser.set_language(&lang).ok().and_then(|_| parse(&mut parser, &rope, old.as_ref()));
+                let tree = parser.set_language(&lang).ok().and_then(|_| parse_lang(language, &mut parser, &rope, old.as_ref()));
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tree);
             });
             self.job = Some(Reparse { slot, edits: Vec::new() });
