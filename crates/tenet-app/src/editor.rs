@@ -142,6 +142,14 @@ pub struct ViewOptions<'a> {
     pub exec_line: Option<usize>,
     /// Pendant une pause : les valeurs des variables, en fin de ligne (comme IntelliJ).
     pub inline_values: &'a [(usize, String)],
+    /// Une session de débogage vit : le menu du clic droit propose ses commandes.
+    pub debugging: bool,
+    /// Pendant une pause : le survol demande la valeur sous la souris (même sans la
+    /// documentation au survol).
+    pub debug_hover: bool,
+    /// La carte de la valeur au survol (dessinée par l'application) : la souris peut y aller
+    /// sans fermer le survol, et la documentation se place sous elle.
+    pub debug_card: Rect,
 }
 
 /// L'apparence d'un point d'arrêt dans la gouttière.
@@ -595,6 +603,12 @@ pub struct EditorView {
     pub menu_request: Option<crate::commands::Cmd>,
     /// Place occupée par la bulle de documentation (la souris peut y aller sans la fermer).
     doc_rect: Rect,
+    /// Clic droit dans le texte : la position cliquée (« Ajouter à la surveillance »…).
+    pub menu_pos: Option<usize>,
+    /// Débogueur : la valeur au survol s'accroche à ce caractère ; l'éditeur rend où, à l'écran
+    /// (`debug_card_at` : sous le mot ; et le haut du mot, pour se placer au-dessus).
+    pub debug_anchor: Option<usize>,
+    pub debug_card_at: Option<(Pos2, f32)>,
     /// Pavé tactile : vitesse du geste en cours (points par seconde, lissée), heure du dernier
     /// déplacement, et élan après le lâcher.
     pad_velocity: Vec2,
@@ -659,6 +673,9 @@ impl Default for EditorView {
             link_word: None,
             menu_request: None,
             doc_rect: Rect::NOTHING,
+            menu_pos: None,
+            debug_anchor: None,
+            debug_card_at: None,
             pad_velocity: Vec2::ZERO,
             pad_last: None,
             pad_coast: Vec2::ZERO,
@@ -1620,10 +1637,17 @@ impl EditorView {
         }
         // Clic droit : édition, actions et demandes à l'IA locale.
         if !opts.blocked && !bp_right_click {
+            if response.secondary_clicked()
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                let text_left = rect.left() + gl.width;
+                self.menu_pos = (p.x >= text_left).then(|| self.pos_at(ui, doc, m, Rect::from_min_max(pos2(text_left, rect.top()), rect.max), p));
+            }
             response.context_menu(|ui| {
                 use crate::commands::{Cmd, entry};
                 ui.set_min_width(240.0);
-                for c in [Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::ShowIntentions), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)] {
+                let debug: &[Option<Cmd>] = if opts.debugging { &[None, Some(Cmd::DebugRunToCursor), Some(Cmd::DebugEvaluate), Some(Cmd::DebugAddWatch)] } else { &[] };
+                for c in [Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::ShowIntentions), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)].into_iter().chain(debug.iter().copied()) {
                     match c {
                         None => {
                             ui.separator();
@@ -1667,7 +1691,7 @@ impl EditorView {
         crate::prof::mark(&mut sp, "bulles");
         // ---- survol : la documentation du nom sous la souris, après un court arrêt.
         let pointer = hover_p.filter(|p| text_rect.contains(*p));
-        let over_doc = ui.ctx().pointer_hover_pos().is_some_and(|p| self.doc_rect.expand(6.0).contains(p));
+        let over_doc = ui.ctx().pointer_hover_pos().is_some_and(|p| self.doc_rect.expand(6.0).contains(p) || opts.debug_card.expand(6.0).contains(p));
         // Ctrl + survol (comme IntelliJ) : le nom se souligne et sa forme courte vient vite,
         // même sans la documentation au survol. Ctrl lâché, elle s'en va (le survol simple
         // reprend son délai).
@@ -1677,7 +1701,7 @@ impl EditorView {
             self.hover = None;
         }
         self.link_word = None;
-        if (opts.hover_docs || ctrl) && !over_doc {
+        if (opts.hover_docs || opts.debug_hover || ctrl) && !over_doc {
             let buttons = ui.input(|i| i.pointer.any_down());
             match pointer.filter(|_| !buttons) {
                 Some(p) => {
@@ -3232,9 +3256,15 @@ impl EditorView {
             ui.painter().with_clip_rect(text_rect).hline(x0..=x1, base, Stroke::new(1.0, theme::ACCENT_TEXT));
         }
         self.doc_rect = Rect::NOTHING;
+        // La valeur du débogueur sous le mot ; la documentation sous elle (« en tête »).
+        self.debug_card_at = self.debug_anchor.filter(|&a| a <= doc.rope.len_chars()).map(|a| {
+            let (x, y) = char_pos(a);
+            (pos2(x - 12.0, y + m.line_h + 4.0), y)
+        });
         if let Some(dp) = &self.doc_popup {
             let (x, y) = char_pos(doc.word_at(dp.anchor).start);
-            let below = y + m.line_h + 4.0;
+            let card = opts.debug_card;
+            let below = if card.is_positive() && card.top() > y { card.bottom() + 4.0 } else { y + m.line_h + 4.0 };
             let above = below + 200.0 > rect.bottom() && y > rect.top() + 200.0;
             let at = if above { pos2(x - 12.0, y - 4.0) } else { pos2(x - 12.0, below.max(param_rect.bottom() + 6.0)) };
             self.doc_rect = crate::docpop::draw(ui, dp, at, above, &m.font, bounds);
@@ -3254,6 +3284,11 @@ impl EditorView {
         if let Some(p) = sp {
             p.finish("  éditeur");
         }
+    }
+
+    /// La position survolée par la souris (dans le texte), s'il y en a une.
+    pub fn hovered(&self) -> Option<usize> {
+        self.hover.map(|h| h.0)
     }
 
     /// La bande de la barre verticale, et la hauteur du pouce.

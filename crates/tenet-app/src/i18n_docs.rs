@@ -68,6 +68,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Ayuda de parámetros al escribir una llamada, y documentación al pasar el ratón.",
     ),
     (
+        "Débogueur, pendant une pause : la valeur de la variable (ou de la sélection) sous la souris, en tête de l'infobulle, dépliable.",
+        "Debugger, while paused: the value of the variable (or selection) under the mouse, at the top of the tooltip, expandable.",
+        "Depurador, en pausa: el valor de la variable (o de la selección) bajo el ratón, al principio de la información emergente, desplegable.",
+    ),
+    (
         "Un guillemet ou une parenthèse tapé sur une sélection l'encadre.",
         "A quote or bracket typed over a selection wraps it.",
         "Una comilla o un paréntesis escrito sobre una selección la rodea.",

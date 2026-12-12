@@ -42,6 +42,9 @@ pub struct Settings {
     /// Aide aux paramètres pendant la saisie d'un appel, et documentation au survol.
     pub parameter_hints: bool,
     pub hover_docs: bool,
+    /// Débogueur, pendant une pause : la valeur de la variable (ou de la sélection) sous la
+    /// souris, en tête de l'infobulle, dépliable.
+    pub debug_hover_values: bool,
     /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre.
     pub surround_selection: bool,
     /// Durées de frappe et d'image dans la barre d'état (diagnostic).
@@ -202,6 +205,7 @@ impl Default for Settings {
             trackpad_inertia: true,
             parameter_hints: true,
             hover_docs: true,
+            debug_hover_values: true,
             surround_selection: true,
             show_frame_time: false,
             inlay_hints: true,
@@ -340,6 +344,8 @@ pub struct ProjectSession {
     pub breakpoints: Vec<crate::debug::Breakpoint>,
     /// Expressions surveillées du débogueur.
     pub watches: Vec<String>,
+    /// Points d'arrêt sur exception cochés, par adaptateur (absent : ceux par défaut).
+    pub debug_exceptions: std::collections::BTreeMap<String, Vec<String>>,
     /// Dossiers exclus : absents du Ctrl-clic et de la recherche dans le projet.
     pub excluded: Vec<PathBuf>,
     /// La base qui valide les requêtes SQL : (connexion le module base de données, base).
@@ -354,7 +360,7 @@ pub struct ProjectSession {
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), breakpoints: Vec::new(), watches: Vec::new(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), breakpoints: Vec::new(), watches: Vec::new(), debug_exceptions: Default::default(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false }
     }
 }
 

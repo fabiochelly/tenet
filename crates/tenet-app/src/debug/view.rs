@@ -9,7 +9,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, 
 
 use super::Breakpoint;
 use super::launch;
-use super::session::{LineKind, Order, Session, State, Status, Var};
+use super::session::{Eval, ExChoice, LineKind, Order, Session, Slot, State, Status, Var};
 use crate::i18n::{t, tr};
 use crate::{theme, widgets};
 
@@ -56,6 +56,37 @@ pub struct Debugger {
     pub edit: Option<BpEdit>,
     /// L'échec de la session a déjà ouvert la validation.
     failure_seen: bool,
+    /// Filtres d'exception cochés, par adaptateur (gardés avec la session du projet).
+    pub exceptions: ExChoice,
+    /// Valeur en cours de modification (double-clic) : conteneur, nom, texte.
+    editing: Option<(i64, String, String)>,
+    /// Valeur au survol de l'éditeur pendant une pause.
+    pub hover: Option<HoverCard>,
+    /// La fenêtre « Évaluer l'expression » (Alt-F8).
+    pub eval: Option<EvalDialog>,
+    /// Ajouté à la surveillance depuis l'infobulle ou la fenêtre : un message pour l'application.
+    pub note: Option<String>,
+}
+
+/// La valeur d'une expression sous la souris : la carte se place sous le mot, en tête de
+/// l'infobulle de documentation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverCard {
+    pub path: PathBuf,
+    /// L'expression, en caractères du document.
+    pub range: std::ops::Range<usize>,
+    pub expr: String,
+    /// La place occupée à la dernière image (la souris peut y aller sans la fermer).
+    pub rect: Rect,
+}
+
+/// La fenêtre « Évaluer l'expression ».
+#[derive(Clone, Debug, Default)]
+pub struct EvalDialog {
+    pub input: String,
+    /// L'expression envoyée, et l'arrêt où elle l'a été (réévaluée à l'arrêt suivant).
+    sent: Option<(String, u64)>,
+    focus: bool,
 }
 
 /// La fenêtre d'un point d'arrêt.
@@ -76,8 +107,54 @@ impl Debugger {
         self.seen_stops = 0;
         self.waiting = None;
         self.failure_seen = false;
-        self.session = Some(Session::start(ctx, req, breakpoints, self.watches.clone()));
+        self.editing = None;
+        self.hover = None;
+        self.session = Some(Session::start(ctx, req, breakpoints, self.watches.clone(), self.exceptions.clone()));
         self.panel = true;
+    }
+
+    /// Ajoute une expression à la surveillance (sans doublon).
+    pub fn add_watch(&mut self, expr: &str) {
+        let e = expr.trim();
+        if e.is_empty() {
+            return;
+        }
+        if !self.watches.iter().any(|w| w == e) {
+            self.watches.push(e.to_string());
+            self.set_watches();
+        }
+        self.panel = true;
+        self.note = Some(tr!("« {} » ajoutée à la surveillance", crate::debug::short(e, 60)));
+    }
+
+    /// Survol d'une expression pendant une pause : sa valeur est demandée.
+    pub fn hover_expr(&mut self, path: &Path, range: std::ops::Range<usize>, expr: String) {
+        if !self.paused() || expr.trim().is_empty() {
+            return;
+        }
+        if self.hover.as_ref().is_some_and(|h| h.expr == expr && h.range == range) {
+            return;
+        }
+        self.send(Order::Inspect(Slot::Hover, expr.clone()));
+        self.hover = Some(HoverCard { path: path.to_path_buf(), range, expr, rect: Rect::NOTHING });
+    }
+
+    /// La valeur à montrer pour la carte du survol : l'évaluation arrivée pour cette expression
+    /// (None tant qu'elle n'est pas là, ou si elle a échoué : rien à montrer).
+    pub fn hover_value(&self) -> Option<&Var> {
+        let h = self.hover.as_ref()?;
+        let e = self.snap.as_ref()?.hover.as_ref().filter(|e| e.expr == h.expr)?;
+        e.result.as_ref().ok()
+    }
+
+    /// Ouvre la fenêtre « Évaluer l'expression », préremplie (Alt-F8).
+    pub fn open_eval(&mut self, expr: &str) {
+        let mut d = EvalDialog { input: expr.trim().to_string(), sent: None, focus: true };
+        if !d.input.is_empty() && self.paused() {
+            self.send(Order::Inspect(Slot::Dialog, d.input.clone()));
+            d.sent = Some((d.input.clone(), self.snap.as_ref().map_or(0, |s| s.stops)));
+        }
+        self.eval = Some(d);
     }
 
     pub fn send(&self, o: Order) {
@@ -103,6 +180,32 @@ impl Debugger {
     /// de l'arrêt, proposer un outil).
     pub fn poll(&mut self) -> Option<Action> {
         self.snap = self.session.as_ref().map(Session::snapshot);
+        if !self.paused() {
+            self.hover = None;
+            self.editing = None;
+        }
+        // Une valeur dépliable arrivée pour le survol ou la fenêtre : son arbre s'ouvre.
+        if let Some(s) = &self.snap {
+            for e in [&s.hover, &s.inspect].into_iter().flatten() {
+                if let Ok(v) = &e.result
+                    && v.reference != 0
+                    && !self.expanded.contains(&-v.reference)
+                {
+                    self.expanded.insert(v.reference);
+                }
+            }
+        }
+        // La fenêtre « Évaluer » : réévaluée à chaque nouvel arrêt.
+        if let Some(d) = &mut self.eval
+            && let Some(s) = &self.snap
+            && s.paused()
+            && let Some((expr, at)) = &mut d.sent
+            && *at != s.stops
+        {
+            *at = s.stops;
+            let e = expr.clone();
+            self.send(Order::Inspect(Slot::Dialog, e));
+        }
         let s = self.snap.as_ref()?;
         if let Status::NeedTool(id) = s.status
             && self.waiting.is_none()
@@ -174,6 +277,12 @@ impl Debugger {
         }
         None
     }
+
+    /// Exécuter jusqu'à cette ligne (Alt-F9).
+    pub fn run_to_cursor(&mut self, path: &Path, line: usize) {
+        self.send(Order::RunToCursor(path.to_path_buf(), line));
+    }
+
 
     fn set_watches(&mut self) {
         self.send(Order::Watches(self.watches.clone()));
@@ -296,7 +405,10 @@ impl Debugger {
                 }
             });
         }
-        egui::ScrollArea::vertical().id_salt("dbg-frames-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        // Les points d'arrêt sur exception, sous la pile (une case par filtre de l'adaptateur).
+        let ex_h = if s.exceptions.is_empty() { 0.0 } else { 30.0 + 22.0 * s.exceptions.len() as f32 };
+        let max_h = (ui.available_height() - ex_h).max(40.0);
+        egui::ScrollArea::vertical().id_salt("dbg-frames-scroll").max_height(max_h).auto_shrink([false, false]).show(ui, |ui| {
             if s.frames.is_empty() {
                 let note = if s.paused() { t("aucun cadre") } else { t("visible pendant une pause") };
                 ui.label(egui::RichText::new(note).size(12.0).color(theme::FAINT));
@@ -332,7 +444,32 @@ impl Debugger {
                 }
             }
         });
+        if !s.exceptions.is_empty() {
+            ui.add_space(6.0);
+            heading(ui, t("ARRÊT SUR EXCEPTION"));
+            let mut changed = None;
+            for (k, f) in s.exceptions.iter().enumerate() {
+                let mut on = f.on;
+                let r = ui.checkbox(&mut on, egui::RichText::new(&f.label).size(12.5));
+                let r = if f.description.is_empty() { r } else { r.on_hover_text(&f.description) };
+                if r.changed() {
+                    changed = Some((k, on));
+                }
+            }
+            if let Some((k, on)) = changed {
+                self.toggle_exception(s, k, on);
+            }
+        }
         action
+    }
+
+    /// Coche ou décoche un filtre d'exception : envoyé à la session, retenu pour l'adaptateur.
+    fn toggle_exception(&mut self, s: &State, k: usize, on: bool) {
+        let list: Vec<String> = s.exceptions.iter().enumerate().filter(|(i, f)| if *i == k { on } else { f.on }).map(|(_, f)| f.filter.clone()).collect();
+        if let Some(a) = s.adapter {
+            self.exceptions.insert(a.id().to_string(), list.clone());
+        }
+        self.send(Order::Exceptions(list));
     }
 
     fn variables_ui(&mut self, ui: &mut Ui, s: &State) {
@@ -359,7 +496,7 @@ impl Debugger {
                 }
                 if open {
                     match s.children.get(&sc.reference) {
-                        Some(vars) => self.vars_ui(ui, s, vars, 1),
+                        Some(vars) => self.vars_ui(ui, s, vars, 1, sc.reference),
                         None => loading(ui, 1),
                     }
                 }
@@ -367,12 +504,45 @@ impl Debugger {
         });
     }
 
-    fn vars_ui(&mut self, ui: &mut Ui, s: &State, vars: &[Var], depth: usize) {
+    /// Les variables d'un conteneur (`parent` : sa référence ; 0 : le résultat d'une évaluation,
+    /// qu'on ne modifie pas).
+    fn vars_ui(&mut self, ui: &mut Ui, s: &State, vars: &[Var], depth: usize, parent: i64) {
         if depth > 12 {
             return;
         }
         for v in vars {
             let open = v.reference != 0 && self.expanded.contains(&v.reference);
+            // Double-clic : la valeur devient un champ (setVariable).
+            if parent != 0
+                && let Some((p, name, text)) = &mut self.editing
+                && *p == parent
+                && *name == v.name
+            {
+                let mut done: Option<bool> = None;
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0 + depth as f32 * 14.0);
+                    ui.label(egui::RichText::new(&v.name).monospace().size(12.0).color(theme::ACCENT_TEXT));
+                    ui.label(egui::RichText::new("=").monospace().size(12.0).color(theme::FAINT));
+                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                    if !r.has_focus() && !r.lost_focus() {
+                        r.request_focus();
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        done = Some(false);
+                    } else if r.lost_focus() {
+                        done = Some(ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    }
+                });
+                if let Some(apply) = done {
+                    if let Some((p, name, text)) = self.editing.take()
+                        && apply
+                        && text != v.value
+                    {
+                        self.send(Order::SetVariable(p, name, text));
+                    }
+                }
+                continue;
+            }
             let resp = row(ui, depth, v.reference != 0, open, |p, r| {
                 let name = p.layout_no_wrap(v.name.clone(), FontId::monospace(12.0), theme::ACCENT_TEXT);
                 let nw = name.size().x;
@@ -388,11 +558,16 @@ impl Debugger {
                     p.text(pos2(x + vw + 10.0, r.center().y), Align2::LEFT_CENTER, &v.ty, FontId::proportional(11.0), theme::FAINT);
                 }
             });
-            let resp = resp.on_hover_text(&v.value);
-            if resp.clicked() && v.reference != 0 {
+            let editable = parent != 0 && s.can_set_variable && s.paused();
+            let resp = if editable { resp.on_hover_text(format!("{}\n\n{}", clip_tip(&v.value), t("Double-clic : modifier la valeur"))) } else { resp.on_hover_text(clip_tip(&v.value)) };
+            if resp.double_clicked() && editable {
+                self.editing = Some((parent, v.name.clone(), v.value.clone()));
+            } else if resp.clicked() && v.reference != 0 {
                 if open {
                     self.expanded.remove(&v.reference);
+                    self.expanded.insert(-v.reference);
                 } else {
+                    self.expanded.remove(&-v.reference);
                     self.expanded.insert(v.reference);
                     self.send(Order::Expand(v.reference));
                 }
@@ -402,15 +577,18 @@ impl Debugger {
                     ui.ctx().copy_text(v.value.clone());
                     ui.close();
                 }
+                if editable && ui.button(t("Modifier la valeur")).clicked() {
+                    self.editing = Some((parent, v.name.clone(), v.value.clone()));
+                    ui.close();
+                }
                 if ui.button(t("Surveiller")).clicked() {
-                    self.watches.push(v.name.clone());
-                    self.set_watches();
+                    self.add_watch(&v.name);
                     ui.close();
                 }
             });
             if open {
                 match s.children.get(&v.reference) {
-                    Some(kids) => self.vars_ui(ui, s, kids, depth + 1),
+                    Some(kids) => self.vars_ui(ui, s, kids, depth + 1, v.reference),
                     None => loading(ui, depth + 1),
                 }
             }
@@ -482,6 +660,117 @@ impl Debugger {
         }
     }
 
+    /// La carte de la valeur au survol, à `at` (sous le mot ; au-dessus de `above` si elle
+    /// déborde en bas de `bounds`). Rend sa place (Rect::NOTHING : rien à montrer).
+    pub fn hover_ui(&mut self, ctx: &egui::Context, at: Pos2, above: f32, bounds: Rect) -> Rect {
+        let (Some(v), Some(s)) = (self.hover_value().cloned(), self.snap.clone()) else {
+            if let Some(h) = &mut self.hover {
+                h.rect = Rect::NOTHING;
+            }
+            return Rect::NOTHING;
+        };
+        let last = self.hover.as_ref().map_or(Rect::NOTHING, |h| h.rect);
+        // Déborde en bas : au-dessus du mot (la hauteur de l'image d'avant).
+        let pos = if last.is_positive() && at.y + last.height() > bounds.bottom() && above - last.height() - 4.0 > bounds.top() { pos2(at.x, above - last.height() - 4.0) } else { at };
+        let pos = pos2(pos.x.min(bounds.right() - 320.0).max(bounds.left()), pos.y);
+        let mut watch = false;
+        let mut dialog = false;
+        let r = egui::Area::new(egui::Id::unique("dbg-hover-card")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            widgets::menu_frame().inner_margin(8).show(ui, |ui| {
+                ui.set_min_width(300.0);
+                ui.set_max_width(560.0);
+                egui::ScrollArea::both().id_salt("dbg-hover-scroll").max_height(320.0).auto_shrink([true, true]).show(ui, |ui| {
+                    self.vars_ui(ui, &s, std::slice::from_ref(&v), 0, 0);
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if ui.link(egui::RichText::new(t("Ajouter à la surveillance")).size(12.0)).clicked() {
+                        watch = true;
+                    }
+                    let tip = crate::commands::with_keys(t("Évaluer…"), crate::commands::Cmd::DebugEvaluate);
+                    if ui.link(egui::RichText::new(tip).size(12.0)).clicked() {
+                        dialog = true;
+                    }
+                });
+            });
+        });
+        if watch {
+            self.add_watch(&v.name);
+        }
+        if dialog {
+            self.open_eval(&v.name);
+            self.hover = None;
+            return Rect::NOTHING;
+        }
+        let rect = r.response.rect;
+        if let Some(h) = &mut self.hover {
+            if h.rect != rect {
+                ctx.request_repaint();
+            }
+            h.rect = rect;
+        }
+        rect
+    }
+
+    /// La fenêtre « Évaluer l'expression » (Alt-F8) : un champ sur plusieurs lignes (Entrée
+    /// évalue, Maj-Entrée passe à la ligne), le résultat en arbre.
+    pub fn eval_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.eval.take() else { return };
+        let s = self.snap.clone().unwrap_or_default();
+        let mut open = true;
+        let mut run = false;
+        let mut watch = false;
+        egui::Window::new(t("Évaluer l'expression")).id(egui::Id::unique("dbg-eval")).open(&mut open).frame(widgets::menu_frame().inner_margin(12)).default_width(560.0).default_height(380.0).resizable(true).collapsible(false).show(ctx, |ui| {
+            let enter = ui.memory(|m| m.has_focus(egui::Id::unique("dbg-eval-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let r = ui.add(egui::TextEdit::multiline(&mut d.input).id(egui::Id::unique("dbg-eval-input")).hint_text(t("Expression ou instructions (Entrée : évaluer, Maj-Entrée : nouvelle ligne)")).desired_rows(3).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+            if std::mem::take(&mut d.focus) {
+                r.request_focus();
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if widgets::action_button(ui, t("Évaluer"), false).clicked() || enter {
+                    run = true;
+                }
+                if ui.button(t("Ajouter à la surveillance")).clicked() {
+                    watch = true;
+                }
+                if !s.paused() {
+                    ui.label(egui::RichText::new(t("Évaluer : pendant une pause")).size(12.0).color(theme::FAINT));
+                }
+            });
+            ui.add_space(6.0);
+            heading(ui, t("RÉSULTAT"));
+            egui::ScrollArea::both().id_salt("dbg-eval-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                let shown = s.inspect.as_ref().filter(|e| d.sent.as_ref().is_some_and(|x| x.0 == e.expr));
+                match shown {
+                    Some(Eval { result: Ok(v), .. }) => {
+                        let v = v.clone();
+                        self.vars_ui(ui, &s, std::slice::from_ref(&v), 0, 0);
+                    }
+                    Some(Eval { result: Err(e), .. }) => {
+                        ui.add(egui::Label::new(egui::RichText::new(e).size(12.5).color(theme::DANGER).monospace()).selectable(true));
+                    }
+                    None if d.sent.is_some() && s.paused() => {
+                        ui.label(egui::RichText::new("…").size(12.0).color(theme::FAINT));
+                    }
+                    None => {}
+                }
+            });
+        });
+        let expr = d.input.trim().to_string();
+        if run && !expr.is_empty() && s.paused() {
+            self.send(Order::Inspect(Slot::Dialog, expr.clone()));
+            d.sent = Some((expr.clone(), s.stops));
+        }
+        if watch {
+            self.add_watch(&expr);
+        }
+        if open && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.eval = Some(d);
+        }
+    }
+
     /// La fenêtre d'édition d'un point d'arrêt (condition, message). Rend le point modifié
     /// (None pour le retirer) quand on valide.
     pub fn edit_ui(&mut self, ctx: &egui::Context) -> Option<(PathBuf, usize, Option<(String, String, bool)>)> {
@@ -545,9 +834,16 @@ fn pause_text(reason: &str, description: &str) -> String {
         "exception" => t("exception").to_string(),
         "pause" => t("pause").to_string(),
         "entry" => t("début du programme").to_string(),
+        "cursor" => t("curseur atteint").to_string(),
         r => r.to_string(),
     };
     if description.is_empty() || reason == "breakpoint" || reason == "step" { tr!("en pause · {}", r) } else { tr!("en pause · {} : {}", r, description) }
+}
+
+/// Infobulle d'une valeur : pas plus de quelques lignes.
+fn clip_tip(v: &str) -> String {
+    let lines: Vec<&str> = v.lines().take(20).collect();
+    lines.join("\n")
 }
 
 fn heading(ui: &mut Ui, text: &str) {

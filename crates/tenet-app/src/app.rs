@@ -42,6 +42,8 @@ mod settingsform;
 mod inspectlevel;
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod debugtest;
 
 /// Délai sans frappe avant d'afficher une erreur sur la ligne qu'on écrit.
 const TYPING_GRACE: Duration = Duration::from_millis(1000);
@@ -2308,6 +2310,7 @@ impl App {
             numbered: self.numbered.clone(),
             breakpoints: self.breakpoints.clone(),
             watches: self.debugger.watches.clone(),
+            debug_exceptions: self.debugger.exceptions.clone(),
             excluded: self.excluded.clone(),
             hide_excluded: self.hide_excluded,
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
@@ -2423,6 +2426,7 @@ impl App {
         self.numbered = sess.numbered.into_iter().filter(|b| b.1.is_file()).collect();
         self.breakpoints = sess.breakpoints.into_iter().filter(|b| b.path.is_file()).collect();
         self.debugger.watches = sess.watches;
+        self.debugger.exceptions = sess.debug_exceptions;
         self.hide_excluded = sess.hide_excluded;
         self.excluded = sess.excluded.into_iter().filter(|d| d.starts_with(&self.root) && d.is_dir()).collect();
         self.sql_db = sess.sql_db.map(|(c, d)| crate::sqlcheck::SqlDb::open(ctx, &c, &d));
@@ -2851,7 +2855,7 @@ impl App {
             let allow = |cmd: Cmd| {
                 // F7, F8, Maj-F8, Ctrl-F2, Ctrl-F5 : au débogueur seulement pendant une session
                 // (la comparaison garde F7 pour aller à la différence suivante).
-                !(!debugging && matches!(cmd, Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugStop | Cmd::DebugRestart | Cmd::DebugResume))
+                !(!debugging && matches!(cmd, Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugStop | Cmd::DebugRestart | Cmd::DebugResume | Cmd::DebugRunToCursor | Cmd::DebugEvaluate))
                     && !(term_focused && cmd != Cmd::Terminal)
                     && !(db_mode && !matches!(cmd, Cmd::Databases | Cmd::Terminal | Cmd::Palette | Cmd::GotoFile | Cmd::OpenProject | Cmd::Quit | Cmd::Settings | Cmd::Keymap | Cmd::FindInProject))
                     && !(sheet_mode && !SHEET_KEEPS.contains(&cmd))
@@ -3354,6 +3358,7 @@ impl App {
             }
             Cmd::DebugStop => self.debugger.send(crate::debug::session::Order::Stop),
             Cmd::DebugRestart => self.debug_restart(ctx),
+            Cmd::DebugRunToCursor | Cmd::DebugEvaluate | Cmd::DebugAddWatch => self.debug_cmd(ctx, cmd, None),
             Cmd::ToggleDebug => self.debugger.panel = !self.debugger.panel,
             Cmd::DebugCheck => self.open_debug_check(ctx, None),
             Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
@@ -5192,6 +5197,56 @@ impl App {
         };
         self.save_all(ctx);
         self.debugger.start(ctx, req, self.breakpoints.clone());
+    }
+
+    /// L'expression à évaluer : la sélection (si `at` est dedans, ou sans `at`), sinon le nom
+    /// sous `at` (ou sous le curseur) avec ce qui le précède (`$this->total`, `obj.items`).
+    /// Rend le fichier, l'étendue (caractères) et le texte.
+    fn debug_expr_at(&self, at: Option<usize>) -> Option<(PathBuf, std::ops::Range<usize>, String)> {
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return None };
+        let path = t.doc.path.clone()?;
+        let sel = t.doc.primary();
+        if !sel.is_empty() && sel.end() - sel.start() <= 4000 && at.is_none_or(|p| (sel.start()..=sel.end()).contains(&p)) {
+            let text = t.doc.rope.slice(sel.range()).to_string();
+            if !text.trim().is_empty() {
+                return Some((path, sel.range(), text.trim().to_string()));
+            }
+        }
+        let pos = at.unwrap_or(sel.head);
+        let line = t.doc.line_of(pos);
+        let start = t.doc.line_start(line);
+        let text = t.doc.line_text(line);
+        if text.len() > 4000 {
+            return None;
+        }
+        let (a, b) = crate::debug::hover_expr(&text, pos - start)?;
+        let expr: String = text.chars().skip(a).take(b - a).collect();
+        Some((path, start + a..start + b, expr))
+    }
+
+    /// Alt-F9, Alt-F8, « Ajouter à la surveillance » : au curseur, ou à `at` (clic droit).
+    fn debug_cmd(&mut self, ctx: &egui::Context, cmd: Cmd, at: Option<usize>) {
+        let _ = ctx;
+        match cmd {
+            Cmd::DebugRunToCursor => {
+                let target = match self.tabs.get(self.active) {
+                    Some(Tab::Editor(t)) => t.doc.path.clone().map(|p| (p, t.doc.line_of(at.unwrap_or(t.doc.primary().head)))),
+                    _ => None,
+                };
+                match target {
+                    Some((path, line)) if crate::debug::debuggable(&path) && self.debugger.active() => self.debugger.run_to_cursor(&path, line),
+                    _ => self.message = Some((t("Exécuter jusqu'au curseur : pendant un débogage, dans un fichier débogable.").into(), false)),
+                }
+            }
+            Cmd::DebugEvaluate => {
+                let expr = self.debug_expr_at(at).map(|e| e.2).unwrap_or_default();
+                self.debugger.open_eval(&expr);
+            }
+            _ => match self.debug_expr_at(at) {
+                Some((_, _, expr)) => self.debugger.add_watch(&expr),
+                None => self.message = Some((t("Aucune expression sous le curseur : sélectionnez-la.").into(), false)),
+            },
+        }
     }
 
     fn debug_action(&mut self, ctx: &egui::Context, a: crate::debug::view::Action) {
@@ -9811,6 +9866,11 @@ impl eframe::App for App {
         if let Some((path, line, change)) = self.debugger.edit_ui(&ctx) {
             self.edit_breakpoint(&path, line, change);
         }
+        self.debugger.eval_ui(&ctx);
+        if let Some(n) = self.debugger.note.take() {
+            self.message = Some((n, false));
+            self.save_session();
+        }
         if self.debugger.panel {
             let height = if self.debugger.height < 80.0 { 300.0 } else { self.debugger.height };
             let r = Panel::bottom("debugger")
@@ -10136,6 +10196,9 @@ impl eframe::App for App {
                 breakpoints: &debug_marks.1,
                 exec_line: debug_marks.2,
                 inline_values: &debug_marks.3,
+                debugging: self.debugger.active(),
+                debug_hover: debug_marks.0 && self.settings.debug_hover_values && self.debugger.paused(),
+                debug_card: self.debugger.hover.as_ref().map_or(Rect::NOTHING, |h| h.rect),
             };
             // L'éditeur hexa a le clavier sauf terminal, bases de données ou fenêtre ouverte.
             let code_size = theme::code_size(self.settings.code_font_size);
@@ -10171,6 +10234,22 @@ impl eframe::App for App {
                     crate::prof::mark(&mut prof, "avant l'éditeur");
                     crate::mdview::show(ui, &mut t.view, &mut t.doc, &metrics, &opts);
                     crate::prof::mark(&mut prof, "éditeur");
+                    // Débogueur : la valeur au survol, sous le mot et en tête de la documentation ;
+                    // elle s'en va quand la souris quitte le mot et la carte.
+                    if let Some(h) = &self.debugger.hover {
+                        let over_card = ctx.pointer_hover_pos().is_some_and(|p| h.rect.expand(6.0).contains(p));
+                        let on_word = t.view.hovered().is_some_and(|p| h.range.contains(&p) || p == h.range.end);
+                        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                        if t.doc.path.as_ref() != Some(&h.path) || escape || !(over_card || on_word) {
+                            self.debugger.hover = None;
+                        }
+                    }
+                    t.view.debug_anchor = self.debugger.hover.as_ref().map(|h| h.range.start);
+                    if self.debugger.hover.is_some()
+                        && let Some((at, top)) = t.view.debug_card_at
+                    {
+                        self.debugger.hover_ui(&ctx, at, top, ui.clip_rect());
+                    }
                     if let Some(pos) = t.view.usages_click.take() {
                         usages_wanted = Some(pos);
                     }
@@ -10531,7 +10610,15 @@ impl eframe::App for App {
             _ => None,
         };
         if let Some(cmd) = menu {
-            self.run(&ctx, cmd);
+            // Les commandes du débogueur visent l'endroit du clic droit, pas le curseur.
+            let at = match self.tabs.get_mut(self.active) {
+                Some(Tab::Editor(t)) => t.view.menu_pos.take(),
+                _ => None,
+            };
+            match cmd {
+                Cmd::DebugRunToCursor | Cmd::DebugEvaluate | Cmd::DebugAddWatch => self.debug_cmd(&ctx, cmd, at),
+                _ => self.run(&ctx, cmd),
+            }
         }
         // Survol : la documentation du nom sous la souris.
         let hover = match self.tabs.get_mut(self.active) {
@@ -10539,7 +10626,16 @@ impl eframe::App for App {
             _ => None,
         };
         if let Some((pos, short)) = hover {
-            self.show_doc(&ctx, pos, true, short);
+            // Pendant une pause : la valeur sous la souris (la sélection si on la survole).
+            if self.settings.debug_hover_values
+                && self.debugger.paused()
+                && let Some((path, range, expr)) = self.debug_expr_at(Some(pos))
+            {
+                self.debugger.hover_expr(&path, range, expr);
+            }
+            if self.settings.hover_docs || short {
+                self.show_doc(&ctx, pos, true, short);
+            }
         }
         // Demandes de l'éditeur : déclaration (Ctrl-clic), zoom (Ctrl-molette).
         let (goto, zoom) = match self.tabs.get_mut(self.active) {
