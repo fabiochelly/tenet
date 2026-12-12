@@ -858,7 +858,8 @@ impl Col {
 /// Les colonnes de chaque onglet : (colonne, largeur fixe, part de la place restante).
 fn columns(section: Section) -> &'static [(Col, f32, f32)] {
     match section {
-        Section::Containers => &[(Col::Name, 0.0, 1.3), (Col::Image, 0.0, 1.0), (Col::State, 104.0, 0.0), (Col::Cpu, 62.0, 0.0), (Col::Mem, 74.0, 0.0), (Col::Ports, 128.0, 0.0), (Col::Uptime, 48.0, 0.0), (Col::Actions, 196.0, 0.0)],
+        // Pas de colonne d'actions : elles viennent en surimpression au survol.
+        Section::Containers => &[(Col::Name, 0.0, 1.3), (Col::Image, 0.0, 1.0), (Col::State, 96.0, 0.0), (Col::Cpu, 62.0, 0.0), (Col::Mem, 74.0, 0.0), (Col::Ports, 116.0, 0.0), (Col::Uptime, 48.0, 0.0)],
         Section::Images => &[(Col::Name, 0.0, 1.4), (Col::Tag, 0.0, 0.8), (Col::Id, 116.0, 0.0), (Col::Size, 84.0, 0.0), (Col::Created, 110.0, 0.0), (Col::Usage, 110.0, 0.0), (Col::Actions, 70.0, 0.0)],
         Section::Volumes => &[(Col::Name, 0.0, 1.4), (Col::Driver, 90.0, 0.0), (Col::Project, 0.0, 0.7), (Col::Usage, 110.0, 0.0), (Col::Actions, 70.0, 0.0)],
         Section::Networks => &[(Col::Name, 0.0, 1.2), (Col::Driver, 90.0, 0.0), (Col::Scope, 80.0, 0.0), (Col::Project, 0.0, 0.7), (Col::Usage, 110.0, 0.0), (Col::Actions, 70.0, 0.0)],
@@ -867,14 +868,14 @@ fn columns(section: Section) -> &'static [(Col, f32, f32)] {
 
 /// Les colonnes qui tiennent dans `width` : les moins utiles s'effacent quand la place manque
 /// (l'image passe alors sous le nom du conteneur), pour que les colonnes souples gardent au
-/// moins 110 px par unité de poids.
+/// moins 90 px par unité de poids.
 fn fit(section: Section, width: f32) -> Vec<(Col, f32, f32)> {
     let mut cols: Vec<(Col, f32, f32)> = columns(section).to_vec();
     let drop = [Col::Image, Col::Ports, Col::Created, Col::Id, Col::Scope, Col::Mem, Col::Driver, Col::Cpu, Col::Uptime, Col::Project, Col::Tag];
     for d in drop {
         let fixed: f32 = cols.iter().map(|c| c.1 + GAP).sum();
         let weights: f32 = cols.iter().map(|c| c.2).sum();
-        if width - fixed >= weights * 110.0 {
+        if width - fixed >= weights * 90.0 {
             break;
         }
         cols.retain(|c| c.0 != d);
@@ -882,7 +883,7 @@ fn fit(section: Section, width: f32) -> Vec<(Col, f32, f32)> {
     place(&cols, width)
 }
 
-const GAP: f32 = 12.0;
+const GAP: f32 = 10.0;
 
 /// La place de chaque colonne dans `width` : (x, largeur), en partant de 0.
 fn place(cols: &[(Col, f32, f32)], width: f32) -> Vec<(Col, f32, f32)> {
@@ -909,6 +910,7 @@ enum Intent {
     Inspect { kind: &'static str, name: String },
     Terminal(String, String),
     Toggle(String),
+    Select(String),
     Sort(Col),
     Section(Section),
     Refresh,
@@ -946,6 +948,11 @@ pub struct DockerTab {
     confirm: Option<Confirm>,
     panel: Option<Panel>,
     panel_h: f32,
+    /// La rangée choisie (clic ou flèches) : ses actions restent affichées. Clé : nom du
+    /// conteneur, ou « project:nom ».
+    selected: Option<String>,
+    /// Faire défiler jusqu'à la rangée choisie (après une flèche).
+    reveal: std::cell::Cell<bool>,
     /// Demande à l'application : un terminal (nom, commande).
     pub terminal_request: Option<(String, String)>,
 }
@@ -984,6 +991,8 @@ impl DockerTab {
             confirm: None,
             panel: None,
             panel_h: 260.0,
+            selected: None,
+            reveal: Default::default(),
             terminal_request: None,
         }
     }
@@ -1113,6 +1122,7 @@ impl DockerTab {
                 self.panel = Some(Panel::Inspect { title: tr!("Inspecter : {}", name), slot, text: None });
             }
             Intent::Terminal(name, cmd) => self.terminal_request = Some((name, cmd)),
+            Intent::Select(k) => self.selected = Some(k),
             Intent::Toggle(p) => {
                 if !self.collapsed.remove(&p) {
                     self.collapsed.insert(p);
@@ -1392,6 +1402,21 @@ impl DockerTab {
             return;
         }
         child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        // Flèches : la rangée choisie (quand aucun champ n'a le clavier).
+        if self.section == Section::Containers && ctx.memory(|m| m.focused().is_none()) && self.confirm.is_none() {
+            let (up, down) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown)));
+            if up || down {
+                let keys: Vec<String> = rows.iter().map(|r| self.row_key(*r)).collect();
+                let at = self.selected.as_ref().and_then(|s| keys.iter().position(|k| k == s));
+                let next = match (at, down) {
+                    (None, _) => 0,
+                    (Some(a), true) => (a + 1).min(keys.len() - 1),
+                    (Some(a), false) => a.saturating_sub(1),
+                };
+                self.selected = keys.get(next).cloned();
+                self.reveal.set(true);
+            }
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
             for k in range {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
@@ -1400,10 +1425,17 @@ impl DockerTab {
                     ui.painter().rect_filled(r.shrink2(vec2(4.0, 1.0)), 6.0, theme::mix(theme::EDITOR_BG, theme::RAISE_2, 0.55));
                 }
                 let x0 = r.min.x + 13.0;
+                let selected = self.section == Section::Containers && self.selected.as_deref() == Some(self.row_key(rows[k]).as_str());
+                if selected {
+                    ui.painter().rect_stroke(r.shrink2(vec2(4.0, 1.0)), 6.0, Stroke::new(1.0, widgets::alpha(theme::ACCENT, 0.6)), StrokeKind::Inside);
+                    if self.reveal.take() {
+                        ui.scroll_to_rect(r, None);
+                    }
+                }
                 match rows[k] {
-                    Row::Group(g) => self.group_row(ui, r, g, &cols, intents),
+                    Row::Group(g) => self.group_row(ui, r, g, hovered || selected, intents),
                     Row::Item(i) => match self.section {
-                        Section::Containers => self.container_row(ui, r, x0 + indent, i, &cols, hovered, intents),
+                        Section::Containers => self.container_row(ui, r, x0 + indent, i, &cols, hovered || selected, intents),
                         Section::Images => self.image_row(ui, r, x0, i, &cols, intents),
                         Section::Volumes => self.volume_row(ui, r, x0, i, &cols, intents),
                         Section::Networks => self.network_row(ui, r, x0, i, &cols, intents),
@@ -1411,6 +1443,13 @@ impl DockerTab {
                 }
             }
         });
+    }
+
+    fn row_key(&self, r: Row) -> String {
+        match r {
+            Row::Group(g) => format!("project:{}", self.groups().get(g).and_then(|g| g.project.clone()).unwrap_or_default()),
+            Row::Item(i) => self.containers.get(i).map(|c| c.name.clone()).unwrap_or_default(),
+        }
     }
 
     fn matches(&self, fields: &[&str]) -> bool {
@@ -1511,19 +1550,20 @@ impl DockerTab {
         groups(&self.containers)
     }
 
-    fn group_row(&self, ui: &mut Ui, r: Rect, gi: usize, cols: &[(Col, f32, f32)], intents: &mut Vec<Intent>) {
+    fn group_row(&self, ui: &mut Ui, r: Rect, gi: usize, active: bool, intents: &mut Vec<Intent>) {
         let Some(g) = self.groups().into_iter().nth(gi) else { return };
         let pt = ui.painter().clone();
         let cy = r.center().y;
         let x = r.min.x + 12.0;
         let key = g.project.clone().unwrap_or_default();
         let open = !self.collapsed.contains(&key);
-        let click = ui.interact(Rect::from_min_max(r.min, pos2(r.max.x - 150.0, r.max.y)), Id::unique(("docker-group", &key)), Sense::click());
+        let click = ui.interact(r, Id::unique(("docker-group", &key)), Sense::click());
         if click.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if click.clicked() {
             intents.push(Intent::Toggle(key.clone()));
+            intents.push(Intent::Select(format!("project:{key}")));
         }
         icons::paint(&pt, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0)), theme::FAINT);
         icons::paint(&pt, Icon::Layers, Rect::from_center_size(pos2(x + 26.0, cy), vec2(15.0, 15.0)), if g.project.is_some() { theme::ACCENT_TEXT } else { theme::FAINT });
@@ -1541,52 +1581,64 @@ impl DockerTab {
         pt.galley(pos2(pill.min.x + 7.0, cy - cg.size().y / 2.0), cg, color);
         nx = pill.max.x + 12.0;
         if !g.dir.is_empty() {
-            let w = (r.max.x - 170.0 - nx).max(0.0);
+            let w = (r.max.x - 16.0 - nx).max(0.0);
             pt.galley(pos2(nx, cy - 7.0), pt.layout_job(single_line(&short_home(&g.dir), FontId::proportional(11.5), theme::FAINT, w)), theme::FAINT);
         }
         // Actions du projet.
         let Some(project) = g.project.clone() else { return };
         let busy = self.busy.contains_key(&format!("project:{project}"));
-        let ax = r.min.x + 13.0 + 26.0 + cols.iter().find(|c| c.0 == Col::Actions).map_or(r.width() - 200.0, |c| c.1);
+        let pkey = format!("project:{project}");
         if busy {
-            egui::Spinner::new().size(13.0).paint_at(ui, Rect::from_center_size(pos2(ax + 14.0, cy), vec2(13.0, 13.0)));
+            egui::Spinner::new().size(13.0).paint_at(ui, Rect::from_center_size(pos2(r.max.x - 24.0, cy), vec2(13.0, 13.0)));
+            return;
+        }
+        let more_id = Id::unique(("docker-more", &pkey));
+        if !active && !egui::Popup::is_id_open(ui.ctx(), more_id.with("popup")) {
             return;
         }
         let compose = |sub: &[&str]| compose_args(&project, &g.dir, &g.files, sub);
         let job = |sub: &[&str], label: String, timeout| {
             let (args, cwd) = compose(sub);
-            Job { key: format!("project:{project}"), label, args, cwd, timeout }
+            Job { key: pkey.clone(), label, args, cwd, timeout }
         };
-        let mut bx = ax;
-        let mut btn = |ui: &mut Ui, icon: Icon, tip: &str, id: &str| {
-            let rect = Rect::from_center_size(pos2(bx + 14.0, cy), vec2(28.0, 26.0));
-            bx += 30.0;
-            let resp = widgets::icon_button(ui, rect, Id::unique(("docker-pact", &project, id)), icon, 14.0, false);
-            resp.on_hover_text(tip).clicked()
-        };
-        if btn(ui, Icon::Play, t("Démarrer le projet (up -d)"), "up") {
-            intents.push(Intent::Run(job(&["up", "-d"], tr!("docker compose up -d : {}…", project), UP_TIMEOUT)));
-        }
-        if btn(ui, Icon::RotateCw, t("Redémarrer le projet"), "restart") {
-            intents.push(Intent::Run(job(&["restart"], tr!("Redémarrage de {}…", project), ACTION_TIMEOUT)));
-        }
-        if btn(ui, Icon::Stop, t("Arrêter et supprimer les conteneurs du projet (down)"), "down") {
-            intents.push(Intent::Confirm(Confirm {
+        let down = || {
+            Intent::Confirm(Confirm {
                 title: tr!("Arrêter le projet {} ?", project),
                 detail: t("docker compose down arrête les conteneurs du projet et les supprime, avec ses réseaux. Les volumes nommés sont gardés.").into(),
                 button: t("Arrêter"),
                 job: job(&["down"], tr!("docker compose down : {}…", project), ACTION_TIMEOUT),
-            }));
+            })
+        };
+        let up = || Intent::Run(job(&["up", "-d"], tr!("docker compose up -d : {}…", project), UP_TIMEOUT));
+        let bx = overlay(ui, r, 4);
+        let id = |s: &str| Id::unique(("docker-pact", &project, s));
+        let running = g.running > 0;
+        let (icon, tip) = if running { (Icon::Stop, t("Arrêter et supprimer les conteneurs du projet (down)")) } else { (Icon::Play, t("Démarrer le projet (up -d)")) };
+        if act_button(ui, pos2(bx, cy), id("main"), icon, tip, false).clicked() {
+            intents.push(if running { down() } else { up() });
         }
-        if btn(ui, Icon::FileText, t("Journaux du projet"), "logs") {
+        if act_button(ui, pos2(bx + 28.0, cy), id("restart"), Icon::RotateCw, t("Redémarrer le projet"), false).clicked() {
+            intents.push(Intent::Run(job(&["restart"], tr!("Redémarrage de {}…", project), ACTION_TIMEOUT)));
+        }
+        if act_button(ui, pos2(bx + 56.0, cy), id("logs"), Icon::FileText, t("Journaux du projet"), false).clicked() {
             let (args, cwd) = compose(&["logs", "-f", "--tail", "500"]);
             let term_cmd = format!("docker {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
             intents.push(Intent::Logs { title: tr!("Journaux : {}", project), args, cwd, term: (tr!("Journaux de {}", project), term_cmd) });
         }
+        let more = act_button(ui, pos2(bx + 84.0, cy), more_id, Icon::Kebab, t("Autres actions"), false);
+        egui::Popup::menu(&more).frame(widgets::menu_frame()).show(|ui| {
+            widgets::width(ui, 240.0);
+            if menu_item(ui, t("Démarrer le projet (up -d)"), Icon::Play) {
+                intents.push(up());
+            }
+            if menu_item(ui, t("Arrêter et supprimer les conteneurs du projet (down)"), Icon::Stop) {
+                intents.push(down());
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn container_row(&self, ui: &mut Ui, r: Rect, x0: f32, i: usize, cols: &[(Col, f32, f32)], hovered: bool, intents: &mut Vec<Intent>) {
+    fn container_row(&self, ui: &mut Ui, r: Rect, x0: f32, i: usize, cols: &[(Col, f32, f32)], active: bool, intents: &mut Vec<Intent>) {
         let c = &self.containers[i];
         let pt = ui.painter().clone();
         let cy = r.center().y;
@@ -1594,6 +1646,9 @@ impl DockerTab {
         let busy = self.busy.get(&c.name);
         let stats = self.stats.get(&c.name).filter(|_| state.is_up() || state == State::Paused);
         let image_shown = cols.iter().any(|c| c.0 == Col::Image);
+        if ui.interact(r, Id::unique(("docker-row", &c.id)), Sense::click()).clicked() {
+            intents.push(Intent::Select(c.name.clone()));
+        }
         for &(col, cx, w) in cols {
             let cell = Rect::from_min_size(pos2(x0 + cx, r.min.y), vec2(w, r.height()));
             match col {
@@ -1700,86 +1755,73 @@ impl DockerTab {
                     }
                     None => dash(&pt, cell),
                 },
-                Col::Actions => {
-                    if busy.is_some() {
-                        continue;
-                    }
-                    let alpha_idle = if hovered { 1.0 } else { 0.55 };
-                    let name = c.name.clone();
-                    // k : la place du bouton (les mêmes actions restent alignées d'une rangée à l'autre).
-                    let btn = |ui: &mut Ui, k: usize, icon: Icon, tip: &str, id: &str, danger: bool| -> bool {
-                        let rect = Rect::from_center_size(pos2(cell.min.x + 13.0 + k as f32 * 28.0, cy), vec2(26.0, 26.0));
-                        let resp = ui.interact(rect, Id::unique(("docker-act", &name, id)), Sense::click());
-                        let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
-                        if h > 0.0 {
-                            ui.painter().rect_filled(rect, 6.0, if danger { widgets::alpha(theme::DANGER, 0.18 * h) } else { theme::RAISE_2.gamma_multiply(h) });
-                        }
-                        let base = widgets::alpha(theme::MUTED, alpha_idle);
-                        let color = theme::mix(base, if danger { theme::DANGER } else { theme::TEXT }, h);
-                        icons::paint(ui.painter(), icon, Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), color);
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        resp.on_hover_text(tip).clicked()
-                    };
-                    let job = |verb: &str, label: String| Job { key: c.name.clone(), label, args: sv(&[verb, &c.name]), cwd: None, timeout: ACTION_TIMEOUT };
-                    match state {
-                        State::Paused => {
-                            if btn(ui, 0, Icon::Play, t("Reprendre"), "unpause", false) {
-                                intents.push(Intent::Run(job("unpause", tr!("Reprise de {}…", c.name))));
-                            }
-                            if btn(ui, 1, Icon::Stop, t("Arrêter"), "stop", false) {
-                                intents.push(Intent::Run(job("stop", tr!("Arrêt de {}…", c.name))));
-                            }
-                        }
-                        s if s.is_up() => {
-                            if btn(ui, 0, Icon::Stop, t("Arrêter"), "stop", false) {
-                                intents.push(Intent::Run(job("stop", tr!("Arrêt de {}…", c.name))));
-                            }
-                            if btn(ui, 1, Icon::RotateCw, t("Redémarrer"), "restart", false) {
-                                intents.push(Intent::Run(job("restart", tr!("Redémarrage de {}…", c.name))));
-                            }
-                            if btn(ui, 2, Icon::Pause, t("Mettre en pause"), "pause", false) {
-                                intents.push(Intent::Run(job("pause", tr!("Mise en pause de {}…", c.name))));
-                            }
-                        }
-                        _ => {
-                            if btn(ui, 0, Icon::Play, t("Démarrer"), "start", false) {
-                                intents.push(Intent::Run(job("start", tr!("Démarrage de {}…", c.name))));
-                            }
-                        }
-                    }
-                    if btn(ui, 3, Icon::FileText, t("Journaux"), "logs", false) {
-                        let term = (tr!("Journaux de {}", c.name), format!("docker logs -f --tail 500 {}", shell_quote(&c.name)));
-                        intents.push(Intent::Logs { title: tr!("Journaux : {}", c.name), args: sv(&["logs", "-f", "--tail", "500", &c.name]), cwd: None, term });
-                    }
-                    if state == State::Running || state == State::Unhealthy || state == State::Starting {
-                        if btn(ui, 4, Icon::Terminal, t("Ouvrir un shell"), "shell", false) {
-                            let cmd = format!("docker exec -it {} sh -c 'command -v bash >/dev/null && exec bash || exec sh'", shell_quote(&c.name));
-                            intents.push(Intent::Terminal(tr!("Shell : {}", c.name), cmd));
-                        }
-                    }
-                    if btn(ui, 5, Icon::Info, t("Inspecter"), "inspect", false) {
-                        intents.push(Intent::Inspect { kind: "container", name: c.name.clone() });
-                    }
-                    if btn(ui, 6, Icon::Trash, t("Supprimer"), "rm", true) {
-                        let running = state.is_up() || state == State::Paused;
-                        let mut args = sv(&["rm"]);
-                        if running {
-                            args.push("-f".into());
-                        }
-                        args.push(c.name.clone());
-                        intents.push(Intent::Confirm(Confirm {
-                            title: tr!("Supprimer le conteneur {} ?", c.name),
-                            detail: if running { t("Il est en marche : il sera arrêté de force. Ses données hors volumes seront perdues.").into() } else { t("Ses données hors volumes seront perdues.").into() },
-                            button: t("Supprimer"),
-                            job: Job { key: c.name.clone(), label: tr!("Suppression de {}…", c.name), args, cwd: None, timeout: ACTION_TIMEOUT },
-                        }));
-                    }
-                }
                 _ => {}
             }
         }
+        if busy.is_none() {
+            self.container_actions(ui, r, c, active, intents);
+        }
+    }
+
+    /// Les actions d'un conteneur, en surimpression à droite de sa rangée : démarrer ou arrêter,
+    /// redémarrer, journaux, et « ⋯ » pour le reste.
+    fn container_actions(&self, ui: &mut Ui, r: Rect, c: &Container, active: bool, intents: &mut Vec<Intent>) {
+        let more_id = Id::unique(("docker-more", &c.name));
+        if !active && !egui::Popup::is_id_open(ui.ctx(), more_id.with("popup")) {
+            return;
+        }
+        let state = c.state();
+        let cy = r.center().y;
+        let job = |verb: &str, label: String| Job { key: c.name.clone(), label, args: sv(&[verb, &c.name]), cwd: None, timeout: ACTION_TIMEOUT };
+        let id = |s: &str| Id::unique(("docker-act", &c.name, s));
+        let bx = overlay(ui, r, 4);
+        let (icon, tip, verb, label) = match state {
+            State::Paused => (Icon::Play, t("Reprendre"), "unpause", tr!("Reprise de {}…", c.name)),
+            s if s.is_up() => (Icon::Stop, t("Arrêter"), "stop", tr!("Arrêt de {}…", c.name)),
+            _ => (Icon::Play, t("Démarrer"), "start", tr!("Démarrage de {}…", c.name)),
+        };
+        if act_button(ui, pos2(bx, cy), id("main"), icon, tip, false).clicked() {
+            intents.push(Intent::Run(job(verb, label)));
+        }
+        if act_button(ui, pos2(bx + 28.0, cy), id("restart"), Icon::RotateCw, t("Redémarrer"), false).clicked() {
+            intents.push(Intent::Run(job("restart", tr!("Redémarrage de {}…", c.name))));
+        }
+        if act_button(ui, pos2(bx + 56.0, cy), id("logs"), Icon::FileText, t("Journaux"), false).clicked() {
+            let term = (tr!("Journaux de {}", c.name), format!("docker logs -f --tail 500 {}", shell_quote(&c.name)));
+            intents.push(Intent::Logs { title: tr!("Journaux : {}", c.name), args: sv(&["logs", "-f", "--tail", "500", &c.name]), cwd: None, term });
+        }
+        let more = act_button(ui, pos2(bx + 84.0, cy), more_id, Icon::Kebab, t("Autres actions"), false);
+        egui::Popup::menu(&more).frame(widgets::menu_frame()).show(|ui| {
+            widgets::width(ui, 200.0);
+            if state.is_up() && menu_item(ui, t("Mettre en pause"), Icon::Pause) {
+                intents.push(Intent::Run(job("pause", tr!("Mise en pause de {}…", c.name))));
+            }
+            if state == State::Paused && menu_item(ui, t("Arrêter"), Icon::Stop) {
+                intents.push(Intent::Run(job("stop", tr!("Arrêt de {}…", c.name))));
+            }
+            if matches!(state, State::Running | State::Unhealthy | State::Starting) && menu_item(ui, t("Ouvrir un shell"), Icon::Terminal) {
+                let cmd = format!("docker exec -it {} sh -c 'command -v bash >/dev/null && exec bash || exec sh'", shell_quote(&c.name));
+                intents.push(Intent::Terminal(tr!("Shell : {}", c.name), cmd));
+            }
+            if menu_item(ui, t("Inspecter"), Icon::Info) {
+                intents.push(Intent::Inspect { kind: "container", name: c.name.clone() });
+            }
+            widgets::sep(ui);
+            if menu_item(ui, t("Supprimer…"), Icon::Trash) {
+                let running = state.is_up() || state == State::Paused;
+                let mut args = sv(&["rm"]);
+                if running {
+                    args.push("-f".into());
+                }
+                args.push(c.name.clone());
+                intents.push(Intent::Confirm(Confirm {
+                    title: tr!("Supprimer le conteneur {} ?", c.name),
+                    detail: if running { t("Il est en marche : il sera arrêté de force. Ses données hors volumes seront perdues.").into() } else { t("Ses données hors volumes seront perdues.").into() },
+                    button: t("Supprimer"),
+                    job: Job { key: c.name.clone(), label: tr!("Suppression de {}…", c.name), args, cwd: None, timeout: ACTION_TIMEOUT },
+                }));
+            }
+        });
     }
 
     fn image_row(&self, ui: &mut Ui, r: Rect, x0: f32, i: usize, cols: &[(Col, f32, f32)], intents: &mut Vec<Intent>) {
@@ -2208,6 +2250,44 @@ fn usage_pill(pt: &Painter, cell: Rect, cy: f32, label: &str, color: Color32) {
     pt.galley(pos2(pill.min.x + 7.0, cy - g.size().y / 2.0), g, color);
 }
 
+/// Le fond opaque des actions, à droite de la rangée (il masque ce qui est dessous) : renvoie
+/// le centre du premier bouton.
+fn overlay(ui: &Ui, r: Rect, buttons: usize) -> f32 {
+    let w = buttons as f32 * 28.0 + 10.0;
+    let bg = Rect::from_min_max(pos2(r.max.x - 6.0 - w, r.min.y + 3.0), pos2(r.max.x - 6.0, r.max.y - 3.0));
+    let fill = theme::mix(theme::EDITOR_BG, theme::RAISE_2, 0.85);
+    let pt = ui.painter();
+    // Un fondu à gauche, pour ne pas couper le texte net.
+    for k in 0..8 {
+        let x = bg.min.x - 16.0 + k as f32 * 2.0;
+        pt.rect_filled(Rect::from_min_max(pos2(x, bg.min.y), pos2(x + 2.0, bg.max.y)), 0.0, widgets::alpha(fill, (k as f32 + 1.0) / 9.0));
+    }
+    pt.rect(bg, 7.0, fill, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+    bg.min.x + 5.0 + 14.0
+}
+
+fn menu_item(ui: &mut Ui, label: &str, icon: Icon) -> bool {
+    let c = widgets::Item::new(label).icon(Some(icon)).show(ui).clicked();
+    if c {
+        ui.close();
+    }
+    c
+}
+
+fn act_button(ui: &mut Ui, c: Pos2, id: Id, icon: Icon, tip: &str, danger: bool) -> egui::Response {
+    let rect = Rect::from_center_size(c, vec2(26.0, 26.0));
+    let resp = ui.interact(rect, id, Sense::click());
+    let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, if danger { widgets::alpha(theme::DANGER, 0.18 * h) } else { theme::RAISE.gamma_multiply(h) });
+    }
+    icons::paint(ui.painter(), icon, Rect::from_center_size(c, vec2(14.0, 14.0)), theme::mix(theme::MUTED, if danger { theme::DANGER } else { theme::TEXT }, h));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tip)
+}
+
 fn row_button(ui: &mut Ui, c: Pos2, id: impl std::hash::Hash + std::fmt::Debug, icon: Icon, tip: &str, danger: bool) -> bool {
     let rect = Rect::from_center_size(c, vec2(26.0, 26.0));
     let resp = ui.interact(rect, Id::unique(id), Sense::click());
@@ -2395,6 +2475,9 @@ mod tests {
             }
         }
         assert!(fit(Section::Containers, 1350.0).iter().any(|c| c.0 == Col::Image));
+        // Fenêtre de 960 px (liste d'environ 600 px) : tout sauf l'image, passée sous le nom.
+        let narrow: Vec<Col> = fit(Section::Containers, 600.0).iter().map(|c| c.0).collect();
+        assert_eq!(narrow, vec![Col::Name, Col::State, Col::Cpu, Col::Mem, Col::Ports, Col::Uptime]);
         assert_eq!(short_id("0d3ca763eea28328181581d6b0da52f4af489bf4de97a7e3a13a7117f2f9132e"), "0d3ca763eea2");
         assert_eq!(pretty_json("[{\"a\":1}]"), "{\n  \"a\": 1\n}");
     }

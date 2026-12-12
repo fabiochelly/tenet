@@ -2718,6 +2718,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Les modifications de l'éditeur ne sont pas enregistrées : l'éditeur hexa montre le fichier du disque", "The editor has unsaved changes: the hex editor shows the file on disk", "El editor tiene cambios sin guardar: el editor hexadecimal muestra el archivo del disco"),
     // La vue Docker.
     ("(terminé)", "(ended)", "(terminado)"),
+    ("Autres actions", "More actions", "Más acciones"),
+    ("Supprimer…", "Remove…", "Eliminar…"),
     ("Accès refusé au socket Docker", "Access to the Docker socket denied", "Acceso denegado al socket de Docker"),
     ("Ajoutez votre compte au groupe docker, puis fermez et rouvrez votre session.", "Add your account to the docker group, then log out and back in.", "Añada su cuenta al grupo docker y luego cierre y vuelva a abrir la sesión."),
     ("Arrêter et supprimer les conteneurs du projet (down)", "Stop and remove the project's containers (down)", "Detener y eliminar los contenedores del proyecto (down)"),
