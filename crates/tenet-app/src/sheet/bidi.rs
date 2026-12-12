@@ -51,7 +51,7 @@ pub fn append(job: &mut LayoutJob, s: &str, fmt: &TextFormat) {
     for p in pieces(s) {
         let at = job.text.len();
         job.text.push_str(p);
-        job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(at)..ByteIndex(job.text.len()), format: fmt.clone() });
+        job.sections.push(LayoutSection { leading_space: 0.0, wrap_indent: 0.0, byte_range: ByteIndex(at)..ByteIndex(job.text.len()), format: fmt.clone() });
     }
 }
 

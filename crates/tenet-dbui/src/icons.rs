@@ -107,7 +107,7 @@ fn shape(painter: &Painter, icon: Icon, rect: Rect, color: Color32, mirrored: bo
         return None;
     }
     let handle = texture(painter.ctx(), icon, pixels)?;
-    let shown = handle.size_vec2();
+    let shown = handle.resolution_vec2();
     // On whole pixels, so that each texel lands on exactly one pixel.
     let min = ((rect.center().to_vec2() * scale - shown / 2.0).round() / scale).to_pos2();
     let uv = if mirrored {
@@ -165,8 +165,8 @@ mod tests {
     fn every_icon_rasterizes_at_the_requested_size() {
         for &icon in Icon::ALL {
             let image = rasterize(icon, [28, 28]).unwrap_or_else(|| panic!("{icon:?}"));
-            assert_eq!(image.size, [28, 28], "{icon:?}");
-            assert!(image.pixels.iter().any(|p| p.a() > 0), "{icon:?} is empty");
+            assert_eq!(image.resolution(), [28, 28], "{icon:?}");
+            assert!(image.pixels().iter().any(|p| p.a() > 0), "{icon:?} is empty");
         }
     }
 }
