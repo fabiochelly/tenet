@@ -58,6 +58,12 @@ pub(super) struct Form {
     pub hover_tab_style: Option<String>,
     pub hover_scrollbar_style: Option<String>,
     pub hover_palette: Option<String>,
+    /// Une action groupée qui attend confirmation (plus de 20 inspections) : les retouches, le
+    /// nombre d'inspections touchées.
+    pending: Option<(Vec<Change>, usize)>,
+    /// Le raccourci par gravité : de laquelle, vers laquelle.
+    bulk_from: Option<String>,
+    bulk_to: Option<String>,
     /// Un « Parcourir » en cours : chemin de la clé et réponse du dialogue.
     browse: Option<(Vec<String>, crate::platform::DialogSlot)>,
     /// Les zones cliquables de l'image (« field:clé », « level:code:gravité ») : pour les tests.
@@ -134,6 +140,45 @@ pub(super) fn level_changes(project: bool, code: &str, level: &str, default: &st
     }
     let value = (level != default).then(|| Value::from(level).to_string());
     out.push(Change::Set { project, path: vec!["inspection_levels".into(), code.into()], value });
+    out
+}
+
+/// Au-delà, une action groupée demande confirmation.
+pub(super) const CONFIRM_ABOVE: usize = 20;
+
+/// Mettre toutes ces lignes à `level` (None : leur défaut) : les retouches, et le nombre
+/// d'inspections qui changent vraiment.
+pub(super) fn bulk_changes(rows: &[inspectlist::Row], level: Option<&str>, project: bool, disabled: &[String]) -> (Vec<Change>, usize) {
+    let mut out = Vec::new();
+    let mut n = 0;
+    for r in rows {
+        let cur = r.current.clone().unwrap_or_else(|| r.default.to_string());
+        let target = level.unwrap_or(r.default);
+        // Au défaut, mais écrit explicitement : la clé part aussi.
+        if cur == target && (level.is_some() || r.current.is_none()) {
+            continue;
+        }
+        n += 1;
+        out.extend(level_changes(project, &r.code, target, r.default, disabled));
+    }
+    (out, n)
+}
+
+/// La rangée « Erreur | Avertissement | Faible | Info | Désactivé | Défaut » : None, rien de
+/// cliqué ; Some(None) : défaut ; Some(Some(l)) : gravité l.
+fn bulk_row(ui: &mut Ui, id: &str, hits: &mut Vec<(String, Rect)>) -> Option<Option<String>> {
+    let mut out = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for l in inspectlist::LEVELS.iter().map(|l| Some(*l)).chain([None]) {
+            let label = l.map_or(t("Défaut"), inspectlist::level_label);
+            let resp = ui.add(egui::Button::new(RichText::new(label).size(10.5).color(theme::MUTED)).fill(theme::RAISE).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(4.0).min_size(vec2(0.0, 17.0)));
+            hits.push((format!("{id}:{}", l.unwrap_or("default")), resp.rect));
+            if resp.clicked() {
+                out = Some(l.map(String::from));
+            }
+        }
+    });
     out
 }
 
@@ -535,6 +580,7 @@ fn control(
             let cur = value.as_str().unwrap_or("important").to_string();
             for (v, title, desc) in [
                 ("errors", t("Erreurs seulement"), t("Le code ne montre que ce qui casse : erreurs de syntaxe, noms inconnus, mauvais appels.")),
+                ("warnings", t("Erreurs et avertissements"), t("Rien d'autre : ni faibles, ni informations, ni pointillés.")),
                 ("important", t("Important"), t("Erreurs et avertissements ; les avertissements faibles en pointillé discret, hors de la gouttière.")),
                 ("all", t("Tout"), t("Chaque diagnostic avec son style, jusqu'aux informations.")),
             ] {
@@ -553,7 +599,8 @@ fn control(
                             let dots = [theme::DANGER, theme::WARNING, theme::FAINT, theme::ACCENT_TEXT];
                             let n = match v {
                                 "errors" => 1,
-                                "important" => 2,
+                                "warnings" => 2,
+                                "important" => 3,
                                 _ => 4,
                             };
                             for (i, c) in dots.iter().enumerate() {
@@ -561,6 +608,9 @@ fn control(
                                 pt.circle_filled(egui::pos2(r.min.x + 5.0 + i as f32 * 11.0, r.center().y), 4.0, c);
                             }
                             ui.label(RichText::new(title).font(widgets::semibold(12.0)).color(if on { theme::ACCENT_TEXT } else { theme::TEXT }));
+                            if v == "warnings" {
+                                ui.label(RichText::new(t("le plus simple pour ne plus voir les faibles")).size(10.5).color(theme::SUCCESS).background_color(widgets::alpha(theme::SUCCESS, 0.14)));
+                            }
                         });
                         ui.label(RichText::new(desc).size(11.0).color(theme::MUTED));
                     })
@@ -828,11 +878,67 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
     });
     ui.add_space(4.0);
     let rows = inspectlist::rows(&levels, &disabled, seen, &form.inspect_filter, form.only_changed);
+    // Une action groupée : une seule réécriture du JSON ; au-delà de 20 inspections, confirmée.
+    let mut bulk: Option<(Vec<Change>, usize)> = None;
+    if let Some((cs, n)) = form.pending.clone() {
+        Frame::new().fill(widgets::alpha(theme::WARNING, 0.14)).corner_radius(6.0).inner_margin(Margin::same(8)).show(ui, |ui| {
+            ui.label(RichText::new(tr!("Changer la gravité de {} inspections ?", n)).size(12.0).color(theme::TEXT));
+            ui.horizontal(|ui| {
+                let ok = ui.button(t("Confirmer"));
+                form.hits.push(("bulk:confirm".into(), ok.rect));
+                if ok.clicked() {
+                    changes.extend(cs.clone());
+                    form.pending = None;
+                }
+                if ui.button(t("Annuler")).clicked() {
+                    form.pending = None;
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("Tout mettre en :")).size(11.0).color(theme::MUTED));
+        if let Some(l) = bulk_row(ui, "bulk", &mut form.hits) {
+            bulk = Some(bulk_changes(&rows, l.as_deref(), project, &disabled));
+        }
+    });
+    // Par gravité actuelle : « Toutes les faibles → Désactivé ».
+    {
+        let all = inspectlist::rows(&levels, &disabled, seen, "", false);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Toutes les")).size(11.0).color(theme::MUTED));
+            let from = form.bulk_from.get_or_insert_with(|| "weak".into());
+            egui::ComboBox::from_id_salt("bulk-from").selected_text(inspectlist::level_label(from)).width(110.0).show_ui(ui, |ui| {
+                for l in inspectlist::LEVELS {
+                    ui.selectable_value(from, l.to_string(), inspectlist::level_label(l));
+                }
+            });
+            ui.label("→");
+            let to = form.bulk_to.get_or_insert_with(|| "off".into());
+            egui::ComboBox::from_id_salt("bulk-to").selected_text(if to.is_empty() { t("Défaut") } else { inspectlist::level_label(to) }).width(110.0).show_ui(ui, |ui| {
+                for l in inspectlist::LEVELS {
+                    ui.selectable_value(to, l.to_string(), inspectlist::level_label(l));
+                }
+                ui.selectable_value(to, String::new(), t("Défaut"));
+            });
+            let from = form.bulk_from.clone().unwrap_or_default();
+            let to = form.bulk_to.clone().unwrap_or_default();
+            let targets: Vec<inspectlist::Row> = all.into_iter().filter(|r| r.current.as_deref().unwrap_or(r.default) == from).collect();
+            let resp = ui.add_enabled(!targets.is_empty(), egui::Button::new(tr!("Appliquer ({})", targets.len())));
+            form.hits.push(("bulk-by-level".into(), resp.rect));
+            if resp.clicked() {
+                bulk = Some(bulk_changes(&targets, (!to.is_empty()).then_some(to.as_str()), project, &disabled));
+            }
+        });
+    }
+    ui.add_space(4.0);
     if rows.is_empty() {
         ui.label(RichText::new(t("Aucune inspection")).size(11.5).color(theme::FAINT));
     }
     let mut last_tool = String::new();
     let mut seen_header = false;
+    let rows_all = rows.clone();
     for r in rows {
         // En tête, celles qui sont signalées ; puis par analyseur.
         if r.count > 0 && !seen_header {
@@ -841,7 +947,14 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
         } else if r.count == 0 && r.tool != last_tool {
             last_tool = r.tool.clone();
             ui.add_space(4.0);
-            ui.label(RichText::new(&r.tool).font(widgets::semibold(11.0)).color(theme::MUTED));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&r.tool).font(widgets::semibold(11.0)).color(theme::MUTED));
+                // Le groupe entier (ses lignes visibles).
+                if let Some(l) = bulk_row(ui, &format!("group:{}", r.tool), &mut form.hits) {
+                    let group: Vec<inspectlist::Row> = rows_all.iter().filter(|x| x.count == 0 && x.tool == r.tool).cloned().collect();
+                    bulk = Some(bulk_changes(&group, l.as_deref(), project, &disabled));
+                }
+            });
         }
         let cur = r.current.clone().unwrap_or_else(|| r.default.to_string());
         Frame::new().fill(if r.current.is_some() { widgets::alpha(theme::ACCENT, 0.06) } else { Color32::TRANSPARENT }).corner_radius(5.0).inner_margin(Margin::symmetric(4, 3)).show(ui, |ui| {
@@ -868,6 +981,15 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
             }
         });
     }
+    if let Some((cs, n)) = bulk
+        && n > 0
+    {
+        if n > CONFIRM_ABOVE {
+            form.pending = Some((cs, n));
+        } else {
+            changes.extend(cs);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -893,6 +1015,31 @@ mod tests {
         let t = run(level_changes(false, "unreachable", "warning", "warning", &disabled));
         assert!(t.contains("\"disabled_inspections\": []"), "{t}");
         serde_json::from_str::<Value>(&t.replace("// garder", "")).unwrap();
+    }
+
+    #[test]
+    fn bulk_actions_write_once_and_go_back_to_default() {
+        let mut levels = BTreeMap::new();
+        levels.insert("unknown-class".to_string(), "error".to_string());
+        let disabled = vec!["unreachable".to_string()];
+        let rows = inspectlist::rows(&levels, &disabled, &BTreeMap::new(), "", false);
+        // Toutes les faibles (par défaut) → Désactivé.
+        let weak: Vec<_> = rows.iter().filter(|r| r.current.as_deref().unwrap_or(r.default) == "weak").cloned().collect();
+        let (cs, n) = bulk_changes(&weak, Some("off"), false, &disabled);
+        assert_eq!(n, weak.len());
+        assert!(n > 10);
+        // Tout en « Info » : assez pour demander confirmation.
+        assert!(bulk_changes(&rows, Some("info"), false, &disabled).1 > CONFIRM_ABOVE);
+        let src = "{\n  \"inspection_levels\": {\n    \"unknown-class\": \"error\"\n  },\n  \"disabled_inspections\": [\"unreachable\"]\n}\n";
+        let t = cs.iter().fold(src.to_string(), |t, c| apply_change(&t, c).unwrap());
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["inspection_levels"]["possibly-null-array-access"], "off");
+        assert_eq!(v["inspection_levels"]["unknown-class"], "error");
+        // Tout au défaut : inspection_levels et la désactivée partent.
+        let (cs, n) = bulk_changes(&rows, None, false, &disabled);
+        assert_eq!(n, 2);
+        let t = cs.iter().fold(src.to_string(), |t, c| apply_change(&t, c).unwrap());
+        assert_eq!(t, "{\n  \"disabled_inspections\": []\n}\n");
     }
 
     #[test]
