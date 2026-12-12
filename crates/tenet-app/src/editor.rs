@@ -309,6 +309,8 @@ fn camel_match(label: &str, typed: &str) -> bool {
 }
 
 const SCROLLBAR_W: f32 = 23.0;
+/// Vitesse minimale de l'animation du défilement (points par seconde), vers sa fin.
+const SCROLL_MIN_SPEED: f32 = 600.0;
 /// Les looks du pouce de la barre verticale (réglage `scrollbar_style`), « frame » en tête.
 pub const SCROLLBAR_STYLES: [&str; 6] = ["frame", "frame-white", "glass", "pill", "line", "minimal"];
 /// Le rayon des coins du pouce au plus : la moitié de la largeur de la bande.
@@ -2060,7 +2062,15 @@ impl EditorView {
             {
                 self.scroll.y = self.target.y - (self.target.y - self.scroll.y).signum() * notch;
             }
-            self.scroll += (self.target - self.scroll) * k;
+            // Pas exponentiel, mais jamais plus lent que SCROLL_MIN_SPEED : la fin n'avance pas
+            // d'un pixel par image pendant des dizaines de millisecondes (la « traîne »).
+            let lag = self.target - self.scroll;
+            let floor = SCROLL_MIN_SPEED * dt;
+            let step = |d: f32| {
+                let s = d * k;
+                if s.abs() < floor { d.signum() * floor.min(d.abs()) } else { s }
+            };
+            self.scroll += vec2(step(lag.x), step(lag.y));
             if (self.target - self.scroll).length() < 0.5 {
                 self.scroll = self.target;
             } else {
