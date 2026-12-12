@@ -103,7 +103,7 @@ impl<'a> Infer<'a> {
         Self { lang, src, types, depth: Cell::new(0) }
     }
 
-    fn funcs(&self) -> &'static [&'static str] {
+    pub(crate) fn funcs(&self) -> &'static [&'static str] {
         match self.lang {
             Language::Php => PHP_FUNCS,
             Language::Python => PY_FUNCS,
@@ -251,7 +251,7 @@ impl<'a> Infer<'a> {
     }
 
     /// La fonction (ou le fichier) où vit une variable.
-    fn scope_of<'t>(&self, n: Node<'t>) -> Node<'t> {
+    pub(crate) fn scope_of<'t>(&self, n: Node<'t>) -> Node<'t> {
         let mut up = n.parent();
         let mut last = n;
         while let Some(p) = up {
@@ -338,7 +338,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Les paramètres d'une fonction : (nom tel qu'utilisé dans le corps, type).
-    fn params(&self, f: Node) -> Vec<(String, Option<String>)> {
+    pub(crate) fn params(&self, f: Node) -> Vec<(String, Option<String>)> {
         let mut out = Vec::new();
         let doc = crate::signature::doc_comment(f, self.src).map(crate::signature::parse_docblock);
         let Some(ps) = f.child_by_field_name("parameters") else { return out };
