@@ -77,6 +77,9 @@ pub struct TypeDecl {
     pub methods: Vec<MethodDecl>,
     /// Propriétés typées : (nom sans `$`, type tel qu'écrit).
     pub props: Vec<(String, String)>,
+    /// PHP : constantes, cas d'énumération et propriétés déclarés dans le corps, avec la
+    /// ligne de leur nom : (nom sans `$`, ligne). Cibles de « aller à la déclaration ».
+    pub fields: Vec<(String, usize)>,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -226,7 +229,23 @@ fn php_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
                         if let (Some(t), Some(v)) = (p.child_by_field_name("type"), p.child_by_field_name("name")) {
                             d.props.push((text(v, src).trim_start_matches('$').to_string(), text(t, src).to_string()));
                         }
+                        if let Some(v) = p.child_by_field_name("name") {
+                            d.fields.push((text(v, src).trim_start_matches('$').to_string(), v.start_position().row));
+                        }
                     }
+                }
+            }
+            "const_declaration" => {
+                let mut cc = m.walk();
+                for el in m.named_children(&mut cc).filter(|e| e.kind() == "const_element") {
+                    if let Some(nm) = el.named_child(0) {
+                        d.fields.push((text(nm, src).to_string(), nm.start_position().row));
+                    }
+                }
+            }
+            "enum_case" => {
+                if let Some(nm) = m.child_by_field_name("name") {
+                    d.fields.push((text(nm, src).to_string(), nm.start_position().row));
                 }
             }
             "property_declaration" => {
@@ -241,6 +260,7 @@ fn php_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
                 for el in m.named_children(&mut pc).filter(|e| e.kind() == "property_element") {
                     if let Some(v) = el.child_by_field_name("name").or_else(|| el.named_child(0)) {
                         d.props.push((text(v, src).trim_start_matches('$').to_string(), ty.clone()));
+                        d.fields.push((text(v, src).trim_start_matches('$').to_string(), v.start_position().row));
                     }
                 }
             }
@@ -428,6 +448,14 @@ pub fn key(family: Family, name: &str) -> String {
     if family == Family::Php { s.to_ascii_lowercase() } else { s.to_string() }
 }
 
+/// Une déclaration de membre trouvée par `Hierarchy::member_decls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberDecl {
+    Method(MethodTarget),
+    /// Constante, cas d'énumération ou propriété : le type qui la déclare et la ligne du nom.
+    Field { type_id: usize, line: usize },
+}
+
 /// Une méthode trouvée dans un autre type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MethodTarget {
@@ -502,6 +530,42 @@ impl Hierarchy {
     pub fn find_one(&self, family: Family, name: &str, prefer: Option<&Path>) -> Option<usize> {
         let all = self.find(family, name);
         all.iter().copied().find(|&i| Some(self.types[i].path.as_path()) == prefer).or_else(|| all.first().copied())
+    }
+
+    /// Les types de ce nom : ceux du fichier `prefer` seuls s'il y en a (la classe du fichier
+    /// courant), sinon tous (des copies dans d'autres dossiers : une liste de choix).
+    pub fn find_preferring(&self, family: Family, name: &str, prefer: Option<&Path>) -> Vec<usize> {
+        let all = self.find(family, name);
+        let here: Vec<usize> = all.iter().copied().filter(|&i| Some(self.types[i].path.as_path()) == prefer).collect();
+        if here.is_empty() { all.to_vec() } else { here }
+    }
+
+    /// Les déclarations que `classe::nom` atteint (ou `$x->nom`, `$x` de cette classe), une
+    /// par type de ce nom (voir `find_preferring`) : c'est la classe nommée qui décide, jamais
+    /// un membre homonyme d'une autre classe (celle du fichier courant, par exemple). `call` :
+    /// un appel, la méthode d'abord ; sinon la constante ou la propriété d'abord, dans le type
+    /// puis ses ancêtres.
+    pub fn member_decls(&self, family: Family, class: &str, name: &str, call: bool, prefer: Option<&Path>) -> Vec<MemberDecl> {
+        let name = name.trim_start_matches('$');
+        let mut out = Vec::new();
+        for id in self.find_preferring(family, class, prefer) {
+            let method = self.resolve_method(id, name).map(MemberDecl::Method);
+            let field = || {
+                std::iter::once(id).chain(self.ancestors(id)).find_map(|t| {
+                    let f = &self.types[t].decl.fields;
+                    // Constantes et propriétés gardent leur casse (en PHP, seules les classes,
+                    // fonctions et méthodes l'ignorent).
+                    f.iter().find(|(n, _)| n == name).map(|&(_, line)| MemberDecl::Field { type_id: t, line })
+                })
+            };
+            let found = if call { method.or_else(field) } else { field().or(method) };
+            if let Some(d) = found
+                && !out.contains(&d)
+            {
+                out.push(d);
+            }
+        }
+        out
     }
 
     /// Parents directs (tous les types qui portent chaque nom).
@@ -785,5 +849,82 @@ final class Ring extends Circle { function area(): float { return 2.0; } }
         assert_eq!(element_type("List[Foo]"), Some("Foo".into()));
         assert_eq!(doc_var("/** @var Foo $x */"), Some(("Foo".into(), Some("x".into()))));
         assert_eq!(doc_var("/** @var Foo */"), Some(("Foo".into(), None)));
+    }
+
+    /// `search::where(...)` dans `class clients`, qui a aussi une méthode `where` : c'est
+    /// `search::where` qui est visée (noms en minuscules, sans espace de noms, casse libre).
+    #[test]
+    fn static_call_targets_the_named_class() {
+        const SEARCH: &str = "<?php
+class search {
+    const LIMIT = 10;
+    public static $cache = [];
+    public static function where(string $key, $q) { return ''; }
+}
+";
+        const CLIENTS: &str = "<?php
+class clients extends form {
+    const LIMIT = 5;
+    public static $cache = [];
+    public function where(): string {
+        return search::where('clients_nom', explode(',', $x));
+    }
+    function f() {
+        $a = Search::where(1, 2);
+        $b = search::LIMIT;
+        $c = search::$cache;
+        $d = self::where();
+        $e = $this->where();
+        $f = static::LIMIT;
+        $g = SEARCH::where(3, 4);
+        $h = search::INHERITED;
+    }
+}
+class form { const INHERITED = 1; }
+";
+        let parse = |src: &str| {
+            let rope = ropey::Rope::from_str(src);
+            crate::syntax::Syntax::new(Language::Php, &rope).unwrap()
+        };
+        let (ps, pc) = (parse(SEARCH), parse(CLIENTS));
+        let ds = type_decls(Language::Php, ps.tree().unwrap().root_node(), SEARCH.as_bytes());
+        let dc = type_decls(Language::Php, pc.tree().unwrap().root_node(), CLIENTS.as_bytes());
+        // Les copies d'un autre dossier ne s'imposent pas : la liste de choix les montre.
+        let (a, b, copy) = (PathBuf::from("classes/search.php"), PathBuf::from("classes/clients.php"), PathBuf::from("files-en/clients.php"));
+        let h = Hierarchy::build([(a.as_path(), Family::Php, ds.as_slice()), (b.as_path(), Family::Php, dc.as_slice()), (copy.as_path(), Family::Php, dc.as_slice())]);
+        let none = |_: &str| None;
+        let types = ProjectTypes { h: &h, family: Family::Php, fn_ret: &none };
+        let inf = crate::typeinfer::Infer::new(Language::Php, CLIENTS.as_bytes(), &types);
+        let root = pc.tree().unwrap().root_node();
+        // (fichier, ligne) des déclarations visées depuis le n-ième `marker` de clients.php.
+        let at = |marker: &str, nth: usize| -> Vec<(String, usize)> {
+            let pos = CLIENTS.match_indices(marker).nth(nth).expect("marqueur").0 + marker.len() - 1;
+            let Some(crate::typeinfer::Sym::Member { name, class: Some(c), call, decl: false }) = inf.symbol_at(root, pos) else { panic!("pas un membre qualifié : {marker}") };
+            h.member_decls(Family::Php, &c, &name, call, Some(b.as_path()))
+                .into_iter()
+                .map(|d| match d {
+                    MemberDecl::Method(m) => (h.types[m.type_id].path.display().to_string(), h.method_decl(m).line),
+                    MemberDecl::Field { type_id, line } => (h.types[type_id].path.display().to_string(), line),
+                })
+                .collect()
+        };
+        let search = |line: usize| vec![("classes/search.php".to_string(), line)];
+        let clients = |line: usize| vec![("classes/clients.php".to_string(), line)];
+        // Dans la méthode `where` de clients elle-même, et ailleurs ; casse libre.
+        assert_eq!(at("search::wh", 0), search(4));
+        assert_eq!(at("Search::wh", 0), search(4));
+        assert_eq!(at("SEARCH::wh", 0), search(4));
+        assert_eq!(at("search::LI", 0), search(2));
+        assert_eq!(at("search::$ca", 0), search(3));
+        assert_eq!(at("search::IN", 0), Vec::<(String, usize)>::new());
+        // self, $this, static : la classe courante, celle de ce fichier seulement.
+        assert_eq!(at("self::wh", 0), clients(4));
+        assert_eq!(at("$this->wh", 0), clients(4));
+        assert_eq!(at("static::LI", 0), clients(2));
+        // Constante héritée : le parent qui la déclare.
+        let form = h.find(Family::Php, "form")[0];
+        assert_eq!(h.member_decls(Family::Php, "clients", "INHERITED", false, Some(b.as_path())), vec![MemberDecl::Field { type_id: form, line: 18 }]);
+        // Depuis un fichier qui ne déclare pas `clients` : ses deux copies, au choix.
+        assert_eq!(h.member_decls(Family::Php, "CLIENTS", "where", true, Some(a.as_path())).len(), 2);
     }
 }

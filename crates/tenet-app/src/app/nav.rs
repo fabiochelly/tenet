@@ -5,7 +5,7 @@
 //! `tenet_core::typeinfer`.
 
 use super::*;
-use tenet_core::hierarchy::{Family, Hierarchy, Item, Mark, MethodTarget, ProjectTypes, TypeKind};
+use tenet_core::hierarchy::{Family, Hierarchy, Item, Mark, MemberDecl, MethodTarget, ProjectTypes, TypeKind};
 use tenet_core::typeinfer::{Infer, Sym};
 
 /// Ce que la navigation garde par onglet.
@@ -307,12 +307,63 @@ impl App {
         if ids.is_empty() {
             // Une classe hors de la hiérarchie (fonction, constante…) : l'index par nom.
             let current = self.editor().and_then(|t| t.doc.path.clone());
-            self.goto_index(ctx, &ty, current, usize::MAX);
+            self.goto_index(ctx, &ty, current, usize::MAX, None);
             return;
         }
         let Some(index) = self.indexer.current() else { return };
         let items = ids.into_iter().map(|id| self.type_target(&index.hierarchy, id)).collect();
         self.show_targets(ctx, tr!("Déclarations de « {} »", ty), items, None, t("Aucune déclaration"));
+    }
+
+    /// Le membre sous `pos` dont on connaît la classe (`search::where`, `A::CONST`, `A::$x`,
+    /// `$this->f`, `$repo->find` typé) : (classe, nom, appel). Sans index, les classes écrites
+    /// et `self`/`static` se reconnaissent déjà.
+    pub(super) fn qualified_member(&mut self, pos: usize) -> Option<(String, String, bool)> {
+        let index = self.indexer.current();
+        let empty = Hierarchy::default();
+        let h = index.as_ref().map_or(&empty, |i| &i.hierarchy);
+        let t = self.editor()?;
+        let family = Family::of(t.doc.language)?;
+        let tree = t.doc.tree()?;
+        let src = t.doc.rope.to_string();
+        let byte = t.doc.rope.char_to_byte(pos.min(t.doc.rope.len_chars()));
+        let fns = |n: &str| index.as_ref().and_then(|i| i.function_ret(n));
+        let types = ProjectTypes { h, family, fn_ret: &fns };
+        let inf = Infer::new(t.doc.language, src.as_bytes(), &types);
+        match inf.symbol_at(tree.root_node(), byte)? {
+            Sym::Member { name, class: Some(c), call, decl: false } => Some((c, name, call)),
+            _ => None,
+        }
+    }
+
+    /// Les déclarations de `classe::nom` selon la hiérarchie du projet : celles de la classe
+    /// nommée (ou de ses ancêtres), une par copie de la classe dans le projet.
+    pub(super) fn member_targets(&mut self, class: &str, name: &str, call: bool) -> Vec<Target> {
+        let Some(index) = self.indexer.current() else { return Vec::new() };
+        let root = self.root.clone();
+        let Some(t) = self.editor() else { return Vec::new() };
+        let Some(family) = Family::of(t.doc.language) else { return Vec::new() };
+        let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
+        let h = &index.hierarchy;
+        h.member_decls(family, class, name, call, rel.as_deref())
+            .into_iter()
+            .map(|d| match d {
+                MemberDecl::Method(m) => self.method_target(h, m),
+                MemberDecl::Field { type_id, line } => {
+                    let t = &h.types[type_id];
+                    let name = name.trim_start_matches('$').to_string();
+                    let constant = t.decl.props.iter().all(|(p, _)| *p != name);
+                    Target {
+                        label: format!("{}::{}", t.decl.name, name),
+                        detail: format!("{}:{}", t.path.display(), line + 1),
+                        path: root.join(&t.path),
+                        line,
+                        name,
+                        icon: if constant { Icon::IjConstant } else { Icon::IjProperty },
+                    }
+                }
+            })
+            .collect()
     }
 
     /// Ctrl-B sur `$x->m()` dont le receveur est typé : la méthode que l'appel atteint.

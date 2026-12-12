@@ -3339,6 +3339,9 @@ impl App {
     }
 
     fn goto_declaration_inner(&mut self, ctx: &egui::Context, pos: usize) {
+        // Un membre dont la classe est connue (`search::where`, `A::CONST`, `A::$x`,
+        // `$this->f`) : la classe nommée décide, avant tout homonyme du fichier courant.
+        let member = self.qualified_member(pos);
         let Some(t) = self.editor() else { return };
         let w = t.doc.word_at(pos);
         let word: String = t.doc.rope.slice(w.clone()).to_string();
@@ -3346,15 +3349,24 @@ impl App {
             return;
         }
         let here = t.doc.line_of(pos);
-        // Sur une déclaration, Ctrl-clic montre ses usages (comme IntelliJ).
-        let on_declaration = t.doc.outline_sync().iter().any(|i| i.name == word && i.line == here);
+        // Sur une déclaration, Ctrl-clic montre ses usages (comme IntelliJ) ; un appel sur la
+        // ligne d'une déclaration homonyme n'en est pas une.
+        let on_declaration = member.is_none() && t.doc.outline_sync().iter().any(|i| i.name == word && i.line == here);
         if on_declaration {
             self.find_usages(ctx, pos);
             return;
         }
+        if let Some((class, name, call)) = &member {
+            let targets = self.member_targets(class, name, *call);
+            if !targets.is_empty() {
+                self.show_targets(ctx, tr!("Déclarations de « {} »", word), targets, None, "");
+                return;
+            }
+        }
+        let Some(t) = self.editor() else { return };
         // Variable : sa première apparition dans la fonction (sinon le fichier) ; déjà dessus,
-        // ses usages.
-        if word.starts_with('$') {
+        // ses usages. `A::$x` est une propriété, pas une variable.
+        if word.starts_with('$') && member.is_none() {
             let (from, to) = match t.doc.member_at(here) {
                 Some((a, b)) if word != "$this" => (t.doc.line_start(a), t.doc.line_end(b)),
                 _ => (0, usize::MAX),
@@ -3372,8 +3384,11 @@ impl App {
             }
             return;
         }
-        // Dans le fichier d'abord.
-        let local = t.doc.outline_sync().iter().find(|i| i.name == word && i.line != here).map(|i| i.line);
+        // Dans le fichier d'abord ; un membre qualifié, seulement dans sa classe.
+        let local = match &member {
+            Some((class, ..)) => nav::outline_items(t.doc.outline_sync()).into_iter().find(|(_, n, l, c)| *n == word && *l != here && c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(class))).map(|i| i.2),
+            None => t.doc.outline_sync().iter().find(|i| i.name == word && i.line != here).map(|i| i.line),
+        };
         if let Some(line) = local {
             let text = t.doc.line_text(line).into_owned();
             let col = text.find(&word).map_or(0, |b| text[..b].chars().count());
@@ -3397,12 +3412,14 @@ impl App {
         {
             return;
         }
-        self.goto_index(ctx, &word, current, here);
+        let class = member.map(|m| m.0);
+        self.goto_index(ctx, &word, current, here, class.as_deref());
     }
 
-    /// Aller à la déclaration par l'index du projet.
-    fn goto_index(&mut self, ctx: &egui::Context, word: &str, current: Option<PathBuf>, here: usize) {
-        let Some(found) = self.index_candidates(word, current, here) else {
+    /// Aller à la déclaration par l'index du projet ; `class` : celle du receveur, si on la
+    /// connaît (ses membres d'abord).
+    fn goto_index(&mut self, ctx: &egui::Context, word: &str, current: Option<PathBuf>, here: usize, class: Option<&str>) {
+        let Some(found) = self.index_candidates(word, current, here, class) else {
             self.message = Some((crate::i18n::t("Index du projet en cours de construction…").into(), false));
             return;
         };
@@ -3416,14 +3433,26 @@ impl App {
         }
     }
 
+    /// La classe du receveur du membre à `pos` dans `path`, si c'est l'onglet actif.
+    fn member_class_at(&mut self, path: &Path, pos: usize) -> Option<String> {
+        let active = self.editor().is_some_and(|t| t.doc.path.as_deref() == Some(path));
+        if active { self.qualified_member(pos).map(|m| m.0) } else { None }
+    }
+
     /// Les déclarations de `word` selon l'index (libellé, emplacement, fichier, ligne), hors
     /// celle de la ligne `here` de `current` ; None tant que l'index n'est pas prêt.
-    fn index_candidates(&self, word: &str, current: Option<PathBuf>, here: usize) -> Option<Vec<(String, String, PathBuf, usize)>> {
+    /// Avec `class`, seulement ses déclarations s'il y en a (`search::where` n'est pas
+    /// `clients::where`).
+    fn index_candidates(&self, word: &str, current: Option<PathBuf>, here: usize, class: Option<&str>) -> Option<Vec<(String, String, PathBuf, usize)>> {
         let root = self.root.clone();
         let index = self.indexer.current()?;
         let excluded = &self.excluded;
-        let mut found: Vec<(String, String, PathBuf, usize)> = index
-            .lookup(word)
+        let mut refs = index.lookup(word);
+        let of_class = |s: &&crate::project::SymbolRef| class.is_some_and(|c| s.container.as_deref().is_some_and(|k| tenet_core::hierarchy::short_name(k).eq_ignore_ascii_case(tenet_core::hierarchy::short_name(c))));
+        if refs.iter().any(of_class) {
+            refs.retain(of_class);
+        }
+        let mut found: Vec<(String, String, PathBuf, usize)> = refs
             .into_iter()
             .filter(|s| !(current.as_deref() == Some(&root.join(&s.path)) && s.line == here))
             .map(|s| {
@@ -3464,7 +3493,8 @@ impl App {
                 _ => None,
             })
             .unwrap_or(usize::MAX);
-        if let Some(found) = self.index_candidates(&word, Some(path), here)
+        let class = self.member_class_at(&path, pos);
+        if let Some(found) = self.index_candidates(&word, Some(path), here, class.as_deref())
             && found.len() == 1
         {
             self.lsp.cancel_definitions();
@@ -5597,7 +5627,8 @@ impl App {
                                     _ => None,
                                 })
                                 .unwrap_or(usize::MAX);
-                            self.goto_index(ctx, &word, Some(path), here);
+                            let class = self.member_class_at(&path, pos);
+                            self.goto_index(ctx, &word, Some(path), here, class.as_deref());
                         }
                         1 => {
                             let (p, line, col) = targets.remove(0);
