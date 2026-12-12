@@ -8,6 +8,7 @@ pub mod diff;
 pub mod dirscan;
 pub mod encoding;
 pub mod docs;
+pub mod emmet;
 pub mod document;
 pub mod fold;
 pub mod hierarchy;
