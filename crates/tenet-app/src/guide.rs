@@ -601,7 +601,9 @@ mod tests {
             let g = command_guide(e.cmd);
             assert!(g.steps.len() >= 2, "{}", e.id);
             let key = cmd_key(e.cmd);
-            let reaches = g.steps.iter().any(|s| s.target.as_deref() == Some(key.as_str())) || g.detail.starts_with(t("Palette"));
+            // Sous macOS, la barre des menus est celle du système : rien à désigner dans la fenêtre.
+            let native = cfg!(target_os = "macos") && menu_steps(e.cmd).is_some();
+            let reaches = native || g.steps.iter().any(|s| s.target.as_deref() == Some(key.as_str())) || g.detail.starts_with(t("Palette"));
             assert!(reaches, "{}", e.id);
         }
     }

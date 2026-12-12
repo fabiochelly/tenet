@@ -278,7 +278,7 @@ mod tests {
         std::fs::write(root.join("node_modules/dep/package.json"), r#"{"scripts": {"no": "x"}}"#).unwrap();
         std::fs::write(root.join("Makefile"), "up:\n\tdocker compose up\n").unwrap();
         let s = discover(&root);
-        let got: Vec<_> = s.iter().map(|s| (s.name.as_str(), s.tool, s.dir.strip_prefix(&root).unwrap().to_string_lossy().into_owned())).collect();
+        let got: Vec<_> = s.iter().map(|s| (s.name.as_str(), s.tool, s.dir.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))).collect();
         assert_eq!(got, [("up", "make", String::new()), ("lint", "pnpm", String::new()), ("dev", "pnpm", "apps/web".to_string())]);
         assert_eq!(s[2].command(), "pnpm run dev");
         let _ = std::fs::remove_dir_all(&root);

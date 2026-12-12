@@ -70,6 +70,16 @@ pub fn t(fr: &'static str) -> &'static str {
     }
 }
 
+/// La description d'une clé de settings.json (tirée des commentaires de `Settings`, donc non
+/// statique) dans la langue choisie ; en français si la table ne la connaît pas.
+pub fn t_doc(fr: &str) -> String {
+    match (lang(), table().get(fr)) {
+        (Lang::En, Some(p)) => p.0.to_string(),
+        (Lang::Es, Some(p)) => p.1.to_string(),
+        _ => fr.to_string(),
+    }
+}
+
 /// Remplit les `{}` d'un modèle, dans l'ordre.
 pub fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
     use std::fmt::Write;
@@ -659,6 +669,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Les deux : nôtre puis leur", "Both: yours, then theirs", "Ambas: nuestra y luego la suya"),
     ("Les deux : leur puis nôtre", "Both: theirs, then yours", "Ambas: la suya y luego nuestra"),
     ("exclu", "excluded", "excluido"),
+    ("Des octets invalides ont été remplacés : l'enregistrement écrira de l'UTF-8 propre.", "Invalid bytes were replaced: saving will write clean UTF-8.", "Se reemplazaron bytes no válidos: al guardar se escribirá UTF-8 limpio."),
+    ("Encodage du fichier, gardé à l'enregistrement", "File encoding, kept when saving", "Codificación del archivo, conservada al guardar"),
     ("Ne plus exclure", "Stop excluding", "Dejar de excluir"),
     ("Exclure de la recherche", "Exclude from search", "Excluir de la búsqueda"),
     ("Le serveur de langage {} s'est arrêté", "Language server {} stopped", "El servidor de lenguaje {} se detuvo"),
@@ -2688,6 +2700,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     // L'éditeur hexadécimal.
     ("Ouvrir dans l'éditeur hexa", "Open in hex editor", "Abrir en el editor hexadecimal"),
     ("Fichier illisible : {}", "Unreadable file: {}", "Archivo ilegible: {}"),
+    ("Pas un fichier ordinaire (FIFO, périphérique, dossier) : {}", "Not a regular file (FIFO, device, folder): {}", "No es un archivo normal (FIFO, dispositivo, carpeta): {}"),
     ("Le fichier a rétréci sur le disque : enregistrement annulé", "The file shrank on disk: save cancelled", "El archivo se redujo en el disco: guardado cancelado"),
     ("Sélection trop grande pour le presse-papiers ({} au plus)", "Selection too large for the clipboard ({} at most)", "Selección demasiado grande para el portapapeles ({} como máximo)"),
     ("Motif hexa invalide", "Invalid hex pattern", "Patrón hexadecimal no válido"),
@@ -2820,6 +2833,20 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("{} volume(s) sans conteneur seront supprimés, avec leurs données. C'est irréversible.", "{} volume(s) without a container will be removed, with their data. This cannot be undone.", "Se eliminarán {} volumen(es) sin contenedor, con sus datos. Es irreversible."),
     ("État", "State", "Estado"),
     ("Étiquette", "Tag", "Etiqueta"),
+    // Réglages : barre de défilement (descriptions des clés de settings.json)
+    (
+        "Pouce de la barre de défilement : « frame » (cadre d'accent, par défaut), « frame-white » (le même cadre, en blanc), « glass » (verre clair, liseré d'un pixel), « pill » (pilule fine qui s'élargit au survol), « line » (trait d'accent qui devient un pouce au survol), « minimal » (pouce seul, qui s'efface quand on ne défile plus).",
+        "Scrollbar thumb: “frame” (accent outline, default), “frame-white” (the same outline, in white), “glass” (light glass, one-pixel rim), “pill” (thin pill that widens on hover), “line” (accent line that turns into a thumb on hover), “minimal” (thumb only, fades out when you stop scrolling).",
+        "Control de la barra de desplazamiento: «frame» (marco de acento, por defecto), «frame-white» (el mismo marco, en blanco), «glass» (cristal claro, borde de un píxel), «pill» (píldora fina que se ensancha al pasar el ratón), «line» (trazo de acento que se convierte en control al pasar el ratón), «minimal» (solo el control, que se desvanece al dejar de desplazarse).",
+    ),
+    (
+        "Rayon des coins du pouce de la barre de défilement, en pixels (0 : angles droits, 11 au plus).",
+        "Corner radius of the scrollbar thumb, in pixels (0: square corners, 11 at most).",
+        "Radio de las esquinas del control de la barra de desplazamiento, en píxeles (0: esquinas rectas, 11 como máximo).",
+    ),
+    ("IA : {}", "AI: {}", "IA: {}"),
+    ("IA : {}…", "AI: {}…", "IA: {}…"),
+    ("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées", "Completion by a remote AI (ai_completion_provider setting): a few lines around the cursor are sent to it", "Autocompletado por una IA remota (ajuste ai_completion_provider): se le envían unas líneas alrededor del cursor"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -2853,7 +2880,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("aicloud.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("testrun.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.
@@ -2947,5 +2974,17 @@ mod sense_tests {
         assert_eq!((en, es), ("Undo", "Deshacer"));
         assert_eq!(super::table().get("Annuler").map(|p| p.0), Some("Cancel"));
         assert_eq!("Annuler§défaire".split_once('§').map(|(t, _)| t), Some("Annuler"));
+    }
+}
+
+#[cfg(test)]
+mod settings_doc_tests {
+    #[test]
+    fn the_scrollbar_keys_are_described_in_every_language() {
+        for key in ["scrollbar_style", "scrollbar_radius"] {
+            let doc = &crate::settings_help::keys().iter().find(|k| k.key == key).unwrap().doc;
+            let (en, es) = super::table().get(doc.as_str()).copied().unwrap_or_else(|| panic!("sans traduction : {doc}"));
+            assert!(!en.is_empty() && !es.is_empty());
+        }
     }
 }

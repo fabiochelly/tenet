@@ -96,7 +96,7 @@ fn quoted(doc: &str) -> Vec<String> {
 }
 
 /// Clés dont les valeurs citées ne sont que des propositions : toute autre valeur est permise.
-const OPEN: &[&str] = &["gemini_model", "gemini_commit_model", "claude_commit_model", "claude_doc_model"];
+const OPEN: &[&str] = &["gemini_model", "gemini_commit_model", "claude_commit_model", "claude_doc_model", "gemini_completion_model", "claude_completion_model"];
 
 pub fn get(key: &str) -> Option<&'static KeyDoc> {
     keys().iter().find(|k| k.key == key)

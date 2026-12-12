@@ -933,13 +933,15 @@ fn check_disk(t: DiskTab) -> Option<DiskFound> {
         return found(DiskChange::Stamp);
     }
     let Ok(bytes) = std::fs::read(&t.path) else { return found(DiskChange::Stamp) };
-    let text = String::from_utf8_lossy(&bytes);
+    // Décodé comme à l'ouverture (UTF-16, Windows-1252…), pour comparer et relire sans rien perdre.
+    let (text, encoding) = tenet_core::encoding::decode(&bytes);
     if t.dirty {
         return found(if t.rope == text.as_ref() { DiskChange::Saved } else { DiskChange::Conflict });
     }
     match tenet_core::document::reload_edit(&t.rope, &text) {
         Some(edit) if edit.0.len() > RELOAD_IN_PLACE || edit.1.len() > RELOAD_IN_PLACE => {
-            let doc = Document::new(&text, t.language);
+            let mut doc = Document::new(&text, t.language);
+            doc.encoding = encoding;
             found(DiskChange::Replace(Box::new(doc), text.into_owned()))
         }
         Some(edit) => found(DiskChange::Reload(edit, text.into_owned())),
@@ -1011,6 +1013,8 @@ pub struct App {
     tab_menu_scroll: bool,
     /// Look des onglets survolé dans la barre de settings.json (aperçu).
     tab_style_preview: Option<String>,
+    /// Look de la barre de défilement survolé dans la barre de settings.json (aperçu).
+    scrollbar_style_preview: Option<String>,
     root: PathBuf,
     settings: Settings,
     state: State,
@@ -1339,6 +1343,7 @@ impl App {
             commit_gen: None,
             commit_amend: false,
             tab_style_preview: None,
+            scrollbar_style_preview: None,
             tabs_overflow: false,
             tabs_revealed: usize::MAX,
             tab_menu: false,
@@ -1429,6 +1434,13 @@ impl App {
         // Un fichier ouvert (Ctrl-P, recherche…) ramène au code.
         self.db_mode = false;
         let path = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
+        // Ni FIFO, ni périphérique, ni socket (liens suivis) : les sonder ci-dessous (aperçu,
+        // tableau) bloquerait l'interface dès l'ouverture (une FIFO sans écrivain) ou lirait
+        // sans fin (`/dev/zero`). Un fichier absent garde son message d'erreur habituel.
+        if std::fs::metadata(&path).is_ok_and(|m| !m.is_file()) {
+            self.message = Some((tr!("Pas un fichier ordinaire (FIFO, périphérique, dossier) : {}", path.display()), true));
+            return;
+        }
         // Un tableau, ou un fichier au-delà de `sheet::BIG_FILE` : un onglet de données, lu par le
         // moteur (jamais chargé en entier) et pas analysé. « Ouvrir comme texte » : l'éditeur,
         // sauf pour un gros fichier (le texte brut du moteur, alors).
@@ -1860,6 +1872,7 @@ impl App {
         }
         let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
         let linters_changed = s.linters != self.settings.linters;
+        let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
         self.settings = s;
         // keymap.json : libellés et raccourcis écrits dans la nouvelle langue.
         if lang_changed {
@@ -1868,7 +1881,7 @@ impl App {
         if disabled_changed {
             self.refilter_all();
         }
-        if !self.settings.ai_completion {
+        if !self.settings.ai_completion || ai_changed {
             self.stop_ai();
         }
         if linters_changed {
@@ -1901,6 +1914,7 @@ impl App {
                 }
                 let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections;
                 let linters_changed = s.linters != self.settings.linters;
+                let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
                 self.settings = s;
                 if lang_changed {
                     self.refresh_keymap_file(false);
@@ -1908,7 +1922,7 @@ impl App {
                 if disabled_changed {
                     self.refilter_all();
                 }
-                if !self.settings.ai_completion {
+                if !self.settings.ai_completion || ai_changed {
                     self.stop_ai();
                 }
                 if linters_changed {
@@ -2581,7 +2595,7 @@ impl App {
         }
     }
 
-    fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings) {
+    fn update_ai(ctx: &egui::Context, ai: &mut crate::ai::Ai, t: &mut EditorTab, settings: &crate::settings::Settings, rel: String) {
         let (version, head) = (t.doc.version(), t.doc.primary().head);
         // Échap : tout s'arrête tout de suite, demande en cours comme demande prévue.
         if std::mem::take(&mut t.view.ai_stop) {
@@ -2614,7 +2628,9 @@ impl App {
             t.ai_seen = version;
             t.ai_due = None;
             if t.view.ghost.is_none() && t.view.typed_version == Some(version) && eligible(&t.doc) {
-                let delay = Duration::from_millis(settings.ai_delay_ms.clamp(0, 2000));
+                // IA distante : une pause plus longue, chaque demande compte dans le quota.
+                let ms = if ai.remote().is_some() { settings.ai_delay_ms.max(350) } else { settings.ai_delay_ms };
+                let delay = Duration::from_millis(ms.clamp(0, 2000));
                 t.ai_due = Some((Instant::now() + delay, version, head));
                 ctx.request_repaint_after(delay);
             }
@@ -2633,7 +2649,7 @@ impl App {
                 let b = if end_line >= t.doc.len_lines() { t.doc.rope.len_chars() } else { t.doc.line_start(end_line) };
                 let prefix = t.doc.rope.slice(a..head).to_string();
                 let suffix = t.doc.rope.slice(head..b).to_string();
-                if let Some(id) = ai.request(prefix, suffix, settings.ai_max_lines.clamp(1, 40)) {
+                if let Some(id) = ai.request(prefix, suffix, settings.ai_max_lines.clamp(1, 40), rel, t.doc.language.name().to_string()) {
                     t.ai_req = Some((id, head, version));
                 }
             } else {
@@ -4710,6 +4726,7 @@ impl App {
         let mut rx = bar.max.x - 10.0;
         let mut hovered_palette: Option<String> = None;
         let mut hovered_tab_style: Option<String> = None;
+        let mut hovered_scrollbar_style: Option<String> = None;
         let mut hovered_gemini: Option<String> = None;
 
         // « Ajouter une clé » : le panneau de toutes les clés, avec leur description.
@@ -4813,6 +4830,9 @@ impl App {
                     if resp.hovered() && k.key == "tab_style" {
                         hovered_tab_style = Some(c.trim_matches('"').to_string());
                     }
+                    if resp.hovered() && k.key == "scrollbar_style" {
+                        hovered_scrollbar_style = Some(c.trim_matches('"').to_string());
+                    }
                     if resp.clicked()
                         && !on
                         && let Some(t) = &target
@@ -4901,19 +4921,19 @@ impl App {
                 }
                 // Modèle Gemini : le tarif du modèle survolé, sinon de celui choisi.
                 let default_model = if k.key == "gemini_commit_model" { crate::gemini::DEFAULT_COMMIT_MODEL } else { crate::gemini::DEFAULT_MODEL };
-                let price = (k.key == "gemini_model" || k.key == "gemini_commit_model")
+                let price = (k.key == "gemini_model" || k.key == "gemini_commit_model" || k.key == "gemini_completion_model")
                     .then(|| hovered_gemini.clone().or_else(|| current.as_ref().map(|c| c.trim_matches('"').to_string())).filter(|m| !m.is_empty()).unwrap_or_else(|| default_model.to_string()))
                     .and_then(|m| crate::gemini::price_info(&m));
                 let (line2, color2) = match price {
                     Some(p) => (p, theme::ACCENT_TEXT),
-                    None => (if k.doc.is_empty() { t("Pas de description").to_string() } else { k.doc.clone() }, theme::MUTED),
+                    None => (if k.doc.is_empty() { t("Pas de description").to_string() } else { crate::i18n::t_doc(&k.doc) }, theme::MUTED),
                 };
                 let mut job = egui::text::LayoutJob::simple_singleline(line2, FontId::proportional(12.0), color2);
                 job.wrap = egui::text::TextWrapping { max_width: bar.width() - 50.0, max_rows: 1, break_anywhere: false, overflow_character: Some('…') };
                 let g = pt.layout_job(job);
                 let doc_rect = Rect::from_min_size(pos2(bar.min.x + 34.0, y2 - g.size().y / 2.0), g.size());
                 pt.galley(doc_rect.min, g, color2);
-                ui.interact(doc_rect, ui.scope_id().with("settings-doc"), Sense::hover()).on_hover_text(&k.doc);
+                ui.interact(doc_rect, ui.scope_id().with("settings-doc"), Sense::hover()).on_hover_text(crate::i18n::t_doc(&k.doc));
             }
             None => {
                 let g = pt.layout_no_wrap(t("Réglages").to_string(), widgets::medium(12.5), theme::TEXT);
@@ -4929,6 +4949,11 @@ impl App {
         // dessinés avant cette barre : une image de plus).
         if self.tab_style_preview != hovered_tab_style {
             self.tab_style_preview = hovered_tab_style;
+            ctx.request_repaint();
+        }
+        // De même pour la barre de défilement de l'éditeur (settings.json lui-même).
+        if self.scrollbar_style_preview != hovered_scrollbar_style {
+            self.scrollbar_style_preview = hovered_scrollbar_style;
             ctx.request_repaint();
         }
         let want = hovered_palette.clone().unwrap_or_else(|| self.settings.syntax_theme.clone());
@@ -7215,6 +7240,14 @@ impl App {
             if self.indexer.is_busy() {
                 ui.label(RichText::new(t("indexation…")).size(12.0).color(theme::ACCENT_TEXT));
             }
+            // Autocomplétion par une IA distante : discret, plus vif pendant une demande.
+            if let Some(ai) = &self.ai
+                && let Some(p) = ai.remote()
+            {
+                let busy = ai.busy();
+                let text = if busy { tr!("IA : {}…", p.name()) } else { tr!("IA : {}", p.name()) };
+                ui.label(RichText::new(text).size(12.0).color(if busy { theme::ACCENT_TEXT } else { theme::FAINT })).on_hover_text(t("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées"));
+            }
             for (name, work) in self.lsp.status() {
                 let (text, color) = match work {
                     Some(w) if w.is_empty() => (tr!("{} : démarrage…", name), theme::ACCENT_TEXT),
@@ -7293,6 +7326,17 @@ impl App {
                         ui.label(RichText::new(perf).size(12.0).color(theme::FAINT));
                     }
                     ui.label(RichText::new(t.doc.language.name()).size(12.0).color(theme::MUTED));
+                    // Un encodage autre que l'UTF-8 : affiché (il est gardé à l'enregistrement).
+                    match t.doc.encoding {
+                        tenet_core::encoding::Encoding::Utf8 => {}
+                        tenet_core::encoding::Encoding::Utf8Lossy => {
+                            ui.label(RichText::new(t.doc.encoding.label()).size(12.0).color(theme::WARNING))
+                                .on_hover_text(crate::i18n::t("Des octets invalides ont été remplacés : l'enregistrement écrira de l'UTF-8 propre."));
+                        }
+                        enc => {
+                            ui.label(RichText::new(enc.label()).size(12.0).color(theme::MUTED)).on_hover_text(crate::i18n::t("Encodage du fichier, gardé à l'enregistrement"));
+                        }
+                    }
                     if t.doc.sels.len() > 1 {
                         ui.label(RichText::new(format!("{} curseurs", t.doc.sels.len())).size(12.0).color(theme::ACCENT_TEXT));
                     }
@@ -9414,7 +9458,10 @@ impl eframe::App for App {
             crate::prof::mark(&mut prof, "signatures");
             let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
             let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
-            let scrollbar_style = std::env::var("TENET_SCROLLBAR_STYLE").unwrap_or_else(|_| self.settings.scrollbar_style.clone());
+            // Barre de défilement : la valeur survolée au-dessus de settings.json (aperçu), sinon
+            // TENET_SCROLLBAR_STYLE / TENET_SCROLLBAR_RADIUS (captures), sinon les réglages.
+            let scrollbar_style = self.scrollbar_style_preview.clone().or_else(|| std::env::var("TENET_SCROLLBAR_STYLE").ok()).unwrap_or_else(|| self.settings.scrollbar_style.clone());
+            let scrollbar_radius = crate::editor::scrollbar_radius(std::env::var("TENET_SCROLLBAR_RADIUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.settings.scrollbar_radius));
             let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
             crate::prof::mark(&mut prof, "contexte des indications");
             self.update_usage_counts(&ctx);
@@ -9580,6 +9627,7 @@ impl eframe::App for App {
                 usages: self.settings.highlight_usages && !simple,
                 usage_style: &usage_style,
                 scrollbar_style: &scrollbar_style,
+                scrollbar_radius,
                 selection_style: &selection_style,
                 semantic_marks: self.settings.semantic_marks && !simple,
                 sql_marker: self.settings.sql_marker && !simple,
@@ -9614,9 +9662,10 @@ impl eframe::App for App {
                         t.view.ghost = None;
                     }
                     if self.settings.ai_completion && !in_settings && !simple {
-                        let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings.ai_server, &self.settings.ai_model));
-                        Self::update_ai(&ctx, ai, t, &self.settings);
-                        if let Some(p) = ai.problem.take() {
+                        let ai = self.ai.get_or_insert_with(|| crate::ai::Ai::new(&ctx, &self.settings));
+                        let rel = Self::rel_path(&self.root, t);
+                        Self::update_ai(&ctx, ai, t, &self.settings, rel);
+                        if let Some(p) = ai.take_problem() {
                             self.message = Some((p, true));
                         }
                     }
@@ -10159,6 +10208,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // L'autocomplétion arrête ses processus (serveur local, réserve de Claude).
+        self.ai = None;
         self.save_session();
         crate::settings::State::flush();
         if let Some(db) = &self.db_ui {
@@ -10184,6 +10235,11 @@ impl eframe::App for App {
 
 /// Le curseur se prête-t-il à une proposition de l'IA : un seul curseur, sans sélection, et
 /// après lui sur la ligne seulement des espaces ou des fermetures.
+/// Ce qui décide de l'autocomplétion par l'IA : changé, elle repart (réserve de Claude comprise).
+fn ai_choice(s: &Settings) -> (String, String, String, String, String, String) {
+    (s.ai_completion_provider.trim().to_lowercase(), s.gemini_completion_model.clone(), s.claude_completion_model.clone(), s.gemini_key.clone(), s.ai_server.clone(), s.ai_model.clone())
+}
+
 fn eligible(doc: &Document) -> bool {
     if doc.sels.len() != 1 || !doc.primary().is_empty() {
         return false;

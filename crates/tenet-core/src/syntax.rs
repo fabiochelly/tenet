@@ -253,6 +253,22 @@ fn sql_start() -> &'static regex::Regex {
     })
 }
 
+/// Les nœuds qui contiennent l'octet `byte`, de la racine au plus profond, par une descente du
+/// curseur : itératif, sans `Node::parent` (récursif dans Tree-sitter, il dépasse la pile au fond
+/// d'une imbrication de milliers de niveaux et coûte la profondeur à chaque appel).
+pub fn path_at(root: Node<'_>, byte: usize) -> Vec<Node<'_>> {
+    let mut path = vec![root];
+    let mut cursor = root.walk();
+    while cursor.goto_first_child_for_byte(byte).is_some() {
+        let n = cursor.node();
+        if n.start_byte() > byte {
+            break;
+        }
+        path.push(n);
+    }
+    path
+}
+
 /// `node` et ses ancêtres jusqu'à `root` compris, du plus proche au plus lointain, en un
 /// seul passage depuis la racine. `Node::parent` repart de la racine à chaque appel : remonter
 /// ainsi un arbre profond de milliers de niveaux coûterait un temps quadratique.
@@ -464,6 +480,9 @@ impl<'a> TextProvider<&'a [u8]> for RopeText<'a> {
     }
 }
 
+/// Temps au plus d'une requête de coloration d'une zone affichée (voir `paint`).
+const PAINT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Les requêtes SQL des chaînes de l'arbre (voir `Syntax::sql_strings`).
 pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> Vec<SqlString> {
     let mut cursor = QueryCursor::new();
@@ -513,16 +532,88 @@ pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> V
     out
 }
 
-fn parse(parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
+/// Profondeur (en colonnes de structure de bloc) au-delà de laquelle le texte YAML n'est pas
+/// analysé. Le scanner de tree-sitter-yaml 0.7 sérialise sa pile d'indentations (4 octets par
+/// niveau) en ne vérifiant la taille du tampon (1 024 octets) qu'avant chaque niveau : dès 254
+/// niveaux il déborde, et l'assertion `length <= 1024` de tree-sitter fait avorter le processus
+/// entier (SIGABRT, impossible à rattraper). Chaque niveau de bloc commence à une colonne
+/// strictement plus grande que le précédent, à la fin du préfixe d'indentation et d'indicateurs
+/// (`- `, `? `, `: `) de sa ligne : borner ce préfixe borne la pile.
+pub const YAML_MAX_BLOCK_COLUMN: usize = 200;
+
+/// Le texte YAML ferait-il avorter le scanner (voir YAML_MAX_BLOCK_COLUMN) ?
+pub fn yaml_too_deep(rope: &Rope) -> bool {
+    yaml_too_deep_chunks(rope.chunks().map(str::as_bytes))
+}
+
+/// [`yaml_too_deep`] sur un texte d'un seul tenant.
+pub fn yaml_text_too_deep(text: &str) -> bool {
+    yaml_too_deep_chunks(std::iter::once(text.as_bytes()))
+}
+
+pub fn yaml_too_deep_chunks<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut prefix = 0usize;
+    let mut in_prefix = true;
+    for chunk in chunks {
+        for &b in chunk {
+            if b == b'\n' || b == b'\r' {
+                prefix = 0;
+                in_prefix = true;
+            } else if in_prefix {
+                if matches!(b, b' ' | b'\t' | b'-' | b'?' | b':') {
+                    prefix += 1;
+                    if prefix > YAML_MAX_BLOCK_COLUMN {
+                        return true;
+                    }
+                } else {
+                    in_prefix = false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// L'analyse, sauf pour un texte qui ferait avorter la grammaire (YAML trop profond).
+fn parse_lang(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
+    if lang == Language::Yaml && yaml_too_deep(rope) {
+        return None;
+    }
+    let bash = lang == Language::Bash;
     let len = rope.len_bytes();
     let mut read = |byte: usize, _: Point| -> std::borrow::Cow<'_, [u8]> {
         if byte >= len {
             return std::borrow::Cow::Borrowed(&[]);
         }
         let (chunk, start, _, _) = rope.chunk_at_byte(byte);
-        patch_reserved_keys(&chunk.as_bytes()[byte - start..])
+        let bytes = &chunk.as_bytes()[byte - start..];
+        if bash { patch_high_planes(bytes) } else { patch_reserved_keys(bytes) }
     };
     parser.parse_with_options(&mut read, old, None)
+}
+
+/// Contourne un défaut du scanner de tree-sitter-bash 0.25 : un caractère des plans 4 à 16
+/// (U+40000 et au-delà, inutilisés ou privés : octet de tête F1 à F4) après `''{` le fait lire
+/// hors de sa mémoire (SIGSEGV, le processus entier tombe ; un binaire ouvert comme script en
+/// contient). Le parseur reçoit à la place « 𝕏 » (U+1D54F, une lettre, quatre octets aussi :
+/// positions et nœuds inchangés) ; le texte affiché reste le vrai.
+fn patch_high_planes(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const X: [u8; 4] = [0xF0, 0x9D, 0x95, 0x8F];
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while let Some(k) = b[i..].iter().position(|&c| (0xF1..=0xF4).contains(&c)) {
+        let at = i + k;
+        let end = (at + 4).min(b.len());
+        // Un caractère coupé en fin de morceau reste tel quel (le suivant commence ailleurs).
+        if end - at == 4 {
+            out.get_or_insert_with(|| b.to_vec())[at..end].copy_from_slice(&X);
+        }
+        i = end;
+    }
+    match out {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => std::borrow::Cow::Borrowed(b),
+    }
 }
 
 /// Les mots réservés que la grammaire PHP refuse comme clé nue interpolée (« "$a[class]" »,
@@ -593,7 +684,18 @@ pub struct Syntax {
     /// La dernière analyse sur place a pris plus de SLOW_REPARSE : les suivantes se font sur un
     /// autre fil, même pour un fichier moyen (texte pathologique, grammaire lente).
     slow: bool,
+    /// Modifications reportées sur l'arbre depuis la dernière analyse lancée.
+    edits: usize,
+    /// Plus de MAX_TRACKED_EDITS modifications : l'arbre n'est plus tenu à jour, la prochaine
+    /// analyse repart de zéro.
+    untracked: bool,
 }
+
+/// Au-delà, les modifications d'une même analyse ne sont plus reportées sur l'arbre : chacune
+/// parcourt les enfants des nœuds qu'elle touche, et un nœud aux dizaines de milliers d'enfants
+/// (docblock PHP non fermé : une erreur par ligne) rendait quadratique une modification de toutes
+/// les lignes (commenter 50 000 lignes : plus de 5 minutes). Une analyse complète est linéaire.
+const MAX_TRACKED_EDITS: usize = 1000;
 
 /// Au-delà, une analyse ralentirait la frappe.
 const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
@@ -603,16 +705,16 @@ impl Syntax {
         let mut parser = Parser::new();
         parser.set_language(&grammar(lang)?).ok()?;
         let (config, tree) = match config_cell(lang).get() {
-            Some(config) => (*config, parse(&mut parser, rope, None)),
+            Some(config) => (*config, parse_lang(lang, &mut parser, rope, None)),
             // Premier fichier de ce langage : ses requêtes se compilent (75 ms pour PHP) sur un
             // autre fil pendant que celui-ci analyse le texte, qui n'en a pas besoin.
             None => std::thread::scope(|s| {
                 let compiling = s.spawn(|| config(lang));
-                let tree = parse(&mut parser, rope, None);
+                let tree = parse_lang(lang, &mut parser, rope, None);
                 (compiling.join().ok().flatten(), tree)
             }),
         };
-        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false })
+        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false, edits: 0, untracked: false })
     }
 
     pub fn tree(&self) -> Option<&Tree> {
@@ -620,6 +722,13 @@ impl Syntax {
     }
 
     pub fn edit(&mut self, edit: &InputEdit) {
+        self.edits += 1;
+        if self.edits > MAX_TRACKED_EDITS {
+            self.untracked = true;
+        }
+        if self.untracked {
+            return;
+        }
         if let Some(tree) = &mut self.tree {
             tree.edit(edit);
         }
@@ -639,7 +748,8 @@ impl Syntax {
         self.job = None;
         self.stale = false;
         let t = std::time::Instant::now();
-        self.tree = parse(&mut self.parser, rope, self.tree.as_ref());
+        let base = self.base().cloned();
+        self.tree = parse_lang(self.language, &mut self.parser, rope, base.as_ref());
         // Un petit fichier reste analysé sur place (une machine chargée ne doit pas le
         // faire basculer).
         self.slow = rope.len_bytes() > 32 * 1024 && t.elapsed() > SLOW_REPARSE;
@@ -652,9 +762,12 @@ impl Syntax {
         if let Some(job) = &self.job {
             let Some(tree) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
             if let Some(mut tree) = tree {
-                // Les modifications faites pendant l'analyse : reportées, et à réanalyser.
-                for e in &job.edits {
-                    tree.edit(e);
+                // Les modifications faites pendant l'analyse : reportées, et à réanalyser (trop
+                // nombreuses : l'arbre reste tel quel, la prochaine analyse repart de zéro).
+                if !self.untracked {
+                    for e in &job.edits {
+                        tree.edit(e);
+                    }
                 }
                 self.tree = Some(tree);
                 adopted = true;
@@ -666,15 +779,23 @@ impl Syntax {
         {
             self.stale = false;
             let slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>> = Default::default();
-            let (out, old, rope) = (slot.clone(), self.tree.clone(), rope.clone());
+            let (out, old, rope, language) = (slot.clone(), self.base().cloned(), rope.clone(), self.language);
             std::thread::spawn(move || {
                 let mut parser = Parser::new();
-                let tree = parser.set_language(&lang).ok().and_then(|_| parse(&mut parser, &rope, old.as_ref()));
+                let tree = parser.set_language(&lang).ok().and_then(|_| parse_lang(language, &mut parser, &rope, old.as_ref()));
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tree);
             });
             self.job = Some(Reparse { slot, edits: Vec::new() });
         }
         adopted
+    }
+
+    /// L'arbre de départ d'une nouvelle analyse (None : à refaire en entier), et le compte des
+    /// modifications remis à zéro.
+    fn base(&mut self) -> Option<&Tree> {
+        let untracked = std::mem::take(&mut self.untracked);
+        self.edits = 0;
+        if untracked { None } else { self.tree.as_ref() }
     }
 
     /// Une analyse est en cours sur un autre fil (ou à lancer) : à redemander bientôt.
@@ -749,7 +870,14 @@ impl Syntax {
         let mut cursor = QueryCursor::new();
         cursor.set_byte_range(start_byte..end_byte);
         let mut strings: Vec<Node> = Vec::new();
-        let mut captures = cursor.captures(&self.config.highlights, from, RopeText(rope));
+        // Une imbrication à gauche sur des milliers de niveaux (`a.b().b()…`, minifié) : chaque
+        // nœud traversé coûte la profondeur (2,3 s pour 300 colonnes à 10 000 niveaux, à chaque
+        // image). Passé PAINT_BUDGET, la requête s'arrête : la zone reste en partie sans
+        // couleurs plutôt que de figer l'éditeur.
+        let deadline = std::time::Instant::now() + PAINT_BUDGET;
+        let mut progress = |_: &tree_sitter::QueryCursorState| if std::time::Instant::now() > deadline { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) };
+        let options = tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress);
+        let mut captures = cursor.captures_with_options(&self.config.highlights, from, RopeText(rope), options);
         while let Some((m, index)) = captures.next() {
             let cap = m.captures()[*index];
             let Some(hl) = self.config.capture_map[cap.index as usize] else {

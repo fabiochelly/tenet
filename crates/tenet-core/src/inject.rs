@@ -156,6 +156,10 @@ fn compute(lang: Language, text: &[u8]) -> Vec<(u32, u32, Highlight)> {
         static PARSERS: RefCell<HashMap<Language, Parser>> = RefCell::new(HashMap::new());
     }
     let (Some(cfg), Some(grammar)) = (config(lang), ts_language(lang)) else { return Vec::new() };
+    // Un YAML trop profond fait avorter sa grammaire (voir syntax::YAML_MAX_BLOCK_COLUMN).
+    if lang == Language::Yaml && crate::syntax::yaml_too_deep_chunks(std::iter::once(text)) {
+        return Vec::new();
+    }
     let tree = PARSERS.with(|p| {
         let mut p = p.borrow_mut();
         let parser = p.entry(lang).or_insert_with(|| {
