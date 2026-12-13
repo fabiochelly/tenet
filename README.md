@@ -67,21 +67,24 @@ vierge, n'avaient aucune extension PHP.</sub>
 
 ## Très gros fichiers
 
-Le même fichier ouvert dans chaque éditeur ; mémoire après 40 s, et ce que l'éditeur en fait :
+Le même fichier ouvert dans chaque éditeur ; mémoire après 40 à 120 s, et ce qu'il reste du
+support du langage. Un arbre syntaxique complet coûte cher (avec tree-sitter, environ 45 octets
+par octet de PHP) : un éditeur qui le garde le dit, un éditeur qui le coupe aussi.
 
-| Fichier | Tenet | Zed | VS Code | IntelliJ IDEA |
+| Fichier | Tenet | Zed (extension PHP) | VS Code | IntelliJ IDEA |
 |---|---|---|---|---|
-| PHP, 10 Mo | **600 Mo** · analyse complète (couleurs, structure, erreurs) | 249 Mo · texte brut¹ | 795 Mo · repliage et coloration coupés | 3 265 Mo · coloré |
-| PHP, 100 Mo | **155 Mo** · coloré, modifiable | 454 Mo | 841 Mo · coloration coupée | 2 333 Mo · **lecture seule** |
-| PHP, 1 Go | **1 354 Mo** · modifiable | 2 586 Mo | 1 896 Mo | 2 363 Mo · **lecture seule** |
-| CSV, 1 Go | **1 142 Mo** · **tableur** : 14,6 millions de lignes, 8 colonnes typées | 2 565 Mo · texte | 1 809 Mo · texte | 2 461 Mo · **lecture seule** |
+| PHP, 10 Mo | 625 Mo · **arbre complet** : coloration, structure, repliage, erreurs | 837 Mo · **arbre complet** : coloration, structure | 795 Mo · **support coupé** : ni coloration ni repliage | 3 265 Mo · **arbre complet** : coloration, repliage |
+| PHP, 100 Mo | **155 Mo** · **analyse coupée** : coloration des lignes affichées, modifiable | 5 750 Mo · **arbre complet** : coloration | 841 Mo · **support coupé** | 2 333 Mo · **support coupé**, **lecture seule** |
+| PHP, 1 Go | **1 354 Mo** · **analyse coupée** : coloration des lignes affichées, modifiable | plus de 9 Go¹ · arbre complet, analyse non finie | 1 896 Mo · **support coupé** | 2 363 Mo · **support coupé**, **lecture seule** |
+| CSV, 1 Go | **1 142 Mo** · **tableur** : 14,6 millions de lignes, 8 colonnes typées | 2 565 Mo · texte | 1 809 Mo · texte | 2 461 Mo · texte, **lecture seule** |
 | CSV, 5 Go | 4 150 Mo² · **tableur** : 71,7 millions de lignes | — | — | — |
 
-<sub>¹ Sans extension PHP en profil vierge. ² Surtout le fichier projeté en mémoire (mmap), que
-le système reprend à volonté. Au-delà de 32 Mo, Tenet passe en mode « texte brut » : coloration des
-seules lignes affichées, modification et enregistrement complets, analyse coupée. IntelliJ refuse de
-modifier un fichier de plus de 20 Mo ; VS Code coupe la coloration et le repliage dès 20 Mo ou
-300 000 lignes.</sub>
+<sub>Tenet 0.1.7 pour le PHP de 10 Mo, 0.1.3 pour les autres lignes. Zed avec l'extension PHP
+(arbre tree-sitter, comme Tenet), en mode restreint : sans serveur de langage. ¹ Limite de mémoire
+de la mesure atteinte. ² Surtout le fichier projeté en mémoire (mmap), que le système reprend à
+volonté. Au-delà de 32 Mo, Tenet passe en mode « texte brut » : coloration des seules lignes
+affichées, modification et enregistrement complets, analyse coupée. IntelliJ refuse de modifier un
+fichier de plus de 20 Mo ; VS Code coupe la coloration et le repliage dès 20 Mo ou 300 000 lignes.</sub>
 
 ## Le tableur pour fichiers géants
 
