@@ -167,6 +167,9 @@ pub enum Event {
     Diagnostics { path: PathBuf, source: &'static str, list: Vec<Diagnostic> },
     Completion { path: PathBuf, pos: usize, version: u64, items: Vec<CompletionItem> },
     Hover { path: PathBuf, pos: usize, text: String },
+    /// Aide aux paramètres : les signatures de l'appel ouvert en `anchor` (sa parenthèse),
+    /// la plus probable d'abord.
+    Signature { path: PathBuf, anchor: usize, sigs: Vec<tenet_core::signature::Signature> },
     /// Cibles (fichier, ligne, colonne en caractères) ; vide : le serveur n'a rien trouvé
     /// (ou n'a pas répondu à temps).
     Definition { path: PathBuf, pos: usize, word: String, targets: Vec<(PathBuf, usize, usize)> },
@@ -178,6 +181,7 @@ enum Req {
     Init,
     Completion { path: PathBuf, pos: usize, version: u64 },
     Hover { path: PathBuf, pos: usize },
+    Signature { path: PathBuf, anchor: usize },
     Definition { path: PathBuf, pos: usize, word: String },
 }
 
@@ -187,6 +191,7 @@ impl Req {
             Req::Init => "initialize",
             Req::Completion { .. } => "completion",
             Req::Hover { .. } => "hover",
+            Req::Signature { .. } => "signatureHelp",
             Req::Definition { .. } => "definition",
         }
     }
@@ -301,6 +306,7 @@ impl Server {
                     "synchronization": { "didSave": true, "dynamicRegistration": false },
                     "completion": { "completionItem": { "snippetSupport": false, "documentationFormat": ["plaintext", "markdown"] }, "contextSupport": true },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "signatureHelp": { "signatureInformation": { "documentationFormat": ["markdown", "plaintext"], "parameterInformation": { "labelOffsetSupport": true } } },
                     "definition": { "linkSupport": false },
                     "publishDiagnostics": { "relatedInformation": false }
                 }
@@ -398,6 +404,10 @@ impl Server {
                                         let probe = if scope.is_dir() { scope.join("x.py") } else { scope };
                                         match (section, crate::lint::python_env(&probe, &self.root)) {
                                             ("python", Some((_, venv))) => json!({ "pythonPath": crate::lint::venv_python(&venv).to_string_lossy() }),
+                                            // Sans configuration du projet, le mode « standard » de
+                                            // pyright : basedpyright est sinon très strict (types
+                                            // inconnus, résultat d'appel ignoré…).
+                                            ("python.analysis" | "basedpyright.analysis", _) if !crate::pypolicy::pyright_configured(&probe, &self.root) => json!({ "typeCheckingMode": "standard" }),
                                             _ => Value::Null,
                                         }
                                     })
@@ -437,7 +447,7 @@ impl Server {
                 let text = self.open.get(&path).map(|o| o.text.clone()).or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
                 let lines: Vec<&str> = text.split('\n').collect();
                 let col = |l: usize, c: usize| from_lsp_col(lines.get(l).copied().unwrap_or(""), c, self.utf32);
-                let list = params["diagnostics"]
+                let list: Vec<Diagnostic> = params["diagnostics"]
                     .as_array()
                     .map(|a| {
                         a.iter()
@@ -473,6 +483,15 @@ impl Server {
                             .collect()
                     })
                     .unwrap_or_default();
+                // Python : les règles strictes de basedpyright retirées, le doute en discret.
+                let mut list = list;
+                let text = if self.name.contains("typescript") || self.name.contains("pyright") { std::fs::read_to_string(&path).unwrap_or_default() } else { String::new() };
+                if self.name.contains("typescript") {
+                    crate::jspolicy::typescript(&mut list, &path, &text);
+                }
+                if self.name.contains("pyright") {
+                    crate::pypolicy::apply(&mut list, &text, crate::pypolicy::pyright_configured(&path, &self.root));
+                }
                 out.push(Event::Diagnostics { path, source: self.source, list });
             }
             "$/progress" => {
@@ -539,6 +558,15 @@ impl Server {
                     _ => String::new(),
                 };
                 out.push(Event::Hover { path, pos, text });
+            }
+            Req::Signature { path, anchor } => {
+                let list = result["signatures"].as_array().cloned().unwrap_or_default();
+                let first = result["activeSignature"].as_u64().unwrap_or(0) as usize;
+                let mut sigs: Vec<tenet_core::signature::Signature> = list.iter().filter_map(signature_info).collect();
+                if first < sigs.len() {
+                    sigs[..=first].rotate_right(1);
+                }
+                out.push(Event::Signature { path, anchor, sigs });
             }
             Req::Definition { path, pos, word } => {
                 let list = match result {
@@ -733,6 +761,15 @@ impl Lsp {
         true
     }
 
+    /// Les signatures de l'appel dont la parenthèse est en `anchor`, le curseur en `pos`.
+    pub fn signature_help(&mut self, ctx: &egui::Context, path: &Path, doc: &Document, pos: usize, anchor: usize) -> bool {
+        let Some(s) = self.ready(ctx, path, doc) else { return false };
+        let at = s.position(doc, pos);
+        s.pending.retain(|_, (r, _)| !matches!(r, Req::Signature { .. }));
+        s.request("textDocument/signatureHelp", json!({ "textDocument": { "uri": uri(path) }, "position": at, "context": { "triggerKind": 1, "isRetrigger": false } }), Req::Signature { path: path.to_path_buf(), anchor });
+        true
+    }
+
     pub fn definition(&mut self, ctx: &egui::Context, path: &Path, doc: &Document, pos: usize, word: &str) -> bool {
         let Some(s) = self.ready(ctx, path, doc) else { return false };
         if !s.ready && s.pending.values().any(|(r, at)| matches!(r, Req::Init) && at.elapsed() > Duration::from_secs(5)) {
@@ -780,11 +817,147 @@ impl Lsp {
 
 /// Les serveurs installables par npm, dans le dossier de tenet (sans droits administrateur) ;
 /// installés par la fenêtre des outils (tools.rs), avec Node.js s'il manque.
-pub const NPM_PACKAGES: &[&str] = &["intelephense", "typescript", "typescript-language-server", "basedpyright"];
+pub const NPM_PACKAGES: &[&str] = &["intelephense", "typescript@5", "typescript-language-server", "basedpyright"];
+
+/// Les entités HTML que les serveurs laissent dans leur markdown (basedpyright indente ses
+/// paramètres avec `&nbsp;`).
+fn entities(s: &str) -> String {
+    s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// Une documentation LSP (chaîne, ou `{ kind, value }`) en texte simple.
+fn doc_text(v: &Value) -> String {
+    let raw = v.as_str().or_else(|| v["value"].as_str()).unwrap_or("");
+    let (code, rest) = split_hover(raw);
+    if code.is_empty() || raw.trim_start().starts_with("```") { if rest.is_empty() { code } else { rest } } else { format!("{code}\n{rest}") }
+}
+
+/// Une `SignatureInformation` : la signature lue dans son libellé, les descriptions des
+/// paramètres et de la fonction.
+fn signature_info(v: &Value) -> Option<tenet_core::signature::Signature> {
+    let label = v["label"].as_str()?;
+    let mut sig = signature_from_label(label).unwrap_or_else(|| tenet_core::signature::Signature { kind: tenet_core::signature::SigKind::Property, name: label.to_string(), ..Default::default() });
+    sig.doc = doc_text(&v["documentation"]);
+    if let Some(params) = v["parameters"].as_array() {
+        // Les paramètres du serveur, dans l'ordre : leur nom dans le libellé, leur description.
+        let names: Vec<String> = params
+            .iter()
+            .map(|p| match &p["label"] {
+                Value::String(s) => s.clone(),
+                Value::Array(a) => {
+                    let (b, e) = (a.first().and_then(Value::as_u64).unwrap_or(0) as usize, a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize);
+                    String::from_utf16_lossy(&label.encode_utf16().skip(b).take(e.saturating_sub(b)).collect::<Vec<u16>>())
+                }
+                _ => String::new(),
+            })
+            .collect();
+        if sig.params.len() != names.len() {
+            sig.params = names.iter().filter_map(|n| param_from(n)).collect();
+        }
+        for (p, v) in sig.params.iter_mut().zip(params) {
+            p.doc = doc_text(&v["documentation"]);
+        }
+    }
+    Some(sig)
+}
+
+/// Un paramètre écrit à la Python ou TypeScript : `nom: type = défaut`, `*args`, `**kw`.
+fn param_from(text: &str) -> Option<tenet_core::signature::Param> {
+    let t = text.trim();
+    if t.is_empty() || t == "/" || t == "*" {
+        return None;
+    }
+    let (head, default) = match top_level_split(t, '=').as_slice() {
+        [h, d, ..] => (h.trim().to_string(), d.trim().to_string()),
+        _ => (t.to_string(), String::new()),
+    };
+    let (name, ty) = match head.split_once(':') {
+        Some((n, ty)) => (n.trim().to_string(), ty.trim().to_string()),
+        None => (head.clone(), String::new()),
+    };
+    let variadic = name.starts_with('*');
+    let optional = !default.is_empty() || name.ends_with('?');
+    Some(tenet_core::signature::Param { name, ty, default, doc: String::new(), variadic, optional })
+}
+
+/// Coupe `s` sur `sep` hors des parenthèses, crochets et chaînes.
+fn top_level_split(s: &str, sep: char) -> Vec<&str> {
+    let (mut depth, mut quote, mut start, mut out) = (0i32, None::<char>, 0, Vec::new());
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth -= 1,
+            (None, _) if c == sep && depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// Une signature écrite en texte (`(function) def sub(pattern: str, …) -> str`, `len(obj,
+/// /) -> int`) : nom, paramètres, retour ; None si ce n'en est pas une.
+pub fn signature_from_label(label: &str) -> Option<tenet_core::signature::Signature> {
+    use tenet_core::signature::{SigKind, Signature};
+    let mut t = label.trim();
+    let mut kind = SigKind::Function;
+    if let Some(r) = t.strip_prefix('(')
+        && let Some((what, rest)) = r.split_once(')')
+        && !what.contains('(')
+    {
+        if what == "method" {
+            kind = SigKind::Method;
+        }
+        t = rest.trim();
+    }
+    for kw in ["async def ", "def ", "function ", "class "] {
+        if let Some(r) = t.strip_prefix(kw) {
+            t = r;
+        }
+    }
+    let open = t.find('(')?;
+    let name = t[..open].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+        return None;
+    }
+    // La parenthèse fermante qui équilibre l'ouvrante.
+    let mut depth = 0;
+    let mut close = None;
+    for (i, c) in t[open..].char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let params = top_level_split(&t[open + 1..close], ',').into_iter().filter_map(param_from).collect();
+    let after = t[close + 1..].trim();
+    let ret = after.strip_prefix("->").or_else(|| after.strip_prefix(':')).map(|r| r.trim().trim_end_matches(':').trim().to_string()).unwrap_or_default();
+    let (container, name) = match name.rsplit_once('.') {
+        Some((c, n)) => (c.to_string(), n.to_string()),
+        None => (String::new(), name.to_string()),
+    };
+    Some(Signature { kind, container, name, params, ret, ..Default::default() })
+}
 
 /// Le texte d'une bulle de survol (markdown) : la signature (premier bloc de code) et le reste,
 /// en texte simple.
 pub fn split_hover(md: &str) -> (String, String) {
+    let md = entities(md);
+    let md = md.as_str();
     let mut code = String::new();
     let mut rest = Vec::new();
     let mut in_code = false;
@@ -829,6 +1002,24 @@ pub fn split_hover(md: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les étiquettes de survol de basedpyright deviennent des signatures (bulle de
+    /// paramètres, documentation) ; `&nbsp;` est décodé.
+    #[test]
+    fn python_signatures_from_labels() {
+        let s = signature_from_label("(function) def sub(pattern: str, repl: str, string: str, count: int = 0) -> str").unwrap();
+        assert_eq!(s.name, "sub");
+        assert_eq!(s.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["pattern", "repl", "string", "count"]);
+        assert_eq!(s.params[3].default, "0");
+        assert_eq!(s.ret, "str");
+        let s = signature_from_label("(function) def len(obj: Sized, /) -> int").unwrap();
+        assert_eq!(s.params.len(), 1, "le « / » n'est pas un paramètre");
+        let s = signature_from_label("(method) def split(self: str, sep: str | None = None, maxsplit: SupportsIndex = -1) -> list[str]").unwrap();
+        assert_eq!(s.name, "split");
+        assert!(signature_from_label("(variable) x: int").is_none());
+        let (_, doc) = split_hover("```python\n(function) def len(obj: Sized, /) -> int\n```\n---\nReturn&nbsp;the number.");
+        assert!(doc.contains("Return the number") && !doc.contains("&nbsp;"), "{doc}");
+    }
 
     #[test]
     fn uris_and_columns() {

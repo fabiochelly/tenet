@@ -90,8 +90,8 @@ pub struct Settings {
     pub disabled_inspections: Vec<String>,
     /// Diagnostics montrés, du plus laxiste au plus sévère : « none » (aucun, sauf la syntaxe),
     /// « errors », « warnings » (erreurs et avertissements : le plus simple pour ne plus voir les
-    /// faibles), « weak » (en plus, les faibles en pointillé discret ; ancien nom « important »),
-    /// « all » (tout, jusqu'aux informations).
+    /// faibles), « weak » (en plus, les faibles en pointillé discret, non comptés : le défaut ; ancien
+    /// nom « important »), « all » (tout, jusqu'aux informations, faibles comptés).
     pub diagnostics_level: String,
     /// Seuil propre à un analyseur, par nom de source (mago, phpstan, tenet, sql, ty, ruff,
     /// oxlint…) : mêmes mots que diagnostics_level ; le plus laxiste des deux s'applique.
@@ -253,7 +253,7 @@ impl Default for Settings {
             multibuffer_expand_lines: 5,
             inspections: true,
             disabled_inspections: Vec::new(),
-            diagnostics_level: "all".into(),
+            diagnostics_level: "weak".into(),
             diagnostics_level_by_source: BTreeMap::new(),
             inspection_levels: BTreeMap::new(),
             usage_counts: true,

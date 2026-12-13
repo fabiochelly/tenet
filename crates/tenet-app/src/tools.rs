@@ -423,7 +423,15 @@ pub fn status(t: &Tool) -> Status {
             if crate::fonts::has_family(family) { Status::System(PathBuf::new()) } else { Status::Missing }
         }
         Kind::Npm { bins, .. } => {
-            if let Some(p) = platform::find_in([servers_dir().join("node_modules/.bin")], bins[0]) {
+            // Tous les programmes : une installation d'avant l'ajout d'un serveur (pyright
+            // avant basedpyright) est à compléter.
+            let dir = servers_dir().join("node_modules/.bin");
+            if let Some(p) = platform::find_in([dir.clone()], bins[0])
+                && bins.iter().all(|b| platform::find_in([dir.clone()], b).is_some())
+                // TypeScript 7 (le portage en Go) n'a plus de tsserver : le serveur de
+                // langage n'y démarre pas.
+                && servers_dir().join("node_modules/typescript/lib/tsserver.js").is_file()
+            {
                 return Status::Tenet(p);
             }
             in_system_path(bins[0]).map_or(Status::Missing, Status::System)

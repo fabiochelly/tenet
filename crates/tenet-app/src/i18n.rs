@@ -1131,6 +1131,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Index du projet en cours de construction…", "Building project index…", "Construyendo el índice del proyecto…"),
     ("Aucune déclaration trouvée pour « {} »", "No declaration found for “{}”", "Ninguna declaración encontrada para «{}»"),
     ("Documentation PHP ↗", "PHP manual ↗", "Manual de PHP ↗"),
+    ("Documentation Python ↗", "Python docs ↗", "Documentación de Python ↗"),
     ("« {} » est une fonction de PHP", "“{}” is a built-in PHP function", "«{}» es una función nativa de PHP"),
     ("Déclarations de « {} »", "Declarations of “{}”", "Declaraciones de «{}»"),
     ("{} occurrence(s) remplacée(s) — Ctrl-Z pour annuler", "{} occurrence(s) replaced — Ctrl-Z to undo", "{} coincidencia(s) reemplazada(s) — Ctrl-Z para deshacer"),

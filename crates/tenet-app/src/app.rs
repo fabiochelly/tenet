@@ -1227,6 +1227,8 @@ pub struct App {
     /// Une bulle de documentation demandée au serveur par le survol (et non Ctrl-Q) ; la
     /// forme courte (Ctrl + survol).
     hover_pending: (bool, bool),
+    /// Ce que l'index sait du nom demandé au serveur de langage : montré s'il ne répond rien.
+    hover_fallback: Vec<crate::docpop::Entry>,
     /// La dernière infobulle de variable ou de constante (voir `quick`).
     quick_cache: Option<(quick::QuickKey, Option<crate::docpop::Quick>)>,
     /// Diagnostics des outils, par fichier puis par outil.
@@ -1415,6 +1417,7 @@ impl App {
             keymap_checked: u64::MAX,
             keymap_marks: (u64::MAX, Vec::new()),
             hover_pending: (false, false),
+            hover_fallback: Vec::new(),
             quick_cache: None,
             tool_diags: HashMap::new(),
             diag_rules: None,
@@ -2724,10 +2727,12 @@ impl App {
 
     /// Aide aux paramètres : l'appel qui entoure le curseur, recherché quand le texte ou le
     /// curseur bougent. `force` (Ctrl-Maj-P) la rouvre après un Échap.
-    fn update_param_popup(t: &mut EditorTab, root: &Path, index: Option<&crate::project::ProjectIndex>, enabled: bool, force: bool) {
+    /// Rend (curseur, parenthèse de l'appel) quand le serveur de langage est à interroger :
+    /// un nouvel appel dans un langage sans documentation intégrée (Python).
+    fn update_param_popup(t: &mut EditorTab, root: &Path, index: Option<&crate::project::ProjectIndex>, enabled: bool, force: bool) -> Option<(usize, usize)> {
         let key = (t.doc.version(), t.doc.primary().head);
         if (key == t.param_key && !force) || !(enabled || force) {
-            return;
+            return None;
         }
         t.param_key = key;
         // La documentation de Ctrl-Q suit le curseur : elle se ferme s'il bouge.
@@ -2737,14 +2742,14 @@ impl App {
         let head = t.doc.primary().head;
         let Some(call) = (t.doc.primary().is_empty() && t.doc.sels.len() == 1).then(|| t.doc.call_at(head)).flatten() else {
             t.view.param_popup = None;
-            return;
+            return None;
         };
         if force {
             t.view.param_dismissed = None;
         }
         if t.view.param_dismissed == Some(call.open) {
             t.view.param_popup = None;
-            return;
+            return None;
         }
         t.view.param_dismissed = None;
         // Même appel, autre argument : on garde les signatures trouvées.
@@ -2753,12 +2758,15 @@ impl App {
             && !force
         {
             p.arg = Some(call.arg);
-            return;
+            return None;
         }
         let sigs = Self::tab_sigs(t);
         let lang = t.doc.language;
         let entries = crate::docpop::for_call(lang, &call, &sigs, &Self::rel_path(root, t), index);
-        t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false, short: false, quick: None });
+        t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false, short: false, quick: None, url: None });
+        // Sans documentation intégrée, le serveur sait mieux (fonctions de la bibliothèque,
+        // homonymes du projet) : sa réponse remplace ce que l'index a trouvé.
+        (!crate::docpop::has_builtin_docs(lang)).then_some((head, call.open))
     }
 
     /// Autocomplétion par l'IA : une demande part après une courte pause de frappe, quand le
@@ -2844,7 +2852,7 @@ impl App {
             && let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
         {
             let lang = t.doc.language;
-            t.view.doc_popup = Some(crate::docpop::Popup { entries: Vec::new(), lang, arg: None, anchor: pos, hover, short, quick: Some(Box::new(q)) });
+            t.view.doc_popup = Some(crate::docpop::Popup { entries: Vec::new(), lang, arg: None, anchor: pos, hover, short, quick: Some(Box::new(q)), url: None });
             return;
         }
         let index = self.indexer.current();
@@ -2859,12 +2867,15 @@ impl App {
         let sigs = Self::tab_sigs(t);
         let lang = t.doc.language;
         let entries = crate::docpop::for_target(lang, &target, &sigs, &Self::rel_path(&root, t), index.as_deref());
-        // Rien dans l'index : le serveur de langage répondra peut-être (Event::Hover).
-        if entries.is_empty()
+        // Rien dans l'index, ou un langage sans documentation intégrée (Python : l'index
+        // prendrait la méthode `get` du projet pour celle d'un dict) : le serveur de langage
+        // d'abord (Event::Hover), l'index s'il ne sait rien.
+        if (entries.is_empty() || !crate::docpop::has_builtin_docs(lang))
             && let Some(path) = &t.doc.path
             && self.lsp.hover(ctx, path, &t.doc, pos)
         {
             self.hover_pending = (hover, short);
+            self.hover_fallback = entries;
             return;
         }
         if entries.is_empty() {
@@ -2873,7 +2884,7 @@ impl App {
             }
             return;
         }
-        t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover, short, quick: None });
+        t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover, short, quick: None, url: None });
     }
 
     /// Un outil vient d'être installé (fenêtre des outils) : ce qui en dépend repart.
@@ -3314,7 +3325,13 @@ impl App {
             Cmd::ParameterInfo => {
                 let (index, root, enabled) = (self.indexer.current(), self.root.clone(), self.settings.parameter_hints);
                 if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
-                    Self::update_param_popup(t, &root, index.as_deref(), enabled, true);
+                    let ask = Self::update_param_popup(t, &root, index.as_deref(), enabled, true);
+                    if let Some((head, open)) = ask
+                        && let Some(p) = t.doc.path.clone()
+                        && self.lsp.signature_help(ctx, &p, &t.doc, head, open)
+                    {
+                        return;
+                    }
                     if t.view.param_popup.is_none() {
                         self.message = Some((crate::i18n::t("Pas d'appel de fonction sous le curseur").into(), false));
                     }
@@ -6176,20 +6193,46 @@ impl App {
                 }
                 crate::lsp::Event::Hover { path, pos, text } => {
                     let (hover, short) = std::mem::take(&mut self.hover_pending);
+                    let fallback = std::mem::take(&mut self.hover_fallback);
                     let (sig, doc) = crate::lsp::split_hover(&text);
-                    if sig.is_empty() && doc.is_empty() {
-                        if !hover {
-                            self.message = Some((t("Pas de documentation trouvée").into(), false));
-                        }
-                        continue;
-                    }
                     let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { continue };
                     if t.doc.path.as_deref() != Some(path.as_path()) {
                         continue;
                     }
-                    let sig = tenet_core::signature::Signature { kind: tenet_core::signature::SigKind::Property, name: sig, doc, ..Default::default() };
                     let lang = t.doc.language;
-                    t.view.doc_popup = Some(crate::docpop::Popup { entries: vec![crate::docpop::Entry { sig, source: String::new() }], lang, arg: None, anchor: pos, hover, short, quick: None });
+                    if sig.is_empty() && doc.is_empty() {
+                        if !fallback.is_empty() {
+                            t.view.doc_popup = Some(crate::docpop::Popup { entries: fallback, lang, arg: None, anchor: pos, hover, short, quick: None, url: None });
+                        } else if !hover {
+                            self.message = Some((crate::i18n::t("Pas de documentation trouvée").into(), false));
+                        }
+                        continue;
+                    }
+                    // Une signature lisible (nom, paramètres, retour) quand le serveur en donne une.
+                    let mut s = crate::lsp::signature_from_label(&sig).unwrap_or_else(|| tenet_core::signature::Signature { kind: tenet_core::signature::SigKind::Property, name: sig, ..Default::default() });
+                    s.doc = doc;
+                    let source = match lang {
+                        tenet_core::Language::Python => "Python".to_string(),
+                        _ => String::new(),
+                    };
+                    let url = (lang == tenet_core::Language::Python && s.kind != tenet_core::signature::SigKind::Property).then(|| crate::docpop::python_url(&s.name, s.kind == tenet_core::signature::SigKind::Method));
+                    t.view.doc_popup = Some(crate::docpop::Popup { entries: vec![crate::docpop::Entry { sig: s, source }], lang, arg: None, anchor: pos, hover, short, quick: None, url });
+                }
+                crate::lsp::Event::Signature { path, anchor, sigs } => {
+                    let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { continue };
+                    if t.doc.path.as_deref() != Some(path.as_path()) || sigs.is_empty() {
+                        continue;
+                    }
+                    // Toujours le même appel sous le curseur ?
+                    let head = t.doc.primary().head;
+                    let Some(call) = t.doc.call_at(head).filter(|c| c.open == anchor) else { continue };
+                    if t.view.param_dismissed == Some(anchor) {
+                        continue;
+                    }
+                    let lang = t.doc.language;
+                    let source = if lang == tenet_core::Language::Python { "Python".to_string() } else { String::new() };
+                    let entries = sigs.into_iter().map(|sig| crate::docpop::Entry { sig, source: source.clone() }).collect();
+                    t.view.param_popup = Some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor, hover: false, short: false, quick: None, url: None });
                 }
                 crate::lsp::Event::Definition { path, pos, word, mut targets } => {
                     let excluded = &self.excluded;
@@ -7653,7 +7696,11 @@ impl App {
                 }
                 let index = self.indexer.current();
                 if focused {
-                    Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false);
+                    if let Some((head, open)) = Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false)
+                        && let Some(p) = t.doc.path.clone()
+                    {
+                        self.lsp.signature_help(&ctx, &p, &t.doc, head, open);
+                    }
                 }
                 crate::prof::mark(prof, "aide aux paramètres");
                 // Pas dans settings.json : les propositions gênent la saisie des clés.

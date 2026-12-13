@@ -34,6 +34,29 @@ pub struct Popup {
     pub short: bool,
     /// Une variable ou une constante : type et valeur, à la place des signatures.
     pub quick: Option<Box<Quick>>,
+    /// La page de documentation en ligne, quand la bulle ne vient pas de la base intégrée
+    /// (Python : docs.python.org).
+    pub url: Option<String>,
+}
+
+/// La documentation intégrée couvre ce langage (sinon, le serveur de langage).
+pub fn has_builtin_docs(lang: Language) -> bool {
+    db_of(lang).is_some()
+}
+
+/// Les fonctions intégrées de Python (page « Built-in Functions »).
+const PY_BUILTINS: &[&str] = &[
+    "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes", "callable", "chr", "classmethod", "compile", "complex", "delattr", "dict", "dir", "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr", "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance", "issubclass", "iter", "len", "list", "locals", "map", "max", "memoryview", "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr", "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super", "tuple", "type", "vars", "zip",
+];
+
+/// La documentation de Python d'un nom : la page des fonctions intégrées, sinon la recherche
+/// de docs.python.org.
+pub fn python_url(name: &str, method: bool) -> String {
+    if !method && PY_BUILTINS.contains(&name) {
+        format!("https://docs.python.org/3/library/functions.html#{name}")
+    } else {
+        format!("https://docs.python.org/3/search.html?q={name}")
+    }
 }
 
 type Spans = Vec<Vec<(usize, usize, Highlight)>>;
@@ -377,8 +400,9 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
         galleys.push((para(&format!("{}{more}", e.source), theme::FAINT, &FontId::proportional(11.5)), if popup.short { 4.0 } else { 8.0 }));
     }
     // Le lien vers le manuel : la bulle complète seulement (le survol peut aller le cliquer).
-    let link = (!compact && !popup.short).then(|| manual_url(popup.lang, e)).flatten();
-    let label = link.as_ref().map(|_| ui.fonts_mut(|f| f.layout_no_wrap(crate::i18n::t("Documentation PHP ↗").to_string(), FontId::proportional(11.5), theme::ACCENT_TEXT)));
+    let link = (!compact && !popup.short).then(|| popup.url.clone().or_else(|| manual_url(popup.lang, e))).flatten();
+    let text = if popup.lang == Language::Python { crate::i18n::t("Documentation Python ↗") } else { crate::i18n::t("Documentation PHP ↗") };
+    let label = link.as_ref().map(|_| ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), FontId::proportional(11.5), theme::ACCENT_TEXT)));
     let (rect, lr, max_scroll) = frame(ui, galleys, at, above, bounds, if compact { 300.0 } else { (bounds.height() * 0.6).max(460.0) }, label, scroll);
     Drawn { rect, link: link.zip(lr).map(|(url, lr)| (lr, url)), max_scroll }
 }

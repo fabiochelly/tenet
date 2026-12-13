@@ -315,6 +315,11 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
             cmd.args(["--output-format", "gitlab", "--no-progress", "--error", "possibly-unresolved-reference", "--warn", "possibly-missing-attribute", "--warn", "possibly-missing-import"]).arg(path);
         }
         "oxlint" => {
+            // Sans configuration dans le projet : celle de Tenet (globaux du projet, règles
+            // bruyantes retirées).
+            if let Some(config) = crate::jspolicy::oxlint_config(root) {
+                cmd.arg("-c").arg(config);
+            }
             cmd.args(["--format", "json"]).arg(path);
         }
         _ => return Err(tr!("outil inconnu : {}", tool)),
@@ -337,10 +342,23 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
     Ok(match tool {
         "phpstan" => parse_phpstan(&value),
         "ruff" => parse_ruff(&value),
-        "ty" => parse_ty(&value),
+        "ty" => {
+            let mut list = parse_ty(&value);
+            py_filter(&mut list, path, root, text);
+            list
+        }
         "mago" => parse_mago(&value, text.unwrap_or("")),
-        "oxlint" => parse_oxlint(&value),
-        _ => parse_pyright(&value),
+        "oxlint" => {
+            let mut list = parse_oxlint(&value);
+            let text = text.map(str::to_string).or_else(|| std::fs::read_to_string(path).ok()).unwrap_or_default();
+            crate::jspolicy::oxlint(&mut list, path, &text);
+            list
+        }
+        _ => {
+            let mut list = parse_pyright(&value);
+            py_filter(&mut list, path, root, text);
+            list
+        }
     })
 }
 
@@ -399,6 +417,7 @@ fn parse_ruff(v: &Value) -> Vec<Diagnostic> {
             let severity = match crate::phpmsg::ruff_level(code) {
                 crate::phpmsg::RuffLevel::Error => Severity::Error,
                 crate::phpmsg::RuffLevel::Warning => Severity::Warning,
+                crate::phpmsg::RuffLevel::Weak => Severity::Weak,
                 crate::phpmsg::RuffLevel::Info => Severity::Info,
             };
             let original = d.get("message").and_then(Value::as_str).unwrap_or("");
@@ -498,6 +517,25 @@ fn parse_oxlint(v: &Value) -> Vec<Diagnostic> {
             Diagnostic { line, col, end_line: line, end_col: col + len, severity, message, source: "oxlint" }
         })
         .collect()
+}
+
+/// Les constats d'un analyseur de types Python réduits à ce qui signale un vrai bug (voir
+/// [`crate::pypolicy`]).
+fn py_filter(list: &mut Vec<Diagnostic>, path: &Path, root: &Path, text: Option<&str>) {
+    let read;
+    let text = match text {
+        Some(t) => t,
+        None => {
+            read = std::fs::read_to_string(path).unwrap_or_default();
+            &read
+        }
+    };
+    crate::pypolicy::apply(list, text, crate::pypolicy::pyright_configured(path, root));
+}
+
+#[cfg(test)]
+pub fn parse_pyright_for_tests(v: &Value) -> Vec<Diagnostic> {
+    parse_pyright(v)
 }
 
 fn parse_pyright(v: &Value) -> Vec<Diagnostic> {

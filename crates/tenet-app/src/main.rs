@@ -75,6 +75,8 @@ mod snippets;
 mod sqlcheck;
 mod sheet;
 mod phpmsg;
+mod jspolicy;
+mod pypolicy;
 mod inspect;
 mod jsonedit;
 mod inspectlist;

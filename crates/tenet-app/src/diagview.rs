@@ -165,10 +165,19 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
         })
         .collect();
     let head_h = 20.0;
-    let block_h = |b: &Block| head_h + 6.0 + b.text.size().y + b.notes.iter().map(|n| n.size().y + 4.0).sum::<f32>() + if b.notes.is_empty() { 0.0 } else { 6.0 };
+    // L'en-tête : gravité à gauche ; code de la règle (puce) et source à droite.
+    let label_w = |b: &Block| ctx.fonts_mut(|f| f.layout_no_wrap(label(b.sev).to_string(), widgets::semibold(12.5), theme::TEXT).size().x) + 20.0;
+    let right_w = |b: &Block| {
+        let code = b.code.as_ref().map_or(0.0, |c| ctx.fonts_mut(|f| f.layout_no_wrap(c.clone(), FontId::monospace(11.5), theme::MUTED).size().x) + 12.0 + 8.0);
+        code + ctx.fonts_mut(|f| f.layout_no_wrap(b.source.to_string(), widgets::medium(12.0), theme::FAINT).size().x)
+    };
+    let head_w = |b: &Block| label_w(b) + 24.0 + right_w(b);
+    // Trop large pour une ligne : code et source sur la ligne suivante.
+    let two_lines = |b: &Block| head_w(b) > inner;
+    let block_h = |b: &Block| head_h + if two_lines(b) { head_h } else { 0.0 } + 6.0 + b.text.size().y + b.notes.iter().map(|n| n.size().y + 4.0).sum::<f32>() + if b.notes.is_empty() { 0.0 } else { 6.0 };
     let content_w = blocks
         .iter()
-        .map(|b| b.text.size().x.max(b.notes.iter().map(|n| n.size().x + 14.0).fold(0.0, f32::max)).max(260.0))
+        .map(|b| b.text.size().x.max(b.notes.iter().map(|n| n.size().x + 14.0).fold(0.0, f32::max)).max(260.0).max(if two_lines(b) { label_w(b).max(right_w(b)) } else { head_w(b) }))
         .fold(0.0, f32::max)
         .min(inner);
     let w = content_w + pad.x * 2.0 + 4.0;
@@ -200,7 +209,14 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
         let cy = y + head_h / 2.0;
         badge(&p, pos2(x0 + 7.0, cy), 13.0, b.sev);
         p.text(pos2(x0 + 20.0, cy), Align2::LEFT_CENTER, label(b.sev), widgets::semibold(12.5), color);
-        // À droite : le code de la règle (puce) puis la source.
+        // À droite : le code de la règle (puce) puis la source ; sur la ligne suivante si
+        // l'en-tête ne tient pas.
+        let cy = if two_lines(b) {
+            y += head_h;
+            y + head_h / 2.0
+        } else {
+            cy
+        };
         let mut right = r.right() - pad.x;
         if let Some(code) = &b.code {
             let g = ctx.fonts_mut(|f| f.layout_no_wrap(code.clone(), FontId::monospace(11.5), theme::MUTED));

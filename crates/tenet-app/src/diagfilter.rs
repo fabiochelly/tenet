@@ -23,9 +23,10 @@ pub enum Level {
     Errors,
     /// Erreurs et avertissements ; les faibles et les informations cachés tout à fait.
     Warnings,
-    /// En plus, les avertissements faibles en pointillé discret (ancien nom : « important »).
+    /// En plus, les avertissements faibles en pointillé discret, sans les compter (le défaut ;
+    /// ancien nom : « important »).
     Weak,
-    /// Tout, jusqu'aux informations (le défaut).
+    /// Tout, jusqu’aux informations, faibles comptés.
     All,
 }
 
@@ -125,6 +126,69 @@ const WEAK_ON_UNION: &[&str] = &[
     "invalid-iterator",
 ];
 
+/// PHP (Mago, PHPStan, intelephense) : ce qui reste au premier plan. Mesuré sur 250 000
+/// lignes de PHP éprouvé et 499 bugs injectés un à un : les noms inconnus, l'arité, les
+/// variables non définies et les `return` manquants attrapent 482 bugs pour ~0,1 constat par
+/// 1 000 lignes saines ; tout le reste (inférence de types, gardes « impossibles », cascades
+/// de paquets absents) n'en attrape aucun et fait le bruit : en discret.
+const PHP_FOREGROUND: &[&str] = &[
+    "non-existent-class", "non-existent-class-like", "non-existent-method", "non-existent-function", "non-existent-property",
+    "non-existent-class-constant", "non-existent-constant", "non-existent-attribute-class", "undefined-variable",
+    "too-few-arguments", "too-many-arguments", "missing-return-statement",
+    "abstract-instantiation", "interface-instantiation", "non-static-method-call", "invalid-named-argument", "invalid-static-method-call",
+    "duplicate-named-argument", "named-argument-not-allowed", "invalid-callable",
+    "class.notfound", "interface.notfound", "attribute.notfound", "method.notfound", "staticmethod.notfound", "function.notfound",
+    "property.notfound", "staticproperty.notfound", "classconstant.notfound", "constant.notfound", "variable.undefined",
+    "arguments.count", "return.missing", "new.abstract", "new.interface", "staticmethod.nonstatic", "argument.unknown",
+    "method.private", "method.protected", "property.private", "property.protected", "staticmethod.private", "staticmethod.protected",
+    "p1005", "p1008", "p1009", "p1010", "p1011", "p1012", "p1013", "p1014", "p1075", "p1119",
+];
+
+/// PHP : erreurs de type au premier plan seulement quand un tableau ou un objet est opposé à
+/// un scalaire (une TypeError sûre, pas une coercition : arguments échangés, 39 sur 40).
+const PHP_TYPE_CERTAIN: &[&str] = &["invalid-argument", "argument.type", "p1006", "invalid-return-statement", "return.type"];
+
+/// PHP : retirés par défaut, aucun bug attrapé (hygiène).
+const PHP_OFF_BY_DEFAULT: &[&str] = &["invalid-operand", "p1132", "method.unused", "property.onlywritten", "property.unused", "throws.notthrowable"];
+
+/// Un analyseur PHP dont la gravité est revue par [`PHP_FOREGROUND`].
+fn php_source(source: &str) -> bool {
+    matches!(source, "Mago" | "PHPStan" | "intelephense")
+}
+
+/// Le message oppose un tableau ou un objet à un scalaire (type attendu contre type reçu),
+/// sans union ni « peut-être ».
+fn opposes_array_or_object(first: &str) -> bool {
+    if first.contains('|') || first.contains("peut être") || first.contains("might") {
+        return false;
+    }
+    let between = |start: &str, end: char| first.split_once(start).and_then(|(_, r)| r.split_once(end)).map(|(t, _)| t);
+    let expected = between("attend `", '`').or_else(|| between("Expected type '", '\'')).or_else(|| between("renvoyer `", '`'));
+    let got = between("reçoit `", '`').or_else(|| between("Found '", '\'')).or_else(|| between("renvoie ici `", '`'));
+    let kind = |t: &str| -> Option<char> {
+        let t = t.trim().to_lowercase();
+        let base = t.split(['<', '(']).next().unwrap_or("");
+        if matches!(base, "string" | "int" | "float" | "bool" | "vrai" | "faux" | "true" | "false" | "numeric" | "non-empty-string" | "truthy-string" | "numeric-string") {
+            Some('s')
+        } else if ["array", "list", "non-empty-array", "non-empty-list"].iter().any(|a| t.starts_with(a)) {
+            Some('a')
+        } else if matches!(t.as_str(), "null" | "mixed" | "object" | "iterable" | "void" | "never") || t.starts_with("callable") || t.starts_with("closure") {
+            None
+        } else {
+            Some('o')
+        }
+    };
+    match (expected.and_then(kind), got.and_then(kind)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
+/// Un paramètre de gabarit de docblock (`TKey`, `T`) pris pour une classe.
+fn template_name(t: &str) -> bool {
+    !t.contains('\\') && ((t.len() == 1 && t.chars().all(|c| c.is_ascii_uppercase())) || (t.len() > 1 && t.starts_with('T') && t[1..].starts_with(|c: char| c.is_ascii_uppercase()) && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
+}
+
 /// Un type entre accents graves qui est une union (`a|b`).
 /// Codes Python (ty, basedpyright) qui ne visent qu'une partie d'une union ou un « peut-être ».
 const PY_MAYBE: &[&str] = &[
@@ -162,7 +226,8 @@ fn missing_vendor(root: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(root.join("composer.lock")) else { return Vec::new() };
     let Ok(lock) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
     let mut out = Vec::new();
-    for p in lock.get("packages").and_then(|v| v.as_array()).into_iter().flatten() {
+    let dev = lock.get("packages-dev").and_then(|v| v.as_array()).into_iter().flatten();
+    for p in lock.get("packages").and_then(|v| v.as_array()).into_iter().flatten().chain(dev) {
         let Some(name) = p.get("name").and_then(|v| v.as_str()) else { continue };
         if root.join("vendor").join(name).is_dir() {
             continue;
@@ -179,6 +244,11 @@ fn missing_vendor(root: &Path) -> Vec<String> {
         for f in auto.and_then(|a| a.get("classmap")).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
             if let Some(stem) = f.strip_suffix(".php").filter(|s| !s.contains('/')) {
                 out.push(stem.to_lowercase());
+            } else if !f.ends_with(".php") {
+                // Un dossier chargé par classmap (PHPUnit) : l'espace de noms du paquet.
+                if let Some(vendor) = name.split('/').next().filter(|v| v.len() > 2) {
+                    out.push(format!("{vendor}\\"));
+                }
             }
         }
     }
@@ -194,6 +264,15 @@ const UNKNOWN_NAME: &[&str] = &[
     "non-existent-class-constant",
     "non-existent-catch-type",
     "invalid-throw",
+    // PHPStan.
+    "class.notfound",
+    "method.notfound",
+    "staticmethod.notfound",
+    "property.notfound",
+    "staticproperty.notfound",
+    "classconstant.notfound",
+    "non-existent-attribute-class",
+    "attribute.notfound",
     // intelephense : type, méthode, propriété inconnus ; type attendu (Throwable…).
     "p1009",
     "p1013",
@@ -290,6 +369,7 @@ impl Rules {
 
     /// Les diagnostics montrés : doublons retirés, chacun au seuil de son analyseur.
     pub fn shown(&self, mut list: Vec<Diagnostic>) -> Vec<Diagnostic> {
+        corroborate(&mut list);
         dedupe_db_row(&mut list);
         dedupe_sources(&mut list);
         list.retain(|d| self.level_for(d.source).admits(d));
@@ -310,8 +390,8 @@ impl Rules {
     /// Le message cite-t-il une classe d'un paquet absent de vendor/ ?
     fn from_missing_vendor(&self, first_line: &str) -> bool {
         !self.missing_vendor.is_empty()
-            && quoted(first_line).any(|t| {
-                let t = t.trim_start_matches('\\').to_lowercase();
+            && quoted(first_line).chain(first_line.split_whitespace().filter(|w| w.contains('\\')).map(|w| w.trim_matches(|c: char| ".,;:()".contains(c)))).any(|t| {
+                let t = t.trim_start_matches('\\').trim_end_matches("()").to_lowercase();
                 self.missing_vendor.iter().any(|p| if p.ends_with('\\') { t.starts_with(p.as_str()) } else { t == *p })
             })
     }
@@ -351,8 +431,21 @@ impl Rules {
                             d.severity = Severity::Weak;
                             d.message.push_str(&format!("\n→ {}", crate::i18n::t("fonction de PHP (extension) : connue de tenet et de Mago")));
                         }
+                        // PHP : seuls les noms inconnus, l'arité, les variables et les `return`
+                        // manquants restent au premier plan.
+                        if php_source(d.source) && d.severity >= Severity::Warning {
+                            if PHP_OFF_BY_DEFAULT.contains(&code) {
+                                return None;
+                            }
+                            let keep = PHP_FOREGROUND.contains(&code) || (PHP_TYPE_CERTAIN.contains(&code) && opposes_array_or_object(first));
+                            let maybe = (code == "variable.undefined" && (first.contains("might not") || first.contains("peut-être")))
+                                || (matches!(code, "non-existent-class-like" | "class.notfound" | "p1009") && quoted(first).any(template_name));
+                            if !keep || maybe {
+                                d.severity = Severity::Weak;
+                            }
+                        }
                         // Une classe d'un paquet non installé ici : pas une faute du code.
-                        if d.severity >= Severity::Warning && UNKNOWN_NAME.contains(&code) && self.from_missing_vendor(first) {
+                        if d.severity >= Severity::Warning && (UNKNOWN_NAME.contains(&code) || UNKNOWN_FUNCTION.contains(&code)) && self.from_missing_vendor(first) {
                             d.severity = Severity::Weak;
                             d.message.push_str(&format!("\n→ {}", crate::i18n::t("paquet de composer.lock absent de vendor/ (composer install)")));
                         }
@@ -366,10 +459,40 @@ impl Rules {
 
 /// Les diagnostics montrés au niveau `level` : doublons retirés, puis ceux que le niveau admet.
 pub fn shown(mut list: Vec<Diagnostic>, level: Level) -> Vec<Diagnostic> {
+    corroborate(&mut list);
     dedupe_db_row(&mut list);
     dedupe_sources(&mut list);
     list.retain(|d| level.admits(d));
     list
+}
+
+/// PHPStan et intelephense voient des noms inconnus là où les dépendances ne sont pas
+/// installées (PHPUnit et ses `assertSame`, Redis, apcu) : quand Mago ou tenet ont lu le
+/// fichier, un nom inconnu qu'aucun des deux ne signale sur la même ligne passe en
+/// information ; confirmé, il prend au plus leur gravité.
+pub fn corroborate(list: &mut [Diagnostic]) {
+    let local = |s: &str| s == "Mago" || s == crate::inspect::SOURCE;
+    if !list.iter().any(|d| local(d.source)) {
+        return;
+    }
+    let mut seen: HashMap<(usize, &'static str), Option<Severity>> = HashMap::new();
+    for d in list.iter().filter(|d| local(d.source)) {
+        if let Some(f) = family(d) {
+            let e = seen.entry((d.line, f)).or_insert(None);
+            if d.severity >= Severity::Warning {
+                *e = Some(e.map_or(d.severity, |s| s.max(d.severity)));
+            }
+        }
+    }
+    for d in list.iter_mut().filter(|d| matches!(d.source, "PHPStan" | "intelephense") && d.severity >= Severity::Warning) {
+        let Some(f) = family(d) else { continue };
+        match seen.get(&(d.line, f)) {
+            None => d.severity = Severity::Info,
+            Some(Some(s)) => d.severity = d.severity.min(*s),
+            // Mago ne le soupçonne qu'en faible (`__call`, variable peut-être définie) : tel quel.
+            Some(None) => {}
+        }
+    }
 }
 
 /// La famille d'un problème, commune aux analyseurs : un même nom inconnu, un même appel au
@@ -378,15 +501,22 @@ fn family(d: &Diagnostic) -> Option<&'static str> {
     let code = code_of(d)?;
     Some(match code {
         "unknown-function" | "non-existent-function" | "function.notFound" | "P1010" => "function",
-        "unknown-method" | "non-existent-method" | "method.notFound" | "staticMethod.notFound" | "P1013" => "method",
-        "unknown-class" | "non-existent-class" | "non-existent-class-like" | "class.notFound" | "P1009" => "class",
-        "unknown-constant" | "non-existent-class-constant" | "classConstant.notFound" | "P1011" => "constant",
+        "unknown-method" | "non-existent-method" | "method.notFound" | "staticMethod.notFound" | "P1013" | "non-documented-method" => "method",
+        "unknown-class" | "non-existent-class" | "non-existent-class-like" | "class.notFound" | "P1009" | "non-existent-attribute-class" | "attribute.notFound" => "class",
+        "unknown-constant" | "non-existent-class-constant" | "classConstant.notFound" | "P1012" => "constant",
+        "non-existent-constant" | "constant.notFound" | "P1011" => "global-constant",
+        "non-existent-property" | "property.notFound" | "staticProperty.notFound" | "P1014" | "non-documented-property" => "property",
+        "undefined-variable" | "variable.undefined" | "P1008" | "possibly-undefined-variable" => "variable",
+        "missing-return-statement" | "return.missing" | "P1075" => "return",
         "too-few-args" | "too-few-arguments" | "arguments.count" | "P1005" => "arity",
-        "too-many-args" | "too-many-arguments" | "P1006" => "arity",
+        "too-many-args" | "too-many-arguments" | "P1119" => "arity",
         "static-call-instance" | "non-static-method-call" | "method.staticCall" => "static",
         "deprecated" | "deprecated-function" | "deprecated-method" | "deprecated-class" | "P1007" => "deprecated",
         "instantiate-abstract" | "abstract-instantiation" | "interface-instantiation" | "P1001" => "abstract",
-        "unreachable" | "unreachable-code" | "deadCode.unreachable" => "unreachable",
+        "unreachable" | "unreachable-code" | "deadCode.unreachable" | "eslint(no-unreachable)" | "7027" => "unreachable",
+        "eslint(no-undef)" | "2304" | "2552" | "2570" => "name",
+        "eslint(no-func-assign)" | "2630" => "assign-fn",
+        "2554" => "arity",
         _ => return None,
     })
 }
@@ -501,7 +631,7 @@ mod tests {
         let mut s = crate::settings::Settings::default();
         s.diagnostics_level_by_source.insert("Mago".into(), "errors".into());
         let r = Rules::light(&s);
-        assert_eq!((r.level_for("mago"), r.level_for("tenet")), (Level::Errors, Level::All));
+        assert_eq!((r.level_for("mago"), r.level_for("tenet")), (Level::Errors, Level::Weak));
         let mixed = vec![d(1, Severity::Warning, "a", "Mago"), d(2, Severity::Warning, "b", "tenet")];
         assert_eq!(r.shown(mixed).iter().map(|x| x.source).collect::<Vec<_>>(), vec!["tenet"]);
         s.diagnostics_level = "none".into();
@@ -530,6 +660,23 @@ mod tests {
         Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: text.into(), source }
     }
 
+    /// PHPStan et intelephense seuls sur un nom inconnu (dépendances absentes) : information ;
+    /// confirmés par Mago, à sa gravité.
+    #[test]
+    fn unknown_names_need_a_local_witness() {
+        let mut l = vec![
+            msg(1, Severity::Warning, "Call to an undefined method T::assertSame(). [method.notFound]", "PHPStan"),
+            msg(2, Severity::Error, "Undefined method 'zap'. [P1013]", "intelephense"),
+            msg(2, Severity::Warning, "Méthode inconnue `zap` [non-existent-method]", "Mago"),
+        ];
+        corroborate(&mut l);
+        assert_eq!(l.iter().map(|d| d.severity).collect::<Vec<_>>(), [Severity::Info, Severity::Warning, Severity::Warning]);
+        // Sans constat de Mago ni de tenet (fichier non lu) : rien ne change.
+        let mut l = vec![msg(1, Severity::Warning, "x [method.notFound]", "PHPStan")];
+        corroborate(&mut l);
+        assert_eq!(l[0].severity, Severity::Warning);
+    }
+
     /// Les reclassements mesurés sur un vrai projet : « peut-être » et unions en faible, le
     /// type sûr reste un avertissement, les erreurs sûres restent des erreurs.
     #[test]
@@ -540,9 +687,18 @@ mod tests {
         assert_eq!(sev(d(1, Severity::Warning, "eslint(no-unused-vars)", "oxlint")), Some(Severity::Weak));
         // Union : `bool|dbx` peut être un objet ; un `int` sûr ne l'est jamais.
         assert_eq!(sev(msg(1, Severity::Warning, "`ival()` appelée sur une valeur qui peut être `bool` (type `bool|dbx`) [invalid-method-access]", "Mago")), Some(Severity::Weak));
-        assert_eq!(sev(msg(1, Severity::Warning, "`ival()` appelée sur `int` [invalid-method-access]", "Mago")), Some(Severity::Warning));
+        // Type sûr mais sans bug mesuré (inférence) : faible aussi.
+        assert_eq!(sev(msg(1, Severity::Warning, "`ival()` appelée sur `int` [invalid-method-access]", "Mago")), Some(Severity::Weak));
         assert_eq!(sev(msg(1, Severity::Warning, "`f()` doit renvoyer `array`, renvoie ici `array|false` [invalid-return-statement]", "Mago")), Some(Severity::Weak));
-        assert_eq!(sev(msg(1, Severity::Warning, "`f()` doit renvoyer `int`, renvoie ici `faux` [invalid-return-statement]", "Mago")), Some(Severity::Warning));
+        // Scalaire contre scalaire (coercition) : faible ; tableau contre scalaire : sûr.
+        assert_eq!(sev(msg(1, Severity::Warning, "`f()` doit renvoyer `int`, renvoie ici `faux` [invalid-return-statement]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Warning, "`f()` doit renvoyer `string`, renvoie ici `array` [invalid-return-statement]", "Mago")), Some(Severity::Warning));
+        assert_eq!(sev(msg(1, Severity::Warning, "Parameter #1 $s of function planning_where expects string. Expected type 'string'. Found 'array'. [P1006]", "intelephense")), Some(Severity::Warning));
+        // Hygiène : retirée ; gabarit de docblock : faible ; « might not be defined » : faible.
+        assert_eq!(sev(msg(1, Severity::Warning, "Opérande invalide [invalid-operand]", "Mago")), None);
+        assert_eq!(sev(msg(1, Severity::Error, "Class `TKey` not found [non-existent-class-like]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Warning, "Variable $argv might not be defined. [variable.undefined]", "PHPStan")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Warning, "Variable $x is not defined. [variable.undefined]", "PHPStan")), Some(Severity::Warning));
         // Conséquence d'un type `never` (classe inconnue).
         assert_eq!(sev(msg(1, Severity::Warning, "Accès à `$Body` sur `never`, qui n'est pas un objet [invalid-property-access]", "Mago")), Some(Severity::Weak));
         // Les erreurs sûres et les codes de tenet ne bougent pas.
@@ -567,7 +723,9 @@ mod tests {
         std::fs::write(dir.join("composer.lock"), r#"{"packages": [
             {"name": "mpdf/mpdf", "autoload": {"psr-4": {"Mpdf\\": "src/"}}},
             {"name": "psr/log", "autoload": {"psr-4": {"Psr\\Log\\": "src/"}}},
-            {"name": "tecnickcom/tcpdf", "autoload": {"classmap": ["tcpdf.php", "include"]}}]}"#).unwrap();
+            {"name": "php-di/php-di", "autoload": {"psr-4": {"DI\\": "src/"}}},
+            {"name": "tecnickcom/tcpdf", "autoload": {"classmap": ["tcpdf.php", "include"]}}],
+            "packages-dev": [{"name": "phpunit/phpunit", "autoload": {"classmap": ["src/"]}}]}"#).unwrap();
         let r = Rules::new(&crate::settings::Settings::default(), Some(&dir));
         let out = r.classify(vec![
             msg(1, Severity::Error, "Classe `Mpdf\\Mpdf` introuvable [non-existent-class]", "Mago"),
@@ -578,6 +736,12 @@ mod tests {
         ]);
         assert_eq!(out.iter().map(|x| x.severity).collect::<Vec<_>>(), vec![Severity::Weak, Severity::Weak, Severity::Weak, Severity::Error, Severity::Error]);
         assert!(out[0].message.contains("vendor/"));
+        // Paquet de développement chargé par classmap, nom sans guillemets, fonction d'un paquet.
+        let out = r.classify(vec![
+            msg(1, Severity::Warning, "Call to static method assertSame() on an unknown class PHPUnit\\Framework\\Assert. [class.notFound]", "PHPStan"),
+            msg(2, Severity::Error, "Fonction `DI\\autowire` introuvable [non-existent-function]", "Mago"),
+        ]);
+        assert_eq!(out.iter().map(|x| x.severity).collect::<Vec<_>>(), vec![Severity::Weak, Severity::Weak]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
