@@ -576,9 +576,19 @@ pub fn yaml_too_deep_chunks<'a>(chunks: impl Iterator<Item = &'a [u8]>) -> bool 
 
 /// L'analyse, sauf pour un texte qui ferait avorter la grammaire (YAML trop profond).
 fn parse_lang(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
-    if lang == Language::Yaml && yaml_too_deep(rope) {
-        return None;
+    parse_ranges(lang, parser, rope, old, &[])
+}
+
+/// L'analyse des seules plages `ranges` du texte (vide : tout le texte) ; les nœuds gardent
+/// leurs positions dans le texte entier (voir `window`).
+pub(crate) fn parse_ranges(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tree>, ranges: &[Range<usize>]) -> Option<Tree> {
+    if lang == Language::Yaml {
+        let deep = if ranges.is_empty() { yaml_too_deep(rope) } else { yaml_too_deep_chunks(ranges.iter().flat_map(|r| rope.byte_slice(r.clone()).chunks().map(str::as_bytes))) };
+        if deep {
+            return None;
+        }
     }
+    parser.set_included_ranges(&crate::window::ts_ranges(rope, ranges)).ok()?;
     let bash = lang == Language::Bash;
     let len = rope.len_bytes();
     let mut read = |byte: usize, _: Point| -> std::borrow::Cow<'_, [u8]> {
@@ -666,10 +676,14 @@ fn patch_reserved_keys(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// modifications (`Tree::edit`), sert aux couleurs et aux analyses.
 pub const ASYNC_REPARSE_BYTES: usize = 512 * 1024;
 
+/// Ce que rend une analyse faite sur un autre fil : l'arbre et, pour une fenêtre (voir
+/// `window`), ses plages et les points de reprise connus (ceux trouvés en chemin compris).
+type Parsed = (Option<Tree>, Option<(crate::window::Span, Vec<crate::window::Restart>)>);
+
 /// Une analyse en cours sur un autre fil, et les modifications faites depuis son départ (à
 /// reporter sur l'arbre qu'elle rendra).
 struct Reparse {
-    slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>>,
+    slot: std::sync::Arc<std::sync::Mutex<Option<Parsed>>>,
     edits: Vec<InputEdit>,
 }
 
@@ -689,6 +703,12 @@ pub struct Syntax {
     /// Plus de MAX_TRACKED_EDITS modifications : l'arbre n'est plus tenu à jour, la prochaine
     /// analyse repart de zéro.
     untracked: bool,
+    /// Gros texte (au-delà de `window::WINDOW_BYTES`) : l'arbre ne couvre qu'une fenêtre autour
+    /// de la vue (voir `window`). None : l'arbre couvre tout le texte.
+    window: Option<Box<crate::window::Window>>,
+    /// Syntaxe d'un éditeur (voir [`Self::for_editor`]) : passe à la fenêtre quand le texte
+    /// dépasse `window::WINDOW_BYTES`.
+    windowable: bool,
 }
 
 /// Au-delà, les modifications d'une même analyse ne sont plus reportées sur l'arbre : chacune
@@ -700,28 +720,64 @@ const MAX_TRACKED_EDITS: usize = 1000;
 /// Au-delà, une analyse ralentirait la frappe.
 const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
 
+/// L'arbre d'une fenêtre remplacée est libéré sur un autre fil : des centaines de milliers de
+/// nœuds, plusieurs ms qui figeraient une image du défilement.
+fn drop_elsewhere(tree: Option<Tree>) {
+    if let Some(tree) = tree {
+        std::thread::spawn(move || drop(tree));
+    }
+}
+
 impl Syntax {
+    /// L'arbre du texte entier, quelle que soit sa taille : pour une lecture d'un fichier le
+    /// temps d'en tirer quelque chose (index, recherche d'usages), dont l'arbre ne reste pas.
     pub fn new(lang: Language, rope: &Rope) -> Option<Self> {
+        Self::build(lang, rope, false)
+    }
+
+    /// La syntaxe d'un texte ouvert dans un éditeur, qui la garde aussi longtemps que lui : au-delà
+    /// de `window::WINDOW_BYTES`, l'arbre ne couvre qu'une fenêtre autour de la vue (voir
+    /// `window`).
+    pub fn for_editor(lang: Language, rope: &Rope) -> Option<Self> {
+        Self::build(lang, rope, true)
+    }
+
+    fn build(lang: Language, rope: &Rope, windowable: bool) -> Option<Self> {
         let mut parser = Parser::new();
         parser.set_language(&grammar(lang)?).ok()?;
+        // Gros texte : la fenêtre du début seulement (la vue la déplacera), jamais l'arbre entier.
+        let big = windowable && rope.len_bytes() > crate::window::WINDOW_BYTES;
+        let mut window = big.then(|| Box::new(crate::window::Window::new(rope.len_bytes())));
+        let mut parse = |parser: &mut Parser| match &mut window {
+            Some(w) => {
+                w.span = crate::window::window_span(lang, parser, rope, &mut w.known, &w.want.clone());
+                parse_ranges(lang, parser, rope, None, &w.span.ranges())
+            }
+            None => parse_lang(lang, parser, rope, None),
+        };
         let (config, tree) = match config_cell(lang).get() {
-            Some(config) => (*config, parse_lang(lang, &mut parser, rope, None)),
+            Some(config) => (*config, parse(&mut parser)),
             // Premier fichier de ce langage : ses requêtes se compilent (75 ms pour PHP) sur un
             // autre fil pendant que celui-ci analyse le texte, qui n'en a pas besoin.
             None => std::thread::scope(|s| {
                 let compiling = s.spawn(|| config(lang));
-                let tree = parse_lang(lang, &mut parser, rope, None);
+                let tree = parse(&mut parser);
                 (compiling.join().ok().flatten(), tree)
             }),
         };
-        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false, edits: 0, untracked: false })
+        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false, edits: 0, untracked: false, window, windowable })
     }
 
+    /// L'arbre : celui du texte entier, ou pour un gros texte celui de la fenêtre (voir
+    /// [`Self::covered`]), aux positions du texte entier.
     pub fn tree(&self) -> Option<&Tree> {
         self.tree.as_ref()
     }
 
     pub fn edit(&mut self, edit: &InputEdit) {
+        if let Some(w) = &mut self.window {
+            w.edit(edit);
+        }
         self.edits += 1;
         if self.edits > MAX_TRACKED_EDITS {
             self.untracked = true;
@@ -738,8 +794,21 @@ impl Syntax {
     }
 
     /// Analyse incrémentale : seules les zones touchées par les `edit` sont réanalysées. Un
-    /// gros texte (ASYNC_REPARSE_BYTES) l'est sur un autre fil : voir `poll`.
+    /// gros texte (ASYNC_REPARSE_BYTES) l'est sur un autre fil : voir `poll`. Une fenêtre (voir
+    /// `window`) n'est réanalysée que si les modifications ont touché son texte.
     pub fn reparse(&mut self, rope: &Rope) {
+        if self.windowable && self.window.is_none() && rope.len_bytes() > crate::window::WINDOW_BYTES {
+            // Un collage a fait d'un petit texte un gros : il passe à la fenêtre, refaite sur un
+            // autre fil autour de la vue (l'arbre actuel, décalé, sert en attendant).
+            let mut w = crate::window::Window::new(rope.len_bytes());
+            w.lost = true;
+            self.window = Some(Box::new(w));
+        }
+        if let Some(w) = &mut self.window {
+            self.stale |= std::mem::take(&mut w.touched) && !w.lost;
+            self.poll(rope);
+            return;
+        }
         if self.slow || rope.len_bytes() > ASYNC_REPARSE_BYTES {
             self.stale = true;
             self.poll(rope);
@@ -755,12 +824,16 @@ impl Syntax {
         self.slow = rope.len_bytes() > 32 * 1024 && t.elapsed() > SLOW_REPARSE;
     }
 
-    /// Reprend l'arbre analysé sur un autre fil (true : il a remplacé l'ancien), et relance
-    /// une analyse si le texte a changé depuis. `rope` : le texte actuel.
+    /// Reprend l'arbre analysé sur un autre fil (true : il a remplacé l'ancien, ou le parcours
+    /// d'un gros fichier est arrivé), et relance une analyse si le texte a changé depuis, ou une
+    /// fenêtre si la vue s'approche d'un bord de la fenêtre actuelle. `rope` : le texte actuel.
     pub fn poll(&mut self, rope: &Rope) -> bool {
-        let mut adopted = false;
+        let language = self.language;
+        let mut adopted = self.window.as_mut().is_some_and(|w| w.poll_scan(language, rope));
         if let Some(job) = &self.job {
-            let Some(tree) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
+            let Some((tree, win)) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return adopted };
+            let job = self.job.take().unwrap();
+            let moved = win.is_some();
             if let Some(mut tree) = tree {
                 // Les modifications faites pendant l'analyse : reportées, et à réanalyser (trop
                 // nombreuses : l'arbre reste tel quel, la prochaine analyse repart de zéro).
@@ -769,24 +842,66 @@ impl Syntax {
                         tree.edit(e);
                     }
                 }
-                self.tree = Some(tree);
+                let old = self.tree.replace(tree);
+                if moved {
+                    drop_elsewhere(old);
+                }
                 adopted = true;
             }
-            self.job = None;
+            if let (Some(w), Some((mut span, mut known))) = (&mut self.window, win) {
+                let mut broken = false;
+                for e in &job.edits {
+                    let (s, _, b) = span.shifted(e);
+                    (span, broken) = (s, broken || b);
+                    known = known.iter().filter_map(|r| r.shifted(e)).collect();
+                }
+                w.span = span;
+                w.lost |= broken;
+                w.adopt_known(known);
+                if !job.edits.is_empty() {
+                    self.stale = true;
+                }
+            }
         }
-        if self.stale
-            && let Some(lang) = grammar(self.language)
-        {
-            self.stale = false;
-            let slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>> = Default::default();
-            let (out, old, rope, language) = (slot.clone(), self.base().cloned(), rope.clone(), self.language);
-            std::thread::spawn(move || {
-                let mut parser = Parser::new();
-                let tree = parser.set_language(&lang).ok().and_then(|_| parse_lang(language, &mut parser, &rope, old.as_ref()));
-                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tree);
-            });
-            self.job = Some(Reparse { slot, edits: Vec::new() });
+        if self.job.is_some() {
+            return adopted;
         }
+        let Some(lang) = grammar(self.language) else { return adopted };
+        let window = self.window.as_mut().filter(|w| !w.covers_view());
+        if !self.stale && window.is_none() {
+            return adopted;
+        }
+        let slot: std::sync::Arc<std::sync::Mutex<Option<Parsed>>> = Default::default();
+        let (out, rope) = (slot.clone(), rope.clone());
+        match window {
+            // Une nouvelle fenêtre autour de la vue : ses points de reprise d'abord (cherchés au
+            // besoin), puis son analyse. L'ancien arbre, décalé, sert en attendant.
+            Some(w) => {
+                w.lost = false;
+                let (mut known, want) = (w.known.clone(), w.want.clone());
+                self.stale = false;
+                std::thread::spawn(move || {
+                    let mut parser = Parser::new();
+                    let parsed = parser.set_language(&lang).ok().map(|_| {
+                        let span = crate::window::window_span(language, &mut parser, &rope, &mut known, &want);
+                        let tree = parse_ranges(language, &mut parser, &rope, None, &span.ranges());
+                        (tree, Some((span, known)))
+                    });
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed.unwrap_or((None, None)));
+                });
+            }
+            None => {
+                self.stale = false;
+                let old = self.base().cloned();
+                let ranges = self.window.as_ref().map(|w| w.span.ranges()).unwrap_or_default();
+                std::thread::spawn(move || {
+                    let mut parser = Parser::new();
+                    let tree = parser.set_language(&lang).ok().and_then(|_| parse_ranges(language, &mut parser, &rope, old.as_ref(), &ranges));
+                    *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((tree, None));
+                });
+            }
+        }
+        self.job = Some(Reparse { slot, edits: Vec::new() });
         adopted
     }
 
@@ -800,7 +915,49 @@ impl Syntax {
 
     /// Une analyse est en cours sur un autre fil (ou à lancer) : à redemander bientôt.
     pub fn pending(&self) -> bool {
-        self.job.is_some() || self.stale
+        self.job.is_some() || self.stale || self.window.as_ref().is_some_and(|w| w.scanning() || !w.covers_view())
+    }
+
+    /// Gros texte : le texte (octets) que couvre l'arbre de la fenêtre. None : l'arbre couvre
+    /// tout le texte.
+    pub fn covered(&self) -> Option<Range<usize>> {
+        self.window.as_ref().map(|w| w.body())
+    }
+
+    /// Gros texte : la zone affichée (octets). La fenêtre la suivra (voir `poll`).
+    pub fn set_view(&mut self, bytes: Range<usize>) {
+        if let Some(w) = &mut self.window {
+            w.want = bytes;
+        }
+    }
+
+    /// Gros texte : le dernier parcours du fichier entier (structure, erreurs, déclarations),
+    /// fait morceau par morceau sur un autre fil. Il peut dater de quelques modifications.
+    pub fn whole(&self) -> Option<&crate::window::Whole> {
+        self.window.as_ref()?.whole.as_deref()
+    }
+
+    /// Gros texte : un parcours du fichier entier est en cours (ou à lancer).
+    pub fn scanning(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.scanning())
+    }
+
+    /// Remplace l'arbre (essais : colorer avec l'arbre d'une analyse complète).
+    #[cfg(test)]
+    pub(crate) fn replace_tree_for_tests(&mut self, tree: Tree) {
+        self.tree = Some(tree);
+    }
+
+    /// La fin d'un nœud. Dans une fenêtre, un bloc qui la dépasse y est coupé (son `}` manque) :
+    /// sa vraie fin vient du parcours du fichier entier, quand elle y est connue.
+    pub fn end_of(&self, node: Node) -> Point {
+        if let Some(w) = &self.window
+            && (node.end_byte() >= w.body().end || crate::window::ends_missing(node))
+            && let Some(end) = w.whole.as_ref().and_then(|whole| whole.close_of(node))
+        {
+            return end;
+        }
+        node.end_position()
     }
 
     /// Les requêtes SQL écrites dans des chaînes du fichier : le contenu de chaque chaîne

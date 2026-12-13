@@ -9,14 +9,17 @@
 //!
 //! TENET_BENCH_HZ : la cadence (120 par défaut). TENET_BENCH_STICKY=0 : sans le défilement
 //! collant (pour comparer). Le scénario « defilement-minimap » joue les mêmes gestes avec la
-//! minimap, plus une frappe au milieu du fichier (ses morceaux redessinés).
+//! minimap, plus une frappe au milieu du fichier (ses morceaux redessinés). Le scénario
+//! « defilement-gros » parcourt un fichier PHP de 10 Mo (TENET_BENCH_MB pour une autre taille)
+//! de bout en bout, l'arbre syntaxique réduit à une fenêtre autour de la vue (voir
+//! `tenet_core::window`) : temps des images, mémoire résidente.
 
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, pos2, vec2};
 
 use super::*;
 
 pub(super) fn scenarios() -> Vec<Scenario> {
-    vec![Scenario { name: "defilement", run }, Scenario { name: "defilement-minimap", run: run_minimap }]
+    vec![Scenario { name: "defilement", run }, Scenario { name: "defilement-minimap", run: run_minimap }, Scenario { name: "defilement-gros", run: run_big }]
 }
 
 fn run(c: &corpus::Corpus) -> Report {
@@ -296,4 +299,123 @@ fn sticky_lines_and_minimap_in_the_app() {
     let v = view(&h).unwrap();
     assert!(v.sticky_hits.is_empty() && v.minimap_rect == Rect::NOTHING);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mémoire résidente du processus, en Mo (Linux).
+fn rss_mb() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).map_or(0.0, |k| k / 1024.0)
+}
+
+/// Un fichier PHP d'au moins `bytes` octets : des classes complètes (méthodes, chaînes,
+/// heredoc, closures), des fonctions, comme un gros fichier généré ou concaténé.
+fn big_php(bytes: usize) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::from("<?php\n\nnamespace App\\Bench;\n\nuse App\\Base\\{Repository, Clock};\n\n");
+    let mut n = 0;
+    while s.len() < bytes {
+        let _ = write!(s, "/**\n * Service {n}.\n */\nfinal class Service{n} extends Base implements Contract\n{{\n    public const LIMIT = {n};\n    private array $items = ['alpha' => 1, 'beta' => [1, 2, 3]];\n\n");
+        for m in 0..8 {
+            let _ = write!(
+                s,
+                "    public function find{m}(int $a, string $b = 'x'): ?array\n    {{\n        $sql = \"SELECT id FROM users_{n} WHERE id = $a\";\n        $html = <<<HTML\n<div class=\"row-{m}\">{{$b}}</div>\nHTML;\n        foreach ($this->items as $k => $v) {{\n            if ($k === '{m}') {{\n                $a += match (true) {{ $v > 10 => 2, default => 3 }};\n            }}\n        }}\n        return [$sql, $html, fn($x) => $x * $a, self::LIMIT];\n    }}\n\n"
+            );
+        }
+        let _ = write!(s, "}}\n\nfunction helper_{n}(array $rows): array\n{{\n    return array_map(fn($r) => $r['id'] ?? {n}, $rows);\n}}\n\n");
+        n += 1;
+    }
+    s
+}
+
+/// Des images jusqu'à ce que les analyses de fond du fichier affiché soient reprises (fenêtre,
+/// parcours du fichier entier), au plus 60 s.
+fn quiet_syntax(h: &mut Harness) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < until && h.app.editor().is_some_and(|t| t.doc.syntax_pending()) {
+        h.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    h.settle(Duration::from_secs(5));
+}
+
+fn run_big(c: &corpus::Corpus) -> Report {
+    let mb: usize = std::env::var("TENET_BENCH_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    let file = c.root.join("gros/Big.php");
+    let _ = std::fs::create_dir_all(file.parent().unwrap());
+    std::fs::write(&file, big_php(mb << 20)).unwrap();
+    play("defilement-gros", &c.root, None, |h| {
+        let rss0 = rss_mb();
+        h.act("ouvrir");
+        let t = Instant::now();
+        h.open(&file);
+        let ready = t.elapsed();
+        h.settle(Duration::from_secs(60));
+        quiet_syntax(h);
+        let mut notes = vec![format!("fichier de {mb} Mo · ouvert en {:.0} ms · calme (fenêtre, structure du fichier entier) après {:.1} s · mémoire résidente {:.0} → {:.0} Mo", ready.as_secs_f64() * 1000.0, t.elapsed().as_secs_f64(), rss0, rss_mb())];
+        let p = h.editor_point();
+        h.move_to(p);
+        h.click(p);
+        h.pace(Some(120.0));
+
+        h.act("molette");
+        for _ in 0..60 {
+            h.frame(vec![wheel(-3.0)]);
+        }
+        let _ = gesture(h, Vec::new());
+        notes.push(format!("molette, 60 crans : {}", times(h, "molette")));
+
+        h.act("page suivante");
+        for _ in 0..150 {
+            let down = |pressed| Event::Key { key: Key::PageDown, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            h.frame(vec![down(true)]);
+            h.frame(vec![down(false)]);
+        }
+        let _ = gesture(h, Vec::new());
+        notes.push(format!("page suivante ×150 : {}", times(h, "page suivante")));
+
+        // Le pouce de la barre, du haut en bas : la vue traverse tout le fichier, la fenêtre de
+        // l'arbre la suit.
+        to_top(h);
+        h.act("glisser le pouce");
+        let bar = view(h).map_or(Rect::NOTHING, |v| v.vbar);
+        let (x, top) = (bar.center().x, bar.top() + 6.0);
+        let steps = 200;
+        let dy = (bar.height() - 12.0) / steps as f32;
+        h.move_to(pos2(x, top));
+        h.frame(vec![Event::PointerButton { pos: pos2(x, top), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        for k in 1..=steps {
+            h.frame(vec![Event::PointerMoved(pos2(x, top + dy * k as f32))]);
+        }
+        let end = pos2(x, top + dy * steps as f32);
+        h.frame(vec![Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        notes.push(format!("glisser le pouce de bout en bout, {steps} pas : {}", times(h, "glisser le pouce")));
+        h.pace(None);
+        h.act("calme en bas");
+        let t = Instant::now();
+        h.settle(Duration::from_secs(30));
+        quiet_syntax(h);
+        let covered = h.app.editor().and_then(|t| t.doc.syntax_covered().map(|r| (r.len(), t.doc.rope.len_bytes(), t.doc.rope.byte_to_line(r.start))));
+        notes.push(format!("arbre à jour en bas après {:.0} ms · fenêtre {:?} (octets, taille du texte, 1re ligne)", t.elapsed().as_secs_f64() * 1000.0, covered));
+        h.pace(Some(120.0));
+
+        h.act("molette en bas");
+        for _ in 0..60 {
+            h.frame(vec![wheel(3.0)]);
+        }
+        let _ = gesture(h, Vec::new());
+        notes.push(format!("molette vers le haut, 60 crans : {}", times(h, "molette en bas")));
+
+        h.act("frappe");
+        h.click(h.editor_point());
+        h.text("$abc = 1;");
+        h.settle(Duration::from_secs(5));
+        notes.push(format!("frappe : {}", times(h, "frappe")));
+
+        h.act("début");
+        h.key(Key::Home, Modifiers::COMMAND);
+        h.settle(Duration::from_secs(10));
+        notes.push(format!("retour au début : {}", times(h, "début")));
+        notes.push(format!("mémoire résidente à la fin : {:.0} Mo", rss_mb()));
+        h.report.notes = notes;
+    })
 }

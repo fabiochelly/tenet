@@ -251,7 +251,7 @@ fn simplified_for(text: &str, path: &Path) -> Option<Simplified> {
 impl Document {
     pub fn new(text: &str, language: Language) -> Self {
         let rope = Rope::from_str(text);
-        let syntax = Syntax::new(language, &rope);
+        let syntax = Syntax::for_editor(language, &rope);
         Self {
             rope,
             sels: vec![Selection::cursor(0)],
@@ -375,7 +375,7 @@ impl Document {
             self.outline_reuse = parsed.outline_reuse;
             self.outline = parsed.outline.map(|(_, items)| (self.version + 1, items));
         } else {
-            self.syntax = Syntax::new(self.language, &self.rope);
+            self.syntax = Syntax::for_editor(self.language, &self.rope);
         }
         let clean = !self.is_dirty();
         self.version += 1;
@@ -654,8 +654,8 @@ impl Document {
         if self.simplified.is_some() {
             return None;
         }
-        let tree = self.syntax.as_ref()?.tree()?;
-        crate::fold::fold_end(tree, line).map(|end| (line, end.min(self.len_lines().saturating_sub(1))))
+        let syntax = self.syntax.as_ref()?;
+        crate::fold::fold_end_with(syntax.tree()?, line, &|n| syntax.end_of(n)).map(|end| (line, end.min(self.len_lines().saturating_sub(1))))
     }
 
     /// Défilement collant : les blocs englobants de `line` dont l'en-tête est au-dessus d'elle,
@@ -664,8 +664,8 @@ impl Document {
         if self.simplified.is_some() || line >= self.len_lines() {
             return Vec::new();
         }
-        match self.syntax.as_ref().and_then(|s| s.tree()) {
-            Some(tree) => crate::sticky::scopes_at(tree, line),
+        match self.syntax.as_ref().and_then(|s| Some((s, s.tree()?))) {
+            Some((syntax, tree)) => crate::sticky::scopes_at_with(tree, line, &|n| syntax.end_of(n)),
             None => Vec::new(),
         }
     }
@@ -716,10 +716,10 @@ impl Document {
             self.fold_line(line);
             return;
         }
-        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else {
+        let Some((syntax, tree)) = self.syntax.as_ref().and_then(|s| Some((s, s.tree()?))) else {
             return;
         };
-        if let Some(start) = crate::fold::enclosing_fold_start(tree, line) {
+        if let Some(start) = crate::fold::enclosing_fold_start_with(tree, line, &|n| syntax.end_of(n)) {
             self.fold_line(start);
         }
     }
@@ -943,10 +943,17 @@ impl Document {
         if self.simplified.is_some() {
             return Vec::new();
         }
-        let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) else {
+        let Some(syntax) = self.syntax.as_ref() else {
             return Vec::new();
         };
-        crate::fold::syntax_errors(tree, 200)
+        // Gros fichier : celles du parcours du fichier entier (la fenêtre a des blocs coupés à
+        // ses bords, qui ne sont pas des erreurs).
+        let errors = match (syntax.covered(), syntax.tree()) {
+            (Some(_), _) => syntax.whole().map(|w| w.errors.clone()).unwrap_or_default(),
+            (None, Some(tree)) => crate::fold::syntax_errors(tree, 200),
+            (None, None) => return Vec::new(),
+        };
+        errors
             .into_iter()
             .map(|(r, m)| {
                 let a = self.rope.byte_to_char(r.start.min(self.rope.len_bytes()));
@@ -984,21 +991,82 @@ impl Document {
     }
 
     pub fn highlight_lines(&self, lines: Range<usize>) -> Vec<Vec<(usize, usize, Highlight)>> {
+        let simple = |lines: Range<usize>| -> Vec<Vec<(usize, usize, Highlight)>> {
+            let end = lines.end.min(self.len_lines());
+            (lines.start..end.max(lines.start)).map(|l| crate::simple::highlight_line(self.language, &self.line_text(l))).collect()
+        };
         match &self.syntax {
-            Some(s) => s.highlight_lines(&self.rope, lines.clone()),
-            None => {
+            // Gros fichier : les lignes hors de la fenêtre (la vue vient d'y sauter, la nouvelle
+            // fenêtre s'analyse ailleurs) ont les couleurs du coloriage simple en attendant.
+            Some(s) if s.covered().is_some() => {
                 let end = lines.end.min(self.len_lines());
-                (lines.start..end.max(lines.start)).map(|l| crate::simple::highlight_line(self.language, &self.line_text(l))).collect()
+                let cover = self.covered_lines();
+                let (a, b) = (lines.start.clamp(cover.start, cover.end.max(cover.start)), end.clamp(cover.start, cover.end.max(cover.start)));
+                if a >= b {
+                    return simple(lines);
+                }
+                let mut out = simple(lines.start..a);
+                out.extend(s.highlight_lines(&self.rope, a..b));
+                out.extend(simple(b..end));
+                out
+            }
+            Some(s) => s.highlight_lines(&self.rope, lines.clone()),
+            None => simple(lines),
+        }
+    }
+
+    /// Gros fichier : les lignes entières que couvre l'arbre de la fenêtre (voir `window`).
+    fn covered_lines(&self) -> Range<usize> {
+        match self.syntax.as_ref().and_then(|s| s.covered()) {
+            Some(r) if !r.is_empty() => {
+                let first = self.rope.byte_to_line(r.start);
+                // Le corps finit au début d'une ligne (ou à la fin du texte), exclue.
+                let last = if r.end >= self.rope.len_bytes() { self.len_lines() } else { self.rope.byte_to_line(r.end) };
+                first..last
+            }
+            Some(_) => 0..0,
+            None => 0..self.len_lines(),
+        }
+    }
+
+    /// Gros fichier : le texte (octets) que couvre l'arbre de la fenêtre ; None : l'arbre
+    /// couvre tout le texte.
+    pub fn syntax_covered(&self) -> Option<Range<usize>> {
+        self.syntax.as_ref()?.covered()
+    }
+
+    /// Les lignes que montre l'éditeur : pour un gros fichier, la fenêtre de l'arbre les suit
+    /// (refaite sur un autre fil, voir `poll_syntax`). Sans effet sur un fichier ordinaire.
+    pub fn set_view_lines(&mut self, lines: Range<usize>) {
+        if self.syntax.as_ref().is_some_and(|s| s.covered().is_some()) {
+            let n = self.len_lines();
+            let a = self.rope.line_to_byte(lines.start.min(n));
+            let b = self.rope.line_to_byte(lines.end.min(n));
+            if let Some(s) = &mut self.syntax {
+                s.set_view(a..b.max(a));
             }
         }
+    }
+
+    /// Gros fichier (voir `window`) : la structure, les erreurs et les fins de blocs viennent
+    /// d'un parcours du fichier entier, fait morceau par morceau sur un autre fil.
+    pub fn windowed(&self) -> bool {
+        self.syntax.as_ref().is_some_and(|s| s.covered().is_some())
+    }
+
+    /// Gros fichier PHP : les classes et fonctions que déclare le fichier entier (la fenêtre
+    /// n'en voit qu'une partie), pour les inspections. None : à lire dans l'arbre.
+    pub fn php_decls(&self) -> Option<&crate::phpcheck::Decls> {
+        self.syntax.as_ref()?.whole()?.php.as_ref()
     }
 
     /// Coloration d'une partie d'une ligne (colonnes `cols`) : pour les lignes très longues,
     /// seule la partie visible. Tranches en colonnes de la ligne.
     pub fn highlight_cols(&self, line: usize, cols: Range<usize>) -> Vec<(usize, usize, Highlight)> {
         match &self.syntax {
-            Some(s) => s.highlight_cols(&self.rope, line, cols),
-            None => {
+            Some(s) if self.covered_lines().contains(&line) => s.highlight_cols(&self.rope, line, cols),
+            // Hors de la fenêtre d'un gros fichier : le coloriage simple, comme sans analyse.
+            _ => {
                 let text = self.line_slice(line, cols.clone());
                 crate::simple::highlight_line(self.language, &text).into_iter().map(|(a, b, h)| (a + cols.start, b + cols.start, h)).collect()
             }
@@ -1019,6 +1087,9 @@ impl Document {
 
     /// L'aperçu déjà calculé pour cette version, sans le recalculer.
     pub fn outline_cached(&self) -> Option<&[OutlineItem]> {
+        if self.windowed() {
+            return self.syntax.as_ref()?.whole().map(|w| w.outline.as_slice());
+        }
         self.outline.as_ref().filter(|(v, _)| *v == self.version).map(|(_, o)| o.as_slice())
     }
 
@@ -1029,6 +1100,9 @@ impl Document {
         // Mode simplifié : pas de structure (ni séparateurs, ni fil d'Ariane, ni compteurs).
         if self.simplified.is_some() {
             return &[];
+        }
+        if self.windowed() {
+            return self.whole_outline();
         }
         let stale = self.outline.as_ref().is_none_or(|(v, _)| *v != self.version);
         if stale {
@@ -1049,8 +1123,15 @@ impl Document {
     /// dépend se recalcule) ; un document enregistré le reste.
     pub fn poll_syntax(&mut self) -> bool {
         let Some(s) = &mut self.syntax else { return false };
+        let whole = |s: &Syntax| s.whole().map(|w| w as *const _ as usize);
+        let before = whole(s);
         if !s.poll(&self.rope) {
             return false;
+        }
+        // Gros fichier : le parcours du fichier entier a apporté une nouvelle structure (la
+        // fenêtre qui suit la vue, elle, n'y change rien : séparateurs et compteurs restent).
+        if whole(s) != before {
+            self.outline_stamp += 1;
         }
         let clean = !self.is_dirty();
         self.version += 1;
@@ -1068,7 +1149,8 @@ impl Document {
     /// La structure coûte trop pour la frappe : un gros fichier, ou des milliers de
     /// déclarations (16 000 petites fonctions tiennent en 120 Ko).
     pub fn outline_heavy(&self) -> bool {
-        self.rope.len_bytes() > ASYNC_OUTLINE_BYTES
+        self.windowed()
+            || self.rope.len_bytes() > ASYNC_OUTLINE_BYTES
             || self.outline.as_ref().is_some_and(|o| o.1.len() > ASYNC_OUTLINE_ITEMS)
             || self.tree().is_some_and(|t| t.root_node().child_count() as usize > ASYNC_OUTLINE_ITEMS)
     }
@@ -1077,6 +1159,11 @@ impl Document {
     pub fn outline_sync(&mut self) -> &[OutlineItem] {
         if self.simplified.is_some() {
             return &[];
+        }
+        // Gros fichier : le dernier parcours, même s'il date de quelques modifications (en
+        // refaire un ici figerait l'interface des secondes).
+        if self.windowed() {
+            return self.whole_outline();
         }
         if self.outline.as_ref().is_none_or(|(v, _)| *v != self.version) {
             self.outline_job = None;
@@ -1089,7 +1176,12 @@ impl Document {
 
     /// Une structure se calcule sur un autre fil (gros fichier) : à redemander bientôt.
     pub fn outline_pending(&self) -> bool {
-        self.outline_job.is_some()
+        self.outline_job.is_some() || self.syntax.as_ref().is_some_and(|s| s.scanning())
+    }
+
+    /// Gros fichier : la structure du dernier parcours du fichier entier (vide avant le premier).
+    fn whole_outline(&self) -> &[OutlineItem] {
+        self.syntax.as_ref().and_then(|s| s.whole()).map_or(&[], |w| w.outline.as_slice())
     }
 
     /// Change à chaque nouvelle structure (calculée ici ou arrivée d'un autre fil).

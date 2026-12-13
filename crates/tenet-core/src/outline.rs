@@ -144,6 +144,15 @@ pub fn outline_reusing(syntax: &Syntax, rope: &Rope, reuse: &mut Option<Reuse>) 
 
 /// Comme `outline_reusing`, à partir des morceaux de l'analyse (utilisable sur un autre fil).
 pub(crate) fn outline_parts(config: &crate::syntax::LangConfig, language: Language, tree: &Tree, rope: &Rope, reuse: &mut Option<Reuse>) -> Vec<OutlineItem> {
+    outline_keyed(config, language, tree, rope, reuse).into_iter().map(|(item, _)| item).collect()
+}
+
+/// L'identité d'une déclaration dans un arbre : l'octet de son début et la sorte de son nœud.
+/// Sert à corriger la fin d'un élément vu dans un morceau d'un gros fichier (voir `window`).
+pub(crate) type DeclKey = (usize, u16);
+
+/// Comme `outline_parts`, chaque élément avec la clé de son nœud de déclaration.
+pub(crate) fn outline_keyed(config: &crate::syntax::LangConfig, language: Language, tree: &Tree, rope: &Rope, reuse: &mut Option<Reuse>) -> Vec<(OutlineItem, DeclKey)> {
     if language == Language::Css {
         *reuse = None;
         let mut items = Vec::new();
@@ -163,15 +172,19 @@ pub(crate) fn outline_parts(config: &crate::syntax::LangConfig, language: Langua
         }
         None => outline_query(query, tree, rope),
     };
-    items.sort_by_key(|i| i.line);
-    items.dedup_by(|a, b| a.line == b.line && a.name == b.name);
+    items.sort_by_key(|i| i.0.line);
+    items.dedup_by(|a, b| a.0.line == b.0.line && a.0.name == b.0.name);
     items
+}
+
+fn key_of(node: Node) -> DeclKey {
+    (node.start_byte(), node.kind_id())
 }
 
 /// La structure par un parcours de l'arbre (équivalent de la requête pour `patterns`).
 /// `skip` : sous-arbres connus pour ne rien contenir (voir `Reuse`) ; `empty` reçoit ceux de
 /// ce parcours.
-fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, skip: Option<&std::collections::HashSet<usize>>, empty: &mut std::collections::HashSet<usize>) -> Vec<OutlineItem> {
+fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, skip: Option<&std::collections::HashSet<usize>>, empty: &mut std::collections::HashSet<usize>) -> Vec<(OutlineItem, DeclKey)> {
     let mut items = Vec::new();
     let mut cursor = tree.walk();
     let mut ancestors: Vec<Node> = Vec::new();
@@ -195,7 +208,7 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, s
         if let Some(&(_, name_kind, kind)) = pattern.map(|i| &patterns[i])
             && let Some(name) = node.child_by_field_name("name").filter(|n| n.is_named() && n.kind() == name_kind)
         {
-            items.push(item(node, name, kind, &ancestors, rope));
+            items.push((item(node, name, kind, &ancestors, rope), key_of(node)));
         }
         if skip.is_some_and(|s| s.contains(&node.id())) {
             empty.insert(node.id());
@@ -222,7 +235,7 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, s
 }
 
 /// La structure par la requête du langage.
-fn outline_query(query: &tree_sitter::Query, tree: &Tree, rope: &Rope) -> Vec<OutlineItem> {
+fn outline_query(query: &tree_sitter::Query, tree: &Tree, rope: &Rope) -> Vec<(OutlineItem, DeclKey)> {
     let names = query.capture_names();
     let mut items = Vec::new();
     let mut cursor = QueryCursor::new();
@@ -248,7 +261,7 @@ fn outline_query(query: &tree_sitter::Query, tree: &Tree, rope: &Rope) -> Vec<Ou
             up = p.parent();
         }
         ancestors.reverse();
-        items.push(item(def, name, kind, &ancestors, rope));
+        items.push((item(def, name, kind, &ancestors, rope), key_of(def)));
     }
     items
 }
@@ -262,10 +275,10 @@ mod tests {
         let rope = Rope::from_str(src);
         let syntax = Syntax::new(lang, &rope).unwrap();
         let (query, tree) = (syntax.config.outline.as_ref().unwrap(), syntax.tree().unwrap());
-        let key = |mut v: Vec<OutlineItem>| {
-            v.sort_by_key(|i| i.line);
-            v.dedup_by(|a, b| a.line == b.line && a.name == b.name);
-            v.into_iter().map(|i| (i.kind, i.name, i.line, i.top_line, i.end_line, i.depth)).collect::<Vec<_>>()
+        let key = |mut v: Vec<(OutlineItem, DeclKey)>| {
+            v.sort_by_key(|i| i.0.line);
+            v.dedup_by(|a, b| a.0.line == b.0.line && a.0.name == b.0.name);
+            v.into_iter().map(|(i, k)| (i.kind, i.name, i.line, i.top_line, i.end_line, i.depth, k)).collect::<Vec<_>>()
         };
         let fast = key(outline_walk(tree, simple_patterns(lang).unwrap(), &rope, None, &mut Default::default()));
         let slow = key(outline_query(query, tree, &rope));
@@ -303,7 +316,7 @@ mod tests {
 /// Sans récursion (des blocs imbriqués sur des milliers de niveaux feraient déborder la pile) :
 /// une pile de nœuds à lire, chacun avec sa profondeur, dans l'ordre de la version récursive
 /// (une règle, puis ses règles imbriquées, puis la suivante).
-fn css_walk(node: Node, depth: usize, rope: &Rope, out: &mut Vec<OutlineItem>) {
+fn css_walk(node: Node, depth: usize, rope: &Rope, out: &mut Vec<(OutlineItem, DeclKey)>) {
     let text = |n: Node| {
         let r = n.byte_range();
         let raw = rope.byte_slice(r.start..r.end.min(rope.len_bytes())).to_string();
@@ -338,7 +351,7 @@ fn css_walk(node: Node, depth: usize, rope: &Rope, out: &mut Vec<OutlineItem>) {
         if name.is_empty() {
             continue;
         }
-        out.push(OutlineItem { kind: item_kind, name, line: child.start_position().row, top_line: child.start_position().row, end_line: child.end_position().row, depth: depth.min(8) });
+        out.push((OutlineItem { kind: item_kind, name, line: child.start_position().row, top_line: child.start_position().row, end_line: child.end_position().row, depth: depth.min(8) }, key_of(child)));
         // Règles imbriquées (@media, CSS imbriqué) : un cran plus bas.
         let mut c2 = child.walk();
         let blocks: Vec<Node> = child.named_children(&mut c2).filter(|c| c.kind() == "block").collect();

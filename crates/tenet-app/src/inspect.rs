@@ -407,13 +407,23 @@ impl Inspector {
                 ctx.request_repaint_after(Duration::from_millis(160));
                 return out;
             }
-            self.pending = None;
             let Some(tree) = doc.tree() else { return out };
+            // Gros fichier : l'arbre ne couvre qu'une fenêtre autour de la vue (ses inspections
+            // aussi), et ce que déclare le fichier vient de son parcours entier, sans quoi une
+            // classe déclarée hors de la fenêtre paraîtrait inconnue. Parcours en cours : attendu.
+            let whole = match (doc.windowed(), doc.php_decls()) {
+                (true, None) => {
+                    ctx.request_repaint_after(Duration::from_millis(160));
+                    return out;
+                }
+                (_, decls) => decls.cloned(),
+            };
+            self.pending = None;
             self.file_running = true;
             let text = doc.rope.to_string();
             let (tx, ctx, path, rel) = (self.tx.clone(), ctx.clone(), path.to_path_buf(), path.strip_prefix(root).unwrap_or(path).to_path_buf());
             std::thread::spawn(move || {
-                let live = phpcheck::declarations(tree.root_node(), text.as_bytes());
+                let live = whole.unwrap_or_else(|| phpcheck::declarations(tree.root_node(), text.as_bytes()));
                 let view = View { index: index.as_deref(), skip: Some(&rel), live: Some(&live) };
                 let found = phpcheck::check(tree.root_node(), text.as_bytes(), &view);
                 let _ = tx.send(Msg::File(path, version, diagnostics(&found, &text)));

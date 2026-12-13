@@ -86,9 +86,8 @@ fn header_row(node: Node) -> usize {
     row.max(node.start_position().row)
 }
 
-/// Dernière ligne d'un nœud ; s'il finit en colonne 0 (fin de ligne incluse), la précédente.
-fn last_row(node: Node) -> usize {
-    let end = node.end_position();
+/// Dernière ligne d'un nœud qui finit en `end` ; en colonne 0 (fin de ligne incluse), la précédente.
+fn last_row(end: Point) -> usize {
     if end.column == 0 && end.row > 0 { end.row - 1 } else { end.row }
 }
 
@@ -96,6 +95,11 @@ fn last_row(node: Node) -> usize {
 /// au plus intérieur. Deux blocs qui commencent sur la même ligne (`} else if (…) {`) n'en font
 /// qu'un : l'extérieur, qui dure le plus. Coût : la profondeur de l'arbre à cette ligne.
 pub fn scopes_at(tree: &Tree, line: usize) -> Vec<Scope> {
+    scopes_at_with(tree, line, &|n| n.end_position())
+}
+
+/// Comme `scopes_at`, la fin des nœuds donnée par `end_of` (voir `fold::EndOf`).
+pub fn scopes_at_with(tree: &Tree, line: usize, end_of: crate::fold::EndOf) -> Vec<Scope> {
     let root = tree.root_node();
     // Le nœud le plus profond au début de la ligne (après son retrait : une colonne assez loin
     // pour tomber dans le code, sans dépasser la fin de la ligne).
@@ -105,7 +109,7 @@ pub fn scopes_at(tree: &Tree, line: usize) -> Vec<Scope> {
     let mut out: Vec<Scope> = Vec::new();
     loop {
         if is_scope_kind(node.kind()) {
-            let (header, end) = (header_row(node), last_row(node));
+            let (header, end) = (header_row(node), last_row(end_of(node)));
             if header < line && end >= line && end > header {
                 match out.last_mut() {
                     // Les nœuds viennent de l'intérieur vers l'extérieur : même en-tête, on
