@@ -1,7 +1,15 @@
 //! Repliage : les régions repliables viennent de l'arbre syntaxique (blocs entre accolades,
 //! tableaux, listes d'arguments, commentaires sur plusieurs lignes, blocs Python, éléments HTML).
 
-use tree_sitter::{Node, Tree};
+use tree_sitter::{Node, Point, Tree};
+
+/// La fin d'un nœud, telle que l'arbre la donne, ou corrigée : dans un gros fichier, l'arbre ne
+/// couvre qu'une fenêtre et un bloc qui la dépasse y finit à son bord (voir `window::Whole::end_of`).
+pub type EndOf<'a> = &'a dyn Fn(Node) -> Point;
+
+fn tree_end(node: Node) -> Point {
+    node.end_position()
+}
 
 /// Catégories de régions, par ordre de préférence quand plusieurs commencent sur la même ligne.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -14,28 +22,33 @@ enum Rank {
 /// Dernière ligne de la région repliable qui commence sur `line` (la ligne reste visible, les
 /// suivantes jusqu'à celle-ci comprise sont cachées).
 pub fn fold_end(tree: &Tree, line: usize) -> Option<usize> {
+    fold_end_with(tree, line, &tree_end)
+}
+
+/// Comme `fold_end`, la fin des nœuds donnée par `end_of`.
+pub fn fold_end_with(tree: &Tree, line: usize, end_of: EndOf) -> Option<usize> {
     let mut best: Option<(Rank, usize)> = None;
-    visit(tree.root_node(), line, &mut best);
+    visit(tree.root_node(), line, &mut best, end_of);
     best.map(|(_, end)| end).filter(|&end| end > line)
 }
 
-fn consider(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
+fn consider(node: Node, line: usize, best: &mut Option<(Rank, usize)>, end_of: EndOf) {
     let first = node.kind().chars().next().unwrap_or(' ');
     // Un bloc Python commence à la ligne suivante : on le rattache à la ligne d'en-tête.
     let mut cursor = node.walk();
     let block = node.children(&mut cursor).find(|c| c.kind() == "block" && c.start_position().row > line);
     let (rank, end) = if let Some(b) = block {
-        (Rank::PythonBlock, b.end_position().row)
+        (Rank::PythonBlock, end_of(b).row)
     } else if matches!(first, '{' | '[' | '(') || node.child(0).is_some_and(|c| matches!(c.kind(), "{" | "[" | "(")) {
         if node.start_position().row != line {
             return;
         }
-        (Rank::Bracket, closing_row(node))
+        (Rank::Bracket, closing_row(end_of(node)))
     } else {
         if node.start_position().row != line {
             return;
         }
-        (Rank::Other, closing_row(node))
+        (Rank::Other, closing_row(end_of(node)))
     };
     if end <= line {
         return;
@@ -45,16 +58,15 @@ fn consider(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
     }
 }
 
-/// Dernière ligne d'un nœud ; s'il finit en colonne 0 (fin de ligne incluse), la précédente.
-fn closing_row(node: Node) -> usize {
-    let end = node.end_position();
+/// Dernière ligne d'un nœud qui finit en `end` ; en colonne 0 (fin de ligne incluse), la précédente.
+fn closing_row(end: Point) -> usize {
     if end.column == 0 && end.row > 0 { end.row - 1 } else { end.row }
 }
 
 /// Les nœuds qui touchent `line`, en profondeur d'abord et dans l'ordre du texte. Sans
 /// récursion : un fichier imbriqué sur des milliers de niveaux (JSON généré) ferait déborder la
 /// pile.
-fn visit(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
+fn visit(node: Node, line: usize, best: &mut Option<(Rank, usize)>, end_of: EndOf) {
     let mut stack = vec![node];
     let mut cursor = node.walk();
     let mut children = Vec::new();
@@ -87,7 +99,7 @@ fn visit(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
         if n != node {
             let (s, e) = (n.start_position().row, n.end_position().row);
             if s == line && e > line {
-                consider(n, line, best);
+                consider(n, line, best, end_of);
             }
         }
     }
@@ -95,6 +107,11 @@ fn visit(node: Node, line: usize, best: &mut Option<(Rank, usize)>) {
 
 /// Ligne d'ouverture de la plus petite région repliable qui contient `line` (Ctrl-moins).
 pub fn enclosing_fold_start(tree: &Tree, line: usize) -> Option<usize> {
+    enclosing_fold_start_with(tree, line, &tree_end)
+}
+
+/// Comme `enclosing_fold_start`, la fin des nœuds donnée par `end_of`.
+pub fn enclosing_fold_start_with(tree: &Tree, line: usize, end_of: EndOf) -> Option<usize> {
     let point = tree_sitter::Point::new(line, 0);
     let mut node = tree.root_node().descendant_for_point_range(point, tree_sitter::Point::new(line, usize::MAX))?;
     loop {
@@ -102,9 +119,9 @@ pub fn enclosing_fold_start(tree: &Tree, line: usize) -> Option<usize> {
         if node.parent().is_none() {
             return None;
         }
-        if start < line || node.end_position().row > line {
+        if start < line || end_of(node).row > line {
             // La région de la ligne d'ouverture de ce nœud doit couvrir `line`.
-            if let Some(end) = fold_end(tree, start)
+            if let Some(end) = fold_end_with(tree, start, end_of)
                 && end >= line
                 && start <= line
                 && (start < line || end > line)

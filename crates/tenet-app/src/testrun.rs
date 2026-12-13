@@ -1057,6 +1057,9 @@ pub enum Action {
     Close,
 }
 
+/// Au-delà, les marques de tests se lisent sur un autre fil.
+const ASYNC_SCAN_BYTES: usize = 512 * 1024;
+
 #[derive(Default)]
 pub struct Tests {
     pub run: Option<Arc<Mutex<Run>>>,
@@ -1068,6 +1071,8 @@ pub struct Tests {
     collapsed: BTreeSet<String>,
     /// Marques par fichier : (version du texte, quand, marques).
     cache: HashMap<PathBuf, (u64, Instant, Vec<Mark>)>,
+    /// Gros texte : la lecture en cours sur un autre fil (fichier, version, résultat).
+    scanning: Option<(PathBuf, u64, Arc<Mutex<Option<Vec<Mark>>>>)>,
     /// Menu du ▶ de la gouttière : fichier, marque, position, image d'ouverture.
     menu: Option<(PathBuf, Mark, Pos2, u64)>,
     /// La dernière exécution n'était pas finie à l'image précédente.
@@ -1158,9 +1163,15 @@ impl Tests {
     }
 
     /// Les marques du fichier, recalculées au plus toutes les 300 ms pendant la frappe.
-    pub fn marks(&mut self, ctx: &egui::Context, path: &Path, version: u64, text: impl FnOnce() -> String) -> Vec<Mark> {
+    pub fn marks(&mut self, ctx: &egui::Context, path: &Path, version: u64, rope: &tenet_core::Rope) -> Vec<Mark> {
         if !candidate(path) {
             return Vec::new();
+        }
+        // Lecture d'un gros texte finie : reprise.
+        let done = self.scanning.as_ref().and_then(|(p, v, slot)| Some((p.clone(), *v, slot.lock().unwrap().take()?)));
+        if let Some((p, v, marks)) = done {
+            self.cache.insert(p, (v, Instant::now(), marks));
+            self.scanning = None;
         }
         let stale = match self.cache.get(path) {
             Some((v, _, _)) if *v == version => false,
@@ -1170,8 +1181,23 @@ impl Tests {
             }
             _ => true,
         };
-        if stale {
-            let marks = scan(path, &text());
+        if stale && rope.len_bytes() > ASYNC_SCAN_BYTES {
+            // Copier et lire 10 Mo coûtait 30 à 40 ms, à chaque frappe (au plus toutes les
+            // 300 ms) : sur un autre fil, les marques précédentes restant affichées.
+            if self.scanning.is_none() {
+                let slot: Arc<Mutex<Option<Vec<Mark>>>> = Default::default();
+                let (out, rope, owned, ctx) = (slot.clone(), rope.clone(), path.to_path_buf(), ctx.clone());
+                std::thread::Builder::new()
+                    .name("tests-marques".into())
+                    .spawn(move || {
+                        *out.lock().unwrap() = Some(scan(&owned, &rope.to_string()));
+                        ctx.request_repaint();
+                    })
+                    .ok();
+                self.scanning = Some((path.to_path_buf(), version, slot));
+            }
+        } else if stale {
+            let marks = scan(path, &rope.to_string());
             if self.cache.len() > 64 {
                 self.cache.clear();
             }

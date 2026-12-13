@@ -524,7 +524,8 @@ pub struct EditorView {
     /// Coloration des parties affichées des lignes très longues : (ligne, colonnes).
     long_highlights: (u64, HashMap<(usize, usize, usize), Vec<(usize, usize, Highlight)>>),
     /// (version, structure : voir Document::outline_stamp), lignes.
-    separators: ((u64, u64), HashSet<usize>),
+    /// (version, structure), lignes examinées, lignes qui ont un séparateur.
+    separators: ((u64, u64), Range<usize>, HashSet<usize>),
     fold_marks: (u64, HashMap<usize, bool>),
     /// Lignes visibles où commence un `return` : (version, première, dernière ligne, lignes).
     return_marks: (u64, usize, usize, HashSet<usize>),
@@ -658,6 +659,8 @@ pub struct EditorView {
     pub embedded: bool,
     /// Lignes dessinées à la dernière image (tests).
     pub(crate) drawn_lines: usize,
+    /// Cette vue a déjà dit au document les lignes qu'elle montre (voir `show`).
+    told_view: bool,
     /// Extrait : numéro (à partir de 0) de sa première ligne dans le fichier, pour la gouttière.
     pub line_offset: usize,
     /// Largeur de la gouttière calculée pour au moins ce nombre de lignes : les extraits d'un
@@ -736,7 +739,7 @@ impl Default for EditorView {
             max_width: 0.0,
             highlights: (u64::MAX, HashMap::new()),
             long_highlights: (u64::MAX, HashMap::new()),
-            separators: ((u64::MAX, 0), HashSet::new()),
+            separators: ((u64::MAX, 0), 0..0, HashSet::new()),
             fold_marks: (u64::MAX, HashMap::new()),
             return_marks: (u64::MAX, 0, 0, HashSet::new()),
             block: (u64::MAX, 0, None),
@@ -767,6 +770,7 @@ impl Default for EditorView {
             zoom_acc: 0.0,
             embedded: false,
             drawn_lines: 0,
+            told_view: false,
             line_offset: 0,
             gutter_lines: 0,
             external_highlights: false,
@@ -2321,6 +2325,17 @@ impl EditorView {
             }
         }
         self.drawn_lines = lines.len();
+        // Gros fichier : l'arbre suit la vue qui a le clavier (deux vues du même fichier se la
+        // disputeraient, chaque image) ; une autre vue ne la donne qu'à sa première image (fichier
+        // ouvert sur une ligne sans encore avoir le clavier). Ses lignes hors de l'arbre ont des
+        // couleurs simplifiées.
+        if let (Some(&a), Some(&b)) = (lines.first(), lines.last())
+            && doc.windowed()
+            && (self.had_focus || !self.told_view)
+        {
+            doc.set_view_lines(a..b + 1);
+            self.told_view = true;
+        }
         self.ensure_highlights(doc, &lines);
         // Coupures des lignes visibles, et fenêtre des lignes très longues (voir line_window) :
         // colonnes visibles, ou rangées visibles d'une ligne coupée.
@@ -2357,9 +2372,17 @@ impl EditorView {
             doc.outline();
             crate::prof::mark(&mut sp, "structure");
         }
-        if opts.separators && self.separators.0 != (doc.version(), doc.outline_stamp()) {
-            let lines = doc.separator_lines().into_iter().collect();
-            self.separators = ((doc.version(), doc.outline_stamp()), lines);
+        // Gros fichier : la structure vient du parcours du fichier entier, que la fenêtre de
+        // l'arbre qui suit la vue (une version de plus) ne change pas ; et seules les lignes
+        // autour de la vue sont examinées (ses 40 000 éléments coûtaient 30 ms).
+        let windowed = doc.windowed();
+        let key = (doc.outline_key(), doc.outline_stamp());
+        let shown = lines.first().copied().unwrap_or(0)..lines.last().map_or(0, |l| l + 1);
+        let seen = &self.separators.1;
+        if opts.separators && (self.separators.0 != key || shown.start < seen.start || shown.end > seen.end) {
+            let range = if windowed { shown.start.saturating_sub(500)..shown.end + 500 } else { 0..usize::MAX };
+            let found = doc.separator_lines_in(range.clone()).into_iter().collect();
+            self.separators = (key, range, found);
         }
         crate::prof::mark(&mut sp, "séparateurs");
         if self.fold_marks.0 != doc.version() {
@@ -2837,7 +2860,7 @@ impl EditorView {
                 }
             }
             // Séparateur de méthodes
-            if opts.separators && self.separators.1.contains(&line) && member.is_none_or(|(a, _)| a != line) {
+            if opts.separators && self.separators.2.contains(&line) && member.is_none_or(|(a, _)| a != line) {
                 text_painter.hline(text_rect.left()..=text_rect.right(), y.round() + 0.5, Stroke::new(1.0, theme::SEPARATOR));
             }
             // Couple de délimiteurs
