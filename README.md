@@ -53,15 +53,19 @@ extension PHP, IntelliJ avec une configuration habituelle.</sub>
 
 ## Mémoire
 
-Mémoire réellement occupée (PSS, tous les processus de l'éditeur additionnés) 60 s après
-l'ouverture du même dépôt Laravel :
+Mémoire réellement occupée (PSS, tous les processus de l'éditeur et de ses serveurs de langage
+additionnés) sur le dépôt Laravel, le même fichier PHP ouvert (`Collection.php`), 3 minutes après
+le lancement :
 
-| Éditeur | Mémoire | Ce qu'il a fait du projet |
-|---|---|---|
-| **Tenet** 0.1.7 | **150 Mo** · 264 Mo au premier lancement | tout le projet indexé (35 000 symboles), PHP analysé ; index repris du cache aux lancements suivants |
-| Zed 1.32 (extension PHP) | 236 Mo | rien d'analysé : aucun fichier ouvert, serveur de langage arrêté (projet non approuvé) |
-| VS Code 1.150 | 825 Mo | aucune extension PHP (profil vierge) |
-| IntelliJ IDEA 2026.3 | 3 853 Mo | projet indexé |
+| Éditeur | Mémoire | Pic | Ce qu'il a fait du projet |
+|---|---|---|---|
+| **Tenet** 0.1.7 | **236 Mo** | **274 Mo** | tout le projet indexé (35 000 symboles), PHP analysé |
+| Zed 1.32 (extension PHP) | 597 Mo | 1 395 Mo | projet approuvé, phpactor (son serveur de langage PHP) a indexé le projet |
+| VS Code 1.150 | 825 Mo | 1 209 Mo | aucune extension PHP (profil vierge), aucun fichier ouvert, après 60 s |
+| IntelliJ IDEA 2026.3 | 3 853 Mo | 3 853 Mo | projet indexé, aucun fichier ouvert, après 60 s |
+
+<sub>Lancement habituel : l'index de Tenet est repris de son cache, comme à chaque ouverture après la
+première.</sub>
 
 ## Très gros fichiers
 
