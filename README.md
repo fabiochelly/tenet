@@ -75,13 +75,15 @@ par octet de PHP) : un éditeur qui le garde le dit, un éditeur qui le coupe au
 
 | Fichier | Tenet | Zed (extension PHP) | VS Code | IntelliJ IDEA |
 |---|---|---|---|---|
-| PHP, 10 Mo | 625 Mo · **arbre complet** : coloration, structure, repliage, erreurs | 837 Mo · **arbre complet** : coloration, structure | 795 Mo · **support coupé** : ni coloration ni repliage | 3 265 Mo · **arbre complet** : coloration, repliage |
+| PHP, 10 Mo | **232 Mo** · **arbre de la partie affichée** : coloration, structure, repliage, erreurs de syntaxe ; inspections dans la partie affichée | 837 Mo · **arbre complet** : coloration, structure | 795 Mo · **support coupé** : ni coloration ni repliage | 3 265 Mo · **arbre complet** : coloration, repliage |
 | PHP, 100 Mo | **155 Mo** · **analyse coupée** : coloration des lignes affichées, modifiable | 5 750 Mo · **arbre complet** : coloration | 841 Mo · **support coupé** | 2 333 Mo · **support coupé**, **lecture seule** |
 | PHP, 1 Go | **1 354 Mo** · **analyse coupée** : coloration des lignes affichées, modifiable | plus de 9 Go¹ · arbre complet, analyse non finie | 1 896 Mo · **support coupé** | 2 363 Mo · **support coupé**, **lecture seule** |
 | CSV, 1 Go | **1 142 Mo** · **tableur** : 14,6 millions de lignes, 8 colonnes typées | 2 565 Mo · texte | 1 809 Mo · texte | 2 461 Mo · texte, **lecture seule** |
 | CSV, 5 Go | 4 150 Mo² · **tableur** : 71,7 millions de lignes | — | — | — |
 
-<sub>Tenet 0.1.7 pour le PHP de 10 Mo, 0.1.3 pour les autres lignes. Zed avec l'extension PHP
+<sub>Jusqu'à 5 Mo, Tenet garde l'arbre complet du fichier (toutes les fonctions) ; au-delà, seulement
+celui de la partie affichée, le plan, les replis et les erreurs de syntaxe venant d'un parcours du
+fichier par morceaux. Tenet (version en cours, après 0.1.7) pour le PHP de 10 Mo, 0.1.3 pour les autres lignes. Zed avec l'extension PHP
 (arbre tree-sitter, comme Tenet), en mode restreint : sans serveur de langage. ¹ Limite de mémoire
 de la mesure atteinte. ² Surtout le fichier projeté en mémoire (mmap), que le système reprend à
 volonté. Au-delà de 32 Mo, Tenet passe en mode « texte brut » : coloration des seules lignes
