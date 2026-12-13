@@ -89,6 +89,54 @@ pub fn schema_table(query: &str, schema: &str, table: &str) -> Option<SchemaTabl
     best
 }
 
+/// The filter of the schema tree: `chelly` keeps the schemas containing « chelly » (tables
+/// untouched, none loaded); `che.ip` the schemas containing « che » and, in them, the tables
+/// containing « ip »; `.ip` the tables containing « ip » in every schema. Case is ignored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeFilter {
+    pub schema: String,
+    /// The part after the dot, if not empty.
+    pub table: Option<String>,
+}
+
+impl TreeFilter {
+    pub fn parse(text: &str) -> Self {
+        let text = text.trim().to_lowercase();
+        match text.split_once('.') {
+            Some((s, t)) => TreeFilter { schema: s.trim().to_string(), table: Some(t.trim().to_string()).filter(|t| !t.is_empty()) },
+            None => TreeFilter { schema: text, table: None },
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.schema.is_empty() && self.table.is_none()
+    }
+
+    /// The letters of a schema name that match (empty: every schema matches), or None.
+    pub fn schema_marks(&self, name: &str) -> Option<Vec<usize>> {
+        contains_at(&self.schema, name)
+    }
+
+    /// The letters of a table name that match, or None; every table when there is no table part.
+    pub fn table_marks(&self, name: &str) -> Option<Vec<usize>> {
+        self.table.as_deref().map_or(Some(Vec::new()), |t| contains_at(t, name))
+    }
+}
+
+/// Where `needle` (lowercase) first occurs in `hay`, case ignored: the char positions it covers.
+pub fn contains_at(needle: &str, hay: &str) -> Option<Vec<usize>> {
+    if needle.is_empty() {
+        return Some(Vec::new());
+    }
+    let h: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
+    let n: Vec<char> = needle.chars().collect();
+    if h.len() != hay.chars().count() {
+        // A letter that lowercases to several: positions approximate, the test still holds.
+        return hay.to_lowercase().contains(needle).then(Vec::new);
+    }
+    (0..=h.len().checked_sub(n.len())?).find(|&i| h[i..i + n.len()] == n[..]).map(|i| (i..i + n.len()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +151,24 @@ mod tests {
         let (a, _) = fuzzy("cl", "vc_clients").unwrap();
         let (b, _) = fuzzy("cl", "vc_cache_list").unwrap();
         assert!(a > b);
+    }
+
+    #[test]
+    fn tree_filter_schema_dot_table() {
+        let f = TreeFilter::parse("Chelly");
+        assert_eq!(f, TreeFilter { schema: "chelly".into(), table: None });
+        assert_eq!(f.schema_marks("cc_CHELLY"), Some(vec![3, 4, 5, 6, 7, 8]));
+        assert!(f.schema_marks("cc_dev").is_none());
+        assert_eq!(f.table_marks("anything"), Some(vec![]));
+        let f = TreeFilter::parse("che.ip");
+        assert!(f.schema_marks("chelly").is_some() && f.schema_marks("dev").is_none());
+        assert_eq!(f.table_marks("vc_ips"), Some(vec![3, 4]));
+        assert!(f.table_marks("vc_clients").is_none());
+        let f = TreeFilter::parse(".ip");
+        assert_eq!(f.schema_marks("anything"), Some(vec![]));
+        assert!(f.table_marks("ip_bans").is_some());
+        assert_eq!(TreeFilter::parse("che."), TreeFilter { schema: "che".into(), table: None });
+        assert!(TreeFilter::parse("  ").is_empty());
     }
 
     #[test]

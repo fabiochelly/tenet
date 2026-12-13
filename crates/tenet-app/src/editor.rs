@@ -3455,9 +3455,58 @@ impl EditorView {
             self.caret_screen = pos2(x, y + m.line_h);
         }
         // Où tomberait le texte qu'on fait glisser.
-        if let Some(drop) = self.text_drag.as_ref().and_then(|d| d.drop) {
+        if let Some((drop, range)) = self.text_drag.as_ref().and_then(|d| Some((d.drop?, d.range.clone()))) {
             let (x, y) = char_pos(drop);
-            ui.painter().with_clip_rect(text_rect).rect_filled(Rect::from_min_size(pos2(x - 1.0, y), vec2(2.0, m.line_h)), 0.0, theme::ACCENT);
+            let painter = ui.painter().with_clip_rect(text_rect);
+            painter.rect_filled(Rect::from_min_size(pos2(x - 1.0, y), vec2(2.0, m.line_h)), 0.0, theme::ACCENT);
+            // Ce qui sera déposé, sous le pointeur (pas dans le texte, où il couperait une ligne) :
+            // la première ligne, dans ses couleurs, translucide ; « … » s'il y en a d'autres.
+            let copy = ui.input(|i| i.modifiers.command || i.modifiers.alt);
+            if drop_edits(doc, range.clone(), drop, copy).is_some()
+                && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+            {
+                let line = doc.line_of(range.start);
+                let start_col = range.start - doc.line_start(line);
+                let line_len = doc.line_len(line);
+                let end_col = (range.end - doc.line_start(line)).min(line_len);
+                let full = doc.line_text(line);
+                // Sans l'indentation de tête ; au plus 120 caractères.
+                let chars: Vec<char> = full.chars().collect();
+                let mut c0 = start_col.min(chars.len());
+                while c0 < end_col && chars[c0].is_whitespace() {
+                    c0 += 1;
+                }
+                let c1 = end_col.min(c0 + 120).max(c0);
+                let more = range.end > doc.line_start(line) + line_len || end_col > c1;
+                let piece: String = chars[c0..c1].iter().collect();
+                let spans: Vec<(usize, usize, Highlight)> = doc
+                    .highlight_lines(line..line + 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(a, b, _)| *b > c0 && *a < c1)
+                    .map(|(a, b, h)| (a.max(c0) - c0, b.min(c1) - c0, h))
+                    .collect();
+                let laid = layout_line(ui, m, &piece, &spans);
+                let layer = egui::LayerId::new(egui::Order::Tooltip, ui.id().with("text-drag-ghost"));
+                let gp = ui.ctx().layer_painter(layer);
+                let gw = laid.galley.size().x;
+                let dots_w = if more { m.char_w * 3.0 + 10.0 } else { 0.0 };
+                let at = p + vec2(16.0, 14.0);
+                let card = Rect::from_min_size(at, vec2(gw + dots_w + 16.0, m.line_h + 8.0));
+                gp.rect_filled(card, 6.0, theme::SOLID.gamma_multiply(0.85));
+                gp.rect_stroke(card, 6.0, egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+                let mut faded = gp.clone();
+                faded.multiply_opacity(0.6);
+                let ty = card.center().y - laid.galley.size().y / 2.0;
+                faded.galley(pos2(card.left() + 8.0, ty), laid.galley.clone(), theme::TEXT);
+                if more {
+                    let pill = Rect::from_min_size(pos2(card.left() + 8.0 + gw + 6.0, card.center().y - 7.0), vec2(m.char_w * 3.0 + 4.0, 14.0));
+                    gp.rect_filled(pill, 4.0, theme::RAISE_2);
+                    gp.text(pill.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(11.0), theme::MUTED);
+                }
+            }
         }
         let mut param_rect = Rect::NOTHING;
         if self.completion.is_none()

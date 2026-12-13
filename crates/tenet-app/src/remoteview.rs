@@ -362,6 +362,10 @@ impl Remote {
 
     pub fn panel(&mut self, ctx: &egui::Context, ui: &mut Ui, deploys: &Config, root: &Path) -> Vec<Action> {
         let mut out = Vec::new();
+        // Captures d'écran (TENET_TEST_SIDE=remote) : le premier déploiement du projet, non connecté.
+        if self.current.is_none() && std::env::var("TENET_TEST_SIDE").is_ok_and(|v| v == "remote") {
+            self.current = deploys.of_project(root).first().map(|d| d.id.clone());
+        }
         let Some(d) = self.current.as_deref().and_then(|id| Self::deploy(deploys, id)).cloned() else {
             ui.add_space(12.0);
             ui.label(RichText::new(format!("   {}", t("Aucun serveur connecté"))).color(theme::FAINT));
@@ -381,9 +385,9 @@ impl Remote {
             Some(Status::Connected(r)) => Some(r.clone()),
             _ => None,
         };
-        // En-tête : le nom, rafraîchir, se déconnecter.
-        let title = format!("{} — {}", d.name, d.address());
-        let head = crate::app::side_head_public(ctx, ui, &title, &[(Icon::IjRefresh, t("Rafraîchir")), (Icon::Stop, t("Se déconnecter"))]);
+        // En-tête : rafraîchir, se déconnecter ; puis le bandeau du serveur.
+        let head = crate::app::side_head_public(ctx, ui, t("Serveur distant"), &[(Icon::IjRefresh, t("Rafraîchir")), (Icon::Stop, t("Se déconnecter"))]);
+        remote_banner(ctx, ui, &d.name, &d.address(), status.as_ref());
         match head {
             Some(0) => {
                 if root_dir.is_some() {
@@ -834,3 +838,42 @@ fn buttons(ui: &mut Ui, ok: &str, danger: bool, go: &mut bool, keep: &mut bool) 
     });
 }
 
+
+/// Le bandeau du panneau distant : qu'on parcourt un serveur, lequel, et dans quel état, se
+/// voit d'un coup d'œil (bord et icône orange, nom, adresse, pastille de l'état).
+fn remote_banner(ctx: &egui::Context, ui: &mut egui::Ui, name: &str, address: &str, status: Option<&Status>) {
+    use egui::{pos2, vec2, Rect, Sense};
+    let (dot, state) = match status {
+        Some(Status::Connected(_)) => (theme::SUCCESS, t("connecté")),
+        Some(Status::Connecting) => (theme::ORANGE, t("connexion…")),
+        Some(Status::Failed(_)) => (theme::DANGER, t("échec")),
+        None => (theme::FAINT, t("déconnecté")),
+    };
+    let width = ui.available_width();
+    let (outer, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
+    let r = Rect::from_min_max(pos2(outer.min.x + 8.0, outer.min.y + 2.0), pos2(outer.max.x - 8.0, outer.max.y - 6.0));
+    let p = ui.painter();
+    p.rect_filled(r, 7.0, theme::ORANGE.gamma_multiply(0.10));
+    p.rect_stroke(r, 7.0, egui::Stroke::new(1.0, theme::ORANGE.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+    p.rect_filled(Rect::from_min_max(r.min, pos2(r.min.x + 3.0, r.max.y)), egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, theme::ORANGE);
+    crate::icons::paint(p, Icon::Server, Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(16.0, 16.0)), theme::ORANGE);
+    // L'état à droite : pastille et mot.
+    let sg = p.layout_no_wrap(state.to_string(), egui::FontId::proportional(11.0), theme::MUTED);
+    let sx = r.max.x - 10.0 - sg.size().x;
+    p.galley(pos2(sx, widgets::snap(ctx, r.center().y - sg.size().y / 2.0)), sg, theme::MUTED);
+    p.circle_filled(pos2(sx - 8.0, r.center().y), 3.5, dot);
+    // Nom et adresse, coupés avant l'état.
+    let x = r.min.x + 34.0;
+    let room = (sx - 16.0 - x).max(20.0);
+    let line = |text: &str, font: egui::FontId, color| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+        job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        p.layout_job(job)
+    };
+    let ng = line(name, widgets::semibold(13.0), theme::TEXT);
+    let ag = line(address, egui::FontId::proportional(11.0), theme::MUTED);
+    let top = r.center().y - (ng.size().y + ag.size().y + 1.0) / 2.0;
+    let nh = ng.size().y;
+    p.galley(pos2(x, widgets::snap(ctx, top)), ng, theme::TEXT);
+    p.galley(pos2(x, widgets::snap(ctx, top + nh + 1.0)), ag, theme::MUTED);
+}

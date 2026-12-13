@@ -129,12 +129,9 @@ impl MultiRun {
     }
 }
 
-/// Fuzzy positions of the filter in a name, or None when it does not match.
+/// Where the filter occurs in a name (case ignored), or None when it does not.
 fn matches(filter: &str, name: &str) -> Option<Vec<usize>> {
-    if filter.is_empty() {
-        return Some(Vec::new());
-    }
-    tenet_db::fuzzy::fuzzy(filter, name).map(|(_, p)| p)
+    tenet_db::fuzzy::contains_at(&filter.trim().to_lowercase(), name)
 }
 
 impl MultiSetup {

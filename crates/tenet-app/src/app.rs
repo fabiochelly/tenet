@@ -1431,7 +1431,11 @@ impl App {
             projects_button: Rect::NOTHING,
             projects_opened: 0,
             // Diagnostic : TENET_TEST_SIDE=changes ouvre la vue « Modifications ».
-            side_view: if std::env::var("TENET_TEST_SIDE").is_ok_and(|v| v == "changes") { SideView::Changes } else { SideView::Project },
+            side_view: match std::env::var("TENET_TEST_SIDE").as_deref() {
+                Ok("changes") => SideView::Changes,
+                Ok("remote") => SideView::Remote,
+                _ => SideView::Project,
+            },
             git_status: Arc::new(Mutex::new(None)),
             git_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             git_head: String::new(),
@@ -6399,6 +6403,9 @@ impl App {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let mut job = egui::text::LayoutJob::simple_singleline(title.to_uppercase(), widgets::semibold(11.0), theme::FAINT);
         job.sections.iter_mut().for_each(|s| s.format.extra_letter_spacing = 0.6);
+        // Le titre s'arrête avant les boutons (« … ») : un nom long ne passe pas dessous.
+        let room = head.width() - 10.0 - 28.0 * buttons.len() as f32 - 8.0;
+        job.wrap = egui::text::TextWrapping { max_width: room.max(24.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let g = ui.painter().layout_job(job);
         ui.painter().galley(pos2(head.min.x + 10.0, widgets::snap(ctx, head.center().y - g.size().y / 2.0)), g, theme::FAINT);
         let mut hit = None;

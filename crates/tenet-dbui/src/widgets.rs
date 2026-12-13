@@ -203,8 +203,10 @@ pub fn search_combo(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug
         let mut shown: Vec<(usize, Vec<usize>)> = if st.query.trim().is_empty() {
             (0..items.len()).map(|i| (i, Vec::new())).collect()
         } else {
-            let mut v: Vec<(i32, usize, Vec<usize>)> = items.iter().enumerate().filter_map(|(i, s)| tenet_db::fuzzy::fuzzy(st.query.trim(), s).map(|(sc, p)| (sc, i, p))).collect();
-            v.sort_by(|a, b| b.0.cmp(&a.0));
+            // Ce qui contient le texte (casse ignorée), ce qui commence par lui d'abord.
+            let q = st.query.trim().to_lowercase();
+            let mut v: Vec<(i32, usize, Vec<usize>)> = items.iter().enumerate().filter_map(|(i, s)| tenet_db::fuzzy::contains_at(&q, s).map(|p| (i32::from(p.first() == Some(&0)), i, p))).collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             v.into_iter().map(|(_, i, p)| (i, p)).collect()
         };
         shown.truncate(500);

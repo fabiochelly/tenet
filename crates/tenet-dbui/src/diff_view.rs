@@ -378,11 +378,12 @@ fn diff_list(ui: &mut Ui, d: &mut DiffDialog, height: f32) {
         }
     });
     ui.add_space(6.0);
-    let filter = d.filter.trim().to_lowercase();
+    // « table » : les tables qui le contiennent ; « table.col » : leurs éléments qui contiennent « col ».
+    let filter = tenet_db::fuzzy::TreeFilter::parse(&d.filter);
     // Tables in first-seen order.
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, it) in d.items.iter().enumerate() {
-        if !filter.is_empty() && tenet_db::fuzzy::schema_table(&filter, &it.table, &it.name).is_none() && tenet_db::fuzzy::fuzzy(&filter, &it.table).is_none() {
+        if !filter.is_empty() && (filter.schema_marks(&it.table).is_none() || filter.table_marks(&it.name).is_none()) {
             continue;
         }
         match groups.iter_mut().find(|(t, _)| *t == it.table) {

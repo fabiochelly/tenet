@@ -150,11 +150,11 @@ impl History {
     }
 }
 
-/// Characters of the SQL the fuzzy search looks at (beyond, a huge statement would cost too much).
+/// Characters of the SQL the search looks at (beyond, a huge statement would cost too much).
 const SEARCH_SPAN: usize = 2000;
 
-/// Entries matching `query` fuzzily (on the SQL, then the database name): indexes into
-/// `entries` and match positions in the SQL, best first, newest first among equals.
+/// Entries containing `query` (case ignored; in the SQL, else the database name): indexes into
+/// `entries` and match positions in the SQL, SQL matches first, in order.
 /// An empty query keeps everything in order.
 pub fn search(entries: &[Entry], query: &str) -> Vec<(usize, Vec<usize>)> {
     if query.trim().is_empty() {
@@ -165,11 +165,12 @@ pub fn search(entries: &[Entry], query: &str) -> Vec<(usize, Vec<usize>)> {
         .enumerate()
         .filter_map(|(i, e)| {
             let end = e.sql.char_indices().nth(SEARCH_SPAN).map_or(e.sql.len(), |(k, _)| k);
-            if let Some((score, pos)) = crate::fuzzy::fuzzy(query, &e.sql[..end]) {
-                return Some((score, i, pos));
+            let q = query.trim().to_lowercase();
+            if let Some(pos) = crate::fuzzy::contains_at(&q, &e.sql[..end]) {
+                return Some((0, i, pos));
             }
             let db = e.db.as_deref()?;
-            crate::fuzzy::fuzzy(query, db).map(|(score, _)| (score - 50, i, Vec::new()))
+            crate::fuzzy::contains_at(&q, db).map(|_| (-1, i, Vec::new()))
         })
         .collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -416,12 +417,14 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_search() {
+    fn substring_search() {
         let entries = vec![entry("SELECT * FROM clients WHERE id = 1", 3), entry("UPDATE commandes SET etat = 2", 2), Entry { db: Some("compta".into()), ..entry("SELECT 1", 1) }];
-        let hits = search(&entries, "selcli");
-        assert_eq!(hits[0].0, 0);
-        assert!(!hits[0].1.is_empty());
-        assert!(search(&entries, "upd cmd").iter().any(|(i, _)| *i == 1));
+        let hits = search(&entries, "from CLI");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0], (0, (9..17).collect()));
+        // Plus de recherche floue : des lettres éparses ne suffisent plus.
+        assert!(search(&entries, "selcli").is_empty());
+        assert_eq!(search(&entries, "commandes").first().map(|h| h.0), Some(1));
         assert_eq!(search(&entries, "compta").first().map(|h| h.0), Some(2));
         assert!(search(&entries, "zzzz").is_empty());
         assert_eq!(search(&entries, "  ").len(), 3);

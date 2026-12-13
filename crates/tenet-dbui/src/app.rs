@@ -15,7 +15,7 @@ use tenet_db::sql::classify::{Effect, classify};
 use tenet_db::sql::complete::{group_digits, quote_ident};
 use tenet_db::table_edit::ObjectOp;
 use tenet_db::sql::split::editor_statements as statements;
-use tenet_db::fuzzy::{SchemaTableMatch, fuzzy, schema_table};
+use tenet_db::fuzzy::SchemaTableMatch;
 use tenet_db::vault::Vault;
 use tenet_db::{dump, load};
 
@@ -822,7 +822,8 @@ impl App {
         }
         ui.add_space(4.0);
         let filter = self.tree_filter.trim().to_lowercase();
-        let filtering = !filter.is_empty();
+        let tree_filter = tenet_db::fuzzy::TreeFilter::parse(&filter);
+        let filtering = !tree_filter.is_empty();
         let mut open = None;
         let mut edit = None;
         let mut delete = None;
@@ -892,33 +893,28 @@ impl App {
                         s.filter_cache.clear();
                     }
                     for d in &s.catalog.databases {
-                        // Filter: the schema by itself, or schema + table split (fuzzy).
-                        let mut db_hit = None;
+                        // Filter: the schemas by name; after a dot, the tables of those schemas.
+                        let Some(db_marks) = (if filtering { tree_filter.schema_marks(&d.name) } else { Some(Vec::new()) }) else { continue };
+                        let mut db_hit = Some((0, db_marks));
                         let mut table_hits: Vec<(usize, SchemaTableMatch)> = Vec::new();
-                        if filtering {
+                        if filtering && tree_filter.table.is_some() {
                             match &d.tables {
-                                None => {
-                                    to_load.push(d.name.clone());
-                                    db_hit = fuzzy(&filter, &d.name);
-                                }
+                                None => to_load.push(d.name.clone()),
                                 Some(tables) => {
                                     // Computed once per filter text and schema state.
                                     let hit = s.filter_cache.entry(d.name.clone()).or_insert_with(|| {
-                                        let mut hits: Vec<(usize, SchemaTableMatch)> = tables.iter().enumerate().filter_map(|(i, t)| schema_table(&filter, &d.name, &t.name).map(|m| (i, m))).collect();
-                                        hits.sort_by(|a, b| b.1.score.cmp(&a.1.score));
-                                        (fuzzy(&filter, &d.name), hits)
+                                        let hits = tables.iter().enumerate().filter_map(|(i, t)| tree_filter.table_marks(&t.name).map(|m| (i, SchemaTableMatch { score: 0, schema: Vec::new(), table: m }))).collect();
+                                        (None, hits)
                                     });
-                                    db_hit = hit.0.clone();
                                     table_hits = hit.1.clone();
+                                    if table_hits.is_empty() {
+                                        continue;
+                                    }
                                 }
-                            }
-                            let loading = d.tables.is_none();
-                            if db_hit.is_none() && table_hits.is_empty() && !loading {
-                                continue;
                             }
                         }
                         // Filtering opens the schemas whose tables match.
-                        let expanded = s.expanded.contains(&d.name) || (filtering && !table_hits.is_empty());
+                        let expanded = s.expanded.contains(&d.name) || (filtering && tree_filter.table.is_some());
                         let current = s.catalog.current.as_deref() == Some(&d.name);
                         let favorite = s.conn.schemas.iter().any(|f| f.eq_ignore_ascii_case(&d.name));
                         let count = match (d.tables.as_ref().map(|t| t.len()), favorite) {
@@ -928,11 +924,7 @@ impl App {
                             (None, false) => None,
                         };
                         // Letters matched: from the schema alone, else from the best table's split.
-                        let db_marks: Vec<usize> = match (&db_hit, table_hits.first()) {
-                            (_, Some((_, m))) if !m.schema.is_empty() => m.schema.clone(),
-                            (Some((_, p)), _) => p.clone(),
-                            _ => Vec::new(),
-                        };
+                        let db_marks: Vec<usize> = db_hit.take().map(|(_, p)| p).unwrap_or_default();
                         let resp = tree_row(ui, &mut row_icons, 1, if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, &d.name, if current { theme::YELLOW } else { theme::TEXT_DIM }, current, true, count.as_deref(), &db_marks);
                         if resp.clicked() {
                             if expanded {
@@ -1011,7 +1003,7 @@ impl App {
                             continue;
                         };
                         // Filtering: the matching tables, best first; a schema matched by itself shows all.
-                        let shown: Vec<(&tenet_db::catalog::Table, Vec<usize>)> = if filtering && !table_hits.is_empty() {
+                        let shown: Vec<(&tenet_db::catalog::Table, Vec<usize>)> = if filtering && tree_filter.table.is_some() {
                             table_hits.iter().map(|(i, m)| (&tables[*i], m.table.clone())).collect()
                         } else {
                             tables.iter().map(|t| (t, Vec::new())).collect()
