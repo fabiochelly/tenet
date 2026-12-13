@@ -326,7 +326,7 @@ impl App {
         if ids.is_empty() {
             // Une classe hors de la hiérarchie (fonction, constante…) : l'index par nom.
             let current = self.editor().and_then(|t| t.doc.path.clone());
-            self.goto_index(ctx, &ty, current, usize::MAX, None);
+            self.goto_index(ctx, &ty, current, usize::MAX, None, false);
             return;
         }
         let Some(index) = self.indexer.current() else { return };
@@ -353,6 +353,23 @@ impl App {
             Sym::Member { name, class: Some(c), call, decl: false } => Some((c, name, call)),
             _ => None,
         }
+    }
+
+    /// Un appel de fonction sans receveur (`base_convert(…)`, ni `$this->` ni `self::`) à
+    /// `pos` : il ne mène jamais à une méthode, même homonyme dans la classe courante.
+    pub(super) fn free_call_at(&mut self, pos: usize) -> bool {
+        let index = self.indexer.current();
+        let empty = Hierarchy::default();
+        let h = index.as_ref().map_or(&empty, |i| &i.hierarchy);
+        let Some(t) = self.editor() else { return false };
+        let Some(family) = Family::of(t.doc.language) else { return false };
+        let Some(tree) = t.doc.tree() else { return false };
+        let src = t.doc.rope.to_string();
+        let byte = t.doc.rope.char_to_byte(pos.min(t.doc.rope.len_chars()));
+        let fns = |n: &str| index.as_ref().and_then(|i| i.function_ret(n));
+        let types = ProjectTypes { h, family, fn_ret: &fns };
+        let inf = Infer::new(t.doc.language, src.as_bytes(), &types);
+        matches!(inf.symbol_at(tree.root_node(), byte), Some(Sym::Function { decl: false, .. }))
     }
 
     /// Les déclarations de `classe::nom` selon la hiérarchie du projet : celles de la classe
@@ -501,6 +518,11 @@ impl App {
         })
     }
 
+    /// Les dossiers exclus, relatifs à la racine : hors des usages et de leurs compteurs.
+    pub(super) fn excluded_rel(&self) -> Vec<PathBuf> {
+        self.excluded.iter().filter_map(|d| d.strip_prefix(&self.root).ok().map(Path::to_path_buf)).collect()
+    }
+
     /// Ouvre un onglet de résultats pour les usages de `target`.
     pub(super) fn start_usages(&mut self, ctx: &egui::Context, target: crate::usagesearch::Target, label: String) {
         let Some(index) = self.indexer.current() else { return };
@@ -514,7 +536,8 @@ impl App {
             })
             .collect();
         let name = target.name().to_string();
-        let job = crate::search::job_all(ctx, move |cancel| crate::usagesearch::search(index, cache, root, target, dirty, cancel));
+        let skip = self.excluded_rel();
+        let job = crate::search::job_all(ctx, move |cancel| crate::usagesearch::search(index, cache, root, target, dirty, &skip, cancel));
         let q = crate::search::Query { text: name, case: true, word: true, ..Default::default() };
         let title = tr!("Usages de « {} »", label);
         self.push_tab(Tab::Search(Box::new(SearchTab { query: label, job, selected: 0, replace: None, replaced: None, q, title: Some(title), auto_apply: false, view: Default::default() })));
@@ -528,6 +551,7 @@ impl App {
         let Some(index) = self.indexer.current() else { return };
         let ptr = Arc::as_ptr(&index) as usize;
         let (root, cache) = (self.root.clone(), self.ref_cache.clone());
+        let skip = self.excluded_rel();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
         let Some(family) = Family::of(t.doc.language) else { return };
         // Pas encore analysé (lancement) : sans structure, rien à compter.
@@ -578,7 +602,7 @@ impl App {
                         decls.push(crate::usagesearch::Counted { key: (None, name.clone()), target: crate::usagesearch::Target { want: Want::Function { name }, family, filter: None } });
                     }
                     let n = decls.len();
-                    let counts = crate::usagesearch::count(index2, cache, root, decls, &cancel);
+                    let counts = crate::usagesearch::count(index2, cache, root, decls, &skip, &cancel);
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
@@ -610,5 +634,44 @@ impl App {
             t.nav.chips = (t.doc.outline_key(), counts_ptr, Arc::new(by_line));
             t.nav.chips_band = band;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bench::Harness;
+    use crate::commands::Cmd;
+    use std::time::Duration;
+
+    /// Ctrl-clic sur `base_convert(…)` sans receveur : la fonction de PHP, pas la méthode
+    /// homonyme de la classe ; `$this->base_convert(…)` mène à la méthode.
+    #[test]
+    fn bare_call_skips_same_name_method() {
+        let dir = std::env::temp_dir().join(format!("tenet-bare-call-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("tools.php");
+        let src = "<?php\nclass Tools\n{\n    public function base_convert($n)\n    {\n    }\n\n    public function run()\n    {\n        $x = base_convert('1', 10, 2);\n        return $this->base_convert($x);\n    }\n}\n";
+        std::fs::write(&a, src).unwrap();
+        let mut h = Harness::new(&dir, Some(&a));
+        h.open(&a);
+        h.settle(Duration::from_secs(5));
+        let at = |h: &mut Harness, line: usize, col: usize| {
+            let t = h.app.editor().unwrap();
+            let p = t.doc.pos(line, col);
+            t.doc.set_cursor(p, false);
+        };
+        let line = |h: &mut Harness| {
+            let t = h.app.editor().unwrap();
+            t.doc.line_of(t.doc.primary().head)
+        };
+        at(&mut h, 9, 14);
+        h.cmd(Cmd::GotoDeclaration);
+        h.settle(Duration::from_secs(2));
+        assert_ne!(line(&mut h), 3, "l'appel sans receveur mène à la méthode");
+        at(&mut h, 10, 24);
+        h.cmd(Cmd::GotoDeclaration);
+        h.settle(Duration::from_secs(2));
+        assert_eq!(line(&mut h), 3, "$this->base_convert ne mène pas à la méthode");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

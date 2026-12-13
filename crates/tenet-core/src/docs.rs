@@ -212,6 +212,15 @@ mod tests {
         let s = lookup(Db::Php, "str_replace", None);
         assert!(!s.is_empty());
         assert_eq!(s[0].params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["search", "replace", "subject", "count"]);
+        // Extension GMP (grands nombres).
+        let g = lookup(Db::Php, "gmp_init", None);
+        assert_eq!(g.first().map(|s| s.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()), Some(vec!["num", "base"]));
+        assert!(free_with_prefix(Db::Php, "gmp_").count() > 40);
+        // Le tableau des formats de date() : une ligne par lettre.
+        let d = lookup(Db::Php, "date", None);
+        let format = &d[0].params[0].doc;
+        assert!(format.lines().any(|l| l == "i — Minutes with leading zeros — 00 to 59"), "{format}");
+        assert!(format.lines().any(|l| l == "Month"), "titre de groupe sans « --- »");
         assert!(!s[0].doc.is_empty(), "{:?}", s[0]);
         assert!(!s[0].params[0].doc.is_empty());
         assert!(!lookup(Db::Php, "prepare", Some("PDO")).is_empty());

@@ -84,8 +84,24 @@ fn txt<'a, S: Src + ?Sized>(n: Node, src: &'a S) -> std::borrow::Cow<'a, str> {
     src.get(n.byte_range())
 }
 
+/// Séparateur des cellules d'un tableau, posé par [`clean`] et rendu par [`squash`].
+const CELL: char = '\u{1f}';
+
 fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Une description : les blancs de chaque ligne réduits à un espace, les lignes vides
+/// retirées ; les cellules d'un tableau séparées par « — » (sans les « --- » des titres).
+fn squash_doc(s: &str) -> String {
+    s.split('\n')
+        .map(|l| {
+            let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
+            l.split(CELL).map(str::trim).filter(|c| !c.is_empty() && *c != "---").collect::<Vec<_>>().join(" — ")
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ---------------------------------------------------------------- docblocks
@@ -101,10 +117,13 @@ pub struct DocBlock {
     pub deprecated: Option<String>,
 }
 
-/// Enlève les balises HTML, les entités courantes et les `{@link X}` d'une description.
+/// Enlève les balises HTML, les entités courantes et les `{@link X}` d'une description ; les
+/// paragraphes, listes et lignes de tableau passent à la ligne (le tableau des formats de
+/// `date()` : une ligne par lettre).
 fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
+    let mut first_cell = true;
     while let Some(c) = chars.next() {
         if c == '<' {
             // Balise : sautée ; <br> et </p> deviennent des espaces.
@@ -118,7 +137,23 @@ fn clean(s: &str) -> String {
             if tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == ' ' || c == '=' || c == '"' || c == '-' || c == ':' || c == '.' || c == '_' || c == '#' || c == '\'')
                 && !tag.is_empty()
             {
-                out.push(' ');
+                let name = tag.trim_start_matches('/').split(|c: char| c == ' ' || c == '/').next().unwrap_or("").to_ascii_lowercase();
+                let closing = tag.starts_with('/');
+                match name.as_str() {
+                    "tr" if !closing => {
+                        out.push('\n');
+                        first_cell = true;
+                    }
+                    "td" | "th" if !closing => {
+                        if !first_cell {
+                            out.push(CELL);
+                        }
+                        first_cell = false;
+                    }
+                    "li" if !closing => out.push_str("\n• "),
+                    "p" | "br" | "table" | "ul" | "ol" | "pre" => out.push('\n'),
+                    _ => out.push(' '),
+                }
             } else {
                 out.push('<');
                 out.push_str(&tag);
@@ -184,9 +219,9 @@ pub fn parse_docblock(raw: &str) -> DocBlock {
     if !cur.is_empty() {
         paras.push(cur);
     }
-    doc.summary = paras.iter().map(|p| squash(&clean(p))).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    doc.summary = paras.iter().map(|p| squash_doc(&clean(p))).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     for (name, value) in tags {
-        let value = squash(&clean(&value));
+        let value = squash_doc(&clean(&value));
         match name.as_str() {
             "param" => {
                 // phpdoc : « type $nom desc » ou « $nom desc » ; jsdoc : « {type} nom desc ».

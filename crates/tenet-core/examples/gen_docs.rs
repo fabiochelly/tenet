@@ -60,6 +60,7 @@ const PHP_EXTENSIONS: &[&str] = &[
     "msgpack",
     "yaml",
     "uuid",
+    "gmp",
 ];
 
 fn parse(lang: Language, path: &Path) -> Vec<Signature> {

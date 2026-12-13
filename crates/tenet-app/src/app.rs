@@ -3671,6 +3671,7 @@ impl App {
         // Un membre dont la classe est connue (`search::where`, `A::CONST`, `A::$x`,
         // `$this->f`) : la classe nommée décide, avant tout homonyme du fichier courant.
         let member = self.qualified_member(pos);
+        let free_call = member.is_none() && self.free_call_at(pos);
         let Some(t) = self.editor() else { return };
         let w = t.doc.word_at(pos);
         let word: String = t.doc.rope.slice(w.clone()).to_string();
@@ -3716,7 +3717,8 @@ impl App {
         // Dans le fichier d'abord ; un membre qualifié, seulement dans sa classe.
         let local = match &member {
             Some((class, ..)) => nav::outline_items(t.doc.outline_sync()).into_iter().find(|(_, n, l, c)| *n == word && *l != here && c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(class))).map(|i| i.2),
-            None => t.doc.outline_sync().iter().find(|i| i.name == word && i.line != here).map(|i| i.line),
+            // Un appel sans receveur : une fonction, pas une méthode homonyme de la classe.
+            None => t.doc.outline_sync().iter().find(|i| i.name == word && i.line != here && !(free_call && i.kind == tenet_core::outline::ItemKind::Method)).map(|i| i.line),
         };
         if let Some(line) = local {
             let text = t.doc.line_text(line).into_owned();
@@ -3742,17 +3744,24 @@ impl App {
             return;
         }
         let class = member.map(|m| m.0);
-        self.goto_index(ctx, &word, current, here, class.as_deref());
+        self.goto_index(ctx, &word, current, here, class.as_deref(), free_call);
     }
 
     /// Aller à la déclaration par l'index du projet ; `class` : celle du receveur, si on la
     /// connaît (ses membres d'abord).
-    fn goto_index(&mut self, ctx: &egui::Context, word: &str, current: Option<PathBuf>, here: usize, class: Option<&str>) {
-        let Some(found) = self.index_candidates(word, current, here, class) else {
+    /// `free_call` : un appel sans receveur, qui ne mène qu'à une fonction.
+    fn goto_index(&mut self, ctx: &egui::Context, word: &str, current: Option<PathBuf>, here: usize, class: Option<&str>, free_call: bool) {
+        let Some(mut found) = self.index_candidates(word, current, here, class) else {
             self.message = Some((crate::i18n::t("Index du projet en cours de construction…").into(), false));
             return;
         };
+        if free_call {
+            found.retain(|f| !f.0.contains("::"));
+        }
         match found.len() {
+            0 if free_call && tenet_core::phpcheck::is_native_function(word) && self.editor().is_some_and(|t| t.doc.language == tenet_core::Language::Php) => {
+                self.message = Some((tr!("« {} » est une fonction de PHP", word), false))
+            }
             0 => self.message = Some((tr!("Aucune déclaration trouvée pour « {} »", word), false)),
             1 => {
                 let (_, _, path, line) = found.into_iter().next().unwrap();
@@ -6198,7 +6207,8 @@ impl App {
                                 })
                                 .unwrap_or(usize::MAX);
                             let class = self.member_class_at(&path, pos);
-                            self.goto_index(ctx, &word, Some(path), here, class.as_deref());
+                            let free_call = class.is_none() && self.editor().is_some_and(|t| t.doc.path.as_deref() == Some(path.as_path())) && self.free_call_at(pos);
+                            self.goto_index(ctx, &word, Some(path), here, class.as_deref(), free_call);
                         }
                         1 => {
                             let (p, line, col) = targets.remove(0);

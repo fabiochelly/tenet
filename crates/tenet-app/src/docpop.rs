@@ -283,14 +283,44 @@ fn best(entries: &[Entry], arg: Option<usize>) -> usize {
     }
 }
 
-/// Dessine la bulle ; `at` : point d'accroche (coin bas-gauche si `above`, haut-gauche sinon).
-/// Rend le rectangle occupé.
-pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, bounds: Rect) -> Rect {
+/// La page du manuel de PHP (php.net, dans la langue de l'interface) d'une fonction, classe
+/// ou méthode native ; None pour une déclaration du projet.
+pub fn manual_url(lang: Language, e: &Entry) -> Option<String> {
+    if lang != Language::Php || e.source != builtin_source(Db::Php) || e.sig.name.is_empty() {
+        return None;
+    }
+    let page = |s: &str| s.trim_start_matches('\\').trim_start_matches("__").to_ascii_lowercase().replace('_', "-");
+    let file = match e.sig.kind {
+        SigKind::Class => format!("class.{}", page(&e.sig.name)),
+        _ if e.sig.container.is_empty() => format!("function.{}", page(&e.sig.name)),
+        _ => format!("{}.{}", page(&e.sig.container), page(&e.sig.name)),
+    };
+    let l = match crate::i18n::lang() {
+        crate::i18n::Lang::Fr => "fr",
+        crate::i18n::Lang::En => "en",
+        crate::i18n::Lang::Es => "es",
+    };
+    Some(format!("https://www.php.net/manual/{l}/{file}.php"))
+}
+
+/// Ce que la bulle dessinée occupe.
+pub struct Drawn {
+    pub rect: Rect,
+    /// Le lien vers le manuel : rectangle cliquable, adresse.
+    pub link: Option<(Rect, String)>,
+    /// Le défilement possible du contenu (0 s'il tient).
+    pub max_scroll: f32,
+}
+
+/// Dessine la bulle ; `at` : point d'accroche (coin bas-gauche si `above`, haut-gauche sinon) ;
+/// `scroll` : le contenu défilé de tant de points (molette sur une bulle trop haute).
+#[allow(clippy::too_many_arguments)]
+pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, bounds: Rect, scroll: f32) -> Drawn {
     if let Some(q) = &popup.quick {
-        return draw_quick(ui, popup.lang, q, popup.short, at, above, code_font, bounds);
+        return Drawn { rect: draw_quick(ui, popup.lang, q, popup.short, at, above, code_font, bounds), link: None, max_scroll: 0.0 };
     }
     let i = best(&popup.entries, popup.arg);
-    let Some(e) = popup.entries.get(i) else { return Rect::NOTHING };
+    let Some(e) = popup.entries.get(i) else { return Drawn { rect: Rect::NOTHING, link: None, max_scroll: 0.0 } };
     let compact = popup.arg.is_some();
     let width = if compact { 680.0_f32 } else { 620.0 }.min(bounds.width() - 24.0).max(240.0);
     let inner = width - 28.0;
@@ -317,9 +347,11 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
         }
     } else {
         if !e.sig.doc.is_empty() {
-            let doc: String = e.sig.doc.chars().take(1600).collect();
+            let doc: String = e.sig.doc.chars().take(8000).collect();
             galleys.push((para(&doc, theme::TEXT, &body), 8.0));
         }
+        // Chaque paramètre en entier (le tableau des formats de `date()`…), ses lignes
+        // suivantes en retrait ; la bulle défile si c'est trop haut.
         let params: Vec<String> = e
             .sig
             .params
@@ -328,7 +360,12 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
             .take(24)
             .map(|p| {
                 let name = if popup.lang == Language::Php && e.sig.kind != SigKind::Property { format!("${}", p.name) } else { p.name.clone() };
-                if p.doc.is_empty() { format!("•  {name}") } else { format!("•  {name} — {}", p.doc.chars().take(240).collect::<String>()) }
+                if p.doc.is_empty() {
+                    format!("•  {name}")
+                } else {
+                    let doc: String = p.doc.chars().take(8000).collect();
+                    format!("•  {name} — {}", doc.replace('\n', "\n     "))
+                }
             })
             .collect();
         if !params.is_empty() {
@@ -339,17 +376,31 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
     if !(popup.short && e.source.is_empty()) {
         galleys.push((para(&format!("{}{more}", e.source), theme::FAINT, &FontId::proportional(11.5)), if popup.short { 4.0 } else { 8.0 }));
     }
-    frame(ui, galleys, at, above, bounds, if compact { 240.0 } else { 460.0 })
+    // Le lien vers le manuel : la bulle complète seulement (le survol peut aller le cliquer).
+    let link = (!compact && !popup.short).then(|| manual_url(popup.lang, e)).flatten();
+    let label = link.as_ref().map(|_| ui.fonts_mut(|f| f.layout_no_wrap(crate::i18n::t("Documentation PHP ↗").to_string(), FontId::proportional(11.5), theme::ACCENT_TEXT)));
+    let (rect, lr, max_scroll) = frame(ui, galleys, at, above, bounds, if compact { 300.0 } else { (bounds.height() * 0.6).max(460.0) }, label, scroll);
+    Drawn { rect, link: link.zip(lr).map(|(url, lr)| (lr, url)), max_scroll }
 }
 
 /// Le cadre d'une bulle et son contenu, des blocs (galley, espace au-dessus) les uns sous les
 /// autres ; un espace d'au moins 6 points porte une fine séparation.
-fn frame(ui: &Ui, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>, at: Pos2, above: bool, bounds: Rect, max_h: f32) -> Rect {
+/// `link` : un lien en bas à droite (le manuel), toujours visible ; rend aussi son rectangle.
+/// `scroll` : le contenu défilé (borné) ; rend le défilement possible.
+#[allow(clippy::too_many_arguments)]
+fn frame(ui: &Ui, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>, at: Pos2, above: bool, bounds: Rect, max_h: f32, link: Option<std::sync::Arc<egui::Galley>>, scroll: f32) -> (Rect, Option<Rect>, f32) {
+    let foot = link.as_ref().map_or(0.0, |g| g.size().y + 6.0);
+    // Pas plus haut que l'éditeur.
+    let max_h = max_h.min(bounds.height() - 16.0 - foot).max(80.0);
     let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tenet-docpop"));
     let p = ui.ctx().layer_painter(layer);
     let h: f32 = galleys.iter().map(|(g, gap)| g.size().y + gap).sum::<f32>() + 20.0;
     let w = galleys.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max) + 28.0;
-    let h = h.min(max_h);
+    let w = if foot > 0.0 { w.max(260.0) } else { w };
+    let content_h = h;
+    let h = h.min(max_h) + foot;
+    let max_scroll = (content_h - (h - foot)).max(0.0);
+    let scroll = scroll.clamp(0.0, max_scroll);
     let mut r = if above { Rect::from_min_size(pos2(at.x, at.y - h), vec2(w, h)) } else { Rect::from_min_size(at, vec2(w, h)) };
     // Dans la zone de l'éditeur.
     let dx = (bounds.right() - 8.0 - r.right()).min(0.0);
@@ -360,8 +411,9 @@ fn frame(ui: &Ui, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>, at: Pos2, a
     }
     p.add(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(150) }.as_shape(r, 8.0));
     p.rect(r, 8.0, theme::SOLID, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
-    let clip = p.with_clip_rect(r.shrink(1.0));
-    let mut y = r.top() + 10.0;
+    let body = Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - foot)).shrink(1.0);
+    let clip = p.with_clip_rect(body);
+    let mut y = r.top() + 10.0 - scroll;
     for (k, (g, gap)) in galleys.into_iter().enumerate() {
         y += gap;
         if k > 0 && gap >= 6.0 {
@@ -372,7 +424,24 @@ fn frame(ui: &Ui, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>, at: Pos2, a
         clip.galley(pos2(r.left() + 14.0, y), g, theme::TEXT);
         y += gh;
     }
-    r
+    if max_scroll > 0.0 {
+        // Une fine barre : où l'on est dans le contenu.
+        let track = body.shrink2(vec2(0.0, 6.0));
+        let len = (track.height() * body.height() / content_h).max(18.0);
+        let top = track.top() + (track.height() - len) * scroll / max_scroll;
+        p.rect_filled(Rect::from_min_size(pos2(body.right() - 5.0, top), vec2(3.0, len)), 1.5, crate::widgets::alpha(Color32::WHITE, 0.25));
+    }
+    let lr = link.map(|g| {
+        let lr = Rect::from_min_size(pos2(r.right() - 14.0 - g.size().x, r.bottom() - 9.0 - g.size().y), g.size());
+        let hot = ui.ctx().pointer_hover_pos().is_some_and(|q| lr.expand(3.0).contains(q));
+        p.galley(lr.min, g, theme::ACCENT_TEXT);
+        if hot {
+            p.hline(lr.x_range(), lr.bottom() - 0.5, Stroke::new(1.0, theme::ACCENT_TEXT));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        lr.expand(3.0)
+    });
+    (r, lr, max_scroll)
 }
 
 /// La bulle d'une variable ou d'une constante : `const array Config::ROLES = [` suivi des
@@ -415,7 +484,7 @@ fn draw_quick(ui: &Ui, lang: Language, q: &Quick, short: bool, at: Pos2, above: 
             galleys.push((ui.fonts_mut(|f| f.layout(q.source.clone(), FontId::proportional(11.5), theme::FAINT, inner)), 3.0));
         }
     }
-    frame(ui, galleys, at, above, bounds, 460.0)
+    frame(ui, galleys, at, above, bounds, 460.0, None, 0.0).0
 }
 
 /// L'en-tête coloré : mot-clé, type, classe, nom (`quickinfo::header`).
@@ -505,6 +574,23 @@ fn code_append(job: &mut LayoutJob, code: &str, spans: &[Vec<(usize, usize, High
 mod tests {
     use super::*;
     use tenet_core::Document;
+
+    /// La page du manuel de PHP d'une fonction, d'une méthode, d'une classe natives ; rien
+    /// pour une déclaration du projet.
+    #[test]
+    fn php_manual_urls() {
+        let _lock = crate::i18n::TEST_LANG.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set("fr");
+        let url = |name: &str, class: Option<&str>| {
+            let e = docs::lookup(Db::Php, name, class).into_iter().next().map(|s| Entry { sig: s.clone(), source: "PHP".into() }).unwrap();
+            manual_url(Language::Php, &e)
+        };
+        assert_eq!(url("base_convert", None).as_deref(), Some("https://www.php.net/manual/fr/function.base-convert.php"));
+        assert_eq!(url("format", Some("DateTime")).as_deref(), Some("https://www.php.net/manual/fr/datetime.format.php"));
+        assert_eq!(url("__construct", Some("DateTime")).as_deref(), Some("https://www.php.net/manual/fr/datetime.construct.php"));
+        let mine = Entry { sig: Signature { name: "base_convert".into(), ..Default::default() }, source: "tools.php:4".into() };
+        assert_eq!(manual_url(Language::Php, &mine), None);
+    }
 
     #[test]
     fn parameter_help_while_typing() {

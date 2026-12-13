@@ -342,7 +342,7 @@ impl App {
                 let label = tr!("Recherche des usages de {}…", what);
                 self.more_busy(ctx, label, move || {
                     let target = crate::usagesearch::Target { want, family, filter };
-                    let hits: Vec<Hit> = crate::usagesearch::search(index, cache, root.clone(), target, dirty, &std::sync::atomic::AtomicBool::new(false)).into_iter().filter(|h| !(h.path == rel && tg.lines.contains(&h.line))).collect();
+                    let hits: Vec<Hit> = crate::usagesearch::search(index, cache, root.clone(), target, dirty, &[], &std::sync::atomic::AtomicBool::new(false)).into_iter().filter(|h| !(h.path == rel && tg.lines.contains(&h.line))).collect();
                     let full = root.join(&rel);
                     let change = if tg.whole_file { Change { path: full, original: src, version, new: None, create: false } } else { Change { path: full, new: Some(rf::apply(&src, &tg.edits)), original: src, version, create: false } };
                     let plan = Plan { title: tr!("Supprimer {}", what), changes: vec![change], warnings: Vec::new(), done: tr!("Supprimé : {}", what) };
@@ -377,7 +377,7 @@ impl App {
             for (kind, name) in names {
                 let want = if kind == SymbolKind::Class { Want::Class { name } } else { Want::Function { name } };
                 let target = crate::usagesearch::Target { want, family, filter: None };
-                hits.extend(crate::usagesearch::search(index.clone(), cache.clone(), root.clone(), target, dirty.clone(), &std::sync::atomic::AtomicBool::new(false)).into_iter().filter(|h| h.path != rel));
+                hits.extend(crate::usagesearch::search(index.clone(), cache.clone(), root.clone(), target, dirty.clone(), &[], &std::sync::atomic::AtomicBool::new(false)).into_iter().filter(|h| h.path != rel));
             }
             let plan = Plan { title: tr!("Supprimer le fichier « {} »", file), changes: vec![Change { path: root.join(&rel), original: src, version, new: None, create: false }], warnings: Vec::new(), done: tr!("Fichier « {} » mis à la corbeille", file) };
             if hits.is_empty() { Next::Plan(Box::new(plan)) } else { Next::Usages(tr!("« {} » est encore utilisé : {} usage(s)", file, hits.len()), hits, Box::new(plan)) }
@@ -537,7 +537,7 @@ impl App {
         let name = s.name.clone();
         self.more_busy(ctx, tr!("Recherche des appels de « {} » dans le projet…", name), move || {
             let target = crate::usagesearch::Target { want, family, filter };
-            let hits = crate::usagesearch::search(index, cache, root.clone(), target, dirty, &std::sync::atomic::AtomicBool::new(false));
+            let hits = crate::usagesearch::search(index, cache, root.clone(), target, dirty, &[], &std::sync::atomic::AtomicBool::new(false));
             let read = |p: &Path| -> Option<(String, Option<u64>)> {
                 match open.get(p) {
                     Some((t, v)) => Some((t.clone(), Some(*v))),

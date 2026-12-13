@@ -405,15 +405,21 @@ impl Target {
     }
 }
 
-/// Les usages, en lignes de résultats triées par groupe, fichier et ligne.
-pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: Target, dirty: HashMap<PathBuf, String>, cancel: &AtomicBool) -> Vec<Hit> {
+/// Hors des dossiers `skip` (chemins relatifs à la racine : les dossiers exclus).
+fn kept(rel: &Path, skip: &[PathBuf]) -> bool {
+    !skip.iter().any(|d| rel.starts_with(d))
+}
+
+/// Les usages, en lignes de résultats triées par groupe, fichier et ligne, hors des dossiers
+/// `skip` (relatifs à la racine).
+pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: Target, dirty: HashMap<PathBuf, String>, skip: &[PathBuf], cancel: &AtomicBool) -> Vec<Hit> {
     let name = target.name().to_string();
     let family = target.family;
     let found: Mutex<Vec<(usize, Hit)>> = Mutex::new(Vec::new());
     // Les fichiers dont les références sont connues (calculées plus tôt, ou gardées sur
     // disque) ne sont pas relus pour savoir s'ils citent le nom, ni analysés : seuls ceux qui
     // ont un usage sont lus, pour le texte de leurs lignes.
-    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family) && !dirty.contains_key(*p)).collect();
+    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family) && !dirty.contains_key(*p) && kept(p, skip)).collect();
     let known = cache.known(&index, &root, &mine);
     let with_hits: Vec<(&PathBuf, &Arc<FileRefs>)> = known.iter().filter(|(_, r)| r.sites.iter().any(|s| target.matches(s).is_some())).collect();
     let collect = |rel: &Path, text: &str, refs: &FileRefs| {
@@ -442,7 +448,7 @@ pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: 
         }
     });
     // Les autres : lus, filtrés sur le nom, analysés (et leurs références gardées).
-    let files = candidates_among(index.files.keys().filter(|p| !known.contains_key(*p)), &root, family, &[&name], &dirty);
+    let files = candidates_among(index.files.keys().filter(|p| !known.contains_key(*p) && kept(p, skip)), &root, family, &[&name], &dirty);
     for_each_parsed(&index, &cache, &root, &files, cancel, &|rel, p| collect(rel, &p.text, &p.refs));
     if !cancel.load(Ordering::Relaxed) {
         cache.save_later(&index, &root);
@@ -459,8 +465,9 @@ pub struct Counted {
     pub target: Target,
 }
 
-/// Le nombre d'usages de chaque déclaration, en un passage sur les fichiers qui les citent.
-pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Vec<Counted>, cancel: &AtomicBool) -> HashMap<(Option<String>, String), u32> {
+/// Le nombre d'usages de chaque déclaration, en un passage sur les fichiers qui les citent,
+/// hors des dossiers `skip` (relatifs à la racine).
+pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Vec<Counted>, skip: &[PathBuf], cancel: &AtomicBool) -> HashMap<(Option<String>, String), u32> {
     let Some(family) = decls.first().map(|d| d.target.family) else { return HashMap::new() };
     let names: Vec<String> = decls.iter().map(|d| d.target.name().to_string()).collect();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -481,7 +488,7 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
     };
     // Les fichiers dont les références sont connues (calculées plus tôt, ou gardées sur disque)
     // comptent sans être relus : un site ne correspond à un nom que si le texte le contient.
-    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family)).collect();
+    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family) && kept(p, skip)).collect();
     let known = cache.known(&index, &root, &mine);
     for r in known.values() {
         add(r);
@@ -512,6 +519,31 @@ mod tests {
         }
     }
 
+    /// Les dossiers exclus n'apparaissent ni dans les usages ni dans leurs compteurs, que
+    /// leurs références soient déjà connues ou non.
+    #[test]
+    fn excluded_dirs_have_no_usages() {
+        let root = std::env::temp_dir().join(format!("tenet-usages-skip-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vendor/lib")).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nfunction zork() {}\nzork();\n").unwrap();
+        std::fs::write(root.join("vendor/lib/b.php"), "<?php\nzork(); zork();\n").unwrap();
+        let index = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        let target = || Target { want: Want::Function { name: "zork".into() }, family: Family::Php, filter: None };
+        let cache = RefCache::default();
+        let skip = [PathBuf::from("vendor")];
+        for _ in 0..2 {
+            // Le second tour part des références gardées par le premier.
+            let all = search(index.clone(), cache.clone(), root.clone(), target(), HashMap::new(), &[], &AtomicBool::new(false));
+            assert!(all.iter().any(|h| h.path.starts_with("vendor")), "sans exclusion, vendor compte");
+            let hits = search(index.clone(), cache.clone(), root.clone(), target(), HashMap::new(), &skip, &AtomicBool::new(false));
+            assert!(!hits.is_empty() && hits.iter().all(|h| h.path == Path::new("a.php")), "{:?}", hits.iter().map(|h| &h.path).collect::<Vec<_>>());
+            let n = count(index.clone(), cache.clone(), root.clone(), vec![Counted { key: (None, "zork".into()), target: target() }], &skip, &AtomicBool::new(false));
+            let all_n = count(index.clone(), cache.clone(), root.clone(), vec![Counted { key: (None, "zork".into()), target: target() }], &[], &AtomicBool::new(false));
+            assert!(n[&(None, "zork".to_string())] < all_n[&(None, "zork".to_string())]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Les fichiers dont les références sont déjà connues comptent sans être relus : mêmes
     /// nombres qu'en les analysant.
     #[test]
@@ -529,9 +561,9 @@ mod tests {
             ]
         };
         let cache = RefCache::default();
-        let cold = count(index.clone(), cache.clone(), root.clone(), decls(), &AtomicBool::new(false));
+        let cold = count(index.clone(), cache.clone(), root.clone(), decls(), &[], &AtomicBool::new(false));
         assert_eq!(cache.0.lock().unwrap().refs.len(), 2, "c.php ne cite aucun nom : pas analysé");
-        let warm = count(index.clone(), cache.clone(), root.clone(), decls(), &AtomicBool::new(false));
+        let warm = count(index.clone(), cache.clone(), root.clone(), decls(), &[], &AtomicBool::new(false));
         assert_eq!(cold, warm);
         assert_eq!(cold[&(None, "zork".to_string())], 2);
         assert_eq!(cold[&(None, "A".to_string())], 2);
@@ -595,7 +627,7 @@ mod tests {
         for pass in ["froid", "chaud"] {
             let target = Target { want: Want::Function { name: name.into() }, family: Family::Js, filter: None };
             let t = std::time::Instant::now();
-            let hits = search(index.clone(), cache.clone(), root.clone(), target, HashMap::new(), &AtomicBool::new(false));
+            let hits = search(index.clone(), cache.clone(), root.clone(), target, HashMap::new(), &[], &AtomicBool::new(false));
             let files: std::collections::HashSet<_> = hits.iter().map(|h| h.path.clone()).collect();
             println!("{pass} : {} usages dans {} fichiers en {} ms", hits.len(), files.len(), t.elapsed().as_millis());
             if pass == "chaud" {
@@ -702,7 +734,7 @@ mod tests {
                 let target = Target { want: target.want.clone(), family: target.family, filter: target.filter.clone() };
                 let name = target.name().to_string();
                 let t = std::time::Instant::now();
-                let hits = search(index.clone(), cache.clone(), root.clone(), target, HashMap::new(), &AtomicBool::new(false));
+                let hits = search(index.clone(), cache.clone(), root.clone(), target, HashMap::new(), &[], &AtomicBool::new(false));
                 let ms = t.elapsed().as_millis();
                 if pass == "chaud" {
                     println!("{label} (cache chaud) : {ms} ms");

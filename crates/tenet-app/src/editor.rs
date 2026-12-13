@@ -618,6 +618,13 @@ pub struct EditorView {
     pub menu_request: Option<crate::commands::Cmd>,
     /// Place occupée par la bulle de documentation (la souris peut y aller sans la fermer).
     doc_rect: Rect,
+    /// Le lien de la bulle de documentation vers le manuel (rectangle, adresse).
+    doc_link: Option<(Rect, String)>,
+    /// Défilement des bulles trop hautes (documentation, aide aux paramètres) : (bulle à
+    /// laquelle il s'applique, décalage, maximum) ; repart de zéro pour une autre bulle.
+    doc_scroll: (usize, f32, f32),
+    param_scroll: (usize, f32, f32),
+    param_rect: Rect,
     /// Clic droit dans le texte : la position cliquée (« Ajouter à la surveillance »…).
     pub menu_pos: Option<usize>,
     /// Débogueur : la valeur au survol s'accroche à ce caractère ; l'éditeur rend où, à l'écran
@@ -712,6 +719,10 @@ impl Default for EditorView {
             link_word: None,
             menu_request: None,
             doc_rect: Rect::NOTHING,
+            doc_link: None,
+            doc_scroll: (usize::MAX, 0.0, 0.0),
+            param_scroll: (usize::MAX, 0.0, 0.0),
+            param_rect: Rect::NOTHING,
             menu_pos: None,
             debug_anchor: None,
             debug_card_at: None,
@@ -1831,7 +1842,34 @@ impl EditorView {
         // Un cran de molette reçu à cette image : l'animation ne garde pas plus d'un cran de
         // retard (voir plus bas).
         let mut wheel_notch: Option<f32> = None;
-        if ui.rect_contains_pointer(full) {
+        // Sur une bulle qui dépasse : la molette fait défiler la bulle, pas le texte.
+        let hover = ui.ctx().pointer_hover_pos();
+        let bubble = if hover.is_some_and(|p| self.doc_rect.contains(p)) && self.doc_scroll.2 > 0.0 {
+            Some(&mut self.doc_scroll)
+        } else if hover.is_some_and(|p| self.param_rect.contains(p)) && self.param_scroll.2 > 0.0 {
+            Some(&mut self.param_scroll)
+        } else {
+            None
+        };
+        if let Some(sc) = bubble {
+            let dy: f32 = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.command => Some(match unit {
+                            egui::MouseWheelUnit::Line => delta.y * 3.0 * m.line_h,
+                            egui::MouseWheelUnit::Point => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * 300.0,
+                        }),
+                        _ => None,
+                    })
+                    .sum()
+            });
+            if dy != 0.0 {
+                sc.1 = (sc.1 - dy).clamp(0.0, sc.2);
+                ui.ctx().request_repaint();
+            }
+        } else if ui.rect_contains_pointer(full) {
             let events = ui.input(|i| i.events.clone());
             for e in events {
                 if let Event::MouseWheel { unit, delta, modifiers, phase, .. } = e {
@@ -1887,7 +1925,18 @@ impl EditorView {
 
         crate::prof::mark(&mut sp, "molette");
         // ---- souris dans le texte et la marge
-        let (pressed, modifiers, pointer) = ui.input(|i| (i.pointer.primary_pressed() && !opts.blocked, i.modifiers, i.pointer.interact_pos()));
+        let (mut pressed, modifiers, pointer) = ui.input(|i| (i.pointer.primary_pressed() && !opts.blocked, i.modifiers, i.pointer.interact_pos()));
+        // Le lien de la documentation vers le manuel : ouvert dans le navigateur, le clic
+        // n'est pas pour le texte dessous.
+        if pressed
+            && let Some((r, url)) = &self.doc_link
+            && pointer.is_some_and(|p| r.contains(p))
+        {
+            let _ = crate::platform::open_url(url);
+            self.doc_popup = None;
+            self.doc_link = None;
+            pressed = false;
+        }
         let mut gutter_click = false;
         // Un clic sur une fenêtre posée au-dessus de l'éditeur (barre de recherche, popup…)
         // n'est pas pour lui.
@@ -3420,9 +3469,16 @@ impl EditorView {
             let above = y - 6.0 > rect.top() + 60.0;
             let at = if above { pos2(x - 10.0, y.min(cy) - 4.0) } else { pos2(cx.min(x) - 10.0, cy + m.line_h + 4.0) };
             if y + m.line_h > rect.top() && y < rect.bottom() {
-                param_rect = crate::docpop::draw(ui, pp, at, above, &m.font, bounds);
+                let key = pp.anchor.wrapping_mul(31).wrapping_add(pp.arg.unwrap_or(0));
+                if self.param_scroll.0 != key {
+                    self.param_scroll = (key, 0.0, 0.0);
+                }
+                let d = crate::docpop::draw(ui, pp, at, above, &m.font, bounds, self.param_scroll.1);
+                param_rect = d.rect;
+                self.param_scroll.2 = d.max_scroll;
             }
         }
+        self.param_rect = param_rect;
         // Ctrl + survol : le nom souligné comme un lien (Ctrl-clic y mène).
         if let Some(w) = self.link_word.clone()
             && doc.line_of(w.start) == doc.line_of(w.end)
@@ -3433,6 +3489,7 @@ impl EditorView {
             ui.painter().with_clip_rect(text_rect).hline(x0..=x1, base, Stroke::new(1.0, theme::ACCENT_TEXT));
         }
         self.doc_rect = Rect::NOTHING;
+        self.doc_link = None;
         // La valeur du débogueur sous le mot ; la documentation sous elle (« en tête »).
         self.debug_card_at = self.debug_anchor.filter(|&a| a <= doc.rope.len_chars()).map(|a| {
             let (x, y) = char_pos(a);
@@ -3444,7 +3501,12 @@ impl EditorView {
             let below = if card.is_positive() && card.top() > y { card.bottom() + 4.0 } else { y + m.line_h + 4.0 };
             let above = below + 200.0 > rect.bottom() && y > rect.top() + 200.0;
             let at = if above { pos2(x - 12.0, y - 4.0) } else { pos2(x - 12.0, below.max(param_rect.bottom() + 6.0)) };
-            self.doc_rect = crate::docpop::draw(ui, dp, at, above, &m.font, bounds);
+            let key = dp.anchor.wrapping_mul(31).wrapping_add(dp.entries.len()).wrapping_mul(7).wrapping_add(usize::from(dp.short));
+            if self.doc_scroll.0 != key {
+                self.doc_scroll = (key, 0.0, 0.0);
+            }
+            let d = crate::docpop::draw(ui, dp, at, above, &m.font, bounds, self.doc_scroll.1);
+            (self.doc_rect, self.doc_link, self.doc_scroll.2) = (d.rect, d.link, d.max_scroll);
         }
 
         crate::prof::mark(&mut sp, "bulles d'aide");
