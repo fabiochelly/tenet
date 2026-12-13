@@ -43,27 +43,25 @@ lancements à chaud, médiane de 3 :
 
 | Éditeur | Temps |
 |---|---|
-| **Tenet** 0.1.3 | **0,22 s** |
-| Zed 1.32 | 0,75 s |
+| **Tenet** 0.1.7 | **0,15 s** |
+| Zed 1.32 (extension PHP) | 0,48 s |
 | VS Code 1.150 | 2,9 s |
 | IntelliJ IDEA 2026.3 | 9,6 s |
 
-<sub>Linux (Hyprland), même machine. VS Code et Zed avec un profil vierge, IntelliJ avec une configuration habituelle.</sub>
+<sub>Linux (Hyprland), même machine. VS Code avec un profil vierge, Zed avec un profil vierge et son
+extension PHP, IntelliJ avec une configuration habituelle.</sub>
 
 ## Mémoire
 
 Mémoire réellement occupée (PSS, tous les processus de l'éditeur additionnés) 60 s après
 l'ouverture du même dépôt Laravel :
 
-| Éditeur | Mémoire | Pic |
+| Éditeur | Mémoire | Ce qu'il a fait du projet |
 |---|---|---|
-| **Tenet** 0.1.3 | **196 Mo** | 246 Mo |
-| Zed 1.32 | 218 Mo | 218 Mo |
-| VS Code 1.150 | 825 Mo | 1 209 Mo |
-| IntelliJ IDEA 2026.3 | 3 853 Mo | 3 853 Mo |
-
-<sub>Tenet a indexé tout le projet (35 000 symboles) et analyse le PHP. Zed et VS Code, en profil
-vierge, n'avaient aucune extension PHP.</sub>
+| **Tenet** 0.1.7 | **150 Mo** · 264 Mo au premier lancement | tout le projet indexé (35 000 symboles), PHP analysé ; index repris du cache aux lancements suivants |
+| Zed 1.32 (extension PHP) | 236 Mo | rien d'analysé : aucun fichier ouvert, serveur de langage arrêté (projet non approuvé) |
+| VS Code 1.150 | 825 Mo | aucune extension PHP (profil vierge) |
+| IntelliJ IDEA 2026.3 | 3 853 Mo | projet indexé |
 
 ## Très gros fichiers
 
