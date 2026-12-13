@@ -139,6 +139,47 @@ fn telling(s: &str) -> bool {
     s.chars().filter(|c| c.is_alphanumeric()).count() >= 3
 }
 
+/// La réponse reprend la fin de la ligne déjà écrite avant le curseur (`return $this->get` →
+/// `$this->getName();`) : l'octet de la réponse où commence le texte nouveau. La plus longue
+/// reprise, partant du début d'un mot de la ligne, d'au moins deux caractères, comparée sans
+/// tenir compte des espaces (`$total=` pour `$total = `).
+fn line_overlap(before: &str, reply: &str) -> Option<usize> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let body_at = reply.len() - reply.trim_start().len();
+    let starts = before.char_indices().filter(|&(i, c)| !c.is_whitespace() && before[..i].chars().next_back().is_none_or(|p| !ident(p) || !ident(c)));
+    for (s, _) in starts {
+        let tail = &before[s..];
+        if tail.chars().filter(|c| !c.is_whitespace()).count() < 2 {
+            break;
+        }
+        let mut want = tail.chars().filter(|c| !c.is_whitespace()).peekable();
+        let mut end = None;
+        for (i, c) in reply[body_at..].char_indices() {
+            if c.is_whitespace() {
+                continue;
+            }
+            match want.next() {
+                Some(w) if w == c => {
+                    if want.peek().is_none() {
+                        end = Some(body_at + i + c.len_utf8());
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if let Some(end) = end {
+            // Les espaces tapés à la fin de la ligne ne sont pas redonnés.
+            let mut cut = end;
+            if tail.ends_with([' ', '\t']) {
+                cut += reply[end..].len() - reply[end..].trim_start_matches([' ', '\t']).len();
+            }
+            return Some(cut);
+        }
+    }
+    None
+}
+
 /// La réponse, prête à proposer : sans clôtures ```, sans ce qui recopie la fin du préfixe ni
 /// le début du suffixe, `max_lines` lignes au plus. Vide : pas de proposition.
 pub fn clean_reply(reply: &str, prefix: &str, suffix: &str, max_lines: usize) -> String {
@@ -147,6 +188,13 @@ pub fn clean_reply(reply: &str, prefix: &str, suffix: &str, max_lines: usize) ->
     if text.trim_start().starts_with("```") {
         let t = text.trim_start();
         text = t.find('\n').map(|i| t[i + 1..].to_string()).unwrap_or_default();
+    }
+    // Réponse entre accents graves, à la Markdown (`…`) : le code seul.
+    {
+        let t = text.trim();
+        if t.len() >= 2 && t.starts_with('`') && t.ends_with('`') && !t.starts_with("``") && t.matches('`').count() == 2 {
+            text = t[1..t.len() - 1].to_string();
+        }
     }
     let trimmed = text.trim_end();
     if trimmed.ends_with("```") {
@@ -158,6 +206,7 @@ pub fn clean_reply(reply: &str, prefix: &str, suffix: &str, max_lines: usize) ->
     // Recopie de la fin du préfixe (des lignes entières, ou le début de la ligne du curseur) :
     // la plus longue reprise, comparée sans l'indentation.
     let starts: Vec<usize> = std::iter::once(0).chain(prefix.match_indices('\n').map(|(i, _)| i + 1)).filter(|&s| s >= prefix.len().saturating_sub(PREFIX_CHARS)).collect();
+    let mut stripped = false;
     for &s in starts.iter().rev().take(12).collect::<Vec<_>>().iter().rev() {
         let tail = prefix[*s..].trim_start();
         if tail.trim().is_empty() || !(telling(tail) || tail.contains('\n')) {
@@ -166,8 +215,13 @@ pub fn clean_reply(reply: &str, prefix: &str, suffix: &str, max_lines: usize) ->
         let body = text.trim_start();
         if let Some(rest) = body.strip_prefix(tail) {
             text = rest.to_string();
+            stripped = true;
             break;
         }
+    }
+    // Reprise d'une partie seulement de la ligne du curseur, ou avec d'autres espaces.
+    if !stripped && let Some(cut) = line_overlap(before, &text) {
+        text = text[cut..].to_string();
     }
     // Curseur après l'indentation seule : la réponse ne la redonne pas.
     if before.chars().all(|c| c == ' ' || c == '\t') && !before.is_empty() {
@@ -583,6 +637,16 @@ mod tests {
         assert_eq!(clean_reply("    $total = $a + $b;", "function f() {\n    $total = ", "\n}", 5), "$a + $b;");
         // Lignes précédentes recopiées.
         assert_eq!(clean_reply("function add($a, $b) {\n    return $a + $b;", "<?php\nfunction add($a, $b) {\n    ", "\n}", 5), "return $a + $b;");
+        // Accents graves autour de la réponse.
+        assert_eq!(clean_reply("`!$uid && $mine_only) return ['1=0'];`", "    if (", ")\n", 5), "!$uid && $mine_only) return ['1=0'];");
+        // Fin de la ligne du curseur recopiée en partie, ou avec d'autres espaces.
+        assert_eq!(clean_reply("$this->getName();", "function f() {\n    return $this->get", "\n}", 5), "Name();");
+        assert_eq!(clean_reply("$total=$a + $b;", "function f() {\n    $total = ", "\n}", 5), "$a + $b;");
+        assert_eq!(clean_reply("in_array($x, $list)) {", "    if (in_arr", "\n}", 5), "ay($x, $list)) {");
+        assert_eq!(clean_reply("getName();", "    return $this->get", "", 5), "Name();");
+        // Une suite qui ne recopie rien reste entière.
+        assert_eq!(clean_reply("Name();", "    return $this->get", "", 5), "Name();");
+        assert_eq!(clean_reply("s[0];", "    $x = $item", "", 5), "s[0];");
         // Fin de la ligne du curseur déjà là.
         assert_eq!(clean_reply("$a, $b);", "foo(", ");\n", 5), "$a, $b");
         // Lignes suivantes recopiées.

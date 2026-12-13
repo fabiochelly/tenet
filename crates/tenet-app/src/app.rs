@@ -5904,6 +5904,7 @@ impl App {
                 }
                 crate::remoteview::Action::Message(m, err) => self.message = Some((m, err)),
                 crate::remoteview::Action::Manage => self.deploy_win.open(&self.root),
+                crate::remoteview::Action::Local => self.set_side_view(ctx, SideView::Project),
             }
         }
     }
@@ -6741,7 +6742,7 @@ impl App {
                         }
                         None => {
                             let can = !chosen_codes.is_empty();
-                            let g = ui.fonts_mut(|f| f.layout_no_wrap(if chosen_codes.len() == 1 { t("Message (1 fichier) :").to_string() } else { tr!("Message ({} fichiers) :", chosen_codes.len()) }, FontId::proportional(11.5), theme::TEXT));
+                            let g = ui.fonts_mut(|f| f.layout_no_wrap(if chosen_codes.len() == 1 { t("Écrire le message (1 fichier)").to_string() } else { tr!("Écrire le message ({} fichiers)", chosen_codes.len()) }, FontId::proportional(11.5), theme::TEXT));
                             let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 24.0), if can { Sense::click() } else { Sense::hover() });
                             let h = widgets::ease(ctx, resp.id, resp.hovered() && can);
                             let pt = ui.painter();

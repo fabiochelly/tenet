@@ -41,6 +41,8 @@ pub enum Action {
     Diff { title: String, path: PathBuf, left_label: String, left: String, right_label: String, right: String },
     Message(String, bool),
     Manage,
+    /// Déconnecté par le bouton de l'en-tête : retour à l'explorateur local.
+    Local,
 }
 
 /// Pourquoi un texte distant a été lu.
@@ -399,7 +401,10 @@ impl Remote {
                     self.connect(ctx, &d);
                 }
             }
-            Some(1) => self.disconnect(ctx, &d),
+            Some(1) => {
+                self.disconnect(ctx, &d);
+                out.push(Action::Local);
+            }
             _ => {}
         }
         let Some(root_dir) = root_dir else {

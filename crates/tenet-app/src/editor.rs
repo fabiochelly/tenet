@@ -694,6 +694,34 @@ pub struct Ghost {
     pub version: u64,
 }
 
+/// Fermetures (`)`, `]`, `}`) du texte sans ouverture avant elles, hors chaînes : celles qui
+/// ferment ce qui était ouvert avant le texte.
+pub(crate) fn unmatched_closers(text: &str) -> usize {
+    let (mut depth, mut lowest, mut quote) = (0i32, 0i32, None::<char>);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    lowest = lowest.min(depth);
+                }
+                _ => {}
+            },
+        }
+    }
+    (-lowest) as usize
+}
+
 impl Default for EditorView {
     fn default() -> Self {
         Self {
@@ -4273,7 +4301,13 @@ impl EditorView {
         let bytes = bytes.min(g.text.len());
         let (part, rest) = g.text.split_at(bytes);
         doc.seal_history();
-        doc.apply(vec![(g.pos..g.pos, part.to_string())], Kind::Other);
+        // Fermetures déjà là après le curseur (« ) » ajoutée avec « ( ») que la proposition
+        // ferme elle-même : remplacées, sinon elles resteraient en double après le code.
+        let line_end = doc.line_start(doc.line_of(g.pos)) + doc.line_text(doc.line_of(g.pos)).trim_end_matches(['\n', '\r']).chars().count();
+        let after: String = doc.rope.slice(g.pos..line_end.max(g.pos)).to_string();
+        let closers = after.trim_end();
+        let replace = if !closers.is_empty() && closers.chars().all(|c| ")]}".contains(c)) && unmatched_closers(part) >= closers.chars().count() { closers.chars().count() } else { 0 };
+        doc.apply(vec![(g.pos..g.pos + replace, part.to_string())], Kind::Other);
         let at = g.pos + part.chars().count();
         doc.set_cursor(at, false);
         doc.seal_history();
@@ -5670,5 +5704,17 @@ mod scrollbar_tests {
         let pill = look("pill", 0.0);
         assert_eq!(pill.shape(t).width(), 4.0);
         assert_eq!(pill.corner(pill.shape(t)), 2.0);
+    }
+}
+
+#[cfg(test)]
+mod ghost_tests_closers {
+    #[test]
+    fn closers_of_a_proposal() {
+        assert_eq!(super::unmatched_closers("!$uid && $mine_only) return ['1=0'];"), 1);
+        assert_eq!(super::unmatched_closers("$a, $b)"), 1);
+        assert_eq!(super::unmatched_closers("foo($x)"), 0);
+        assert_eq!(super::unmatched_closers("')' . $x"), 0);
+        assert_eq!(super::unmatched_closers("$x])"), 2);
     }
 }
