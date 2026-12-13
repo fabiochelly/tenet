@@ -539,6 +539,17 @@ mod tests {
         assert_eq!(head(&mut h).1, 0);
 
         palette(&mut h, "users@sav");
+        // La liste des fichiers du projet vient d'une tâche de fond : l'attendre.
+        for _ in 0..500 {
+            if matches!(&h.app.overlay, Overlay::Palette { goto, .. } if !goto.rows.is_empty()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            h.frame(Vec::new());
+        }
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
         assert!(matches!(&h.app.overlay, Overlay::Palette { goto, .. } if goto.rows.first().is_some_and(|r| r.main == "save")), "pas de symbole « save »");
         let (p, line, _) = head(&mut h);
         assert_eq!((p.as_deref(), line), (Some(b.as_path()), 7), "l'aperçu ne montre pas save()");
