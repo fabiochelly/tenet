@@ -83,7 +83,7 @@ par octet de PHP) : un éditeur qui le garde le dit, un éditeur qui le coupe au
 
 <sub>Jusqu'à 5 Mo, Tenet garde l'arbre complet du fichier (toutes les fonctions) ; au-delà, seulement
 celui de la partie affichée, le plan, les replis et les erreurs de syntaxe venant d'un parcours du
-fichier par morceaux. Tenet (version en cours, après 0.1.7) pour le PHP de 10 Mo, 0.1.3 pour les autres lignes. Zed avec l'extension PHP
+fichier par morceaux. Tenet 0.1.8 pour le PHP de 10 Mo, 0.1.3 pour les autres lignes. Zed avec l'extension PHP
 (arbre tree-sitter, comme Tenet), en mode restreint : sans serveur de langage. ¹ Limite de mémoire
 de la mesure atteinte. ² Surtout le fichier projeté en mémoire (mmap), que le système reprend à
 volonté. Au-delà de 32 Mo, Tenet passe en mode « texte brut » : coloration des seules lignes
