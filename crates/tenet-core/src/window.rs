@@ -34,11 +34,27 @@ use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 use crate::Language;
 use crate::outline::{DeclKey, OutlineItem};
 
-/// Au-delà (octets), la syntaxe n'analyse qu'une fenêtre. 2 Mo, c'est un arbre complet
-/// d'environ 90 Mo (45 octets par octet) : en dessous, le gain ne vaut pas de restreindre les
-/// analyses qui lisent l'arbre entier ; au-dessus, l'arbre complet dépasse vite la mémoire du
-/// reste de l'application, quand la fenêtre (voir [`MARGIN`]) reste vers 20 à 40 Mo.
-pub const WINDOW_BYTES: usize = 2 << 20;
+/// Au-delà (octets), la syntaxe n'analyse qu'une fenêtre. 5 Mo, c'est un arbre complet
+/// d'environ 225 Mo (45 à 49 octets par octet), accepté pour garder jusque-là toutes les
+/// analyses qui lisent l'arbre entier ; au-dessus, l'arbre complet dépasse de loin la mémoire du
+/// reste de l'application, quand la fenêtre (voir [`MARGIN`]) reste vers 15 à 40 Mo.
+pub const WINDOW_BYTES: usize = 5 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests : un autre seuil pour ce fil (des fichiers de 3 Mo, analysés en entier bien plus
+    /// vite que 6 Mo pour comparer).
+    pub(crate) static TEST_WINDOW_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Le seuil [`WINDOW_BYTES`] (en test, celui que fixe le test pour son fil).
+pub(crate) fn window_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(v) = TEST_WINDOW_BYTES.with(|c| c.get()) {
+        return v;
+    }
+    WINDOW_BYTES
+}
 
 /// Taille visée d'un morceau d'analyse (et donc l'écart entre deux points de reprise) :
 /// environ 6 Mo d'arbre, libéré aussitôt. Plus petit, la fenêtre suivrait la vue de plus près,
@@ -53,6 +69,7 @@ pub const MARGIN: usize = 160 << 10;
 
 /// Corps de fenêtre au-delà duquel elle est abandonnée (un collage de plusieurs Mo y a été
 /// fait) : la suivante se reconstruit autour de la vue plutôt que de réanalyser tout le collage.
+/// Indépendant de [`WINDOW_BYTES`] : une fenêtre ordinaire fait 250 à 520 Ko.
 pub const MAX_BODY: usize = 2 << 20;
 
 /// Un point où l'analyse peut reprendre : un début de ligne, les en-têtes des blocs qui
@@ -909,7 +926,11 @@ impl Window {
                 self.known = known;
                 tidy(&mut self.known);
             }
-            self.whole = Some(Arc::new(whole));
+            // L'ancien parcours (des dizaines de milliers d'éléments, de chaînes) est libéré sur
+            // un autre fil : 10 à 20 ms qui figeaient une image.
+            if let Some(old) = self.whole.replace(Arc::new(whole)) {
+                std::thread::spawn(move || drop(old));
+            }
             self.dirty = job.dirty;
             adopted = true;
         }

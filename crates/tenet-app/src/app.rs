@@ -7565,7 +7565,7 @@ impl App {
         let (test_marks, test_states) = match self.tabs.get(self.active) {
             Some(Tab::Editor(t)) if t.doc.path.as_deref().is_some_and(crate::testrun::candidate) => {
                 let path = t.doc.path.clone().unwrap_or_default();
-                let marks = self.tests.marks(&ctx, &path, t.doc.version(), || t.doc.rope.to_string());
+                let marks = self.tests.marks(&ctx, &path, t.doc.text_version(), &t.doc.rope);
                 let states = self.tests.states(&path, &marks);
                 (marks, states)
             }

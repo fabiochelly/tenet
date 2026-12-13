@@ -79,6 +79,11 @@ pub struct Document {
     syntax: Option<Syntax>,
     local_marks: Option<(u64, crate::locals::LocalMarks)>,
     version: u64,
+    /// Versions dues à une analyse reprise d'un autre fil, le texte restant le même (voir
+    /// `text_version`).
+    syntax_bumps: u64,
+    /// Gros fichier : les lignes que montre l'éditeur (voir `set_view_lines`).
+    view_lines: Range<usize>,
     saved_version: u64,
     outline: Option<(u64, Vec<OutlineItem>)>,
     /// Ce que le dernier calcul de la structure a appris (voir outline::Reuse).
@@ -267,6 +272,8 @@ impl Document {
             outline_reuse: None,
             outline_job: None,
             outline_stamp: 0,
+            syntax_bumps: 0,
+            view_lines: 0..0,
             folds: Vec::new(),
             last_edit_us: 0,
             surround: true,
@@ -418,6 +425,12 @@ impl Document {
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Ne change qu'avec le texte (pas quand un arbre analysé sur un autre fil arrive : la
+    /// fenêtre d'un gros fichier qui suit la vue) : clé de ce qui ne lit que le texte.
+    pub fn text_version(&self) -> u64 {
+        self.version - self.syntax_bumps
     }
 
     /// Le fichier a changé sur le disque (autre programme, checkout, pull…) : le tampon prend
@@ -1039,6 +1052,7 @@ impl Document {
     /// (refaite sur un autre fil, voir `poll_syntax`). Sans effet sur un fichier ordinaire.
     pub fn set_view_lines(&mut self, lines: Range<usize>) {
         if self.syntax.as_ref().is_some_and(|s| s.covered().is_some()) {
+            self.view_lines = lines.clone();
             let n = self.len_lines();
             let a = self.rope.line_to_byte(lines.start.min(n));
             let b = self.rope.line_to_byte(lines.end.min(n));
@@ -1058,6 +1072,11 @@ impl Document {
     /// n'en voit qu'une partie), pour les inspections. None : à lire dans l'arbre.
     pub fn php_decls(&self) -> Option<&crate::phpcheck::Decls> {
         self.syntax.as_ref()?.whole()?.php.as_ref()
+    }
+
+    /// Gros fichier : le dernier parcours du fichier entier, partagé (pour un autre fil).
+    pub fn whole_scan(&self) -> Option<std::sync::Arc<crate::window::Whole>> {
+        self.syntax.as_ref()?.whole_shared()
     }
 
     /// Coloration d'une partie d'une ligne (colonnes `cols`) : pour les lignes très longues,
@@ -1135,6 +1154,7 @@ impl Document {
         }
         let clean = !self.is_dirty();
         self.version += 1;
+        self.syntax_bumps += 1;
         if clean {
             self.saved_version = self.version;
         }
@@ -1177,6 +1197,24 @@ impl Document {
     /// Une structure se calcule sur un autre fil (gros fichier) : à redemander bientôt.
     pub fn outline_pending(&self) -> bool {
         self.outline_job.is_some() || self.syntax.as_ref().is_some_and(|s| s.scanning())
+    }
+
+    /// Change quand la structure peut avoir changé : la version du texte, ou pour un gros
+    /// fichier le parcours du fichier entier (la fenêtre qui suit la vue fait avancer la version
+    /// sans rien y changer). Clé des caches tirés de la structure (marques d'héritage, compteurs
+    /// d'usages, séparateurs).
+    pub fn outline_key(&self) -> u64 {
+        if self.windowed() { self.outline_stamp | 1 << 63 } else { self.version }
+    }
+
+    /// Gros fichier : les lignes autour de la vue (de 4 000 à 6 000) dont les marques tirées de
+    /// la structure (héritage, compteurs d'usages) se calculent ; ses dizaines de milliers de
+    /// déclarations coûtaient 15 ms à chaque parcours du fichier entier. Change par sauts de
+    /// 2 000 lignes. None : tout le fichier.
+    pub fn outline_band(&self) -> Option<Range<usize>> {
+        const STEP: usize = 2000;
+        let v = &self.view_lines;
+        self.windowed().then(|| (v.start / STEP).saturating_sub(1) * STEP..(v.end / STEP + 2) * STEP)
     }
 
     /// Gros fichier : la structure du dernier parcours du fichier entier (vide avant le premier).
@@ -1235,9 +1273,9 @@ impl Document {
             return Vec::new();
         }
         let (a, b) = (self.rope.line_to_byte(lines.start), self.rope.line_to_byte(end_line));
-        // Le texte des appels seulement : les nœuds n'ont besoin que de leurs octets.
-        let src = self.rope.to_string();
-        let mut calls = crate::signature::calls_in(self.language, tree.root_node(), src.as_bytes(), a..b);
+        // Les noms lus dans la corde : copier tout le texte (10 ms pour 10 Mo) à chaque bande
+        // d'indications coûtait une image du défilement d'un gros fichier.
+        let mut calls = crate::signature::calls_in(self.language, tree.root_node(), &self.rope, a..b);
         for c in &mut calls {
             for arg in &mut c.args {
                 arg.0 = self.rope.byte_to_char(arg.0);
@@ -1292,7 +1330,14 @@ impl Document {
     /// Lignes qui reçoivent un séparateur : au-dessus de chaque méthode ou fonction, sauf la
     /// première d'un bloc (juste après l'accolade ou les deux-points qui l'ouvrent).
     pub fn separator_lines(&mut self) -> Vec<usize> {
-        let mut tops: Vec<usize> = self.outline().iter().filter(|i| i.kind != ItemKind::Class).map(|i| i.top_line).collect();
+        self.separator_lines_in(0..usize::MAX)
+    }
+
+    /// [`Self::separator_lines`] parmi `lines` seulement : un gros fichier a des dizaines de
+    /// milliers de déclarations, dont la vue ne montre que quelques-unes (le texte au-dessus de
+    /// chacune coûtait 30 ms pour 40 000).
+    pub fn separator_lines_in(&mut self, lines: Range<usize>) -> Vec<usize> {
+        let mut tops: Vec<usize> = self.outline().iter().filter(|i| i.kind != ItemKind::Class && lines.contains(&i.top_line)).map(|i| i.top_line).collect();
         // Plusieurs déclarations sur une ligne (minifié) : la ligne une fois.
         tops.sort_unstable();
         tops.dedup();

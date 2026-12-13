@@ -166,6 +166,12 @@ fn nodes_in(tree: &Tree, r: &Range<usize>) -> Vec<(usize, usize, u16)> {
     out
 }
 
+/// Fenêtre dès 2 Mo pour ce fil : des fichiers de 3 Mo suffisent (l'analyse complète qui sert de
+/// référence va deux fois plus vite qu'au-delà du vrai seuil).
+fn small_threshold() {
+    TEST_WINDOW_BYTES.with(|c| c.set(Some(2 << 20)));
+}
+
 /// Les erreurs de syntaxe de l'analyse complète, comme les donne `Document::syntax_errors`.
 fn full_errors(rope: &Rope, full: &Tree) -> Vec<(Range<usize>, String)> {
     let len = rope.len_chars();
@@ -224,6 +230,7 @@ fn full_highlights(doc: &Document, full: &Tree, lines: Range<usize>) -> Vec<Vec<
 
 #[test]
 fn window_matches_full_parse_across_the_file() {
+    small_threshold();
     let text = php_file(3 << 20);
     let mut doc = Document::new(&text, Language::Php);
     let full = full_tree(Language::Php, &doc.rope);
@@ -243,6 +250,7 @@ fn window_matches_full_parse_across_the_file() {
 
 #[test]
 fn window_inside_one_huge_class() {
+    small_threshold();
     let text = php_one_class(3 << 20);
     let mut doc = Document::new(&text, Language::Php);
     let full = full_tree(Language::Php, &doc.rope);
@@ -259,6 +267,7 @@ fn window_inside_one_huge_class() {
 
 #[test]
 fn outline_folds_and_errors_of_the_whole_file() {
+    small_threshold();
     // Quelques erreurs de syntaxe, loin les unes des autres.
     let mut text = php_file(3 << 20);
     for frac in [0.2, 0.6, 0.9] {
@@ -291,6 +300,7 @@ fn outline_folds_and_errors_of_the_whole_file() {
 
 #[test]
 fn edits_inside_and_outside_the_window() {
+    small_threshold();
     let text = php_file(3 << 20);
     let mut doc = Document::new(&text, Language::Php);
     let line = doc.len_lines() / 2;
@@ -327,6 +337,7 @@ fn edits_inside_and_outside_the_window() {
 
 #[test]
 fn replacing_everything_rebuilds_a_window() {
+    small_threshold();
     let text = php_file(3 << 20);
     let mut doc = Document::new(&text, Language::Php);
     let line = doc.len_lines() / 3;
@@ -350,6 +361,7 @@ fn replacing_everything_rebuilds_a_window() {
 /// Un JSON, et du JavaScript : la règle des points de reprise ne dépend pas de la grammaire.
 #[test]
 fn other_languages() {
+    small_threshold();
     let mut json = String::from("{\n  \"items\": [\n");
     let mut i = 0;
     while json.len() < 3 << 20 {
@@ -371,6 +383,14 @@ fn other_languages() {
         settle(&mut doc);
         check_window(&doc, &full);
     }
+}
+
+/// Sous le vrai seuil, l'arbre entier : un fichier de 3 Mo garde toutes les analyses.
+#[test]
+fn below_the_threshold_the_whole_tree() {
+    let doc = Document::new(&php_file(3 << 20), Language::Php);
+    assert!(!doc.windowed());
+    assert_eq!(doc.tree().unwrap().root_node().end_byte(), doc.rope.len_bytes());
 }
 
 #[test]
@@ -395,5 +415,7 @@ fn shifting_ranges_and_restarts() {
     assert_eq!(r.shifted(&e(500, 500, 501)), None);
     assert_eq!(r.shifted(&e(600, 610, 600)).map(|r| r.at), Some(500));
 }
+
+
 
 

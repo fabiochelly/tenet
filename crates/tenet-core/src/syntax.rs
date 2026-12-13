@@ -720,8 +720,8 @@ const MAX_TRACKED_EDITS: usize = 1000;
 /// Au-delà, une analyse ralentirait la frappe.
 const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
 
-/// L'arbre d'une fenêtre remplacée est libéré sur un autre fil : des centaines de milliers de
-/// nœuds, plusieurs ms qui figeraient une image du défilement.
+/// L'arbre d'une fenêtre remplacée (déplacée, ou réanalysée après une frappe) est libéré sur un
+/// autre fil : des centaines de milliers de nœuds, plusieurs ms qui figeraient une image.
 fn drop_elsewhere(tree: Option<Tree>) {
     if let Some(tree) = tree {
         std::thread::spawn(move || drop(tree));
@@ -746,7 +746,7 @@ impl Syntax {
         let mut parser = Parser::new();
         parser.set_language(&grammar(lang)?).ok()?;
         // Gros texte : la fenêtre du début seulement (la vue la déplacera), jamais l'arbre entier.
-        let big = windowable && rope.len_bytes() > crate::window::WINDOW_BYTES;
+        let big = windowable && rope.len_bytes() > crate::window::window_bytes();
         let mut window = big.then(|| Box::new(crate::window::Window::new(rope.len_bytes())));
         let mut parse = |parser: &mut Parser| match &mut window {
             Some(w) => {
@@ -765,7 +765,14 @@ impl Syntax {
                 (compiling.join().ok().flatten(), tree)
             }),
         };
-        Some(Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false, edits: 0, untracked: false, window, windowable })
+        let syntax = Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false, edits: 0, untracked: false, window, windowable };
+        if big {
+            // Un gros fichier s'ouvre sur un autre fil (voir `Document::open`) : ses premières
+            // lignes y sont colorées une fois, ce qui compile les langages injectés qu'elles
+            // contiennent (HTML d'un heredoc : 20 à 30 ms) hors de la première image.
+            let _ = syntax.highlight_lines(rope, 0..200);
+        }
+        Some(syntax)
     }
 
     /// L'arbre : celui du texte entier, ou pour un gros texte celui de la fenêtre (voir
@@ -797,7 +804,7 @@ impl Syntax {
     /// gros texte (ASYNC_REPARSE_BYTES) l'est sur un autre fil : voir `poll`. Une fenêtre (voir
     /// `window`) n'est réanalysée que si les modifications ont touché son texte.
     pub fn reparse(&mut self, rope: &Rope) {
-        if self.windowable && self.window.is_none() && rope.len_bytes() > crate::window::WINDOW_BYTES {
+        if self.windowable && self.window.is_none() && rope.len_bytes() > crate::window::window_bytes() {
             // Un collage a fait d'un petit texte un gros : il passe à la fenêtre, refaite sur un
             // autre fil autour de la vue (l'arbre actuel, décalé, sert en attendant).
             let mut w = crate::window::Window::new(rope.len_bytes());
@@ -843,7 +850,7 @@ impl Syntax {
                     }
                 }
                 let old = self.tree.replace(tree);
-                if moved {
+                if moved || self.window.is_some() {
                     drop_elsewhere(old);
                 }
                 adopted = true;
@@ -935,6 +942,11 @@ impl Syntax {
     /// fait morceau par morceau sur un autre fil. Il peut dater de quelques modifications.
     pub fn whole(&self) -> Option<&crate::window::Whole> {
         self.window.as_ref()?.whole.as_deref()
+    }
+
+    /// [`Self::whole`], partagé (pour un autre fil).
+    pub fn whole_shared(&self) -> Option<std::sync::Arc<crate::window::Whole>> {
+        self.window.as_ref()?.whole.clone()
     }
 
     /// Gros texte : un parcours du fichier entier est en cours (ou à lancer).

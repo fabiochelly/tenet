@@ -62,6 +62,28 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
 }
 
+/// Un texte source dont lire des plages d'octets : tout le texte copié, ou la corde d'un
+/// document (un gros fichier ne se copie pas pour les quelques noms qu'on en lit).
+pub trait Src {
+    fn get(&self, r: Range<usize>) -> std::borrow::Cow<'_, str>;
+}
+
+impl Src for [u8] {
+    fn get(&self, r: Range<usize>) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(std::str::from_utf8(&self[r]).unwrap_or(""))
+    }
+}
+
+impl Src for Rope {
+    fn get(&self, r: Range<usize>) -> std::borrow::Cow<'_, str> {
+        self.get_byte_slice(r).map_or(std::borrow::Cow::Borrowed(""), std::borrow::Cow::from)
+    }
+}
+
+fn txt<'a, S: Src + ?Sized>(n: Node, src: &'a S) -> std::borrow::Cow<'a, str> {
+    src.get(n.byte_range())
+}
+
 fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -443,11 +465,11 @@ fn py_params(params: Node, src: &[u8], skip_self: bool) -> Vec<Param> {
 }
 
 /// Nom de la classe (ou interface) qui contient un nœud.
-fn container_of(node: Node, src: &[u8]) -> String {
+fn container_of<S: Src + ?Sized>(node: Node, src: &S) -> String {
     let mut up = node.parent();
     while let Some(p) = up {
         if matches!(p.kind(), "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" | "class_definition" | "class" | "abstract_class_declaration") {
-            return p.child_by_field_name("name").map(|n| text(n, src).to_string()).unwrap_or_default();
+            return p.child_by_field_name("name").map(|n| txt(n, src).into_owned()).unwrap_or_default();
         }
         up = p.parent();
     }
@@ -758,42 +780,42 @@ fn callee_text(lang: Language, before: &str, class: &str) -> Option<(String, Rec
     Some((name.to_string(), Receiver::None))
 }
 
-fn this_class(node: Node, src: &[u8]) -> String {
+fn this_class<S: Src + ?Sized>(node: Node, src: &S) -> String {
     container_of(node, src)
 }
 
 /// Nom appelé et receveur d'un nœud d'appel.
-fn callee(lang: Language, call: Node, src: &[u8]) -> Option<(String, Receiver)> {
+fn callee<S: Src + ?Sized>(lang: Language, call: Node, src: &S) -> Option<(String, Receiver)> {
     let last = |s: &str| s.rsplit(['\\', '.']).next().unwrap_or(s).to_string();
     match (lang, call.kind()) {
-        (Language::Php, "function_call_expression") => Some((last(text(call.child_by_field_name("function")?, src)), Receiver::None)),
+        (Language::Php, "function_call_expression") => Some((last(&txt(call.child_by_field_name("function")?, src)), Receiver::None)),
         (Language::Php, "member_call_expression" | "nullsafe_member_call_expression") => {
-            let name = text(call.child_by_field_name("name")?, src).to_string();
-            let obj = call.child_by_field_name("object").map(|o| text(o, src)).unwrap_or("");
+            let name = txt(call.child_by_field_name("name")?, src).to_string();
+            let obj = call.child_by_field_name("object").map(|o| txt(o, src)).unwrap_or_default();
             Some((name, if obj == "$this" { Receiver::This(this_class(call, src)) } else { Receiver::Unknown }))
         }
         (Language::Php, "scoped_call_expression") => {
-            let name = text(call.child_by_field_name("name")?, src).to_string();
-            let scope = call.child_by_field_name("scope").map(|o| text(o, src)).unwrap_or("");
+            let name = txt(call.child_by_field_name("name")?, src).to_string();
+            let scope = call.child_by_field_name("scope").map(|o| txt(o, src)).unwrap_or_default();
             let recv = match scope.to_ascii_lowercase().as_str() {
                 "self" | "static" | "parent" => Receiver::This(this_class(call, src)),
-                _ => Receiver::Class(last(scope)),
+                _ => Receiver::Class(last(&scope)),
             };
             Some((name, recv))
         }
         (Language::Php, "object_creation_expression") => {
             let mut c = call.walk();
-            let class = call.named_children(&mut c).find(|n| matches!(n.kind(), "name" | "qualified_name")).map(|n| last(text(n, src)))?;
+            let class = call.named_children(&mut c).find(|n| matches!(n.kind(), "name" | "qualified_name")).map(|n| last(&txt(n, src)))?;
             Some(("__construct".into(), Receiver::Class(class)))
         }
         (Language::JavaScript | Language::TypeScript | Language::Tsx, "call_expression") => {
             let f = call.child_by_field_name("function")?;
             match f.kind() {
-                "identifier" => Some((text(f, src).to_string(), Receiver::None)),
+                "identifier" => Some((txt(f, src).to_string(), Receiver::None)),
                 "member_expression" => {
-                    let name = text(f.child_by_field_name("property")?, src).to_string();
+                    let name = txt(f.child_by_field_name("property")?, src).to_string();
                     let obj = f.child_by_field_name("object")?;
-                    let recv = match (obj.kind(), text(obj, src)) {
+                    let recv = match (obj.kind(), &*txt(obj, src)) {
                         ("this", _) => Receiver::This(this_class(call, src)),
                         ("identifier", o) => Receiver::Class(o.to_string()),
                         _ => Receiver::Unknown,
@@ -805,15 +827,15 @@ fn callee(lang: Language, call: Node, src: &[u8]) -> Option<(String, Receiver)> 
         }
         (Language::JavaScript | Language::TypeScript | Language::Tsx, "new_expression") => {
             let c = call.child_by_field_name("constructor")?;
-            Some(("constructor".into(), Receiver::Class(last(text(c, src)))))
+            Some(("constructor".into(), Receiver::Class(last(&txt(c, src)))))
         }
         (Language::Python, "call") => {
             let f = call.child_by_field_name("function")?;
             match f.kind() {
-                "identifier" => Some((text(f, src).to_string(), Receiver::None)),
+                "identifier" => Some((txt(f, src).to_string(), Receiver::None)),
                 "attribute" => {
-                    let name = text(f.child_by_field_name("attribute")?, src).to_string();
-                    let obj = f.child_by_field_name("object").map(|o| text(o, src)).unwrap_or("");
+                    let name = txt(f.child_by_field_name("attribute")?, src).to_string();
+                    let obj = f.child_by_field_name("object").map(|o| txt(o, src)).unwrap_or_default();
                     Some((name, if obj == "self" || obj == "cls" { Receiver::This(this_class(call, src)) } else { Receiver::Unknown }))
                 }
                 _ => None,
@@ -843,7 +865,7 @@ fn is_literal(lang: Language, n: Node) -> bool {
 }
 
 /// Les appels dont les arguments commencent dans la plage d'octets donnée.
-pub fn calls_in(lang: Language, root: Node, src: &[u8], range: Range<usize>) -> Vec<CallArgs> {
+pub fn calls_in<S: Src + ?Sized>(lang: Language, root: Node, src: &S, range: Range<usize>) -> Vec<CallArgs> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {

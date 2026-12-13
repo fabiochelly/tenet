@@ -411,20 +411,28 @@ impl Inspector {
             // Gros fichier : l'arbre ne couvre qu'une fenêtre autour de la vue (ses inspections
             // aussi), et ce que déclare le fichier vient de son parcours entier, sans quoi une
             // classe déclarée hors de la fenêtre paraîtrait inconnue. Parcours en cours : attendu.
-            let whole = match (doc.windowed(), doc.php_decls()) {
-                (true, None) => {
-                    ctx.request_repaint_after(Duration::from_millis(160));
-                    return out;
-                }
-                (_, decls) => decls.cloned(),
-            };
+            let whole = doc.whole_scan();
+            if doc.windowed() && whole.as_ref().is_none_or(|w| w.php.is_none()) {
+                ctx.request_repaint_after(Duration::from_millis(160));
+                return out;
+            }
             self.pending = None;
             self.file_running = true;
-            let text = doc.rope.to_string();
+            // Copiés sur le fil du calcul : 10 Mo de texte et des dizaines de milliers de
+            // déclarations coûtaient une image.
+            let rope = doc.rope.clone();
             let (tx, ctx, path, rel) = (self.tx.clone(), ctx.clone(), path.to_path_buf(), path.strip_prefix(root).unwrap_or(path).to_path_buf());
             std::thread::spawn(move || {
-                let live = whole.unwrap_or_else(|| phpcheck::declarations(tree.root_node(), text.as_bytes()));
-                let view = View { index: index.as_deref(), skip: Some(&rel), live: Some(&live) };
+                let text = rope.to_string();
+                let read;
+                let live = match whole.as_ref().and_then(|w| w.php.as_ref()) {
+                    Some(decls) => decls,
+                    None => {
+                        read = phpcheck::declarations(tree.root_node(), text.as_bytes());
+                        &read
+                    }
+                };
+                let view = View { index: index.as_deref(), skip: Some(&rel), live: Some(live) };
                 let found = phpcheck::check(tree.root_node(), text.as_bytes(), &view);
                 let _ = tx.send(Msg::File(path, version, diagnostics(&found, &text)));
                 ctx.request_repaint();

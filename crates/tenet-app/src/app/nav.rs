@@ -13,6 +13,9 @@ use tenet_core::typeinfer::{Infer, Sym};
 pub(super) struct TabNav {
     /// Marques d'héritage : (version du document, index du projet, marques de la gouttière).
     pub inherit: (u64, usize, Arc<Vec<crate::editor::GutterMark>>),
+    /// Gros fichier : les lignes dont les marques ont été calculées (voir
+    /// `Document::outline_band`) ; None : tout le fichier.
+    pub inherit_band: Option<Range<usize>>,
     /// Les mêmes, telles que la hiérarchie les donne (cibles des clics).
     pub marks: Arc<Vec<Mark>>,
     /// Durée du dernier calcul des marques, en µs.
@@ -24,6 +27,20 @@ pub(super) struct TabNav {
     pub counts_job: Option<(usize, Arc<Mutex<Option<HashMap<(Option<String>, String), u32>>>>, StopOnDrop)>,
     /// Les mêmes par ligne, pour la version du document : (version, index, ligne → nombre).
     pub chips: (u64, usize, Arc<HashMap<usize, u32>>),
+    /// Comme `inherit_band`, pour `chips`.
+    pub chips_band: Option<Range<usize>>,
+}
+
+/// Les éléments de la structure qui touchent `band` (tout, sans bande), depuis la dernière
+/// déclaration de premier niveau qui la précède : leurs classes englobantes restent connues.
+pub(super) fn banded(outline: &[tenet_core::outline::OutlineItem], band: Option<Range<usize>>) -> &[tenet_core::outline::OutlineItem] {
+    let Some(band) = band else { return outline };
+    let mut a = outline.partition_point(|i| i.line < band.start);
+    while a > 0 && outline[a].depth > 0 {
+        a -= 1;
+    }
+    let b = outline.partition_point(|i| i.line < band.end).max(a);
+    &outline[a..b]
 }
 
 /// Un drapeau d'arrêt levé quand on le lâche.
@@ -92,7 +109,8 @@ impl App {
         let ptr = Arc::as_ptr(&index) as usize;
         let root = self.root.clone();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
-        if t.nav.inherit.0 == t.doc.version() && t.nav.inherit.1 == ptr {
+        let band = t.doc.outline_band();
+        if t.nav.inherit.0 == t.doc.outline_key() && t.nav.inherit.1 == ptr && t.nav.inherit_band == band {
             return;
         }
         // Gros fichier : sa structure arrive d'un autre fil ; les marques attendent.
@@ -101,13 +119,13 @@ impl App {
             return;
         }
         let started = Instant::now();
-        let version = t.doc.version();
+        let version = t.doc.outline_key();
         let Some(family) = Family::of(t.doc.language) else {
             t.nav.inherit = (version, ptr, Default::default());
             return;
         };
         let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
-        let items = outline_items(t.doc.outline());
+        let items = outline_items(banded(t.doc.outline(), band.clone()));
         let list: Vec<Item> = items.iter().map(|(is_class, name, line, container)| Item { is_class: *is_class, name, line: *line, container: container.as_deref() }).collect();
         let h = &index.hierarchy;
         let marks = h.marks(family, rel.as_deref(), &list);
@@ -134,6 +152,7 @@ impl App {
             })
             .collect();
         t.nav.inherit = (version, ptr, Arc::new(gutter));
+        t.nav.inherit_band = band;
         t.nav.marks = Arc::new(marks);
         t.nav.us = started.elapsed().as_micros() as u64;
         if std::env::var_os("TENET_NAV_DEBUG").is_some() {
@@ -574,19 +593,22 @@ impl App {
         }
         // Par ligne, pour la version affichée.
         let counts_ptr = Arc::as_ptr(&t.nav.counts.2) as usize;
-        if !pending && t.nav.counts.0 == ptr && (t.nav.chips.0 != t.doc.version() || t.nav.chips.1 != counts_ptr) {
+        let band = t.doc.outline_band();
+        if !pending && t.nav.counts.0 == ptr && (t.nav.chips.0 != t.doc.outline_key() || t.nav.chips.1 != counts_ptr || t.nav.chips_band != band) {
             let mut by_line = HashMap::new();
-            for (_, name, line, container) in outline_items(t.doc.outline()) {
+            let outline = banded(t.doc.outline(), band.clone());
+            for (_, name, line, container) in outline_items(outline) {
                 if let Some(&n) = t.nav.counts.2.get(&(container, name)) {
                     by_line.insert(line, n);
                 }
             }
-            for it in t.doc.outline().iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0) {
+            for it in outline.iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0) {
                 if let Some(&n) = t.nav.counts.2.get(&(None, it.name.clone())) {
                     by_line.insert(it.line, n);
                 }
             }
-            t.nav.chips = (t.doc.version(), counts_ptr, Arc::new(by_line));
+            t.nav.chips = (t.doc.outline_key(), counts_ptr, Arc::new(by_line));
+            t.nav.chips_band = band;
         }
     }
 }

@@ -524,7 +524,8 @@ pub struct EditorView {
     /// Coloration des parties affichées des lignes très longues : (ligne, colonnes).
     long_highlights: (u64, HashMap<(usize, usize, usize), Vec<(usize, usize, Highlight)>>),
     /// (version, structure : voir Document::outline_stamp), lignes.
-    separators: ((u64, u64), HashSet<usize>),
+    /// (version, structure), lignes examinées, lignes qui ont un séparateur.
+    separators: ((u64, u64), Range<usize>, HashSet<usize>),
     fold_marks: (u64, HashMap<usize, bool>),
     /// Lignes visibles où commence un `return` : (version, première, dernière ligne, lignes).
     return_marks: (u64, usize, usize, HashSet<usize>),
@@ -738,7 +739,7 @@ impl Default for EditorView {
             max_width: 0.0,
             highlights: (u64::MAX, HashMap::new()),
             long_highlights: (u64::MAX, HashMap::new()),
-            separators: ((u64::MAX, 0), HashSet::new()),
+            separators: ((u64::MAX, 0), 0..0, HashSet::new()),
             fold_marks: (u64::MAX, HashMap::new()),
             return_marks: (u64::MAX, 0, 0, HashSet::new()),
             block: (u64::MAX, 0, None),
@@ -2372,12 +2373,16 @@ impl EditorView {
             crate::prof::mark(&mut sp, "structure");
         }
         // Gros fichier : la structure vient du parcours du fichier entier, que la fenêtre de
-        // l'arbre qui suit la vue (une version de plus) ne change pas ; ses 40 000 éléments
-        // coûtaient 40 ms à chaque déplacement.
-        let key = (if doc.windowed() { 0 } else { doc.version() }, doc.outline_stamp());
-        if opts.separators && self.separators.0 != key {
-            let lines = doc.separator_lines().into_iter().collect();
-            self.separators = (key, lines);
+        // l'arbre qui suit la vue (une version de plus) ne change pas ; et seules les lignes
+        // autour de la vue sont examinées (ses 40 000 éléments coûtaient 30 ms).
+        let windowed = doc.windowed();
+        let key = (doc.outline_key(), doc.outline_stamp());
+        let shown = lines.first().copied().unwrap_or(0)..lines.last().map_or(0, |l| l + 1);
+        let seen = &self.separators.1;
+        if opts.separators && (self.separators.0 != key || shown.start < seen.start || shown.end > seen.end) {
+            let range = if windowed { shown.start.saturating_sub(500)..shown.end + 500 } else { 0..usize::MAX };
+            let found = doc.separator_lines_in(range.clone()).into_iter().collect();
+            self.separators = (key, range, found);
         }
         crate::prof::mark(&mut sp, "séparateurs");
         if self.fold_marks.0 != doc.version() {
@@ -2855,7 +2860,7 @@ impl EditorView {
                 }
             }
             // Séparateur de méthodes
-            if opts.separators && self.separators.1.contains(&line) && member.is_none_or(|(a, _)| a != line) {
+            if opts.separators && self.separators.2.contains(&line) && member.is_none_or(|(a, _)| a != line) {
                 text_painter.hline(text_rect.left()..=text_rect.right(), y.round() + 0.5, Stroke::new(1.0, theme::SEPARATOR));
             }
             // Couple de délimiteurs
