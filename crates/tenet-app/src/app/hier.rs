@@ -1,4 +1,4 @@
-//! Hiérarchie des types (Ctrl-H) et des appels (Ctrl-Alt-H), dans le panneau de gauche : un
+//! Hiérarchie des types (Ctrl-Maj-H) et des appels (Ctrl-Alt-H), dans le panneau de gauche : un
 //! arbre qui se déplie à la demande. Les types viennent de la hiérarchie de l'index ; les
 //! appelants et les appelés, des références des fichiers (`usagesearch`), calculées sur un
 //! autre fil à chaque dépliage.
@@ -227,7 +227,7 @@ fn callees(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
 }
 
 impl App {
-    /// Ctrl-H : hiérarchie du type sous le curseur (ou de la classe qui le contient).
+    /// Ctrl-Maj-H : hiérarchie du type sous le curseur (ou de la classe qui le contient).
     pub(super) fn open_type_hierarchy(&mut self) {
         let Some(index) = self.indexer.current() else {
             self.message = Some((t("Index du projet en cours de construction…").into(), false));
@@ -339,7 +339,7 @@ impl App {
         }
         let Some(view) = &mut self.hier else {
             ui.add_space(10.0);
-            ui.label(RichText::new(format!("   {}", t("Ctrl-H : hiérarchie des types · Ctrl-Alt-H : des appels"))).color(theme::FAINT));
+            ui.label(RichText::new(format!("   {}", t("Ctrl-Maj-H : hiérarchie des types · Ctrl-Alt-H : des appels"))).color(theme::FAINT));
             return;
         };
         if view.mode != Mode::Types {

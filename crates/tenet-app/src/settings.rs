@@ -168,6 +168,9 @@ pub struct Settings {
     /// ~/.local/share/tenet/models, sinon le
     /// modèle de l'autocomplétion (plus sommaire).
     pub local_model: String,
+    /// Fichier du modèle de l'agent local (chemin d'un .gguf), pour « IA : agent local… ». Vide :
+    /// le plus gros .gguf de ~/.local/share/tenet/models (Qwen3.6-35B-A3B conseillé, environ 18 Go).
+    pub agent_model: String,
     /// Clé de l'API Gemini (aistudio.google.com). Vide : la variable d'environnement GEMINI_API_KEY.
     pub gemini_key: String,
     /// Modèle Gemini des textes courants (tout identifiant accepté ; tarif affiché au survol).
@@ -271,6 +274,7 @@ impl Default for Settings {
             commit_model: "local".into(),
             doc_model: "local".into(),
             local_model: String::new(),
+            agent_model: String::new(),
             gemini_key: String::new(),
             gemini_model: String::new(),
             gemini_commit_model: String::new(),

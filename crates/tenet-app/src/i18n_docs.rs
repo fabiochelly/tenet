@@ -328,6 +328,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Umbral propio de un analizador, por nombre de origen (mago, phpstan, tenet, sql, ty, ruff, oxlint…): mismas palabras que diagnostics_level; se aplica el más permisivo de los dos.",
     ),
     (
+        "Fichier du modèle de l'agent local (chemin d'un .gguf), pour « IA : agent local… ». Vide : le plus gros .gguf de ~/.local/share/tenet/models (Qwen3.6-35B-A3B conseillé, environ 18 Go).",
+        "Model file of the local agent (path to a .gguf), for “AI: local agent…”. Empty: the largest .gguf in ~/.local/share/tenet/models (Qwen3.6-35B-A3B recommended, about 18 GB).",
+        "Archivo del modelo del agente local (ruta de un .gguf), para «IA: agente local…». Vacío: el .gguf más grande de ~/.local/share/tenet/models (se recomienda Qwen3.6-35B-A3B, unos 18 GB).",
+    ),
+    (
         "Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en cochant. Par projet : le même objet dans `.tenet/inspections.json`.",
         "Severity of each inspection, by code: “error”, “warning”, “weak”, “info” or “off”. The easiest way: the form to the right of settings.json, where you pick it with a click. Per project: the same object in `.tenet/inspections.json`.",
         "Gravedad de cada inspección, por código: «error», «warning», «weak», «info» u «off». Lo más sencillo: el formulario a la derecha de settings.json, donde se elige marcando. Por proyecto: el mismo objeto en `.tenet/inspections.json`.",

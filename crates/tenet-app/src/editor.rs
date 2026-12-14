@@ -616,6 +616,16 @@ pub struct EditorView {
     link_word: Option<Range<usize>>,
     /// Commande choisie dans le menu du clic droit, pour l'application.
     pub menu_request: Option<crate::commands::Cmd>,
+    /// Clic sur l'étoile de l'IA posée à côté de la sélection : ouvrir l'agent sur elle.
+    pub agent_request: bool,
+    /// La sélection suivie pour l'étoile de l'IA, et depuis quand elle n'a pas bougé.
+    spark_sel: (usize, usize, f64),
+    /// Où l'étoile de l'IA est dessinée (pour que l'appui sur elle ne touche pas au texte).
+    spark_rect: Option<Rect>,
+    /// Les pastilles de couleur dessinées à cette image : (zone, ligne, colonne de la couleur).
+    color_hits: Vec<(Rect, usize, usize)>,
+    /// Le sélecteur de couleur ouvert par un clic sur une pastille.
+    color_pick: Option<ColorPick>,
     /// Place occupée par la bulle de documentation (la souris peut y aller sans la fermer).
     doc_rect: Rect,
     /// Le lien de la bulle de documentation vers le manuel (rectangle, adresse).
@@ -641,6 +651,8 @@ pub struct EditorView {
     inlays: (u64, usize, usize, HashMap<usize, Vec<(usize, String)>>),
     inlays_epoch: u64,
     /// Variables inutilisées, réaffectées, code mort, par version.
+    /// Clic sur un repère de la barre : la ligne et la colonne du problème à montrer.
+    magnet_hit: Option<(usize, usize)>,
     marks: (u64, Arc<tenet_core::locals::LocalMarks>),
     /// Leur calcul en cours sur un autre fil (gros fichiers) : version, résultat.
     marks_job: Option<(u64, MarksSlot)>,
@@ -746,6 +758,11 @@ impl Default for EditorView {
             hover_request: None,
             link_word: None,
             menu_request: None,
+            agent_request: false,
+            spark_sel: (0, 0, 0.0),
+            spark_rect: None,
+            color_hits: Vec::new(),
+            color_pick: None,
             doc_rect: Rect::NOTHING,
             doc_link: None,
             doc_scroll: (usize::MAX, 0.0, 0.0),
@@ -761,6 +778,7 @@ impl Default for EditorView {
             vbar: Rect::NOTHING,
             inlays: (u64::MAX, 0, 0, HashMap::new()),
             inlays_epoch: 0,
+            magnet_hit: None,
             marks: (u64::MAX, Default::default()),
             marks_job: None,
             sel_stack: Vec::new(),
@@ -1757,7 +1775,7 @@ impl EditorView {
                 use crate::commands::{Cmd, entry};
                 ui.set_min_width(240.0);
                 let debug: &[Option<Cmd>] = if opts.debugging { &[None, Some(Cmd::DebugRunToCursor), Some(Cmd::DebugEvaluate), Some(Cmd::DebugAddWatch)] } else { &[] };
-                for c in [Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::ShowIntentions), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity)].into_iter().chain(debug.iter().copied()) {
+                for c in [Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::ShowIntentions), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity), Some(Cmd::AgentAsk)].into_iter().chain(debug.iter().copied()) {
                     match c {
                         None => {
                             ui.separator();
@@ -1963,6 +1981,25 @@ impl EditorView {
             let _ = crate::platform::open_url(url);
             self.doc_popup = None;
             self.doc_link = None;
+            pressed = false;
+        }
+        // Une pastille de couleur (dessinée à l'image précédente) : l'appui ouvre le sélecteur.
+        if pressed
+            && let Some(p) = pointer
+            && let Some(&(r, line, col)) = self.color_hits.iter().find(|h| h.0.contains(p))
+            && let Some((_, len, color)) = color_spans(&doc.line_text(line)).into_iter().find(|s| s.0 == col)
+        {
+            doc.seal_history();
+            self.color_pick = Some(ColorPick { line, col, len, wheel: crate::colorwheel::Wheel::new(color), swatch: r, area: None });
+            pressed = false;
+        }
+        // L'étoile de l'IA (dessinée à l'image précédente) : l'appui est pour elle, il ne doit
+        // pas poser le curseur, ce qui effacerait la sélection qu'elle doit envoyer à l'agent.
+        if pressed
+            && let Some(r) = self.spark_rect
+            && pointer.is_some_and(|p| r.contains(p))
+        {
+            self.agent_request = true;
             pressed = false;
         }
         let mut gutter_click = false;
@@ -2312,7 +2349,37 @@ impl EditorView {
         // Barre verticale : le pouce saisi ou un clic dans la bande déplacent le défilement
         // avant la mise en page des lignes, pas après (l'image suivante seulement les aurait
         // montrées : une image de retard sur le pointeur).
-        let vbar = (!self.embedded).then(|| self.vertical_scrollbar_input(ui, full, rect, max_y, content_h, opts.smooth_scroll));
+        // Clic « magnétique » : près d'un repère d'erreur ou d'avertissement, le clic amène
+        // sa ligne au milieu de l'écran et y pose le curseur, au lieu de la laisser quelque
+        // part sous le pouce.
+        let magnet = {
+            let (track, _) = Self::vertical_track(full, rect, content_h);
+            let rows = doc.visible_vrows().max(1) as f32;
+            let marks: Vec<(f32, Severity, usize, usize)> = opts
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity >= Severity::Warning || opts.loud_weak)
+                .map(|d| (track.top() + track.height() * (doc.line_to_vrow(d.line) as f32 / rows), d.severity, d.line, d.col))
+                .collect();
+            move |y: f32| -> Option<(usize, usize)> {
+                // Le plus proche à 6 px près ; à égalité de distance, l'erreur l'emporte.
+                marks
+                    .iter()
+                    .filter(|m| (m.0 - y).abs() <= 6.0)
+                    .min_by(|a, b| ((a.0 - y).abs().round(), std::cmp::Reverse(a.1)).partial_cmp(&((b.0 - y).abs().round(), std::cmp::Reverse(b.1))).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|m| (m.2, m.3))
+            }
+        };
+        let vbar = (!self.embedded).then(|| self.vertical_scrollbar_input(ui, full, rect, max_y, content_h, opts.smooth_scroll, &magnet));
+        if let Some(line) = self.magnet_hit.take() {
+            let (line, col) = line;
+            let y = doc.line_to_vrow(line) as f32 * m.line_h - (rect.height() - m.line_h) / 2.0;
+            self.scroll_to(y.clamp(0.0, max_y.max(0.0)), opts.smooth_scroll);
+            let p = doc.pos(line, col);
+            doc.set_cursor(p, false);
+            self.reveal_cursor = false;
+            ui.ctx().request_repaint();
+        }
         // Minimap : de même, son clic ou son glisser déplacent le défilement avant le dessin.
         let mm_geom = opts.minimap.filter(|_| mm_w > 0.0).map(|(_, render)| (render, minimap::Geom { row_h: render.row_h(), rows, view_h: mm_rect.height(), line_h: m.line_h, page_h: rect.height(), max_y }));
         let mm_resp = match &mm_geom {
@@ -2633,6 +2700,15 @@ impl EditorView {
         };
         let mut sel_rects: Vec<(usize, Rect)> = Vec::new();
         let mut preview_at: Option<egui::Pos2> = None;
+        // L'étoile de l'IA à côté d'une sélection : au bout de sa dernière ligne.
+        let spark_line = (doc.sels.len() == 1 && !opts.blocked && !self.embedded).then(|| doc.primary()).filter(|s| s.anchor != s.head).map(|s| {
+            let e = s.anchor.max(s.head);
+            let b = doc.line_of(e);
+            if b > doc.line_of(s.anchor.min(s.head)) && doc.line_start(b) == e { b - 1 } else { b }
+        });
+        let mut spark_at: Option<Pos2> = None;
+        // Les pastilles de couleur de cette image (celles de la précédente ont servi au clic).
+        self.color_hits.clear();
         for (i, &line) in lines.iter().enumerate() {
             let y = rect.top() + line_vrows[i] as f32 * m.line_h - self.scroll.y + ghost_shift(line);
             // Ligne coupée (retour à la ligne) : ses rangées, et le bas de la dernière.
@@ -2982,12 +3058,27 @@ impl EditorView {
                     if label != COLOR_INLAY {
                         continue;
                     }
-                    let Some(&(_, color)) = ci.next() else { break };
+                    let Some(&(col, color)) = ci.next() else { break };
                     let (pa, pb) = (laid.galley.pos_from_cursor(CCursor::new(a)), laid.galley.pos_from_cursor(CCursor::new(b)));
                     let ry = if laid.rows.is_empty() { y } else { origin.y + pa.min.y };
                     let c = pos2(origin.x + (pa.min.x + pb.min.x) / 2.0, ry + m.line_h / 2.0);
                     let d = (m.font.size * 0.62).min(m.char_w * 1.0);
-                    text_painter.circle(c, d / 2.0, color, Stroke::new(1.0, Color32::from_white_alpha(70)));
+                    // Un liseré seulement pour une couleur qu'on ne verrait pas sur le fond
+                    // (très foncée ou presque transparente).
+                    // Luminance en entiers sur les composantes stockées (prémultipliées : une
+                    // couleur transparente compte comme sombre, ce qu'elle paraît sur le fond).
+                    let lum = (54 * color.r() as u32 + 183 * color.g() as u32 + 19 * color.b() as u32) >> 8;
+                    let stroke = if lum < 56 { Stroke::new(1.0, Color32::from_white_alpha(70)) } else { Stroke::NONE };
+                    text_painter.circle(c, d / 2.0, color, stroke);
+                    // Survol : un anneau autour, il se clique (le pointeur main est posé en fin
+                    // d'image, dans `color_picker`, pour ne pas être écrasé par celui du texte).
+                    if hover_p.is_some_and(|q| q.distance(c) <= d / 2.0 + 2.0) {
+                        text_painter.circle_stroke(c, d / 2.0 + 2.0, Stroke::new(1.2, theme::TEXT.gamma_multiply(0.85)));
+                    }
+                    // Un clic l'ouvre dans le sélecteur de couleur (voir `color_hits`).
+                    if win.is_none() {
+                        self.color_hits.push((Rect::from_center_size(c, vec2(d + 4.0, d + 4.0)), line, col));
+                    }
                 }
             }
             for &(col, c) in &laid.emoji {
@@ -3151,6 +3242,9 @@ impl EditorView {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 painter.circle_filled(c, if hot { 3.6 } else { 3.0 }, sev.color());
+            }
+            if spark_line == Some(line) {
+                spark_at = Some(pos2(x_of(line_len), row_y(line_len) + m.line_h / 2.0));
             }
             // Curseurs
             if focused || doc.sels.len() > 1 {
@@ -3592,6 +3686,8 @@ impl EditorView {
             self.paint_minimap(ui, r, doc, mm_rect, &g, render, opts);
             crate::prof::mark(&mut sp, "minimap");
         }
+        self.ai_spark(ui, doc, text_rect, spark_at, m);
+        self.color_picker(ui, doc);
         // ---- barres de défilement
         if let Some(vbar) = &vbar {
             self.vertical_scrollbar(ui, vbar, doc, rect, m, opts, max_y, content_h);
@@ -3699,6 +3795,102 @@ impl EditorView {
     }
 
     /// La bande de la barre verticale, et la hauteur du pouce.
+    /// L'étoile de l'IA locale au bout d'une sélection : elle paraît quand la sélection
+    /// n'a plus bougé depuis un instant (pas pendant qu'on sélectionne ou qu'on tape) ; un clic
+    /// ouvre l'agent, qui part de la sélection.
+    fn ai_spark(&mut self, ui: &Ui, doc: &Document, text_rect: Rect, at: Option<Pos2>, m: &Metrics) {
+        let now = ui.input(|i| i.time);
+        self.spark_rect = None;
+        let Some(p) = at else {
+            self.spark_sel = (0, 0, now);
+            return;
+        };
+        let s = doc.primary();
+        let key = (s.anchor, s.head);
+        if (self.spark_sel.0, self.spark_sel.1) != key {
+            self.spark_sel = (key.0, key.1, now);
+        }
+        let held = ui.input(|i| i.pointer.any_down());
+        let age = now - self.spark_sel.2;
+        if held || age < 0.45 {
+            if !held {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(460));
+            }
+            return;
+        }
+        let size = (m.line_h * 0.95).clamp(16.0, 24.0);
+        let c = pos2((p.x + m.char_w * 1.5 + size / 2.0).min(text_rect.right() - size), p.y);
+        let r = Rect::from_center_size(c, vec2(size, size));
+        if !text_rect.contains_rect(r) {
+            return;
+        }
+        let k = ((age - 0.45) / 0.18).clamp(0.0, 1.0) as f32;
+        if k < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        self.spark_rect = Some(r);
+        let resp = ui.interact(r, ui.scope_id().with("ai-spark"), Sense::hover());
+        let h = crate::widgets::ease(ui.ctx(), resp.id, resp.hovered());
+        let pt = ui.painter_at(text_rect);
+        pt.circle_filled(c, size / 2.0, theme::SOLID.gamma_multiply(0.92 * k));
+        pt.circle_stroke(c, size / 2.0, Stroke::new(1.0, crate::aiglyph::at(0.5).gamma_multiply((0.35 + 0.5 * h) * k)));
+        crate::aiglyph::paint(&pt, Rect::from_center_size(c, vec2(size * 0.62, size * 0.62)), (0.8 + 0.2 * h) * k, 0.0);
+        // Le clic est pris à l'appui, avant l'éditeur (voir `spark_rect`).
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Demander à l'agent local, à partir de la sélection"));
+    }
+
+    /// Le sélecteur de couleur ouvert par une pastille : chaque changement réécrit la couleur
+    /// dans le texte, dans sa forme d'origine. Échap ou un clic ailleurs le ferment ; Ctrl-Z
+    /// défait ensuite le tout.
+    fn color_picker(&mut self, ui: &Ui, doc: &mut Document) {
+        if !self.color_hits.is_empty()
+            && let Some(q) = ui.input(|i| i.pointer.hover_pos())
+            && self.color_hits.iter().any(|h| h.0.contains(q))
+            && ui.ctx().layer_id_at(q).is_none_or(|l| l == ui.layer_id())
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let Some(p) = &mut self.color_pick else { return };
+        // Le texte a changé sous le sélecteur (autre modification) : on le ferme.
+        let here = (p.line < doc.len_lines()).then(|| color_spans(&doc.line_text(p.line)).into_iter().find(|s| s.0 == p.col && s.1 == p.len)).flatten();
+        let close = here.is_none()
+            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || p.area.is_some_and(|a| ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !a.contains(q))));
+        if close {
+            self.color_pick = None;
+            doc.seal_history();
+            return;
+        }
+        // Dessous la pastille, ou dessus si l'écran s'arrête avant.
+        let margin = 10.0;
+        let size = vec2(crate::colorwheel::WIDTH, crate::colorwheel::HEIGHT) + vec2(margin, margin) * 2.0;
+        let screen = ui.ctx().content_rect();
+        let below = p.swatch.bottom() + 6.0;
+        let y = if below + size.y <= screen.bottom() - 4.0 { below } else { (p.swatch.top() - 6.0 - size.y).max(screen.top() + 4.0) };
+        let x = p.swatch.left().min(screen.right() - size.x - 4.0).max(screen.left() + 4.0);
+        let mut changed = false;
+        let resp = egui::Area::new(ui.scope_id().with("color-pick"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(x, y))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(margin).corner_radius(10.0).show(ui, |ui| {
+                    ui.set_width(crate::colorwheel::WIDTH);
+                    changed = p.wheel.show(ui);
+                });
+            });
+        p.area = Some(resp.response.rect);
+        if changed {
+            let start = doc.line_start(p.line) + p.col;
+            let orig: String = doc.rope.slice(start..start + p.len).to_string();
+            let new = format_color(&orig, p.wheel.color());
+            if new != orig {
+                let n = new.chars().count();
+                doc.apply(vec![(start..start + p.len, new)], tenet_core::history::Kind::Other);
+                p.len = n;
+            }
+        }
+    }
+
     fn vertical_track(full: Rect, rect: Rect, content_h: f32) -> (Rect, f32) {
         let track = Rect::from_min_max(pos2(full.right() - SCROLLBAR_W, full.top()), pos2(full.right(), rect.bottom()));
         let th = (track.height() * (rect.height() / (content_h + rect.height() * 0.5))).clamp(40.0, track.height());
@@ -3707,7 +3899,8 @@ impl EditorView {
 
     /// Ce que fait le pointeur sur la barre verticale (saisir et glisser le pouce, cliquer dans
     /// la bande), appliqué au défilement de cette image ; la réponse sert ensuite au dessin.
-    fn vertical_scrollbar_input(&mut self, ui: &Ui, full: Rect, rect: Rect, max_y: f32, content_h: f32, smooth: bool) -> egui::Response {
+    #[allow(clippy::too_many_arguments)]
+    fn vertical_scrollbar_input(&mut self, ui: &Ui, full: Rect, rect: Rect, max_y: f32, content_h: f32, smooth: bool, magnet: &dyn Fn(f32) -> Option<(usize, usize)>) -> egui::Response {
         let (track, th) = Self::vertical_track(full, rect, content_h);
         self.vbar = track;
         let r = ui.interact(track, ui.scope_id().with("vscroll"), Sense::click_and_drag());
@@ -3726,6 +3919,11 @@ impl EditorView {
                 self.scroll_to(f * max_y, false);
             }
             if r.clicked()
+                && let Some(q) = r.interact_pointer_pos()
+                && let Some(hit) = magnet(q.y)
+            {
+                self.magnet_hit = Some(hit);
+            } else if r.clicked()
                 && let Some(q) = r.interact_pointer_pos()
             {
                 let f = ((q.y - th / 2.0 - track.top()) / (track.height() - th)).clamp(0.0, 1.0);
@@ -3761,6 +3959,14 @@ impl EditorView {
         let rows = doc.visible_vrows().max(1) as f32;
         let y_of_line = |line: usize| track.top() + track.height() * (doc.line_to_vrow(line) as f32 / rows);
         let _ = total_lines;
+        // Le repère qu'un clic à cette hauteur atteindrait (le même choix que l'entrée).
+        let near = |y: f32| {
+            opts.diagnostics
+                .iter()
+                .filter(|d| d.severity >= Severity::Warning || opts.loud_weak)
+                .filter(|d| (y_of_line(d.line) - y).abs() <= 6.0)
+                .min_by(|a, b| ((y_of_line(a.line) - y).abs().round(), std::cmp::Reverse(a.severity)).partial_cmp(&((y_of_line(b.line) - y).abs().round(), std::cmp::Reverse(b.severity))).unwrap_or(std::cmp::Ordering::Equal))
+        };
 
         // Le pouce : son corps est peint avant les repères (erreurs, avertissements, recherche,
         // git), qui restent ainsi toujours visibles par-dessus ; ses bords viennent après.
@@ -3779,7 +3985,15 @@ impl EditorView {
                 && !thumb.contains(q)
             {
                 let th = thumb.height();
-                let y = (q.y - th / 2.0).clamp(track.top(), track.bottom() - th);
+                // Près d'un repère, le fantôme montre où le clic aimanté amènera : la ligne au
+                // milieu de l'écran.
+                let y = match near(q.y) {
+                    Some(d) => {
+                        let s = (doc.line_to_vrow(d.line) as f32 * m.line_h - (rect.height() - m.line_h) / 2.0).clamp(0.0, max_y);
+                        track.top() + (track.height() - th) * (s / max_y)
+                    }
+                    None => (q.y - th / 2.0).clamp(track.top(), track.bottom() - th),
+                };
                 let ghost = Rect::from_min_size(pos2(thumb.left(), y), thumb.size());
                 thumb_ghost(&painter, &look, look.shape(ghost));
             }
@@ -3832,12 +4046,13 @@ impl EditorView {
             // Bulle : ligne et méthode à cet endroit (ou au centre de l'écran pendant le glisser).
             if let Some(q) = r.hover_pos().or(r.interact_pointer_pos()).filter(|_| hot) {
                 let row = if r.dragged() { ((self.scroll.y + rect.height() / 2.0) / m.line_h) as usize } else { (((q.y - track.top()) / track.height()).clamp(0.0, 1.0) * rows) as usize };
-                let line = doc.vrow_to_line(row).0;
+                let snapped = near(q.y).filter(|_| !r.dragged());
+                let line = snapped.map_or(doc.vrow_to_line(row).0, |d| d.line);
                 let mut text = tr!("Ligne {}", line + 1);
                 if let Some(item) = doc.outline_cached().and_then(|o| o.iter().rev().find(|i| i.top_line <= line)) {
                     text = format!("{text} · {}", item.name);
                 }
-                if let Some(d) = opts.diagnostics.iter().find(|d| (y_of_line(d.line) - q.y).abs() < 3.0) {
+                if let Some(d) = snapped {
                     text = format!("{text}\n{}", d.message.chars().take(90).collect::<String>());
                 }
                 let g = ui.fonts_mut(|f| f.layout(text, FontId::proportional(12.5), theme::TEXT, 420.0));
@@ -4881,6 +5096,19 @@ const COLOR_INLAY: &str = "\u{2007}\u{2007}\u{2007}";
 
 /// Les couleurs d'une ligne à montrer : hors commentaires ; en dehors du CSS, du HTML et du PHP,
 /// seulement dans les chaînes et les valeurs (pas « #region », pas un champ privé JS).
+/// Le sélecteur ouvert sur une couleur écrite : sa place dans le texte, sa valeur, où
+/// l'afficher. Rien n'est calculé tant qu'il n'est pas ouvert.
+struct ColorPick {
+    line: usize,
+    col: usize,
+    len: usize,
+    wheel: crate::colorwheel::Wheel,
+    /// La pastille cliquée : le sélecteur s'ouvre dessous, ou dessus s'il n'y a pas la place.
+    swatch: Rect,
+    /// La zone du sélecteur à l'image précédente (un clic ailleurs le ferme).
+    area: Option<Rect>,
+}
+
 fn css_colors(lang: tenet_core::Language, text: &str, spans: &[(usize, usize, Highlight)]) -> Vec<(usize, Color32)> {
     if !text.contains('#') && !text.contains("rgb") && !text.contains("RGB") {
         return Vec::new();
@@ -4901,6 +5129,11 @@ fn css_colors(lang: tenet_core::Language, text: &str, spans: &[(usize, usize, Hi
 /// Les couleurs écrites dans une ligne : (colonne du début, couleur). `#rgb`, `#rgba`,
 /// `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` et `rgba(r, g, b, a)`.
 pub(crate) fn color_literals(text: &str) -> Vec<(usize, Color32)> {
+    color_spans(text).into_iter().map(|(col, _, c)| (col, c)).collect()
+}
+
+/// Comme `color_literals`, avec la longueur (en caractères) de chaque couleur écrite.
+pub(crate) fn color_spans(text: &str) -> Vec<(usize, usize, Color32)> {
     let chars: Vec<char> = text.chars().collect();
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '$';
     let mut out = Vec::new();
@@ -4917,7 +5150,7 @@ pub(crate) fn color_literals(text: &str) -> Vec<(usize, Color32)> {
                     3 | 4 => (v(0, 1) * 17, v(1, 1) * 17, v(2, 1) * 17, if n == 4 { v(3, 1) * 17 } else { 255 }),
                     _ => (v(0, 2), v(2, 2), v(4, 2), if n == 8 { v(6, 2) } else { 255 }),
                 };
-                out.push((i, Color32::from_rgba_unmultiplied(r, g, b, a)));
+                out.push((i, 1 + n, Color32::from_rgba_unmultiplied(r, g, b, a)));
                 i += 1 + n;
                 continue;
             }
@@ -4938,8 +5171,9 @@ pub(crate) fn color_literals(text: &str) -> Vec<(usize, Color32)> {
                 {
                     let a = parts.get(3).and_then(|p| if let Some(x) = p.strip_suffix('%') { x.parse::<f32>().ok().map(|v| v / 100.0) } else { p.parse().ok() }).unwrap_or(1.0);
                     let q = |v: f32| v.round().clamp(0.0, 255.0) as u8;
-                    out.push((i, Color32::from_rgba_unmultiplied(q(r), q(g), q(b), q(a * 255.0))));
-                    i += rest[..end].chars().count();
+                    let len = rest[..=end].chars().count();
+                    out.push((i, len, Color32::from_rgba_unmultiplied(q(r), q(g), q(b), q(a * 255.0))));
+                    i += len - 1;
                     continue;
                 }
             }
@@ -4947,6 +5181,38 @@ pub(crate) fn color_literals(text: &str) -> Vec<(usize, Color32)> {
         i += 1;
     }
     out
+}
+
+/// Réécrit `orig` (une couleur écrite) avec la couleur `c`, dans la même forme : `#rgb` reste
+/// court si possible, la casse des chiffres hexadécimaux est gardée, l'alpha ajouté seulement
+/// s'il le faut ; `rgb()`/`rgba()` gardent leurs séparateurs (virgules ou espaces).
+pub(crate) fn format_color(orig: &str, c: Color32) -> String {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    if orig.starts_with('#') {
+        let upper = orig.chars().any(|ch| ch.is_ascii_uppercase());
+        let short_ok = [r, g, b, a].iter().all(|v| v % 17 == 0);
+        let s = match (orig.len(), a == 255) {
+            (4, true) if short_ok => format!("#{:x}{:x}{:x}", r / 17, g / 17, b / 17),
+            (5, _) if short_ok => format!("#{:x}{:x}{:x}{:x}", r / 17, g / 17, b / 17, a / 17),
+            (_, true) => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
+        };
+        return if upper { s.to_uppercase() } else { s };
+    }
+    let alpha = {
+        let v = format!("{:.2}", a as f32 / 255.0);
+        let v = v.trim_end_matches('0').trim_end_matches('.').to_string();
+        if v.is_empty() { "0".to_string() } else { v }
+    };
+    let caps = orig.starts_with('R');
+    let name = |n: &str| if caps { n.to_uppercase() } else { n.to_string() };
+    if orig.contains(',') {
+        if a == 255 && !orig.to_ascii_lowercase().starts_with("rgba") { format!("{}({r}, {g}, {b})", name("rgb")) } else { format!("{}({r}, {g}, {b}, {alpha})", name("rgba")) }
+    } else if a == 255 {
+        format!("{}({r} {g} {b})", name("rgb"))
+    } else {
+        format!("{}({r} {g} {b} / {alpha})", name("rgb"))
+    }
 }
 
 /// Blanc cassé des looks clairs (« frame-white »).
@@ -5564,6 +5830,21 @@ mod color_tests {
             let want: HashSet<usize> = (first..=last).filter(|&l| doc.line_text(l).trim_start().starts_with("return")).collect();
             assert_eq!(return_lines(&doc, first, last), want, "{first}..={last}");
         }
+    }
+
+    #[test]
+    fn rewrites_colors_in_their_own_form() {
+        let c = Color32::from_rgb(0x11, 0x22, 0x33);
+        assert_eq!(format_color("#fff", c), "#123");
+        assert_eq!(format_color("#FFF", Color32::from_rgb(0x12, 0x22, 0x33)), "#122233");
+        assert_eq!(format_color("#abcdef", c), "#112233");
+        assert_eq!(format_color("rgb(1, 2, 3)", c), "rgb(17, 34, 51)");
+        assert_eq!(format_color("rgba(1, 2, 3, 0.5)", c), "rgba(17, 34, 51, 1)");
+        // Semi-transparente : egui garde la couleur prémultipliée, à une unité près.
+        let half = format_color("rgb(1 2 3)", Color32::from_rgba_unmultiplied(17, 34, 51, 128));
+        assert!(half.starts_with("rgb(") && half.ends_with(" / 0.5)"), "{half}");
+        assert_eq!(color_spans("a: rgb(1, 2, 3); b: #fff")[0].1, "rgb(1, 2, 3)".len());
+        assert_eq!(color_spans("a: rgb(1, 2, 3); b: #fff")[1].1, 4);
     }
 
     #[test]

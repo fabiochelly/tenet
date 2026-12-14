@@ -2434,6 +2434,57 @@ impl Document {
         Some(n)
     }
 
+    /// L'alignement du reformatage : les `=` des affectations qui se suivent et, en PHP, les
+    /// `=>` des clés d'un tableau, mis en colonne (voir `align`). Rend le nombre de lignes
+    /// changées ; `None` pour un langage sans cet alignement.
+    pub fn align_operators(&mut self, only_selection: bool) -> Option<usize> {
+        use Language as L;
+        let arrows = match self.language {
+            L::Php => true,
+            L::JavaScript | L::TypeScript | L::Tsx => false,
+            _ => return None,
+        };
+        // Les lignes dans une chaîne ou un commentaire sur plusieurs lignes (après la première).
+        let mut frozen = vec![false; self.len_lines()];
+        if let Some(tree) = self.syntax.as_ref().and_then(|s| s.tree()) {
+            let mut stack = vec![tree.root_node()];
+            while let Some(n) = stack.pop() {
+                let (a, b) = (n.start_position().row, n.end_position().row);
+                if a == b {
+                    continue;
+                }
+                let k = n.kind();
+                if k.contains("string") || k.contains("comment") || k.contains("heredoc") || k.contains("nowdoc") || k == "text" {
+                    for f in frozen.iter_mut().take(b + 1).skip(a + 1) {
+                        *f = true;
+                    }
+                    continue;
+                }
+                let mut c = n.walk();
+                stack.extend(n.children(&mut c));
+            }
+        }
+        let (from, to) = match self.sels.iter().find(|s| !s.is_empty()).filter(|_| only_selection) {
+            Some(_) => (self.sels.iter().map(|s| self.line_of(s.start())).min().unwrap_or(0), self.sels.iter().map(|s| self.line_of(s.end())).max().unwrap_or(0) + 1),
+            None => (0, self.len_lines()),
+        };
+        let texts: Vec<String> = (0..self.len_lines()).map(|l| self.line_text(l).trim_end_matches(['\n', '\r']).to_string()).collect();
+        let lines: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let changes = crate::align::align(&lines, from, to, arrows, &|l| frozen.get(l).copied().unwrap_or(false));
+        let n = changes.len();
+        let edits: Vec<(std::ops::Range<usize>, String)> = changes
+            .into_iter()
+            .map(|(l, text)| {
+                let a = self.line_start(l);
+                (a..a + lines[l].chars().count(), text)
+            })
+            .collect();
+        if !edits.is_empty() {
+            self.apply(edits, Kind::Other);
+        }
+        Some(n)
+    }
+
     /// Manipulation de texte (Alt-M) : sur chaque sélection, ou à défaut le mot (styles de
     /// nommage, casse) ou la ligne (encodages) du curseur ; sur les lignes des sélections ou
     /// tout le fichier (tri, doublons, alignement) ; sur les nombres des curseurs (incrément,

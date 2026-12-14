@@ -282,82 +282,15 @@ impl Remote {
 
     /// L'icône du pied de page : visible si le projet a des déploiements ; un clic ouvre la
     /// liste (état de connexion, se connecter, se déconnecter, gérer).
-    pub fn footer_icon(&mut self, ui: &mut Ui, deploys: &Config, root: &Path, panel_on: bool) -> (Vec<Action>, bool) {
-        let mut out = Vec::new();
-        let mut show_panel = false;
-        let mine: Vec<Deployment> = deploys.of_project(root).into_iter().cloned().collect();
-        if mine.is_empty() {
-            return (out, false);
-        }
-        let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-        crate::guide::anchor(ui.ctx(), || "side:remote".into(), r);
-        let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
-        if panel_on {
-            ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.24));
-        } else if h > 0.0 {
-            ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
-        }
-        let color = if panel_on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
-        icons::paint(ui.painter(), Icon::Server, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), color);
-        // Une connexion active : une pastille verte (orange pendant la connexion).
-        let dot = if self.any_connected() {
+    /// La pastille de l'onglet « Serveur » : verte si connecté, orange pendant la connexion.
+    pub fn dot(&self) -> Option<egui::Color32> {
+        if self.any_connected() {
             Some(theme::SUCCESS)
         } else if self.status.values().any(|s| *s == Status::Connecting) {
             Some(theme::ORANGE)
         } else {
             None
-        };
-        if let Some(c) = dot {
-            let p = pos2(r.right() - 5.0, r.top() + 5.0);
-            ui.painter().circle_filled(p, 3.6, theme::SOLID);
-            ui.painter().circle_filled(p, 2.6, c);
         }
-        let resp = resp.on_hover_text(t("Serveur distant"));
-        egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| {
-            widgets::width(ui, 330.0);
-            ui.label(RichText::new(t("Déploiements")).size(11.0).color(theme::FAINT));
-            for d in &mine {
-                let status = self.status.get(&d.id).cloned();
-                let (dot, detail) = match &status {
-                    Some(Status::Connected(_)) => (theme::SUCCESS, t("connecté").to_string()),
-                    Some(Status::Connecting) => (theme::ORANGE, t("connexion…").to_string()),
-                    Some(Status::Failed(_)) => (theme::DANGER, t("échec").to_string()),
-                    None => (theme::FAINT, t("déconnecté").to_string()),
-                };
-                let label = format!("{}  ·  {}", d.name, d.address());
-                let item = widgets::Item::new(&label).icon(Some(Icon::Server)).keys(&detail).submenu().show(ui);
-                ui.painter().circle_filled(pos2(item.rect.left() + 6.0, item.rect.center().y), 3.0, dot);
-                if let Some(Status::Failed(e)) = &status {
-                    item.clone().on_hover_text(e);
-                }
-                egui::containers::menu::SubMenu::new().show(ui, &item, |ui| {
-                    widgets::width(ui, 230.0);
-                    let connected = matches!(status, Some(Status::Connected(_)) | Some(Status::Connecting));
-                    if !connected && widgets::Item::new(t("Se connecter")).icon(Some(Icon::Play)).show(ui).clicked() {
-                        self.connect(ui.ctx(), d);
-                        show_panel = true;
-                        ui.close();
-                    }
-                    if connected && widgets::Item::new(t("Parcourir")).icon(Some(Icon::FolderOpen)).show(ui).clicked() {
-                        if self.current.as_deref() != Some(&d.id) {
-                            self.connect(ui.ctx(), d);
-                        }
-                        show_panel = true;
-                        ui.close();
-                    }
-                    if connected && widgets::Item::new(t("Se déconnecter")).icon(Some(Icon::Stop)).show(ui).clicked() {
-                        self.disconnect(ui.ctx(), d);
-                        ui.close();
-                    }
-                });
-            }
-            widgets::sep(ui);
-            if widgets::Item::new(t("Gérer les déploiements…")).icon(Some(Icon::Settings)).show(ui).clicked() {
-                out.push(Action::Manage);
-                ui.close();
-            }
-        });
-        (out, show_panel)
     }
 
     // ---- Panneau ----
@@ -369,17 +302,33 @@ impl Remote {
             self.current = deploys.of_project(root).first().map(|d| d.id.clone());
         }
         let Some(d) = self.current.as_deref().and_then(|id| Self::deploy(deploys, id)).cloned() else {
-            ui.add_space(12.0);
-            ui.label(RichText::new(format!("   {}", t("Aucun serveur connecté"))).color(theme::FAINT));
-            ui.add_space(8.0);
-            for d in deploys.of_project(root) {
-                ui.horizontal(|ui| {
+            // Aucun serveur choisi : la liste des déploiements du projet, un clic connecte ; en
+            // dessous, à part, la gestion des déploiements.
+            let mine: Vec<Deployment> = deploys.of_project(root).into_iter().cloned().collect();
+            ui.add_space(6.0);
+            if mine.is_empty() {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
-                    if widgets::action_button(ui, &tr!("Se connecter à {}", d.name), false).clicked() {
-                        self.connect(ctx, d);
-                    }
+                    ui.label(RichText::new(t("Aucun déploiement pour ce projet : ajoutez-en un pour parcourir le serveur.")).color(theme::FAINT));
                 });
             }
+            for d in &mine {
+                let status = self.status.get(&d.id).cloned();
+                let resp = remote_card(ctx, ui, &d.name, &d.address(), status.as_ref(), true);
+                if resp.on_hover_text(tr!("Se connecter à {}", d.name)).clicked() {
+                    self.connect(ctx, d);
+                }
+            }
+            ui.add_space(10.0);
+            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().hline((line.min.x + 12.0)..=(line.max.x - 12.0), line.center().y, egui::Stroke::new(1.0, theme::BORDER));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if widgets::action_button(ui, t("Gérer les déploiements…"), false).clicked() {
+                    out.push(Action::Manage);
+                }
+            });
             return out;
         };
         let status = self.status.get(&d.id).cloned();
@@ -847,6 +796,12 @@ fn buttons(ui: &mut Ui, ok: &str, danger: bool, go: &mut bool, keep: &mut bool) 
 /// Le bandeau du panneau distant : qu'on parcourt un serveur, lequel, et dans quel état, se
 /// voit d'un coup d'œil (bord et icône orange, nom, adresse, pastille de l'état).
 fn remote_banner(ctx: &egui::Context, ui: &mut egui::Ui, name: &str, address: &str, status: Option<&Status>) {
+    remote_card(ctx, ui, name, address, status, false);
+}
+
+/// La carte d'un serveur : nom, adresse, état. `click` : une carte de la liste, qui s'éclaire
+/// au survol (le bandeau du serveur ouvert, lui, ne se clique pas).
+fn remote_card(ctx: &egui::Context, ui: &mut egui::Ui, name: &str, address: &str, status: Option<&Status>, click: bool) -> egui::Response {
     use egui::{pos2, vec2, Rect, Sense};
     let (dot, state) = match status {
         Some(Status::Connected(_)) => (theme::SUCCESS, t("connecté")),
@@ -855,11 +810,12 @@ fn remote_banner(ctx: &egui::Context, ui: &mut egui::Ui, name: &str, address: &s
         None => (theme::FAINT, t("déconnecté")),
     };
     let width = ui.available_width();
-    let (outer, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
+    let (outer, resp) = ui.allocate_exact_size(vec2(width, 52.0), if click { Sense::click() } else { Sense::hover() });
     let r = Rect::from_min_max(pos2(outer.min.x + 8.0, outer.min.y + 2.0), pos2(outer.max.x - 8.0, outer.max.y - 6.0));
+    let h = if click { widgets::ease(ctx, resp.id, resp.hovered()) } else { 0.0 };
     let p = ui.painter();
-    p.rect_filled(r, 7.0, theme::ORANGE.gamma_multiply(0.10));
-    p.rect_stroke(r, 7.0, egui::Stroke::new(1.0, theme::ORANGE.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+    p.rect_filled(r, 7.0, theme::ORANGE.gamma_multiply(0.10 + 0.08 * h));
+    p.rect_stroke(r, 7.0, egui::Stroke::new(1.0, theme::ORANGE.gamma_multiply(0.45 + 0.4 * h)), egui::StrokeKind::Inside);
     p.rect_filled(Rect::from_min_max(r.min, pos2(r.min.x + 3.0, r.max.y)), egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, theme::ORANGE);
     crate::icons::paint(p, Icon::Server, Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(16.0, 16.0)), theme::ORANGE);
     // L'état à droite : pastille et mot.
@@ -881,4 +837,9 @@ fn remote_banner(ctx: &egui::Context, ui: &mut egui::Ui, name: &str, address: &s
     let nh = ng.size().y;
     p.galley(pos2(x, widgets::snap(ctx, top)), ng, theme::TEXT);
     p.galley(pos2(x, widgets::snap(ctx, top + nh + 1.0)), ag, theme::MUTED);
+    if click {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }

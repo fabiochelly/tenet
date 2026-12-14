@@ -488,10 +488,16 @@ pub fn healthy(addr: SocketAddr) -> bool {
 
 /// Un serveur llama.cpp lancé pour `model` sur un port libre, arrêté avec tenet.
 pub fn spawn_server(model: &std::path::Path, ctx_size: usize) -> Result<(Child, SocketAddr), String> {
+    spawn_server_with(model, ctx_size, &[])
+}
+
+/// `spawn_server` avec des options en plus (`--jinja` pour les appels d'outils de l'agent).
+pub fn spawn_server_with(model: &std::path::Path, ctx_size: usize, extra: &[&str]) -> Result<(Child, SocketAddr), String> {
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let mut cmd = crate::platform::command("llama-server");
     cmd.args(["-m", &model.to_string_lossy(), "--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["-ngl", "99", "-fa", "off", "-c", &ctx_size.to_string(), "--no-webui"])
+        .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

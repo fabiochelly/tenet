@@ -36,6 +36,8 @@ mod refactor;
 mod refactor_more;
 mod todo;
 mod aifix;
+mod agentui;
+mod sidetabs;
 mod aidoc;
 mod keymapbar;
 mod settingskeys;
@@ -284,7 +286,7 @@ enum SideView {
     Changes,
     Structure,
     Problems,
-    /// Hiérarchie des types (Ctrl-H) ou des appels (Ctrl-Alt-H).
+    /// Hiérarchie des types (Ctrl-Maj-H) ou des appels (Ctrl-Alt-H).
     Hierarchy,
     /// Les TODO et FIXME du projet.
     Todo,
@@ -1104,6 +1106,8 @@ pub struct App {
     ai: Option<crate::ai::Ai>,
     /// Carte des demandes à l'IA locale (correction, explication, failles).
     ai_panel: Option<crate::aiview::Panel>,
+    /// Carte de l'agent local (demande libre, plan, proposition à appliquer).
+    agent: Option<crate::agentview::AgentPanel>,
     /// La description d'un PHPDoc tout juste ajouté, en cours de rédaction par l'IA.
     doc_fill: Option<aidoc::DocFill>,
     /// Tailles des panneaux (gardées dans la session).
@@ -1347,6 +1351,7 @@ impl App {
             linter: Linter::default(),
             ai: None,
             ai_panel: None,
+            agent: None,
             doc_fill: None,
             tree_width: 290.0,
             problems_height: 180.0,
@@ -2263,8 +2268,9 @@ impl App {
         }
     }
 
-    /// Ctrl-Alt-L : le formateur du langage s'il est installé (rustfmt, ruff, prettier,
-    /// php-cs-fixer), sinon la réindentation intégrée.
+    /// Ctrl-L : le formateur du langage s'il est installé (rustfmt, ruff, prettier), sinon la
+    /// réindentation intégrée ; puis, comme IntelliJ, l'alignement des `=` des affectations
+    /// qui se suivent et des `=>` des tableaux PHP.
     fn reformat(&mut self) {
         let Some(t) = self.editor() else { return };
         let path = t.doc.path.clone();
@@ -2282,24 +2288,29 @@ impl App {
         {
             let (line, col) = t.doc.line_col(t.doc.primary().head);
             let len = t.doc.rope.len_chars();
+            t.doc.seal_history();
             if out != t.doc.rope.to_string() {
-                t.doc.seal_history();
                 t.doc.apply(vec![(0..len, out)], Kind::Other);
-                t.doc.seal_history();
                 let line = line.min(t.doc.len_lines().saturating_sub(1));
                 let p = t.doc.pos(line, col);
                 t.doc.set_cursor(p, false);
             }
-            self.message = Some((tr!("Code reformaté ({})", prog), false));
+            // Dans la même étape d'annulation : un Ctrl-Z défait tout le reformatage.
+            let aligned = t.doc.align_operators(false).unwrap_or(0);
+            t.doc.seal_history();
+            self.message = Some((if aligned > 0 { tr!("Code reformaté ({}), {} ligne(s) alignée(s)", prog, aligned) } else { tr!("Code reformaté ({})", prog) }, false));
             return;
         }
         t.doc.seal_history();
         let n = t.doc.reindent(only_sel);
+        let aligned = t.doc.align_operators(only_sel);
         t.doc.seal_history();
         self.message = Some((
-            match n {
-                Some(n) => tr!("{} ligne(s) réindentée(s)", n),
-                None => crate::i18n::t("Pas de formateur pour ce langage").to_string(),
+            match (n, aligned) {
+                (Some(n), Some(a)) if a > 0 => tr!("{} ligne(s) réindentée(s), {} alignée(s)", n, a),
+                (Some(n), _) => tr!("{} ligne(s) réindentée(s)", n),
+                (None, Some(a)) => tr!("{} ligne(s) alignée(s)", a),
+                (None, None) => crate::i18n::t("Pas de formateur pour ce langage").to_string(),
             },
             false,
         ));
@@ -3273,6 +3284,7 @@ impl App {
             Cmd::AiExplain => self.ai_query(ctx, aifix::Query::Explain),
             Cmd::AiFixSelection => self.ai_query(ctx, aifix::Query::FixSelection),
             Cmd::AiSecurity => self.ai_query(ctx, aifix::Query::Security),
+            Cmd::AgentAsk => self.agent_open(),
             Cmd::ToggleNameStyle => self.string_op(tenet_core::strmanip::Op::ToggleStyle),
             Cmd::FindUsages => {
                 if let Some(pos) = self.editor().map(|t| t.doc.primary().head) {
@@ -3364,6 +3376,7 @@ impl App {
             }
             Cmd::ToggleTree => self.set_side_view(ctx, SideView::Project),
             Cmd::ShowChanges => self.set_side_view(ctx, SideView::Changes),
+            Cmd::ShowRemote => self.set_side_view(ctx, SideView::Remote),
             Cmd::GitCommit => {
                 if self.side_view != SideView::Changes || !self.show_tree {
                     self.set_side_view(ctx, SideView::Changes);
@@ -3402,6 +3415,11 @@ impl App {
                 }
             }
             Cmd::Docker => {
+                // Docker s'affiche dans les onglets du code : on quitte d'abord les bases, qui
+                // prennent toute la fenêtre.
+                if self.db_mode {
+                    self.db_mode = false;
+                }
                 if !matches!(self.tabs.get(self.active), Some(Tab::Docker(_))) {
                     self.docker_back = Some(self.active);
                 }
@@ -4643,9 +4661,16 @@ impl App {
         let mut prof = crate::prof::Frame::new();
         self.refresh_git_marks();
         crate::prof::mark(&mut prof, "marques git");
-        // Les vues se choisissent dans le pied de page (status_ui) : toute la hauteur au contenu.
+        // En haut : les onglets Local, Serveur, Git ; le contenu en dessous.
         let full = ui.max_rect();
-        let content = full;
+        // Les onglets Local / Remote : seulement pour l'explorateur.
+        let content = if matches!(self.side_view, SideView::Project | SideView::Remote) {
+            let strip = Rect::from_min_size(full.min, vec2(full.width(), sidetabs::HEIGHT));
+            self.side_tabs(ctx, ui, strip);
+            Rect::from_min_max(pos2(full.min.x, strip.max.y), full.max)
+        } else {
+            full
+        };
         // Le panneau mesure son contenu pour garder sa largeur : tout l'espace est à nous.
         ui.expand_to_include_rect(full);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
@@ -8255,118 +8280,11 @@ impl App {
         let warnings = diags.iter().filter(|d| d.severity == Severity::Warning).count();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
-            // Les vues du panneau latéral, puis les bases : au début du pied de page, comme les
-            // fenêtres d'outils d'IntelliJ, sans prendre de hauteur au panneau.
+            // Au début du pied de page : deux groupes d'icônes, l'explorateur et git, puis les
+            // services (bases, Docker, terminal).
             {
-                let ctx = ui.ctx().clone();
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let views = [
-                    (SideView::Project, Icon::IjProject, commands::with_keys(t("Projet"), Cmd::ToggleTree)),
-                    (SideView::Changes, Icon::IjGit, commands::with_keys(t("Fichiers modifiés, git"), Cmd::ShowChanges)),
-                    (SideView::Structure, Icon::IjStructure, commands::with_keys(t("Structure du fichier"), Cmd::ShowStructure)),
-                    (SideView::Problems, Icon::IjProblems, t("Problèmes du projet").to_string()),
-                ];
-                // Des modifications de fichiers suivis (les non suivis ne comptent pas).
-                let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| g.files.iter().any(|(c, _)| c.trim() != "??"));
-                for (view, icon, tip) in views {
-                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-                    crate::guide::anchor(&ctx, || match view {
-                        SideView::Project => "side:project",
-                        SideView::Changes => "side:changes",
-                        SideView::Structure => "side:structure",
-                        _ => "side:problems",
-                    }.into(), r);
-                    let on = !self.db_mode && self.show_tree && self.side_view == view;
-                    let h = widgets::ease(&ctx, resp.id, resp.hovered());
-                    if on {
-                        ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.24));
-                    } else if h > 0.0 {
-                        ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
-                    }
-                    // Modifications en cours : seule l'icône git s'allume, en orange.
-                    let lit = view == SideView::Changes && dirty;
-                    let color = if lit { theme::ORANGE } else if on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
-                    icons::paint(ui.painter(), icon, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), color);
-                    if resp.on_hover_text(tip).clicked() {
-                        if self.db_mode {
-                            self.db_mode = false;
-                            self.side_view = view;
-                            self.show_tree = true;
-                        } else {
-                            self.set_side_view(&ctx, view);
-                        }
-                    }
-                }
-            }
-            // Bases de données (le module base de données) : l'icône bascule entre le code et les bases.
-            {
-                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-                crate::guide::anchor(ui.ctx(), || "side:db".into(), r);
-                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
-                if self.db_mode {
-                    ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.28));
-                } else if h > 0.0 {
-                    ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
-                }
-                let color = if self.db_mode { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
-                icons::paint(ui.painter(), Icon::Database, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
-                if resp.on_hover_text(commands::with_keys(if self.db_mode { t("Retour au code") } else { t("Bases de données") }, Cmd::Databases)).clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.run(&ctx, Cmd::Databases);
-                }
-                // Docker : seulement si le projet a un compose, un Dockerfile, ou des conteneurs
-                // qui tournent. Ouvre la vue centrée sur le projet ; un second clic revient à
-                // l'onglet d'avant.
-                self.poll_docker_hint(ui.ctx());
-                if self.docker_hint.as_ref().is_some_and(|h| h.file.is_some() || h.running) {
-                    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-                    crate::guide::anchor(ui.ctx(), || "side:docker".into(), r);
-                    let on = matches!(self.tabs.get(self.active), Some(Tab::Docker(_)));
-                    let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
-                    if on {
-                        ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.24));
-                    } else if h > 0.0 {
-                        ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
-                    }
-                    let color = if on { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
-                    icons::paint(ui.painter(), Icon::Docker, Rect::from_center_size(r.center(), vec2(16.0, 16.0)), color);
-                    if resp.on_hover_text(commands::with_keys(t("Docker"), Cmd::Docker)).clicked() {
-                        let ctx = ui.ctx().clone();
-                        match self.docker_back.filter(|&b| on && b < self.tabs.len() && b != self.active) {
-                            Some(b) => self.active = b,
-                            None => self.run(&ctx, Cmd::Docker),
-                        }
-                    }
-                }
-                // Serveur distant : seulement si le projet a des déploiements ; une pastille
-                // signale une connexion active.
-                {
-                    let on = !self.db_mode && self.show_tree && self.side_view == SideView::Remote;
-                    let root = self.root.clone();
-                    let (acts, show) = self.remote.footer_icon(ui, &self.deploys, &root, on);
-                    if show {
-                        self.db_mode = false;
-                        self.side_view = SideView::Remote;
-                        self.show_tree = true;
-                    }
-                    let ctx = ui.ctx().clone();
-                    self.remote_actions(&ctx, acts);
-                }
-                // Terminal : l'icône montre ou cache le panneau des terminaux.
-                let (r, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
-                crate::guide::anchor(ui.ctx(), || "side:terminal".into(), r);
-                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
-                if self.show_terminal {
-                    ui.painter().rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.24));
-                } else if h > 0.0 {
-                    ui.painter().rect_filled(r, 5.0, theme::RAISE.gamma_multiply(h));
-                }
-                let color = if self.show_terminal { theme::ACCENT_TEXT } else { theme::mix(theme::MUTED, theme::TEXT, h) };
-                icons::paint(ui.painter(), Icon::Terminal, Rect::from_center_size(r.center(), vec2(14.0, 14.0)), color);
-                if resp.on_hover_text(commands::with_keys(t("Terminal"), Cmd::Terminal)).clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.run(&ctx, Cmd::Terminal);
-                }
+                self.footer_groups(ui);
+                let r = ui.min_rect();
                 // Déploiements (Ctrl-D, palette) : seulement l'avancement d'un transfert en cours.
                 if let Some((_, done, total)) = self.deploy_worker.as_ref().filter(|w| w.busy > 0).and_then(|w| w.progress.clone()) {
                     ui.add_space(4.0);
@@ -8418,13 +8336,15 @@ impl App {
                 let text = if busy { tr!("IA : {}…", p.name()) } else { tr!("IA : {}", p.name()) };
                 ui.label(RichText::new(text).size(12.0).color(if busy { theme::ACCENT_TEXT } else { theme::FAINT })).on_hover_text(t("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées"));
             }
+            // Les serveurs de langage : seulement pendant qu'ils travaillent (démarrage,
+            // indexation) ; au repos, leur nom n'apprend rien.
             for (name, work) in self.lsp.status() {
-                let (text, color) = match work {
-                    Some(w) if w.is_empty() => (tr!("{} : démarrage…", name), theme::ACCENT_TEXT),
-                    Some(w) => (format!("{name} : {w}"), theme::ACCENT_TEXT),
-                    None => (name, theme::FAINT),
+                let text = match work {
+                    Some(w) if w.is_empty() => tr!("{} : démarrage…", name),
+                    Some(w) => format!("{name} : {w}"),
+                    None => continue,
                 };
-                ui.label(RichText::new(text).size(12.0).color(color)).on_hover_text(t("Serveur de langage (LSP)"));
+                ui.label(RichText::new(text).size(12.0).color(theme::ACCENT_TEXT)).on_hover_text(t("Serveur de langage (LSP)"));
             }
             if let Some(db) = &self.sql_db {
                 use crate::editor::SqlState;
@@ -8537,6 +8457,13 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("PROBLÈMES").size(11.5).color(theme::MUTED).strong());
             ui.label(RichText::new(tr!("{} dans ce fichier — F2 / Maj-F2 pour les parcourir", diags.len())).size(12.0).color(theme::FAINT));
+            // Les problèmes de tous les fichiers : dans le panneau de gauche.
+            let all = ui.add(egui::Label::new(RichText::new(t("Tout le projet →")).size(12.0).color(theme::ACCENT_TEXT)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Les problèmes de tous les fichiers du projet, dans le panneau de gauche"));
+            if all.clicked() {
+                self.db_mode = false;
+                self.side_view = SideView::Problems;
+                self.show_tree = true;
+            }
             for (tool, ms) in &self.tool_ms {
                 ui.label(RichText::new(format!("{tool} : {:.1} s", *ms as f64 / 1000.0)).size(12.0).color(theme::FAINT));
             }
@@ -10548,6 +10475,7 @@ impl eframe::App for App {
                 "aiexplain" => self.run(&ctx, Cmd::AiExplain),
                 "aisecurity" => self.run(&ctx, Cmd::AiSecurity),
                 "aifixsel" => self.run(&ctx, Cmd::AiFixSelection),
+                "agent" => self.run(&ctx, Cmd::AgentAsk),
                 c if c.starts_with("merge=") => self.open_merge(Path::new(&c[6..])),
                 _ => {}
             }
@@ -10620,6 +10548,7 @@ impl eframe::App for App {
         self.overlay_ui(&ctx);
         self.refusal_ui(&ctx);
         self.ai_poll(&ctx);
+        self.agent_poll(&ctx);
         self.doc_fill_poll();
         self.poll_deploy(&ctx);
         let acts = self.remote.poll(&ctx, &self.deploys);
@@ -11000,6 +10929,12 @@ impl eframe::App for App {
         if let Some(b) = take_left {
             let i = self.active;
             self.take_block_left(&ctx, i, b);
+        }
+        // L'étoile de l'IA à côté de la sélection.
+        if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
+            && std::mem::take(&mut t.view.agent_request)
+        {
+            self.agent_open_with(true);
         }
         // Menu du clic droit de l'éditeur.
         let menu = match self.tabs.get_mut(self.active) {

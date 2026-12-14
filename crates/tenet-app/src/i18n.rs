@@ -55,7 +55,7 @@ fn system() -> String {
 
 fn table() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
     static T: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
-    T.get_or_init(|| TABLE.iter().chain(crate::i18n_code::TABLE).chain(crate::i18n_docs::TABLE).chain(crate::i18n_debug::TABLE).chain(crate::i18n_git::TABLE).chain(crate::i18n_remote::TABLE).chain(crate::i18n_goto::TABLE).chain(crate::i18n_multi::TABLE).chain(crate::i18n_refactor::TABLE).chain(crate::i18n_split::TABLE).map(|&(fr, en, es)| (fr, (en, es))).collect())
+    T.get_or_init(|| TABLE.iter().chain(crate::i18n_code::TABLE).chain(crate::i18n_docs::TABLE).chain(crate::i18n_debug::TABLE).chain(crate::i18n_git::TABLE).chain(crate::i18n_remote::TABLE).chain(crate::i18n_goto::TABLE).chain(crate::i18n_multi::TABLE).chain(crate::i18n_refactor::TABLE).chain(crate::i18n_split::TABLE).chain(crate::i18n_agent::TABLE).map(|&(fr, en, es)| (fr, (en, es))).collect())
 }
 
 /// Un texte de l'interface dans la langue choisie.
@@ -1413,8 +1413,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Cliquez dans la recherche en haut à droite (ou Ctrl-P) : c'est la palette de commandes.", "Click the search box at the top right (or Ctrl-P): it is the command palette.", "Haga clic en la búsqueda arriba a la derecha (o Ctrl-P): es la paleta de comandos."),
     ("Cliquez sur « {} ».", "Click “{}”.", "Haga clic en «{}»."),
     ("Cliquez sur l'icône de base de données, en bas à gauche.", "Click the database icon, bottom left.", "Haga clic en el icono de base de datos, abajo a la izquierda."),
-    ("Cliquez sur l'icône de structure, en bas à gauche.", "Click the structure icon, bottom left.", "Haga clic en el icono de estructura, abajo a la izquierda."),
-    ("Cliquez sur l'icône git, en bas à gauche. Orange : il y a des modifications.", "Click the git icon, bottom left. Orange: there are changes.", "Haga clic en el icono de git, abajo a la izquierda. Naranja: hay cambios."),
+    ("Menu Affichage › Structure du fichier (Alt-7).", "Menu View › File structure (Alt-7).", "Menú Ver › Estructura del archivo (Alt-7)."),
+    ("Cliquez sur l'onglet Git, en haut du panneau de gauche. Point orange : il y a des modifications.", "Click the Git tab, at the top of the left panel. Orange dot: there are changes.", "Haga clic en la pestaña Git, arriba del panel izquierdo. Punto naranja: hay cambios."),
     ("Dans la fenêtre, cliquez sur « Installer » à droite de l'outil voulu. Tenet le télécharge et le vérifie.", "In the window, click “Install” next to the tool you want. Tenet downloads and checks it.", "En la ventana, haga clic en «Instalar» junto a la herramienta. Tenet la descarga y la verifica."),
     ("Dans l'explorateur, à gauche, double-cliquez sur l'image ou l'archive.", "In the explorer on the left, double-click the image or archive.", "En el explorador, a la izquierda, haga doble clic en la imagen o el archivo comprimido."),
     ("Explorateur › double-clic", "Explorer › double-click", "Explorador › doble clic"),
@@ -1432,8 +1432,16 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Ouvrir une base de données", "Open a database", "Abrir una base de datos"),
     ("Palette", "Palette", "Paleta"),
     ("Pied de page › icône base de données", "Footer › database icon", "Pie › icono de base de datos"),
-    ("Pied de page › icône git", "Footer › git icon", "Pie › icono de git"),
-    ("Pied de page › icône structure", "Footer › structure icon", "Pie › icono de estructura"),
+    ("Remote", "Remote", "Remoto"),
+    ("Code reformaté ({}), {} ligne(s) alignée(s)", "Code reformatted ({}), {} line(s) aligned", "Código reformateado ({}), {} línea(s) alineada(s)"),
+    ("{} ligne(s) réindentée(s), {} alignée(s)", "{} line(s) reindented, {} aligned", "{} línea(s) reindentada(s), {} alineada(s)"),
+    ("{} ligne(s) alignée(s)", "{} line(s) aligned", "{} línea(s) alineada(s)"),
+    ("Afficher ou masquer le panneau de gauche", "Show or hide the left panel", "Mostrar u ocultar el panel izquierdo"),
+    ("Tout le projet →", "Whole project →", "Todo el proyecto →"),
+    ("Les problèmes de tous les fichiers du projet, dans le panneau de gauche", "Problems in every file of the project, in the left panel", "Los problemas de todos los archivos del proyecto, en el panel izquierdo"),
+    ("Aucun déploiement pour ce projet : ajoutez-en un pour parcourir le serveur.", "No deployment for this project: add one to browse the server.", "Ningún despliegue para este proyecto: añada uno para explorar el servidor."),
+    ("Panneau de gauche › onglet Git", "Left panel › Git tab", "Panel izquierdo › pestaña Git"),
+    ("Affichage › Structure du fichier", "View › File structure", "Ver › Estructura del archivo"),
     ("◀ Précédent", "◀ Previous", "◀ Anterior"),
     ("Remplacez la valeur : {}. Enregistrez (Ctrl-S) : c'est appliqué tout de suite.", "Replace the value: {}. Save (Ctrl-S): it applies right away.", "Sustituya el valor: {}. Guarde (Ctrl-S): se aplica al instante."),
     ("Suivant ▶", "Next ▶", "Siguiente ▶"),
@@ -1530,7 +1538,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     // Hiérarchies des types et des appels.
     ("Hiérarchie des types", "Type hierarchy", "Jerarquía de tipos"),
     ("Hiérarchie des appels", "Call hierarchy", "Jerarquía de llamadas"),
-    ("Hiérarchie des types et des appels (Ctrl-H, Ctrl-Alt-H)", "Type and call hierarchy (Ctrl-H, Ctrl-Alt-H)", "Jerarquía de tipos y de llamadas (Ctrl-H, Ctrl-Alt-H)"),
+    ("Hiérarchie des types et des appels (Ctrl-Maj-H, Ctrl-Alt-H)", "Type and call hierarchy (Ctrl-Shift-H, Ctrl-Alt-H)", "Jerarquía de tipos y de llamadas (Ctrl-Mayús-H, Ctrl-Alt-H)"),
     ("hors du projet", "outside the project", "fuera del proyecto"),
     ("receveur inconnu", "unknown receiver", "receptor desconocido"),
     ("Aucune classe sous le curseur", "No class at the caret", "Ninguna clase bajo el cursor"),
@@ -1541,7 +1549,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Hiérarchie", "Hierarchy", "Jerarquía"),
     ("Appelés", "Callees", "Llamados"),
     ("Appelants", "Callers", "Llamantes"),
-    ("Ctrl-H : hiérarchie des types · Ctrl-Alt-H : des appels", "Ctrl-H: type hierarchy · Ctrl-Alt-H: call hierarchy", "Ctrl-H: jerarquía de tipos · Ctrl-Alt-H: de llamadas"),
+    ("Ctrl-Maj-H : hiérarchie des types · Ctrl-Alt-H : des appels", "Ctrl-Shift-H: type hierarchy · Ctrl-Alt-H: call hierarchy", "Ctrl-Mayús-H: jerarquía de tipos · Ctrl-Alt-H: de llamadas"),
     ("Appelants (qui appelle)", "Callers (who calls it)", "Llamantes (quién la llama)"),
     ("Appelés (ce qu'elle appelle)", "Callees (what it calls)", "Llamados (lo que llama)"),
     ("Double-clic : ouvrir", "Double-click: open", "Doble clic: abrir"),
@@ -3013,7 +3021,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("gitops.rs"), include_str!("shelf.rs"), include_str!("rebaseview.rs"), include_str!("shelfview.rs"), include_str!("app/gitadv.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("aicloud.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("app/settingsform.rs"), include_str!("app/inspectlevel.rs"), include_str!("inspectlist.rs"), include_str!("testrun.rs"), include_str!("debug/dap.rs"), include_str!("debug/launch.rs"), include_str!("debug/phpdocker.rs"), include_str!("debug/session.rs"), include_str!("debug/view.rs"), include_str!("debug/check.rs"), include_str!("debug/checkview.rs"), include_str!("debug/firewall.rs"), include_str!("debug/xdebugver.rs"), include_str!("remote.rs"), include_str!("remoteview.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs"), include_str!("multibuffer.rs"), include_str!("app/multi.rs"), include_str!("app/refactor_more.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("gitops.rs"), include_str!("shelf.rs"), include_str!("rebaseview.rs"), include_str!("shelfview.rs"), include_str!("app/gitadv.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("aicloud.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("app/settingsform.rs"), include_str!("app/inspectlevel.rs"), include_str!("inspectlist.rs"), include_str!("testrun.rs"), include_str!("debug/dap.rs"), include_str!("debug/launch.rs"), include_str!("debug/phpdocker.rs"), include_str!("debug/session.rs"), include_str!("debug/view.rs"), include_str!("debug/check.rs"), include_str!("debug/checkview.rs"), include_str!("debug/firewall.rs"), include_str!("debug/xdebugver.rs"), include_str!("remote.rs"), include_str!("remoteview.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs"), include_str!("multibuffer.rs"), include_str!("app/multi.rs"), include_str!("app/refactor_more.rs"), include_str!("agent.rs"), include_str!("agentview.rs"), include_str!("app/agentui.rs"), include_str!("app/sidetabs.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.
@@ -3079,7 +3087,7 @@ mod tests {
         keys.extend(["Propriétés promues (PHP 8)".to_string(), "Setters chaînables (return $this)".to_string()]);
         let missing: Vec<&String> = keys.iter().filter(|k| !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "sans traduction : {missing:#?}");
-        assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len() + crate::i18n_docs::TABLE.len() + crate::i18n_debug::TABLE.len() + crate::i18n_git::TABLE.len() + crate::i18n_remote::TABLE.len() + crate::i18n_goto::TABLE.len() + crate::i18n_multi::TABLE.len() + crate::i18n_refactor::TABLE.len() + crate::i18n_split::TABLE.len(), "entrée en double dans la table");
+        assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len() + crate::i18n_docs::TABLE.len() + crate::i18n_debug::TABLE.len() + crate::i18n_git::TABLE.len() + crate::i18n_remote::TABLE.len() + crate::i18n_goto::TABLE.len() + crate::i18n_multi::TABLE.len() + crate::i18n_refactor::TABLE.len() + crate::i18n_split::TABLE.len() + crate::i18n_agent::TABLE.len(), "entrée en double dans la table");
     }
 
     #[test]

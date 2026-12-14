@@ -120,7 +120,7 @@ remplacement dans tout le projet.
 
 ### Hiérarchie des types
 
-`Ctrl-H` montre toutes les classes qui héritent d'un type ; `Ctrl-Alt-H` fait de même pour les
+`Ctrl-Maj-H` montre toutes les classes qui héritent d'un type ; `Ctrl-Alt-H` fait de même pour les
 appels.
 
 ![Hiérarchie des types de Model dans Laravel](docs/screenshots/hierarchy.png)

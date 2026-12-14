@@ -1,6 +1,7 @@
 //! Cœur de tenet : le texte (ropey), les sélections multiples, l'historique et la syntaxe
 //! (Tree-sitter incrémental). Aucune dépendance graphique : tout se teste et se mesure sans fenêtre.
 
+pub mod align;
 pub mod arraykeys;
 #[cfg(test)]
 mod deep_torture;

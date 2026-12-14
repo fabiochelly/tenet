@@ -211,20 +211,20 @@ fn written_guides() -> Vec<Guide> {
         },
         Guide {
             title: t("Voir les fichiers modifiés (git)").into(),
-            detail: t("Pied de page › icône git").into(),
+            detail: t("Panneau de gauche › onglet Git").into(),
             cmd: Some(Cmd::ShowChanges),
             steps: vec![
-                step(t("Cliquez sur l'icône git, en bas à gauche. Orange : il y a des modifications."), Some("side:changes")),
+                step(t("Cliquez sur l'onglet Git, en haut du panneau de gauche. Point orange : il y a des modifications."), Some("side:changes")),
                 step(t("Le panneau de gauche liste les fichiers modifiés ; un clic ouvre la comparaison."), None),
             ],
             keywords: "git modifications changements changes diff status modifiés".into(),
         },
         Guide {
             title: t("Afficher la structure du fichier").into(),
-            detail: t("Pied de page › icône structure").into(),
+            detail: t("Affichage › Structure du fichier").into(),
             cmd: Some(Cmd::ShowStructure),
             steps: vec![
-                step(t("Cliquez sur l'icône de structure, en bas à gauche."), Some("side:structure")),
+                step(t("Menu Affichage › Structure du fichier (Alt-7)."), None),
                 step(t("Les classes et méthodes du fichier s'affichent à gauche ; un clic y mène."), None),
             ],
             keywords: "structure plan outline méthodes fonctions classes".into(),
