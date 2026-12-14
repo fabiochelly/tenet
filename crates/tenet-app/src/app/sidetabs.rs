@@ -147,9 +147,9 @@ impl App {
         ui.painter().rect_filled(r, 6.0, bg);
         let c = Rect::from_center_size(r.center(), vec2(26.0, GROUP_H));
         crate::guide::anchor(&ctx, || "side:ai".into(), c);
-        let resp = ui.interact(c, egui::Id::new("foot-ai"), Sense::click());
+        let resp = ui.interact(c, egui::Id::unique("foot-ai"), Sense::click());
         let h = widgets::ease(&ctx, resp.id, resp.hovered());
-        let open = egui::Popup::is_id_open(&ctx, egui::Id::new("foot-ai-menu"));
+        let open = egui::Popup::is_id_open(&ctx, egui::Id::unique("foot-ai-menu"));
         let lit = open || self.agent.is_some() || running || state != ModelState::Off;
         let alpha = if lit { 1.0 } else { IDLE + 0.15 + (HOVER - IDLE) * h };
         let now = ctx.input(|i| i.time) as f32;
@@ -172,7 +172,7 @@ impl App {
         };
         let resp = resp.on_hover_text(format!("{} — {}", t("IA locale"), status));
         let mut pick = None;
-        egui::Popup::menu(&resp).id(egui::Id::new("foot-ai-menu")).align(egui::RectAlign::TOP_START).gap(6.0).frame(widgets::menu_frame()).show(|ui| {
+        egui::Popup::menu(&resp).id(egui::Id::unique("foot-ai-menu")).align(egui::RectAlign::TOP_START).gap(6.0).frame(widgets::menu_frame()).show(|ui| {
             widgets::width(ui, 280.0);
             ui.label(RichText::new(t("IA locale")).size(11.5).color(theme::FAINT));
             ui.add_space(2.0);

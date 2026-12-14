@@ -1985,11 +1985,11 @@ impl EditorView {
         }
         // Une pastille de couleur (dessinée à l'image précédente) : l'appui ouvre le sélecteur.
         if pressed
+            && self.color_pick.is_none()
             && let Some(p) = pointer
             && let Some(&(r, line, col)) = self.color_hits.iter().find(|h| h.0.contains(p))
             && let Some((_, len, color)) = color_spans(&doc.line_text(line)).into_iter().find(|s| s.0 == col)
         {
-            doc.seal_history();
             self.color_pick = Some(ColorPick { line, col, len, wheel: crate::colorwheel::Wheel::new(color), swatch: r, area: None });
             pressed = false;
         }
@@ -3839,9 +3839,9 @@ impl EditorView {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Demander à l'agent local, à partir de la sélection"));
     }
 
-    /// Le sélecteur de couleur ouvert par une pastille : chaque changement réécrit la couleur
-    /// dans le texte, dans sa forme d'origine. Échap ou un clic ailleurs le ferment ; Ctrl-Z
-    /// défait ensuite le tout.
+    /// Le sélecteur de couleur ouvert par une pastille. La couleur choisie est écrite une seule
+    /// fois, dans sa forme d'origine, quand on le ferme par un clic ailleurs (un seul Ctrl-Z la
+    /// défait) ; Échap le ferme sans rien changer.
     fn color_picker(&mut self, ui: &Ui, doc: &mut Document) {
         if !self.color_hits.is_empty()
             && let Some(q) = ui.input(|i| i.pointer.hover_pos())
@@ -3853,12 +3853,22 @@ impl EditorView {
         let Some(p) = &mut self.color_pick else { return };
         // Le texte a changé sous le sélecteur (autre modification) : on le ferme.
         let here = (p.line < doc.len_lines()).then(|| color_spans(&doc.line_text(p.line)).into_iter().find(|s| s.0 == p.col && s.1 == p.len)).flatten();
-        let close = here.is_none()
-            || ui.input(|i| i.key_pressed(egui::Key::Escape))
-            || p.area.is_some_and(|a| ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !a.contains(q))));
-        if close {
+        // Rien n'est écrit pendant qu'on choisit : la couleur l'est une seule fois, à la
+        // fermeture par un clic ailleurs ; Échap ferme sans rien changer.
+        let cancel = here.is_none() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let commit = p.area.is_some_and(|a| ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !a.contains(q))));
+        if cancel || commit {
+            if commit && !cancel && p.wheel.color() != p.wheel.original {
+                let start = doc.line_start(p.line) + p.col;
+                let orig: String = doc.rope.slice(start..start + p.len).to_string();
+                let new = format_color(&orig, p.wheel.color());
+                if new != orig {
+                    doc.seal_history();
+                    doc.apply(vec![(start..start + p.len, new)], tenet_core::history::Kind::Other);
+                    doc.seal_history();
+                }
+            }
             self.color_pick = None;
-            doc.seal_history();
             return;
         }
         // Dessous la pastille, ou dessus si l'écran s'arrête avant.
@@ -3868,27 +3878,16 @@ impl EditorView {
         let below = p.swatch.bottom() + 6.0;
         let y = if below + size.y <= screen.bottom() - 4.0 { below } else { (p.swatch.top() - 6.0 - size.y).max(screen.top() + 4.0) };
         let x = p.swatch.left().min(screen.right() - size.x - 4.0).max(screen.left() + 4.0);
-        let mut changed = false;
         let resp = egui::Area::new(ui.scope_id().with("color-pick"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos2(x, y))
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(margin).corner_radius(10.0).show(ui, |ui| {
                     ui.set_width(crate::colorwheel::WIDTH);
-                    changed = p.wheel.show(ui);
+                    p.wheel.show(ui);
                 });
             });
         p.area = Some(resp.response.rect);
-        if changed {
-            let start = doc.line_start(p.line) + p.col;
-            let orig: String = doc.rope.slice(start..start + p.len).to_string();
-            let new = format_color(&orig, p.wheel.color());
-            if new != orig {
-                let n = new.chars().count();
-                doc.apply(vec![(start..start + p.len, new)], tenet_core::history::Kind::Other);
-                p.len = n;
-            }
-        }
     }
 
     fn vertical_track(full: Rect, rect: Rect, content_h: f32) -> (Rect, f32) {

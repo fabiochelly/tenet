@@ -24,6 +24,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("Demander à l'agent local, à partir de la sélection", "Ask the local agent, starting from the selection", "Preguntar al agente local, a partir de la selección"),
     ("Partir de la sélection : {} · lignes {}–{}", "Start from the selection: {} · lines {}–{}", "Partir de la selección: {} · líneas {}–{}"),
     ("Local", "Local", "Local"),
+    ("À gauche : la couleur d'origine (un clic y revient) ; à droite : la nouvelle", "Left: the original color (click to go back to it); right: the new one", "A la izquierda: el color original (un clic vuelve a él); a la derecha: el nuevo"),
     ("mémoire insuffisante : {} Go libres, il en faut environ {} (fermez des applications, ou déchargez le modèle de complétion)", "not enough memory: {} GB free, about {} needed (close some applications, or unload the completion model)", "memoria insuficiente: {} GB libres, se necesitan unos {} (cierre aplicaciones o descargue el modelo de completado)"),
     ("Les fichiers du projet", "The project's files", "Los archivos del proyecto"),
     ("Les fichiers du serveur distant (déploiements)", "Files on the remote server (deployments)", "Los archivos del servidor remoto (despliegues)"),

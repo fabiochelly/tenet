@@ -10,12 +10,12 @@ use egui::{Color32, Mesh, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use crate::theme;
 
 /// Largeur du sélecteur (sans le cadre).
-pub const WIDTH: f32 = 196.0;
+pub const WIDTH: f32 = 204.0;
 /// Hauteur du sélecteur (sans le cadre).
 /// (avec les écarts entre les éléments).
-pub const HEIGHT: f32 = WIDTH + 14.0 + 12.0 + 10.0 + 26.0 + 16.0;
+pub const HEIGHT: f32 = WIDTH + 16.0 + 12.0 + 14.0 + 28.0 + 16.0;
 
-const RING: f32 = 15.0;
+const RING: f32 = 14.0;
 
 /// L'état du sélecteur entre deux images.
 pub struct Wheel {
@@ -68,25 +68,13 @@ impl Wheel {
             }
         }
         pt.add(mesh);
-        // Le carré : blanc → teinte de gauche à droite, assombri vers le bas.
-        let g = 10;
-        let mut mesh = Mesh::default();
-        for y in 0..=g {
-            for x in 0..=g {
-                let (s, v) = (x as f32 / g as f32, 1.0 - y as f32 / g as f32);
-                let col = Color32::from(HsvaGamma { h: self.hsva.h, s, v, a: 1.0 });
-                mesh.colored_vertex(pos2(square.min.x + s * side, square.min.y + (1.0 - v) * side), col);
-            }
-        }
-        let w = g as u32 + 1;
-        for y in 0..g as u32 {
-            for x in 0..g as u32 {
-                let i = y * w + x;
-                mesh.add_triangle(i, i + 1, i + w);
-                mesh.add_triangle(i + 1, i + w + 1, i + w);
-            }
-        }
-        pt.add(mesh);
+        // Le carré : blanc → teinte de gauche à droite, assombri vers le bas ; coins arrondis.
+        let h = self.hsva.h;
+        fill(&pt, square, egui::CornerRadius::same(8), 12, &|q: Pos2| {
+            let s = ((q.x - square.min.x) / side).clamp(0.0, 1.0);
+            let v = (1.0 - (q.y - square.min.y) / side).clamp(0.0, 1.0);
+            Color32::from(HsvaGamma { h, s, v, a: 1.0 })
+        });
 
         // Les repères : la teinte sur l'anneau, la couleur dans le carré.
         let a = self.hsva.h * std::f32::consts::TAU;
@@ -117,34 +105,51 @@ impl Wheel {
             self.drag = 0;
         }
 
-        // L'opacité : un damier sous un dégradé de la couleur, du transparent au plein.
-        ui.add_space(14.0);
+        // L'opacité : une pilule, un damier sous un dégradé de la couleur, sans contour.
+        ui.add_space(16.0);
         let (ar, aresp) = ui.allocate_exact_size(vec2(WIDTH, 12.0), Sense::click_and_drag());
-        checker(&pt, ar, 4.0);
         let opaque = Color32::from(HsvaGamma { a: 1.0, ..self.hsva });
-        rounded_hgradient(&pt, ar, 4.0, Color32::TRANSPARENT, opaque);
-        pt.rect_stroke(ar, 4.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+        // Le damier un pixel en retrait : son bord lissé ne dépasse pas sous celui du dégradé.
+        checker(&pt, ar.shrink(1.0), 5.0);
+        fill(&pt, ar, egui::CornerRadius::same(6), 1, &|q: Pos2| Color32::TRANSPARENT.lerp_to_gamma(opaque, ((q.x - ar.min.x) / ar.width()).clamp(0.0, 1.0)));
         if let Some(p) = aresp.interact_pointer_pos() {
-            self.hsva.a = ((p.x - ar.min.x) / ar.width()).clamp(0.0, 1.0);
+            self.hsva.a = ((p.x - ar.min.x - 6.0) / (ar.width() - 12.0)).clamp(0.0, 1.0);
         }
-        let ax = ar.min.x + self.hsva.a * ar.width();
-        pt.rect_filled(Rect::from_center_size(pos2(ax, ar.center().y), vec2(4.0, 16.0)), 2.0, theme::TEXT);
-        pt.rect_stroke(Rect::from_center_size(pos2(ax, ar.center().y), vec2(4.0, 16.0)), 2.0, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Outside);
+        let ax = ar.min.x + 6.0 + self.hsva.a * (ar.width() - 12.0);
+        knob(&pt, pos2(ax, ar.center().y), 7.0, opaque);
+        if aresp.hovered() || aresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
-        // L'ancienne et la nouvelle couleur, et le code à taper.
-        ui.add_space(10.0);
+        // L'ancienne et la nouvelle couleur (un clic sur l'ancienne y revient), et le code.
+        ui.add_space(14.0);
+        let mut back = false;
         let changed_by_text = ui
             .horizontal(|ui| {
-                let (sr, _) = ui.allocate_exact_size(vec2(52.0, 24.0), Sense::hover());
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (sr, sresp) = ui.allocate_exact_size(vec2(58.0, 28.0), Sense::click());
                 let half = sr.width() / 2.0;
                 let (l, rr) = (Rect::from_min_size(sr.min, vec2(half, sr.height())), Rect::from_min_max(pos2(sr.min.x + half, sr.min.y), sr.max));
-                checker(&pt, sr, 5.0);
-                pt.rect_filled(l, egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }, self.original);
-                pt.rect_filled(rr, egui::CornerRadius { nw: 0, sw: 0, ne: 5, se: 5 }, self.color());
-                pt.rect_stroke(sr, 5.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
-                ui.add_space(8.0);
-                let te = egui::TextEdit::singleline(&mut self.hex).desired_width(WIDTH - 60.0 - 8.0).font(egui::FontId::monospace(13.0)).margin(vec2(6.0, 4.0));
-                let r = ui.add(te);
+                let now = self.color();
+                if self.original.a() < 255 || now.a() < 255 {
+                    checker(&pt, sr.shrink(1.0), 13.0);
+                }
+                let (old, new) = (self.original, now);
+                fill(&pt, l, egui::CornerRadius { nw: 14, sw: 14, ne: 0, se: 0 }, 1, &|_| old);
+                fill(&pt, rr, egui::CornerRadius { nw: 0, sw: 0, ne: 14, se: 14 }, 1, &|_| new);
+                if sresp.hovered() && sresp.hover_pos().is_some_and(|q| q.x < sr.min.x + half) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let on_old = sresp.interact_pointer_pos().is_some_and(|q| q.x < sr.min.x + half);
+                if sresp.on_hover_text(crate::i18n::t("À gauche : la couleur d'origine (un clic y revient) ; à droite : la nouvelle")).clicked() && on_old {
+                    back = true;
+                }
+                // Le code : un champ sans cadre sur un fond arrondi.
+                let (fr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                pt.rect_filled(fr, 8.0, theme::mix(theme::FIELD, theme::RAISE, 0.35));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(fr.shrink2(vec2(10.0, 5.0))));
+                let te = egui::TextEdit::singleline(&mut self.hex).frame(egui::Frame::NONE).desired_width(fr.width() - 20.0).font(egui::FontId::monospace(13.0)).text_color(theme::TEXT);
+                let r = child.add(te);
                 if r.changed()
                     && let Some(&(_, len, col)) = crate::editor::color_spans(self.hex.trim()).first()
                     && len == self.hex.trim().chars().count()
@@ -155,6 +160,9 @@ impl Wheel {
                 false
             })
             .inner;
+        if back {
+            self.hsva = HsvaGamma::from(self.original);
+        }
         let now = self.color();
         if now != before && !changed_by_text {
             self.hex = hex(now);
@@ -168,28 +176,54 @@ fn hex(c: Color32) -> String {
     if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") }
 }
 
-fn knob(pt: &egui::Painter, p: Pos2, r: f32, fill: Color32) {
-    pt.circle_filled(p, r + 1.5, Color32::from_black_alpha(120));
-    pt.circle(p, r, fill, Stroke::new(2.0, Color32::WHITE));
+/// Un repère : la couleur dans un anneau blanc, sur une ombre douce.
+fn knob(pt: &egui::Painter, p: Pos2, r: f32, color: Color32) {
+    pt.circle_filled(p + vec2(0.0, 1.0), r + 2.5, Color32::from_black_alpha(40));
+    pt.circle_filled(p + vec2(0.0, 0.5), r + 1.5, Color32::from_black_alpha(90));
+    pt.circle(p, r, color, Stroke::new(2.5, Color32::WHITE));
 }
 
-/// Un dégradé horizontal dans un rectangle arrondi (un éventail depuis le centre : la couleur,
-/// linéaire en x, y est exacte).
-fn rounded_hgradient(pt: &egui::Painter, r: Rect, radius: f32, left: Color32, right: Color32) {
+/// Remplit un rectangle arrondi d'une couleur qui varie (`color`, au point), lissé sur son
+/// bord : un éventail depuis le centre en `rings` anneaux (assez pour un dégradé à deux
+/// dimensions), puis un liseré d'un pixel qui passe au transparent.
+fn fill(pt: &egui::Painter, r: Rect, cr: egui::CornerRadius, rings: usize, color: &dyn Fn(Pos2) -> Color32) {
+    let f = 1.0 / pt.ctx().pixels_per_point();
     let mut pts = Vec::new();
-    egui::epaint::tessellator::path::rounded_rectangle(&mut pts, egui::epaint::RoundedRect::new(r, radius));
-    if pts.len() < 3 {
+    egui::epaint::tessellator::path::rounded_rectangle(&mut pts, egui::epaint::RoundedRect::new(r.shrink(f * 0.5), cr));
+    let n = pts.len();
+    if n < 3 {
         return;
     }
-    let color = |x: f32| left.lerp_to_gamma(right, ((x - r.min.x) / r.width().max(1.0)).clamp(0.0, 1.0));
+    let c = r.center();
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(r.center(), color(r.center().x));
-    for p in &pts {
-        mesh.colored_vertex(*p, color(p.x));
+    mesh.colored_vertex(c, color(c));
+    for t in 1..=rings {
+        let k = t as f32 / rings as f32;
+        for p in &pts {
+            let q = c + (*p - c) * k;
+            mesh.colored_vertex(q, color(q));
+        }
     }
-    let n = pts.len() as u32;
+    for (i, p) in pts.iter().enumerate() {
+        let e = pts[(i + 1) % n] - pts[(i + n - 1) % n];
+        let mut nrm = vec2(e.y, -e.x).normalized();
+        if nrm.dot(*p - c) < 0.0 {
+            nrm = -nrm;
+        }
+        mesh.colored_vertex(*p + nrm * f, Color32::TRANSPARENT);
+    }
+    let n = n as u32;
     for k in 0..n {
         mesh.add_triangle(0, 1 + k, 1 + (k + 1) % n);
+    }
+    // Les anneaux suivants, puis le liseré (le dernier « anneau »).
+    for ring in 0..rings as u32 {
+        let (a, b) = (1 + ring * n, 1 + (ring + 1) * n);
+        for k in 0..n {
+            let k2 = (k + 1) % n;
+            mesh.add_triangle(a + k, b + k, a + k2);
+            mesh.add_triangle(a + k2, b + k, b + k2);
+        }
     }
     pt.add(mesh);
 }
