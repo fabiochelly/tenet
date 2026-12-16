@@ -2598,7 +2598,10 @@ impl EditorView {
             self.decls = (decls_key, map);
         }
         crate::prof::mark(&mut sp, "déclarations");
-        for &l in &lines {
+        // Les marques de repli ne se montrent qu'au survol de la gouttière : calculées alors
+        // seulement (un parcours de l'arbre par ligne affichée, à chaque frappe).
+        let lines_to_mark: &[usize] = if hover_p.is_some_and(|p| gutter.contains(p)) { &lines } else { &[] };
+        for &l in lines_to_mark {
             if !self.fold_marks.1.contains_key(&l) {
                 // Une ligne très longue (minifiée) : pas de repli (tous ses nœuds à parcourir).
                 let foldable = doc.line_len(l) <= LONG_LINE && doc.fold_range(l).is_some();
@@ -5057,15 +5060,19 @@ fn line_indent(doc: &Document, l: usize) -> Option<usize> {
     (l < doc.len_lines()).then(|| slice_indent(doc.rope.line(l))).flatten()
 }
 
-/// [`indent_of`] d'une ligne de la corde, sans la copier.
+/// [`indent_of`] d'une ligne de la corde, sans la copier. Lu octet par octet dans les morceaux de
+/// la corde (l'indentation est en ASCII ; tout autre octet, début d'un caractère, la termine) :
+/// le bloc du curseur en lit des milliers à chaque frappe.
 fn slice_indent(line: tenet_core::RopeSlice) -> Option<usize> {
     let mut v = 0;
-    for c in line.chars() {
-        match c {
-            ' ' => v += 1,
-            '\t' => v += tenet_core::document::TAB - v % tenet_core::document::TAB,
-            '\n' | '\r' => return None,
-            _ => return Some(v),
+    for chunk in line.chunks() {
+        for &b in chunk.as_bytes() {
+            match b {
+                b' ' => v += 1,
+                b'\t' => v += tenet_core::document::TAB - v % tenet_core::document::TAB,
+                b'\n' | b'\r' => return None,
+                _ => return Some(v),
+            }
         }
     }
     None
@@ -5091,7 +5098,7 @@ mod block_tests {
 
     #[test]
     fn active_block_same_as_line_by_line() {
-        let text = "<?php\nclass A {\n    function f() {\n        if (x) {\n\t\t\ty();\n\n        }\n    }\n\n    function g() { }\n}\n\nf();\n   \n";
+        let text = "<?php\nclass A {\n    function f() {\n        if (x) {\n\t\t\ty();\n\n  \t é();\n        }\n    }\n\n    function g() { }\n}\n\u{a0}f();\n   \n";
         let doc = Document::new(text, tenet_core::Language::Php);
         for line in 0..doc.len_lines() + 2 {
             assert_eq!(active_block(&doc, line), active_block_slow(&doc, line), "ligne {line}");
