@@ -55,21 +55,11 @@ fn files_to_open(root: &Path) -> Vec<PathBuf> {
     php.into_iter().take(6).map(|p| p.1).collect()
 }
 
-fn real_project(h: &mut Harness, root: &Path) {
-    let expand = std::env::var("TENET_BENCH_EXPAND").unwrap_or_else(|_| "assets,classes,layout".into());
-    for d in expand.split(',') {
-        h.app.tree.expanded.insert(root.join(d));
-    }
-    h.app.show_tree = true;
-    h.act("ouvrir les onglets");
-    for f in files_to_open(root) {
-        h.open(&f);
-        h.settle(Duration::from_secs(15));
-    }
-    h.settle(Duration::from_secs(20));
-    // TENET_BENCH_DIAGS=n : n diagnostics par fichier ouvert (sans Mago ni PHPStan dans le banc,
-    // un vrai fichier en a des centaines) : la barre d'état, les onglets et l'explorateur les
-    // comptent à chaque image.
+/// TENET_BENCH_DIAGS=n : n diagnostics par fichier ouvert (sans Mago ni PHPStan dans le banc,
+/// un vrai fichier en a des centaines) : la barre d'état, les onglets et l'explorateur les
+/// comptent à chaque image. TENET_BENCH_PROBLEMS=1 : le panneau des problèmes ouvert.
+fn fake_diags(h: &mut Harness) {
+    h.app.show_problems = std::env::var_os("TENET_BENCH_PROBLEMS").is_some();
     let n: usize = std::env::var("TENET_BENCH_DIAGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     if n > 0 {
         let paths: Vec<PathBuf> = h.app.tabs.iter().filter_map(|t| match t {
@@ -93,6 +83,23 @@ fn real_project(h: &mut Harness, root: &Path) {
         }
         h.settle(Duration::from_secs(5));
     }
+    let n = h.app.active_diagnostics().len();
+    h.report.notes.push(format!("diagnostics de l'onglet actif : {n}"));
+}
+
+fn real_project(h: &mut Harness, root: &Path) {
+    let expand = std::env::var("TENET_BENCH_EXPAND").unwrap_or_else(|_| "assets,classes,layout".into());
+    for d in expand.split(',') {
+        h.app.tree.expanded.insert(root.join(d));
+    }
+    h.app.show_tree = true;
+    h.act("ouvrir les onglets");
+    for f in files_to_open(root) {
+        h.open(&f);
+        h.settle(Duration::from_secs(15));
+    }
+    h.settle(Duration::from_secs(20));
+    fake_diags(h);
 
     h.act("repos");
     pump(h, Duration::from_secs(2));
@@ -210,8 +217,18 @@ fn quiet(h: &mut Harness, root: &Path) {
         h.settle(Duration::from_secs(15));
     }
     h.settle(Duration::from_secs(20));
+    fake_diags(h);
     let p = h.editor_point();
     h.move_to(p);
+    // Au repos sans images forcées : seulement celles que l'application demande (zéro si rien
+    // ne change).
+    h.act("calme");
+    h.idle(Duration::from_secs(std::env::var("TENET_BENCH_IDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(8)));
+    // 100 images au repos, d'affilée (les instructions par image, sans attente).
+    h.act("repos mesuré");
+    for _ in 0..100 {
+        h.frame(Vec::new());
+    }
     for _ in 0..3 {
         h.act("repos");
         pump(h, Duration::from_secs(3));

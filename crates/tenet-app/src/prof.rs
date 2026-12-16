@@ -183,8 +183,9 @@ impl Frame {
         self.last = now;
         #[cfg(test)]
         {
-            // TENET_BENCH_STEPS=faults : les défauts de page du fil (en « µs » : un par unité).
-            let cpu = if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "faults") { thread_faults() as f64 / 1000.0 } else { thread_cpu_ms() };
+            // TENET_BENCH_STEPS=faults : les défauts de page du fil (en « µs » : un par unité) ;
+            // instr : les milliers d'instructions exécutées (en « µs »).
+            let cpu = bench_base();
             self.cpu_steps.0.push((label, ((cpu - self.cpu_steps.1) * 1000.0).round() as u64));
             self.cpu_steps.1 = cpu;
         }
@@ -199,9 +200,9 @@ impl Frame {
         BUSY_SINCE.store(0, Ordering::Relaxed);
         #[cfg(test)]
         if self.watched {
-            // TENET_BENCH_STEPS=cpu (ou faults) : le temps de processeur (les défauts de page)
-            // plutôt que l'heure.
-            let cpu = std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "cpu" || v == "faults");
+            // TENET_BENCH_STEPS=cpu (ou faults, instr) : le temps de processeur (les défauts de
+            // page, les instructions exécutées) plutôt que l'heure.
+            let cpu = std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "cpu" || v == "faults" || v == "instr");
             *LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner()) = if cpu { self.cpu_steps.0.clone() } else { self.steps.clone() };
         }
         let total = self.start.elapsed().as_micros() as u64;
@@ -234,7 +235,52 @@ pub(crate) static LAST_STEPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::
 /// Banc d'essai : le point de départ des mesures par étape (processeur ou défauts de page).
 #[cfg(test)]
 fn bench_base() -> f64 {
-    if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "faults") { thread_faults() as f64 / 1000.0 } else { thread_cpu_ms() }
+    match std::env::var("TENET_BENCH_STEPS").as_deref() {
+        Ok("faults") => thread_faults() as f64 / 1000.0,
+        Ok("instr") => thread_instr() / 1e6,
+        _ => thread_cpu_ms(),
+    }
+}
+
+/// Banc d'essai : les instructions exécutées par le fil courant en espace utilisateur, d'après
+/// les compteurs du processeur (un par type de cœur sur un processeur hybride, additionnés) :
+/// la mesure stable d'une image sur une machine chargée, où le temps de processeur varie du
+/// simple au double. 0 si le noyau refuse les compteurs (`perf_event_paranoid`).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn thread_instr() -> f64 {
+    thread_local! {
+        static FDS: Vec<i32> = {
+            let pmus: Vec<u64> = ["cpu", "cpu_core", "cpu_atom"].iter().filter_map(|d| std::fs::read_to_string(format!("/sys/bus/event_source/devices/{d}/type")).ok()?.trim().parse().ok()).collect();
+            pmus.into_iter()
+                .filter_map(|pmu| {
+                    // perf_event_attr : type PERF_TYPE_HARDWARE (0), taille, config (type du cœur
+                    // << 32 | PERF_COUNT_HW_INSTRUCTIONS), drapeaux exclude_kernel et exclude_hv.
+                    let mut attr = [0u8; 128];
+                    attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
+                    attr[8..16].copy_from_slice(&((pmu << 32) | 1).to_ne_bytes());
+                    attr[40..48].copy_from_slice(&((1u64 << 5) | (1u64 << 6)).to_ne_bytes());
+                    // SAFETY: `attr` est une perf_event_attr valide de 128 octets, lue seulement.
+                    let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0u64) } as i32;
+                    (fd >= 0).then_some(fd)
+                })
+                .collect()
+        };
+    }
+    FDS.with(|fds| {
+        fds.iter()
+            .map(|fd| {
+                let mut v = 0u64;
+                // SAFETY: lit 8 octets dans `v`, sur la pile.
+                unsafe { libc::read(*fd, &mut v as *mut u64 as *mut libc::c_void, 8) };
+                v
+            })
+            .sum::<u64>() as f64
+    })
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) fn thread_instr() -> f64 {
+    0.0
 }
 
 /// Banc d'essai : les défauts de page (mineurs et majeurs) du fil courant.
