@@ -774,7 +774,8 @@ mod tests {
         }
         let km = Keymap::defaults();
         assert!(km.conflicts().is_empty(), "{:?}", km.conflicts());
-        assert_eq!(km.display(Cmd::Duplicate), "Ctrl-Maj-D");
+        assert_eq!(km.display(Cmd::Duplicate), "Ctrl-D");
+        assert_eq!(km.display(Cmd::DeployMenu), "Ctrl-Maj-D");
         assert_eq!(km.display(Cmd::GotoDeclaration), "Ctrl-B · Ctrl-clic");
     }
 
@@ -794,8 +795,8 @@ mod tests {
         assert_eq!(km.editor_command(Key::Z, Modifiers::COMMAND), Some(Cmd::Undo));
         let app = |k: Key, m: Modifiers| km.command(Scope::App, k, m, |_| true);
         assert_eq!(app(Key::D, Modifiers::ALT | Modifiers::SHIFT), Some(Cmd::Duplicate));
-        assert_eq!(app(Key::D, Modifiers::COMMAND | Modifiers::SHIFT), None);
-        assert_eq!(app(Key::D, Modifiers::COMMAND), Some(Cmd::DeployMenu));
+        assert_eq!(app(Key::D, Modifiers::COMMAND), None);
+        assert_eq!(app(Key::D, Modifiers::COMMAND | Modifiers::SHIFT), Some(Cmd::DeployMenu));
         assert_eq!(app(Key::F7, Modifiers::ALT), None);
         assert_eq!(app(Key::P, Modifiers::COMMAND | Modifiers::SHIFT), Some(Cmd::ParameterInfo));
     }
@@ -813,7 +814,7 @@ mod tests {
         assert_eq!(km.editor_command(Key::Slash, shift_ctrl), Some(Cmd::ToggleComment));
         assert_eq!(km.editor_command(Key::ArrowUp, Modifiers::ALT | Modifiers::SHIFT), Some(Cmd::MoveLineUp));
         assert_eq!(km.editor_command(Key::ArrowUp, Modifiers::ALT), Some(Cmd::CursorAbove));
-        assert_eq!(km.editor_command(Key::D, shift_ctrl), None, "Ctrl-Maj-D est à l'application");
+        assert_eq!(km.editor_command(Key::D, Modifiers::COMMAND), None, "Ctrl-D est à l'application");
         let (km, _) = Keymap::from_text(r#"{ "undo": "Alt-Z" }"#, &Snapshot::new());
         let km = km.unwrap();
         assert_eq!(km.editor_command(Key::Z, Modifiers::COMMAND), None);
@@ -892,7 +893,7 @@ mod tests {
         assert_eq!(dropped, vec![r#"goto_fil ("F5")"#.to_string()]);
         let line = |id: &str| text.lines().find(|l| crate::settings_help::key_on_line(l).as_deref() == Some(id)).unwrap().to_string();
         assert!(line("duplicate_line").contains(&format!("\"{}\"", c(false, true, true, Key::D).written())));
-        assert!(line("duplicate_line").contains(&tr!("défaut : {}", crate::i18n::shortcut("Ctrl-Maj-D"))));
+        assert!(line("duplicate_line").contains(&tr!("défaut : {}", crate::i18n::shortcut("Ctrl-D"))));
         assert!(line("find").contains("Ctrl-Truc"), "illisible : gardé tel quel");
         assert!(!line("save").contains(" · "), "pas un changement");
         let changed: Vec<&str> = changed_lines(&text, &Snapshot::new()).into_iter().map(|(_, id)| id).collect();
@@ -903,18 +904,18 @@ mod tests {
 
     #[test]
     fn written_defaults_follow_new_defaults() {
-        // Tenet avait écrit Ctrl-D pour duplicate_line ; le défaut est devenu Ctrl-Maj-D.
+        // Tenet avait écrit Ctrl-Maj-D pour duplicate_line ; le défaut est devenu Ctrl-D.
         let mut snapshot = current_snapshot();
-        snapshot.insert("duplicate_line".into(), vec![c(true, false, false, Key::D)]);
-        let text = "{ \"duplicate_line\": \"Ctrl-D\", \"save\": \"Ctrl-D\" }";
+        snapshot.insert("duplicate_line".into(), vec![c(true, false, true, Key::D)]);
+        let text = "{ \"duplicate_line\": \"Ctrl-Maj-D\", \"save\": \"Ctrl-Maj-D\" }";
         let (km, _) = Keymap::from_text(text, &snapshot);
         let km = km.unwrap();
         assert!(!km.is_changed(Cmd::Duplicate), "valeur écrite par Tenet : pas un changement");
-        assert_eq!(km.display(Cmd::Duplicate), "Ctrl-Maj-D");
+        assert_eq!(km.display(Cmd::Duplicate), "Ctrl-D");
         assert!(km.is_changed(Cmd::Save));
         let (text, _) = regenerate(Some(text), &snapshot).unwrap();
         let dup = text.lines().find(|l| l.contains("\"duplicate_line\"")).unwrap();
-        assert!(dup.contains(&c(true, false, true, Key::D).written()), "{dup}");
+        assert!(dup.contains(&c(true, false, false, Key::D).written()), "{dup}");
     }
 
     #[test]

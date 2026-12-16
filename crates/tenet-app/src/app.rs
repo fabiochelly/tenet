@@ -3720,7 +3720,7 @@ impl App {
             Cmd::Tools => self.tools_win.show_tools(ctx, None),
             Cmd::SecurityAudit => self.secaudit.show_audit(&self.root.clone()),
             Cmd::Deployments => self.deploy_win.open(&self.root),
-            // Ctrl-D deux fois : comparer.
+            // Le raccourci du menu deux fois : comparer.
             Cmd::DeployMenu if matches!(self.overlay, Overlay::DeployMenu { .. }) => {
                 self.overlay = Overlay::None;
                 self.run(ctx, Cmd::DeployCompare);
