@@ -286,6 +286,15 @@ fn nav_bench() {
             }
             h.finish()
         });
+        measure(&format!("lookup (parcours) de {} noms", names.len()), rounds, &instr, &mut || {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for n in &names {
+                for s in index.lookup_linear(n) {
+                    (&s.name, &s.path, s.line).hash(&mut h);
+                }
+            }
+            h.finish()
+        });
         measure(&format!("declared de {} noms", names.len()), rounds, &instr, &mut || {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             for n in &names {

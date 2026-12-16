@@ -299,8 +299,29 @@ impl ProjectIndex {
         self.rebuild();
     }
 
-    /// Les déclarations d'un nom (insensible à la casse, comme PHP pour les classes et fonctions).
+    /// Les déclarations d'un nom (insensible à la casse, comme PHP pour les classes et fonctions),
+    /// dans l'ordre des symboles. Par dichotomie dans les noms triés sans la casse ([`Names`]),
+    /// puis dans les symboles de chacun : parcourir les 100 000 symboles d'un gros projet
+    /// coûtait plus d'une milliseconde par nom (Ctrl-B, appels de la hiérarchie : un par appel).
     pub fn lookup(&self, name: &str) -> Vec<&SymbolRef> {
+        let name = name.trim_start_matches('$');
+        let (list, by) = (&self.names.list, &self.names.by_lower);
+        if list.is_empty() {
+            return self.symbols.iter().filter(|s| s.name.eq_ignore_ascii_case(name)).collect();
+        }
+        // Deux noms égaux sans la casse ASCII ont les mêmes minuscules : tous sont dans cette
+        // plage (d'autres aussi, que la comparaison exacte écarte).
+        let a = by.partition_point(|&i| lower_chars(&list[i as usize]).lt(lower_chars(name)));
+        let b = a + by[a..].partition_point(|&i| lower_chars(&list[i as usize]).eq(lower_chars(name)));
+        let mut runs: Vec<&[SymbolRef]> = by[a..b].iter().map(|&i| list[i as usize].as_str()).filter(|n| n.eq_ignore_ascii_case(name)).map(|n| self.declared(n)).collect();
+        // Chaque nom est une tranche des symboles : dans leur ordre, comme le parcours.
+        runs.sort_by_key(|r| r.as_ptr());
+        runs.into_iter().flatten().collect()
+    }
+
+    /// [`Self::lookup`] par le parcours de tous les symboles (référence des essais).
+    #[cfg(test)]
+    pub fn lookup_linear(&self, name: &str) -> Vec<&SymbolRef> {
         let name = name.trim_start_matches('$');
         self.symbols.iter().filter(|s| s.name.eq_ignore_ascii_case(name)).collect()
     }
@@ -763,6 +784,27 @@ fn write_if_changed(path: &Path, content: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les déclarations d'un nom par dichotomie : les mêmes, dans le même ordre, que par le
+    /// parcours de tous les symboles.
+    #[test]
+    fn lookup_same_as_linear() {
+        let mut ix = ProjectIndex::default();
+        ix.insert_for_tests(&[
+            ("a.php", "<?php\nfunction getUser() {}\nclass GetUser { function getuser() {} function Run() {} }\nconst KIND = 1;\n"),
+            ("b.php", "<?php\nfunction GETUSER() {}\nfunction éclair() {}\nclass Éclair {}\nfunction run() {}\n"),
+            ("c.js", "function getUser() {}\nclass Kelvin { \u{212a}elvin() {} kelvin() {} run() {} }\n"),
+        ]);
+        assert!(ix.symbols.len() > 8);
+        let mut names: Vec<String> = ix.symbols.iter().map(|s| s.name.clone()).collect();
+        names.extend(["GetUser", "getuser", "$getUser", "RUN", "ÉCLAIR", "éclair", "Éclair", "kelvin", "KELVIN", "", "$", "zz", "get"].map(String::from));
+        for n in &names {
+            let fast: Vec<*const SymbolRef> = ix.lookup(n).into_iter().map(|s| s as *const _).collect();
+            let slow: Vec<*const SymbolRef> = ix.lookup_linear(n).into_iter().map(|s| s as *const _).collect();
+            assert_eq!(fast, slow, "{n:?}");
+        }
+        assert_eq!(ix.lookup("getuser").len(), 5);
+    }
 
     #[test]
     fn names_by_prefix_ignore_case() {
