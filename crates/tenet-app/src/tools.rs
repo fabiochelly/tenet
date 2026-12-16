@@ -274,6 +274,65 @@ pub static TOOLS: &[Tool] = &[
         ],
         homepage: "https://github.com/vadimcn/codelldb",
     },
+    // Audit de sécurité (secaudit.rs) : téléchargés à la première analyse qui les demande.
+    Tool {
+        id: "psalm",
+        name: "Psalm",
+        purpose: "Audit de sécurité : propagation des entrées en PHP (lancé par php)",
+        group: "Audit de sécurité",
+        version: "7.41.0",
+        kind: Kind::Program { exe: "psalm.phar" },
+        assets: &[a("any", "https://github.com/vimeo/psalm/releases/download/7.41.0/psalm.phar", "0b249c278bb8782fd9f749c1966761c1b3921ad34eaae633a26b8429324e7400", 79933911)],
+        homepage: "https://psalm.dev",
+    },
+    Tool {
+        id: "gitleaks",
+        name: "Gitleaks",
+        purpose: "Audit de sécurité : secrets dans l'historique git",
+        group: "Audit de sécurité",
+        version: "8.30.1",
+        kind: Kind::Program { exe: "gitleaks" },
+        assets: &[
+            a("linux-x86_64", "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz", "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb", 8230402),
+            a("linux-aarch64", "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_arm64.tar.gz", "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080", 7601421),
+            a("macos-aarch64", "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_arm64.tar.gz", "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5", 7897593),
+            a("macos-x86_64", "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_x64.tar.gz", "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709", 8359235),
+            a("windows-x86_64", "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip", "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e", 8438883),
+        ],
+        homepage: "https://github.com/gitleaks/gitleaks",
+    },
+    Tool {
+        id: "trivy",
+        name: "Trivy",
+        purpose: "Audit de sécurité : Dockerfile, docker-compose, Kubernetes",
+        group: "Audit de sécurité",
+        version: "0.77.0",
+        kind: Kind::Program { exe: "trivy" },
+        assets: &[
+            a("linux-x86_64", "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz", "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6", 53080331),
+            a("linux-aarch64", "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-ARM64.tar.gz", "fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595", 47708446),
+            a("macos-aarch64", "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_macOS-ARM64.tar.gz", "83a0ed9b360e31c07b9bdfed3dadea01136f83fbe3b7f6f57112b2aa033783c5", 50112717),
+            a("macos-x86_64", "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_macOS-64bit.tar.gz", "80418b41b3371b2013a28d438f6051e0d430ba6619a71efb4bcb423b367fdfd7", 54173535),
+            a("windows-x86_64", "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_windows-64bit.zip", "a9edb7f1fa8cc1617368dc9012a949448f37e0649f3995028bf15d0915115ceb", 54285569),
+        ],
+        homepage: "https://trivy.dev",
+    },
+    Tool {
+        id: "opengrep",
+        name: "Opengrep",
+        purpose: "Audit de sécurité : motifs dangereux (PHP, JavaScript, Python)",
+        group: "Audit de sécurité",
+        version: "2.1.0",
+        kind: Kind::Program { exe: "opengrep" },
+        assets: &[
+            a("linux-x86_64", "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86", "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974", 161695104),
+            a("linux-aarch64", "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_aarch64", "3abfc87d66f208efd143a1b408d489af934cea7d9968ab1f37dca001f9886092", 165911416),
+            a("macos-aarch64", "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_osx_arm64", "0beb60121c3f1702c0aee34c0a7ca02599902f16676f54e4a95f317838f19bdd", 175536424),
+            a("macos-x86_64", "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_osx_x86", "4009b6fa5c45e027835b54837eedf7aa5ea7d778c77a9f98f27cfbc463b2a0da", 167123072),
+            a("windows-x86_64", "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_windows_x86.zip", "de250811f7209619e4fdafff55e5f13cb24a70c9cb0ea86435c2c92393ea04ab", 44150190),
+        ],
+        homepage: "https://github.com/opengrep/opengrep",
+    },
     Tool {
         id: "git",
         name: "Git",
@@ -656,7 +715,14 @@ fn place(t: &Tool, part: &Path, file_name: &str, cancel: &AtomicBool) -> Result<
             let fresh = tools_dir().join(format!(".{}-new", t.id));
             let _ = std::fs::remove_dir_all(&fresh);
             std::fs::create_dir_all(&fresh).map_err(|e| e.to_string())?;
-            let unpacked = if file_name.ends_with(".zip") { unzip(part, &fresh, None, cancel) } else { untar_gz(part, &fresh, cancel) };
+            let unpacked = if file_name.ends_with(".zip") {
+                unzip(part, &fresh, None, cancel)
+            } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
+                untar_gz(part, &fresh, cancel)
+            } else {
+                // Le programme lui-même (opengrep_linux_x86, psalm.phar) : renommé.
+                std::fs::copy(part, fresh.join(&platform::exe_names(exe)[0])).map(|_| ()).map_err(|e| e.to_string())
+            };
             let found = unpacked.and_then(|()| find_program(&fresh, exe).ok_or_else(|| crate::i18n::tr!("{} absent de l'archive", exe)));
             let exe_path = match found {
                 Ok(p) => p,
@@ -904,12 +970,28 @@ mod tests {
             if matches!(t.kind, Kind::Program { .. }) {
                 // Les trois plateformes des paquets de Tenet.
                 for p in ["linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"] {
-                    assert!(t.assets.iter().any(|a| a.platform == p), "{} : pas de {p}", t.id);
+                    assert!(t.assets.iter().any(|a| a.platform == p || a.platform == "any"), "{} : pas de {p}", t.id);
                 }
             }
         }
         assert!(TOOLS.iter().any(|t| t.provides("intelephense")));
         assert!(TOOLS.iter().any(|t| t.provides("llama-server")));
+    }
+
+    /// Un programme livré nu (opengrep_linux_x86, psalm.phar) : renommé, rendu exécutable.
+    #[test]
+    fn raw_programs_are_renamed() {
+        let dir = std::env::temp_dir().join(format!("tenet-tools-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("opengrep_linux_x86");
+        std::fs::write(&part, b"#!/bin/sh\n").unwrap();
+        let t = tool("opengrep").unwrap();
+        place(t, &part, "opengrep_linux_x86", &AtomicBool::new(false)).unwrap();
+        let found = platform::find_in([tools_dir().join("opengrep").join(manifest("opengrep").unwrap().bin)], "opengrep");
+        assert!(found.is_some());
+        let _ = std::fs::remove_dir_all(tools_dir().join("opengrep"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

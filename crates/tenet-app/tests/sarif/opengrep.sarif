@@ -1,0 +1,126 @@
+{
+ "version": "2.1.0",
+ "runs": [
+  {
+   "results": [
+    {
+     "fingerprints": {
+      "matchBasedId/v1": "19eb76c09fce7a36901a9c8283d35b9725b74e62ce32f28d6f209f3917455f3166659a887ab58add56084c53066aaba90000a1bd5ddd0682d73b410243dd9fd5_0"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/projet/src/formula.php",
+         "uriBaseId": "%SRCROOT%"
+        },
+        "region": {
+         "endColumn": 28,
+         "endLine": 1494,
+         "snippet": {
+          "text": "        return @eval($code);"
+         },
+         "startColumn": 9,
+         "startLine": 1494
+        }
+       }
+      }
+     ],
+     "message": {
+      "text": "eval() ex\u00e9cute du code construit \u00e0 l'ex\u00e9cution : une entr\u00e9e qui l'atteint devient du code"
+     },
+     "properties": {},
+     "ruleId": "tmp.tenet.secaudit.php-eval"
+    },
+    {
+     "fingerprints": {
+      "matchBasedId/v1": "b7e3846fe4b107507133e339103d312f4de4f8f18543f4d4851178513257d736ef45c19f775fc87da2602bb0d60bd83ba710cc632ae79537977e8314685ced9c_0"
+     },
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/projet/src/bank.php",
+         "uriBaseId": "%SRCROOT%"
+        },
+        "region": {
+         "endColumn": 52,
+         "endLine": 34,
+         "snippet": {
+          "text": "        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);"
+         },
+         "startColumn": 9,
+         "startLine": 34
+        }
+       }
+      }
+     ],
+     "message": {
+      "text": "V\u00e9rification du certificat TLS d\u00e9sactiv\u00e9e : l'\u00e9change peut \u00eatre intercept\u00e9"
+     },
+     "properties": {},
+     "ruleId": "tmp.tenet.secaudit.php-tls-off"
+    }
+   ],
+   "tool": {
+    "driver": {
+     "name": "Opengrep",
+     "rules": [
+      {
+       "defaultConfiguration": {
+        "level": "error"
+       },
+       "fullDescription": {
+        "text": "eval() ex\u00e9cute du code construit \u00e0 l'ex\u00e9cution : une entr\u00e9e qui l'atteint devient du code"
+       },
+       "help": {
+        "markdown": "eval() ex\u00e9cute du code construit \u00e0 l'ex\u00e9cution : une entr\u00e9e qui l'atteint devient du code",
+        "text": "eval() ex\u00e9cute du code construit \u00e0 l'ex\u00e9cution : une entr\u00e9e qui l'atteint devient du code"
+       },
+       "id": "tmp.tenet.secaudit.php-eval",
+       "name": "tmp.tenet.secaudit.php-eval",
+       "properties": {
+        "precision": "very-high",
+        "tags": [
+         "CWE-95",
+         "security"
+        ],
+        "security-severity": 8
+       },
+       "shortDescription": {
+        "text": "Opengrep Finding: tmp.tenet.secaudit.php-eval"
+       }
+      },
+      {
+       "defaultConfiguration": {
+        "level": "warning"
+       },
+       "fullDescription": {
+        "text": "V\u00e9rification du certificat TLS d\u00e9sactiv\u00e9e : l'\u00e9change peut \u00eatre intercept\u00e9"
+       },
+       "help": {
+        "markdown": "V\u00e9rification du certificat TLS d\u00e9sactiv\u00e9e : l'\u00e9change peut \u00eatre intercept\u00e9",
+        "text": "V\u00e9rification du certificat TLS d\u00e9sactiv\u00e9e : l'\u00e9change peut \u00eatre intercept\u00e9"
+       },
+       "id": "tmp.tenet.secaudit.php-tls-off",
+       "name": "tmp.tenet.secaudit.php-tls-off",
+       "properties": {
+        "precision": "very-high",
+        "tags": [
+         "CWE-295",
+         "security"
+        ],
+        "security-severity": 6.5
+       },
+       "shortDescription": {
+        "text": "Opengrep Finding: tmp.tenet.secaudit.php-tls-off"
+       }
+      }
+     ],
+     "semanticVersion": "2.1.0"
+    }
+   }
+  }
+ ],
+ "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
+}

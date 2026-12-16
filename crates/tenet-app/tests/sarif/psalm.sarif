@@ -1,0 +1,229 @@
+{
+ "version": "2.1.0",
+ "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+ "runs": [
+  {
+   "tool": {
+    "driver": {
+     "name": "Psalm",
+     "informationUri": "https://psalm.dev",
+     "version": "7.41.0@35fbd67ccfa9dcc634493673b0c24a5d684c57fe",
+     "rules": [
+      {
+       "id": "PossiblyNullArgument",
+       "name": "PossiblyNullArgument",
+       "shortDescription": {
+        "text": "PossiblyNullArgument"
+       },
+       "properties": {
+        "tags": [
+         "maintainability"
+        ]
+       },
+       "helpUri": "https://psalm.dev/078",
+       "help": {
+        "markdown": "# PossiblyNullArgument\n\nEmitted when calling a function with a value that\u2019s possibly null when the function does not expect it\n\n```php\n<?php\n\nfunction foo(string $s): void {}\nfoo(rand(0, 1) ? \"hello\" ",
+        "text": "# PossiblyNullArgument\n\nEmitted when calling a function with a value that\u2019s possibly null when the function does not expect it\n\n```php\n<?php\n\nfunction foo(string $s): void {}\nfoo(rand(0, 1) ? \"hello\" "
+       }
+      },
+      {
+       "id": "TaintedHtml",
+       "name": "TaintedHtml",
+       "shortDescription": {
+        "text": "TaintedHtml"
+       },
+       "properties": {
+        "tags": [
+         "security",
+         "external/cwe/cwe-079"
+        ],
+        "security-severity": "6.1"
+       },
+       "helpUri": "https://psalm.dev/245",
+       "help": {
+        "markdown": "# TaintedHtml\n\nThis is a **security issue**, reported by [security analysis](https://psalm.dev/docs/security_analysis/): it flags a potential vulnerability.\n\nEmitted when user-controlled input that ca",
+        "text": "# TaintedHtml\n\nThis is a **security issue**, reported by [security analysis](https://psalm.dev/docs/security_analysis/): it flags a potential vulnerability.\n\nEmitted when user-controlled input that ca"
+       }
+      },
+      {
+       "id": "TaintedSql",
+       "name": "TaintedSql",
+       "shortDescription": {
+        "text": "TaintedSql"
+       },
+       "properties": {
+        "tags": [
+         "security",
+         "external/cwe/cwe-089"
+        ],
+        "security-severity": "9.8"
+       },
+       "helpUri": "https://psalm.dev/244",
+       "help": {
+        "markdown": "# TaintedSql\n\nThis is a **security issue**, reported by [security analysis](https://psalm.dev/docs/security_analysis/): it flags a potential vulnerability.\n\nEmitted when user-controlled input can be p",
+        "text": "# TaintedSql\n\nThis is a **security issue**, reported by [security analysis](https://psalm.dev/docs/security_analysis/): it flags a potential vulnerability.\n\nEmitted when user-controlled input can be p"
+       }
+      }
+     ]
+    }
+   },
+   "results": [
+    {
+     "ruleId": "TaintedSql",
+     "message": {
+      "text": "Detected tainted SQL"
+     },
+     "level": "error",
+     "rank": 98,
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "src/report.php"
+        },
+        "region": {
+         "startLine": 184,
+         "endLine": 184,
+         "startColumn": 41,
+         "endColumn": 45
+        }
+       }
+      }
+     ],
+     "codeFlows": [
+      {
+       "message": {
+        "text": "Tracing the path from user input to insecure usage"
+       },
+       "threadFlows": [
+        {
+         "locations": [
+          {
+           "location": {
+            "physicalLocation": {
+             "artifactLocation": {
+              "uri": "public/index.php"
+             },
+             "region": {
+              "startLine": 140,
+              "endLine": 140,
+              "startColumn": 77,
+              "endColumn": 82
+             }
+            }
+           }
+          },
+          {
+           "location": {
+            "physicalLocation": {
+             "artifactLocation": {
+              "uri": "src/report.php"
+             },
+             "region": {
+              "startLine": 184,
+              "endLine": 184,
+              "startColumn": 41,
+              "endColumn": 45
+             }
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "ruleId": "TaintedHtml",
+     "message": {
+      "text": "Detected tainted HTML"
+     },
+     "level": "error",
+     "rank": 98,
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "public/hook.php"
+        },
+        "region": {
+         "startLine": 62,
+         "endLine": 62,
+         "startColumn": 5,
+         "endColumn": 61
+        }
+       }
+      }
+     ],
+     "codeFlows": [
+      {
+       "message": {
+        "text": "Tracing the path from user input to insecure usage"
+       },
+       "threadFlows": [
+        {
+         "locations": [
+          {
+           "location": {
+            "physicalLocation": {
+             "artifactLocation": {
+              "uri": "public/hook.php"
+             },
+             "region": {
+              "startLine": 49,
+              "endLine": 49,
+              "startColumn": 11,
+              "endColumn": 25
+             }
+            }
+           }
+          },
+          {
+           "location": {
+            "physicalLocation": {
+             "artifactLocation": {
+              "uri": "public/hook.php"
+             },
+             "region": {
+              "startLine": 62,
+              "endLine": 62,
+              "startColumn": 10,
+              "endColumn": 60
+             }
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "ruleId": "PossiblyNullArgument",
+     "message": {
+      "text": "Argument 3 of preg_replace cannot be null, possibly null value provided"
+     },
+     "level": "note",
+     "rank": 95,
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "src/util.php"
+        },
+        "region": {
+         "startLine": 132,
+         "endLine": 132,
+         "startColumn": 83,
+         "endColumn": 97
+        }
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
