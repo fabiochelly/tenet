@@ -2555,15 +2555,16 @@ impl EditorView {
             doc.outline();
             crate::prof::mark(&mut sp, "structure");
         }
-        // Gros fichier : la structure vient du parcours du fichier entier, que la fenêtre de
-        // l'arbre qui suit la vue (une version de plus) ne change pas ; et seules les lignes
-        // autour de la vue sont examinées (ses 40 000 éléments coûtaient 30 ms).
-        let windowed = doc.windowed();
+        // Seules les lignes autour de la vue sont examinées : un gros fichier a des dizaines de
+        // milliers d'éléments (30 ms pour 40 000), et chaque frappe refaisait celles de tout le
+        // fichier (0,5 ms sur 4 600 lignes). Gros fichier : la structure vient du parcours du
+        // fichier entier, que la fenêtre de l'arbre qui suit la vue (une version de plus) ne
+        // change pas.
         let key = (doc.outline_key(), doc.outline_stamp());
         let shown = lines.first().copied().unwrap_or(0)..lines.last().map_or(0, |l| l + 1);
         let seen = &self.separators.1;
         if opts.separators && (self.separators.0 != key || shown.start < seen.start || shown.end > seen.end) {
-            let range = if windowed { shown.start.saturating_sub(500)..shown.end + 500 } else { 0..usize::MAX };
+            let range = shown.start.saturating_sub(250)..shown.end + 250;
             let found = doc.separator_lines_in(range.clone()).into_iter().collect();
             self.separators = (key, range, found);
         }
@@ -2659,9 +2660,13 @@ impl EditorView {
             }
             _ => {
                 let line = doc.line_of(doc.primary().head);
-                if (self.block.0, self.block.1) != (doc.version(), line) {
+                // Le bloc ne dépend que des indentations : une frappe dans le code (ni saut de
+                // ligne ni indentation touchés) le laisse, sans relire les lignes jusqu'à ses
+                // bords (des milliers, au niveau d'une classe).
+                if self.block.1 != line || !doc.indents_same_since(self.block.0) {
                     self.block = (doc.version(), line, active_block(doc, line));
                 }
+                self.block.0 = doc.version();
                 self.block.2
             }
         };
@@ -2739,7 +2744,9 @@ impl EditorView {
             }
             _ => self.inlays = (u64::MAX, 0, 0, HashMap::new()),
         }
+        crate::prof::mark(&mut sp, "lignes: indications");
         let usages: HashMap<usize, Vec<Usage>> = if opts.usages { self.usages(doc, &lines, &wins) } else { HashMap::new() };
+        crate::prof::mark(&mut sp, "lignes: occurrences");
         let caret = doc.line_col(doc.primary().head);
 
         let sql_blocks = if opts.sql_marker {
@@ -2749,6 +2756,7 @@ impl EditorView {
         } else {
             Vec::new()
         };
+        crate::prof::mark(&mut sp, "lignes: sql");
         let mut sel_rects: Vec<(usize, Rect)> = Vec::new();
         let mut preview_at: Option<egui::Pos2> = None;
         // L'étoile de l'IA à côté d'une sélection : au bout de sa dernière ligne.
@@ -3567,6 +3575,7 @@ impl EditorView {
             }
         }
 
+        crate::prof::mark(&mut sp, "lignes: boucle");
         // ---- défilement collant : les en-têtes des blocs englobants sortis de l'écran, figés en
         // haut, poussés vers le haut quand la fin de leur bloc arrive.
         let max_sticky = opts.sticky_lines.min(((rect.height() / m.line_h) as usize) / 3);
@@ -3608,6 +3617,7 @@ impl EditorView {
             stp.hline(rect.x_range(), band.bottom() - 0.5, Stroke::new(1.0, theme::STICKY_RULE));
         }
 
+        crate::prof::mark(&mut sp, "lignes: git+collant");
         // Bulle du diagnostic survolé
         // Pendant une pause, la valeur du débogueur arrivée sur ce mot prend sa place.
         let value_card = opts.debug_hover && opts.debug_card != Rect::NOTHING;
@@ -3635,6 +3645,7 @@ impl EditorView {
             self.paint_completion(ui.ctx(), layer, doc, &metrics, x, (top, top + m.line_h), full);
         }
 
+        crate::prof::mark(&mut sp, "lignes: complétion");
         // Champs du modèle en cours : un cadre autour de chacun, plus marqué pour l'actuel.
         if let Some(sn) = &self.snippet {
             let painter = ui.painter_at(text_rect);

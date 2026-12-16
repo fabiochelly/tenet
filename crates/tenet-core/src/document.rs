@@ -101,6 +101,9 @@ pub struct Document {
     pub folds: Vec<(usize, usize)>,
     /// Durée de la dernière modification (texte + analyse incrémentale), en microsecondes.
     pub last_edit_us: u64,
+    /// Les versions (de, à) d'une suite de modifications qui ne changent ni le nombre de
+    /// lignes ni l'indentation d'aucune ligne (voir `indents_same_since`).
+    same_indents: (u64, u64),
     /// Un guillemet ou une parenthèse tapé sur une sélection l'encadre.
     pub surround: bool,
     /// Plages suivies à travers les modifications (champs d'un modèle de code) : un texte
@@ -145,6 +148,14 @@ pub enum Simplified {
 pub const SIMPLIFIED_DEPTH: usize = 500;
 /// Taille au-delà de laquelle l'analyse est évitée.
 pub const SIMPLIFIED_BYTES: usize = 32 << 20;
+
+/// Une ligne sans son saut de ligne final (`\n`, ou `\r\n`) : comme `Document::line_len`.
+fn without_eol(s: &str) -> &str {
+    match s.strip_suffix('\n') {
+        Some(t) => t.strip_suffix('\r').unwrap_or(t),
+        None => s,
+    }
+}
 
 /// Le texte est-il pathologique pour l'éditeur (analyse, coloration, structure) ? Un passage
 /// sur les octets.
@@ -283,6 +294,7 @@ impl Document {
             view_lines: 0..0,
             folds: Vec::new(),
             last_edit_us: 0,
+            same_indents: (0, 0),
             surround: true,
             tracked: Vec::new(),
             wrap: None,
@@ -530,6 +542,11 @@ impl Document {
             return 0;
         }
         let l = self.rope.line(line);
+        // Une ligne dans un seul morceau de la corde (presque toutes) : comptée dans le texte
+        // même, sans redescendre dans l'arbre de la corde pour chaque caractère lu.
+        if let Some(s) = l.as_str() {
+            return without_eol(s).chars().count();
+        }
         let mut n = l.len_chars();
         if n > 0 && l.char(n - 1) == '\n' {
             n -= 1;
@@ -548,6 +565,11 @@ impl Document {
     pub fn line_text(&self, line: usize) -> Cow<'_, str> {
         if line >= self.rope.len_lines() {
             return Cow::Borrowed("");
+        }
+        // Une ligne dans un seul morceau de la corde : empruntée telle quelle (une descente dans
+        // l'arbre de la corde au lieu de cinq ; l'éditeur en lit des dizaines par image).
+        if let Some(t) = self.rope.line(line).as_str() {
+            return Cow::Borrowed(without_eol(t));
         }
         let start = self.line_start(line);
         Cow::from(self.rope.slice(start..start + self.line_len(line)))
@@ -1394,6 +1416,28 @@ impl Document {
         Point::new(line, col_bytes)
     }
 
+    /// Le remplacement de `range` par `text` laisse-t-il le nombre de lignes et l'indentation de
+    /// chacune ? Oui s'il ne touche à aucun saut de ligne et qu'un caractère autre qu'une
+    /// espace ou une tabulation le précède sur sa ligne (la frappe dans le code, presque
+    /// toujours).
+    fn keeps_indents(&self, range: Range<usize>, text: &str) -> bool {
+        // Les fins de ligne que la corde reconnaît.
+        let breaks = |c: char| matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        let n = self.rope.len_chars();
+        let (start, end) = (range.start.min(n), range.end.min(n));
+        if text.chars().any(breaks) || self.rope.slice(start..end).chars().any(breaks) {
+            return false;
+        }
+        let line_start = self.rope.line_to_char(self.rope.char_to_line(start));
+        self.rope.slice(line_start..start).chars().any(|c| c != ' ' && c != '\t')
+    }
+
+    /// Aucune modification depuis la version `v` n'a changé le nombre de lignes ni
+    /// l'indentation d'une ligne : ce qui ne dépend que d'elles (le bloc du curseur) reste vrai.
+    pub fn indents_same_since(&self, v: u64) -> bool {
+        v == self.version || (self.same_indents.1 == self.version && self.same_indents.0 <= v && v < self.version)
+    }
+
     /// Applique des remplacements (plages en caractères du texte actuel, triées, disjointes).
     /// Les sélections sont reportées : une position dans une plage remplacée passe après le
     /// nouveau texte. Renvoie la table de report, pour qui veut placer les curseurs autrement.
@@ -1404,6 +1448,7 @@ impl Document {
         }
         let started = Instant::now();
         edits.sort_by_key(|(r, _)| r.start);
+        let same_indents = edits.iter().all(|(r, t)| self.keeps_indents(r.clone(), t));
         let before = self.sels.clone();
         if !self.folds.is_empty() {
             let line_edits: Vec<(usize, usize, isize)> = edits
@@ -1478,6 +1523,13 @@ impl Document {
             s.reparse(&self.rope);
         }
         self.version += 1;
+        if same_indents {
+            // La suite continue si la version précédente en faisait partie.
+            if self.same_indents.1 != self.version - 1 {
+                self.same_indents.0 = self.version - 1;
+            }
+            self.same_indents.1 = self.version;
+        }
         self.history.record(changes, before, self.sels.clone(), kind);
         self.last_edit_us = started.elapsed().as_micros() as u64;
         mapping
@@ -3108,6 +3160,71 @@ pub fn reload_edit(rope: &Rope, text: &str) -> Option<(Range<usize>, String)> {
 
 #[cfg(test)]
 mod tests {
+    /// Texte et longueur d'une ligne : les mêmes lus dans un morceau de la corde ou caractère
+    /// par caractère (lignes à cheval sur deux morceaux, longues, `\r\n`, `\r` seul, accents).
+    #[test]
+    fn line_text_and_len_match_char_by_char() {
+        use crate::Language;
+        let mut text = String::new();
+        for k in 0..2000 {
+            text.push_str(&"é".repeat(k % 13));
+            text.push_str(&"x".repeat((k * 7) % 900));
+            text.push_str(["\n", "\r\n", "\r", "\n"][k % 4]);
+        }
+        let doc = super::Document::new(&text, Language::Php);
+        for l in 0..doc.len_lines() + 1 {
+            let slice = if l < doc.len_lines() { doc.rope.line(l) } else { doc.rope.slice(0..0) };
+            let mut n = slice.len_chars();
+            if n > 0 && slice.char(n - 1) == '\n' {
+                n -= 1;
+                if n > 0 && slice.char(n - 1) == '\r' {
+                    n -= 1;
+                }
+            }
+            assert_eq!(doc.line_len(l), n, "ligne {l}");
+            assert_eq!(doc.line_text(l), slice.slice(..n).to_string(), "ligne {l}");
+        }
+    }
+
+    /// La frappe dans le code laisse les indentations ; un saut de ligne, une frappe dans
+    /// l'indentation ou sur une ligne vide, une annulation, non.
+    #[test]
+    fn indents_same_since_typing_in_code() {
+        use crate::Language;
+        let mut doc = super::Document::new("<?php\nfunction f() {\n    $a = 1;\n\n}\n", Language::Php);
+        let v0 = doc.version();
+        let at = doc.pos(2, 8);
+        doc.set_cursor(at, false);
+        doc.type_text("2");
+        doc.type_text("3");
+        assert!(doc.indents_same_since(v0));
+        doc.backspace(false);
+        assert!(doc.indents_same_since(v0));
+        let v1 = doc.version();
+        // Dans l'indentation : elle change.
+        let at = doc.pos(2, 2);
+        doc.set_cursor(at, false);
+        doc.type_text("x");
+        assert!(!doc.indents_same_since(v0) && !doc.indents_same_since(v1));
+        let v2 = doc.version();
+        assert!(doc.indents_same_since(v2));
+        // Une ligne vide qui ne l'est plus.
+        let at = doc.pos(3, 0);
+        doc.set_cursor(at, false);
+        doc.type_text("y");
+        assert!(!doc.indents_same_since(v2));
+        let v3 = doc.version();
+        // Un saut de ligne.
+        let at = doc.pos(2, 6);
+        doc.set_cursor(at, false);
+        doc.type_text("\n");
+        assert!(!doc.indents_same_since(v3));
+        let v4 = doc.version();
+        // Annuler : par prudence, tout est à revoir.
+        doc.undo();
+        assert!(!doc.indents_same_since(v4));
+    }
+
     #[test]
     fn mapper_matches_map_pos() {
         use super::{Mapper, map_pos};
