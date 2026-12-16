@@ -3,6 +3,7 @@
 
 pub mod align;
 pub mod arraykeys;
+pub mod beliefs;
 #[cfg(test)]
 mod deep_torture;
 pub mod diff;

@@ -40,6 +40,9 @@ impl Lookup for View<'_> {
     fn in_vendor(&self, k: &str) -> bool {
         k.len() > 3 && self.index.is_some_and(|i| i.vendor.contains(k))
     }
+    fn norms(&self) -> Option<&tenet_core::beliefs::Norms> {
+        self.index.map(|i| &*i.norms)
+    }
 }
 
 fn short(s: &str) -> String {
@@ -74,6 +77,10 @@ pub fn message(f: &Finding) -> String {
         "unused-private" => tr!("`{}` est privée et la classe ne s'en sert jamais : à supprimer ?", a(0)),
         "loose-numeric-string" => tr!("`{}` compare {} comme un nombre ('0123' == '123', '1e3' == '1000') : utilisez `===`", a(1), a(0)),
         "position-as-bool" => tr!("`{}()` renvoie 0 quand l'élément est en première position : lu comme un booléen, 0 passe pour « pas trouvé » (comparez à false avec `!== false`)", a(0)),
+        "learned-unchecked-return" => tr!("Le projet vérifie le résultat de `{}()` avant de s'en servir ({} appels sur {}) : ici, il est lu sans vérification", a(0), a(1), a(2)),
+        "learned-missing-guard" => tr!("`{}` : aucun contrôle de droits, alors que {} points d'entrée #[{}] sur {} de la classe {} en font un", a(0), a(3), a(2), a(4), a(1)),
+        "learned-unclosed" => tr!("`{}()` sans sa fermeture dans la fonction, alors que le projet la referme {} fois sur {}", a(0), a(1), a(2)),
+        "learned-raw-sql" => tr!("`{}` vient de la requête et entre tel quel dans le SQL, alors que le projet caste ou échappe ces valeurs {} fois sur {}", a(0), a(1), a(2)),
         "loop-off-by-one" => tr!("`{}` : au dernier tour, `{}` lit une case après la fin du tableau (`<` plutôt que `<=`)", a(0), a(1)),
         "switch-fallthrough" => tr!("Ce case continue dans `{}` faute de break (s'il est voulu, dites-le par un commentaire « fall through »)", a(0)),
         "sprintf-args" => tr!("`{}()` : le format demande {} argument(s), {} donné(s)", a(0), a(1), a(2)),
@@ -171,6 +178,8 @@ struct Swept {
     index: std::sync::Weak<ProjectIndex>,
     files: HashMap<PathBuf, Arc<FileIndex>>,
     vendor: Arc<String>,
+    /// L'empreinte des conventions apprises (voir `tenet_core::beliefs::Norms::print`).
+    norms: u64,
 }
 
 /// Les déclarations PHP d'un fichier telles que les vérifications les voient : sans les numéros
@@ -195,6 +204,10 @@ fn decl_shape(d: &Decls) -> Decls {
 /// modifiés sont à revérifier ; sinon, tout le projet (None). Aussi : les fichiers disparus.
 fn changed_files(prev: &Swept, ix: &ProjectIndex) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     if !Arc::ptr_eq(&prev.vendor, &ix.vendor) && *prev.vendor != *ix.vendor {
+        return None;
+    }
+    // Une convention apprise apparue ou disparue : tous les fichiers peuvent en dépendre.
+    if prev.norms != ix.norms.print {
         return None;
     }
     let php = |p: &Path| p.extension().is_some_and(|e| e == "php");
@@ -267,6 +280,7 @@ fn decls_print(ix: &ProjectIndex) -> u64 {
         tenet_core::index_cache::encoded(&decl_shape(&ix.files[p].php)).hash(&mut h);
     }
     ix.vendor.hash(&mut h);
+    ix.norms.print.hash(&mut h);
     (crate::i18n::lang() as u8).hash(&mut h);
     h.finish()
 }
@@ -417,7 +431,7 @@ impl Inspector {
                     }
                     let all: Vec<(PathBuf, Vec<Diagnostic>)> = checked.into_iter().chain(reused).chain(gone.iter().map(|r| (root.join(r), Vec::new()))).collect();
                     let read = disk_scopes(&all);
-                    let swept = Swept { index: Arc::downgrade(&ix), files: ix.files.clone(), vendor: ix.vendor.clone() };
+                    let swept = Swept { index: Arc::downgrade(&ix), files: ix.files.clone(), vendor: ix.vendor.clone(), norms: ix.norms.print };
                     let _ = tx.send(Msg::Sweep(swept, all, read));
                     ctx.request_repaint();
                 })
@@ -520,7 +534,7 @@ mod tests {
         };
         let (a, b) = (Arc::new(decl(3, 1)), Arc::new(FileIndex::default()));
         let v1 = version(&[("a.php", a.clone()), ("b.php", b.clone()), ("c.js", Arc::new(FileIndex::default()))]);
-        let prev = Swept { index: Arc::downgrade(&v1), files: v1.files.clone(), vendor: v1.vendor.clone() };
+        let prev = Swept { index: Arc::downgrade(&v1), files: v1.files.clone(), vendor: v1.vendor.clone(), norms: v1.norms.print };
         // a.php décalé d'une ligne, b.php enregistré, c.js supprimé : pas de déclaration changée.
         let v2 = version(&[("a.php", Arc::new(decl(4, 1))), ("b.php", Arc::new(FileIndex::default()))]);
         let (mut changed, gone) = changed_files(&prev, &v2).expect("seulement les fichiers modifiés");

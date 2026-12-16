@@ -272,6 +272,10 @@ pub trait Lookup: Sync {
     fn classes(&self, key: &str) -> Vec<&ClassInfo>;
     /// Nom cité par les dépendances (composer.lock) : classe d'une bibliothèque de vendor/.
     fn in_vendor(&self, key: &str) -> bool;
+    /// Les conventions apprises du projet (voir `beliefs`), si l'index les connaît.
+    fn norms(&self) -> Option<&crate::beliefs::Norms> {
+        None
+    }
 }
 
 /// Ce que l'on sait d'un membre cherché dans une hiérarchie.
@@ -765,6 +769,9 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
     crate::phpflow::check(root, src, &mut cx.out);
     crate::phplogic::check(root, src, &mut cx.out);
     crate::apiknow::check(root, src, &mut cx.out);
+    if let Some(n) = look.norms() {
+        crate::beliefs::check(root, src, n, &mut cx.out);
+    }
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }

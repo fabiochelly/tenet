@@ -1,0 +1,909 @@
+//! Conventions apprises du projet, à la manière de « Bugs as Deviant Behavior » (Engler et al.,
+//! SOSP 2001) : sans connaître la vérité, si le code fait une chose dans la quasi-totalité des
+//! cas et pas ici, l'exception est probablement un bogue. Rien n'est écrit pour un projet
+//! précis : tout est compté dans le projet lui-même.
+//!
+//! - `learned-unchecked-return` : le résultat d'une fonction ou d'une méthode du projet, presque
+//!   toujours vérifié (`if (!$x)`, `=== false`, `??`, `isset`…) avant d'être lu, est lu ici sans
+//!   vérification ;
+//! - `learned-missing-guard` : un point d'entrée (méthode publique marquée d'un attribut comme
+//!   `#[ajax]` ou `#[Route]`) sans aucun contrôle de droits, quand presque tous ceux de sa classe
+//!   en ont un (appel `authorized`, `have_rights`, `role`, `csrf`…, ou une méthode qui en fait) ;
+//! - `learned-unclosed` : une ouverture (`begin`, `ob_start`, `fopen`, `lock`…) sans sa fermeture
+//!   dans la même fonction, quand le projet la referme presque toujours ;
+//! - `learned-raw-sql` : une donnée de la requête (superglobale, ou paramètre d'un point d'entrée)
+//!   placée telle quelle dans du SQL, quand le projet la passe presque toujours par un cast ou un
+//!   échappement.
+//!
+//! Deux temps :
+//! 1. [`facts`] : la collecte d'un fichier, pure (son texte seul), sérialisable, mise en cache
+//!    avec l'index et calculée en parallèle ;
+//! 2. [`Norms::build`] : l'agrégation du projet (comptes, seuils), légère ; puis [`check`]
+//!    compare un fichier aux normes.
+//!
+//! Seuils prudents : une norme ne vaut qu'au-delà de [`MIN_CASES`] cas et [`MIN_RATIO`].
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use tree_sitter::Node;
+
+use crate::phpcheck::{Finding, Level};
+
+/// Une norme n'existe qu'à partir de ce nombre de cas conformes…
+pub const MIN_CASES: u32 = 8;
+/// … et de cette part de cas conformes.
+pub const MIN_RATIO: f64 = 0.9;
+/// Contrôles d'accès : par classe, des groupes plus petits (au moins 5 points d'entrée, 80 %).
+const MIN_GUARD_CASES: u32 = 5;
+const MIN_GUARD_RATIO: f64 = 0.8;
+/// Paires ouverture / fermeture : plus rares (transactions), 5 fonctions suffisent.
+const MIN_PAIR_CASES: u32 = 5;
+
+/// Ce qu'un fichier apprend au projet : des comptes, sans position (le cache ne dépend que du
+/// texte du fichier).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Facts {
+    /// Appelé → (résultats vérifiés, résultats lus sans vérification).
+    pub returns: Vec<(String, u32, u32)>,
+    /// Ouverture → (fonctions qui la referment, fonctions qui ne la referment pas).
+    pub pairs: Vec<(String, u32, u32)>,
+    /// Données de la requête dans du SQL : (passées par un cast ou un échappement, brutes).
+    pub sql: (u32, u32),
+    /// Points d'entrée : (classe, attribut, contrôle direct, méthodes appelées sur la classe).
+    pub entries: Vec<EntryFact>,
+    /// Méthodes et fonctions (minuscules) qui font elles-mêmes un contrôle de droits.
+    pub guard_methods: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EntryFact {
+    pub class: String,
+    pub attr: String,
+    pub guarded: bool,
+    pub calls: Vec<String>,
+}
+
+/// Les normes du projet, tirées des faits de tous ses fichiers.
+#[derive(Clone, Debug, Default)]
+pub struct Norms {
+    returns: HashMap<String, (u32, u32)>,
+    pairs: HashMap<String, (u32, u32)>,
+    sql: (u32, u32),
+    /// Méthodes qui contrôlent les droits.
+    guard_methods: HashSet<String>,
+    /// (classe, attribut) → (points d'entrée contrôlés, total).
+    classes: HashMap<(String, String), (u32, u32)>,
+    /// L'empreinte des normes actives : quand elle change, tout le projet est revérifié.
+    pub print: u64,
+}
+
+fn ratio(ok: u32, bad: u32) -> f64 {
+    if ok + bad == 0 { 0.0 } else { ok as f64 / (ok + bad) as f64 }
+}
+
+impl Norms {
+    pub fn build<'a>(all: impl Iterator<Item = &'a Facts>) -> Self {
+        let mut n = Norms::default();
+        let mut entries: Vec<&EntryFact> = Vec::new();
+        for f in all {
+            for (k, a, b) in &f.returns {
+                let e = n.returns.entry(k.clone()).or_default();
+                e.0 += a;
+                e.1 += b;
+            }
+            for (k, a, b) in &f.pairs {
+                let e = n.pairs.entry(k.clone()).or_default();
+                e.0 += a;
+                e.1 += b;
+            }
+            n.sql.0 += f.sql.0;
+            n.sql.1 += f.sql.1;
+            n.guard_methods.extend(f.guard_methods.iter().cloned());
+            entries.extend(f.entries.iter());
+        }
+        for e in entries {
+            let ok = e.guarded || e.calls.iter().any(|c| n.guard_methods.contains(c));
+            let t = n.classes.entry((e.class.to_lowercase(), e.attr.to_lowercase())).or_default();
+            t.1 += 1;
+            if ok {
+                t.0 += 1;
+            }
+        }
+        // Seules les normes actives comptent pour l'empreinte : un compte qui bouge sans
+        // franchir un seuil ne fait pas tout revérifier.
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut keys: Vec<String> = n.returns.iter().filter(|(_, v)| n.return_norm(v)).map(|(k, _)| format!("r{k}")).collect();
+        keys.extend(n.pairs.iter().filter(|(_, v)| pair_norm(v)).map(|(k, _)| format!("p{k}")));
+        keys.extend(n.classes.iter().filter(|(_, v)| guard_norm(v)).map(|((c, a), _)| format!("g{c}/{a}")));
+        let mut g: Vec<&String> = n.guard_methods.iter().collect();
+        g.sort();
+        keys.extend(g.into_iter().map(|m| format!("m{m}")));
+        keys.sort();
+        keys.hash(&mut h);
+        sql_norm(n.sql).hash(&mut h);
+        n.print = h.finish();
+        n
+    }
+
+    fn return_norm(&self, v: &(u32, u32)) -> bool {
+        v.0 >= MIN_CASES && ratio(v.0, v.1) >= MIN_RATIO
+    }
+}
+
+fn pair_norm(v: &(u32, u32)) -> bool {
+    v.0 >= MIN_PAIR_CASES && ratio(v.0, v.1) >= MIN_RATIO
+}
+
+fn guard_norm(v: &(u32, u32)) -> bool {
+    v.1 >= MIN_GUARD_CASES && ratio(v.0, v.1 - v.0) >= MIN_GUARD_RATIO
+}
+
+fn sql_norm(v: (u32, u32)) -> bool {
+    v.0 >= MIN_CASES && ratio(v.0, v.1) >= MIN_RATIO
+}
+
+// ---------------------------------------------------------------- observations
+
+/// Une observation d'un fichier, avec sa position : la matière des faits et des constats.
+#[derive(Debug)]
+enum Obs {
+    Ret { callee: String, checked: bool, at: Range<usize> },
+    Pair { opener: String, closed: bool, at: Range<usize> },
+    Sql { escaped: bool, superglobal: bool, at: Range<usize>, what: String },
+    Entry { class: String, attr: String, method: String, guarded: bool, calls: Vec<String>, at: Range<usize>, sensitive: bool },
+    Guard(String),
+}
+
+fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
+}
+
+fn is_function(n: Node) -> bool {
+    matches!(n.kind(), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+}
+
+/// Les nœuds d'une fonction dans l'ordre du texte, sans entrer dans les fonctions imbriquées.
+fn body_nodes(f: Node) -> Vec<Node> {
+    let mut out = Vec::new();
+    let Some(body) = f.child_by_field_name("body") else { return out };
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if is_function(n) || matches!(n.kind(), "class_declaration" | "anonymous_class") {
+            continue;
+        }
+        out.push(n);
+        let mut c = n.walk();
+        let kids: Vec<Node> = n.named_children(&mut c).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    out
+}
+
+/// La classe qui contient ce nœud.
+fn class_of(mut n: Node, src: &[u8]) -> Option<String> {
+    while let Some(p) = n.parent() {
+        if matches!(p.kind(), "class_declaration" | "trait_declaration" | "enum_declaration") {
+            return p.child_by_field_name("name").map(|x| text(x, src).to_string());
+        }
+        n = p;
+    }
+    None
+}
+
+/// Dernier segment d'un nom qualifié, en minuscules.
+fn short(s: &str) -> String {
+    s.trim().trim_start_matches('\\').rsplit('\\').next().unwrap_or("").to_lowercase()
+}
+
+/// Le nom d'un appel (minuscules) : `f`, `classe::m`, `classe->m` (sur `$this`) ; None si le
+/// receveur est inconnu (un autre objet, `parent::`).
+fn callee(n: Node, src: &[u8]) -> Option<String> {
+    match n.kind() {
+        "function_call_expression" => {
+            let f = n.child_by_field_name("function")?;
+            matches!(f.kind(), "name" | "qualified_name").then(|| short(text(f, src)))
+        }
+        "scoped_call_expression" => {
+            let scope = text(n.child_by_field_name("scope")?, src);
+            let name = text(n.child_by_field_name("name")?, src).to_lowercase();
+            let class = match scope.to_lowercase().as_str() {
+                "self" | "static" => class_of(n, src)?.to_lowercase(),
+                "parent" => return None,
+                s if s.starts_with('$') => return None,
+                _ => short(scope),
+            };
+            Some(format!("{class}::{name}"))
+        }
+        "member_call_expression" => {
+            let obj = n.child_by_field_name("object")?;
+            if text(obj, src) != "$this" {
+                return None;
+            }
+            let name = text(n.child_by_field_name("name")?, src).to_lowercase();
+            Some(format!("{}->{name}", class_of(n, src)?.to_lowercase()))
+        }
+        _ => None,
+    }
+}
+
+fn is_call(n: Node) -> bool {
+    matches!(n.kind(), "function_call_expression" | "scoped_call_expression" | "member_call_expression" | "nullsafe_member_call_expression")
+}
+
+/// Le nom seul d'un appel (sans receveur), en minuscules.
+fn call_name(n: Node, src: &[u8]) -> Option<String> {
+    let f = match n.kind() {
+        "function_call_expression" => n.child_by_field_name("function")?,
+        _ => n.child_by_field_name("name")?,
+    };
+    Some(short(text(f, src)))
+}
+
+// ---------------------------------------------------------------- résultats vérifiés
+
+/// Une condition, une comparaison, `??`, `isset`/`empty`, `is_*` : la valeur est vérifiée.
+fn checks(mention: Node, src: &[u8]) -> bool {
+    let mut n = mention;
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "parenthesized_expression" => {
+                if p.parent().is_some_and(|g| matches!(g.kind(), "if_statement" | "while_statement" | "else_if_clause" | "switch_statement")) {
+                    return true;
+                }
+            }
+            "unary_op_expression" if text(p, src).trim_start().starts_with('!') => return true,
+            "binary_expression" => {
+                let op = op_of(p, src);
+                if matches!(op, "===" | "!==" | "==" | "!=" | "??" | "<>" | "&&" | "||" | "and" | "or") {
+                    return true;
+                }
+                return false;
+            }
+            "conditional_expression" => return p.child_by_field_name("condition").is_some_and(|c| c.id() == n.id()) || text(p, src).contains("?:"),
+            "function_call_expression" => {
+                let name = p.child_by_field_name("function").map(|f| text(f, src).to_lowercase()).unwrap_or_default();
+                return name == "isset" || name == "empty" || name.starts_with("is_") || name == "count" || name == "assert";
+            }
+            "arguments" | "argument" => {}
+            _ => return false,
+        }
+        n = p;
+    }
+    false
+}
+
+fn op_of<'a>(n: Node, src: &'a [u8]) -> &'a str {
+    match (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+        (Some(l), Some(r)) => std::str::from_utf8(&src[l.end_byte()..r.start_byte()]).unwrap_or("").trim(),
+        _ => "",
+    }
+}
+
+/// Une lecture sous `isset`, `empty`, à gauche de `??`, ou `@` : sans danger.
+fn guarded_read(mut n: Node, src: &[u8]) -> bool {
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "function_call_expression" if p.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
+            "binary_expression" if p.child_by_field_name("left").is_some_and(|l| l.id() == n.id()) && op_of(p, src) == "??" => return true,
+            "error_suppression_expression" => return true,
+            "expression_statement" | "compound_statement" | "return_statement" | "echo_statement" => return false,
+            _ => {}
+        }
+        n = p;
+    }
+    false
+}
+
+/// Une lecture de la valeur comme tableau ou objet (`$x['a']`, `$x->a`, `$x->m()`) : None si la
+/// mention n'en est pas une, Some(vrai) si elle est protégée.
+fn deref<'t>(mention: Node<'t>, src: &[u8]) -> Option<(Node<'t>, bool)> {
+    let p = mention.parent()?;
+    let first = p.named_child(0).is_some_and(|o| o.id() == mention.id()) || p.child_by_field_name("object").is_some_and(|o| o.id() == mention.id());
+    if !first {
+        return None;
+    }
+    match p.kind() {
+        "subscript_expression" => {
+            // Une clé calculée (`$t[$k]`) : une table de correspondance, dont on lit une entrée
+            // peut-être absente ; ce n'est pas le résultat entier qui est en cause.
+            let index = p.named_child(1);
+            if index.is_some_and(|i| !matches!(i.kind(), "string" | "integer" | "encapsed_string")) {
+                return None;
+            }
+            // Une écriture ($x['a'] = …) n'est pas une lecture.
+            if p.parent().is_some_and(|g| matches!(g.kind(), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && g.child_by_field_name("left").is_some_and(|l| l.id() == p.id())) {
+                return None;
+            }
+            Some((p, guarded_read(p, src)))
+        }
+        "member_access_expression" | "member_call_expression" => Some((p, guarded_read(p, src))),
+        "nullsafe_member_access_expression" | "nullsafe_member_call_expression" => Some((p, true)),
+        _ => None,
+    }
+}
+
+/// Les appels dont on apprend le résultat : fonctions et méthodes du projet et des
+/// bibliothèques, pas les fonctions natives (leurs usages mêlent trop de cas : `array_map`
+/// n'échoue jamais, un tableau vide est testé sans être une erreur).
+fn learned_callee(n: Node, src: &[u8]) -> Option<String> {
+    let k = callee(n, src)?;
+    (k.contains(':') || k.contains('>') || !crate::phpcheck::is_native_function(&k)).then_some(k)
+}
+
+fn returns(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
+    let _ = f;
+    for (i, a) in nodes.iter().enumerate() {
+        // Lecture directe du résultat : `f()['a']`, `f()->m()`.
+        if is_call(*a) {
+            if let Some(k) = learned_callee(*a, src)
+                && let Some((d, safe)) = deref(*a, src)
+            {
+                out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
+            }
+            continue;
+        }
+        if a.kind() != "assignment_expression" {
+            continue;
+        }
+        let (Some(left), Some(right)) = (a.child_by_field_name("left"), a.child_by_field_name("right")) else { continue };
+        if left.kind() != "variable_name" || !is_call(right) {
+            continue;
+        }
+        let Some(k) = learned_callee(right, src) else { continue };
+        // L'affectation dans une condition (`if ($x = f())`, `if (!$x = f())`) : vérifiée.
+        if a.parent().is_some_and(|p| p.kind() != "expression_statement") {
+            if checks(*a, src) {
+                out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
+            }
+            continue;
+        }
+        let var = text(left, src);
+        let Some(next) = nodes[i + 1..].iter().find(|n| n.kind() == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
+        // Réaffectée avant toute lecture : rien à dire.
+        if next.parent().is_some_and(|p| p.kind() == "assignment_expression" && p.child_by_field_name("left").is_some_and(|l| l.id() == next.id())) {
+            continue;
+        }
+        if let Some((d, safe)) = deref(*next, src) {
+            out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
+        } else if checks(*next, src) {
+            out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ouvertures et fermetures
+
+/// Les verbes d'ouverture et leurs fermetures possibles.
+const PAIRS: &[(&str, &[&str])] = &[
+    ("begin", &["commit", "rollback", "end", "rollback_transaction", "commit_transaction"]),
+    ("start", &["stop", "end", "finish", "clean", "get_clean", "end_clean", "end_flush", "get_flush"]),
+    ("open", &["close"]),
+    ("lock", &["unlock", "release"]),
+    ("acquire", &["release"]),
+    ("connect", &["disconnect", "close"]),
+];
+
+/// Les fermetures attendues pour une ouverture (`ob_start` → `ob_get_clean`…), ou None.
+fn closers(name: &str) -> Option<Vec<String>> {
+    let (scope, base) = match name.rfind([':', '>']) {
+        Some(i) => name.split_at(i + 1),
+        None => ("", name),
+    };
+    for (verb, ends) in PAIRS {
+        let Some(at) = base.find(verb) else { continue };
+        let (pre, post) = (&base[..at], &base[at + verb.len()..]);
+        // Le verbe forme un mot : `begin`, `ob_start`, `fopen`, `begin_transaction`, pas `opening`.
+        if !(post.is_empty() || post.starts_with('_')) || (at > 0 && !pre.ends_with('_') && pre != "f") {
+            continue;
+        }
+        let mut v = Vec::new();
+        for e in *ends {
+            v.push(format!("{scope}{pre}{e}{post}"));
+            v.push(format!("{scope}{pre}{e}"));
+        }
+        return Some(v);
+    }
+    None
+}
+
+fn pairs(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
+    let own = f.child_by_field_name("name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
+    let names: Vec<(Node, String)> = nodes.iter().filter(|n| is_call(**n)).filter_map(|n| Some((*n, callee(*n, src).or_else(|| call_name(*n, src))?))).collect();
+    let mut seen = HashSet::new();
+    for (n, name) in &names {
+        let Some(ends) = closers(name) else { continue };
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        // Une fonction qui ouvre pour les autres (`begin()`, `open_file()`) : rien à dire.
+        let verb = PAIRS.iter().find(|(v, _)| name.contains(v)).map_or("", |(v, _)| *v);
+        if !verb.is_empty() && own.contains(verb) {
+            continue;
+        }
+        // Le résultat (une ressource) part ailleurs : rendu, rangé dans une propriété.
+        if let Some(p) = n.parent()
+            && (p.kind() == "return_statement" || (p.kind() == "assignment_expression" && p.child_by_field_name("left").is_some_and(|l| l.kind() != "variable_name")))
+        {
+            continue;
+        }
+        let closed = names.iter().any(|(_, m)| ends.contains(m));
+        out.push(Obs::Pair { opener: name.clone(), closed, at: n.byte_range() });
+    }
+}
+
+// ---------------------------------------------------------------- SQL
+
+fn looks_sql(s: &str) -> bool {
+    let u = s.trim_start_matches(['"', '\'', ' ', '(']).to_ascii_uppercase();
+    let starts = ["SELECT ", "UPDATE ", "INSERT ", "DELETE ", "REPLACE "].iter().any(|k| u.starts_with(k));
+    starts && [" FROM ", " SET ", " INTO ", " WHERE ", " VALUES"].iter().any(|k| u.contains(k))
+}
+
+/// Une valeur sûre dans du SQL : cast numérique, fonction d'échappement ou de conversion,
+/// littéral.
+fn escaped_expr(n: Node, src: &[u8]) -> Option<bool> {
+    match n.kind() {
+        "cast_expression" => {
+            let t = text(n, src).to_lowercase();
+            Some(["(int", "(integer", "(float", "(double", "(bool"].iter().any(|c| t.starts_with(c)))
+        }
+        "integer" | "float" | "boolean" | "null" | "string" => Some(true),
+        "function_call_expression" | "scoped_call_expression" | "member_call_expression" => {
+            let name = call_name(n, src).unwrap_or_default();
+            let safe = ["esc", "quote", "intval", "floatval", "boolval", "int", "float", "addslashes", "number_format", "round", "abs", "count", "strlen", "date", "time", "md5", "sha1", "hash", "implode_ids", "ids"].iter().any(|w| name.contains(w));
+            safe.then_some(true)
+        }
+        _ => None,
+    }
+}
+
+/// Une donnée venue de la requête : superglobale, ou paramètre d'un point d'entrée, lue telle
+/// quelle (`$args['id']`, `$_GET['q']`). Rend aussi « c'est une superglobale ».
+fn request_data(n: Node, src: &[u8], params: &[String]) -> Option<bool> {
+    let base = match n.kind() {
+        "subscript_expression" => n.named_child(0)?,
+        "variable_name" => n,
+        _ => return None,
+    };
+    if base.kind() != "variable_name" {
+        return None;
+    }
+    let v = text(base, src);
+    if matches!(v, "$_GET" | "$_POST" | "$_REQUEST" | "$_COOKIE") {
+        return Some(true);
+    }
+    (n.kind() == "subscript_expression" && params.iter().any(|p| p == v)).then_some(false)
+}
+
+/// Les valeurs placées dans un texte SQL : variables interpolées, ou morceaux concaténés.
+fn sql_values<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
+    match n.kind() {
+        "encapsed_string" => {
+            let mut c = n.walk();
+            for ch in n.named_children(&mut c) {
+                match ch.kind() {
+                    "string_content" | "string_value" | "escape_sequence" | "text" => {}
+                    "dynamic_variable_name" => {}
+                    _ => out.push(ch),
+                }
+            }
+        }
+        "binary_expression" => {
+            if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+                for x in [l, r] {
+                    if matches!(x.kind(), "binary_expression" | "encapsed_string" | "string") {
+                        sql_values(x, out);
+                    } else {
+                        out.push(x);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Une valeur vérifiée avant le SQL : passée à un appel dans une condition
+/// (`preg_match('/^\d+$/', $ids)`, `csrf::verify("x::$field", …)`, `is_valid_date($d)`) ou à un
+/// appel seul qui arrête la requête s'il échoue (`csrf::check($args, "…$field")`), ou clé d'une
+/// liste blanche (`$this->fields[$field]`).
+fn validated(name: &str, before: usize, nodes: &[Node], src: &[u8]) -> bool {
+    // `$args[k]` (dans une chaîne) et `$args['k']` sont la même valeur, et une variable qui en a
+    // reçu la copie (`$k = $args['k']`) aussi.
+    let norm = |t: &str| t.chars().filter(|c| !matches!(c, '\'' | '"' | '{' | '}' | ' ')).collect::<String>();
+    let target = norm(name);
+    let mut names = vec![target.clone()];
+    for a in nodes.iter().filter(|a| a.end_byte() <= before && a.kind() == "assignment_expression") {
+        if let (Some(l), Some(r)) = (a.child_by_field_name("left"), a.child_by_field_name("right"))
+            && l.kind() == "variable_name"
+            && norm(text(r, src)) == target
+        {
+            names.push(text(l, src).to_string());
+        }
+    }
+    nodes.iter().filter(|m| m.end_byte() <= before && matches!(m.kind(), "variable_name" | "subscript_expression") && names.contains(&norm(text(**m, src)))).any(|m| {
+        if m.parent().is_some_and(|p| p.kind() == "subscript_expression" && p.named_child(1).is_some_and(|i| i.id() == m.id())) {
+            return true;
+        }
+        let mut n = *m;
+        while let Some(p) = n.parent() {
+            if is_call(p) {
+                let name = call_name(p, src).unwrap_or_default();
+                if matches!(name.as_str(), "isset" | "empty" | "trim" | "strlen" | "count") {
+                    return false;
+                }
+                return in_condition(p, src) || p.parent().is_some_and(|s| s.kind() == "expression_statement");
+            }
+            if matches!(p.kind(), "expression_statement" | "compound_statement" | "assignment_expression" | "return_statement") {
+                return false;
+            }
+            n = p;
+        }
+        false
+    })
+}
+
+fn sql(f: Node, nodes: &[Node], src: &[u8], params: &[String], out: &mut Vec<Obs>) {
+    let _ = f;
+    for n in nodes {
+        if !matches!(n.kind(), "encapsed_string" | "binary_expression") {
+            continue;
+        }
+        // Le texte entier seulement (pas chaque morceau d'une concaténation).
+        if n.parent().is_some_and(|p| p.kind() == "binary_expression") {
+            continue;
+        }
+        let whole = text(*n, src);
+        if whole.len() < 12 || !looks_sql(whole.trim_start_matches(['"', '\''])) {
+            continue;
+        }
+        let mut vals = Vec::new();
+        sql_values(*n, &mut vals);
+        let mut seen = HashSet::new();
+        for v in vals {
+            let v = if v.kind() == "parenthesized_expression" { v.named_child(0).unwrap_or(v) } else { v };
+            // Une variable : sa dernière affectation dans la fonction, avant le SQL.
+            let resolved = if v.kind() == "variable_name" {
+                let name = text(v, src);
+                nodes.iter().rev().filter(|a| a.end_byte() <= n.start_byte() && a.kind() == "assignment_expression").find(|a| a.child_by_field_name("left").is_some_and(|l| text(l, src) == name)).and_then(|a| a.child_by_field_name("right"))
+            } else {
+                None
+            };
+            let target = resolved.unwrap_or(v);
+            if let Some(sg) = request_data(target, src, params) {
+                // Une fois par valeur et par requête ; une valeur vérifiée avant n'est pas brute.
+                if !seen.insert(text(v, src)) || validated(text(v, src), n.start_byte(), nodes, src) || (target.id() != v.id() && validated(text(target, src), n.start_byte(), nodes, src)) {
+                    continue;
+                }
+                out.push(Obs::Sql { escaped: false, superglobal: sg, at: v.byte_range(), what: text(v, src).to_string() });
+            } else if escaped_expr(target, src) == Some(true) && (resolved.is_some() || v.kind() != "variable_name") {
+                // Une valeur sûre ne compte que si elle vient visiblement de la requête :
+                // `(int)$args['id']`, ou une variable affectée ainsi.
+                let mut c = target.walk();
+                let from_request = target.named_children(&mut c).chain(std::iter::once(target)).any(|x| {
+                    let mut stack = vec![x];
+                    while let Some(y) = stack.pop() {
+                        if request_data(y, src, params).is_some() {
+                            return true;
+                        }
+                        let mut cc = y.walk();
+                        stack.extend(y.named_children(&mut cc));
+                    }
+                    false
+                });
+                if from_request {
+                    out.push(Obs::Sql { escaped: true, superglobal: false, at: v.byte_range(), what: String::new() });
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- contrôles d'accès
+
+/// Un appel qui contrôle des droits, d'après son nom : `authorized`, `have_rights`, `role`,
+/// `csrf`, `check_access`, `can_edit`, `is_admin`, `verify_token`…
+fn guard_name(name: &str) -> bool {
+    let n = name.rsplit([':', '>']).next().unwrap_or(name);
+    ["auth", "right", "role", "perm", "csrf", "access", "allow", "grant", "admin", "godmode", "login", "token", "verify", "deny", "forbid", "guard", "acl", "privilege", "hash", "signature", "hmac"].iter().any(|w| n.contains(w))
+        || n.starts_with("can_")
+        || n.starts_with("check")
+}
+
+/// Les attributs d'une méthode (`#[ajax, public_access]` → ["ajax", "public_access"]).
+fn attributes(m: Node, src: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut c = m.walk();
+    for ch in m.named_children(&mut c).filter(|c| c.kind() == "attribute_list") {
+        let t = text(ch, src);
+        for group in t.split("#[").skip(1) {
+            let mut depth = 0;
+            let mut cur = String::new();
+            for ch in group.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    ',' | ']' if depth == 0 => {
+                        out.push(short(cur.trim()));
+                        cur.clear();
+                        if ch == ']' {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ if depth == 0 => cur.push(ch),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out.retain(|a| !a.is_empty());
+    out
+}
+
+/// Un nœud dans une condition (`if`, `?:`, `&&`, `||`).
+fn in_condition(mut n: Node, src: &[u8]) -> bool {
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "if_statement" | "else_if_clause" | "while_statement" => return p.child_by_field_name("condition").is_some_and(|c| c.id() == n.id()),
+            "conditional_expression" => return p.child_by_field_name("condition").is_some_and(|c| c.id() == n.id()),
+            "binary_expression" if matches!(op_of(p, src), "&&" | "||" | "and" | "or") => return true,
+            "expression_statement" | "compound_statement" | "return_statement" | "assignment_expression" => return false,
+            _ => {}
+        }
+        n = p;
+    }
+    false
+}
+
+/// Un point d'entrée qui fait quelque chose : du SQL, ou un appel qui écrit, efface, exporte…
+/// Ceux qui ne font que rendre des constantes (listes, textes d'aide) n'ont pas besoin de
+/// contrôle, même dans une classe qui contrôle tout.
+fn sensitive(nodes: &[Node], src: &[u8]) -> bool {
+    const VERBS: [&str; 14] = ["save", "delete", "update", "insert", "remove", "write", "drop", "exec", "toggle", "enable", "disable", "export", "import", "unlink"];
+    nodes.iter().any(|n| match n.kind() {
+        "string" | "encapsed_string" => looks_sql(text(*n, src).trim_start_matches(['"', '\''])),
+        _ if is_call(*n) => call_name(*n, src).is_some_and(|c| VERBS.iter().any(|v| c.contains(v))),
+        _ => false,
+    })
+}
+
+fn entry(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -> Vec<String> {
+    // Un contrôle : un appel au nom de contrôle (`authorized()`, `have_rights()`, `csrf::verify()`,
+    // `hash_equals()`), la session, ou une condition sur un jeton (`$token`, `$signature`).
+    let direct = nodes.iter().any(|n| {
+        (is_call(*n) && call_name(*n, src).is_some_and(|c| guard_name(&c)))
+            || (n.kind() == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(*n, src))))
+    });
+    let own = f.child_by_field_name("name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
+    if direct && !own.is_empty() {
+        out.push(Obs::Guard(own.clone()));
+    }
+    if f.kind() != "method_declaration" {
+        return Vec::new();
+    }
+    let attrs = attributes(f, src);
+    let public = {
+        let mut c = f.walk();
+        let vis = f.named_children(&mut c).find(|c| c.kind() == "visibility_modifier").map(|v| text(v, src).to_lowercase());
+        vis.is_none_or(|v| v == "public")
+    };
+    let params: Vec<String> = f
+        .child_by_field_name("parameters")
+        .map(|p| {
+            let mut c = p.walk();
+            p.named_children(&mut c).filter_map(|x| x.child_by_field_name("name").map(|n| text(n, src).to_string())).collect()
+        })
+        .unwrap_or_default();
+    // Hors des points d'entrée ouverts à tous (`public_access`, `AllowAnonymous`…).
+    let open = attrs.iter().any(|a| a.contains("public") || a.contains("anonymous") || a.contains("noauth"));
+    let Some(attr) = attrs.iter().find(|a| !matches!(a.as_str(), "override" | "deprecated" | "returntypewillchange" | "pure" | "noreturn" | "sensitiveparameter")) else { return Vec::new() };
+    if !public || open {
+        return params;
+    }
+    // Un corps d'une seule instruction (`tools::kill(…)`, une délégation) : rien à apprendre.
+    let statements = f.child_by_field_name("body").map_or(0, |b| {
+        let mut c = b.walk();
+        b.named_children(&mut c).filter(|s| s.kind() != "comment").count()
+    });
+    if statements <= 1 {
+        return params;
+    }
+    let calls: Vec<String> = nodes
+        .iter()
+        .filter(|n| matches!(n.kind(), "member_call_expression" | "scoped_call_expression"))
+        .filter(|n| {
+            let recv = n.child_by_field_name("object").or_else(|| n.child_by_field_name("scope")).map(|r| text(r, src).to_lowercase()).unwrap_or_default();
+            matches!(recv.as_str(), "$this" | "self" | "static" | "parent")
+        })
+        .filter_map(|n| call_name(*n, src))
+        .collect();
+    let class = class_of(f, src).unwrap_or_default();
+    let at = f.child_by_field_name("name").map_or(f.byte_range(), |n| n.byte_range());
+    let sensitive = sensitive(nodes, src);
+    out.push(Obs::Entry { class, attr: attr.clone(), method: own, guarded: direct, calls, at, sensitive });
+    params
+}
+
+/// Tout ce qu'un fichier montre.
+fn observe(root: Node, src: &[u8]) -> Vec<Obs> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "function_definition" | "method_declaration") {
+            let nodes = body_nodes(n);
+            let params = entry(n, &nodes, src, &mut out);
+            returns(n, &nodes, src, &mut out);
+            pairs(n, &nodes, src, &mut out);
+            sql(n, &nodes, src, &params, &mut out);
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out
+}
+
+/// La collecte d'un fichier PHP : pure, ne dépend que de son texte.
+pub fn facts(root: Node, src: &[u8]) -> Facts {
+    let mut f = Facts::default();
+    let mut returns: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut pairs: HashMap<String, (u32, u32)> = HashMap::new();
+    for o in observe(root, src) {
+        match o {
+            Obs::Ret { callee, checked, .. } => {
+                let e = returns.entry(callee).or_default();
+                if checked { e.0 += 1 } else { e.1 += 1 }
+            }
+            Obs::Pair { opener, closed, .. } => {
+                let e = pairs.entry(opener).or_default();
+                if closed { e.0 += 1 } else { e.1 += 1 }
+            }
+            Obs::Sql { escaped, .. } => {
+                if escaped { f.sql.0 += 1 } else { f.sql.1 += 1 }
+            }
+            Obs::Entry { class, attr, guarded, calls, .. } => f.entries.push(EntryFact { class, attr, guarded, calls }),
+            Obs::Guard(m) => f.guard_methods.push(m),
+        }
+    }
+    f.returns = returns.into_iter().map(|(k, (a, b))| (k, a, b)).collect();
+    f.returns.sort();
+    f.pairs = pairs.into_iter().map(|(k, (a, b))| (k, a, b)).collect();
+    f.pairs.sort();
+    f.guard_methods.sort();
+    f.guard_methods.dedup();
+    f
+}
+
+/// Les écarts d'un fichier aux normes du projet.
+pub fn check(root: Node, src: &[u8], norms: &Norms, out: &mut Vec<Finding>) {
+    for o in observe(root, src) {
+        match o {
+            Obs::Ret { callee, checked: false, at } => {
+                // `db::row` a son inspection, plus fine (requêtes qui trouvent toujours une ligne).
+                if callee == "db::row" {
+                    continue;
+                }
+                if let Some(v) = norms.returns.get(&callee).filter(|v| norms.return_norm(v)) {
+                    let shown = callee.rsplit([':', '>']).next().unwrap_or(&callee).to_string();
+                    out.push(Finding { range: at, level: Level::Warning, code: "learned-unchecked-return", args: vec![shown, v.0.to_string(), (v.0 + v.1).to_string()] });
+                }
+            }
+            Obs::Pair { opener, closed: false, at } => {
+                if let Some(v) = norms.pairs.get(&opener).filter(|v| pair_norm(v)) {
+                    let shown = opener.rsplit([':', '>']).next().unwrap_or(&opener).to_string();
+                    out.push(Finding { range: at, level: Level::Warning, code: "learned-unclosed", args: vec![shown, v.0.to_string(), (v.0 + v.1).to_string()] });
+                }
+            }
+            Obs::Sql { escaped: false, superglobal: false, at, what } if sql_norm(norms.sql) => {
+                out.push(Finding { range: at, level: Level::Warning, code: "learned-raw-sql", args: vec![what, norms.sql.0.to_string(), (norms.sql.0 + norms.sql.1).to_string()] });
+            }
+            Obs::Entry { class, attr, method, guarded, calls, at, sensitive } => {
+                if guarded || !sensitive || calls.iter().any(|c| norms.guard_methods.contains(c)) {
+                    continue;
+                }
+                if let Some(v) = norms.classes.get(&(class.to_lowercase(), attr.to_lowercase())).filter(|v| guard_norm(v)) {
+                    out.push(Finding { range: at, level: Level::Warning, code: "learned-missing-guard", args: vec![method, class, attr, v.0.to_string(), v.1.to_string()] });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(src: &str) -> tree_sitter::Tree {
+        let mut p = tree_sitter::Parser::new();
+        p.set_language(&tree_sitter_php::LANGUAGE_PHP.into()).unwrap();
+        p.parse(src, None).unwrap()
+    }
+
+    /// Les constats d'un fichier, avec les normes tirées de `learn` (et de lui-même).
+    fn run(learn: &[&str], src: &str) -> Vec<(&'static str, String)> {
+        let mut all: Vec<Facts> = learn.iter().map(|s| facts(tree(s).root_node(), s.as_bytes())).collect();
+        all.push(facts(tree(src).root_node(), src.as_bytes()));
+        let norms = Norms::build(all.iter());
+        let mut out = Vec::new();
+        check(tree(src).root_node(), src.as_bytes(), &norms, &mut out);
+        out.into_iter().map(|f| (f.code, src[f.range].to_string())).collect()
+    }
+
+    fn many(body: &str, n: usize) -> String {
+        let mut s = String::from("<?php\n");
+        for i in 0..n {
+            s.push_str(&body.replace("#", &i.to_string()));
+        }
+        s
+    }
+
+    #[test]
+    fn unchecked_return_against_the_norm() {
+        let learn = many("function f#() { $c = load_client(#); if (!$c) return; echo $c['name']; }\n", 10);
+        let src = "<?php\nfunction g() { $c = load_client(1); echo $c['name']; }\nfunction h() { $c = load_client(2); return $c['name'] ?? ''; }\n";
+        assert_eq!(run(&[&learn], src), vec![("learned-unchecked-return", "$c['name']".to_string())]);
+        // Sans norme (la moitié des appels ne vérifient pas) : rien.
+        let mixed = many("function f#() { $c = load_client(#); echo $c['name']; }\n", 10);
+        assert!(run(&[&learn, &mixed], src).is_empty());
+        // Trop peu de cas : rien.
+        let few = many("function f#() { $c = load_client(#); if (!$c) return; echo $c['name']; }\n", 3);
+        assert!(run(&[&few], src).is_empty());
+    }
+
+    #[test]
+    fn checked_forms_count_as_checks() {
+        let forms = "<?php\nfunction a() { $x = get_it(); if ($x === false) return; return $x['a']; }\nfunction b() { if ($x = get_it()) echo $x['a']; }\nfunction c() { $x = get_it(); return $x['a'] ?? 0; }\nfunction d() { $x = get_it(); return isset($x['a']); }\nfunction e() { $x = get_it(); return $x?->a; }\n";
+        let f = facts(tree(forms).root_node(), forms.as_bytes());
+        assert_eq!(f.returns, vec![("get_it".to_string(), 5, 0)]);
+    }
+
+    #[test]
+    fn missing_guard_in_a_guarded_class() {
+        let mut learn = String::from("<?php\nclass Ops {\n  protected function authorized(): bool { return users::have_rights(3); }\n");
+        for i in 0..8 {
+            learn.push_str(&format!("  #[ajax]\n  public function a{i}(array $args): array {{\n    if (!$this->authorized()) die();\n    return [];\n  }}\n"));
+        }
+        // Contrôlée par une méthode qui contrôle elle-même : pas d'alerte.
+        learn.push_str("  #[ajax]\n  public function viaHelper(array $args): array {\n    $this->authorized();\n    return [];\n  }\n");
+        learn.push_str("  #[ajax]\n  public function naked(array $args): array {\n    $id = (int)$args['id'];\n    return db::rows(\"SELECT * FROM t WHERE id=$id\");\n  }\n");
+        learn.push_str("  #[ajax, public_access]\n  public function out__open(array $args): array {\n    $x = 1;\n    return [];\n  }\n");
+        learn.push_str("  #[ajax]\n  public function quicktab(array $args): never {\n    tools::kill($args);\n  }\n");
+        // Ne rend que des constantes : pas besoin de contrôle.
+        learn.push_str("  #[ajax]\n  public function labels(array $args): array {\n    $x = ['a' => 1];\n    return $x;\n  }\n");
+        // Contrôlé par un jeton.
+        learn.push_str("  #[ajax]\n  public function accept(array $args): array {\n    $token = $args['t'];\n    if (!$token) die();\n    db::query(\"DELETE FROM t WHERE a=1\");\n    return [];\n  }\n}\n");
+        let found = run(&[], &learn);
+        assert_eq!(found, vec![("learned-missing-guard", "naked".to_string())]);
+    }
+
+    #[test]
+    fn unclosed_pair_against_the_norm() {
+        let learn = many("function f#() { db::begin(); db::query('x'); db::commit(); }\n", 10);
+        let src = "<?php\nfunction g() { db::begin(); db::query('x'); }\nfunction h() { ob_start(); echo 1; }\nfunction begin_all() { db::begin(); }\n";
+        assert_eq!(run(&[&learn], src), vec![("learned-unclosed", "db::begin()".to_string())]);
+        assert!(closers("ob_start").unwrap().contains(&"ob_get_clean".to_string()));
+        assert!(closers("fopen").unwrap().contains(&"fclose".to_string()));
+        assert!(closers("opening").is_none());
+        assert!(closers("db::begin_transaction").unwrap().contains(&"db::commit".to_string()));
+    }
+
+    #[test]
+    fn raw_request_data_in_sql_against_the_norm() {
+        let mut learn = String::from("<?php\nclass A {\n");
+        for i in 0..20 {
+            learn.push_str(&format!("  #[ajax]\n  public function a{i}(array $args): array {{\n    $id = (int)$args['id'];\n    return db::rows(\"SELECT * FROM t WHERE id=$id\");\n  }}\n"));
+        }
+        learn.push_str("}\n");
+        let src = "<?php\nclass B {\n  #[ajax]\n  public function b(array $args): array {\n    $name = $args['name'];\n    db::query(\"UPDATE t SET n='\" . db::esc($args['n']) . \"' WHERE id=\" . $args['id']);\n    return db::rows(\"SELECT * FROM t WHERE name='$name'\");\n  }\n}\n";
+        let found = run(&[&learn], src);
+        assert_eq!(found, vec![("learned-raw-sql", "$args['id']".to_string()), ("learned-raw-sql", "$name".to_string())]);
+        // Sans norme du projet : rien.
+        assert!(run(&[], src).is_empty());
+        // Vérifiée avant : par une expression régulière, une liste blanche, un contrôle CSRF.
+        let checked = "<?php\nclass C {\n  #[ajax]\n  public function c(array $args): array {\n    $ids = $args['ids'];\n    if (!preg_match('/^(\\d+,)*\\d+$/', $ids)) die();\n    $f = $args['f'];\n    $def = $this->fields[$f] ?? false;\n    $g = $args['g'];\n    csrf::check($args, \"x|$g\");\n    return db::rows(\"SELECT $f, $g FROM t WHERE id IN ($ids)\");\n  }\n}\n";
+        assert!(run(&[&learn], checked).is_empty());
+    }
+}
