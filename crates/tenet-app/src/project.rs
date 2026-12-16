@@ -344,12 +344,12 @@ impl Indexer {
     /// Indexe tout le projet en arrière-plan. Sans `ctx` (au lancement, avant la fenêtre),
     /// [`Self::attach`] le donnera. `use_cache` : reprendre les analyses gardées sur disque des
     /// fichiers inchangés (faux : tout réanalyser, « Réindexer »).
-    pub fn start(&self, ctx: Option<&egui::Context>, root: &Path, settings: &Settings, use_cache: bool) {
+    pub fn start(&self, ctx: Option<&egui::Context>, root: &Path, settings: &Settings, excluded: &[PathBuf], use_cache: bool) {
         *self.busy.lock().unwrap() = true;
         if let Some(ctx) = ctx {
             self.attach(ctx);
         }
-        let (slot, busy, wake, root, settings) = (self.index.clone(), self.busy.clone(), self.wake.clone(), root.to_path_buf(), settings.clone());
+        let (slot, busy, wake, root, settings, excluded) = (self.index.clone(), self.busy.clone(), self.wake.clone(), root.to_path_buf(), settings.clone(), excluded.to_vec());
         std::thread::Builder::new()
             .name("tenet-index".into())
             .spawn(move || {
@@ -368,7 +368,7 @@ impl Indexer {
                         })
                         .ok()
                 });
-                let listed = list_code_files(&root, &settings);
+                let listed = list_code_files_without(&root, &settings, &excluded);
                 crate::prof::startup(&format!("index : {} fichiers listés", listed.len()));
                 let cached = cached.and_then(|h| h.join().ok()).flatten();
                 let had_cache = cached.is_some();
@@ -464,8 +464,13 @@ mod bench;
 /// Indexe tout le projet sans cache (mesures).
 #[cfg(test)]
 pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
+    build_without(root, settings, &[])
+}
+
+/// [`build`] sans les dossiers exclus du projet.
+pub fn build_without(root: &Path, settings: &Settings, excluded: &[PathBuf]) -> ProjectIndex {
     let started = Instant::now();
-    let files = list_code_files(root, settings);
+    let files = list_code_files_without(root, settings, excluded);
     let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
     let mut index = ProjectIndex { vendor, ..Default::default() };
     for (rel, stamp, idx) in analyse_files(root, &files, false) {
@@ -615,7 +620,13 @@ fn index_file(path: &Path) -> Option<(Stamp, FileIndex)> {
 }
 
 fn list_code_files(root: &Path, settings: &Settings) -> Vec<PathBuf> {
-    let mut files = crate::search::code_files(root, settings, INDEXED);
+    list_code_files_without(root, settings, &[])
+}
+
+/// Les fichiers à indexer, sans les dossiers exclus du projet (marqués « Exclu » dans l'arbre :
+/// bundles générés, copies, bibliothèques recopiées…), comme le fait IntelliJ.
+fn list_code_files_without(root: &Path, settings: &Settings, excluded: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = crate::search::code_files_without(root, settings, INDEXED, excluded);
     // Chemins relatifs, comme le reste de l'index.
     for f in &mut files {
         if let Ok(r) = f.strip_prefix(root) {

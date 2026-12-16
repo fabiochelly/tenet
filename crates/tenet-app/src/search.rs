@@ -165,6 +165,11 @@ pub fn list_files(ctx: &egui::Context, root: &Path, settings: &Settings, exclude
 
 /// Les fichiers du projet d'extensions données (indexation), en une fois.
 pub fn code_files(root: &Path, settings: &Settings, extensions: &[&str]) -> Vec<PathBuf> {
+    code_files_without(root, settings, extensions, &[])
+}
+
+/// [`code_files`] sans les dossiers exclus du projet (`excluded`, chemins absolus).
+pub fn code_files_without(root: &Path, settings: &Settings, extensions: &[&str], excluded: &[PathBuf]) -> Vec<PathBuf> {
     /// Verse le reste de son lot à la fin du fil.
     struct Local<'a>(&'a Mutex<Vec<PathBuf>>, Vec<PathBuf>);
     impl Drop for Local<'_> {
@@ -173,7 +178,7 @@ pub fn code_files(root: &Path, settings: &Settings, extensions: &[&str]) -> Vec<
         }
     }
     let found = Mutex::new(Vec::new());
-    walker(root, settings).build_parallel().run(|| {
+    walker_without(root, settings, excluded.to_vec()).build_parallel().run(|| {
         let mut local = Local(&found, Vec::new());
         Box::new(move |entry| {
             if let Ok(e) = entry

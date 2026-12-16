@@ -230,7 +230,8 @@ impl Early {
             spawned.ok().map(|_| EarlyDocs { rx, paths: set, wake })
         }).flatten();
         let indexer = Indexer::default();
-        indexer.start(None, root, settings, true);
+        let excluded: Vec<PathBuf> = state.sessions.get(root).map(|s| s.excluded.clone()).unwrap_or_default();
+        indexer.start(None, root, settings, &excluded, true);
         let git_wake: Wake = Default::default();
         let git = git_status_wake(git_wake.clone(), root);
         Self { docs, indexer, git, git_wake, lsp }
@@ -2277,7 +2278,8 @@ impl App {
         self.root = root.clone();
         self.state.touch_project(&root);
         self.indexer = Indexer::default();
-        self.indexer.start(Some(ctx), &root, &self.settings, true);
+        let excluded: Vec<PathBuf> = self.state.sessions.get(&root).map(|s| s.excluded.clone()).unwrap_or_default();
+        self.indexer.start(Some(ctx), &root, &self.settings, &excluded, true);
         self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())));
         self.message = Some((tr!("Projet : {}", root.display()), false));
@@ -3777,7 +3779,7 @@ impl App {
             }
             Cmd::Reindex => {
                 self.tree.children.clear();
-                self.indexer.start(Some(ctx), &self.root, &self.settings, false);
+                self.indexer.start(Some(ctx), &self.root, &self.settings, &self.excluded, false);
             }
             Cmd::Settings => {
                 if let Some(p) = crate::settings::path() {
@@ -7691,6 +7693,8 @@ impl App {
                         self.excluded.push(path.clone());
                     }
                     self.save_session();
+                    // L'index suit : les fichiers inchangés sont repris du cache.
+                    self.indexer.start(Some(&ui.ctx().clone()), &self.root, &self.settings, &self.excluded, true);
                 }
             }
             let sheet = !is_dir && crate::sheet::is_table(&path);

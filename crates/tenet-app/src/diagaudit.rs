@@ -13,7 +13,8 @@
 //!   TENET_LSP_PATH (défaut : ~/.local/share/tenet/servers/node_modules/.bin) ;
 //! - TENET_AUDIT_DISABLED : codes désactivés (comme le réglage `disabled_inspections`) ;
 //! - TENET_AUDIT_LEVEL : niveau d'affichage mesuré (errors, important, all ; défaut important) ;
-//! - TENET_AUDIT_OUT : fichier où écrire chaque constat (une ligne, avec le code source visé).
+//! - TENET_AUDIT_OUT : fichier où écrire chaque constat (une ligne, avec le code source visé) ;
+//! - TENET_AUDIT_EXCLUDED=1 : indexer sans les dossiers exclus de la session du projet.
 //!
 //! Le zoo de bogues (`tests/bugzoo`) : des fichiers PHP, JS et Python où chaque bogue posé
 //! exprès porte un repère `BUG:xx` sur sa ligne, et deux fichiers sains (`Ok.php`, `ok.js`).
@@ -187,11 +188,19 @@ fn collect(root: &Path, php: &[PathBuf], js: &[PathBuf], py: &[PathBuf], setting
 
     // Inspections de Tenet, avec l'index du projet.
     let t = Instant::now();
-    let ix = crate::project::build(root, settings);
+    let excluded: Vec<PathBuf> = if std::env::var_os("TENET_AUDIT_EXCLUDED").is_some() {
+        // L'état réel de l'utilisateur (les tests ont leur propre dossier d'état).
+        let file = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state/tenet/state.json");
+        let state: crate::settings::State = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        state.sessions.get(root).map(|s| s.excluded.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let ix = crate::project::build_without(root, settings, &excluded);
     for (p, d) in crate::inspect::check_files(&ix, php) {
         per.entry(p).or_default().insert(crate::inspect::SOURCE, d);
     }
-    println!("index + inspections : {:.1} s", t.elapsed().as_secs_f64());
+    println!("index ({} fichiers) + inspections : {:.1} s", ix.files.len(), t.elapsed().as_secs_f64());
 
     // Mago résident.
     let t = Instant::now();
