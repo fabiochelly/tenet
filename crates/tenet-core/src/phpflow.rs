@@ -252,10 +252,11 @@ fn unreachable(block: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 // ---------------------------------------------------------------- privés inutilisés
 
-fn word_count(hay: &str, word: &str) -> usize {
-    let hb = hay.as_bytes();
+/// Les mentions de `word` (mot entier, sans tenir compte de la casse) dans `lower`, le texte
+/// déjà mis en minuscules (ASCII), une fois pour tous les membres de la classe.
+fn word_count(lower: &str, word: &str) -> usize {
+    let hb = lower.as_bytes();
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let lower = hay.to_ascii_lowercase();
     let w = word.to_ascii_lowercase();
     lower
         .match_indices(&w)
@@ -273,6 +274,7 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
     // Appels et accès dynamiques : `$this->$m()`, `[$this, $m]`, `call_user_func`… on ne sait pas.
     let dynamic_calls = all.contains("->$") || all.contains("->{") || all.contains("::$$") || all.contains("call_user_func") || all.contains("__call");
     let dynamic_props = all.contains("->$") || all.contains("->{") || ["get_object_vars", "__get", "__set", "(array)", "serialize", "var_export", "json_encode", "property_exists", "Reflection", "__sleep", "__serialize", "foreach ($this"].iter().any(|w| all.contains(w));
+    let mut lower = None;
     let mut c = body.walk();
     for m in body.named_children(&mut c) {
         let mut cc = m.walk();
@@ -287,7 +289,7 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
                 if n.starts_with("__") {
                     continue;
                 }
-                if word_count(all, n) <= 1 {
+                if word_count(lower.get_or_insert_with(|| all.to_ascii_lowercase()), n) <= 1 {
                     out.push(Finding { range: name.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("{n}()")], notes: Vec::new() });
                 }
             }
@@ -296,7 +298,7 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
                 for el in m.named_children(&mut ec).filter(|e| kind(e) == "property_element") {
                     let Some(v) = el.named_child(0).filter(|v| kind(v) == "variable_name") else { continue };
                     let n = text(v, src).trim_start_matches('$');
-                    if word_count(all, n) <= 1 {
+                    if word_count(lower.get_or_insert_with(|| all.to_ascii_lowercase()), n) <= 1 {
                         out.push(Finding { range: v.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("${n}")], notes: Vec::new() });
                     }
                 }

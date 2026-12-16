@@ -225,14 +225,16 @@ pub fn check_flat(flat: &Flat, src: &[u8], out: &mut Vec<Finding>) {
         for (i, (&n, k)) in nodes.iter().zip(kinds).enumerate() {
             match k {
                 "function_call_expression" | "scoped_call_expression" => {
-                    unchecked_failure(n, &nodes[..i], &nodes[i + 1..], src, out);
-                    in_place_result(n, src, out);
-                    unchecked_match(n, &nodes[i + 1..], src, out);
-                    date_format(n, src, out);
-                    implode_order(n, src, out);
+                    let name = called(n, src);
+                    let name = name.as_deref();
+                    unchecked_failure(n, name, &nodes[..i], &nodes[i + 1..], src, out);
+                    in_place_result(n, name, src, out);
+                    unchecked_match(n, name, &nodes[i + 1..], src, out);
+                    date_format(n, name, src, out);
+                    implode_order(n, name, src, out);
                 }
                 "member_call_expression" => {
-                    date_format(n, src, out);
+                    date_format(n, None, src, out);
                     datetime_alias(n, &nodes, i, src, out);
                     mailer_unchecked(n, &nodes[..i], src, out);
                 }
@@ -249,9 +251,10 @@ fn first_mention<'t>(after: &[Node<'t>], var: &str, from: usize, src: &[u8]) -> 
     after.iter().copied().find(|n| kind(n) == "variable_name" && n.start_byte() >= from && text(*n, src) == var)
 }
 
-fn unchecked_failure(call: Node, before: &[Node], after: &[Node], src: &[u8], out: &mut Vec<Finding>) {
-    let Some(name) = called(call, src) else { return };
-    let Some(f) = failure(&name) else { return };
+fn unchecked_failure(call: Node, name: Option<&str>, before: &[Node], after: &[Node], src: &[u8], out: &mut Vec<Finding>) {
+    let Some(name) = name else { return };
+    let Some(f) = failure(name) else { return };
+    let name = name.to_string();
     let a = args(call);
     if name == "json_decode" {
         // Du JSON écrit dans le code ne rate pas ; JSON_THROW_ON_ERROR lève au lieu de renvoyer null.
@@ -300,11 +303,9 @@ fn unchecked_failure(call: Node, before: &[Node], after: &[Node], src: &[u8], ou
 
 /// `$x = sort($a)`, `return sort($a)`, `foreach (sort($a) as …)`, `f(sort($a))` : le tableau trié
 /// est `$a`, la fonction renvoie true.
-fn in_place_result(call: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let Some(name) = called(call, src) else { return };
-    if !knowledge().in_place.iter().any(|x| *x == name) {
-        return;
-    }
+fn in_place_result(call: Node, name: Option<&str>, src: &[u8], out: &mut Vec<Finding>) {
+    let Some(name) = name.filter(|name| knowledge().in_place.iter().any(|x| x == name)) else { return };
+    let name = name.to_string();
     let Some((p, child)) = user(call) else { return };
     let used = match kind(p) {
         "assignment_expression" => field(p, "right").is_some_and(|r| r.id() == child.id()),
@@ -348,9 +349,9 @@ fn count_returning(assign: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 /// `preg_match($re, $s, $m);` sans regarder son résultat, puis `$m[1]` lu : sans correspondance,
 /// `$m` est un tableau vide.
-fn unchecked_match(call: Node, after: &[Node], src: &[u8], out: &mut Vec<Finding>) {
-    let Some(name) = called(call, src) else { return };
-    let all = match name.as_str() {
+fn unchecked_match(call: Node, name: Option<&str>, after: &[Node], src: &[u8], out: &mut Vec<Finding>) {
+    let Some(name) = name else { return };
+    let all = match name {
         "preg_match" => false,
         "preg_match_all" => true,
         _ => return,
@@ -375,29 +376,36 @@ fn unchecked_match(call: Node, after: &[Node], src: &[u8], out: &mut Vec<Finding
     } else {
         sub
     };
-    out.push(Finding { range: at.byte_range(), level: Level::Warning, code: "unchecked-match", args: vec![name, var.to_string(), text(at, src).to_string()], notes: vec![Note::here(call.byte_range(), "assigned", var)] });
+    out.push(Finding { range: at.byte_range(), level: Level::Warning, code: "unchecked-match", args: vec![name.to_string(), var.to_string(), text(at, src).to_string()], notes: vec![Note::here(call.byte_range(), "assigned", var)] });
 }
 
 /// Le format de date d'un appel : `date('…')`, `gmdate('…')`, `date_format($d, '…')`,
 /// `$d->format('…')`, `DateTime::createFromFormat('…', …)`.
-fn date_format(call: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let a = args(call);
+/// `name` : le nom appelé (voir [`called`]), pour une fonction ou une méthode statique.
+fn date_format(call: Node, name: Option<&str>, src: &[u8], out: &mut Vec<Finding>) {
     let fmt = match kind(call) {
         "member_call_expression" => {
             let m = field(call, "name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
-            if m != "format" || a.len() != 1 {
+            if m != "format" {
                 return;
             }
-            a.first()
+            let a = args(call);
+            if a.len() != 1 {
+                return;
+            }
+            a.first().copied()
         }
-        _ => match called(call, src).as_deref() {
-            Some("date" | "gmdate") => a.first(),
-            Some("date_format") => a.get(1),
-            Some("datetime::createfromformat" | "datetimeimmutable::createfromformat" | "date_create_from_format" | "date_create_immutable_from_format") => a.first(),
-            _ => return,
-        },
+        _ => {
+            let at = match name {
+                Some("date" | "gmdate") => 0,
+                Some("date_format") => 1,
+                Some("datetime::createfromformat" | "datetimeimmutable::createfromformat" | "date_create_from_format" | "date_create_immutable_from_format") => 0,
+                _ => return,
+            };
+            args(call).get(at).copied()
+        }
     };
-    let Some(fmt) = fmt.and_then(|f| literal(*f, src)) else { return };
+    let Some(fmt) = fmt.and_then(|f| literal(f, src)) else { return };
     // `$intervalle->format('%a jours')` : DateInterval a ses propres `%`, sans rapport.
     if kind(call) == "member_call_expression" && fmt.contains('%') {
         return;
@@ -453,18 +461,15 @@ pub fn date_mistake(fmt: &str) -> Option<&'static str> {
 }
 
 /// `implode($liste, ',')` : l'ancien ordre, retiré de PHP 8.
-fn implode_order(call: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let Some(name) = called(call, src) else { return };
-    if !matches!(name.as_str(), "implode" | "join") {
-        return;
-    }
+fn implode_order(call: Node, name: Option<&str>, src: &[u8], out: &mut Vec<Finding>) {
+    let Some(name) = name.filter(|name| matches!(*name, "implode" | "join")) else { return };
     let a = args(call);
     if a.len() != 2 || literal(a[0], src).is_some() || literal(a[1], src).is_none() {
         return;
     }
     // Le premier : un tableau sûr (variable, tableau écrit, appel) ; pas une constante (`SEP`).
     if matches!(a[0].kind(), "variable_name" | "array_creation_expression" | "subscript_expression" | "member_access_expression") {
-        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "implode-order", args: vec![name, text(a[0], src).to_string(), text(a[1], src).to_string()], notes: Vec::new() });
+        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "implode-order", args: vec![name.to_string(), text(a[0], src).to_string(), text(a[1], src).to_string()], notes: Vec::new() });
     }
 }
 
