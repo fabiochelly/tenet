@@ -17,8 +17,8 @@ use std::sync::OnceLock;
 
 use tree_sitter::{Node, Parser, Tree};
 
-pub use crate::phpcheck::{ClassKind, Vis};
 use crate::flat::{field, kind as node_kind};
+pub use crate::phpcheck::{ClassKind, Vis};
 use crate::signature::Param;
 
 // ---------------------------------------------------------------- modèle
@@ -1397,7 +1397,8 @@ impl<'a> Infer<'a> {
         let last = if node_kind(body) == "compound_statement" { body.named_child((body.named_child_count() as u32).saturating_sub(1)) } else { Some(body) };
         last.is_some_and(|l| {
             matches!(node_kind(l), "return_statement" | "throw_expression" | "continue_statement" | "break_statement" | "exit_statement")
-                || (node_kind(l) == "expression_statement" && l.named_child(0).is_some_and(|e| matches!(node_kind(e), "throw_expression" | "exit_statement") || self.t(e).starts_with("exit") || self.t(e).starts_with("die")))
+                || (node_kind(l) == "expression_statement"
+                    && l.named_child(0).is_some_and(|e| matches!(node_kind(e), "throw_expression" | "exit_statement") || self.t(e).starts_with("exit") || self.t(e).starts_with("die")))
         })
     }
 

@@ -197,7 +197,9 @@ fn use_of(n: Node, src: &[u8]) -> Option<&'static str> {
     match kind(p) {
         "subscript_expression" if p.named_child(0).is_some_and(|o| o.id() == child.id()) => {
             // Une écriture (`$x['a'] = …`) ne lit rien.
-            let written = p.parent().is_some_and(|w| matches!(kind(w), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(w, "left").is_some_and(|l| l.id() == p.id()));
+            let written = p.parent().is_some_and(|w| {
+                matches!(kind(w), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(w, "left").is_some_and(|l| l.id() == p.id())
+            });
             (!written && !guarded(p, src)).then_some("array")
         }
         "member_access_expression" | "member_call_expression" if field(p, "object").is_some_and(|o| o.id() == child.id()) => (!guarded(p, src)).then_some("object"),
@@ -376,7 +378,13 @@ fn unchecked_match(call: Node, name: Option<&str>, after: &[Node], src: &[u8], o
     } else {
         sub
     };
-    out.push(Finding { range: at.byte_range(), level: Level::Warning, code: "unchecked-match", args: vec![name.to_string(), var.to_string(), text(at, src).to_string()], notes: vec![Note::here(call.byte_range(), "assigned", var)] });
+    out.push(Finding {
+        range: at.byte_range(),
+        level: Level::Warning,
+        code: "unchecked-match",
+        args: vec![name.to_string(), var.to_string(), text(at, src).to_string()],
+        notes: vec![Note::here(call.byte_range(), "assigned", var)],
+    });
 }
 
 /// Le format de date d'un appel : `date('…')`, `gmdate('…')`, `date_format($d, '…')`,
@@ -469,7 +477,13 @@ fn implode_order(call: Node, name: Option<&str>, src: &[u8], out: &mut Vec<Findi
     }
     // Le premier : un tableau sûr (variable, tableau écrit, appel) ; pas une constante (`SEP`).
     if matches!(a[0].kind(), "variable_name" | "array_creation_expression" | "subscript_expression" | "member_access_expression") {
-        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "implode-order", args: vec![name.to_string(), text(a[0], src).to_string(), text(a[1], src).to_string()], notes: Vec::new() });
+        out.push(Finding {
+            range: call.byte_range(),
+            level: Level::Warning,
+            code: "implode-order",
+            args: vec![name.to_string(), text(a[0], src).to_string(), text(a[1], src).to_string()],
+            notes: Vec::new(),
+        });
     }
 }
 

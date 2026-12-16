@@ -344,7 +344,9 @@ fn deref<'t>(flat: &Flat<'t>, mention: Node<'t>, src: &[u8]) -> Option<(Node<'t>
                 return None;
             }
             // Une écriture ($x['a'] = …) n'est pas une lecture.
-            if flat.parent(p).is_some_and(|g| matches!(kind(g), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(g, "left").is_some_and(|l| l.id() == p.id())) {
+            if flat.parent(p).is_some_and(|g| {
+                matches!(kind(g), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(g, "left").is_some_and(|l| l.id() == p.id())
+            }) {
                 return None;
             }
             Some((p, guarded_read(flat, p, src)))
@@ -596,14 +598,23 @@ fn sql(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], params: &[String
             // Une variable : sa dernière affectation dans la fonction, avant le SQL.
             let resolved = if kind(v) == "variable_name" {
                 let name = text(v, src);
-                nodes.iter().zip(kinds).rev().filter(|(a, k)| a.end_byte() <= n.start_byte() && **k == "assignment_expression").find(|(a, _)| field(a, "left").is_some_and(|l| text(l, src) == name)).and_then(|(a, _)| field(a, "right"))
+                nodes
+                    .iter()
+                    .zip(kinds)
+                    .rev()
+                    .filter(|(a, k)| a.end_byte() <= n.start_byte() && **k == "assignment_expression")
+                    .find(|(a, _)| field(a, "left").is_some_and(|l| text(l, src) == name))
+                    .and_then(|(a, _)| field(a, "right"))
             } else {
                 None
             };
             let target = resolved.unwrap_or(v);
             if let Some(sg) = request_data(target, src, params) {
                 // Une fois par valeur et par requête ; une valeur vérifiée avant n'est pas brute.
-                if !seen.insert(text(v, src)) || validated(flat, text(v, src), n.start_byte(), nodes, kinds, src) || (target.id() != v.id() && validated(flat, text(target, src), n.start_byte(), nodes, kinds, src)) {
+                if !seen.insert(text(v, src))
+                    || validated(flat, text(v, src), n.start_byte(), nodes, kinds, src)
+                    || (target.id() != v.id() && validated(flat, text(target, src), n.start_byte(), nodes, kinds, src))
+                {
                     continue;
                 }
                 out.push(Obs::Sql { escaped: false, superglobal: sg, at: v.byte_range(), what: text(v, src).to_string() });

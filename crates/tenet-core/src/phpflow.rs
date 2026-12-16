@@ -200,7 +200,10 @@ fn db_row(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec
         let Some((next, _)) = nodes[i + 1..].iter().zip(&kinds[i + 1..]).find(|(n, k)| **k == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
         let Some(sub) = flat.parent(next).filter(|p| kind(p) == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == next.id())) else { continue };
         // Une écriture ($row['x'] = …) n'est pas une lecture.
-        if flat.parent(sub).is_some_and(|p| matches!(kind(p), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(p, "left").is_some_and(|l| l.id() == sub.id())) {
+        if flat
+            .parent(sub)
+            .is_some_and(|p| matches!(kind(p), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(p, "left").is_some_and(|l| l.id() == sub.id()))
+        {
             continue;
         }
         if guarded_read(flat, sub, src) {
@@ -233,7 +236,10 @@ fn unreachable(block: Node, src: &[u8], out: &mut Vec<Finding>) {
         }
         let Some(next) = stmts.get(i + 1) else { break };
         // Déclarations (connues avant l'exécution), étiquettes de goto, HTML après `?>`.
-        if is_function(*next) || is_class(*next) || matches!(kind(next), "named_label_statement" | "text_interpolation" | "text" | "php_tag" | "const_declaration" | "namespace_definition" | "namespace_use_declaration") {
+        if is_function(*next)
+            || is_class(*next)
+            || matches!(kind(next), "named_label_statement" | "text_interpolation" | "text" | "php_tag" | "const_declaration" | "namespace_definition" | "namespace_use_declaration")
+        {
             break;
         }
         // `return …; break;` dans un case : une habitude sans conséquence.

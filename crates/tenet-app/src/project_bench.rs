@@ -371,12 +371,18 @@ fn analysis_bench() {
     println!("{:>9.1} ms  index ({} fichiers)", ms(t), index.files.len());
     let instr = Instructions::open();
     report("rebuild", measure(rounds, &instr, &mut || index.rebuild()));
-    report("Norms::build", measure(rounds, &instr, &mut || {
-        std::hint::black_box(beliefs::Norms::build(index.files.iter().map(|(p, f)| (p.as_path(), &f.beliefs))));
-    }));
-    report("empreinte des déclarations", measure(rounds, &instr, &mut || {
-        std::hint::black_box(crate::inspect::decls_print_for_bench(&index));
-    }));
+    report(
+        "Norms::build",
+        measure(rounds, &instr, &mut || {
+            std::hint::black_box(beliefs::Norms::build(index.files.iter().map(|(p, f)| (p.as_path(), &f.beliefs))));
+        }),
+    );
+    report(
+        "empreinte des déclarations",
+        measure(rounds, &instr, &mut || {
+            std::hint::black_box(crate::inspect::decls_print_for_bench(&index));
+        }),
+    );
 
     let mut rels: Vec<PathBuf> = index.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).cloned().collect();
     rels.sort();
@@ -391,29 +397,41 @@ fn analysis_bench() {
         })
         .collect();
     println!("          {} fichiers PHP, {} Ko", trees.len(), trees.iter().map(|t| t.1.len()).sum::<usize>() / 1024);
-    report("beliefs::facts (un fil)", measure(rounds, &instr, &mut || {
-        for (_, text, tree) in &trees {
-            std::hint::black_box(beliefs::facts(tree.root_node(), text.as_bytes()));
-        }
-    }));
+    report(
+        "beliefs::facts (un fil)",
+        measure(rounds, &instr, &mut || {
+            for (_, text, tree) in &trees {
+                std::hint::black_box(beliefs::facts(tree.root_node(), text.as_bytes()));
+            }
+        }),
+    );
     // Les autres passes PHP de l'index, faites avec `beliefs::facts` sur chaque fichier.
-    report("phpcheck::declarations (un fil)", measure(rounds, &instr, &mut || {
-        for (_, text, tree) in &trees {
-            std::hint::black_box(phpcheck::declarations(tree.root_node(), text.as_bytes()));
-        }
-    }));
-    report("phptypes::extract (un fil)", measure(rounds, &instr, &mut || {
-        for (_, text, tree) in &trees {
-            std::hint::black_box(tenet_core::phptypes::extract(tree.root_node(), text.as_bytes()));
-        }
-    }));
-    report("déclarations et faits, un relevé pour les deux (index_text)", measure(rounds, &instr, &mut || {
-        for (_, text, tree) in &trees {
-            let flat = tenet_core::flat::Flat::new(tree.root_node());
-            std::hint::black_box(phpcheck::declarations_flat(&flat, text.as_bytes()));
-            std::hint::black_box(beliefs::facts_flat(&flat, text.as_bytes()));
-        }
-    }));
+    report(
+        "phpcheck::declarations (un fil)",
+        measure(rounds, &instr, &mut || {
+            for (_, text, tree) in &trees {
+                std::hint::black_box(phpcheck::declarations(tree.root_node(), text.as_bytes()));
+            }
+        }),
+    );
+    report(
+        "phptypes::extract (un fil)",
+        measure(rounds, &instr, &mut || {
+            for (_, text, tree) in &trees {
+                std::hint::black_box(tenet_core::phptypes::extract(tree.root_node(), text.as_bytes()));
+            }
+        }),
+    );
+    report(
+        "déclarations et faits, un relevé pour les deux (index_text)",
+        measure(rounds, &instr, &mut || {
+            for (_, text, tree) in &trees {
+                let flat = tenet_core::flat::Flat::new(tree.root_node());
+                std::hint::black_box(phpcheck::declarations_flat(&flat, text.as_bytes()));
+                std::hint::black_box(beliefs::facts_flat(&flat, text.as_bytes()));
+            }
+        }),
+    );
     let index = Arc::new(index);
     crate::inspect::with_view(&index, |look| {
         let each = |f: &dyn Fn(tree_sitter::Node, &[u8], &mut Vec<phpcheck::Finding>)| {
@@ -432,15 +450,22 @@ fn analysis_bench() {
         let norms = look.norms().unwrap();
         report("  beliefs::check", each(&|r, s, o| beliefs::check(r, s, norms, o)));
         report("  phpsec", each(&|r, s, o| phpsec::check(r, s, o)));
-        report("  relevé des nœuds", each(&|r, _, _| {
-            std::hint::black_box(tenet_core::flat::Flat::new(r));
-        }));
+        report(
+            "  relevé des nœuds",
+            each(&|r, _, _| {
+                std::hint::black_box(tenet_core::flat::Flat::new(r));
+            }),
+        );
         let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
-        let wall = median((0..rounds).map(|_| {
-            let t = Instant::now();
-            std::hint::black_box(phpcheck::check_all(&abs, look));
-            ms(t)
-        }).collect());
+        let wall = median(
+            (0..rounds)
+                .map(|_| {
+                    let t = Instant::now();
+                    std::hint::black_box(phpcheck::check_all(&abs, look));
+                    ms(t)
+                })
+                .collect(),
+        );
         println!("{wall:>9.1} ms  check_all (tous les cœurs, temps écoulé, lecture et analyse comprises)");
         if let Some(out) = std::env::var_os("TENET_BENCH_OUT") {
             let mut lines = Vec::new();
@@ -470,16 +495,22 @@ fn analysis_bench() {
     let lists: Vec<Vec<crate::editor::Diagnostic>> = per.into_values().map(|l| rules.classify(l)).filter(|l| !l.is_empty()).collect();
     let n: usize = lists.iter().map(Vec::len).sum();
     let biggest = lists.iter().max_by_key(|l| l.len()).cloned().unwrap_or_default();
-    report(&format!("Rules::classify, {n} diagnostics de {} fichiers", lists.len()), measure(rounds, &instr, &mut || {
-        for l in &lists {
-            std::hint::black_box(rules.classify(l.clone()));
-        }
-    }));
-    report("Rules::shown, les mêmes", measure(rounds, &instr, &mut || {
-        for l in &lists {
-            std::hint::black_box(rules.shown(l.clone()));
-        }
-    }));
+    report(
+        &format!("Rules::classify, {n} diagnostics de {} fichiers", lists.len()),
+        measure(rounds, &instr, &mut || {
+            for l in &lists {
+                std::hint::black_box(rules.classify(l.clone()));
+            }
+        }),
+    );
+    report(
+        "Rules::shown, les mêmes",
+        measure(rounds, &instr, &mut || {
+            for l in &lists {
+                std::hint::black_box(rules.shown(l.clone()));
+            }
+        }),
+    );
     let (ms, mi) = measure(rounds, &instr, &mut || {
         for _ in 0..1000 {
             std::hint::black_box(rules.shown(biggest.clone()));

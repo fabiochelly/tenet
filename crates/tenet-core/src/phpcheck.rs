@@ -854,7 +854,12 @@ pub fn check_flat(flat: &Flat, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
                 imported.insert(key(text(x, src)));
             }
         }
-        if kind(n) == "namespace_use_declaration" || kind(n) == "program" || kind(n) == "namespace_definition" || kind(n) == "compound_statement" && n.parent().is_some_and(|p| kind(p) == "namespace_definition") || kind(n) == "namespace_use_group" {
+        if kind(n) == "namespace_use_declaration"
+            || kind(n) == "program"
+            || kind(n) == "namespace_definition"
+            || kind(n) == "compound_statement" && n.parent().is_some_and(|p| kind(p) == "namespace_definition")
+            || kind(n) == "namespace_use_group"
+        {
             let mut c = n.walk();
             stack.extend(n.named_children(&mut c));
         }
