@@ -4,8 +4,36 @@
 //! define() que PHPStan ne sait pas découvrir (valeur calculée), déclarées pour lui.
 //!
 //! L'analyse de chaque fichier est gardée sur disque (voir `tenet_core::index_cache`), dans le
-//! dossier d'état de Tenet : au lancement, seuls les fichiers nouveaux ou modifiés sont
-//! réanalysés.
+//! dossier d'état de Tenet (jamais dans le projet) : au lancement, seuls les fichiers nouveaux
+//! ou modifiés (date ou taille changée) sont réanalysés, les plus gros d'abord, sur tous les
+//! cœurs ; une autre version de Tenet (ou une recompilation) repart de zéro.
+//!
+//! # Ajouter une analyse
+//!
+//! Trois places, selon ce dont le résultat dépend :
+//!
+//! 1. **Du seul texte du fichier** (déclarations, conventions relevées, références…) : un champ
+//!    de plus dans `tenet_core::index::FileIndex`, rempli dans `index_text` à l'endroit marqué
+//!    « Passes par fichier », avec l'arbre déjà construit (le fichier n'est lu et analysé
+//!    qu'une fois pour toutes les passes). Le champ doit être `Serialize + Deserialize` et
+//!    `Default`. Rien d'autre à faire : la passe tourne en parallèle sur tous les fichiers, son
+//!    résultat est gardé sur disque avec le reste et repris tant que le fichier ne change pas,
+//!    et un enregistrement ne recalcule que le fichier enregistré. Augmenter
+//!    `index_cache::SCHEMA` si le sens d'un champ change sans que Tenet soit recompilé (en
+//!    pratique : toujours, par prudence). Une passe coûte d'abord un parcours de l'arbre (~1 ms
+//!    pour 5 000 nœuds) : éviter de descendre dans ce qui ne peut rien contenir d'utile, et
+//!    tester d'abord le texte quand un mot-clé est nécessaire (voir `define`).
+//! 2. **De tout le projet** (une table : nom → fichiers) : un champ de `ProjectIndex`, calculé
+//!    dans [`ProjectIndex::rebuild`] sur son propre fil du `std::thread::scope`, à partir des
+//!    `FileIndex` seuls (jamais en relisant les fichiers) : `rebuild` tourne à chaque
+//!    enregistrement.
+//! 3. **Du texte d'un fichier et des déclarations du projet** (inspections) : une vérification
+//!    de `tenet_core::phpcheck::check`, appelée par le balayage de `inspect::Inspector`, en
+//!    parallèle (rayon) ; ses résultats sont gardés sur disque par fichier, valables tant que le
+//!    fichier et la forme des déclarations PHP du projet (`decls_print`) ne changent pas.
+//!
+//! Mesures : `TENET_BENCH_ROOT=<projet> cargo test --profile fast -p tenet-app index_bench --
+//! --ignored --nocapture` (voir `project_bench.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -92,11 +120,11 @@ pub struct ProjectIndex {
 }
 
 impl ProjectIndex {
-    /// Les tables de recherche, recalculées depuis `files` : quatre parties indépendantes, sur
-    /// quatre fils (une centaine de ms sur un seul pour un gros projet).
+    /// Les tables de recherche, recalculées depuis `files` : cinq parties indépendantes, sur
+    /// cinq fils, plus les références sur celui-ci (une centaine de ms sur un seul pour un gros projet).
     fn rebuild(&mut self) {
         let files = &self.files;
-        let (symbols, sig_names, (fns, classes), refs, hierarchy) = std::thread::scope(|scope| {
+        let (symbols, sig_names, (fns, classes), refs, hierarchy, (tc, tf, tg)) = std::thread::scope(|scope| {
             let symbols = scope.spawn(|| {
                 // Triés par nom, chemin, ligne. Les chemins sont comparés une fois pour toutes
                 // (leur rang) : comparer deux `Path` (composant par composant) des dizaines de
@@ -137,6 +165,30 @@ impl ProjectIndex {
                 }
                 (fns, classes)
             });
+            let types = scope.spawn(|| {
+                let (mut tc, mut tf, mut tg): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, String>) = Default::default();
+                // Les chemins dans l'ordre : la variable globale gardée (la première affectée) ne
+                // dépend pas de l'ordre de la table.
+                let mut paths: Vec<&PathBuf> = files.keys().collect();
+                paths.sort_unstable();
+                for path in paths {
+                    let f = &files[path];
+                    for (i, c) in f.phpt.classes.iter().enumerate() {
+                        tc.entry(tenet_core::phptypes::key(&c.fqn)).or_default().push((path.clone(), i as u32));
+                    }
+                    for (i, x) in f.phpt.functions.iter().enumerate() {
+                        tf.entry(tenet_core::phptypes::key(&x.fqn)).or_default().push((path.clone(), i as u32));
+                    }
+                    for (name, class) in &f.phpt.globals {
+                        tg.entry(name.clone()).or_insert_with(|| class.clone());
+                    }
+                }
+                // Ordre stable d'un démarrage à l'autre (plusieurs déclarations : la première par chemin).
+                for v in tc.values_mut().chain(tf.values_mut()) {
+                    v.sort();
+                }
+                (tc, tf, tg)
+            });
             let mut refs: HashMap<Box<str>, u32> = HashMap::new();
             for f in files.values() {
                 for (name, n) in &f.refs {
@@ -148,7 +200,7 @@ impl ProjectIndex {
                     }
                 }
             }
-            (symbols.join().unwrap_or_default(), sig_names.join().unwrap_or_default(), php.join().unwrap_or_default(), refs, hierarchy.join().unwrap_or_default())
+            (symbols.join().unwrap_or_default(), sig_names.join().unwrap_or_default(), php.join().unwrap_or_default(), refs, hierarchy.join().unwrap_or_default(), types.join().unwrap_or_default())
         });
         let mut names: Vec<String> = Vec::new();
         for s in &symbols {
@@ -164,22 +216,6 @@ impl ProjectIndex {
         self.refs = refs;
         self.hierarchy = Arc::new(hierarchy);
         self.norms = Arc::new(tenet_core::beliefs::Norms::build(self.files.values().map(|f| &f.beliefs)));
-        let (mut tc, mut tf, mut tg): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, String>) = Default::default();
-        for (path, f) in &self.files {
-            for (i, c) in f.phpt.classes.iter().enumerate() {
-                tc.entry(tenet_core::phptypes::key(&c.fqn)).or_default().push((path.clone(), i as u32));
-            }
-            for (i, x) in f.phpt.functions.iter().enumerate() {
-                tf.entry(tenet_core::phptypes::key(&x.fqn)).or_default().push((path.clone(), i as u32));
-            }
-            for (name, class) in &f.phpt.globals {
-                tg.entry(name.clone()).or_insert_with(|| class.clone());
-            }
-        }
-        // Ordre stable d'un démarrage à l'autre (plusieurs déclarations : la première par chemin).
-        for v in tc.values_mut().chain(tf.values_mut()) {
-            v.sort();
-        }
         self.types_classes = tc;
         self.types_fns = tf;
         self.types_globals = tg;
@@ -337,49 +373,15 @@ impl Indexer {
                 let cached = cached.and_then(|h| h.join().ok()).flatten();
                 let had_cache = cached.is_some();
                 let cached_len = cached.as_ref().map_or(0, |c| c.len());
-                // Les fichiers trop gros ne sont jamais analysés : ni repris, ni à analyser.
-                let stamped: Vec<(PathBuf, Option<Stamp>)> = listed
-                    .into_iter()
-                    .map(|rel| {
-                        let stamp = std::fs::metadata(root.join(&rel)).ok().and_then(|m| Stamp::of(&m));
-                        (rel, stamp)
-                    })
-                    .filter(|(_, s)| s.is_none_or(|s| s.size <= MAX_SIZE))
-                    .collect();
+                let stamped = stamp_files(&root, listed);
                 let (reused, files) = index_cache::split(cached.unwrap_or_default(), stamped);
                 crate::prof::startup(&format!("index : {} fichiers repris du cache, {} à analyser", reused.len(), files.len()));
                 // À réécrire : des fichiers analysés, ou supprimés depuis.
                 let changed = !had_cache || !files.is_empty() || reused.len() != cached_len;
-                let next = AtomicUsize::new(0);
-                let results = Mutex::new(Vec::with_capacity(files.len()));
-                // Pas plus de fils que de travail (8 fichiers chacun au moins) : avec le cache, il
-                // reste souvent un ou deux fichiers, et l'index n'attend pas la première image.
-                let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(files.len().div_ceil(8)).max(1);
-                std::thread::scope(|s| {
-                    for worker in 0..workers {
-                        let (next, files, results, root) = (&next, &files, &results, &root);
-                        s.spawn(move || {
-                            crate::platform::background_thread();
-                            // Au lancement, deux fils seulement tant que la première image
-                            // n'est pas affichée ; les autres attendent.
-                            if worker >= 2 {
-                                wait_ui_ready();
-                            }
-                            let mut local = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(rel) = files.get(i) else { break };
-                                if let Some((stamp, idx)) = index_file(&root.join(rel)) {
-                                    local.push((rel.clone(), stamp, idx));
-                                }
-                            }
-                            results.lock().unwrap().extend(local);
-                        });
-                    }
-                });
+                let results = analyse_files(&root, &files, true);
                 let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
                 let mut index = ProjectIndex { vendor, ..Default::default() };
-                for (rel, stamp, idx) in reused.into_iter().chain(results.into_inner().unwrap()) {
+                for (rel, stamp, idx) in reused.into_iter().chain(results) {
                     index.stamps.insert(rel.clone(), stamp);
                     index.files.insert(rel, Arc::new(idx));
                 }
@@ -405,32 +407,71 @@ impl Indexer {
     }
 }
 
-/// Indexe tout le projet sans cache (mesures).
-#[cfg(test)]
-pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
-    let started = Instant::now();
-    let files = list_code_files(root, settings);
+/// La date et la taille de chaque fichier listé ; les fichiers trop gros (jamais analysés) sont
+/// écartés : ni repris du cache, ni à analyser.
+fn stamp_files(root: &Path, listed: Vec<PathBuf>) -> Vec<(PathBuf, Option<Stamp>)> {
+    listed
+        .into_iter()
+        .map(|rel| {
+            let stamp = std::fs::metadata(root.join(&rel)).ok().and_then(|m| Stamp::of(&m));
+            (rel, stamp)
+        })
+        .filter(|(_, s)| s.is_none_or(|s| s.size <= MAX_SIZE))
+        .collect()
+}
+
+/// L'analyse de ces fichiers (chemins relatifs), sur tous les cœurs. `startup` : au lancement,
+/// deux fils seulement tant que la première image n'est pas affichée.
+fn analyse_files(root: &Path, files: &[PathBuf], startup: bool) -> Vec<(PathBuf, Stamp, FileIndex)> {
+    // Les plus gros d'abord : un fichier de 2 Mo (bundle, gros script) pris en dernier
+    // laisserait tous les autres fils inoccupés pendant sa seconde d'analyse.
+    let mut files: Vec<(u64, &PathBuf)> = files.iter().map(|f| (std::fs::metadata(root.join(f)).map_or(0, |m| m.len()), f)).collect();
+    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let files: Vec<&PathBuf> = files.into_iter().map(|(_, f)| f).collect();
+    let files = &files;
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(files.len()));
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    // Pas plus de fils que de travail (8 fichiers chacun au moins) : avec le cache, il reste
+    // souvent un ou deux fichiers, et l'index n'attend pas la première image.
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(files.len().div_ceil(8)).max(1);
     std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
+        for worker in 0..workers {
+            let (next, results) = (&next, &results);
+            s.spawn(move || {
                 crate::platform::background_thread();
+                if startup && worker >= 2 {
+                    wait_ui_ready();
+                }
                 let mut local = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(rel) = files.get(i) else { break };
-                    if let Some((_, idx)) = index_file(&root.join(rel)) {
-                        local.push((rel.clone(), idx));
+                    if let Some((stamp, idx)) = index_file(&root.join(rel)) {
+                        local.push(((*rel).clone(), stamp, idx));
                     }
                 }
                 results.lock().unwrap().extend(local);
             });
         }
     });
+    results.into_inner().unwrap()
+}
+
+#[cfg(test)]
+#[path = "project_bench.rs"]
+mod bench;
+
+/// Indexe tout le projet sans cache (mesures).
+#[cfg(test)]
+pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
+    let started = Instant::now();
+    let files = list_code_files(root, settings);
     let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
-    let mut index = ProjectIndex { files: results.into_inner().unwrap().into_iter().map(|(p, i)| (p, Arc::new(i))).collect(), vendor, ..Default::default() };
+    let mut index = ProjectIndex { vendor, ..Default::default() };
+    for (rel, stamp, idx) in analyse_files(root, &files, false) {
+        index.stamps.insert(rel.clone(), stamp);
+        index.files.insert(rel, Arc::new(idx));
+    }
     index.rebuild();
     index.ms = started.elapsed().as_millis() as u64;
     index
@@ -704,6 +745,57 @@ mod tests {
         assert_eq!(n.with_prefix("").count(), 8);
         assert!(super::starts_with_lower("ÉCLAIR", "écl"));
         assert!(!super::starts_with_lower("ec", "écl"));
+    }
+
+    /// Le cache par fichier, de bout en bout : un fichier modifié est réanalysé, un fichier
+    /// supprimé disparaît, les autres sont repris tels quels ; `define()` est trouvé quelle que
+    /// soit sa casse (le texte est filtré avant le parcours de l'arbre).
+    #[test]
+    fn cache_reuses_unchanged_and_reanalyses_changed_files() {
+        let root = std::env::temp_dir().join(format!("tenet-index-cache-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nfunction alpha() {}\n").unwrap();
+        std::fs::write(root.join("b.php"), "<?php\nDeFiNe('B_CONST', 2);\nfunction beta() {}\n").unwrap();
+        std::fs::write(root.join("c.php"), "<?php\nfunction gamma() {}\n").unwrap();
+        let first = build(&root, &Settings::default());
+        assert_eq!(first.files[Path::new("b.php")].defines.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["B_CONST"]);
+        assert!(first.files[Path::new("a.php")].defines.is_empty());
+        let cache = root.join("cache.bin");
+        let key = index_cache::Key::current();
+        save_cache(&cache, &first);
+        // Relu, le cache écarterait ces fichiers trop récents (RACY_NS) : le partage est vérifié
+        // sur les entrées en mémoire.
+        std::fs::write(root.join("a.php"), "<?php\nfunction alpha2() {}\nfunction alpha3() {}\n").unwrap();
+        std::fs::remove_file(root.join("c.php")).unwrap();
+        let cached: index_cache::Entries = first.files.iter().map(|(p, f)| (p.clone(), (first.stamps[p], (**f).clone()))).collect();
+        let stamped = stamp_files(&root, list_code_files(&root, &Settings::default()));
+        let (reused, todo) = index_cache::split(cached, stamped);
+        assert_eq!(reused.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), [PathBuf::from("b.php")]);
+        assert_eq!(todo, [PathBuf::from("a.php")]);
+        let again = analyse_files(&root, &todo, false);
+        assert_eq!(again[0].2.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["alpha2", "alpha3"]);
+        // Une autre version du programme : rien n'est repris.
+        let other = index_cache::Key { build: "autre".into(), ..key.clone() };
+        assert!(index_cache::load(&cache, &other).is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Les plus gros fichiers sont analysés d'abord, et tous le sont, une seule fois.
+    #[test]
+    fn analyse_files_covers_every_file_once() {
+        let root = std::env::temp_dir().join(format!("tenet-index-order-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut names = Vec::new();
+        for i in 0..40 {
+            let name = PathBuf::from(format!("f{i}.php"));
+            std::fs::write(root.join(&name), format!("<?php\n{}function f{i}() {{}}\n", "// remplissage\n".repeat(i))).unwrap();
+            names.push(name);
+        }
+        let mut got: Vec<PathBuf> = analyse_files(&root, &names, false).into_iter().map(|r| r.0).collect();
+        got.sort();
+        names.sort();
+        assert_eq!(got, names);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Les symboles sont triés par nom, puis chemin (ordre de `Path`, composant par composant),

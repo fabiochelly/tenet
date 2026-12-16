@@ -1,0 +1,273 @@
+//! Mesure de l'indexation et du balayage des inspections, étape par étape, sur un vrai projet
+//! (lu seulement ; aucun cache n'est écrit hors d'un dossier temporaire).
+//!
+//!   TENET_BENCH_ROOT=/chemin/projet cargo test --profile fast -p tenet-app index_bench -- --ignored --nocapture
+//!
+//! Trois cas : premier lancement (sans cache), relance (cache relu), un fichier enregistré.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::*;
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+#[test]
+#[ignore]
+fn index_bench() {
+    let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from) else { return };
+    let root = root.canonicalize().unwrap();
+    let settings = Settings::default();
+    let tmp = std::env::temp_dir().join(format!("tenet-index-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cache = tmp.join("index.bin");
+    let key = index_cache::Key::current();
+    println!("Projet {}", root.display());
+
+    // ---- premier lancement : tout analyser
+    let t = Instant::now();
+    let listed = list_code_files(&root, &settings);
+    println!("{:>9.1} ms  liste des fichiers ({})", ms(t), listed.len());
+    let t = Instant::now();
+    let stamped = stamp_files(&root, listed.clone());
+    println!("{:>9.1} ms  dates et tailles", ms(t));
+    let todo: Vec<PathBuf> = stamped.iter().map(|(p, _)| p.clone()).collect();
+    // Premier lancement, répété (TENET_BENCH_ROUNDS, 1 par défaut) : le meilleur temps écoulé, et
+    // le temps de processeur de chaque essai (peu sensible à la charge de la machine).
+    let rounds: usize = std::env::var("TENET_BENCH_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(1);
+    let (mut best, mut cpu) = (f64::MAX, Vec::new());
+    let mut parsed = Vec::new();
+    for _ in 0..rounds {
+        let (t, c) = (Instant::now(), cpu_ms());
+        parsed = analyse_files(&root, &todo, false);
+        best = best.min(ms(t));
+        cpu.push(cpu_ms() - c);
+    }
+    cpu.sort_by(f64::total_cmp);
+    println!("{best:>9.1} ms  analyse de {} fichiers (tous les cœurs ; meilleur de {rounds}, processeur médian {:.0} ms)", parsed.len(), cpu[cpu.len() / 2]);
+    let mut rebuild_best = f64::MAX;
+    for _ in 0..rounds.max(3) {
+        let mut ix = ProjectIndex { files: parsed.iter().map(|(p, _, f)| (p.clone(), Arc::new(f.clone()))).collect(), ..Default::default() };
+        let t = Instant::now();
+        ix.rebuild();
+        rebuild_best = rebuild_best.min(ms(t));
+    }
+    println!("{rebuild_best:>9.1} ms  tables seules (rebuild, meilleur de {})", rounds.max(3));
+    let t = Instant::now();
+    let mut index = ProjectIndex::default();
+    for (rel, stamp, idx) in parsed {
+        index.stamps.insert(rel.clone(), stamp);
+        index.files.insert(rel, Arc::new(idx));
+    }
+    index.rebuild();
+    println!("{:>9.1} ms  tables (rebuild)", ms(t));
+    println!("          empreinte de l'index : {:016x}", index_digest(&index));
+    let t = Instant::now();
+    save_cache(&cache, &index);
+    println!("{:>9.1} ms  cache écrit ({} Ko)", ms(t), std::fs::metadata(&cache).map_or(0, |m| m.len() / 1024));
+
+    // Détail (TENET_BENCH_DETAIL) : les fichiers les plus lents à analyser, seuls, et le temps
+    // de chaque passe.
+    let detail = std::env::var_os("TENET_BENCH_DETAIL").is_some();
+    let mut slow: Vec<(f64, PathBuf, u64)> = todo
+        .iter()
+        .filter(|_| detail)
+        .filter_map(|rel| {
+            let t = Instant::now();
+            index_file(&root.join(rel))?;
+            Some((ms(t), rel.clone(), std::fs::metadata(root.join(rel)).map_or(0, |m| m.len())))
+        })
+        .collect();
+    let serial: f64 = slow.iter().map(|s| s.0).sum();
+    slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("          analyse fichier par fichier sur un seul fil : {serial:.0} ms ; les plus lents :");
+    for (t, p, size) in slow.iter().take(5) {
+        println!("          {t:>7.1} ms  {} ({} Ko)", p.display(), size / 1024);
+    }
+
+    // Détail de l'analyse d'un fichier PHP, par étape, sur tous les fichiers PHP.
+    if detail {
+        phase_detail(&root, &todo);
+    }
+
+    // ---- relance : cache relu
+    let t = Instant::now();
+    let cached = index_cache::load(&cache, &key).unwrap();
+    println!("{:>9.1} ms  relance : cache relu ({} entrées)", ms(t), cached.len());
+    let t = Instant::now();
+    let stamped2 = stamp_files(&root, list_code_files(&root, &settings));
+    let (reused, files) = index_cache::split(cached, stamped2);
+    println!("{:>9.1} ms  relance : liste + dates + partage ({} repris, {} à analyser)", ms(t), reused.len(), files.len());
+    for f in files.iter().take(6) {
+        println!("          à réanalyser : {}", f.display());
+    }
+    let t = Instant::now();
+    let mut again = ProjectIndex::default();
+    for (rel, stamp, idx) in reused {
+        again.stamps.insert(rel.clone(), stamp);
+        again.files.insert(rel, Arc::new(idx));
+    }
+    again.rebuild();
+    println!("{:>9.1} ms  relance : tables", ms(t));
+
+    // ---- inspections : tout le projet
+    let index = Arc::new(index);
+    let php: Vec<PathBuf> = index.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).map(|p| root.join(p)).collect();
+    let (t, c) = (Instant::now(), cpu_ms());
+    let found = crate::inspect::check_files(&index, &php);
+    println!("{:>9.1} ms  (processeur {:.0} ms) inspections de {} fichiers PHP ({} constats)", ms(t), cpu_ms() - c, php.len(), found.iter().map(|f| f.1.len()).sum::<usize>());
+    let t = Instant::now();
+    let print = crate::inspect::decls_print_for_bench(&index);
+    println!("{:>9.1} ms  empreinte des déclarations ({print:x})", ms(t));
+
+    // ---- un fichier enregistré : le plus gros fichier PHP
+    let big = index.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).max_by_key(|p| std::fs::metadata(root.join(p)).map_or(0, |m| m.len())).cloned();
+    if let Some(rel) = big {
+        let t = Instant::now();
+        let (stamp, idx) = index_file(&root.join(&rel)).unwrap();
+        let one = ms(t);
+        let t = Instant::now();
+        let mut next = ProjectIndex { files: index.files.clone(), stamps: index.stamps.clone(), vendor: index.vendor.clone(), ..Default::default() };
+        next.files.insert(rel.clone(), Arc::new(idx));
+        next.stamps.insert(rel.clone(), stamp);
+        next.rebuild();
+        let rebuild = ms(t);
+        let t = Instant::now();
+        let _ = crate::inspect::check_files(&Arc::new(next), &[root.join(&rel)]);
+        println!("{one:>9.1} ms  enregistrement de {} : analyse ; {rebuild:.1} ms tables ; {:.1} ms inspections du fichier", rel.display(), ms(t));
+        let t = Instant::now();
+        save_cache(&cache, &index);
+        println!("{:>9.1} ms  enregistrement : cache réécrit (en différé, hors interface)", ms(t));
+    }
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// Le temps de chaque passe de `index_text`, sommé sur les fichiers PHP (un seul fil).
+fn phase_detail(root: &Path, files: &[PathBuf]) {
+    use tenet_core::Language;
+    let mut t_read = 0.0;
+    let mut t_all = 0.0;
+    let mut t_refs = 0.0;
+    let mut n = 0;
+    tenet_core::index::time_phases(true);
+    let ext = std::env::var("TENET_BENCH_DETAIL").ok().filter(|e| e.len() > 1).unwrap_or_else(|| "php".into());
+    let mut by_dir: std::collections::BTreeMap<String, f64> = Default::default();
+    for rel in files.iter().filter(|p| p.extension().is_some_and(|e| *e == *ext)) {
+        let t = Instant::now();
+        let Ok(text) = std::fs::read_to_string(root.join(rel)) else { continue };
+        t_read += ms(t);
+        let t = Instant::now();
+        let _ = tenet_core::index::index_text(Language::from_path(rel), &text);
+        let one = ms(t);
+        let dir: Vec<String> = rel.components().take(2).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        *by_dir.entry(dir.join("/")).or_default() += one;
+        t_all += ms(t);
+        let t = Instant::now();
+        let _ = tenet_core::index::references(&text);
+        t_refs += ms(t);
+        n += 1;
+    }
+    let mut dirs: Vec<(f64, String)> = by_dir.into_iter().map(|(d, t)| (t, d)).collect();
+    dirs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (t, d) in dirs.iter().take(6) {
+        println!("          {t:>7.0} ms  {d}/");
+    }
+    println!("          {ext} ({n} fichiers, un fil) : lecture {t_read:.0} ms, index_text {t_all:.0} ms dont références {t_refs:.0} ms");
+    tenet_core::index::time_phases(false);
+    tenet_core::index::phase_report();
+    traversal_costs(root, files);
+}
+
+/// Le coût d'un parcours complet de l'arbre, selon la manière (fichiers PHP, un fil).
+fn traversal_costs(root: &Path, files: &[PathBuf]) {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tenet_core::syntax::php_language()).unwrap();
+    let trees: Vec<(String, tree_sitter::Tree)> = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "php"))
+        .filter_map(|p| {
+            let text = std::fs::read_to_string(root.join(p)).ok()?;
+            let tree = parser.parse(&text, None)?;
+            Some((text, tree))
+        })
+        .collect();
+    let t = Instant::now();
+    let mut n1 = 0usize;
+    for (_, tree) in &trees {
+        let mut stack = vec![tree.root_node()];
+        while let Some(n) = stack.pop() {
+            n1 += 1;
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+    }
+    let a = ms(t);
+    let t = Instant::now();
+    let mut n2 = 0usize;
+    for (_, tree) in &trees {
+        let mut c = tree.walk();
+        let mut stack = vec![tree.root_node()];
+        while let Some(n) = stack.pop() {
+            n2 += 1;
+            stack.extend(n.named_children(&mut c));
+        }
+    }
+    let b = ms(t);
+    let t = Instant::now();
+    let mut n3 = 0usize;
+    for (_, tree) in &trees {
+        let mut c = tree.walk();
+        'outer: loop {
+            if c.node().is_named() {
+                n3 += 1;
+            }
+            if c.goto_first_child() {
+                continue;
+            }
+            while !c.goto_next_sibling() {
+                if !c.goto_parent() {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let d = ms(t);
+    println!("          parcours complet ({n1} nœuds nommés) : curseur par nœud {a:.0} ms, curseur partagé {b:.0} ms ({n2}), curseur seul {d:.0} ms ({n3})");
+}
+
+/// Le temps de processeur du programme (tous fils), en ms, d'après /proc/self/stat.
+fn cpu_ms() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let after = stat.rsplit_once(')').map_or("", |(_, r)| r);
+    let f: Vec<f64> = after.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    // Champs 14 et 15 (utime, stime), en centièmes de seconde ; l'état (champ 3) n'est pas un nombre.
+    (f.get(10).copied().unwrap_or(0.0) + f.get(11).copied().unwrap_or(0.0)) * 10.0
+}
+
+/// Empreinte de tout ce que l'index contient (analyses par fichier, symboles, références, tables
+/// des types) : identique avant et après une optimisation.
+fn index_digest(ix: &ProjectIndex) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut paths: Vec<&PathBuf> = ix.files.keys().collect();
+    paths.sort();
+    for p in paths {
+        p.hash(&mut h);
+        tenet_core::index_cache::encoded(&*ix.files[p]).hash(&mut h);
+    }
+    for s in &ix.symbols {
+        (&s.name, &s.path, s.line, &s.container).hash(&mut h);
+    }
+    let mut refs: Vec<_> = ix.refs.iter().collect();
+    refs.sort();
+    refs.hash(&mut h);
+    for t in [&ix.sig_names, &ix.php_fns, &ix.php_classes, &ix.types_classes, &ix.types_fns] {
+        let mut v: Vec<_> = t.iter().map(|(k, l)| (k, { let mut l = l.clone(); l.sort(); l })).collect();
+        v.sort();
+        v.hash(&mut h);
+    }
+    h.finish()
+}
