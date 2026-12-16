@@ -17,6 +17,8 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
+
+use crate::flat::{Flat, field, kind};
 use tree_sitter::Node;
 
 // ---------------------------------------------------------------- déclarations
@@ -104,77 +106,77 @@ pub fn key(name: &str) -> String {
     name.trim().trim_start_matches('\\').rsplit('\\').next().unwrap_or("").to_ascii_lowercase()
 }
 
-fn has_child(n: Node, kind: &str) -> bool {
+fn has_child(n: Node, wanted: &str) -> bool {
     let mut c = n.walk();
-    n.children(&mut c).any(|ch| ch.kind() == kind)
+    n.children(&mut c).any(|ch| kind(ch) == wanted)
 }
 
 fn fn_info(n: Node, src: &[u8]) -> Option<FnInfo> {
-    let name = text(n.child_by_field_name("name")?, src).to_string();
+    let name = text(field(n, "name")?, src).to_string();
     let mut f = FnInfo { name, line: n.start_position().row, ..Default::default() };
     let mut variadic = false;
-    if let Some(ps) = n.child_by_field_name("parameters") {
+    if let Some(ps) = field(n, "parameters") {
         let mut c = ps.walk();
-        for (i, p) in ps.named_children(&mut c).filter(|p| p.kind().ends_with("parameter")).enumerate() {
-            let pname = p.child_by_field_name("name").map(|v| text(v, src).trim_start_matches('$').to_string()).unwrap_or_default();
+        for (i, p) in ps.named_children(&mut c).filter(|p| kind(p).ends_with("parameter")).enumerate() {
+            let pname = field(p, "name").map(|v| text(v, src).trim_start_matches('$').to_string()).unwrap_or_default();
             f.params.push(pname);
-            if p.kind() == "variadic_parameter" {
+            if kind(p) == "variadic_parameter" {
                 variadic = true;
-            } else if p.child_by_field_name("default_value").is_none() {
+            } else if field(p, "default_value").is_none() {
                 f.min = i + 1;
             }
         }
     }
-    let body = n.child_by_field_name("body").map(|b| text(b, src)).unwrap_or("");
+    let body = field(n, "body").map(|b| text(b, src)).unwrap_or("");
     let dynamic = body.contains("func_get_arg") || body.contains("func_num_args");
     f.max = if variadic || dynamic { None } else { Some(f.params.len()) };
     if dynamic {
         f.min = f.min.min(f.params.len());
     }
-    f.deprecated = n.prev_named_sibling().is_some_and(|d| d.kind() == "comment" && text(d, src).contains("@deprecated"));
-    f.returns = n.child_by_field_name("return_type").map(|t| text(t, src).trim_start_matches(':').trim().to_string());
+    f.deprecated = n.prev_named_sibling().is_some_and(|d| kind(d) == "comment" && text(d, src).contains("@deprecated"));
+    f.returns = field(n, "return_type").map(|t| text(t, src).trim_start_matches(':').trim().to_string());
     Some(f)
 }
 
 fn names_in(n: Node, src: &[u8]) -> Vec<String> {
     let mut c = n.walk();
-    n.named_children(&mut c).filter(|x| matches!(x.kind(), "name" | "qualified_name")).map(|x| text(x, src).to_string()).collect()
+    n.named_children(&mut c).filter(|x| matches!(kind(x), "name" | "qualified_name")).map(|x| text(x, src).to_string()).collect()
 }
 
 fn class_info(n: Node, src: &[u8]) -> Option<ClassInfo> {
-    let kind = match n.kind() {
+    let class_kind = match kind(n) {
         "class_declaration" => ClassKind::Class,
         "interface_declaration" => ClassKind::Interface,
         "trait_declaration" => ClassKind::Trait,
         "enum_declaration" => ClassKind::Enum,
         _ => return None,
     };
-    let mut ci = ClassInfo { name: text(n.child_by_field_name("name")?, src).to_string(), kind, line: n.start_position().row, ..Default::default() };
+    let mut ci = ClassInfo { name: text(field(n, "name")?, src).to_string(), kind: class_kind, line: n.start_position().row, ..Default::default() };
     ci.is_abstract = has_child(n, "abstract_modifier");
     let mut c = n.walk();
     for ch in n.named_children(&mut c) {
-        match ch.kind() {
-            "base_clause" if kind == ClassKind::Interface => ci.interfaces.extend(names_in(ch, src)),
+        match kind(ch) {
+            "base_clause" if class_kind == ClassKind::Interface => ci.interfaces.extend(names_in(ch, src)),
             "base_clause" => ci.parent = names_in(ch, src).into_iter().next(),
             "class_interface_clause" => ci.interfaces.extend(names_in(ch, src)),
             _ => {}
         }
     }
-    let Some(body) = n.child_by_field_name("body") else { return Some(ci) };
+    let Some(body) = field(n, "body") else { return Some(ci) };
     let mut c = body.walk();
     for m in body.named_children(&mut c) {
-        match m.kind() {
+        match kind(m) {
             "use_declaration" => ci.traits.extend(names_in(m, src)),
             "const_declaration" => {
                 let mut cc = m.walk();
-                for el in m.named_children(&mut cc).filter(|e| e.kind() == "const_element") {
+                for el in m.named_children(&mut cc).filter(|e| kind(e) == "const_element") {
                     if let Some(nm) = el.named_child(0) {
                         ci.consts.push(text(nm, src).to_string());
                     }
                 }
             }
             "enum_case" => {
-                if let Some(nm) = m.child_by_field_name("name") {
+                if let Some(nm) = field(m, "name") {
                     ci.consts.push(text(nm, src).to_string());
                 }
             }
@@ -184,12 +186,12 @@ fn class_info(n: Node, src: &[u8]) -> Option<ClassInfo> {
                 ci.magic_call |= lname == "__call";
                 ci.magic_static |= lname == "__callstatic";
                 let mut cc = m.walk();
-                let vis = m.named_children(&mut cc).find(|x| x.kind() == "visibility_modifier").map_or(Vis::Public, |v| match text(v, src) {
+                let vis = m.named_children(&mut cc).find(|x| kind(x) == "visibility_modifier").map_or(Vis::Public, |v| match text(v, src) {
                     "private" => Vis::Private,
                     "protected" => Vis::Protected,
                     _ => Vis::Public,
                 });
-                let is_abstract = kind == ClassKind::Interface || has_child(m, "abstract_modifier");
+                let is_abstract = class_kind == ClassKind::Interface || has_child(m, "abstract_modifier");
                 ci.methods.push(MethodInfo { f, is_static: has_child(m, "static_modifier"), is_abstract, vis });
             }
             _ => {}
@@ -203,7 +205,7 @@ pub fn declarations(root: Node, src: &[u8]) -> Decls {
     let mut d = Decls::default();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        match n.kind() {
+        match kind(n) {
             "function_definition" => {
                 if let Some(f) = fn_info(n, src) {
                     d.functions.push(f);
@@ -309,6 +311,8 @@ enum Found<'a> {
 
 struct Ctx<'a> {
     look: &'a dyn Lookup,
+    /// Les nœuds du fichier, relevés une fois.
+    flat: &'a Flat<'a>,
     src: &'a [u8],
     /// Noms importés par `use` (alias en minuscules) : classes d'ailleurs, jamais signalées.
     imported: HashSet<String>,
@@ -467,17 +471,16 @@ impl Note {
 
 // ---------------------------------------------------------------- vérifications
 
-/// La classe qui entoure un nœud (`None` hors classe), et si c'est un trait.
-fn enclosing_class<'t>(n: Node<'t>) -> Option<Node<'t>> {
-    let mut up = n.parent();
-    while let Some(p) = up {
-        if matches!(p.kind(), "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration") {
+/// La classe qui entoure un nœud (`None` hors classe), et si c'est un trait. Les ancêtres sont
+/// lus dans le relevé : `Node::parent` redescend depuis la racine à chaque pas.
+fn enclosing_class<'t>(flat: &Flat<'t>, n: Node<'t>) -> Option<Node<'t>> {
+    for p in flat.ancestors(n) {
+        if matches!(kind(p), "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration") {
             return Some(p);
         }
-        if p.kind() == "anonymous_class" {
+        if kind(p) == "anonymous_class" {
             return None;
         }
-        up = p.parent();
     }
     None
 }
@@ -489,11 +492,11 @@ fn scope_class(cx: &Ctx, scope: Node, at: Node) -> Option<(String, bool)> {
     if raw.trim_start_matches('\\').contains('\\') {
         return None; // nom d'un espace de noms : bibliothèque résolue par l'autoload
     }
-    let encl = enclosing_class(at);
-    if encl.is_some_and(|c| c.kind() == "trait_declaration") && matches!(raw.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
+    let encl = enclosing_class(cx.flat, at);
+    if encl.is_some_and(|c| kind(c) == "trait_declaration") && matches!(raw.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
         return None;
     }
-    let own = || encl.and_then(|c| c.child_by_field_name("name")).map(|n| key(text(n, cx.src)));
+    let own = || encl.and_then(|c| field(c, "name")).map(|n| key(text(n, cx.src)));
     match raw.to_ascii_lowercase().as_str() {
         "self" | "static" => Some((own()?, false)),
         "parent" => {
@@ -501,7 +504,7 @@ fn scope_class(cx: &Ctx, scope: Node, at: Node) -> Option<(String, bool)> {
             let p = cx.look.classes(&me).into_iter().find_map(|c| c.parent.clone())?;
             Some((key(&p), false))
         }
-        _ if matches!(scope.kind(), "name" | "qualified_name") => Some((key(raw), true)),
+        _ if matches!(kind(scope), "name" | "qualified_name") => Some((key(raw), true)),
         _ => None,
     }
 }
@@ -511,11 +514,11 @@ fn args_of<'s>(args: Node, src: &'s [u8]) -> Option<(usize, Vec<(&'s str, Range<
     let mut pos = 0;
     let mut named = Vec::new();
     let mut c = args.walk();
-    for a in args.named_children(&mut c).filter(|a| a.kind() == "argument") {
+    for a in args.named_children(&mut c).filter(|a| kind(a) == "argument") {
         if has_child(a, "variadic_unpacking") {
             return None;
         }
-        match a.child_by_field_name("name") {
+        match field(a, "name") {
             Some(n) => named.push((text(n, src), n.byte_range())),
             None => pos += 1,
         }
@@ -528,9 +531,9 @@ fn args_of<'s>(args: Node, src: &'s [u8]) -> Option<(usize, Vec<(&'s str, Range<
 }
 
 fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usize, max: Option<usize>, params: &[String], strict_extra: bool, decl: Option<Note>) {
-    let Some(args) = call.child_by_field_name("arguments").or_else(|| {
+    let Some(args) = field(call, "arguments").or_else(|| {
         let mut c = call.walk();
-        call.named_children(&mut c).find(|x| x.kind() == "arguments")
+        call.named_children(&mut c).find(|x| kind(x) == "arguments")
     }) else {
         return;
     };
@@ -564,10 +567,10 @@ fn merged<'f>(fs: impl Iterator<Item = &'f FnInfo>) -> Option<(usize, Option<usi
 }
 
 fn is_literal(n: Node, src: &[u8]) -> bool {
-    match n.kind() {
+    match kind(n) {
         "integer" | "float" | "boolean" | "null" | "string" => true,
         "encapsed_string" => !text(n, src).contains('$'),
-        "unary_op_expression" => n.named_child(0).is_some_and(|x| matches!(x.kind(), "integer" | "float")),
+        "unary_op_expression" => n.named_child(0).is_some_and(|x| matches!(kind(x), "integer" | "float")),
         _ => false,
     }
 }
@@ -575,7 +578,7 @@ fn is_literal(n: Node, src: &[u8]) -> bool {
 /// Valeur normalisée d'une clé ou d'un `case` littéral (`'1'` et `1` sont la même clé).
 fn literal_key(n: Node, src: &[u8]) -> Option<String> {
     let t = text(n, src).trim();
-    match n.kind() {
+    match kind(n) {
         "integer" => Some(t.replace('_', "")),
         "string" | "encapsed_string" if !t.contains('$') && t.len() >= 2 => {
             let inner = &t[1..t.len() - 1];
@@ -588,9 +591,9 @@ fn literal_key(n: Node, src: &[u8]) -> Option<String> {
 
 fn visit(cx: &mut Ctx, n: Node) {
     let src = cx.src;
-    match n.kind() {
+    match kind(n) {
         "function_call_expression" => {
-            let Some(f) = n.child_by_field_name("function").filter(|f| matches!(f.kind(), "name" | "qualified_name")) else { return };
+            let Some(f) = field(n, "function").filter(|f| matches!(kind(f), "name" | "qualified_name")) else { return };
             let name = text(f, src);
             let k = key(name);
             let defs = cx.look.functions(&k);
@@ -609,8 +612,8 @@ fn visit(cx: &mut Ctx, n: Node) {
             }
         }
         "scoped_call_expression" => {
-            let (Some(scope), Some(mname)) = (n.child_by_field_name("scope"), n.child_by_field_name("name")) else { return };
-            if mname.kind() != "name" {
+            let (Some(scope), Some(mname)) = (field(n, "scope"), field(n, "name")) else { return };
+            if kind(mname) != "name" {
                 return;
             }
             if cx.namespaced {
@@ -637,7 +640,7 @@ fn visit(cx: &mut Ctx, n: Node) {
                     if let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f)) {
                         check_arity(cx, n, mname, &label, min, max, &params, false, decl(cx, &label).pop());
                     }
-                    let encl = enclosing_class(n).and_then(|c| c.child_by_field_name("name")).map(|x| key(text(x, src)));
+                    let encl = enclosing_class(cx.flat, n).and_then(|c| field(c, "name")).map(|x| key(text(x, src)));
                     let related = |cx: &Ctx, owner: &str| encl.as_deref().is_some_and(|e| cx.inherits(e, owner) || cx.inherits(owner, e));
                     if explicit && hits.iter().all(|(_, h)| !h.is_static) && !hits.iter().any(|(c, _)| related(cx, &key(&c.name))) {
                         let notes = decl(cx, &label);
@@ -658,12 +661,12 @@ fn visit(cx: &mut Ctx, n: Node) {
             }
         }
         "member_call_expression" => {
-            let (Some(obj), Some(mname)) = (n.child_by_field_name("object"), n.child_by_field_name("name")) else { return };
-            if text(obj, src) != "$this" || mname.kind() != "name" {
+            let (Some(obj), Some(mname)) = (field(n, "object"), field(n, "name")) else { return };
+            if text(obj, src) != "$this" || kind(mname) != "name" {
                 return;
             }
-            let Some(c) = enclosing_class(n).filter(|c| c.kind() == "class_declaration" || c.kind() == "enum_declaration") else { return };
-            let Some(cn) = c.child_by_field_name("name") else { return };
+            let Some(c) = enclosing_class(cx.flat, n).filter(|c| kind(c) == "class_declaration" || kind(c) == "enum_declaration") else { return };
+            let Some(cn) = field(c, "name") else { return };
             let ck = key(text(cn, src));
             let m = text(mname, src);
             match cx.method(&ck, m, false) {
@@ -681,7 +684,7 @@ fn visit(cx: &mut Ctx, n: Node) {
         "class_constant_access_expression" => {
             let (Some(scope), Some(cname)) = (n.named_child(0), n.named_child(1)) else { return };
             let c = text(cname, src);
-            if c.eq_ignore_ascii_case("class") || cname.kind() != "name" || cx.namespaced {
+            if c.eq_ignore_ascii_case("class") || kind(cname) != "name" || cx.namespaced {
                 return;
             }
             let Some((ck, explicit)) = scope_class(cx, scope, n) else { return };
@@ -694,8 +697,8 @@ fn visit(cx: &mut Ctx, n: Node) {
             }
         }
         "object_creation_expression" => {
-            let Some(cls) = n.named_child(0).filter(|x| matches!(x.kind(), "name" | "qualified_name")) else { return };
-            if cx.namespaced || (cls.kind() == "qualified_name" && text(cls, src).trim_start_matches('\\').contains('\\')) {
+            let Some(cls) = n.named_child(0).filter(|x| matches!(kind(x), "name" | "qualified_name")) else { return };
+            if cx.namespaced || (kind(cls) == "qualified_name" && text(cls, src).trim_start_matches('\\').contains('\\')) {
                 return; // classe d'un espace de noms : d'une bibliothèque, résolue par l'autoload
             }
             let raw = text(cls, src);
@@ -731,7 +734,7 @@ fn visit(cx: &mut Ctx, n: Node) {
             if has_child(n, "abstract_modifier") {
                 return;
             }
-            let Some(name) = n.child_by_field_name("name") else { return };
+            let Some(name) = field(n, "name") else { return };
             if cx.namespaced {
                 return;
             }
@@ -758,10 +761,10 @@ fn visit(cx: &mut Ctx, n: Node) {
             }
         }
         "if_statement" | "while_statement" | "else_if_clause" => {
-            let Some(cond) = n.child_by_field_name("condition") else { return };
-            let inner = if cond.kind() == "parenthesized_expression" { cond.named_child(0) } else { Some(cond) };
-            if let Some(a) = inner.filter(|a| a.kind() == "assignment_expression")
-                && let Some(r) = a.child_by_field_name("right")
+            let Some(cond) = field(n, "condition") else { return };
+            let inner = if kind(cond) == "parenthesized_expression" { cond.named_child(0) } else { Some(cond) };
+            if let Some(a) = inner.filter(|a| kind(a) == "assignment_expression")
+                && let Some(r) = field(a, "right")
                 && is_literal(r, src)
             {
                 cx.push(a.byte_range(), Level::Warning, "assign-in-condition", vec![text(a, src).to_string()]);
@@ -770,7 +773,7 @@ fn visit(cx: &mut Ctx, n: Node) {
         "array_creation_expression" => {
             let mut seen: HashMap<String, Range<usize>> = HashMap::new();
             let mut c = n.walk();
-            for el in n.named_children(&mut c).filter(|e| e.kind() == "array_element_initializer") {
+            for el in n.named_children(&mut c).filter(|e| kind(e) == "array_element_initializer") {
                 if el.named_child_count() != 2 {
                     continue;
                 }
@@ -790,8 +793,8 @@ fn visit(cx: &mut Ctx, n: Node) {
         "switch_block" => {
             let mut seen: HashMap<String, Range<usize>> = HashMap::new();
             let mut c = n.walk();
-            for cs in n.named_children(&mut c).filter(|e| e.kind() == "case_statement") {
-                let Some(v) = cs.child_by_field_name("value") else { continue };
+            for cs in n.named_children(&mut c).filter(|e| kind(e) == "case_statement") {
+                let Some(v) = field(cs, "value") else { continue };
                 let Some(k) = literal_key(v, src) else { continue };
                 match seen.get(&k) {
                     Some(first) => {
@@ -805,21 +808,21 @@ fn visit(cx: &mut Ctx, n: Node) {
             }
         }
         "binary_expression" => {
-            let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+            let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) else { return };
             let op = src.get(l.end_byte()..r.start_byte()).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("").trim();
-            let simple = |x: Node| matches!(x.kind(), "variable_name" | "member_access_expression" | "subscript_expression") && !text(x, src).contains('(');
+            let simple = |x: Node| matches!(kind(x), "variable_name" | "member_access_expression" | "subscript_expression") && !text(x, src).contains('(');
             if matches!(op, "==" | "===" | "!=" | "!==" | "<>" | "<" | ">" | "<=" | ">=") && simple(l) && text(l, src) == text(r, src) {
                 cx.push(n.byte_range(), Level::Warning, "self-compare", vec![text(n, src).to_string()]);
             }
         }
         "formal_parameters" => {
             let mut c = n.walk();
-            let ps: Vec<Node> = n.named_children(&mut c).filter(|p| p.kind().ends_with("parameter")).collect();
-            let last_required = ps.iter().rposition(|p| p.kind() != "variadic_parameter" && p.child_by_field_name("default_value").is_none());
+            let ps: Vec<Node> = n.named_children(&mut c).filter(|p| kind(p).ends_with("parameter")).collect();
+            let last_required = ps.iter().rposition(|p| kind(p) != "variadic_parameter" && field(p, "default_value").is_none());
             if let Some(lr) = last_required {
                 for p in &ps[..lr] {
-                    if let Some(d) = p.child_by_field_name("default_value") {
-                        let name = p.child_by_field_name("name").map(|x| text(x, src)).unwrap_or("");
+                    if let Some(d) = field(p, "default_value") {
+                        let name = field(p, "name").map(|x| text(x, src)).unwrap_or("");
                         cx.push(d.byte_range(), Level::Warning, "optional-before-required", vec![name.to_string()]);
                     }
                 }
@@ -835,24 +838,24 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
     let mut imported = HashSet::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if n.kind() == "namespace_use_clause" {
-            let last = n.child_by_field_name("alias").or_else(|| n.named_child(n.named_child_count().saturating_sub(1) as u32));
+        if kind(n) == "namespace_use_clause" {
+            let last = field(n, "alias").or_else(|| n.named_child(n.named_child_count().saturating_sub(1) as u32));
             if let Some(x) = last {
                 imported.insert(key(text(x, src)));
             }
         }
-        if n.kind() == "namespace_use_declaration" || n.kind() == "program" || n.kind() == "namespace_definition" || n.kind() == "compound_statement" && n.parent().is_some_and(|p| p.kind() == "namespace_definition") || n.kind() == "namespace_use_group" {
+        if kind(n) == "namespace_use_declaration" || kind(n) == "program" || kind(n) == "namespace_definition" || kind(n) == "compound_statement" && n.parent().is_some_and(|p| kind(p) == "namespace_definition") || kind(n) == "namespace_use_group" {
             let mut c = n.walk();
             stack.extend(n.named_children(&mut c));
         }
     }
     let namespaced = {
         let mut c = root.walk();
-        root.named_children(&mut c).any(|n| n.kind() == "namespace_definition")
+        root.named_children(&mut c).any(|n| kind(n) == "namespace_definition")
     };
-    let mut cx = Ctx { look, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
     // Les nœuds relevés une fois, reparcourus par chaque famille d'inspections.
-    let flat = crate::flat::Flat::new(root);
+    let flat = Flat::new(root);
+    let mut cx = Ctx { look, flat: &flat, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
     flat.walk(0, |_, n| {
         if n.is_error() || n.is_missing() {
             return false;

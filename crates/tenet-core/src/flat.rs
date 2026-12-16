@@ -5,8 +5,89 @@
 //! tout le reste de leur travail. Relevés une fois dans un tableau, les nœuds se reparcourent
 //! pour presque rien, chaque inspection dans l'ordre qu'elle attendait ; et le parent d'un nœud
 //! s'y lit sans redescendre depuis la racine comme le fait `Node::parent`.
+//!
+//! Aussi, [`kind`] et [`field`] : `Node::kind` et `Node::child_by_field_name` sans leurs frais
+//! (la chaîne du nom remesurée et revérifiée à chaque appel ; le nom du champ cherché parmi tous
+//! ceux du langage), appelés des dizaines de fois par nœud.
 
-use tree_sitter::Node;
+use std::cell::RefCell;
+
+use tree_sitter::{Language, Node};
+
+/// Ce qu'on retient d'un langage : le nom de chaque sorte de nœud, et le numéro de chaque champ
+/// déjà demandé.
+struct Names {
+    lang: &'static Language,
+    kinds: Vec<Option<&'static str>>,
+    fields: Vec<(&'static str, u16)>,
+}
+
+thread_local! {
+    static NAMES: RefCell<Vec<Names>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Les noms du langage de `n` (gardés pour toujours : un ou deux langages par programme).
+fn with_names<R>(n: Node, f: impl FnOnce(&mut Names) -> R) -> R {
+    NAMES.with(|c| {
+        let mut all = c.borrow_mut();
+        let lang = n.language();
+        let at = match all.iter().position(|x| *x.lang == *lang) {
+            Some(i) => i,
+            None => {
+                let lang: &'static Language = Box::leak(Box::new((*lang).clone()));
+                let kinds = (0..lang.node_kind_count()).map(|i| lang.node_kind_for_id(i as u16)).collect();
+                all.push(Names { lang, kinds, fields: Vec::new() });
+                all.len() - 1
+            }
+        };
+        f(&mut all[at])
+    })
+}
+
+/// Un nœud, ou une référence à un nœud (les tranches de nœuds se parcourent par référence).
+pub trait AnyNode<'t> {
+    fn node(self) -> Node<'t>;
+}
+
+impl<'t> AnyNode<'t> for Node<'t> {
+    fn node(self) -> Node<'t> {
+        self
+    }
+}
+
+impl<'t> AnyNode<'t> for &Node<'t> {
+    fn node(self) -> Node<'t> {
+        *self
+    }
+}
+
+impl<'t> AnyNode<'t> for &&Node<'t> {
+    fn node(self) -> Node<'t> {
+        **self
+    }
+}
+
+/// La sorte d'un nœud, exactement `Node::kind`, lue dans la table de son langage.
+pub fn kind<'t>(n: impl AnyNode<'t>) -> &'t str {
+    let n = n.node();
+    let id = n.kind_id() as usize;
+    with_names(n, |l| l.kinds.get(id).copied().flatten()).unwrap_or_else(|| n.kind())
+}
+
+/// L'enfant du champ `name`, exactement `Node::child_by_field_name`, le numéro du champ cherché
+/// une fois par langage.
+pub fn field<'t>(n: impl AnyNode<'t>, name: &'static str) -> Option<Node<'t>> {
+    let n = n.node();
+    let id = with_names(n, |l| match l.fields.iter().find(|(k, _)| std::ptr::eq(*k, name) || *k == name) {
+        Some((_, id)) => *id,
+        None => {
+            let id = l.lang.field_id_for_name(name).map_or(0, |x| x.get());
+            l.fields.push((name, id));
+            id
+        }
+    });
+    if id == 0 { None } else { n.child_by_field_id(id) }
+}
 
 /// Pas de parent dans le relevé : la racine.
 const NONE: u32 = u32::MAX;
@@ -123,11 +204,33 @@ impl<'t> Flat<'t> {
 
     /// Le parent d'un nœud, comme `Node::parent`, sans redescendre depuis la racine quand le
     /// nœud est dans le relevé.
-    pub fn parent(&self, n: Node<'t>) -> Option<Node<'t>> {
+    pub fn parent(&self, n: impl AnyNode<'t>) -> Option<Node<'t>> {
+        let n = n.node();
         match self.index(n) {
             Some(i) if self.parent[i] != NONE => Some(self.nodes[self.parent[i] as usize]),
             _ => n.parent(),
         }
+    }
+
+    /// Les ancêtres d'un nœud, du parent à la racine de l'arbre, comme des `Node::parent`
+    /// successifs : lus dans le relevé (le premier par une recherche, les suivants directement).
+    pub fn ancestors(&self, n: Node<'t>) -> impl Iterator<Item = Node<'t>> + '_ {
+        let mut at = self.index(n).map_or(NONE, |i| i as u32);
+        let mut cur = n;
+        std::iter::from_fn(move || {
+            let up = if at != NONE && self.parent[at as usize] != NONE {
+                at = self.parent[at as usize];
+                Some(self.nodes[at as usize])
+            } else {
+                // Hors du relevé, ou au-dessus de sa racine : Tree-sitter.
+                at = NONE;
+                cur.parent()
+            };
+            if let Some(p) = up {
+                cur = p;
+            }
+            up
+        })
     }
 
     /// Le parent du nœud de rang `i`.
@@ -175,6 +278,13 @@ mod tests {
         for (i, n) in flat.preorder(0, |_| false) {
             assert_eq!(flat.index(n), Some(i));
             assert_eq!(flat.parent(n).map(|p| p.id()), n.parent().map(|p| p.id()));
+            let mut up = Vec::new();
+            let mut x = n;
+            while let Some(p) = x.parent() {
+                up.push(p.id());
+                x = p;
+            }
+            assert_eq!(flat.ancestors(n).map(|p| p.id()).collect::<Vec<_>>(), up);
             assert_eq!(flat.subtree(i).len(), {
                 let mut k = 0;
                 let mut stack = vec![n];
@@ -185,6 +295,17 @@ mod tests {
                 }
                 k
             });
+        }
+        // Les sortes et les champs.
+        let names = ["name", "body", "left", "right", "condition", "arguments", "function", "scope", "object", "value", "nope", "parameters", "alternative"];
+        for (_, n) in flat.preorder(0, |_| false) {
+            let mut c = n.walk();
+            for x in std::iter::once(n).chain(n.children(&mut c)) {
+                assert_eq!(kind(x), x.kind());
+                for f in names {
+                    assert_eq!(field(x, f), x.child_by_field_name(f));
+                }
+            }
         }
         // Un sous-arbre écarté (les fonctions) : ni lui ni ses descendants.
         let skipped: Vec<&str> = flat.preorder(0, |n| n.kind() == "function_definition").map(|(_, n)| n.kind()).collect();

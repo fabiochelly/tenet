@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 
 use tree_sitter::Node;
 
-use crate::flat::Flat;
+use crate::flat::{Flat, field, kind};
 use crate::phpcheck::{Finding, Level, Note};
 
 // ---------------------------------------------------------------- la base
@@ -101,7 +101,7 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 }
 
 fn is_function(n: Node) -> bool {
-    matches!(n.kind(), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+    matches!(kind(n), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
 }
 
 /// Les nœuds d'une portée (fichier ou fonction), dans l'ordre du texte, sans ceux des fonctions
@@ -124,18 +124,18 @@ fn scopes(flat: &Flat) -> Vec<usize> {
 /// Le nom appelé, en minuscules : `f` pour `f()`, `classe::m` pour `Classe::m()` ; `None` pour
 /// le reste (méthode d'un objet, closure, nom dans un espace de noms).
 fn called(call: Node, src: &[u8]) -> Option<String> {
-    match call.kind() {
+    match kind(call) {
         "function_call_expression" => {
-            let f = call.child_by_field_name("function")?;
-            if !matches!(f.kind(), "name" | "qualified_name") {
+            let f = field(call, "function")?;
+            if !matches!(kind(f), "name" | "qualified_name") {
                 return None;
             }
             let name = text(f, src).trim_start_matches('\\');
             (!name.contains('\\')).then(|| name.to_ascii_lowercase())
         }
         "scoped_call_expression" => {
-            let scope = text(call.child_by_field_name("scope")?, src).trim_start_matches('\\');
-            let name = text(call.child_by_field_name("name")?, src);
+            let scope = text(field(call, "scope")?, src).trim_start_matches('\\');
+            let name = text(field(call, "name")?, src);
             (!scope.contains('\\')).then(|| format!("{}::{}", scope.to_ascii_lowercase(), name.to_ascii_lowercase()))
         }
         _ => None,
@@ -144,15 +144,15 @@ fn called(call: Node, src: &[u8]) -> Option<String> {
 
 /// Les expressions passées en arguments (sans les noms d'arguments nommés).
 fn args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
-    let Some(a) = call.child_by_field_name("arguments") else { return Vec::new() };
+    let Some(a) = field(call, "arguments") else { return Vec::new() };
     let mut c = a.walk();
-    a.named_children(&mut c).filter(|n| n.kind() == "argument").filter_map(|n| n.named_child(n.named_child_count().saturating_sub(1) as u32)).collect()
+    a.named_children(&mut c).filter(|n| kind(n) == "argument").filter_map(|n| n.named_child(n.named_child_count().saturating_sub(1) as u32)).collect()
 }
 
 /// Le contenu d'une chaîne littérale sans variable (`'…'` ou `"…"`), sinon None.
 fn literal(n: Node, src: &[u8]) -> Option<String> {
     let t = text(n, src);
-    match n.kind() {
+    match kind(n) {
         "string" => Some(t.get(1..t.len().saturating_sub(1)).unwrap_or("").to_string()),
         "encapsed_string" if !t.contains('$') => Some(t.get(1..t.len().saturating_sub(1)).unwrap_or("").to_string()),
         _ => None,
@@ -163,7 +163,7 @@ fn literal(n: Node, src: &[u8]) -> Option<String> {
 fn user<'t>(n: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
     let mut child = n;
     let mut up = n.parent();
-    while let Some(p) = up.filter(|p| p.kind() == "parenthesized_expression") {
+    while let Some(p) = up.filter(|p| kind(p) == "parenthesized_expression") {
         child = p;
         up = p.parent();
     }
@@ -174,9 +174,9 @@ fn user<'t>(n: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
 /// ou `@`.
 fn guarded(mut n: Node, src: &[u8]) -> bool {
     while let Some(p) = n.parent() {
-        match p.kind() {
-            "function_call_expression" if p.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
-            "binary_expression" if p.child_by_field_name("left").is_some_and(|l| l.id() == n.id()) && p.child_by_field_name("operator").is_some_and(|o| text(o, src) == "??") => return true,
+        match kind(p) {
+            "function_call_expression" if field(p, "function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
+            "binary_expression" if field(p, "left").is_some_and(|l| l.id() == n.id()) && field(p, "operator").is_some_and(|o| text(o, src) == "??") => return true,
             "error_suppression_expression" => return true,
             "expression_statement" | "compound_statement" | "return_statement" | "echo_statement" | "if_statement" => return false,
             _ => {}
@@ -190,13 +190,13 @@ fn guarded(mut n: Node, src: &[u8]) -> bool {
 /// parcourue par foreach), « object » (`->`), « resource » (passée en argument), ou rien.
 fn use_of(n: Node, src: &[u8]) -> Option<&'static str> {
     let (p, child) = user(n)?;
-    match p.kind() {
+    match kind(p) {
         "subscript_expression" if p.named_child(0).is_some_and(|o| o.id() == child.id()) => {
             // Une écriture (`$x['a'] = …`) ne lit rien.
-            let written = p.parent().is_some_and(|w| matches!(w.kind(), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && w.child_by_field_name("left").is_some_and(|l| l.id() == p.id()));
+            let written = p.parent().is_some_and(|w| matches!(kind(w), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(w, "left").is_some_and(|l| l.id() == p.id()));
             (!written && !guarded(p, src)).then_some("array")
         }
-        "member_access_expression" | "member_call_expression" if p.child_by_field_name("object").is_some_and(|o| o.id() == child.id()) => (!guarded(p, src)).then_some("object"),
+        "member_access_expression" | "member_call_expression" if field(p, "object").is_some_and(|o| o.id() == child.id()) => (!guarded(p, src)).then_some("object"),
         "foreach_statement" if p.named_child(0).is_some_and(|o| o.id() == child.id()) => Some("array"),
         "argument" => {
             let call = p.parent().and_then(|a| a.parent())?;
@@ -219,7 +219,7 @@ pub fn check_flat(flat: &Flat, src: &[u8], out: &mut Vec<Finding>) {
     for scope in scopes(flat) {
         let nodes = scope_nodes(flat, scope);
         for (i, &n) in nodes.iter().enumerate() {
-            match n.kind() {
+            match kind(n) {
                 "function_call_expression" | "scoped_call_expression" => {
                     unchecked_failure(n, &nodes[..i], &nodes[i + 1..], src, out);
                     in_place_result(n, src, out);
@@ -242,7 +242,7 @@ pub fn check_flat(flat: &Flat, src: &[u8], out: &mut Vec<Finding>) {
 /// La première mention de `var` dans `after` (les nœuds qui suivent dans la portée), au-delà
 /// de l'octet `from` (les arguments de l'appel lui-même sont sautés).
 fn first_mention<'t>(after: &[Node<'t>], var: &str, from: usize, src: &[u8]) -> Option<Node<'t>> {
-    after.iter().copied().find(|n| n.kind() == "variable_name" && n.start_byte() >= from && text(*n, src) == var)
+    after.iter().copied().find(|n| kind(n) == "variable_name" && n.start_byte() >= from && text(*n, src) == var)
 }
 
 fn unchecked_failure(call: Node, before: &[Node], after: &[Node], src: &[u8], out: &mut Vec<Finding>) {
@@ -264,7 +264,7 @@ fn unchecked_failure(call: Node, before: &[Node], after: &[Node], src: &[u8], ou
         }
         let tests = knowledge().checks.get(&name);
         let checked = tests.is_some_and(|tests| {
-            before.iter().any(|n| matches!(n.kind(), "function_call_expression") && called(*n, src).is_some_and(|c| tests.contains(&c)) && args(*n).first().is_some_and(|x| text(*x, src) == arg))
+            before.iter().any(|n| matches!(kind(n), "function_call_expression") && called(*n, src).is_some_and(|c| tests.contains(&c)) && args(*n).first().is_some_and(|x| text(*x, src) == arg))
         });
         if checked {
             return;
@@ -279,10 +279,10 @@ fn unchecked_failure(call: Node, before: &[Node], after: &[Node], src: &[u8], ou
     }
     // Rangé dans une variable, puis employé sans test : `$d = date_create($s); $d->format(…)`.
     let Some((assign, child)) = user(call) else { return };
-    if assign.kind() != "assignment_expression" || assign.child_by_field_name("right").is_none_or(|r| r.id() != child.id()) || assign.parent().is_none_or(|p| p.kind() != "expression_statement") {
+    if kind(assign) != "assignment_expression" || field(assign, "right").is_none_or(|r| r.id() != child.id()) || assign.parent().is_none_or(|p| kind(p) != "expression_statement") {
         return;
     }
-    let Some(var) = assign.child_by_field_name("left").filter(|l| l.kind() == "variable_name") else { return };
+    let Some(var) = field(assign, "left").filter(|l| kind(l) == "variable_name") else { return };
     let var = text(var, src);
     let Some(next) = first_mention(after, var, assign.end_byte(), src) else { return };
     if let Some(u) = use_of(next, src).filter(|u| wanted(u)) {
@@ -302,8 +302,8 @@ fn in_place_result(call: Node, src: &[u8], out: &mut Vec<Finding>) {
         return;
     }
     let Some((p, child)) = user(call) else { return };
-    let used = match p.kind() {
-        "assignment_expression" => p.child_by_field_name("right").is_some_and(|r| r.id() == child.id()),
+    let used = match kind(p) {
+        "assignment_expression" => field(p, "right").is_some_and(|r| r.id() == child.id()),
         "return_statement" => !returns_bool(p, src),
         "foreach_statement" => p.named_child(0).is_some_and(|o| o.id() == child.id()),
         "subscript_expression" => true,
@@ -321,7 +321,7 @@ fn returns_bool(ret: Node, src: &[u8]) -> bool {
     while let Some(p) = up {
         if is_function(p) {
             // L'en-tête, sans le corps : `function x(…): bool`.
-            let body = p.child_by_field_name("body").map_or(p.end_byte(), |b| b.start_byte());
+            let body = field(p, "body").map_or(p.end_byte(), |b| b.start_byte());
             let head: String = std::str::from_utf8(&src[p.start_byte()..body]).unwrap_or("").split_whitespace().collect();
             return head.ends_with(":bool") || head.ends_with(":?bool");
         }
@@ -332,7 +332,7 @@ fn returns_bool(ret: Node, src: &[u8]) -> bool {
 
 /// `$a = array_push($a, $x)` : array_push renvoie le nombre d'éléments, `$a` devient un entier.
 fn count_returning(assign: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let (Some(left), Some(right)) = (assign.child_by_field_name("left"), assign.child_by_field_name("right")) else { return };
+    let (Some(left), Some(right)) = (field(assign, "left"), field(assign, "right")) else { return };
     let Some(name) = called(right, src) else { return };
     if !knowledge().count_returning.iter().any(|x| *x == name) {
         return;
@@ -351,11 +351,11 @@ fn unchecked_match(call: Node, after: &[Node], src: &[u8], out: &mut Vec<Finding
         "preg_match_all" => true,
         _ => return,
     };
-    if call.parent().is_none_or(|p| p.kind() != "expression_statement") {
+    if call.parent().is_none_or(|p| kind(p) != "expression_statement") {
         return;
     }
     let a = args(call);
-    let Some(m) = a.get(2).filter(|m| m.kind() == "variable_name") else { return };
+    let Some(m) = a.get(2).filter(|m| kind(m) == "variable_name") else { return };
     let var = text(*m, src);
     let Some(next) = first_mention(after, var, call.end_byte(), src) else { return };
     if use_of(next, src) != Some("array") {
@@ -365,7 +365,7 @@ fn unchecked_match(call: Node, after: &[Node], src: &[u8], out: &mut Vec<Finding
     // preg_match_all remplit toujours `$m[1]` (une liste, vide au besoin) : c'est `$m[1][0]` qui manque.
     let at = if all {
         match user(sub) {
-            Some((p, c)) if p.kind() == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == c.id()) && !guarded(p, src) => p,
+            Some((p, c)) if kind(p) == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == c.id()) && !guarded(p, src) => p,
             _ => return,
         }
     } else {
@@ -378,9 +378,9 @@ fn unchecked_match(call: Node, after: &[Node], src: &[u8], out: &mut Vec<Finding
 /// `$d->format('…')`, `DateTime::createFromFormat('…', …)`.
 fn date_format(call: Node, src: &[u8], out: &mut Vec<Finding>) {
     let a = args(call);
-    let fmt = match call.kind() {
+    let fmt = match kind(call) {
         "member_call_expression" => {
-            let m = call.child_by_field_name("name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
+            let m = field(call, "name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
             if m != "format" || a.len() != 1 {
                 return;
             }
@@ -395,7 +395,7 @@ fn date_format(call: Node, src: &[u8], out: &mut Vec<Finding>) {
     };
     let Some(fmt) = fmt.and_then(|f| literal(*f, src)) else { return };
     // `$intervalle->format('%a jours')` : DateInterval a ses propres `%`, sans rapport.
-    if call.kind() == "member_call_expression" && fmt.contains('%') {
+    if kind(call) == "member_call_expression" && fmt.contains('%') {
         return;
     }
     if let Some(why) = date_mistake(&fmt) {
@@ -470,26 +470,26 @@ const MUTATORS: &[&str] = &["modify", "add", "sub", "settime", "setdate", "setti
 /// `$fin = $debut->modify('+1 day')` sur un `DateTime` créé dans la fonction, puis `$debut` relu :
 /// les deux variables désignent le même objet, déjà décalé.
 fn datetime_alias(call: Node, nodes: &[Node], i: usize, src: &[u8], out: &mut Vec<Finding>) {
-    let method = call.child_by_field_name("name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
+    let method = field(call, "name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
     if !MUTATORS.contains(&method.as_str()) {
         return;
     }
-    let Some(obj) = call.child_by_field_name("object").filter(|o| o.kind() == "variable_name") else { return };
+    let Some(obj) = field(call, "object").filter(|o| kind(o) == "variable_name") else { return };
     let var = text(obj, src);
     let Some((assign, child)) = user(call) else { return };
-    if assign.kind() != "assignment_expression" || assign.child_by_field_name("right").is_none_or(|r| r.id() != child.id()) {
+    if kind(assign) != "assignment_expression" || field(assign, "right").is_none_or(|r| r.id() != child.id()) {
         return;
     }
-    let Some(left) = assign.child_by_field_name("left").filter(|l| l.kind() == "variable_name") else { return };
+    let Some(left) = field(assign, "left").filter(|l| kind(l) == "variable_name") else { return };
     let new = text(left, src);
     if new == var {
         return;
     }
     // `$debut` est un DateTime (modifiable), créé plus haut dans la portée.
     let mutable = nodes[..i].iter().any(|n| {
-        n.kind() == "assignment_expression"
-            && n.child_by_field_name("left").is_some_and(|l| text(l, src) == var)
-            && n.child_by_field_name("right").is_some_and(|r| {
+        kind(n) == "assignment_expression"
+            && field(n, "left").is_some_and(|l| text(l, src) == var)
+            && field(n, "right").is_some_and(|r| {
                 let t = text(r, src).trim_start().to_ascii_lowercase();
                 (t.starts_with("new datetime(") || t.starts_with("new \\datetime(") || t.starts_with("date_create(") || t.starts_with("datetime::createfromformat(") || t.starts_with("\\datetime::createfromformat(")) && !t.contains("immutable")
             })
@@ -499,21 +499,21 @@ fn datetime_alias(call: Node, nodes: &[Node], i: usize, src: &[u8], out: &mut Ve
     }
     // Relu après : sinon, l'alias ne gêne personne.
     let end = assign.end_byte();
-    if nodes[i..].iter().any(|n| n.kind() == "variable_name" && n.start_byte() >= end && text(*n, src) == var) {
+    if nodes[i..].iter().any(|n| kind(n) == "variable_name" && n.start_byte() >= end && text(*n, src) == var) {
         out.push(Finding { range: assign.byte_range(), level: Level::Warning, code: "datetime-alias", args: vec![var.to_string(), new.to_string(), method], notes: Vec::new() });
     }
 }
 
 /// `$mail->send();` de PHPMailer créé sans exceptions (`new PHPMailer()`), résultat ignoré.
 fn mailer_unchecked(call: Node, before: &[Node], src: &[u8], out: &mut Vec<Finding>) {
-    let method = call.child_by_field_name("name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
-    if method != "send" || call.parent().is_none_or(|p| p.kind() != "expression_statement") {
+    let method = field(call, "name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
+    if method != "send" || call.parent().is_none_or(|p| kind(p) != "expression_statement") {
         return;
     }
-    let Some(obj) = call.child_by_field_name("object").filter(|o| o.kind() == "variable_name") else { return };
+    let Some(obj) = field(call, "object").filter(|o| kind(o) == "variable_name") else { return };
     let var = text(obj, src);
-    let created = before.iter().rev().find(|n| n.kind() == "assignment_expression" && n.child_by_field_name("left").is_some_and(|l| text(l, src) == var));
-    let Some(right) = created.and_then(|a| a.child_by_field_name("right")) else { return };
+    let created = before.iter().rev().find(|n| kind(n) == "assignment_expression" && field(n, "left").is_some_and(|l| text(l, src) == var));
+    let Some(right) = created.and_then(|a| field(a, "right")) else { return };
     let t: String = text(right, src).split_whitespace().collect::<String>().to_ascii_lowercase();
     // `new PHPMailer()` ou `new PHPMailer(false)` : send() renvoie false sans rien lever.
     let silent = t.ends_with("phpmailer()") || t.ends_with("phpmailer(false)");

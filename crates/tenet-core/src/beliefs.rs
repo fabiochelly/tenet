@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::Node;
 
-use crate::flat::Flat;
+use crate::flat::{Flat, field, kind};
 use crate::phpcheck::{Finding, Level, Note, Place};
 
 /// Une norme n'existe qu'à partir de ce nombre de cas conformes…
@@ -201,7 +201,7 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 }
 
 fn is_function(n: Node) -> bool {
-    matches!(n.kind(), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+    matches!(kind(n), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
 }
 
 /// Les nœuds de la fonction `f` (rang dans le relevé) dans l'ordre du texte, sans entrer dans
@@ -209,18 +209,14 @@ fn is_function(n: Node) -> bool {
 fn body_nodes<'t>(flat: &Flat<'t>, f: usize) -> Vec<Node<'t>> {
     let Some(body) = flat.node(f).child_by_field_name("body") else { return Vec::new() };
     let Some(b) = flat.children(f).find(|&k| flat.node(k).id() == body.id()) else { return Vec::new() };
-    flat.preorder(b, |n| is_function(n) || matches!(n.kind(), "class_declaration" | "anonymous_class")).map(|(_, n)| n).collect()
+    flat.preorder(b, |n| is_function(n) || matches!(kind(n), "class_declaration" | "anonymous_class")).map(|(_, n)| n).collect()
 }
 
-/// La classe qui contient ce nœud.
-fn class_of(mut n: Node, src: &[u8]) -> Option<String> {
-    while let Some(p) = n.parent() {
-        if matches!(p.kind(), "class_declaration" | "trait_declaration" | "enum_declaration") {
-            return p.child_by_field_name("name").map(|x| text(x, src).to_string());
-        }
-        n = p;
-    }
-    None
+/// La classe qui contient ce nœud (ancêtres lus dans le relevé : `Node::parent` redescend
+/// depuis la racine à chaque pas).
+fn class_of(flat: &Flat, n: Node, src: &[u8]) -> Option<String> {
+    let p = flat.ancestors(n).find(|p| matches!(kind(p), "class_declaration" | "trait_declaration" | "enum_declaration"))?;
+    field(p, "name").map(|x| text(x, src).to_string())
 }
 
 /// Dernier segment d'un nom qualifié, en minuscules.
@@ -230,17 +226,17 @@ fn short(s: &str) -> String {
 
 /// Le nom d'un appel (minuscules) : `f`, `classe::m`, `classe->m` (sur `$this`) ; None si le
 /// receveur est inconnu (un autre objet, `parent::`).
-fn callee(n: Node, src: &[u8]) -> Option<String> {
-    match n.kind() {
+fn callee(flat: &Flat, n: Node, src: &[u8]) -> Option<String> {
+    match kind(n) {
         "function_call_expression" => {
-            let f = n.child_by_field_name("function")?;
-            matches!(f.kind(), "name" | "qualified_name").then(|| short(text(f, src)))
+            let f = field(n, "function")?;
+            matches!(kind(f), "name" | "qualified_name").then(|| short(text(f, src)))
         }
         "scoped_call_expression" => {
-            let scope = text(n.child_by_field_name("scope")?, src);
-            let name = text(n.child_by_field_name("name")?, src).to_lowercase();
+            let scope = text(field(n, "scope")?, src);
+            let name = text(field(n, "name")?, src).to_lowercase();
             let class = match scope.to_lowercase().as_str() {
-                "self" | "static" => class_of(n, src)?.to_lowercase(),
+                "self" | "static" => class_of(flat, n, src)?.to_lowercase(),
                 "parent" => return None,
                 s if s.starts_with('$') => return None,
                 _ => short(scope),
@@ -248,26 +244,26 @@ fn callee(n: Node, src: &[u8]) -> Option<String> {
             Some(format!("{class}::{name}"))
         }
         "member_call_expression" => {
-            let obj = n.child_by_field_name("object")?;
+            let obj = field(n, "object")?;
             if text(obj, src) != "$this" {
                 return None;
             }
-            let name = text(n.child_by_field_name("name")?, src).to_lowercase();
-            Some(format!("{}->{name}", class_of(n, src)?.to_lowercase()))
+            let name = text(field(n, "name")?, src).to_lowercase();
+            Some(format!("{}->{name}", class_of(flat, n, src)?.to_lowercase()))
         }
         _ => None,
     }
 }
 
 fn is_call(n: Node) -> bool {
-    matches!(n.kind(), "function_call_expression" | "scoped_call_expression" | "member_call_expression" | "nullsafe_member_call_expression")
+    matches!(kind(n), "function_call_expression" | "scoped_call_expression" | "member_call_expression" | "nullsafe_member_call_expression")
 }
 
 /// Le nom seul d'un appel (sans receveur), en minuscules.
 fn call_name(n: Node, src: &[u8]) -> Option<String> {
-    let f = match n.kind() {
-        "function_call_expression" => n.child_by_field_name("function")?,
-        _ => n.child_by_field_name("name")?,
+    let f = match kind(n) {
+        "function_call_expression" => field(n, "function")?,
+        _ => field(n, "name")?,
     };
     Some(short(text(f, src)))
 }
@@ -275,12 +271,12 @@ fn call_name(n: Node, src: &[u8]) -> Option<String> {
 // ---------------------------------------------------------------- résultats vérifiés
 
 /// Une condition, une comparaison, `??`, `isset`/`empty`, `is_*` : la valeur est vérifiée.
-fn checks(mention: Node, src: &[u8]) -> bool {
+fn checks(flat: &Flat, mention: Node, src: &[u8]) -> bool {
     let mut n = mention;
-    while let Some(p) = n.parent() {
-        match p.kind() {
+    while let Some(p) = flat.parent(n) {
+        match kind(p) {
             "parenthesized_expression" => {
-                if p.parent().is_some_and(|g| matches!(g.kind(), "if_statement" | "while_statement" | "else_if_clause" | "switch_statement")) {
+                if flat.parent(p).is_some_and(|g| matches!(kind(g), "if_statement" | "while_statement" | "else_if_clause" | "switch_statement")) {
                     return true;
                 }
             }
@@ -292,9 +288,9 @@ fn checks(mention: Node, src: &[u8]) -> bool {
                 }
                 return false;
             }
-            "conditional_expression" => return p.child_by_field_name("condition").is_some_and(|c| c.id() == n.id()) || text(p, src).contains("?:"),
+            "conditional_expression" => return field(p, "condition").is_some_and(|c| c.id() == n.id()) || text(p, src).contains("?:"),
             "function_call_expression" => {
-                let name = p.child_by_field_name("function").map(|f| text(f, src).to_lowercase()).unwrap_or_default();
+                let name = field(p, "function").map(|f| text(f, src).to_lowercase()).unwrap_or_default();
                 return name == "isset" || name == "empty" || name.starts_with("is_") || name == "count" || name == "assert";
             }
             "arguments" | "argument" => {}
@@ -306,18 +302,18 @@ fn checks(mention: Node, src: &[u8]) -> bool {
 }
 
 fn op_of<'a>(n: Node, src: &'a [u8]) -> &'a str {
-    match (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+    match (field(n, "left"), field(n, "right")) {
         (Some(l), Some(r)) => std::str::from_utf8(&src[l.end_byte()..r.start_byte()]).unwrap_or("").trim(),
         _ => "",
     }
 }
 
 /// Une lecture sous `isset`, `empty`, à gauche de `??`, ou `@` : sans danger.
-fn guarded_read(mut n: Node, src: &[u8]) -> bool {
-    while let Some(p) = n.parent() {
-        match p.kind() {
-            "function_call_expression" if p.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
-            "binary_expression" if p.child_by_field_name("left").is_some_and(|l| l.id() == n.id()) && op_of(p, src) == "??" => return true,
+fn guarded_read<'t>(flat: &Flat<'t>, mut n: Node<'t>, src: &[u8]) -> bool {
+    while let Some(p) = flat.parent(n) {
+        match kind(p) {
+            "function_call_expression" if field(p, "function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
+            "binary_expression" if field(p, "left").is_some_and(|l| l.id() == n.id()) && op_of(p, src) == "??" => return true,
             "error_suppression_expression" => return true,
             "expression_statement" | "compound_statement" | "return_statement" | "echo_statement" => return false,
             _ => {}
@@ -329,27 +325,27 @@ fn guarded_read(mut n: Node, src: &[u8]) -> bool {
 
 /// Une lecture de la valeur comme tableau ou objet (`$x['a']`, `$x->a`, `$x->m()`) : None si la
 /// mention n'en est pas une, Some(vrai) si elle est protégée.
-fn deref<'t>(mention: Node<'t>, src: &[u8]) -> Option<(Node<'t>, bool)> {
-    let p = mention.parent()?;
-    let first = p.named_child(0).is_some_and(|o| o.id() == mention.id()) || p.child_by_field_name("object").is_some_and(|o| o.id() == mention.id());
+fn deref<'t>(flat: &Flat<'t>, mention: Node<'t>, src: &[u8]) -> Option<(Node<'t>, bool)> {
+    let p = flat.parent(mention)?;
+    let first = p.named_child(0).is_some_and(|o| o.id() == mention.id()) || field(p, "object").is_some_and(|o| o.id() == mention.id());
     if !first {
         return None;
     }
-    match p.kind() {
+    match kind(p) {
         "subscript_expression" => {
             // Une clé calculée (`$t[$k]`) : une table de correspondance, dont on lit une entrée
             // peut-être absente ; ce n'est pas le résultat entier qui est en cause.
             let index = p.named_child(1);
-            if index.is_some_and(|i| !matches!(i.kind(), "string" | "integer" | "encapsed_string")) {
+            if index.is_some_and(|i| !matches!(kind(i), "string" | "integer" | "encapsed_string")) {
                 return None;
             }
             // Une écriture ($x['a'] = …) n'est pas une lecture.
-            if p.parent().is_some_and(|g| matches!(g.kind(), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && g.child_by_field_name("left").is_some_and(|l| l.id() == p.id())) {
+            if flat.parent(p).is_some_and(|g| matches!(kind(g), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(g, "left").is_some_and(|l| l.id() == p.id())) {
                 return None;
             }
-            Some((p, guarded_read(p, src)))
+            Some((p, guarded_read(flat, p, src)))
         }
-        "member_access_expression" | "member_call_expression" => Some((p, guarded_read(p, src))),
+        "member_access_expression" | "member_call_expression" => Some((p, guarded_read(flat, p, src))),
         "nullsafe_member_access_expression" | "nullsafe_member_call_expression" => Some((p, true)),
         _ => None,
     }
@@ -358,47 +354,46 @@ fn deref<'t>(mention: Node<'t>, src: &[u8]) -> Option<(Node<'t>, bool)> {
 /// Les appels dont on apprend le résultat : fonctions et méthodes du projet et des
 /// bibliothèques, pas les fonctions natives (leurs usages mêlent trop de cas : `array_map`
 /// n'échoue jamais, un tableau vide est testé sans être une erreur).
-fn learned_callee(n: Node, src: &[u8]) -> Option<String> {
-    let k = callee(n, src)?;
+fn learned_callee(flat: &Flat, n: Node, src: &[u8]) -> Option<String> {
+    let k = callee(flat, n, src)?;
     (k.contains(':') || k.contains('>') || !crate::phpcheck::is_native_function(&k)).then_some(k)
 }
 
-fn returns(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
-    let _ = f;
+fn returns(flat: &Flat, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
     for (i, a) in nodes.iter().enumerate() {
         // Lecture directe du résultat : `f()['a']`, `f()->m()`.
         if is_call(*a) {
-            if let Some(k) = learned_callee(*a, src)
-                && let Some((d, safe)) = deref(*a, src)
+            if let Some(k) = learned_callee(flat, *a, src)
+                && let Some((d, safe)) = deref(flat, *a, src)
             {
                 out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
             }
             continue;
         }
-        if a.kind() != "assignment_expression" {
+        if kind(a) != "assignment_expression" {
             continue;
         }
-        let (Some(left), Some(right)) = (a.child_by_field_name("left"), a.child_by_field_name("right")) else { continue };
-        if left.kind() != "variable_name" || !is_call(right) {
+        let (Some(left), Some(right)) = (field(a, "left"), field(a, "right")) else { continue };
+        if kind(left) != "variable_name" || !is_call(right) {
             continue;
         }
-        let Some(k) = learned_callee(right, src) else { continue };
+        let Some(k) = learned_callee(flat, right, src) else { continue };
         // L'affectation dans une condition (`if ($x = f())`, `if (!$x = f())`) : vérifiée.
-        if a.parent().is_some_and(|p| p.kind() != "expression_statement") {
-            if checks(*a, src) {
+        if flat.parent(a).is_some_and(|p| kind(p) != "expression_statement") {
+            if checks(flat, *a, src) {
                 out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
             }
             continue;
         }
         let var = text(left, src);
-        let Some(next) = nodes[i + 1..].iter().find(|n| n.kind() == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
+        let Some(next) = nodes[i + 1..].iter().find(|n| kind(n) == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
         // Réaffectée avant toute lecture : rien à dire.
-        if next.parent().is_some_and(|p| p.kind() == "assignment_expression" && p.child_by_field_name("left").is_some_and(|l| l.id() == next.id())) {
+        if flat.parent(next).is_some_and(|p| kind(p) == "assignment_expression" && field(p, "left").is_some_and(|l| l.id() == next.id())) {
             continue;
         }
-        if let Some((d, safe)) = deref(*next, src) {
+        if let Some((d, safe)) = deref(flat, *next, src) {
             out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
-        } else if checks(*next, src) {
+        } else if checks(flat, *next, src) {
             out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
         }
     }
@@ -439,9 +434,9 @@ fn closers(name: &str) -> Option<Vec<String>> {
     None
 }
 
-fn pairs(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
-    let own = f.child_by_field_name("name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
-    let names: Vec<(Node, String)> = nodes.iter().filter(|n| is_call(**n)).filter_map(|n| Some((*n, callee(*n, src).or_else(|| call_name(*n, src))?))).collect();
+fn pairs(flat: &Flat, f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
+    let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
+    let names: Vec<(Node, String)> = nodes.iter().filter(|n| is_call(**n)).filter_map(|n| Some((*n, callee(flat, *n, src).or_else(|| call_name(*n, src))?))).collect();
     let mut seen = HashSet::new();
     for (n, name) in &names {
         let Some(ends) = closers(name) else { continue };
@@ -454,8 +449,8 @@ fn pairs(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
             continue;
         }
         // Le résultat (une ressource) part ailleurs : rendu, rangé dans une propriété.
-        if let Some(p) = n.parent()
-            && (p.kind() == "return_statement" || (p.kind() == "assignment_expression" && p.child_by_field_name("left").is_some_and(|l| l.kind() != "variable_name")))
+        if let Some(p) = flat.parent(n)
+            && (kind(p) == "return_statement" || (kind(p) == "assignment_expression" && field(p, "left").is_some_and(|l| kind(l) != "variable_name")))
         {
             continue;
         }
@@ -475,7 +470,7 @@ fn looks_sql(s: &str) -> bool {
 /// Une valeur sûre dans du SQL : cast numérique, fonction d'échappement ou de conversion,
 /// littéral.
 fn escaped_expr(n: Node, src: &[u8]) -> Option<bool> {
-    match n.kind() {
+    match kind(n) {
         "cast_expression" => {
             let t = text(n, src).to_lowercase();
             Some(["(int", "(integer", "(float", "(double", "(bool"].iter().any(|c| t.starts_with(c)))
@@ -493,28 +488,28 @@ fn escaped_expr(n: Node, src: &[u8]) -> Option<bool> {
 /// Une donnée venue de la requête : superglobale, ou paramètre d'un point d'entrée, lue telle
 /// quelle (`$args['id']`, `$_GET['q']`). Rend aussi « c'est une superglobale ».
 fn request_data(n: Node, src: &[u8], params: &[String]) -> Option<bool> {
-    let base = match n.kind() {
+    let base = match kind(n) {
         "subscript_expression" => n.named_child(0)?,
         "variable_name" => n,
         _ => return None,
     };
-    if base.kind() != "variable_name" {
+    if kind(base) != "variable_name" {
         return None;
     }
     let v = text(base, src);
     if matches!(v, "$_GET" | "$_POST" | "$_REQUEST" | "$_COOKIE") {
         return Some(true);
     }
-    (n.kind() == "subscript_expression" && params.iter().any(|p| p == v)).then_some(false)
+    (kind(n) == "subscript_expression" && params.iter().any(|p| p == v)).then_some(false)
 }
 
 /// Les valeurs placées dans un texte SQL : variables interpolées, ou morceaux concaténés.
 fn sql_values<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
-    match n.kind() {
+    match kind(n) {
         "encapsed_string" => {
             let mut c = n.walk();
             for ch in n.named_children(&mut c) {
-                match ch.kind() {
+                match kind(ch) {
                     "string_content" | "string_value" | "escape_sequence" | "text" => {}
                     "dynamic_variable_name" => {}
                     _ => out.push(ch),
@@ -522,9 +517,9 @@ fn sql_values<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
             }
         }
         "binary_expression" => {
-            if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+            if let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) {
                 for x in [l, r] {
-                    if matches!(x.kind(), "binary_expression" | "encapsed_string" | "string") {
+                    if matches!(kind(x), "binary_expression" | "encapsed_string" | "string") {
                         sql_values(x, out);
                     } else {
                         out.push(x);
@@ -540,34 +535,34 @@ fn sql_values<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
 /// (`preg_match('/^\d+$/', $ids)`, `csrf::verify("x::$field", …)`, `is_valid_date($d)`) ou à un
 /// appel seul qui arrête la requête s'il échoue (`csrf::check($args, "…$field")`), ou clé d'une
 /// liste blanche (`$this->fields[$field]`).
-fn validated(name: &str, before: usize, nodes: &[Node], src: &[u8]) -> bool {
+fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], src: &[u8]) -> bool {
     // `$args[k]` (dans une chaîne) et `$args['k']` sont la même valeur, et une variable qui en a
     // reçu la copie (`$k = $args['k']`) aussi.
     let norm = |t: &str| t.chars().filter(|c| !matches!(c, '\'' | '"' | '{' | '}' | ' ')).collect::<String>();
     let target = norm(name);
     let mut names = vec![target.clone()];
-    for a in nodes.iter().filter(|a| a.end_byte() <= before && a.kind() == "assignment_expression") {
-        if let (Some(l), Some(r)) = (a.child_by_field_name("left"), a.child_by_field_name("right"))
-            && l.kind() == "variable_name"
+    for a in nodes.iter().filter(|a| a.end_byte() <= before && kind(a) == "assignment_expression") {
+        if let (Some(l), Some(r)) = (field(a, "left"), field(a, "right"))
+            && kind(l) == "variable_name"
             && norm(text(r, src)) == target
         {
             names.push(text(l, src).to_string());
         }
     }
-    nodes.iter().filter(|m| m.end_byte() <= before && matches!(m.kind(), "variable_name" | "subscript_expression") && names.contains(&norm(text(**m, src)))).any(|m| {
-        if m.parent().is_some_and(|p| p.kind() == "subscript_expression" && p.named_child(1).is_some_and(|i| i.id() == m.id())) {
+    nodes.iter().filter(|m| m.end_byte() <= before && matches!(kind(m), "variable_name" | "subscript_expression") && names.contains(&norm(text(**m, src)))).any(|m| {
+        if flat.parent(m).is_some_and(|p| kind(p) == "subscript_expression" && p.named_child(1).is_some_and(|i| i.id() == m.id())) {
             return true;
         }
         let mut n = *m;
-        while let Some(p) = n.parent() {
+        while let Some(p) = flat.parent(n) {
             if is_call(p) {
                 let name = call_name(p, src).unwrap_or_default();
                 if matches!(name.as_str(), "isset" | "empty" | "trim" | "strlen" | "count") {
                     return false;
                 }
-                return in_condition(p, src) || p.parent().is_some_and(|s| s.kind() == "expression_statement");
+                return in_condition(flat, p, src) || flat.parent(p).is_some_and(|s| kind(s) == "expression_statement");
             }
-            if matches!(p.kind(), "expression_statement" | "compound_statement" | "assignment_expression" | "return_statement") {
+            if matches!(kind(p), "expression_statement" | "compound_statement" | "assignment_expression" | "return_statement") {
                 return false;
             }
             n = p;
@@ -576,14 +571,13 @@ fn validated(name: &str, before: usize, nodes: &[Node], src: &[u8]) -> bool {
     })
 }
 
-fn sql(f: Node, nodes: &[Node], src: &[u8], params: &[String], out: &mut Vec<Obs>) {
-    let _ = f;
+fn sql(flat: &Flat, nodes: &[Node], src: &[u8], params: &[String], out: &mut Vec<Obs>) {
     for n in nodes {
-        if !matches!(n.kind(), "encapsed_string" | "binary_expression") {
+        if !matches!(kind(n), "encapsed_string" | "binary_expression") {
             continue;
         }
         // Le texte entier seulement (pas chaque morceau d'une concaténation).
-        if n.parent().is_some_and(|p| p.kind() == "binary_expression") {
+        if flat.parent(n).is_some_and(|p| kind(p) == "binary_expression") {
             continue;
         }
         let whole = text(*n, src);
@@ -594,22 +588,22 @@ fn sql(f: Node, nodes: &[Node], src: &[u8], params: &[String], out: &mut Vec<Obs
         sql_values(*n, &mut vals);
         let mut seen = HashSet::new();
         for v in vals {
-            let v = if v.kind() == "parenthesized_expression" { v.named_child(0).unwrap_or(v) } else { v };
+            let v = if kind(v) == "parenthesized_expression" { v.named_child(0).unwrap_or(v) } else { v };
             // Une variable : sa dernière affectation dans la fonction, avant le SQL.
-            let resolved = if v.kind() == "variable_name" {
+            let resolved = if kind(v) == "variable_name" {
                 let name = text(v, src);
-                nodes.iter().rev().filter(|a| a.end_byte() <= n.start_byte() && a.kind() == "assignment_expression").find(|a| a.child_by_field_name("left").is_some_and(|l| text(l, src) == name)).and_then(|a| a.child_by_field_name("right"))
+                nodes.iter().rev().filter(|a| a.end_byte() <= n.start_byte() && kind(a) == "assignment_expression").find(|a| field(a, "left").is_some_and(|l| text(l, src) == name)).and_then(|a| field(a, "right"))
             } else {
                 None
             };
             let target = resolved.unwrap_or(v);
             if let Some(sg) = request_data(target, src, params) {
                 // Une fois par valeur et par requête ; une valeur vérifiée avant n'est pas brute.
-                if !seen.insert(text(v, src)) || validated(text(v, src), n.start_byte(), nodes, src) || (target.id() != v.id() && validated(text(target, src), n.start_byte(), nodes, src)) {
+                if !seen.insert(text(v, src)) || validated(flat, text(v, src), n.start_byte(), nodes, src) || (target.id() != v.id() && validated(flat, text(target, src), n.start_byte(), nodes, src)) {
                     continue;
                 }
                 out.push(Obs::Sql { escaped: false, superglobal: sg, at: v.byte_range(), what: text(v, src).to_string() });
-            } else if escaped_expr(target, src) == Some(true) && (resolved.is_some() || v.kind() != "variable_name") {
+            } else if escaped_expr(target, src) == Some(true) && (resolved.is_some() || kind(v) != "variable_name") {
                 // Une valeur sûre ne compte que si elle vient visiblement de la requête :
                 // `(int)$args['id']`, ou une variable affectée ainsi.
                 let mut c = target.walk();
@@ -647,7 +641,7 @@ fn guard_name(name: &str) -> bool {
 fn attributes(m: Node, src: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut c = m.walk();
-    for ch in m.named_children(&mut c).filter(|c| c.kind() == "attribute_list") {
+    for ch in m.named_children(&mut c).filter(|c| kind(c) == "attribute_list") {
         let t = text(ch, src);
         for group in t.split("#[").skip(1) {
             let mut depth = 0;
@@ -675,11 +669,11 @@ fn attributes(m: Node, src: &[u8]) -> Vec<String> {
 }
 
 /// Un nœud dans une condition (`if`, `?:`, `&&`, `||`).
-fn in_condition(mut n: Node, src: &[u8]) -> bool {
-    while let Some(p) = n.parent() {
-        match p.kind() {
-            "if_statement" | "else_if_clause" | "while_statement" => return p.child_by_field_name("condition").is_some_and(|c| c.id() == n.id()),
-            "conditional_expression" => return p.child_by_field_name("condition").is_some_and(|c| c.id() == n.id()),
+fn in_condition<'t>(flat: &Flat<'t>, mut n: Node<'t>, src: &[u8]) -> bool {
+    while let Some(p) = flat.parent(n) {
+        match kind(p) {
+            "if_statement" | "else_if_clause" | "while_statement" => return field(p, "condition").is_some_and(|c| c.id() == n.id()),
+            "conditional_expression" => return field(p, "condition").is_some_and(|c| c.id() == n.id()),
             "binary_expression" if matches!(op_of(p, src), "&&" | "||" | "and" | "or") => return true,
             "expression_statement" | "compound_statement" | "return_statement" | "assignment_expression" => return false,
             _ => {}
@@ -694,38 +688,38 @@ fn in_condition(mut n: Node, src: &[u8]) -> bool {
 /// contrôle, même dans une classe qui contrôle tout.
 fn sensitive(nodes: &[Node], src: &[u8]) -> bool {
     const VERBS: [&str; 14] = ["save", "delete", "update", "insert", "remove", "write", "drop", "exec", "toggle", "enable", "disable", "export", "import", "unlink"];
-    nodes.iter().any(|n| match n.kind() {
+    nodes.iter().any(|n| match kind(n) {
         "string" | "encapsed_string" => looks_sql(text(*n, src).trim_start_matches(['"', '\''])),
         _ if is_call(*n) => call_name(*n, src).is_some_and(|c| VERBS.iter().any(|v| c.contains(v))),
         _ => false,
     })
 }
 
-fn entry(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -> Vec<String> {
+fn entry(flat: &Flat, f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -> Vec<String> {
     // Un contrôle : un appel au nom de contrôle (`authorized()`, `have_rights()`, `csrf::verify()`,
     // `hash_equals()`), la session, ou une condition sur un jeton (`$token`, `$signature`).
     let direct = nodes.iter().any(|n| {
         (is_call(*n) && call_name(*n, src).is_some_and(|c| guard_name(&c)))
-            || (n.kind() == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(*n, src))))
+            || (kind(n) == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(flat, *n, src))))
     });
-    let own = f.child_by_field_name("name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
+    let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
     if direct && !own.is_empty() {
         out.push(Obs::Guard(own.clone()));
     }
-    if f.kind() != "method_declaration" {
+    if kind(f) != "method_declaration" {
         return Vec::new();
     }
     let attrs = attributes(f, src);
     let public = {
         let mut c = f.walk();
-        let vis = f.named_children(&mut c).find(|c| c.kind() == "visibility_modifier").map(|v| text(v, src).to_lowercase());
+        let vis = f.named_children(&mut c).find(|c| kind(c) == "visibility_modifier").map(|v| text(v, src).to_lowercase());
         vis.is_none_or(|v| v == "public")
     };
     let params: Vec<String> = f
         .child_by_field_name("parameters")
         .map(|p| {
             let mut c = p.walk();
-            p.named_children(&mut c).filter_map(|x| x.child_by_field_name("name").map(|n| text(n, src).to_string())).collect()
+            p.named_children(&mut c).filter_map(|x| field(x, "name").map(|n| text(n, src).to_string())).collect()
         })
         .unwrap_or_default();
     // Hors des points d'entrée ouverts à tous (`public_access`, `AllowAnonymous`…).
@@ -735,24 +729,24 @@ fn entry(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -> Vec<String>
         return params;
     }
     // Un corps d'une seule instruction (`tools::kill(…)`, une délégation) : rien à apprendre.
-    let statements = f.child_by_field_name("body").map_or(0, |b| {
+    let statements = field(f, "body").map_or(0, |b| {
         let mut c = b.walk();
-        b.named_children(&mut c).filter(|s| s.kind() != "comment").count()
+        b.named_children(&mut c).filter(|s| kind(s) != "comment").count()
     });
     if statements <= 1 {
         return params;
     }
     let calls: Vec<String> = nodes
         .iter()
-        .filter(|n| matches!(n.kind(), "member_call_expression" | "scoped_call_expression"))
+        .filter(|n| matches!(kind(n), "member_call_expression" | "scoped_call_expression"))
         .filter(|n| {
-            let recv = n.child_by_field_name("object").or_else(|| n.child_by_field_name("scope")).map(|r| text(r, src).to_lowercase()).unwrap_or_default();
+            let recv = field(n, "object").or_else(|| field(n, "scope")).map(|r| text(r, src).to_lowercase()).unwrap_or_default();
             matches!(recv.as_str(), "$this" | "self" | "static" | "parent")
         })
         .filter_map(|n| call_name(*n, src))
         .collect();
-    let class = class_of(f, src).unwrap_or_default();
-    let at = f.child_by_field_name("name").map_or(f.byte_range(), |n| n.byte_range());
+    let class = class_of(flat, f, src).unwrap_or_default();
+    let at = field(f, "name").map_or(f.byte_range(), |n| n.byte_range());
     let sensitive = sensitive(nodes, src);
     out.push(Obs::Entry { class, attr: attr.clone(), method: own, guarded: direct, calls, at, sensitive });
     params
@@ -762,12 +756,12 @@ fn entry(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -> Vec<String>
 fn observe(flat: &Flat, src: &[u8]) -> Vec<Obs> {
     let mut out = Vec::new();
     flat.walk(0, |i, n| {
-        if matches!(n.kind(), "function_definition" | "method_declaration") {
+        if matches!(kind(n), "function_definition" | "method_declaration") {
             let nodes = body_nodes(flat, i);
-            let params = entry(n, &nodes, src, &mut out);
-            returns(n, &nodes, src, &mut out);
-            pairs(n, &nodes, src, &mut out);
-            sql(n, &nodes, src, &params, &mut out);
+            let params = entry(flat, n, &nodes, src, &mut out);
+            returns(flat, &nodes, src, &mut out);
+            pairs(flat, n, &nodes, src, &mut out);
+            sql(flat, &nodes, src, &params, &mut out);
         }
         true
     });

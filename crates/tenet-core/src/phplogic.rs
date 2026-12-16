@@ -19,6 +19,8 @@
 
 use tree_sitter::Node;
 
+use crate::flat::{field, kind};
+
 use crate::phpcheck::{Finding, Level};
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -28,11 +30,11 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 /// Le nom d'une fonction appelée, en minuscules, s'il est simple (sans espace de noms autre
 /// que la racine) ; `None` pour une méthode, une variable ou une closure.
 fn called(call: Node, src: &[u8]) -> Option<String> {
-    if call.kind() != "function_call_expression" {
+    if kind(call) != "function_call_expression" {
         return None;
     }
-    let f = call.child_by_field_name("function")?;
-    if !matches!(f.kind(), "name" | "qualified_name") {
+    let f = field(call, "function")?;
+    if !matches!(kind(f), "name" | "qualified_name") {
         return None;
     }
     let name = text(f, src).trim_start_matches('\\');
@@ -40,14 +42,14 @@ fn called(call: Node, src: &[u8]) -> Option<String> {
 }
 
 fn args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
-    let Some(a) = call.child_by_field_name("arguments") else { return Vec::new() };
+    let Some(a) = field(call, "arguments") else { return Vec::new() };
     let mut c = a.walk();
-    a.named_children(&mut c).filter(|n| n.kind() != "comment").collect()
+    a.named_children(&mut c).filter(|n| kind(n) != "comment").collect()
 }
 
 /// L'opérateur d'une expression binaire.
 fn op<'a>(n: Node, src: &'a [u8]) -> &'a str {
-    n.child_by_field_name("operator").map(|o| text(o, src)).unwrap_or("")
+    field(n, "operator").map(|o| text(o, src)).unwrap_or("")
 }
 
 /// La première ligne d'un nœud (pour souligner une instruction sur plusieurs lignes).
@@ -66,18 +68,18 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
         if n.is_error() || n.is_missing() {
             return false;
         }
-        match n.kind() {
+        match kind(n) {
             "function_call_expression" => {
                 position_as_bool(n, src, out);
                 sprintf_args(n, src, out);
             }
             "binary_expression" => {
                 bool_strict_compare(n, src, out);
-                division_by_zero(n, n.child_by_field_name("right"), op(n, src), src, out);
+                division_by_zero(n, field(n, "right"), op(n, src), src, out);
             }
             "augmented_assignment_expression" => {
-                let o = n.child_by_field_name("operator").map(|o| text(o, src)).unwrap_or("");
-                division_by_zero(n, n.child_by_field_name("right"), o.trim_end_matches('='), src, out);
+                let o = field(n, "operator").map(|o| text(o, src)).unwrap_or("");
+                division_by_zero(n, field(n, "right"), o.trim_end_matches('='), src, out);
             }
             "for_statement" => loop_off_by_one(n, src, out),
             "switch_block" => fallthrough(n, src, out),
@@ -102,21 +104,21 @@ fn position_as_bool(call: Node, src: &[u8], out: &mut Vec<Finding>) {
     // Ce qui reçoit la valeur, parenthèses sautées.
     let mut child = call;
     let mut up = call.parent();
-    while let Some(p) = up.filter(|p| p.kind() == "parenthesized_expression") {
+    while let Some(p) = up.filter(|p| kind(p) == "parenthesized_expression") {
         child = p;
         up = p.parent();
     }
     let Some(p) = up else { return };
     // `$k = array_search(…);` puis `if (!$k)` ou `if ($k)` juste après.
-    if p.kind() == "assignment_expression" && p.child_by_field_name("right").is_some_and(|r| r.id() == child.id()) {
+    if kind(p) == "assignment_expression" && field(p, "right").is_some_and(|r| r.id() == child.id()) {
         stored_position(p, &name, src, out);
         return;
     }
-    let as_bool = match p.kind() {
-        "if_statement" | "while_statement" | "else_if_clause" | "do_statement" => p.child_by_field_name("condition").is_some_and(|c| c.id() == child.id()),
+    let as_bool = match kind(p) {
+        "if_statement" | "while_statement" | "else_if_clause" | "do_statement" => field(p, "condition").is_some_and(|c| c.id() == child.id()),
         "unary_op_expression" => p.child(0).is_some_and(|o| text(o, src) == "!"),
         "binary_expression" => matches!(op(p, src).to_ascii_lowercase().as_str(), "&&" | "||" | "and" | "or" | "xor"),
-        "conditional_expression" => p.child_by_field_name("condition").is_some_and(|c| c.id() == child.id()),
+        "conditional_expression" => field(p, "condition").is_some_and(|c| c.id() == child.id()),
         _ => false,
     };
     if as_bool {
@@ -128,21 +130,21 @@ fn position_as_bool(call: Node, src: &[u8], out: &mut Vec<Finding>) {
 /// des trois instructions suivantes (`if ($k)`, `if (!$k)`, `$k ? … : …`), sans être réaffectée
 /// entre-temps.
 fn stored_position(assign: Node, name: &str, src: &[u8], out: &mut Vec<Finding>) {
-    let Some(var) = assign.child_by_field_name("left").filter(|l| l.kind() == "variable_name") else { return };
+    let Some(var) = field(assign, "left").filter(|l| kind(l) == "variable_name") else { return };
     let var = text(var, src);
-    let Some(stmt) = assign.parent().filter(|s| s.kind() == "expression_statement") else { return };
+    let Some(stmt) = assign.parent().filter(|s| kind(s) == "expression_statement") else { return };
     let strip = |n: Node| -> String { text(n, src).split_whitespace().collect::<String>().trim_start_matches('(').trim_end_matches(')').to_string() };
     let mut next = stmt.next_named_sibling();
     for _ in 0..3 {
         let Some(s) = next else { return };
-        if s.kind() == "comment" {
+        if kind(s) == "comment" {
             next = s.next_named_sibling();
             continue;
         }
-        let cond = match s.kind() {
-            "if_statement" | "while_statement" => s.child_by_field_name("condition"),
-            "expression_statement" => s.named_child(0).filter(|e| e.kind() == "conditional_expression").and_then(|e| e.child_by_field_name("condition")),
-            "return_statement" => s.named_child(0).filter(|e| e.kind() == "conditional_expression").and_then(|e| e.child_by_field_name("condition")),
+        let cond = match kind(s) {
+            "if_statement" | "while_statement" => field(s, "condition"),
+            "expression_statement" => s.named_child(0).filter(|e| kind(e) == "conditional_expression").and_then(|e| field(e, "condition")),
+            "return_statement" => s.named_child(0).filter(|e| kind(e) == "conditional_expression").and_then(|e| field(e, "condition")),
             _ => None,
         };
         if let Some(c) = cond {
@@ -165,12 +167,12 @@ fn stored_position(assign: Node, name: &str, src: &[u8], out: &mut Vec<Finding>)
 /// `for ($i = 0; $i <= count($a); …)` (ou `sizeof`, ou `$n` égal à `count($a)` juste avant)
 /// dont le corps lit `$a[$i]`.
 fn loop_off_by_one(f: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let (Some(init), Some(cond), Some(body)) = (f.child_by_field_name("initialize"), f.child_by_field_name("condition"), f.child_by_field_name("body")) else { return };
-    if cond.kind() != "binary_expression" || op(cond, src) != "<=" {
+    let (Some(init), Some(cond), Some(body)) = (field(f, "initialize"), field(f, "condition"), field(f, "body")) else { return };
+    if kind(cond) != "binary_expression" || op(cond, src) != "<=" {
         return;
     }
-    let (Some(l), Some(r)) = (cond.child_by_field_name("left"), cond.child_by_field_name("right")) else { return };
-    if l.kind() != "variable_name" {
+    let (Some(l), Some(r)) = (field(cond, "left"), field(cond, "right")) else { return };
+    if kind(l) != "variable_name" {
         return;
     }
     let i = text(l, src);
@@ -190,9 +192,9 @@ fn loop_off_by_one(f: Node, src: &[u8], out: &mut Vec<Finding>) {
             return None;
         }
         let v = a[0].named_child(0)?;
-        matches!(v.kind(), "variable_name" | "member_access_expression" | "subscript_expression").then(|| text(v, src).to_string())
+        matches!(kind(v), "variable_name" | "member_access_expression" | "subscript_expression").then(|| text(v, src).to_string())
     };
-    let array = match r.kind() {
+    let array = match kind(r) {
         "function_call_expression" => counted(r),
         "variable_name" => {
             let n = text(r, src);
@@ -201,10 +203,10 @@ fn loop_off_by_one(f: Node, src: &[u8], out: &mut Vec<Finding>) {
             // Les quelques instructions d'avant : `$n = count($a);`.
             for _ in 0..3 {
                 let Some(s) = prev else { break };
-                if let Some(a) = s.named_child(0).filter(|a| s.kind() == "expression_statement" && a.kind() == "assignment_expression")
-                    && a.child_by_field_name("left").is_some_and(|x| text(x, src) == n)
+                if let Some(a) = s.named_child(0).filter(|a| kind(s) == "expression_statement" && kind(a) == "assignment_expression")
+                    && field(a, "left").is_some_and(|x| text(x, src) == n)
                 {
-                    found = a.child_by_field_name("right").and_then(counted);
+                    found = field(a, "right").and_then(counted);
                     break;
                 }
                 prev = s.prev_named_sibling();
@@ -219,8 +221,8 @@ fn loop_off_by_one(f: Node, src: &[u8], out: &mut Vec<Finding>) {
     let mut reads = false;
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
-        if n.kind() == "subscript_expression" && text(n, src).split_whitespace().collect::<String>() == needle {
-            let written = n.parent().is_some_and(|p| matches!(p.kind(), "assignment_expression" | "reference_assignment_expression") && p.child_by_field_name("left").is_some_and(|x| x.id() == n.id()));
+        if kind(n) == "subscript_expression" && text(n, src).split_whitespace().collect::<String>() == needle {
+            let written = n.parent().is_some_and(|p| matches!(kind(p), "assignment_expression" | "reference_assignment_expression") && field(p, "left").is_some_and(|x| x.id() == n.id()));
             if written {
                 return;
             }
@@ -237,16 +239,16 @@ fn loop_off_by_one(f: Node, src: &[u8], out: &mut Vec<Finding>) {
 // ---------------------------------------------------------------- case sans break
 
 fn terminates(n: Node, src: &[u8]) -> bool {
-    match n.kind() {
+    match kind(n) {
         "return_statement" | "break_statement" | "continue_statement" | "exit_statement" | "goto_statement" => true,
         "expression_statement" => n.named_child(0).is_some_and(|e| {
-            matches!(e.kind(), "throw_expression" | "exit_statement")
-                || (e.kind() == "function_call_expression" && e.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "exit" | "die")))
+            matches!(kind(e), "throw_expression" | "exit_statement")
+                || (kind(e) == "function_call_expression" && field(e, "function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "exit" | "die")))
         }),
         // Un bloc qui se termine lui-même par une sortie.
         "compound_statement" => {
             let mut c = n.walk();
-            let last = n.named_children(&mut c).filter(|s| s.kind() != "comment").last();
+            let last = n.named_children(&mut c).filter(|s| kind(s) != "comment").last();
             last.is_some_and(|s| terminates(s, src))
         }
         _ => false,
@@ -263,16 +265,16 @@ fn says_fallthrough(t: &str) -> bool {
 
 fn fallthrough(block: Node, src: &[u8], out: &mut Vec<Finding>) {
     let mut c = block.walk();
-    let cases: Vec<Node> = block.named_children(&mut c).filter(|n| matches!(n.kind(), "case_statement" | "default_statement")).collect();
+    let cases: Vec<Node> = block.named_children(&mut c).filter(|n| matches!(kind(n), "case_statement" | "default_statement")).collect();
     for w in cases.windows(2) {
         let (case, next) = (w[0], w[1]);
         let mut cc = case.walk();
-        let skip = usize::from(case.kind() == "case_statement"); // la valeur du case
-        let stmts: Vec<Node> = case.named_children(&mut cc).skip(skip).filter(|s| !matches!(s.kind(), "comment" | "empty_statement")).collect();
+        let skip = usize::from(kind(case) == "case_statement"); // la valeur du case
+        let stmts: Vec<Node> = case.named_children(&mut cc).skip(skip).filter(|s| !matches!(kind(s), "comment" | "empty_statement")).collect();
         let Some(last) = stmts.last() else { continue }; // case vide : regroupement voulu
         // Seulement des instructions simples : un if, une boucle ou un bloc qui finissent
         // peut-être tous par une sortie, on ne sait pas.
-        if terminates(*last, src) || !matches!(last.kind(), "expression_statement" | "echo_statement" | "unset_statement" | "global_declaration") {
+        if terminates(*last, src) || !matches!(kind(last), "expression_statement" | "echo_statement" | "unset_statement" | "global_declaration") {
             continue;
         }
         // Un commentaire entre la dernière instruction et le case suivant (ou dans le case).
@@ -350,14 +352,14 @@ fn format_args(fmt: &str) -> Option<usize> {
 
 /// Le texte d'une chaîne littérale sans variable ; `None` sinon.
 fn literal(n: Node, src: &[u8]) -> Option<String> {
-    match n.kind() {
+    match kind(n) {
         "string" => {
             let t = text(n, src);
             Some(t.get(1..t.len().saturating_sub(1))?.replace("\\'", "'"))
         }
         "encapsed_string" => {
             let mut c = n.walk();
-            if n.named_children(&mut c).any(|k| !matches!(k.kind(), "string_content" | "escape_sequence")) {
+            if n.named_children(&mut c).any(|k| !matches!(kind(k), "string_content" | "escape_sequence")) {
                 return None;
             }
             let t = text(n, src);
@@ -376,7 +378,7 @@ fn sprintf_args(call: Node, src: &[u8], out: &mut Vec<Finding>) {
     };
     let a = args(call);
     // Arguments nommés ou dépliés (`...$x`) : leur nombre n'est pas connu.
-    if a.iter().any(|x| x.kind() != "argument" || x.child_by_field_name("name").is_some() || text(*x, src).starts_with("...")) {
+    if a.iter().any(|x| kind(x) != "argument" || field(x, "name").is_some() || text(*x, src).starts_with("...")) {
         return;
     }
     let Some(fmt) = a.get(at).and_then(|x| x.named_child(0)).and_then(|x| literal(x, src)) else { return };
@@ -402,16 +404,16 @@ fn bool_strict_compare(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     if !matches!(o, "===" | "!==") {
         return;
     }
-    let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+    let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) else { return };
     for (call, other) in [(l, r), (r, l)] {
         let Some(name) = called(call, src) else { continue };
         if !BOOL_FNS.contains(&name.as_str()) {
             continue;
         }
-        let lit = match other.kind() {
+        let lit = match kind(other) {
             "integer" | "float" => true,
             "string" | "encapsed_string" => literal(other, src).is_some(),
-            "unary_op_expression" => other.named_child(0).is_some_and(|x| matches!(x.kind(), "integer" | "float")),
+            "unary_op_expression" => other.named_child(0).is_some_and(|x| matches!(kind(x), "integer" | "float")),
             _ => false,
         };
         if lit {
@@ -430,7 +432,7 @@ fn division_by_zero(n: Node, right: Option<Node>, o: &str, src: &[u8], out: &mut
         return;
     }
     let Some(r) = right else { return };
-    let zero = matches!(r.kind(), "integer" | "float") && text(r, src).trim_start_matches('0').trim_start_matches('.').trim_start_matches('0').is_empty();
+    let zero = matches!(kind(r), "integer" | "float") && text(r, src).trim_start_matches('0').trim_start_matches('.').trim_start_matches('0').is_empty();
     if zero {
         out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "division-by-zero", args: vec![o.to_string()], notes: Vec::new() });
     }

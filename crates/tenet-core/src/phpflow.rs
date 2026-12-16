@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::flat::Flat;
+use crate::flat::{Flat, field, kind};
 use crate::phpcheck::{Finding, Level, Note};
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -30,11 +30,11 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 }
 
 fn is_function(n: Node) -> bool {
-    matches!(n.kind(), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+    matches!(kind(n), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
 }
 
 fn is_class(n: Node) -> bool {
-    matches!(n.kind(), "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration" | "anonymous_class")
+    matches!(kind(n), "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration" | "anonymous_class")
 }
 
 /// Les nœuds d'une portée (corps d'une fonction, ou le fichier hors fonctions et classes), dans
@@ -46,7 +46,7 @@ fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
     while i < end {
         let n = flat.node(i);
         if i != scope && (is_function(n) || is_class(n)) {
-            if n.kind() == "anonymous_function" {
+            if kind(n) == "anonymous_function" {
                 for u in flat.children(i).filter(|&u| flat.node(u).kind() == "anonymous_function_use_clause") {
                     out.push(flat.node(u));
                     out.extend(flat.children(u).map(|k| flat.node(k)));
@@ -88,7 +88,7 @@ pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Fin
         taint(&nodes, src, out);
     }
     flat.walk(0, |_, n| {
-        match n.kind() {
+        match kind(n) {
             "compound_statement" | "case_statement" | "default_statement" | "colon_block" | "program" => unreachable(n, src, out),
             "class_declaration" | "enum_declaration" => unused_private(n, src, out),
             "binary_expression" => loose_numeric(n, src, out),
@@ -121,24 +121,24 @@ fn always_one_row(sql: &str) -> bool {
 }
 
 fn is_db_call(n: Node, src: &[u8], names: &[&str]) -> bool {
-    n.kind() == "scoped_call_expression"
-        && n.child_by_field_name("scope").is_some_and(|s| text(s, src).trim_start_matches('\\').eq_ignore_ascii_case("db"))
-        && n.child_by_field_name("name").is_some_and(|m| names.iter().any(|x| text(m, src).eq_ignore_ascii_case(x)))
+    kind(n) == "scoped_call_expression"
+        && field(n, "scope").is_some_and(|s| text(s, src).trim_start_matches('\\').eq_ignore_ascii_case("db"))
+        && field(n, "name").is_some_and(|m| names.iter().any(|x| text(m, src).eq_ignore_ascii_case(x)))
 }
 
 fn first_arg<'t>(call: Node<'t>) -> Option<Node<'t>> {
-    let args = call.child_by_field_name("arguments")?;
+    let args = field(call, "arguments")?;
     let mut c = args.walk();
-    let a = args.named_children(&mut c).find(|a| a.kind() == "argument")?;
+    let a = args.named_children(&mut c).find(|a| kind(a) == "argument")?;
     a.named_child(a.named_child_count().saturating_sub(1) as u32)
 }
 
 /// La lecture est-elle sans danger sur false ? Sous `isset`, `empty`, à gauche de `??`, ou `@`.
 fn guarded_read(mut n: Node, src: &[u8]) -> bool {
     while let Some(p) = n.parent() {
-        match p.kind() {
-            "function_call_expression" if p.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
-            "binary_expression" if p.child_by_field_name("left").is_some_and(|l| l.id() == n.id()) && op(p, src) == "??" => return true,
+        match kind(p) {
+            "function_call_expression" if field(p, "function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
+            "binary_expression" if field(p, "left").is_some_and(|l| l.id() == n.id()) && op(p, src) == "??" => return true,
             "error_suppression_expression" => return true,
             "expression_statement" | "compound_statement" | "return_statement" | "echo_statement" => return false,
             _ => {}
@@ -149,7 +149,7 @@ fn guarded_read(mut n: Node, src: &[u8]) -> bool {
 }
 
 fn op<'a>(n: Node, src: &'a [u8]) -> &'a str {
-    match (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+    match (field(n, "left"), field(n, "right")) {
         (Some(l), Some(r)) => std::str::from_utf8(&src[l.end_byte()..r.start_byte()]).unwrap_or("").trim(),
         _ => "",
     }
@@ -157,23 +157,23 @@ fn op<'a>(n: Node, src: &'a [u8]) -> &'a str {
 
 fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
     for (i, a) in nodes.iter().enumerate() {
-        if a.kind() != "assignment_expression" || a.parent().is_none_or(|p| p.kind() != "expression_statement") {
+        if kind(a) != "assignment_expression" || a.parent().is_none_or(|p| kind(p) != "expression_statement") {
             continue;
         }
-        let (Some(left), Some(right)) = (a.child_by_field_name("left"), a.child_by_field_name("right")) else { continue };
-        if left.kind() != "variable_name" || !is_db_call(right, src, &["row"]) {
+        let (Some(left), Some(right)) = (field(a, "left"), field(a, "right")) else { continue };
+        if kind(left) != "variable_name" || !is_db_call(right, src, &["row"]) {
             continue;
         }
         let var = text(left, src);
         // La requête : en clair, ou dans une variable affectée plus haut.
         if let Some(arg) = first_arg(right) {
-            let sql = if arg.kind() == "variable_name" {
+            let sql = if kind(arg) == "variable_name" {
                 let name = text(arg, src);
                 nodes[..i]
                     .iter()
                     .rev()
-                    .find(|n| n.kind() == "assignment_expression" && n.child_by_field_name("left").is_some_and(|l| text(l, src) == name))
-                    .and_then(|n| n.child_by_field_name("right"))
+                    .find(|n| kind(n) == "assignment_expression" && field(n, "left").is_some_and(|l| text(l, src) == name))
+                    .and_then(|n| field(n, "right"))
                     .map_or("", |r| text(r, src))
             } else {
                 text(arg, src)
@@ -183,10 +183,10 @@ fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
             }
         }
         // La première mention de la variable après l'affectation.
-        let Some(next) = nodes[i + 1..].iter().find(|n| n.kind() == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
-        let Some(sub) = next.parent().filter(|p| p.kind() == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == next.id())) else { continue };
+        let Some(next) = nodes[i + 1..].iter().find(|n| kind(n) == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
+        let Some(sub) = next.parent().filter(|p| kind(p) == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == next.id())) else { continue };
         // Une écriture ($row['x'] = …) n'est pas une lecture.
-        if sub.parent().is_some_and(|p| matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && p.child_by_field_name("left").is_some_and(|l| l.id() == sub.id())) {
+        if sub.parent().is_some_and(|p| matches!(kind(p), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(p, "left").is_some_and(|l| l.id() == sub.id())) {
             continue;
         }
         if guarded_read(sub, src) {
@@ -199,11 +199,11 @@ fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
 // ---------------------------------------------------------------- code jamais atteint
 
 fn terminates(n: Node, src: &[u8]) -> bool {
-    match n.kind() {
+    match kind(n) {
         "return_statement" | "break_statement" | "continue_statement" | "exit_statement" | "goto_statement" => true,
         "expression_statement" => n.named_child(0).is_some_and(|e| {
-            matches!(e.kind(), "throw_expression" | "exit_statement")
-                || (e.kind() == "function_call_expression" && e.child_by_field_name("function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "exit" | "die")))
+            matches!(kind(e), "throw_expression" | "exit_statement")
+                || (kind(e) == "function_call_expression" && field(e, "function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "exit" | "die")))
         }),
         _ => false,
     }
@@ -211,22 +211,22 @@ fn terminates(n: Node, src: &[u8]) -> bool {
 
 fn unreachable(block: Node, src: &[u8], out: &mut Vec<Finding>) {
     let mut c = block.walk();
-    let stmts: Vec<Node> = block.named_children(&mut c).filter(|s| !matches!(s.kind(), "comment" | "empty_statement")).collect();
-    let skip = usize::from(matches!(block.kind(), "case_statement" | "default_statement")); // la valeur du case
+    let stmts: Vec<Node> = block.named_children(&mut c).filter(|s| !matches!(kind(s), "comment" | "empty_statement")).collect();
+    let skip = usize::from(matches!(kind(block), "case_statement" | "default_statement")); // la valeur du case
     for (i, s) in stmts.iter().enumerate().skip(skip) {
         if !terminates(*s, src) {
             continue;
         }
         let Some(next) = stmts.get(i + 1) else { break };
         // Déclarations (connues avant l'exécution), étiquettes de goto, HTML après `?>`.
-        if is_function(*next) || is_class(*next) || matches!(next.kind(), "named_label_statement" | "text_interpolation" | "text" | "php_tag" | "const_declaration" | "namespace_definition" | "namespace_use_declaration") {
+        if is_function(*next) || is_class(*next) || matches!(kind(next), "named_label_statement" | "text_interpolation" | "text" | "php_tag" | "const_declaration" | "namespace_definition" | "namespace_use_declaration") {
             break;
         }
         // `return …; break;` dans un case : une habitude sans conséquence.
-        if skip == 1 && next.kind() == "break_statement" && stmts.len() == i + 2 {
+        if skip == 1 && kind(next) == "break_statement" && stmts.len() == i + 2 {
             break;
         }
-        if s.kind() == "break_statement" && next.kind() == "break_statement" {
+        if kind(s) == "break_statement" && kind(next) == "break_statement" {
             break;
         }
         let what = text(*s, src).split(['(', ';', ' ']).next().unwrap_or("").to_string();
@@ -254,7 +254,7 @@ fn word_count(hay: &str, word: &str) -> usize {
 }
 
 fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let Some(body) = class.child_by_field_name("body") else { return };
+    let Some(body) = field(class, "body") else { return };
     let all = text(class, src);
     // Appels et accès dynamiques : `$this->$m()`, `[$this, $m]`, `call_user_func`… on ne sait pas.
     let dynamic_calls = all.contains("->$") || all.contains("->{") || all.contains("::$$") || all.contains("call_user_func") || all.contains("__call");
@@ -262,13 +262,13 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
     let mut c = body.walk();
     for m in body.named_children(&mut c) {
         let mut cc = m.walk();
-        let private = m.named_children(&mut cc).any(|x| x.kind() == "visibility_modifier" && text(x, src) == "private");
+        let private = m.named_children(&mut cc).any(|x| kind(x) == "visibility_modifier" && text(x, src) == "private");
         if !private {
             continue;
         }
-        match m.kind() {
+        match kind(m) {
             "method_declaration" if !dynamic_calls => {
-                let Some(name) = m.child_by_field_name("name") else { continue };
+                let Some(name) = field(m, "name") else { continue };
                 let n = text(name, src);
                 if n.starts_with("__") {
                     continue;
@@ -279,8 +279,8 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
             }
             "property_declaration" if !dynamic_props => {
                 let mut ec = m.walk();
-                for el in m.named_children(&mut ec).filter(|e| e.kind() == "property_element") {
-                    let Some(v) = el.named_child(0).filter(|v| v.kind() == "variable_name") else { continue };
+                for el in m.named_children(&mut ec).filter(|e| kind(e) == "property_element") {
+                    let Some(v) = el.named_child(0).filter(|v| kind(v) == "variable_name") else { continue };
                     let n = text(v, src).trim_start_matches('$');
                     if word_count(all, n) <= 1 {
                         out.push(Finding { range: v.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("${n}")], notes: Vec::new() });
@@ -299,9 +299,9 @@ fn loose_numeric(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     if !matches!(o, "==" | "!=" | "<>") {
         return;
     }
-    let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+    let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) else { return };
     for (lit, other) in [(l, r), (r, l)] {
-        if !matches!(lit.kind(), "string" | "encapsed_string") || matches!(other.kind(), "string" | "encapsed_string") {
+        if !matches!(kind(lit), "string" | "encapsed_string") || matches!(kind(other), "string" | "encapsed_string") {
             continue;
         }
         let raw = text(lit, src);
@@ -370,12 +370,12 @@ impl Taint<'_> {
         let mut next: Vec<Node> = Vec::new();
         while let Some(n) = stack.pop() {
             next.clear();
-            match n.kind() {
+            match kind(n) {
                 "variable_name" => {
                     let v = text(n, src);
                     if SOURCES.contains(&v) {
                         // `$_GET['id']` plutôt que `$_GET` seul.
-                        let at = n.parent().filter(|p| p.kind() == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == n.id())).unwrap_or(n);
+                        let at = n.parent().filter(|p| kind(p) == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == n.id())).unwrap_or(n);
                         return Some((v.to_string(), vec![Note::here(at.byte_range(), "source", text(at, src))]));
                     }
                     if let Some(steps) = self.vars.get(v) {
@@ -399,21 +399,21 @@ impl Taint<'_> {
                 "binary_expression" => {
                     // Calculs et comparaisons : un nombre ou un booléen.
                     if matches!(op(n, src), "." | "??")
-                        && let Some(l) = n.child_by_field_name("left")
+                        && let Some(l) = field(n, "left")
                     {
                         next.push(l);
-                        next.extend(n.child_by_field_name("right"));
+                        next.extend(field(n, "right"));
                     }
                 }
                 "conditional_expression" => {
-                    next.extend(n.child_by_field_name("body"));
-                    next.extend(n.child_by_field_name("alternative"));
+                    next.extend(field(n, "body"));
+                    next.extend(field(n, "alternative"));
                 }
-                "assignment_expression" => next.extend(n.child_by_field_name("right")),
+                "assignment_expression" => next.extend(field(n, "right")),
                 "cast_expression" => {
-                    let ty = n.child_by_field_name("type").map_or("", |t| text(t, src)).to_ascii_lowercase();
+                    let ty = field(n, "type").map_or("", |t| text(t, src)).to_ascii_lowercase();
                     if ty.contains("string") {
-                        next.extend(n.child_by_field_name("value"));
+                        next.extend(field(n, "value"));
                     }
                 }
                 "encapsed_string" | "heredoc" | "heredoc_body" | "array_creation_expression" | "array_element_initializer" | "argument" | "arguments" | "sequence_expression" => {
@@ -421,10 +421,10 @@ impl Taint<'_> {
                     next.extend(n.named_children(&mut c));
                 }
                 "function_call_expression" => {
-                    if let Some(f) = n.child_by_field_name("function")
+                    if let Some(f) = field(n, "function")
                         && TRANSPARENT.contains(&text(f, src).to_ascii_lowercase().as_str())
                     {
-                        next.extend(n.child_by_field_name("arguments"));
+                        next.extend(field(n, "arguments"));
                     }
                 }
                 _ => {}
@@ -438,19 +438,19 @@ impl Taint<'_> {
 
 /// Fonctions qui vérifient une donnée : passée par l'une d'elles, elle est considérée sûre.
 fn validates(n: Node, src: &[u8]) -> bool {
-    match n.kind() {
-        "function_call_expression" => n.child_by_field_name("function").is_some_and(|f| {
+    match kind(n) {
+        "function_call_expression" => field(n, "function").is_some_and(|f| {
             let f = text(f, src).to_ascii_lowercase();
             f.starts_with("is_") || f.starts_with("ctype_") || matches!(f.as_str(), "preg_match" | "in_array" | "array_key_exists" | "filter_var" | "checkdate" | "strlen" | "mb_strlen" | "settype")
         }),
-        "scoped_call_expression" => n.child_by_field_name("name").is_some_and(|m| text(m, src).to_ascii_lowercase().starts_with("is_")),
+        "scoped_call_expression" => field(n, "name").is_some_and(|m| text(m, src).to_ascii_lowercase().starts_with("is_")),
         _ => false,
     }
 }
 
 fn condition_of(n: Node) -> Option<Node> {
-    match n.kind() {
-        "if_statement" | "while_statement" | "else_if_clause" | "do_statement" | "switch_statement" | "match_expression" | "conditional_expression" => n.child_by_field_name("condition"),
+    match kind(n) {
+        "if_statement" | "while_statement" | "else_if_clause" | "do_statement" | "switch_statement" | "match_expression" | "conditional_expression" => field(n, "condition"),
         _ => None,
     }
 }
@@ -460,7 +460,7 @@ fn condition_of(n: Node) -> Option<Node> {
 fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
-        if n.kind() == "variable_name" {
+        if kind(n) == "variable_name" {
             out.push(text(n, src));
         }
         let mut c = n.walk();
@@ -472,7 +472,7 @@ fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
 fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
     let mut t = Taint { src, vars: HashMap::new() };
     // Rien à suivre dans une portée qui ne lit pas la requête.
-    if !nodes.iter().any(|n| n.kind() == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
+    if !nodes.iter().any(|n| kind(n) == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
         return;
     }
     let mut reported: HashSet<usize> = HashSet::new();
@@ -494,17 +494,17 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
             }
             continue;
         }
-        match n.kind() {
+        match kind(n) {
             "assignment_expression" | "augmented_assignment_expression" => {
-                let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { continue };
-                if l.kind() != "variable_name" {
+                let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) else { continue };
+                if kind(l) != "variable_name" {
                     continue;
                 }
                 let name = text(l, src).to_string();
                 if let Some((_, steps)) = t.of(r) {
                     let steps = through(steps, l, src);
                     t.vars.insert(name, steps);
-                } else if n.kind() == "assignment_expression" {
+                } else if kind(n) == "assignment_expression" {
                     t.vars.remove(&name);
                 }
             }
@@ -516,12 +516,12 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
                     && let Some((_, steps)) = t.of(*first)
                 {
                     for k in kids.iter().skip(1).take(2) {
-                        if k.kind() == "compound_statement" {
+                        if kind(k) == "compound_statement" {
                             continue;
                         }
                         let mut stack = vec![*k];
                         while let Some(x) = stack.pop() {
-                            if x.kind() == "variable_name" {
+                            if kind(x) == "variable_name" {
                                 t.vars.insert(text(x, src).to_string(), through(steps.clone(), x, src));
                             }
                             let mut c = x.walk();
@@ -537,7 +537,7 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
                     report(out, a, "sql-injection", s);
                 }
             }
-            "member_call_expression" if n.child_by_field_name("name").is_some_and(|m| matches!(text(m, src).to_ascii_lowercase().as_str(), "query" | "real_query" | "multi_query" | "exec")) => {
+            "member_call_expression" if field(n, "name").is_some_and(|m| matches!(text(m, src).to_ascii_lowercase().as_str(), "query" | "real_query" | "multi_query" | "exec")) => {
                 if let Some(a) = first_arg(n)
                     && let Some(s) = t.of(a)
                 {
@@ -568,9 +568,9 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
             // Un client HTTP (Guzzle…) : `$client->get($url)`, `$http->request('GET', $url)`.
             "member_call_expression" if http_client_call(n, src).is_some() => {
                 let i = http_client_call(n, src).unwrap_or(0);
-                if let Some(args) = n.child_by_field_name("arguments") {
+                if let Some(args) = field(n, "arguments") {
                     let mut c = args.walk();
-                    let list: Vec<Node> = args.named_children(&mut c).filter(|a| a.kind() == "argument").collect();
+                    let list: Vec<Node> = args.named_children(&mut c).filter(|a| kind(a) == "argument").collect();
                     if let Some(a) = list.get(i)
                         && let Some(s) = t.of(*a)
                     {
@@ -579,11 +579,11 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
                 }
             }
             "function_call_expression" => {
-                let Some(f) = n.child_by_field_name("function") else { continue };
+                let Some(f) = field(n, "function") else { continue };
                 let f = text(f, src).to_ascii_lowercase();
-                let Some(args) = n.child_by_field_name("arguments") else { continue };
+                let Some(args) = field(n, "arguments") else { continue };
                 let mut c = args.walk();
-                let list: Vec<Node> = args.named_children(&mut c).filter(|a| a.kind() == "argument").collect();
+                let list: Vec<Node> = args.named_children(&mut c).filter(|a| kind(a) == "argument").collect();
                 let arg_text = |i: usize| list.get(i).map_or("", |a| text(*a, src));
                 let (code, target) = match f.as_str() {
                     "exec" | "system" | "passthru" | "shell_exec" | "popen" | "proc_open" | "pcntl_exec" => ("command-injection", 0),
@@ -634,11 +634,11 @@ fn redirect_target(arg: &str) -> bool {
 /// Un appel de client HTTP sur un objet nommé comme tel (`$client`, `$http`, `$guzzle`) :
 /// l'indice de l'argument qui porte l'adresse.
 fn http_client_call(n: Node, src: &[u8]) -> Option<usize> {
-    let obj = n.child_by_field_name("object").map(|o| text(o, src).to_ascii_lowercase())?;
+    let obj = field(n, "object").map(|o| text(o, src).to_ascii_lowercase())?;
     if !["client", "http", "guzzle", "curl"].iter().any(|w| obj.contains(w)) {
         return None;
     }
-    match n.child_by_field_name("name").map(|m| text(m, src).to_ascii_lowercase())?.as_str() {
+    match field(n, "name").map(|m| text(m, src).to_ascii_lowercase())?.as_str() {
         "get" | "post" | "put" | "patch" | "delete" | "head" | "getasync" | "postasync" => Some(0),
         "request" | "requestasync" => Some(1),
         _ => None,

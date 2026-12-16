@@ -23,6 +23,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use tree_sitter::Node;
 
+use crate::flat::{field, kind};
+
 use crate::phpcheck::{Finding, Level};
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -31,11 +33,11 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 
 /// Le nom d'une fonction appelée, en minuscules, s'il est simple.
 fn called(call: Node, src: &[u8]) -> Option<String> {
-    if call.kind() != "function_call_expression" {
+    if kind(call) != "function_call_expression" {
         return None;
     }
-    let f = call.child_by_field_name("function")?;
-    if !matches!(f.kind(), "name" | "qualified_name") {
+    let f = field(call, "function")?;
+    if !matches!(kind(f), "name" | "qualified_name") {
         return None;
     }
     let name = text(f, src).trim_start_matches('\\');
@@ -44,9 +46,9 @@ fn called(call: Node, src: &[u8]) -> Option<String> {
 
 /// Les expressions passées à un appel, dans l'ordre (sans les arguments nommés ni dépliés).
 fn args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
-    let Some(a) = call.child_by_field_name("arguments") else { return Vec::new() };
+    let Some(a) = field(call, "arguments") else { return Vec::new() };
     let mut c = a.walk();
-    a.named_children(&mut c).filter(|x| x.kind() == "argument").filter_map(|x| x.named_child(0)).collect()
+    a.named_children(&mut c).filter(|x| kind(x) == "argument").filter_map(|x| x.named_child(0)).collect()
 }
 
 /// Les mots d'un texte de code : identifiants coupés aux `_`, aux majuscules (camelCase) et à
@@ -100,7 +102,7 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
     flat.walk(0, |_, n| {
-        match n.kind() {
+        match kind(n) {
             "binary_expression" => loose_hash(n, src, out),
             "function_call_expression" => match called(n, src).as_deref() {
                 // `str_shuffle()` d'une liste de caractères écrite en clair : le mot de passe
@@ -115,7 +117,7 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
                     {
                         // Un mot de passe mêlé à d'autres valeurs (sel, clé, nom) : une signature ou
                         // une clé dérivée (PDF, API), pas un mot de passe rangé.
-                        if a.get(1).is_some_and(|x| matches!(x.kind(), "variable_name" | "subscript_expression" | "member_access_expression")) {
+                        if a.get(1).is_some_and(|x| matches!(kind(x), "variable_name" | "subscript_expression" | "member_access_expression")) {
                             weak_password(n, src, a.get(1).copied(), out);
                         }
                     }
@@ -139,14 +141,14 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
                 }
             }
             "property_element" => {
-                if let (Some(name), Some(value)) = (n.child_by_field_name("name"), n.child_by_field_name("default_value")) {
+                if let (Some(name), Some(value)) = (field(n, "name"), field(n, "default_value")) {
                     secret(text(name, src), value, src, out);
                 }
             }
             "assignment_expression" => {
-                if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) {
+                if let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) {
                     // `$cfg['password'] = '…'` : la clé nomme la valeur.
-                    let name = if l.kind() == "subscript_expression" { l.named_child(1).map_or("", |k| text(k, src)) } else { text(l, src) };
+                    let name = if kind(l) == "subscript_expression" { l.named_child(1).map_or("", |k| text(k, src)) } else { text(l, src) };
                     secret(name, r, src, out);
                 }
             }
@@ -160,7 +162,7 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
             _ => {}
         }
         // Les jetons connus (clés AWS, Stripe, GitHub…) dans n'importe quelle chaîne.
-        if matches!(n.kind(), "string" | "encapsed_string") {
+        if matches!(kind(n), "string" | "encapsed_string") {
             known_token(n, src, out);
             return false;
         }
@@ -170,7 +172,7 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
 
 /// Un littéral : nombre, booléen, null, ou chaîne sans variable.
 fn is_literal(n: Node, src: &[u8]) -> bool {
-    match n.kind() {
+    match kind(n) {
         "integer" | "float" | "boolean" | "null" | "string" => true,
         "encapsed_string" => !text(n, src).contains('$'),
         "name" => matches!(text(n, src).to_ascii_lowercase().as_str(), "true" | "false" | "null"),
@@ -182,18 +184,18 @@ fn is_literal(n: Node, src: &[u8]) -> bool {
 // ---------------------------------------------------------------- comparaison laxiste d'un hash
 
 fn loose_hash(n: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let Some(o) = n.child_by_field_name("operator") else { return };
+    let Some(o) = field(n, "operator") else { return };
     let op = text(o, src);
     if !matches!(op, "==" | "!=" | "<>") {
         return;
     }
-    let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+    let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) else { return };
     // Contre un littéral (null, '', 0, 'bearer'), c'est un test de présence ou de genre.
     if is_literal(l, src) || is_literal(r, src) {
         return;
     }
     // Une longueur, un nombre de… : des nombres.
-    let numeric = |x: Node| x.kind() == "function_call_expression" && called(x, src).is_some_and(|f| matches!(f.as_str(), "strlen" | "mb_strlen" | "count" | "intval" | "time" | "crc32"));
+    let numeric = |x: Node| kind(x) == "function_call_expression" && called(x, src).is_some_and(|f| matches!(f.as_str(), "strlen" | "mb_strlen" | "count" | "intval" | "time" | "crc32"));
     if numeric(l) || numeric(r) {
         return;
     }
@@ -208,9 +210,9 @@ fn loose_hash(n: Node, src: &[u8], out: &mut Vec<Finding>) {
 /// qui la range, ou le nom de la fonction qui la renvoie.
 fn destination(mut n: Node, src: &[u8]) -> Option<String> {
     while let Some(p) = n.parent() {
-        match p.kind() {
+        match kind(p) {
             "assignment_expression" | "augmented_assignment_expression" => {
-                return p.child_by_field_name("left").map(|l| text(l, src).to_string());
+                return field(p, "left").map(|l| text(l, src).to_string());
             }
             "array_element_initializer" => {
                 let first = p.named_child(0)?;
@@ -220,10 +222,10 @@ fn destination(mut n: Node, src: &[u8]) -> Option<String> {
             "return_statement" => {
                 let mut f = p;
                 while let Some(q) = f.parent() {
-                    if matches!(q.kind(), "function_definition" | "method_declaration") {
-                        return q.child_by_field_name("name").map(|x| text(x, src).to_string());
+                    if matches!(kind(q), "function_definition" | "method_declaration") {
+                        return field(q, "name").map(|x| text(x, src).to_string());
                     }
-                    if matches!(q.kind(), "anonymous_function" | "arrow_function") {
+                    if matches!(kind(q), "anonymous_function" | "arrow_function") {
                         return None;
                     }
                     f = q;
@@ -268,12 +270,12 @@ fn insecure_cookie(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     let a = args(n);
     let Some(name) = a.first() else { return };
     // Seulement un nom écrit en clair, qui dit un cookie de session ou de connexion.
-    if !matches!(name.kind(), "string" | "encapsed_string") || text(*name, src).contains('$') || !has_word(text(*name, src), AUTH_COOKIE) {
+    if !matches!(kind(name), "string" | "encapsed_string") || text(*name, src).contains('$') || !has_word(text(*name, src), AUTH_COOKIE) {
         return;
     }
     let httponly = match a.get(2) {
         // Tableau d'options (PHP 7.3) : `httponly` y est, ou pas.
-        Some(o) if o.kind() == "array_creation_expression" => text(*o, src).to_ascii_lowercase().contains("httponly"),
+        Some(o) if kind(o) == "array_creation_expression" => text(*o, src).to_ascii_lowercase().contains("httponly"),
         _ => a.get(6).is_some_and(|h| !matches!(text(*h, src).to_ascii_lowercase().as_str(), "false" | "0" | "null")),
     };
     // Des arguments dépliés ou nommés : on ne sait pas.
@@ -289,7 +291,7 @@ fn unchecked_upload(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     let mut scope = n;
     while let Some(p) = scope.parent() {
         scope = p;
-        if matches!(p.kind(), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function") {
+        if matches!(kind(p), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function") {
             break;
         }
     }
@@ -297,7 +299,7 @@ fn unchecked_upload(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
     let mut stack = vec![scope];
     while let Some(x) = stack.pop() {
-        if x.kind() == "comment" {
+        if kind(x) == "comment" {
             cuts.push(x.byte_range());
             continue;
         }
@@ -337,7 +339,7 @@ fn unchecked_upload(n: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 /// La valeur d'une chaîne littérale sans variable, guillemets retirés.
 fn literal_value(v: Node, src: &[u8]) -> Option<String> {
-    match v.kind() {
+    match kind(v) {
         "string" => Some(text(v, src)),
         "encapsed_string" if !text(v, src).contains('$') => Some(text(v, src)),
         _ => None,
