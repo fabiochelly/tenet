@@ -54,11 +54,38 @@ pub struct FileIndex {
     pub phpt: crate::phptypes::FileTypes,
 }
 
+/// Mesure des passes de [`index_text`] (banc d'essai) : arbre, structure, déclarations PHP,
+/// signatures, types, références ; en nanosecondes, cumulées sur tous les fils.
+static PHASES: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Active la mesure des passes de [`index_text`] (banc d'essai seulement).
+pub fn time_phases(on: bool) {
+    TIMING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Affiche puis remet à zéro le temps de chaque passe de [`index_text`].
+pub fn phase_report() {
+    let names = ["arbre", "structure", "define()", "signatures", "types", "références", "phpcheck::declarations", "phptypes::extract", "constantes"];
+    let parts: Vec<String> = PHASES.iter().zip(names).map(|(a, n)| format!("{n} {:.0} ms", a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)).collect();
+    println!("          passes de index_text : {}", parts.join(", "));
+}
+
+/// Ajoute le temps écoulé depuis `t` à la passe `i` si la mesure est active ; repart de maintenant.
+fn lap(t: &mut Option<std::time::Instant>, i: usize) {
+    if let Some(start) = t {
+        PHASES[i].fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        *t = Some(std::time::Instant::now());
+    }
+}
+
 pub fn index_text(lang: Language, text: &str) -> FileIndex {
+    let mut clock = TIMING.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now);
     let rope = Rope::from_str(text);
     let Some(syntax) = Syntax::new(lang, &rope) else {
         return FileIndex::default();
     };
+    lap(&mut clock, 0);
     let mut symbols = Vec::new();
     let mut class: Option<(String, usize)> = None;
     for item in outline(&syntax, &rope) {
@@ -77,26 +104,43 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         };
         symbols.push(Symbol { name: item.name, kind, line: item.line, container });
     }
+    lap(&mut clock, 1);
     let mut defines = Vec::new();
     let mut php = crate::phpcheck::Decls::default();
     let mut phpt = crate::phptypes::FileTypes::default();
     if lang == Language::Php
         && let Some(tree) = syntax.tree()
     {
-        collect_defines(tree.root_node(), text.as_bytes(), &mut defines);
+        // Pas d'appel `define(` possible dans le texte (la plupart des fichiers : `defined(` et
+        // `undefined` ne comptent pas) : un parcours complet de l'arbre de moins.
+        if may_call_define(text.as_bytes()) {
+            collect_defines(tree.root_node(), text.as_bytes(), &mut defines);
+        }
+        lap(&mut clock, 2);
         php = crate::phpcheck::declarations(tree.root_node(), text.as_bytes());
+        lap(&mut clock, 6);
         phpt = crate::phptypes::extract(tree.root_node(), text.as_bytes());
+        lap(&mut clock, 7);
         for d in &defines {
             symbols.push(Symbol { name: d.name.clone(), kind: SymbolKind::Constant, line: d.line, container: None });
         }
         collect_consts(tree.root_node(), text.as_bytes(), &mut symbols);
+        lap(&mut clock, 8);
     }
     let sigs = crate::signature::signatures(&syntax, &rope, lang);
+    lap(&mut clock, 3);
     let types = match syntax.tree() {
         Some(tree) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
         _ => Vec::new(),
     };
-    FileIndex { symbols, defines, sigs, php, refs: references(text), types, phpt }
+    lap(&mut clock, 4);
+    // ---- Passes par fichier : une nouvelle analyse qui ne dépend que du texte du fichier se
+    // place ici, avec `syntax.tree()` déjà construit, et range son résultat dans un champ de
+    // `FileIndex` (voir l'en-tête de tenet-app/src/project.rs : parallèle et cache sur disque
+    // sans rien de plus ; augmenter `index_cache::SCHEMA`).
+    let refs = references(text);
+    lap(&mut clock, 5);
+    FileIndex { symbols, defines, sigs, php, refs, types, phpt }
 }
 
 /// Les noms référencés dans un texte : suivis de `(`, ou précédés de `->`, `?->`, `::`, `.`
@@ -155,6 +199,27 @@ pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
 
 fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[node.byte_range()]).unwrap_or("")
+}
+
+/// Le texte contient-il le mot `define` (toute casse) suivi, après des blancs, d'une parenthèse
+/// ou d'un commentaire ? Sinon, aucun appel à `define()` n'est possible : l'arbre n'est pas
+/// parcouru pour en chercher.
+fn may_call_define(src: &[u8]) -> bool {
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let mut at = 0;
+    while let Some(i) = src[at..].windows(6).position(|w| w.eq_ignore_ascii_case(b"define")) {
+        let start = at + i;
+        let end = start + 6;
+        at = start + 1;
+        if start > 0 && ident(src[start - 1]) {
+            continue;
+        }
+        match src[end..].iter().find(|b| !b.is_ascii_whitespace()) {
+            Some(b'(' | b'/' | b'#') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn collect_defines(root: Node, src: &[u8], out: &mut Vec<Define>) {
@@ -281,5 +346,23 @@ mod const_tests {
         let consts: Vec<(&str, usize)> = index.symbols.iter().filter(|s| s.kind == super::SymbolKind::Constant).map(|s| (s.name.as_str(), s.line)).collect();
         assert_eq!(consts, [("C", 5), ("LIMITS", 2)]);
         assert_eq!(index.defines.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod prefilter_tests {
+    use super::*;
+
+    /// Le filtre du texte avant la recherche des `define()` : jamais un appel manqué.
+    #[test]
+    fn define_prefilter() {
+        for yes in ["define('A', 1);", "\\define('A', 1);", "DEFINE ('A', 1);", "x;define\n('A', 1);", "define/* c */('A', 1);"] {
+            assert!(may_call_define(yes.as_bytes()), "{yes}");
+        }
+        for no in ["if (defined('A')) {}", "$x === undefined", "$redefine('A')", "// on définit", "define_x();"] {
+            assert!(!may_call_define(no.as_bytes()), "{no}");
+        }
+        let php = "<?php\nif (!defined('A')) define('A', 1);\n";
+        assert_eq!(index_text(Language::Php, php).defines.len(), 1);
     }
 }

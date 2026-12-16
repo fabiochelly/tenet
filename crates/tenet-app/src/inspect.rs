@@ -449,6 +449,12 @@ impl Inspector {
     }
 }
 
+/// L'empreinte des déclarations (banc d'essai de l'indexation).
+#[cfg(test)]
+pub(crate) fn decls_print_for_bench(ix: &ProjectIndex) -> u64 {
+    decls_print(ix)
+}
+
 /// Les inspections de fichiers du disque, avec l'index du projet (audit sans fenêtre).
 #[cfg(test)]
 pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf, Vec<Diagnostic>)> {
