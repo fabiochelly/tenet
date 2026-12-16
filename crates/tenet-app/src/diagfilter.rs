@@ -620,9 +620,11 @@ pub fn agree(list: &mut Vec<Diagnostic>) {
         let others: Vec<&str> = sources.into_iter().filter(|s| *s != list[best].source).collect();
         list[best].severity = list[best].severity.max(Severity::Warning);
         list[best].message.push_str(&format!("\n→ {}", crate::i18n::tr!("aussi signalé par {}", others.join(", "))));
-        for &i in ids.iter().filter(|&&i| list[i].source != list[best].source) {
+        let dropped: Vec<usize> = ids.iter().copied().filter(|&i| list[i].source != list[best].source).collect();
+        for i in dropped {
             drop[i] = true;
             any = true;
+            take_steps(list, best, i);
         }
     }
     if any {
@@ -631,6 +633,14 @@ pub fn agree(list: &mut Vec<Diagnostic>) {
             k += 1;
             !drop[k - 1]
         });
+    }
+}
+
+/// Le constat gardé (`best`) sans étapes prend celles du doublon écarté (`dropped`) : le message
+/// le plus clair, et le chemin le plus complet.
+fn take_steps(list: &mut [Diagnostic], best: usize, dropped: usize) {
+    if list[best].related.is_empty() && !list[dropped].related.is_empty() {
+        list[best].related = list[dropped].related.clone();
     }
 }
 
@@ -660,6 +670,7 @@ pub fn dedupe_sources(list: &mut Vec<Diagnostic>) {
     }
     let mut drop = vec![false; list.len()];
     let mut also: HashMap<usize, Vec<&'static str>> = HashMap::new();
+    let mut steps: Vec<(usize, usize)> = Vec::new();
     let whole = |d: &Diagnostic| d.end_col <= d.col && d.end_line == d.line;
     let overlap = |a: &Diagnostic, b: &Diagnostic| whole(a) || whole(b) || (a.col < b.end_col.max(b.col + 1) && b.col < a.end_col.max(a.col + 1));
     let better = |a: &Diagnostic, b: &Diagnostic| (std::cmp::Reverse(a.severity), rank(a.source)) < (std::cmp::Reverse(b.severity), rank(b.source));
@@ -669,11 +680,15 @@ pub fn dedupe_sources(list: &mut Vec<Diagnostic>) {
             if best != i {
                 drop[i] = true;
                 also.entry(best).or_default().push(list[i].source);
+                steps.push((best, i));
             }
         }
     }
     if !drop.contains(&true) {
         return;
+    }
+    for (best, i) in steps {
+        take_steps(list, best, i);
     }
     for (i, mut srcs) in also {
         srcs.sort_unstable();
@@ -705,7 +720,7 @@ mod tests {
     use super::*;
 
     fn d(line: usize, sev: Severity, code: &str, source: &'static str) -> Diagnostic {
-        Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: format!("m [{code}]"), source }
+        Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: format!("m [{code}]"), source, related: Vec::new() }
     }
 
     #[test]
@@ -770,7 +785,7 @@ mod tests {
     }
 
     fn msg(line: usize, sev: Severity, text: &str, source: &'static str) -> Diagnostic {
-        Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: text.into(), source }
+        Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: text.into(), source, related: Vec::new() }
     }
 
     /// PHPStan et intelephense seuls sur un nom inconnu (dépendances absentes) : information ;

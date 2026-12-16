@@ -706,7 +706,7 @@ pub fn diagnostics(text: &str, problems: &[Problem]) -> Vec<Diagnostic> {
                 }
                 _ => (0, 0, 1),
             };
-            Diagnostic { line, col, end_line: line, end_col: col + len, severity: if p.error { Severity::Error } else { Severity::Warning }, message: p.message.clone(), source: "keymap.json" }
+            Diagnostic { line, col, end_line: line, end_col: col + len, severity: if p.error { Severity::Error } else { Severity::Warning }, message: p.message.clone(), source: "keymap.json", related: Vec::new() }
         })
         .collect()
 }

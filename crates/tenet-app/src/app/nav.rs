@@ -624,7 +624,7 @@ impl App {
             let text = t.doc.line_text(it.line);
             let Some(col) = name_col(&text, name) else { continue };
             let what = if class.is_some() { tr!("La méthode `{}()` n'est jamais utilisée", name) } else { tr!("La fonction `{}()` n'est jamais utilisée", name) };
-            list.push(Diagnostic { line: it.line, col, end_line: it.line, end_col: col + name.chars().count(), severity: Severity::Weak, message: format!("{what} [{code}]"), source: crate::editor::UNUSED_SOURCE });
+            list.push(Diagnostic { line: it.line, col, end_line: it.line, end_col: col + name.chars().count(), severity: Severity::Weak, message: format!("{what} [{code}]"), source: crate::editor::UNUSED_SOURCE, related: Vec::new() });
         }
         self.put_diags(path, crate::editor::UNUSED_SOURCE, list);
     }

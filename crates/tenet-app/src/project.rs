@@ -215,7 +215,7 @@ impl ProjectIndex {
         self.php_classes = classes;
         self.refs = refs;
         self.hierarchy = Arc::new(hierarchy);
-        self.norms = Arc::new(tenet_core::beliefs::Norms::build(self.files.values().map(|f| &f.beliefs)));
+        self.norms = Arc::new(tenet_core::beliefs::Norms::build(self.files.iter().map(|(p, f)| (p.as_path(), &f.beliefs))));
         self.types_classes = tc;
         self.types_fns = tf;
         self.types_globals = tg;
@@ -244,6 +244,18 @@ impl ProjectIndex {
     /// Fonctions PHP du projet de ce nom, sauf celles du fichier `skip` (relatif).
     pub fn php_functions(&self, key: &str, skip: Option<&Path>) -> Vec<&tenet_core::phpcheck::FnInfo> {
         self.php_fns.get(key).into_iter().flatten().filter(|(p, _)| Some(p.as_path()) != skip).filter_map(|(p, i)| self.files.get(p)?.php.functions.get(*i as usize)).collect()
+    }
+
+    /// Le fichier (relatif à la racine) qui déclare cette classe, rendue par [`Self::php_classes`].
+    pub fn php_class_file(&self, c: &tenet_core::phpcheck::ClassInfo) -> Option<&PathBuf> {
+        let k = tenet_core::phpcheck::key(&c.name);
+        self.php_classes.get(&k)?.iter().find(|(p, i)| self.files.get(p).and_then(|f| f.php.classes.get(*i as usize)).is_some_and(|x| std::ptr::eq(x, c))).map(|(p, _)| p)
+    }
+
+    /// Le fichier (relatif à la racine) qui déclare cette fonction, rendue par [`Self::php_functions`].
+    pub fn php_function_file(&self, f: &tenet_core::phpcheck::FnInfo) -> Option<&PathBuf> {
+        let k = tenet_core::phpcheck::key(&f.name);
+        self.php_fns.get(&k)?.iter().find(|(p, i)| self.files.get(p).and_then(|x| x.php.functions.get(*i as usize)).is_some_and(|x| std::ptr::eq(x, f))).map(|(p, _)| p)
     }
 
     /// Le projet déclare-t-il des fonctions ou classes PHP ?

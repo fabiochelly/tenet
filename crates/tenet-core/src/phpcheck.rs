@@ -32,6 +32,18 @@ pub struct FnInfo {
     pub params: Vec<String>,
     pub deprecated: bool,
     pub line: usize,
+    /// Le type de retour déclaré (`array`, `?array`, `array|false`), s'il y en a un.
+    pub returns: Option<String>,
+}
+
+impl FnInfo {
+    /// Peut-elle renvoyer false ou null ? Sans type déclaré : on n'en sait rien, oui.
+    pub fn may_fail(&self) -> bool {
+        self.returns.as_deref().is_none_or(|t| {
+            let t = t.to_ascii_lowercase();
+            t.starts_with('?') || ["false", "null", "bool", "mixed"].iter().any(|w| t.split(['|', '(', ')', '&']).any(|p| p.trim() == *w))
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -120,6 +132,7 @@ fn fn_info(n: Node, src: &[u8]) -> Option<FnInfo> {
         f.min = f.min.min(f.params.len());
     }
     f.deprecated = n.prev_named_sibling().is_some_and(|d| d.kind() == "comment" && text(d, src).contains("@deprecated"));
+    f.returns = n.child_by_field_name("return_type").map(|t| text(t, src).trim_start_matches(':').trim().to_string());
     Some(f)
 }
 
@@ -276,6 +289,14 @@ pub trait Lookup: Sync {
     fn norms(&self) -> Option<&crate::beliefs::Norms> {
         None
     }
+    /// Le fichier qui déclare cette classe (rendue par `classes`) ; `None` : le fichier vérifié.
+    fn class_file(&self, _c: &ClassInfo) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Le fichier qui déclare cette fonction (rendue par `functions`) ; `None` : le fichier vérifié.
+    fn function_file(&self, _f: &FnInfo) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Ce que l'on sait d'un membre cherché dans une hiérarchie.
@@ -370,7 +391,21 @@ impl<'a> Ctx<'a> {
     }
 
     fn push(&mut self, r: Range<usize>, level: Level, code: &'static str, args: Vec<String>) {
-        self.out.push(Finding { range: r, level, code, args });
+        self.push_notes(r, level, code, args, Vec::new());
+    }
+
+    fn push_notes(&mut self, r: Range<usize>, level: Level, code: &'static str, args: Vec<String>, notes: Vec<Note>) {
+        self.out.push(Finding { range: r, level, code, args, notes });
+    }
+
+    /// L'étape « déclarée ici » d'une fonction.
+    fn fn_decl(&self, f: &FnInfo, label: &str) -> Note {
+        Note { at: Place::Line(self.look.function_file(f), f.line), what: "declared", arg: label.to_string() }
+    }
+
+    /// L'étape « déclarée ici » d'une méthode de la classe `c`.
+    fn method_decl(&self, c: &ClassInfo, m: &MethodInfo, what: &'static str, label: &str) -> Note {
+        Note { at: Place::Line(self.look.class_file(c), m.f.line), what, arg: label.to_string() }
     }
 }
 
@@ -394,6 +429,40 @@ pub struct Finding {
     pub level: Level,
     pub code: &'static str,
     pub args: Vec<String>,
+    /// Les étapes qui expliquent l'anomalie, dans l'ordre où le code les traverse : d'où vient
+    /// la valeur, par où elle passe, la déclaration en cause.
+    pub notes: Vec<Note>,
+}
+
+/// Où se trouve une étape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    /// Dans le fichier vérifié (octets).
+    Here(Range<usize>),
+    /// Une ligne (depuis 0) d'un fichier du projet ; `None` : le fichier vérifié.
+    Line(Option<std::path::PathBuf>, usize),
+}
+
+/// Une étape qui explique une anomalie. `what` dit son rôle (le message vient de l'application,
+/// traduit) :
+/// - `source` : la donnée de la requête HTTP qui entre (`arg` : son texte) ;
+/// - `via` : copiée dans une variable (`arg` : la variable) ;
+/// - `assigned` : la variable reçoit un résultat qui peut manquer (`arg` : la variable) ;
+/// - `declared` : la déclaration de la fonction, méthode ou classe en cause (`arg` : son nom) ;
+/// - `abstract` : la méthode abstraite à écrire (`arg` : son nom) ;
+/// - `first` : la première occurrence d'une clé ou d'un `case` en double (`arg` : son texte) ;
+/// - `example` : ailleurs dans le projet, le cas qui suit la convention (`arg` : ce qui est fait).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub at: Place,
+    pub what: &'static str,
+    pub arg: String,
+}
+
+impl Note {
+    pub fn here(range: Range<usize>, what: &'static str, arg: impl Into<String>) -> Self {
+        Note { at: Place::Here(range), what, arg: arg.into() }
+    }
 }
 
 // ---------------------------------------------------------------- vérifications
@@ -458,7 +527,7 @@ fn args_of<'s>(args: Node, src: &'s [u8]) -> Option<(usize, Vec<(&'s str, Range<
     Some((pos, named))
 }
 
-fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usize, max: Option<usize>, params: &[String], strict_extra: bool) {
+fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usize, max: Option<usize>, params: &[String], strict_extra: bool, decl: Option<Note>) {
     let Some(args) = call.child_by_field_name("arguments").or_else(|| {
         let mut c = call.walk();
         call.named_children(&mut c).find(|x| x.kind() == "arguments")
@@ -468,17 +537,17 @@ fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usiz
     let Some((pos, named)) = args_of(args, cx.src) else { return };
     for (n, r) in &named {
         if !params.is_empty() && max.is_some() && !params.iter().any(|p| p == n) {
-            cx.push(r.clone(), Level::Error, "named-arg-unknown", vec![label.to_string(), format!("${n}")]);
+            cx.push_notes(r.clone(), Level::Error, "named-arg-unknown", vec![label.to_string(), format!("${n}")], decl.clone().into_iter().collect());
         }
     }
     let given = (0..min).filter(|i| *i < pos || params.get(*i).is_some_and(|p| named.iter().any(|(n, _)| n == p))).count();
     if given < min {
-        cx.push(name_node.byte_range(), Level::Error, "too-few-args", vec![label.to_string(), (pos + named.len()).to_string(), min.to_string()]);
+        cx.push_notes(name_node.byte_range(), Level::Error, "too-few-args", vec![label.to_string(), (pos + named.len()).to_string(), min.to_string()], decl.into_iter().collect());
     } else if let Some(max) = max
         && pos > max
     {
         let level = if strict_extra { Level::Error } else { Level::Warning };
-        cx.push(args.byte_range(), level, "too-many-args", vec![label.to_string(), pos.to_string(), max.to_string()]);
+        cx.push_notes(args.byte_range(), level, "too-many-args", vec![label.to_string(), pos.to_string(), max.to_string()], decl.into_iter().collect());
     }
 }
 
@@ -525,14 +594,15 @@ fn visit(cx: &mut Ctx, n: Node) {
             let name = text(f, src);
             let k = key(name);
             let defs = cx.look.functions(&k);
+            let decl = defs.first().map(|d| cx.fn_decl(d, &format!("{name}()")));
             if let Some((min, max, params, dep)) = merged(defs.into_iter()) {
-                check_arity(cx, n, f, &format!("{name}()"), min, max, &params, false);
+                check_arity(cx, n, f, &format!("{name}()"), min, max, &params, false, decl.clone());
                 if dep {
-                    cx.push(f.byte_range(), Level::Info, "deprecated", vec![format!("{name}()")]);
+                    cx.push_notes(f.byte_range(), Level::Info, "deprecated", vec![format!("{name}()")], decl.into_iter().collect());
                 }
             } else if let Some((min, max, params)) = natives().functions.get(&k) {
                 let (min, max, params) = (*min, *max, params.clone());
-                check_arity(cx, n, f, &format!("{name}()"), min, max, &params, true);
+                check_arity(cx, n, f, &format!("{name}()"), min, max, &params, true, None);
             } else if native_function(&k) || CONSTRUCTS.contains(&k.as_str()) || cx.namespaced {
             } else if !cx.guarded("function_exists", &k) {
                 cx.push(f.byte_range(), Level::Error, "unknown-function", vec![format!("{name}()")]);
@@ -557,25 +627,32 @@ fn visit(cx: &mut Ctx, n: Node) {
                 Found::Open => {}
                 Found::No => {
                     if !cx.guarded("method_exists", m) && (explicit || cx.lineage(&ck, false).is_some()) {
-                        cx.push(mname.byte_range(), Level::Error, "unknown-method", vec![m.to_string(), text(scope, src).to_string()]);
+                        // La classe où la méthode a été cherchée : utile quand ce n'est pas celle qu'on croit.
+                        let notes = cx.look.classes(&ck).first().map(|c| Note { at: Place::Line(cx.look.class_file(c), c.line), what: "searched", arg: c.name.clone() });
+                        cx.push_notes(mname.byte_range(), Level::Error, "unknown-method", vec![m.to_string(), text(scope, src).to_string()], notes.into_iter().collect());
                     }
                 }
                 Found::Yes(hits) => {
+                    let decl = |cx: &Ctx, label: &str| hits.first().map(|(c, h)| cx.method_decl(c, h, "declared", label)).into_iter().collect::<Vec<_>>();
                     if let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f)) {
-                        check_arity(cx, n, mname, &label, min, max, &params, false);
+                        check_arity(cx, n, mname, &label, min, max, &params, false, decl(cx, &label).pop());
                     }
                     let encl = enclosing_class(n).and_then(|c| c.child_by_field_name("name")).map(|x| key(text(x, src)));
                     let related = |cx: &Ctx, owner: &str| encl.as_deref().is_some_and(|e| cx.inherits(e, owner) || cx.inherits(owner, e));
                     if explicit && hits.iter().all(|(_, h)| !h.is_static) && !hits.iter().any(|(c, _)| related(cx, &key(&c.name))) {
-                        cx.push(mname.byte_range(), Level::Error, "static-call-instance", vec![label.clone()]);
+                        let notes = decl(cx, &label);
+                        cx.push_notes(mname.byte_range(), Level::Error, "static-call-instance", vec![label.clone()], notes);
                     }
                     if hits.iter().all(|(c, h)| h.vis == Vis::Private && encl.as_deref() != Some(key(&c.name).as_str())) {
-                        cx.push(mname.byte_range(), Level::Error, "private-access", vec![label.clone()]);
+                        let notes = decl(cx, &label);
+                        cx.push_notes(mname.byte_range(), Level::Error, "private-access", vec![label.clone()], notes);
                     } else if hits.iter().all(|(c, h)| h.vis == Vis::Protected && !related(cx, &key(&c.name))) {
-                        cx.push(mname.byte_range(), Level::Error, "protected-access", vec![label.clone()]);
+                        let notes = decl(cx, &label);
+                        cx.push_notes(mname.byte_range(), Level::Error, "protected-access", vec![label.clone()], notes);
                     }
                     if hits.iter().all(|(_, h)| h.f.deprecated) {
-                        cx.push(mname.byte_range(), Level::Info, "deprecated", vec![label]);
+                        let notes = decl(cx, &label);
+                        cx.push_notes(mname.byte_range(), Level::Info, "deprecated", vec![label], notes);
                     }
                 }
             }
@@ -594,8 +671,9 @@ fn visit(cx: &mut Ctx, n: Node) {
                 Found::No if cx.guarded("method_exists", m) || cx.namespaced => {}
                 Found::No => cx.push(mname.byte_range(), Level::Error, "unknown-method", vec![m.to_string(), text(cn, src).to_string()]),
                 Found::Yes(hits) => {
+                    let decl = hits.first().map(|(c, h)| cx.method_decl(c, h, "declared", &format!("{m}()")));
                     if let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f)) {
-                        check_arity(cx, n, mname, &format!("{m}()"), min, max, &params, false);
+                        check_arity(cx, n, mname, &format!("{m}()"), min, max, &params, false, decl);
                     }
                 }
             }
@@ -637,13 +715,15 @@ fn visit(cx: &mut Ctx, n: Node) {
                 return;
             }
             if !defs.is_empty() && defs.iter().all(|d| d.is_abstract || d.kind != ClassKind::Class) {
-                cx.push(cls.byte_range(), Level::Error, "instantiate-abstract", vec![raw.to_string()]);
+                let notes = vec![Note { at: Place::Line(cx.look.class_file(defs[0]), defs[0].line), what: "declared", arg: defs[0].name.clone() }];
+                cx.push_notes(cls.byte_range(), Level::Error, "instantiate-abstract", vec![raw.to_string()], notes);
                 return;
             }
             if let Found::Yes(hits) = cx.method(&ck, "__construct", false)
                 && let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f))
             {
-                check_arity(cx, n, cls, &format!("new {raw}"), min, max, &params, false);
+                let decl = hits.first().map(|(c, h)| cx.method_decl(c, h, "declared", &format!("{}::__construct()", c.name)));
+                check_arity(cx, n, cls, &format!("new {raw}"), min, max, &params, false, decl);
             }
         }
         "class_declaration" => {
@@ -659,18 +739,22 @@ fn visit(cx: &mut Ctx, n: Node) {
             let Some(line) = cx.lineage(&ck, false) else { return };
             let concrete: HashSet<String> = line.iter().filter(|c| c.kind != ClassKind::Interface).flat_map(|c| c.methods.iter().filter(|m| !m.is_abstract).map(|m| m.f.name.to_ascii_lowercase())).collect();
             let mut missing: Vec<String> = Vec::new();
+            let mut notes = Vec::new();
             for c in &line {
                 for m in c.methods.iter().filter(|m| m.is_abstract) {
                     let l = m.f.name.to_ascii_lowercase();
                     if !concrete.contains(&l) && !missing.iter().any(|x| x.eq_ignore_ascii_case(&m.f.name)) {
                         missing.push(m.f.name.clone());
+                        // Où chaque méthode à écrire est déclarée (classe abstraite ou interface).
+                        notes.push(cx.method_decl(c, m, "abstract", &format!("{}::{}()", c.name, m.f.name)));
                     }
                 }
             }
             if !missing.is_empty() {
                 missing.sort();
+                notes.truncate(6);
                 let shown = missing.iter().take(4).map(|m| format!("{m}()")).collect::<Vec<_>>().join(", ");
-                cx.push(name.byte_range(), Level::Error, "abstract-missing", vec![text(name, src).to_string(), shown]);
+                cx.push_notes(name.byte_range(), Level::Error, "abstract-missing", vec![text(name, src).to_string(), shown], notes);
             }
         }
         "if_statement" | "while_statement" | "else_if_clause" => {
@@ -684,29 +768,39 @@ fn visit(cx: &mut Ctx, n: Node) {
             }
         }
         "array_creation_expression" => {
-            let mut seen: HashMap<String, ()> = HashMap::new();
+            let mut seen: HashMap<String, Range<usize>> = HashMap::new();
             let mut c = n.walk();
             for el in n.named_children(&mut c).filter(|e| e.kind() == "array_element_initializer") {
                 if el.named_child_count() != 2 {
                     continue;
                 }
                 let Some(k) = el.named_child(0) else { continue };
-                if let Some(v) = literal_key(k, src)
-                    && seen.insert(v, ()).is_some()
-                {
-                    cx.push(k.byte_range(), Level::Warning, "duplicate-key", vec![text(k, src).to_string()]);
+                let Some(v) = literal_key(k, src) else { continue };
+                match seen.get(&v) {
+                    Some(first) => {
+                        let notes = vec![Note::here(first.clone(), "first", text(k, src))];
+                        cx.push_notes(k.byte_range(), Level::Warning, "duplicate-key", vec![text(k, src).to_string()], notes);
+                    }
+                    None => {
+                        seen.insert(v, k.byte_range());
+                    }
                 }
             }
         }
         "switch_block" => {
-            let mut seen = HashSet::new();
+            let mut seen: HashMap<String, Range<usize>> = HashMap::new();
             let mut c = n.walk();
             for cs in n.named_children(&mut c).filter(|e| e.kind() == "case_statement") {
                 let Some(v) = cs.child_by_field_name("value") else { continue };
-                if let Some(k) = literal_key(v, src)
-                    && !seen.insert(k)
-                {
-                    cx.push(v.byte_range(), Level::Warning, "duplicate-case", vec![text(v, src).to_string()]);
+                let Some(k) = literal_key(v, src) else { continue };
+                match seen.get(&k) {
+                    Some(first) => {
+                        let notes = vec![Note::here(first.clone(), "first", text(v, src))];
+                        cx.push_notes(v.byte_range(), Level::Warning, "duplicate-case", vec![text(v, src).to_string()], notes);
+                    }
+                    None => {
+                        seen.insert(k, v.byte_range());
+                    }
                 }
             }
         }
@@ -766,7 +860,13 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         let mut c = n.walk();
         stack.extend(n.named_children(&mut c));
     }
-    crate::phpflow::check(root, src, &mut cx.out);
+    // `db::row()` sans ligne : false dans l'ancienne API ; une version typée qui renvoie
+    // toujours un tableau ne laisse rien à vérifier.
+    let row_may_fail = match cx.method(&key("db"), "row", true) {
+        Found::Yes(hits) => hits.iter().any(|(_, h)| h.f.may_fail()),
+        _ => true,
+    };
+    crate::phpflow::check(root, src, row_may_fail, &mut cx.out);
     crate::phplogic::check(root, src, &mut cx.out);
     crate::apiknow::check(root, src, &mut cx.out);
     if let Some(n) = look.norms() {
@@ -828,6 +928,60 @@ pub(crate) mod tests {
 
     fn codes(code: &str) -> Vec<&'static str> {
         run(code).into_iter().map(|(c, _)| c).collect()
+    }
+
+    /// Les étapes du premier constat `which` : (rôle, texte visé ou ligne, argument).
+    fn notes(code: &str, which: &str) -> Vec<(&'static str, String, String)> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::syntax::php_language()).unwrap();
+        let tree = parser.parse(code, None).unwrap();
+        let look = Mem { d: declarations(tree.root_node(), code.as_bytes()) };
+        let found = check(tree.root_node(), code.as_bytes(), &look);
+        let f = found.into_iter().find(|f| f.code == which).unwrap_or_else(|| panic!("pas de {which}"));
+        f.notes
+            .into_iter()
+            .map(|n| {
+                let at = match n.at {
+                    Place::Here(r) => code[r].to_string(),
+                    Place::Line(_, l) => format!("l{l}"),
+                };
+                (n.what, at, n.arg)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notes_explain_findings() {
+        // Le chemin d'une donnée de la requête : l'entrée, puis chaque variable traversée.
+        let src = "<?php\nfunction f() {\n  $id = $_GET['id'];\n  $q = 'SELECT * FROM t WHERE id=' . trim($id);\n  db::query($q);\n}\n";
+        let n = notes(src, "sql-injection");
+        assert_eq!(n, vec![("source", "$_GET['id']".into(), "$_GET['id']".into()), ("via", "$id".into(), "$id".into()), ("via", "$q".into(), "$q".into())]);
+        // Directement dans l'appel : rien à expliquer.
+        assert!(notes("<?php\nfunction f() { echo $_GET['x']; }\n", "xss").is_empty());
+        // Le mauvais nombre d'arguments : la déclaration.
+        let n = notes("<?php\n\nfunction g($a, $b) {}\ng(1);\n", "too-few-args");
+        assert_eq!(n, vec![("declared", "l2".into(), "g()".into())]);
+        // Clé en double : la première.
+        let n = notes("<?php\n$a = ['k' => 1, 'x' => 2, 'k' => 3];\n", "duplicate-key");
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0].0, n[0].1.as_str()), ("first", "'k'"));
+        // Méthode abstraite non écrite : où elle est déclarée.
+        let n = notes("<?php\nabstract class A {\n  abstract function run();\n}\nclass B extends A {}\n", "abstract-missing");
+        assert_eq!(n, vec![("abstract", "l2".into(), "A::run()".into())]);
+        // db::row() : la variable qui reçoit le résultat.
+        let n = notes("<?php\nfunction f($id) {\n  $r = db::row(\"SELECT * FROM t WHERE id=$id\");\n  return $r['x'];\n}\n", "unchecked-db-row");
+        assert_eq!(n[0].0, "assigned");
+    }
+
+    #[test]
+    fn db_row_typed_array_is_not_checked() {
+        let body = "function f($id) {\n  $r = db::row(\"SELECT * FROM t WHERE id=$id\");\n  return $r['x'];\n}\n";
+        let old = format!("<?php\nclass db {{ public static function row(string $sql) {{ }} }}\n{body}");
+        assert!(codes(&old).contains(&"unchecked-db-row"));
+        let falsy = format!("<?php\nclass db {{ public static function row(string $sql): array|false {{ }} }}\n{body}");
+        assert!(codes(&falsy).contains(&"unchecked-db-row"));
+        let typed = format!("<?php\nclass db {{ public static function row(string $sql): array {{ }} }}\n{body}");
+        assert!(!codes(&typed).contains(&"unchecked-db-row"), "{:?}", codes(&typed));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::editor::{Diagnostic, Severity};
+use crate::editor::{Diagnostic, Related, Severity};
 use crate::i18n::t;
 use crate::theme;
 use crate::widgets;
@@ -137,6 +137,22 @@ fn rich(text: &str, size: f32, color: Color32, wrap: f32) -> LayoutJob {
     job
 }
 
+/// Un texte sur une ligne, noms en police de code (étiquettes des étapes dans l'éditeur).
+pub fn rich_line(text: &str, size: f32, color: Color32) -> LayoutJob {
+    rich(text, size, color, f32::INFINITY)
+}
+
+/// Où est une étape : « ligne 12 » dans le fichier du diagnostic, « Foo.php:12 » ailleurs.
+pub fn step_place(r: &Related) -> String {
+    match r.path.as_deref().and_then(|p| p.file_name()) {
+        Some(f) => format!("{}:{}", f.to_string_lossy(), r.line + 1),
+        None => crate::i18n::tr!("ligne {}", r.line + 1),
+    }
+}
+
+/// Au plus ce nombre d'étapes dans la carte.
+const CARD_STEPS: usize = 8;
+
 /// La carte de survol des diagnostics `list` (les plus graves d'abord), posée sous `anchor`
 /// et gardée dans l'écran.
 pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
@@ -154,6 +170,10 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
         code: Option<String>,
         text: std::sync::Arc<egui::Galley>,
         notes: Vec<std::sync::Arc<egui::Galley>>,
+        /// Les étapes : libellé et lieu.
+        steps: Vec<(std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>)>,
+        /// Étapes non montrées.
+        more: usize,
     }
     let blocks: Vec<Block> = list
         .iter()
@@ -161,7 +181,17 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
             let p = parts(&d.message);
             let text = ctx.fonts_mut(|f| f.layout_job(rich(p.text, 13.5, theme::TEXT, inner)));
             let notes = p.notes.iter().map(|n| ctx.fonts_mut(|f| f.layout_job(rich(n, 12.5, theme::MUTED, inner - 14.0)))).collect();
-            Block { sev: d.severity, source: d.source, code: p.code.map(str::to_string), text, notes }
+            let steps = d
+                .related
+                .iter()
+                .take(CARD_STEPS)
+                .map(|r| {
+                    let place = ctx.fonts_mut(|f| f.layout_no_wrap(step_place(r), FontId::monospace(11.0), theme::FAINT));
+                    let label = ctx.fonts_mut(|f| f.layout_job(rich(&r.label, 12.5, theme::TEXT, (inner - 26.0 - place.size().x - 10.0).max(120.0))));
+                    (label, place)
+                })
+                .collect();
+            Block { sev: d.severity, source: d.source, code: p.code.map(str::to_string), text, notes, steps, more: d.related.len().saturating_sub(CARD_STEPS) }
         })
         .collect();
     let head_h = 20.0;
@@ -174,15 +204,21 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
     let head_w = |b: &Block| label_w(b) + 24.0 + right_w(b);
     // Trop large pour une ligne : code et source sur la ligne suivante.
     let two_lines = |b: &Block| head_w(b) > inner;
-    let block_h = |b: &Block| head_h + if two_lines(b) { head_h } else { 0.0 } + 6.0 + b.text.size().y + b.notes.iter().map(|n| n.size().y + 4.0).sum::<f32>() + if b.notes.is_empty() { 0.0 } else { 6.0 };
+    let steps_h = |b: &Block| if b.steps.is_empty() { 0.0 } else { 10.0 + 18.0 + b.steps.iter().map(|(l, _)| l.size().y.max(18.0) + 3.0).sum::<f32>() + if b.more > 0 { 18.0 } else { 0.0 } };
+    let block_h = |b: &Block| head_h + if two_lines(b) { head_h } else { 0.0 } + 6.0 + b.text.size().y + b.notes.iter().map(|n| n.size().y + 4.0).sum::<f32>() + if b.notes.is_empty() { 0.0 } else { 6.0 } + steps_h(b);
     let content_w = blocks
         .iter()
-        .map(|b| b.text.size().x.max(b.notes.iter().map(|n| n.size().x + 14.0).fold(0.0, f32::max)).max(260.0).max(if two_lines(b) { label_w(b).max(right_w(b)) } else { head_w(b) }))
+        .map(|b| b.text.size().x.max(b.notes.iter().map(|n| n.size().x + 14.0).fold(0.0, f32::max)).max(b.steps.iter().map(|(l, p)| l.size().x + p.size().x + 36.0).fold(0.0, f32::max)).max(260.0).max(if two_lines(b) { label_w(b).max(right_w(b)) } else { head_w(b) }))
         .fold(0.0, f32::max)
         .min(inner);
     let w = content_w + pad.x * 2.0 + 4.0;
-    // Une inspection avec code : comment changer sa gravité.
-    let hint = blocks.iter().any(|b| b.code.is_some()).then(|| ctx.fonts_mut(|f| f.layout_no_wrap(t("Alt-Entrée ou clic droit dans Problèmes : changer la gravité").to_string(), FontId::proportional(11.5), theme::FAINT)));
+    // Une inspection avec code : comment changer sa gravité ; un chemin : comment le parcourir.
+    let hint_text = if blocks.iter().any(|b| !b.steps.is_empty()) {
+        Some(t("Alt-Entrée : le chemin en multibuffer, ou la gravité"))
+    } else {
+        blocks.iter().any(|b| b.code.is_some()).then(|| t("Alt-Entrée ou clic droit dans Problèmes : changer la gravité"))
+    };
+    let hint = hint_text.map(|h| ctx.fonts_mut(|f| f.layout_no_wrap(h.to_string(), FontId::proportional(11.5), theme::FAINT)));
     let h = blocks.iter().map(block_h).sum::<f32>() + (blocks.len() - 1) as f32 * 17.0 + pad.y * 2.0 + hint.as_ref().map_or(0.0, |g| g.size().y + 10.0);
     let mut min = anchor + vec2(-8.0, 6.0);
     min.x = min.x.min(screen.right() - w - 8.0).max(screen.left() + 8.0);
@@ -236,6 +272,37 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
                 p.text(pos2(x0, y + 1.0), Align2::LEFT_TOP, "→", FontId::proportional(12.5), theme::FAINT);
                 p.galley(pos2(x0 + 14.0, y), n.clone(), theme::MUTED);
                 y += n.size().y + 4.0;
+            }
+        }
+        if !b.steps.is_empty() {
+            // Le chemin : des pastilles numérotées reliées par un fil, le lieu à droite.
+            y += 10.0;
+            p.text(pos2(x0, y + 9.0), Align2::LEFT_CENTER, t("Chemin du problème"), widgets::semibold(11.5), theme::MUTED);
+            y += 18.0;
+            let color = b.sev.color();
+            let cx = x0 + 8.0;
+            let first_c = y + 9.0;
+            let mut last_c = first_c;
+            let mut rows = Vec::new();
+            for (k, (label, place)) in b.steps.iter().enumerate() {
+                let h = label.size().y.max(18.0);
+                rows.push((k + 1, y, label, place));
+                last_c = y + 9.0;
+                y += h + 3.0;
+            }
+            if rows.len() > 1 {
+                p.vline(cx, first_c..=last_c, Stroke::new(1.5, widgets::alpha(color, 0.35)));
+            }
+            for (k, ry, label, place) in rows {
+                let c = pos2(cx, ry + 9.0);
+                p.circle_filled(c, 7.5, color);
+                p.text(c, Align2::CENTER_CENTER, k.to_string(), widgets::semibold(10.0), theme::SOLID);
+                p.galley(pos2(x0 + 22.0, ry + (18.0 - label.rows.first().map_or(label.size().y, |r| r.height())) / 2.0), label.clone(), theme::TEXT);
+                p.galley(pos2(r.right() - pad.x - place.size().x, ry + (18.0 - place.size().y) / 2.0), place.clone(), theme::FAINT);
+            }
+            if b.more > 0 {
+                p.text(pos2(x0 + 22.0, y + 8.0), Align2::LEFT_CENTER, crate::i18n::tr!("… et {} autres étapes", b.more), FontId::proportional(11.5), theme::FAINT);
+                y += 18.0;
             }
         }
     }

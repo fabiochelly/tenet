@@ -269,7 +269,7 @@ mod tests {
         let mut h = Harness::new(&dir, Some(&file));
         h.open(&file);
         h.settle(Duration::from_secs(5));
-        let d = Diagnostic { line: 1, col: 0, end_line: 1, end_col: 4, severity: Severity::Warning, message: "Code jamais atteint [unreachable]".into(), source: "tenet" };
+        let d = Diagnostic { line: 1, col: 0, end_line: 1, end_col: 4, severity: Severity::Warning, message: "Code jamais atteint [unreachable]".into(), source: "tenet", related: Vec::new() };
         h.app.raw_diags.entry(file.clone()).or_default().insert("tenet", vec![d.clone()]);
         h.app.tool_diags.entry(file.clone()).or_default().insert("tenet", vec![d]);
         let t = h.app.editor().unwrap();

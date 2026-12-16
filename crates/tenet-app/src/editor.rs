@@ -52,6 +52,36 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub source: &'static str,
+    /// Les étapes qui expliquent le problème (d'où vient la valeur, par où elle passe, la
+    /// déclaration en cause), dans l'ordre où le code les traverse.
+    pub related: Vec<Related>,
+}
+
+/// Une étape d'un diagnostic, ailleurs dans le fichier ou dans un autre.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Related {
+    /// Le fichier de l'étape ; `None` : celui du diagnostic.
+    pub path: Option<std::path::PathBuf>,
+    /// Ligne et colonne (caractères), depuis 0 ; `col == end_col` sur la même ligne : la ligne
+    /// entière.
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    /// Ce qu'est l'étape, en une phrase courte (noms en `code`).
+    pub label: String,
+}
+
+impl Related {
+    /// Le fichier de l'étape, celui du diagnostic (`file`) par défaut.
+    pub fn file<'a>(&'a self, file: &'a std::path::Path) -> &'a std::path::Path {
+        self.path.as_deref().unwrap_or(file)
+    }
+
+    /// Dans le fichier du diagnostic ?
+    pub fn is_in(&self, file: &std::path::Path) -> bool {
+        self.path.as_deref().is_none_or(|p| p == file)
+    }
 }
 
 impl Diagnostic {
@@ -2584,6 +2614,15 @@ impl EditorView {
         }
         crate::prof::mark(&mut sp, "replis+retours");
         let cursor_lines: HashSet<usize> = doc.sels.iter().map(|s| doc.line_of(s.head)).collect();
+        // Le chemin du problème sous le curseur (le plus grave qui en a un) : ses étapes dans ce
+        // fichier, numérotées dans l'ordre du chemin.
+        let trace: Vec<(usize, &Related, Severity)> = opts
+            .diagnostics
+            .iter()
+            .filter(|d| !d.related.is_empty() && cursor_lines.iter().any(|l| d.line <= *l && *l <= d.end_line.max(d.line)))
+            .max_by_key(|d| d.severity)
+            .map(|d| d.related.iter().enumerate().filter(|(_, r)| doc.path.as_deref().map_or(r.path.is_none(), |p| r.is_in(p))).map(|(k, r)| (k + 1, r, d.severity)).collect())
+            .unwrap_or_default();
         let member = if opts.current_member { doc.member_at(doc.line_of(doc.primary().head)) } else { None };
         crate::prof::mark(&mut sp, "méthode courante");
         let text_painter = ui.painter_at(text_rect);
@@ -3247,6 +3286,35 @@ impl EditorView {
                         hovered_line_y = ry + m.line_h;
                     }
                 }
+            }
+            // Les étapes du chemin du problème sous le curseur : leur code teinté, et au bout de
+            // la ligne leur numéro et ce qu'elles sont.
+            let mut chip_x = tail_x + m.char_w * 2.0;
+            for (k, r, sev) in trace.iter().filter(|(_, r, _)| r.line <= line && line <= r.end_line.max(r.line)) {
+                let color = sev.color();
+                let whole = r.end_line == r.line && r.end_col <= r.col;
+                if !whole {
+                    let a = if r.line == line { r.col.min(line_len) } else { 0 };
+                    let b = if r.end_line == line { r.end_col.min(line_len) } else { line_len };
+                    for (x0, x1, ry) in segs(a, b.max(a + 1).min(line_len.max(a + 1))) {
+                        let rr = Rect::from_min_max(pos2(x0 - 1.0, ry + 1.0), pos2(x1.max(x0 + m.char_w) + 1.0, ry + m.line_h - 1.0));
+                        text_painter.rect(rr, CornerRadius::same(3), crate::widgets::alpha(color, 0.12), Stroke::new(1.0, crate::widgets::alpha(color, 0.45)), StrokeKind::Inside);
+                    }
+                }
+                if r.line != line {
+                    continue;
+                }
+                let font = FontId::proportional((m.font.size * 0.8).max(10.0));
+                let num = ui.fonts_mut(|f| f.layout_no_wrap(k.to_string(), crate::widgets::semibold((m.font.size * 0.72).max(9.5)), theme::EDITOR_BG));
+                let g = ui.fonts_mut(|f| f.layout_job(crate::diagview::rich_line(&r.label, font.size, theme::mix(theme::INLAY_TEXT, color, 0.35))));
+                let d = (m.line_h - 5.0).max(num.size().y + 2.0);
+                let chip = Rect::from_min_size(pos2(chip_x, tail_y + (m.line_h - d) / 2.0), vec2(d + 6.0 + g.size().x + 8.0, d));
+                text_painter.rect(chip, CornerRadius::same((d / 2.0) as u8), theme::mix(theme::EDITOR_BG, color, 0.10), Stroke::new(1.0, crate::widgets::alpha(color, 0.35)), StrokeKind::Inside);
+                let c = pos2(chip.left() + d / 2.0, chip.center().y);
+                text_painter.circle_filled(c, d / 2.0 - 2.0, color);
+                text_painter.galley(c - num.size() / 2.0, num, theme::EDITOR_BG);
+                text_painter.galley(pos2(chip.left() + d + 4.0, chip.center().y - g.size().y / 2.0), g, theme::INLAY_TEXT);
+                chip_x = chip.right() + m.char_w;
             }
             // Une erreur réellement survenue à l'exécution : un éclair à la place du point.
             let ran = opts.diagnostics.iter().filter(|d| d.source == crate::runtime::SOURCE && d.line == line).map(|d| d.severity).max();

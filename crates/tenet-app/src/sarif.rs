@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::editor::{Diagnostic, Severity};
+use crate::editor::{Diagnostic, Related, Severity};
 
 /// Gravité d'un constat, comme la donnent les outils de sécurité.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -95,6 +95,8 @@ pub struct Finding {
     pub commit: Option<String>,
     /// Aussi montré dans le panneau des problèmes (le fichier existe, la ligne est la bonne).
     pub in_problems: bool,
+    /// Les étapes : chemin de la donnée (`codeFlows`), positions liées (`relatedLocations`).
+    pub steps: Vec<Related>,
 }
 
 impl Finding {
@@ -104,7 +106,7 @@ impl Finding {
         if let Some(d) = &self.detail {
             message.push_str(&format!("\n→ {d}"));
         }
-        Diagnostic { line: self.line, col: self.col, end_line: self.end_line, end_col: self.end_col.max(self.col), severity: self.level.severity(), message, source: self.tool }
+        Diagnostic { line: self.line, col: self.col, end_line: self.end_line, end_col: self.end_col.max(self.col), severity: self.level.severity(), message, source: self.tool, related: self.steps.iter().map(|r| Related { path: r.path.clone().filter(|p| Some(p) != self.path.as_ref()), ..r.clone() }).collect() }
     }
 }
 
@@ -295,7 +297,25 @@ pub fn parse_in(text: &str, base: &Path, root: &Path, tool: &'static str) -> Res
             });
             let commit = str_at(res, "/partialFingerprints/commitSha").map(String::from);
             let in_problems = path.as_ref().is_some_and(|p| p.starts_with(root));
-            out.push(Finding { tool, rule: short_rule(&id, tool), level, message, detail, path, line, col, end_line, end_col, url: None, help, commit, in_problems });
+            // Les étapes : le chemin de la donnée, puis les positions liées ; sans le constat lui-même.
+            let flow = res.pointer("/codeFlows/0/threadFlows/0/locations").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.get("location"));
+            let linked = res.get("relatedLocations").and_then(Value::as_array).into_iter().flatten();
+            let mut steps: Vec<Related> = Vec::new();
+            for (loc, is_flow) in flow.map(|l| (l, true)).chain(linked.map(|l| (l, false))) {
+                let Some(phys) = loc.get("physicalLocation") else { continue };
+                let Some(uri) = str_at(phys, "/artifactLocation/uri") else { continue };
+                let Some(p) = resolve(uri, str_at(phys, "/artifactLocation/uriBaseId"), &bases, base) else { continue };
+                let (l, c, el, ec) = region(phys.get("region"));
+                if (Some(&p) == path.as_ref() && l == line) || steps.iter().any(|s| s.path.as_ref() == Some(&p) && s.line == l) {
+                    continue;
+                }
+                let label = str_at(loc, "/message/text").map(tidy).filter(|m| !m.is_empty()).unwrap_or_else(|| if is_flow { crate::i18n::t("Étape du chemin de la donnée") } else { crate::i18n::t("Voir aussi") }.to_string());
+                steps.push(Related { path: Some(p), line: l, col: c, end_line: el, end_col: ec, label });
+                if steps.len() >= 12 {
+                    break;
+                }
+            }
+            out.push(Finding { tool, rule: short_rule(&id, tool), level, message, detail, path, line, col, end_line, end_col, url: None, help, commit, in_problems, steps });
         }
     }
     Ok(out)
@@ -346,6 +366,7 @@ pub fn parse_zap(text: &str) -> Result<Vec<Finding>, String> {
                 help,
                 commit: None,
                 in_problems: false,
+                steps: Vec::new(),
             });
         }
     }

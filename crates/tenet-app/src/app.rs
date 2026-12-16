@@ -606,6 +606,9 @@ impl ChangeTree {
 
 /// La prochaine rangée (`App::side_row`) est hors de la vue : sa place seulement, rien de
 /// calculé ni dessiné. Des milliers de fichiers modifiés ne coûtent ainsi presque rien.
+/// L'action d'Alt-Entrée qui montre le chemin d'un problème en multibuffer.
+const SHOW_TRACE: &str = "Montrer le chemin du problème";
+
 fn skip_row(ui: &mut Ui) -> bool {
     const H: f32 = 26.0;
     if ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), H))) {
@@ -2014,6 +2017,20 @@ impl App {
         }
     }
 
+    /// Le chemin du problème sous le curseur (le plus grave qui en a un) en multibuffer : le
+    /// problème, puis chaque étape, marquée, dans l'ordre du chemin.
+    fn show_trace(&mut self) {
+        let Some((path, line)) = self.editor().and_then(|t| Some((t.doc.path.clone()?, t.doc.line_of(t.doc.primary().head)))) else { return };
+        let Some(d) = self.active_diagnostics().into_iter().filter(|d| !d.related.is_empty() && d.line <= line && line <= d.end_line.max(d.line)).max_by_key(|d| d.severity) else { return };
+        let mark = |l: usize, c: usize, el: usize, ec: usize| if el == l && ec > c { vec![(l, c..ec)] } else { Vec::new() };
+        let mut locs = vec![crate::multibuffer::Loc { path: path.clone(), lines: d.line..d.end_line.max(d.line) + 1, marks: mark(d.line, d.col, d.end_line, d.end_col) }];
+        for r in &d.related {
+            locs.push(crate::multibuffer::Loc { path: r.file(&path).to_path_buf(), lines: r.line..r.end_line.max(r.line) + 1, marks: mark(r.line, r.col, r.end_line, r.end_col) });
+        }
+        let title = tr!("Chemin : {}", crate::diagview::parts(&d.message).text.chars().take(50).collect::<String>());
+        self.open_multibuffer(title, crate::multibuffer::Origin::Problems, locs, HashMap::new());
+    }
+
     /// Le menu Alt-Entrée : intentions, refactorisations, et pour le diagnostic de la ligne,
     /// les façons de l'ignorer. `at` : où l'ouvrir (sinon sous le curseur).
     fn show_intentions(&mut self, at: Option<egui::Pos2>) {
@@ -2043,6 +2060,11 @@ impl App {
                 items.extend(type_intentions(&mut t.doc, d));
             }
             items.extend(refactor::intentions(&t.doc));
+            // Un problème qui a un chemin (d'où vient la valeur, la déclaration en cause) : le
+            // montrer en multibuffer, en tête.
+            if here.iter().any(|d| !d.related.is_empty()) {
+                items.insert(0, tenet_core::intentions::Intention { title: SHOW_TRACE, edits: Vec::new(), caret: None });
+            }
             // Une erreur survenue à l'exécution sur la ligne : l'oublier (rien n'est écrit).
             if here.iter().any(|d| d.source == crate::runtime::SOURCE) {
                 items.insert(0, tenet_core::intentions::Intention { title: crate::runtime::FORGET, edits: Vec::new(), caret: None });
@@ -4433,7 +4455,7 @@ impl App {
                             Some(kind) => tr!("Syntaxe : « {} » manquant", kind),
                             None => crate::i18n::t("Erreur de syntaxe").to_string(),
                         };
-                        Diagnostic { line, col, end_line, end_col, severity: Severity::Error, message, source: crate::i18n::t("syntaxe") }
+                        Diagnostic { line, col, end_line, end_col, severity: Severity::Error, message, source: crate::i18n::t("syntaxe"), related: Vec::new() }
                     })
                     .collect();
                 t.syntax = (v, diags);
@@ -7275,6 +7297,17 @@ impl App {
                     }
                     if let Some(pos) = resp.hover_pos() {
                         crate::diagview::card(ui, pos + vec2(0.0, 12.0), &[*d]);
+                    }
+                    // Les étapes du chemin du problème, sous lui : un clic y mène.
+                    for (k, r) in d.related.iter().take(8).enumerate() {
+                        if skip_row(ui) {
+                            continue;
+                        }
+                        let label = format!("{}. {}", k + 1, r.label.replace('`', ""));
+                        let step = Self::side_row(ctx, ui, 52.0, None, &label, &crate::diagview::step_place(r), None, false);
+                        if step.clicked() {
+                            open = Some((r.file(path).to_path_buf(), Some((r.line, r.col))));
+                        }
                     }
                     // Clic droit : la gravité de cette inspection.
                     if let Some(code) = crate::suppress::code_of(d) {
@@ -10394,6 +10427,8 @@ impl App {
                     if let Some((l, code, problem)) = self.triage_target(&here) {
                         self.triage_start(ctx, l, code, problem);
                     }
+                } else if it.title == SHOW_TRACE && it.edits.is_empty() {
+                    self.show_trace();
                 } else if it.title == crate::runtime::FORGET && it.edits.is_empty() {
                     let at = self.editor().and_then(|t| Some((t.doc.path.clone()?, t.doc.line_of(t.doc.primary().head))));
                     if let Some((path, line)) = at {
@@ -11898,7 +11933,7 @@ mod type_tests {
         let src = "<?php\nclass A {\n    private function is_array_of_int(mixed $a): bool {\n        return true;\n    }\n    public function f(): bool {\n        $data = $x[$k] ?? false;\n        if ($this->is_array_of_int($data)) {\n            foreach ($data as $id) echo $id;\n        }\n    }\n}\n";
         let line = 8;
         let col = src.lines().nth(line).unwrap().find("$data").unwrap();
-        let d = Diagnostic { line, col, end_line: line, end_col: col + 5, severity: Severity::Error, message: "x [invalid-iterator]".into(), source: "Mago" };
+        let d = Diagnostic { line, col, end_line: line, end_col: col + 5, severity: Severity::Error, message: "x [invalid-iterator]".into(), source: "Mago", related: Vec::new() };
         let mut doc = Document::new(src, Language::Php);
         let items = type_intentions(&mut doc, &d);
         assert_eq!(items.len(), 2);
@@ -11915,7 +11950,7 @@ mod type_tests {
         let src = "<?php\nfunction f($x) {\n    $data = $x;\n    foreach ($data['queries'] as $sql) echo $sql;\n}\n";
         let line = 3;
         let col = src.lines().nth(line).unwrap().find("$data").unwrap();
-        let d = Diagnostic { line, col, end_line: line, end_col: col + 16, severity: Severity::Warning, message: "x [invalid-iterator]".into(), source: "Mago" };
+        let d = Diagnostic { line, col, end_line: line, end_col: col + 16, severity: Severity::Warning, message: "x [invalid-iterator]".into(), source: "Mago", related: Vec::new() };
         let mut doc = Document::new(src, Language::Php);
         let items = type_intentions(&mut doc, &d);
         let mut a = Document::new(src, Language::Php);
@@ -11944,7 +11979,7 @@ mod suppress_tests {
         for pick in 0..3 {
             let text = run(pick);
             let line = text.lines().position(|l| l.contains("echo $t")).unwrap();
-            let d = Diagnostic { line, col: 8, end_line: line, end_col: 10, severity: Severity::Warning, message: "x [possibly-null-array-access]".into(), source: "Mago" };
+            let d = Diagnostic { line, col: 8, end_line: line, end_col: 10, severity: Severity::Warning, message: "x [possibly-null-array-access]".into(), source: "Mago", related: Vec::new() };
             assert!(crate::suppress::filter(Some(&text), Language::Php, vec![d], &[]).is_empty(), "choix {pick}");
         }
     }

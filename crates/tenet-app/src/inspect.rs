@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use tenet_core::phpcheck::{self, ClassInfo, Decls, FnInfo, Finding, Level, Lookup, key};
+use tenet_core::phpcheck::{self, ClassInfo, Decls, FnInfo, Finding, Level, Lookup, Note, Place, key};
 
-use crate::editor::{Diagnostic, Severity};
+use crate::editor::{Diagnostic, Related, Severity};
 use crate::i18n::{t, tr};
 use crate::project::ProjectIndex;
 use tenet_core::index::FileIndex;
@@ -42,6 +42,28 @@ impl Lookup for View<'_> {
     }
     fn norms(&self) -> Option<&tenet_core::beliefs::Norms> {
         self.index.map(|i| &*i.norms)
+    }
+    fn class_file(&self, c: &ClassInfo) -> Option<PathBuf> {
+        self.index?.php_class_file(c).cloned()
+    }
+    fn function_file(&self, f: &FnInfo) -> Option<PathBuf> {
+        self.index?.php_function_file(f).cloned()
+    }
+}
+
+/// La phrase d'une étape d'une anomalie.
+pub fn note_label(n: &Note) -> String {
+    let a = short(&n.arg);
+    match n.what {
+        "source" => tr!("Entrée de la requête HTTP : `{}`", a),
+        "via" => tr!("Copiée dans `{}`", a),
+        "assigned" => tr!("`{}` reçoit ici un résultat qui peut manquer", a),
+        "declared" => tr!("Déclaration de `{}`", a),
+        "searched" => tr!("Classe `{}` : la méthode n'y est pas, ni dans ses parents", a),
+        "abstract" => tr!("Méthode abstraite à écrire : `{}`", a),
+        "first" => tr!("Première occurrence de `{}`", a),
+        "example" => t("Ailleurs dans le projet, la convention est suivie").to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -138,8 +160,9 @@ pub fn message(f: &Finding) -> String {
     format!("{m} [{}]", f.code)
 }
 
-/// Les anomalies en diagnostics (lignes, colonnes en caractères).
-fn diagnostics(found: &[Finding], text: &str) -> Vec<Diagnostic> {
+/// Les anomalies en diagnostics (lignes, colonnes en caractères) ; `root` rend absolus les
+/// chemins des étapes, relatifs dans l'index.
+fn diagnostics(found: &[Finding], text: &str, root: &Path, file: &Path) -> Vec<Diagnostic> {
     let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let pos = |b: usize| {
         let b = b.min(text.len());
@@ -157,7 +180,19 @@ fn diagnostics(found: &[Finding], text: &str) -> Vec<Diagnostic> {
                 Level::Weak => Severity::Weak,
                 Level::Info => Severity::Info,
             };
-            Diagnostic { line, col, end_line, end_col, severity, message: message(f), source: SOURCE }
+            let related = f
+                .notes
+                .iter()
+                .map(|n| match &n.at {
+                    Place::Here(r) => {
+                        let (line, col) = pos(r.start);
+                        let (end_line, end_col) = pos(r.end.max(r.start + 1));
+                        Related { path: None, line, col, end_line, end_col, label: note_label(n) }
+                    }
+                    Place::Line(p, l) => Related { path: p.as_ref().map(|p| root.join(p)).filter(|p| p != file), line: *l, col: 0, end_line: *l, end_col: 0, label: note_label(n) },
+                })
+                .collect();
+            Diagnostic { line, col, end_line, end_col, severity, message: message(f), source: SOURCE, related }
         })
         .collect()
 }
@@ -266,7 +301,8 @@ fn changed_files(prev: &Swept, ix: &ProjectIndex) -> Option<(Vec<PathBuf>, Vec<P
 const DISK_MAGIC: &[u8; 8] = b"TENETINS";
 
 /// Un diagnostic tel que gardé sur disque : lignes, colonnes, gravité, message.
-type DiskDiag = (usize, usize, usize, usize, u8, String);
+type DiskDiag = (usize, usize, usize, usize, u8, String, Vec<DiskRelated>);
+type DiskRelated = (Option<PathBuf>, usize, usize, usize, usize, String);
 
 /// Les derniers diagnostics de chaque fichier PHP du projet, avec la date et la taille du
 /// fichier vérifié.
@@ -306,19 +342,22 @@ fn to_disk(d: &[Diagnostic]) -> Vec<DiskDiag> {
         Severity::Info => 0,
         Severity::Weak => 3,
     };
-    d.iter().map(|d| (d.line, d.col, d.end_line, d.end_col, code(d.severity), d.message.clone())).collect()
+    d.iter()
+        .map(|d| (d.line, d.col, d.end_line, d.end_col, code(d.severity), d.message.clone(), d.related.iter().map(|r| (r.path.clone(), r.line, r.col, r.end_line, r.end_col, r.label.clone())).collect()))
+        .collect()
 }
 
 fn from_disk(d: &[DiskDiag]) -> Vec<Diagnostic> {
     d.iter()
-        .map(|(line, col, end_line, end_col, sev, message)| {
+        .map(|(line, col, end_line, end_col, sev, message, related)| {
             let severity = match sev {
                 2 => Severity::Error,
                 1 => Severity::Warning,
                 3 => Severity::Weak,
                 _ => Severity::Info,
             };
-            Diagnostic { line: *line, col: *col, end_line: *end_line, end_col: *end_col, severity, message: message.clone(), source: SOURCE }
+            let related = related.iter().map(|(path, line, col, end_line, end_col, label)| Related { path: path.clone(), line: *line, col: *col, end_line: *end_line, end_col: *end_col, label: label.clone() }).collect();
+            Diagnostic { line: *line, col: *col, end_line: *end_line, end_col: *end_col, severity, message: message.clone(), source: SOURCE, related }
         })
         .collect()
 }
@@ -417,7 +456,7 @@ impl Inspector {
                         .enumerate()
                         .map(|(i, p)| {
                             let f = by.remove(&i).unwrap_or_default();
-                            let d = if f.is_empty() { Vec::new() } else { diagnostics(&f, &std::fs::read_to_string(p).unwrap_or_default()) };
+                            let d = if f.is_empty() { Vec::new() } else { diagnostics(&f, &std::fs::read_to_string(p).unwrap_or_default(), &root, p) };
                             (p.clone(), d)
                         })
                         .collect();
@@ -484,7 +523,7 @@ impl Inspector {
             // Copiés sur le fil du calcul : 10 Mo de texte et des dizaines de milliers de
             // déclarations coûtaient une image.
             let rope = doc.rope.clone();
-            let (tx, ctx, path, rel) = (self.tx.clone(), ctx.clone(), path.to_path_buf(), path.strip_prefix(root).unwrap_or(path).to_path_buf());
+            let (tx, ctx, path, rel, root) = (self.tx.clone(), ctx.clone(), path.to_path_buf(), path.strip_prefix(root).unwrap_or(path).to_path_buf(), root.to_path_buf());
             std::thread::spawn(move || {
                 let text = rope.to_string();
                 let read;
@@ -497,7 +536,8 @@ impl Inspector {
                 };
                 let view = View { index: index.as_deref(), skip: Some(&rel), live: Some(live) };
                 let found = phpcheck::check(tree.root_node(), text.as_bytes(), &view);
-                let _ = tx.send(Msg::File(path, version, diagnostics(&found, &text)));
+                let d = diagnostics(&found, &text, &root, &path);
+                let _ = tx.send(Msg::File(path, version, d));
                 ctx.request_repaint();
             });
         }
@@ -516,7 +556,7 @@ pub(crate) fn decls_print_for_bench(ix: &ProjectIndex) -> u64 {
 pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf, Vec<Diagnostic>)> {
     let view = View { index: Some(ix), skip: None, live: None };
     let mut by: HashMap<usize, Vec<Finding>> = phpcheck::check_all(files, &view).into_iter().collect();
-    files.iter().enumerate().map(|(i, p)| (p.clone(), diagnostics(&by.remove(&i).unwrap_or_default(), &std::fs::read_to_string(p).unwrap_or_default()))).collect()
+    files.iter().enumerate().map(|(i, p)| (p.clone(), diagnostics(&by.remove(&i).unwrap_or_default(), &std::fs::read_to_string(p).unwrap_or_default(), Path::new(""), p))).collect()
 }
 
 #[cfg(test)]
@@ -527,7 +567,7 @@ mod tests {
     /// ignore les numéros de ligne et suit une signature changée.
     #[test]
     fn disk_results_round_trip_and_print() {
-        let d = vec![Diagnostic { line: 3, col: 1, end_line: 3, end_col: 9, severity: Severity::Warning, message: "m [x]".into(), source: SOURCE }];
+        let d = vec![Diagnostic { line: 3, col: 1, end_line: 3, end_col: 9, severity: Severity::Warning, message: "m [x]".into(), source: SOURCE, related: Vec::new() }];
         let back = from_disk(&to_disk(&d));
         assert_eq!(format!("{back:?}"), format!("{d:?}"));
         let decl = |line: usize, min: usize| FileIndex { php: Decls { functions: vec![FnInfo { name: "f".into(), min, line, ..Default::default() }], classes: Vec::new() }, ..Default::default() };

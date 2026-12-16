@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::editor::{Diagnostic, Severity};
+use crate::editor::{Diagnostic, Related, Severity};
 use crate::settings::Settings;
 
 /// Clé des résultats : la même que pour Mago lancé fichier par fichier, que ceux-ci remplacent.
@@ -145,11 +145,25 @@ pub(crate) fn diagnostics(issues: &[Value]) -> Vec<Diagnostic> {
             let n = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
             let code = d.get("code").and_then(Value::as_str).unwrap_or("");
             let (severity, message) = message(d, code, SURE_ERRORS.contains(&code))?;
-            Some(Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL })
+            Some(Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL, related: related(d) })
         })
         .collect();
     crate::phpmsg::mago_dedupe(&mut out);
     out
+}
+
+/// Les étapes d'un constat de Mago (ses annotations secondaires), libellés traduits.
+fn related(d: &Value) -> Vec<Related> {
+    d.get("related")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let n = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let label = r.get("label").and_then(Value::as_str).unwrap_or("");
+            Related { path: r.get("path").and_then(Value::as_str).map(PathBuf::from), line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), label: crate::phpmsg::mago_label(label) }
+        })
+        .collect()
 }
 
 /// Gravité et texte d'un constat de Mago (`None` : bruit écarté). La phrase claire remplace le

@@ -180,7 +180,7 @@ fn collect(root: &Path, php: &[PathBuf], js: &[PathBuf], py: &[PathBuf], setting
             .take(50)
             .map(|(r, _)| {
                 let (line, col) = doc.line_col(r.start);
-                Diagnostic { line, col, end_line: line, end_col: col + 1, severity: Severity::Error, message: "Erreur de syntaxe".into(), source: "syntaxe" }
+                Diagnostic { line, col, end_line: line, end_col: col + 1, severity: Severity::Error, message: "Erreur de syntaxe".into(), source: "syntaxe", related: Vec::new() }
             })
             .collect();
         per.entry(p.clone()).or_default().insert("syntaxe", list);

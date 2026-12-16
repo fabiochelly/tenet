@@ -390,13 +390,13 @@ fn parse_phpstan(v: &Value) -> Vec<Diagnostic> {
                 if clear.is_some() {
                     message = format!("{message}\n→ PHPStan : {original}");
                 }
-                out.push(Diagnostic { line, col: 0, end_line: line, end_col: 0, severity, message, source: "PHPStan" });
+                out.push(Diagnostic { line, col: 0, end_line: line, end_col: 0, severity, message, source: "PHPStan", related: Vec::new() });
             }
         }
     }
     for e in v.get("errors").and_then(Value::as_array).into_iter().flatten() {
         if let Some(msg) = e.as_str() {
-            out.push(Diagnostic { line: 0, col: 0, end_line: 0, end_col: 0, severity: Severity::Warning, message: msg.to_string(), source: "PHPStan" });
+            out.push(Diagnostic { line: 0, col: 0, end_line: 0, end_col: 0, severity: Severity::Warning, message: msg.to_string(), source: "PHPStan", related: Vec::new() });
         }
     }
     out
@@ -427,7 +427,7 @@ fn parse_ruff(v: &Value) -> Vec<Diagnostic> {
                 Some(clear) => format!("{clear} [{code}]\n→ ruff : {original}"),
                 None => format!("{original} [{code}]"),
             };
-            Diagnostic { line, col, end_line, end_col, severity, message, source: "ruff" }
+            Diagnostic { line, col, end_line, end_col, severity, message, source: "ruff", related: Vec::new() }
         })
         .collect()
 }
@@ -455,7 +455,7 @@ fn parse_mago(v: &Value, text: &str) -> Vec<Diagnostic> {
             let code = d.get("code").and_then(Value::as_str).unwrap_or("");
             // Mêmes règles que le Mago résident : seules les erreurs sûres restent rouges.
             let (severity, message) = crate::magod::message(d, code, crate::magod::SURE_ERRORS.contains(&code))?;
-            Some(Diagnostic { line, col, end_line, end_col, severity, message, source: "Mago" })
+            Some(Diagnostic { line, col, end_line, end_col, severity, message, source: "Mago", related: Vec::new() })
         })
         .collect();
     crate::phpmsg::mago_dedupe(&mut out);
@@ -490,7 +490,7 @@ fn parse_ty(v: &Value) -> Vec<Diagnostic> {
                 Some(clear) => format!("{clear} [{code}]\n→ ty : {text}"),
                 None => format!("{text} [{code}]"),
             };
-            Diagnostic { line, col, end_line, end_col, severity, message, source: "ty" }
+            Diagnostic { line, col, end_line, end_col, severity, message, source: "ty", related: Vec::new() }
         })
         .collect()
 }
@@ -516,7 +516,7 @@ fn parse_oxlint(v: &Value) -> Vec<Diagnostic> {
             if let Some(help) = d.get("help").and_then(Value::as_str) {
                 message = format!("{message}\n→ {help}");
             }
-            Diagnostic { line, col, end_line: line, end_col: col + len, severity, message, source: "oxlint" }
+            Diagnostic { line, col, end_line: line, end_col: col + len, severity, message, source: "oxlint", related: Vec::new() }
         })
         .collect()
 }
@@ -563,7 +563,7 @@ fn parse_pyright(v: &Value) -> Vec<Diagnostic> {
             if let Some(rule) = d.get("rule").and_then(Value::as_str) {
                 message = format!("{message} [{rule}]");
             }
-            Diagnostic { line, col, end_line, end_col, severity, message, source: "basedpyright" }
+            Diagnostic { line, col, end_line, end_col, severity, message, source: "basedpyright", related: Vec::new() }
         })
         .collect()
 }

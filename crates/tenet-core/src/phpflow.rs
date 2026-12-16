@@ -18,11 +18,11 @@
 //! passe par une fonction inconnue, un cast numérique ou une condition (`if`, `preg_match`…)
 //! est considérée comme vérifiée.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::phpcheck::{Finding, Level};
+use crate::phpcheck::{Finding, Level, Note};
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
@@ -75,10 +75,13 @@ fn scopes<'t>(root: Node<'t>) -> Vec<Node<'t>> {
     out
 }
 
-pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
+/// `row_may_fail` : `db::row()` du projet peut renvoyer false (sinon `unchecked-db-row` se tait).
+pub fn check(root: Node, src: &[u8], row_may_fail: bool, out: &mut Vec<Finding>) {
     for scope in scopes(root) {
         let nodes = scope_nodes(scope);
-        db_row(&nodes, src, out);
+        if row_may_fail {
+            db_row(&nodes, src, out);
+        }
         taint(&nodes, src, out);
     }
     let mut stack = vec![root];
@@ -188,7 +191,7 @@ fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
         if guarded_read(sub, src) {
             continue;
         }
-        out.push(Finding { range: sub.byte_range(), level: Level::Warning, code: "unchecked-db-row", args: vec![var.to_string(), text(sub, src).to_string()] });
+        out.push(Finding { range: sub.byte_range(), level: Level::Warning, code: "unchecked-db-row", args: vec![var.to_string(), text(sub, src).to_string()], notes: vec![Note::here(a.byte_range(), "assigned", var)] });
     }
 }
 
@@ -227,7 +230,7 @@ fn unreachable(block: Node, src: &[u8], out: &mut Vec<Finding>) {
         }
         let what = text(*s, src).split(['(', ';', ' ']).next().unwrap_or("").to_string();
         let first_line = text(*next, src).lines().next().unwrap_or("");
-        out.push(Finding { range: next.start_byte()..next.start_byte() + first_line.len(), level: Level::Warning, code: "unreachable", args: vec![what] });
+        out.push(Finding { range: next.start_byte()..next.start_byte() + first_line.len(), level: Level::Warning, code: "unreachable", args: vec![what], notes: Vec::new() });
         break;
     }
 }
@@ -270,7 +273,7 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
                     continue;
                 }
                 if word_count(all, n) <= 1 {
-                    out.push(Finding { range: name.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("{n}()")] });
+                    out.push(Finding { range: name.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("{n}()")], notes: Vec::new() });
                 }
             }
             "property_declaration" if !dynamic_props => {
@@ -279,7 +282,7 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
                     let Some(v) = el.named_child(0).filter(|v| v.kind() == "variable_name") else { continue };
                     let n = text(v, src).trim_start_matches('$');
                     if word_count(all, n) <= 1 {
-                        out.push(Finding { range: v.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("${n}")] });
+                        out.push(Finding { range: v.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("${n}")], notes: Vec::new() });
                     }
                 }
             }
@@ -310,7 +313,7 @@ fn loose_numeric(n: Node, src: &[u8], out: &mut Vec<Finding>) {
             !a.is_empty() && !b.is_empty() && a.bytes().all(|x| x.is_ascii_digit()) && b.bytes().all(|x| x.is_ascii_digit())
         };
         if leading_zero || exponent {
-            out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "loose-numeric-string", args: vec![raw.to_string(), o.to_string()] });
+            out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "loose-numeric-string", args: vec![raw.to_string(), o.to_string()], notes: Vec::new() });
             return;
         }
     }
@@ -328,16 +331,39 @@ const SOURCES: &[&str] = &["$_GET", "$_POST", "$_REQUEST", "$_COOKIE"];
 
 struct Taint<'s> {
     src: &'s [u8],
-    vars: HashSet<String>,
+    /// Variables qui portent une donnée de la requête → le chemin qui l'y a menée.
+    vars: HashMap<String, Vec<Note>>,
+}
+
+/// Une donnée de la requête trouvée dans une expression : son nom, et le chemin depuis l'entrée
+/// (entrée, puis variables traversées).
+type Flow = (String, Vec<Note>);
+
+/// Au plus tant d'étapes : l'entrée, puis les dernières variables traversées.
+const MAX_STEPS: usize = 8;
+
+/// Le chemin de `flow` prolongé par la variable `var` (son nœud à gauche de l'affectation).
+fn through(mut steps: Vec<Note>, var: Node, src: &[u8]) -> Vec<Note> {
+    let name = text(var, src);
+    // `$x = trim($x)` : la même variable, pas une nouvelle étape.
+    if steps.last().is_some_and(|n| n.what == "via" && n.arg == name) {
+        return steps;
+    }
+    steps.push(Note::here(var.byte_range(), "via", name));
+    if steps.len() > MAX_STEPS {
+        steps.drain(1..steps.len() - (MAX_STEPS - 1));
+    }
+    steps
 }
 
 impl Taint<'_> {
-    /// L'expression porte-t-elle une donnée de la requête non vérifiée ? Rend le nom de la source.
+    /// L'expression porte-t-elle une donnée de la requête non vérifiée ? Rend le nom de la source
+    /// et le chemin depuis l'entrée.
     ///
     /// Sans récursion : chaque forme rend sa réponse, ou s'en remet à des sous-expressions dans
     /// l'ordre (la première qui répond l'emporte), d'où un parcours en profondeur sur une pile.
     /// `'a' . $x . 'b' . …` sur des milliers de termes est un arbre aussi profond.
-    fn of(&self, n: Node) -> Option<String> {
+    fn of(&self, n: Node) -> Option<Flow> {
         let src = self.src;
         let mut stack = vec![n];
         let mut next: Vec<Node> = Vec::new();
@@ -346,8 +372,13 @@ impl Taint<'_> {
             match n.kind() {
                 "variable_name" => {
                     let v = text(n, src);
-                    if SOURCES.contains(&v) || self.vars.contains(v) {
-                        return Some(v.to_string());
+                    if SOURCES.contains(&v) {
+                        // `$_GET['id']` plutôt que `$_GET` seul.
+                        let at = n.parent().filter(|p| p.kind() == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == n.id())).unwrap_or(n);
+                        return Some((v.to_string(), vec![Note::here(at.byte_range(), "source", text(at, src))]));
+                    }
+                    if let Some(steps) = self.vars.get(v) {
+                        return Some((v.to_string(), steps.clone()));
                     }
                 }
                 "subscript_expression" => {
@@ -356,7 +387,7 @@ impl Taint<'_> {
                             let k = n.named_child(1).map_or("", |k| text(k, src));
                             let k = k.trim_matches(['\'', '"']);
                             if k.starts_with("HTTP_") || matches!(k, "REQUEST_URI" | "QUERY_STRING" | "PHP_SELF" | "PATH_INFO") {
-                                return Some(format!("$_SERVER['{k}']"));
+                                return Some((format!("$_SERVER['{k}']"), vec![Note::here(n.byte_range(), "source", text(n, src))]));
                             }
                         } else {
                             next.push(obj);
@@ -438,15 +469,18 @@ fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
 }
 
 fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
-    let mut t = Taint { src, vars: HashSet::new() };
+    let mut t = Taint { src, vars: HashMap::new() };
     // Rien à suivre dans une portée qui ne lit pas la requête.
     if !nodes.iter().any(|n| n.kind() == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
         return;
     }
     let mut reported: HashSet<usize> = HashSet::new();
-    let mut report = |out: &mut Vec<Finding>, node: Node, code: &'static str, what: String| {
+    let mut report = |out: &mut Vec<Finding>, node: Node, code: &'static str, (what, steps): Flow| {
         if reported.insert(node.start_byte()) {
-            out.push(Finding { range: node.byte_range(), level: Level::Warning, code, args: vec![what] });
+            // Les étapes dans l'expression signalée elle-même n'apprennent rien.
+            let r = node.byte_range();
+            let notes = steps.into_iter().filter(|n| !matches!(&n.at, crate::phpcheck::Place::Here(x) if x.start >= r.start && x.end <= r.end)).collect();
+            out.push(Finding { range: r, level: Level::Warning, code, args: vec![what], notes });
         }
     };
     for &n in nodes {
@@ -466,9 +500,9 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
                     continue;
                 }
                 let name = text(l, src).to_string();
-                let dirty = t.of(r).is_some();
-                if dirty {
-                    t.vars.insert(name);
+                if let Some((_, steps)) = t.of(r) {
+                    let steps = through(steps, l, src);
+                    t.vars.insert(name, steps);
                 } else if n.kind() == "assignment_expression" {
                     t.vars.remove(&name);
                 }
@@ -478,14 +512,20 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
                 let mut c = n.walk();
                 let kids: Vec<Node> = n.named_children(&mut c).collect();
                 if let Some(first) = kids.first()
-                    && t.of(*first).is_some()
+                    && let Some((_, steps)) = t.of(*first)
                 {
                     for k in kids.iter().skip(1).take(2) {
-                        let mut vs = Vec::new();
-                        if k.kind() != "compound_statement" {
-                            vars_in(*k, src, &mut vs);
+                        if k.kind() == "compound_statement" {
+                            continue;
                         }
-                        t.vars.extend(vs.into_iter().map(String::from));
+                        let mut stack = vec![*k];
+                        while let Some(x) = stack.pop() {
+                            if x.kind() == "variable_name" {
+                                t.vars.insert(text(x, src).to_string(), through(steps.clone(), x, src));
+                            }
+                            let mut c = x.walk();
+                            stack.extend(x.named_children(&mut c));
+                        }
                     }
                 }
             }
@@ -605,7 +645,7 @@ fn http_client_call(n: Node, src: &[u8]) -> Option<usize> {
 }
 
 impl Taint<'_> {
-    fn of_shell(&self, n: Node) -> Option<String> {
+    fn of_shell(&self, n: Node) -> Option<Flow> {
         let mut c = n.walk();
         let kids: Vec<Node> = n.named_children(&mut c).collect();
         kids.into_iter().find_map(|k| self.of(k))

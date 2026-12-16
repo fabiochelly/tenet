@@ -76,6 +76,20 @@ fn issue_json(db: &mago_database::ReadDatabase, i: &Issue) -> Option<(FileId, Va
     let f = db.get_ref(&s.file_id).ok()?;
     let (line, col) = line_col(f, s.start.offset);
     let (end_line, end_col) = line_col(f, s.end.offset.max(s.start.offset + 1));
+    // Les autres annotations : d'où vient la valeur, la déclaration en cause… (étapes du constat).
+    let related: Vec<Value> = i
+        .annotations
+        .iter()
+        .filter(|o| !std::ptr::eq(*o, a) && o.span != s)
+        .filter_map(|o| {
+            let of = db.get_ref(&o.span.file_id).ok()?;
+            let (line, col) = line_col(of, o.span.start.offset);
+            let (end_line, end_col) = line_col(of, o.span.end.offset.max(o.span.start.offset + 1));
+            let path = (o.span.file_id != s.file_id).then(|| of.path.clone()).flatten();
+            Some(json!({"path": path, "line": line, "col": col, "end_line": end_line, "end_col": end_col, "label": o.message.as_deref().unwrap_or("")}))
+        })
+        .take(8)
+        .collect();
     Some((
         s.file_id,
         json!({
@@ -85,6 +99,7 @@ fn issue_json(db: &mago_database::ReadDatabase, i: &Issue) -> Option<(FileId, Va
             "notes": i.notes,
             "help": i.help,
             "line": line, "col": col, "end_line": end_line, "end_col": end_col,
+            "related": related,
         }),
     ))
 }
@@ -101,6 +116,9 @@ fn git_ignored(root: &Path) -> Vec<String> {
     };
     String::from_utf8_lossy(&out.stdout)
         .lines()
+        // Un fichier PHP ignoré seul (secrets.php, config.local.php) est chargé par le code : ses
+        // constantes et fonctions existent. Seuls les dossiers ignorés (copies, caches) sont écartés.
+        .filter(|l| l.ends_with('/') || !l.ends_with(".php"))
         .map(|l| l.trim_end_matches('/'))
         // vendor/ est souvent ignoré par git, mais ses symboles servent à l'analyse.
         .filter(|l| !l.is_empty() && *l != "vendor" && !l.starts_with("vendor/"))

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tenet_core::{Document, Language};
 use serde_json::{Value, json};
 
-use crate::editor::{Diagnostic, Severity};
+use crate::editor::{Diagnostic, Related, Severity};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Family {
@@ -308,7 +308,7 @@ impl Server {
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "signatureHelp": { "signatureInformation": { "documentationFormat": ["markdown", "plaintext"], "parameterInformation": { "labelOffsetSupport": true } } },
                     "definition": { "linkSupport": false },
-                    "publishDiagnostics": { "relatedInformation": false }
+                    "publishDiagnostics": { "relatedInformation": true }
                 }
             }
         });
@@ -478,6 +478,22 @@ impl Server {
                                         }
                                     },
                                     source: self.source,
+                                    related: d["relatedInformation"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .take(8)
+                                        .filter_map(|r| {
+                                            let p = r.pointer("/location/uri").and_then(Value::as_str).and_then(path_of)?;
+                                            let g = |k: &str| r.pointer(&format!("/location/range/{k}")).and_then(Value::as_u64).unwrap_or(0) as usize;
+                                            let (l, el) = (g("start/line"), g("end/line"));
+                                            // Colonnes converties dans le fichier du diagnostic ; ailleurs, prises
+                                            // telles quelles (seules les lignes servent à s'y rendre).
+                                            let (c, ec) = if p == path { (col(l, g("start/character")), col(el, g("end/character"))) } else { (g("start/character"), g("end/character")) };
+                                            let label = r["message"].as_str().unwrap_or("").trim().to_string();
+                                            Some(Related { path: (p != path).then_some(p), line: l, col: c, end_line: el, end_col: ec, label })
+                                        })
+                                        .collect(),
                                 }
                             })
                             .collect()

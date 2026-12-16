@@ -245,7 +245,7 @@ mod tests {
     use super::*;
 
     fn diag(line: usize, message: &str) -> Diagnostic {
-        Diagnostic { line, col: 0, end_line: line, end_col: 1, severity: Severity::Error, message: message.to_string(), source: "basedpyright" }
+        Diagnostic { line, col: 0, end_line: line, end_col: 1, severity: Severity::Error, message: message.to_string(), source: "basedpyright", related: Vec::new() }
     }
 
     fn kept(text: &str, line: usize, message: &str) -> bool {

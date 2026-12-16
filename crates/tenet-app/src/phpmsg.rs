@@ -195,6 +195,62 @@ const MAGO_INFO: &[&str] = &[
     "possibly-false-iterator", "possibly-null-iterator", "possibly-null-array-index", "impossible-condition", "redundant-ternary",
 ];
 
+/// Le libellé d'une annotation secondaire de Mago (une étape du constat) en phrase claire ; les
+/// libellés inconnus restent tels quels.
+pub fn mago_label(label: &str) -> String {
+    let label = label.trim().trim_end_matches('.');
+    if label.is_empty() {
+        return t("Voir aussi").to_string();
+    }
+    static RULES: OnceLock<Vec<Regex>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        [
+            r"^In class (`[^`]+`)$",
+            r"^(`[^`]+`) called here$",
+            r"^(?:This|This expression) has (?:the general )?type (`[^`]+`)$",
+            r"^This may be an array \(type (`[^`]+`)\)$",
+            r"^(?:Called )?[Oo]n (?:an )?(?:instance of )?(?:final )?(?:class )?(`[^`]+`)$",
+            r"^(`[^`]+`) (?:was )?marked (?:as )?deprecated here$",
+            r"^(`[^`]+`) defined here$",
+            r"^(`[^`]+`) is declared 'final' here$",
+        ]
+        .into_iter()
+        .filter_map(|re| Regex::new(re).ok())
+        .collect()
+    });
+    for (i, re) in rules.iter().enumerate() {
+        if let Some(c) = re.captures(label) {
+            let fr = match i {
+                0 => t("Dans la classe {}"),
+                1 => t("{} appelé ici"),
+                2 => t("Cette expression est de type {}"),
+                3 => t("Peut être un tableau (type {})"),
+                4 => t("Sur un objet {}"),
+                5 => t("{} est marqué obsolète ici"),
+                6 => t("{} déclaré ici"),
+                _ => t("{} est déclaré final ici"),
+            };
+            return fill(fr, &[&c[1].to_string() as &dyn std::fmt::Display]);
+        }
+    }
+    match label {
+        "Property declared here" => t("Propriété déclarée ici"),
+        "Original function defined here" => t("Déclaration d'origine de la fonction"),
+        "the same case value first appears here" | "an earlier case has the same value" => t("Première occurrence de cette valeur"),
+        "For this function call" => t("Dans cet appel"),
+        "In this match expression" => t("Dans ce `match`"),
+        "Property is defined as `readonly` here" | "Property is `readonly` here" => t("Propriété en lecture seule (`readonly`) ici"),
+        "This `foreach` will not be executed" => t("Ce `foreach` ne s'exécute jamais"),
+        "This `foreach` might not be executed" => t("Ce `foreach` peut ne pas s'exécuter"),
+        "...but this path can end without a `return`" => t("…mais ce chemin peut finir sans `return`"),
+        "This property needs initialization" => t("Cette propriété doit être initialisée"),
+        "Constant accessed here" => t("Constante lue ici"),
+        "This right-hand side will never be evaluated" => t("Cette partie droite n'est jamais évaluée"),
+        _ => return label.to_string(),
+    }
+    .to_string()
+}
+
 pub fn mago(code: &str, message: &str) -> MagoVerdict {
     if MAGO_NOISE.contains(&code) {
         return MagoVerdict::Drop;

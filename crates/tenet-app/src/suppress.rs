@@ -195,7 +195,7 @@ mod tests {
     use crate::editor::Severity;
 
     fn diag(line: usize, code: &str) -> Diagnostic {
-        Diagnostic { line, col: 0, end_line: line, end_col: 1, severity: Severity::Warning, message: format!("x [{code}]"), source: "Mago" }
+        Diagnostic { line, col: 0, end_line: line, end_col: 1, severity: Severity::Warning, message: format!("x [{code}]"), source: "Mago", related: Vec::new() }
     }
 
     #[test]
@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn sql_and_tenet_codes_are_suppressible() {
         let text = "<?php\n/** @noinspection sql-no-where */\n$sql = \"DELETE FROM t\";\n/** @noinspection unknown-class */\nfoo::bar();\n";
-        let d = |line: usize, code: &str, source: &'static str| Diagnostic { line, col: 0, end_line: line, end_col: 1, severity: Severity::Warning, message: format!("x [{code}]"), source };
+        let d = |line: usize, code: &str, source: &'static str| Diagnostic { line, col: 0, end_line: line, end_col: 1, severity: Severity::Warning, message: format!("x [{code}]"), source, related: Vec::new() };
         let list = vec![d(2, "sql-no-where", "SQL"), d(4, "unknown-class", "tenet"), d(4, "unknown-function", "tenet")];
         let kept = filter(Some(text), Language::Php, list, &[]);
         assert_eq!(kept.len(), 1);

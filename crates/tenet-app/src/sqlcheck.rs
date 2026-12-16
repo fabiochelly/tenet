@@ -163,7 +163,7 @@ fn check_found(doc: &Snapshot, found: Vec<tenet_core::syntax::SqlString>, catalo
         for (r, message, error) in check_text(&text, catalog, q.partial) {
             let (line, col) = pos(content.start + r.start);
             let (end_line, end_col) = pos(content.start + r.end.max(r.start + 1));
-            out.push(Diagnostic { line, col, end_line, end_col, severity: if error { Severity::Error } else { Severity::Warning }, message, source: SOURCE });
+            out.push(Diagnostic { line, col, end_line, end_col, severity: if error { Severity::Error } else { Severity::Warning }, message, source: SOURCE, related: Vec::new() });
         }
     }
     out

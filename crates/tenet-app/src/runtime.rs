@@ -413,7 +413,7 @@ impl Runtime {
                     end_col: end,
                     severity: h.level.severity(),
                     message: format!("{} ({}{}) [{CODE}]", tr!("Erreur survenue à l'exécution : {}", h.message), times, when),
-                    source: SOURCE,
+                    source: SOURCE, related: Vec::new()
                 }
             })
             .collect()

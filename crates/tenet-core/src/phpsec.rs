@@ -127,7 +127,7 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
                 _ => {}
             },
             "name" if text(n, src) == "LIBXML_NOENT" => {
-                out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "xxe", args: vec!["LIBXML_NOENT".into()] });
+                out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "xxe", args: vec!["LIBXML_NOENT".into()], notes: Vec::new() });
             }
             "const_element" => {
                 if let (Some(name), Some(value)) = (n.named_child(0), n.named_child(1)) {
@@ -195,7 +195,7 @@ fn loose_hash(n: Node, src: &[u8], out: &mut Vec<Finding>) {
         return;
     }
     if has_word(text(l, src), HASH_WORDS) || has_word(text(r, src), HASH_WORDS) {
-        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "loose-hash-compare", args: vec![op.to_string()] });
+        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "loose-hash-compare", args: vec![op.to_string()], notes: Vec::new() });
     }
 }
 
@@ -239,7 +239,7 @@ fn weak_random(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     if let Some(dest) = destination(n, src)
         && has_word(&dest, RANDOM_WORDS)
     {
-        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "weak-random", args: vec![f, dest] });
+        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "weak-random", args: vec![f, dest], notes: Vec::new() });
     }
 }
 
@@ -256,7 +256,7 @@ fn weak_password(n: Node, src: &[u8], arg: Option<Node>, out: &mut Vec<Finding>)
         return;
     }
     let f = called(n, src).unwrap_or_default();
-    out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "weak-password-hash", args: vec![f] });
+    out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "weak-password-hash", args: vec![f], notes: Vec::new() });
 }
 
 // ---------------------------------------------------------------- cookie sans httponly
@@ -275,7 +275,7 @@ fn insecure_cookie(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     };
     // Des arguments dépliés ou nommés : on ne sait pas.
     if !httponly && !text(n, src).contains("...") && !text(n, src).contains("httponly:") {
-        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "insecure-cookie", args: vec![text(*name, src).to_string()] });
+        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "insecure-cookie", args: vec![text(*name, src).to_string()], notes: Vec::new() });
     }
 }
 
@@ -326,7 +326,7 @@ fn unchecked_upload(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     .iter()
     .any(|c| body.contains(c));
     if user_name && !checked {
-        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "unchecked-upload", args: vec!["move_uploaded_file".into()] });
+        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "unchecked-upload", args: vec!["move_uploaded_file".into()], notes: Vec::new() });
     }
 }
 
@@ -371,7 +371,7 @@ fn secret(name: &str, value: Node, src: &[u8], out: &mut Vec<Finding>) {
     let Some(v) = literal_value(value, src) else { return };
     if looks_secret(&v) {
         let name = name.trim_matches(['\'', '"']).to_string();
-        out.push(Finding { range: value.byte_range(), level: Level::Warning, code: "hardcoded-secret", args: vec![name] });
+        out.push(Finding { range: value.byte_range(), level: Level::Warning, code: "hardcoded-secret", args: vec![name], notes: Vec::new() });
     }
 }
 
@@ -393,7 +393,7 @@ fn known_token(n: Node, src: &[u8], out: &mut Vec<Finding>) {
             "SG." => "SendGrid",
             _ => "clé privée",
         };
-        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "hardcoded-secret", args: vec![kind.to_string()] });
+        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "hardcoded-secret", args: vec![kind.to_string()], notes: Vec::new() });
     }
 }
 

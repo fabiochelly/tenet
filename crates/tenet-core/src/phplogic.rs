@@ -117,7 +117,7 @@ fn position_as_bool(call: Node, src: &[u8], out: &mut Vec<Finding>) {
         _ => false,
     };
     if as_bool {
-        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "position-as-bool", args: vec![name] });
+        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "position-as-bool", args: vec![name], notes: Vec::new() });
     }
 }
 
@@ -145,7 +145,7 @@ fn stored_position(assign: Node, name: &str, src: &[u8], out: &mut Vec<Finding>)
         if let Some(c) = cond {
             let t = strip(c);
             if t == var || t == format!("!{var}") {
-                out.push(Finding { range: c.byte_range(), level: Level::Warning, code: "position-as-bool", args: vec![name.to_string()] });
+                out.push(Finding { range: c.byte_range(), level: Level::Warning, code: "position-as-bool", args: vec![name.to_string()], notes: Vec::new() });
             }
             return;
         }
@@ -227,7 +227,7 @@ fn loop_off_by_one(f: Node, src: &[u8], out: &mut Vec<Finding>) {
         stack.extend(n.named_children(&mut c));
     }
     if reads {
-        out.push(Finding { range: cond.byte_range(), level: Level::Warning, code: "loop-off-by-one", args: vec![text(cond, src).to_string(), needle] });
+        out.push(Finding { range: cond.byte_range(), level: Level::Warning, code: "loop-off-by-one", args: vec![text(cond, src).to_string(), needle], notes: Vec::new() });
     }
 }
 
@@ -278,7 +278,7 @@ fn fallthrough(block: Node, src: &[u8], out: &mut Vec<Finding>) {
         if says_fallthrough(&comments) {
             continue;
         }
-        out.push(Finding { range: first_line(*last, src), level: Level::Warning, code: "switch-fallthrough", args: vec![text(next, src).lines().next().unwrap_or("").trim().trim_end_matches(':').to_string()] });
+        out.push(Finding { range: first_line(*last, src), level: Level::Warning, code: "switch-fallthrough", args: vec![text(next, src).lines().next().unwrap_or("").trim().trim_end_matches(':').to_string()], notes: Vec::new() });
     }
 }
 
@@ -380,7 +380,7 @@ fn sprintf_args(call: Node, src: &[u8], out: &mut Vec<Finding>) {
     let Some(want) = format_args(&fmt) else { return };
     let given = a.len() - at - 1;
     if given != want {
-        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "sprintf-args", args: vec![name, want.to_string(), given.to_string()] });
+        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "sprintf-args", args: vec![name, want.to_string(), given.to_string()], notes: Vec::new() });
     }
 }
 
@@ -414,7 +414,7 @@ fn bool_strict_compare(n: Node, src: &[u8], out: &mut Vec<Finding>) {
         if lit {
             // Arguments : la fonction, la comparaison (`=== 1`), et « toujours vrai » (`!==`).
             let always_true = if o == "===" { "" } else { "1" };
-            out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "bool-strict-compare", args: vec![name, format!("{o} {}", text(other, src)), always_true.to_string()] });
+            out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "bool-strict-compare", args: vec![name, format!("{o} {}", text(other, src)), always_true.to_string()], notes: Vec::new() });
             return;
         }
     }
@@ -429,7 +429,7 @@ fn division_by_zero(n: Node, right: Option<Node>, o: &str, src: &[u8], out: &mut
     let Some(r) = right else { return };
     let zero = matches!(r.kind(), "integer" | "float") && text(r, src).trim_start_matches('0').trim_start_matches('.').trim_start_matches('0').is_empty();
     if zero {
-        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "division-by-zero", args: vec![o.to_string()] });
+        out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "division-by-zero", args: vec![o.to_string()], notes: Vec::new() });
     }
 }
 

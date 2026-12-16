@@ -354,7 +354,7 @@ pub fn diagnostics(file: &Path, text: &str, hits: &[Hit]) -> Vec<Diagnostic> {
         };
         let Some((line, col)) = found else { continue };
         let end_col = col + h.package.chars().count();
-        out.push(Diagnostic { line, col, end_line: line, end_col, severity: severity(&h.advisory), message: message(group), source: SOURCE });
+        out.push(Diagnostic { line, col, end_line: line, end_col, severity: severity(&h.advisory), message: message(group), source: SOURCE, related: Vec::new() });
     }
     out
 }

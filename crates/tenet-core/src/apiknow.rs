@@ -29,7 +29,7 @@ use std::sync::OnceLock;
 
 use tree_sitter::Node;
 
-use crate::phpcheck::{Finding, Level};
+use crate::phpcheck::{Finding, Level, Note};
 
 // ---------------------------------------------------------------- la base
 
@@ -281,7 +281,7 @@ fn unchecked_failure(call: Node, before: &[Node], after: &[Node], src: &[u8], ou
     let wanted = |u: &str| f.uses.iter().any(|x| x == u);
     // Employé tel quel : `getimagesize($f)[0]`, `DateTime::createFromFormat(…)->format(…)`.
     if let Some(u) = use_of(call, src).filter(|u| *u != "resource" && wanted(u)) {
-        out.push(Finding { range: call.byte_range(), level, code: "unchecked-failure", args: vec![name, f.fails.clone(), u.to_string()] });
+        out.push(Finding { range: call.byte_range(), level, code: "unchecked-failure", args: vec![name, f.fails.clone(), u.to_string()], notes: Vec::new() });
         return;
     }
     // Rangé dans une variable, puis employé sans test : `$d = date_create($s); $d->format(…)`.
@@ -297,7 +297,7 @@ fn unchecked_failure(call: Node, before: &[Node], after: &[Node], src: &[u8], ou
         let level = if u == "resource" { Level::Weak } else { level };
         let at = user(next).map_or(next, |(p, _)| p);
         let at = if u == "resource" { at.parent().and_then(|a| a.parent()).unwrap_or(at) } else { at };
-        out.push(Finding { range: at.byte_range(), level, code: "unchecked-failure", args: vec![name, f.fails.clone(), u.to_string()] });
+        out.push(Finding { range: at.byte_range(), level, code: "unchecked-failure", args: vec![name, f.fails.clone(), u.to_string()], notes: vec![Note::here(assign.byte_range(), "assigned", var)] });
     }
 }
 
@@ -318,7 +318,7 @@ fn in_place_result(call: Node, src: &[u8], out: &mut Vec<Finding>) {
         _ => false,
     };
     if used {
-        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "in-place-result", args: vec![name] });
+        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "in-place-result", args: vec![name], notes: Vec::new() });
     }
 }
 
@@ -345,7 +345,7 @@ fn count_returning(assign: Node, src: &[u8], out: &mut Vec<Finding>) {
         return;
     }
     if args(right).first().is_some_and(|a| text(*a, src) == text(left, src)) {
-        out.push(Finding { range: assign.byte_range(), level: Level::Warning, code: "in-place-result", args: vec![name] });
+        out.push(Finding { range: assign.byte_range(), level: Level::Warning, code: "in-place-result", args: vec![name], notes: Vec::new() });
     }
 }
 
@@ -378,7 +378,7 @@ fn unchecked_match(call: Node, after: &[Node], src: &[u8], out: &mut Vec<Finding
     } else {
         sub
     };
-    out.push(Finding { range: at.byte_range(), level: Level::Warning, code: "unchecked-match", args: vec![name, var.to_string(), text(at, src).to_string()] });
+    out.push(Finding { range: at.byte_range(), level: Level::Warning, code: "unchecked-match", args: vec![name, var.to_string(), text(at, src).to_string()], notes: vec![Note::here(call.byte_range(), "assigned", var)] });
 }
 
 /// Le format de date d'un appel : `date('…')`, `gmdate('…')`, `date_format($d, '…')`,
@@ -406,7 +406,7 @@ fn date_format(call: Node, src: &[u8], out: &mut Vec<Finding>) {
         return;
     }
     if let Some(why) = date_mistake(&fmt) {
-        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "date-format", args: vec![fmt, why.to_string()] });
+        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "date-format", args: vec![fmt, why.to_string()], notes: Vec::new() });
     }
 }
 
@@ -467,7 +467,7 @@ fn implode_order(call: Node, src: &[u8], out: &mut Vec<Finding>) {
     }
     // Le premier : un tableau sûr (variable, tableau écrit, appel) ; pas une constante (`SEP`).
     if matches!(a[0].kind(), "variable_name" | "array_creation_expression" | "subscript_expression" | "member_access_expression") {
-        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "implode-order", args: vec![name, text(a[0], src).to_string(), text(a[1], src).to_string()] });
+        out.push(Finding { range: call.byte_range(), level: Level::Warning, code: "implode-order", args: vec![name, text(a[0], src).to_string(), text(a[1], src).to_string()], notes: Vec::new() });
     }
 }
 
@@ -507,7 +507,7 @@ fn datetime_alias(call: Node, nodes: &[Node], i: usize, src: &[u8], out: &mut Ve
     // Relu après : sinon, l'alias ne gêne personne.
     let end = assign.end_byte();
     if nodes[i..].iter().any(|n| n.kind() == "variable_name" && n.start_byte() >= end && text(*n, src) == var) {
-        out.push(Finding { range: assign.byte_range(), level: Level::Warning, code: "datetime-alias", args: vec![var.to_string(), new.to_string(), method] });
+        out.push(Finding { range: assign.byte_range(), level: Level::Warning, code: "datetime-alias", args: vec![var.to_string(), new.to_string(), method], notes: Vec::new() });
     }
 }
 
@@ -525,7 +525,7 @@ fn mailer_unchecked(call: Node, before: &[Node], src: &[u8], out: &mut Vec<Findi
     // `new PHPMailer()` ou `new PHPMailer(false)` : send() renvoie false sans rien lever.
     let silent = t.ends_with("phpmailer()") || t.ends_with("phpmailer(false)");
     if t.starts_with("new") && silent {
-        out.push(Finding { range: call.byte_range(), level: Level::Weak, code: "mailer-unchecked", args: vec![var.to_string()] });
+        out.push(Finding { range: call.byte_range(), level: Level::Weak, code: "mailer-unchecked", args: vec![var.to_string()], notes: Vec::new() });
     }
 }
 

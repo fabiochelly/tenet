@@ -236,7 +236,7 @@ fn torture(name: &str, lang: Language, text: &str) {
         }
         let _ = crate::phpcheck::check(root, src, &Look(decls));
         let mut out = Vec::new();
-        crate::phpflow::check(root, src, &mut out);
+        crate::phpflow::check(root, src, true, &mut out);
         let types = crate::phptypes::extract(root, src);
         let db = crate::phptypes::Db::new(&types, &crate::phptypes::NoClasses);
         let inf = crate::phptypes::Infer::new(db, src, root);

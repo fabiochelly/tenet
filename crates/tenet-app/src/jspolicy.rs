@@ -322,7 +322,7 @@ mod tests {
     use super::*;
 
     fn diag(sev: Severity, message: &str) -> Diagnostic {
-        Diagnostic { line: 0, col: 0, end_line: 0, end_col: 1, severity: sev, message: message.to_string(), source: "x" }
+        Diagnostic { line: 0, col: 0, end_line: 0, end_col: 1, severity: sev, message: message.to_string(), source: "x", related: Vec::new() }
     }
 
     #[test]

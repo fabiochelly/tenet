@@ -191,7 +191,7 @@ pub fn distance(a: &str, b: &str) -> usize {
 
 /// Vérifie le fichier : JSON invalide, clés inconnues, types, valeurs hors liste.
 pub fn validate(text: &str) -> Vec<Diagnostic> {
-    let diag = |line: usize, col: usize, len: usize, severity: Severity, message: String| Diagnostic { line, col, end_line: line, end_col: col + len.max(1), severity, message, source: "settings.json" };
+    let diag = |line: usize, col: usize, len: usize, severity: Severity, message: String| Diagnostic { line, col, end_line: line, end_col: col + len.max(1), severity, message, source: "settings.json", related: Vec::new() };
     let value: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {

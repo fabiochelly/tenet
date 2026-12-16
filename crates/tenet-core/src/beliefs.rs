@@ -25,10 +25,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use tree_sitter::Node;
 
-use crate::phpcheck::{Finding, Level};
+use crate::phpcheck::{Finding, Level, Note, Place};
 
 /// Une norme n'existe qu'à partir de ce nombre de cas conformes…
 pub const MIN_CASES: u32 = 8;
@@ -54,6 +55,9 @@ pub struct Facts {
     pub entries: Vec<EntryFact>,
     /// Méthodes et fonctions (minuscules) qui font elles-mêmes un contrôle de droits.
     pub guard_methods: Vec<String>,
+    /// Un cas qui suit la convention, par norme (`r` + appelé, `p` + ouverture, `s`, `g` +
+    /// classe/attribut) : la ligne (depuis 0) du premier du fichier. Montré à côté d'un écart.
+    pub examples: Vec<(String, u32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -74,6 +78,8 @@ pub struct Norms {
     guard_methods: HashSet<String>,
     /// (classe, attribut) → (points d'entrée contrôlés, total).
     classes: HashMap<(String, String), (u32, u32)>,
+    /// Norme active → un cas du projet qui la suit (fichier, ligne depuis 0).
+    examples: HashMap<String, (PathBuf, u32)>,
     /// L'empreinte des normes actives : quand elle change, tout le projet est revérifié.
     pub print: u64,
 }
@@ -83,10 +89,19 @@ fn ratio(ok: u32, bad: u32) -> f64 {
 }
 
 impl Norms {
-    pub fn build<'a>(all: impl Iterator<Item = &'a Facts>) -> Self {
+    /// Les normes de tous les fichiers du projet (chemin, faits).
+    pub fn build<'a>(all: impl Iterator<Item = (&'a Path, &'a Facts)>) -> Self {
         let mut n = Norms::default();
         let mut entries: Vec<&EntryFact> = Vec::new();
-        for f in all {
+        let mut examples: HashMap<&str, (&Path, u32)> = HashMap::new();
+        for (path, f) in all {
+            for (k, line) in &f.examples {
+                // Le même exemple d'un lancement à l'autre : le plus petit chemin.
+                let e = examples.entry(k.as_str()).or_insert((path, *line));
+                if (path, *line) < *e {
+                    *e = (path, *line);
+                }
+            }
             for (k, a, b) in &f.returns {
                 let e = n.returns.entry(k.clone()).or_default();
                 e.0 += a;
@@ -110,6 +125,17 @@ impl Norms {
                 t.0 += 1;
             }
         }
+        n.examples = examples
+            .into_iter()
+            .filter(|(k, _)| match (k.get(..1), k.get(1..)) {
+                (Some("r"), Some(c)) => n.returns.get(c).is_some_and(|v| n.return_norm(v)),
+                (Some("p"), Some(o)) => n.pairs.get(o).is_some_and(pair_norm),
+                (Some("s"), _) => sql_norm(n.sql),
+                (Some("g"), Some(g)) => g.split_once('/').and_then(|(c, a)| n.classes.get(&(c.to_string(), a.to_string()))).is_some_and(guard_norm),
+                _ => false,
+            })
+            .map(|(k, (p, l))| (k.to_string(), (p.to_path_buf(), l)))
+            .collect();
         // Seules les normes actives comptent pour l'empreinte : un compte qui bouge sans
         // franchir un seuil ne fait pas tout revérifier.
         use std::hash::{Hash, Hasher};
@@ -125,6 +151,11 @@ impl Norms {
         sql_norm(n.sql).hash(&mut h);
         n.print = h.finish();
         n
+    }
+
+    /// L'étape « ailleurs, le projet le fait » d'une norme.
+    fn example(&self, key: &str) -> Vec<Note> {
+        self.examples.get(key).map(|(p, l)| Note { at: Place::Line(Some(p.clone()), *l as usize), what: "example", arg: String::new() }).into_iter().collect()
     }
 
     fn return_norm(&self, v: &(u32, u32)) -> bool {
@@ -750,23 +781,46 @@ pub fn facts(root: Node, src: &[u8]) -> Facts {
     let mut f = Facts::default();
     let mut returns: HashMap<String, (u32, u32)> = HashMap::new();
     let mut pairs: HashMap<String, (u32, u32)> = HashMap::new();
+    let mut examples: HashMap<String, u32> = HashMap::new();
+    let line = |at: &Range<usize>| src[..at.start.min(src.len())].iter().filter(|b| **b == b'\n').count() as u32;
+    let mut example = |key: String, at: &Range<usize>| {
+        examples.entry(key).or_insert_with(|| line(at));
+    };
     for o in observe(root, src) {
         match o {
-            Obs::Ret { callee, checked, .. } => {
+            Obs::Ret { callee, checked, at } => {
+                if checked {
+                    example(format!("r{callee}"), &at);
+                }
                 let e = returns.entry(callee).or_default();
                 if checked { e.0 += 1 } else { e.1 += 1 }
             }
-            Obs::Pair { opener, closed, .. } => {
+            Obs::Pair { opener, closed, at } => {
+                if closed {
+                    example(format!("p{opener}"), &at);
+                }
                 let e = pairs.entry(opener).or_default();
                 if closed { e.0 += 1 } else { e.1 += 1 }
             }
-            Obs::Sql { escaped, .. } => {
-                if escaped { f.sql.0 += 1 } else { f.sql.1 += 1 }
+            Obs::Sql { escaped, at, .. } => {
+                if escaped {
+                    example("s".into(), &at);
+                    f.sql.0 += 1
+                } else {
+                    f.sql.1 += 1
+                }
             }
-            Obs::Entry { class, attr, guarded, calls, .. } => f.entries.push(EntryFact { class, attr, guarded, calls }),
+            Obs::Entry { class, attr, guarded, calls, at, .. } => {
+                if guarded {
+                    example(format!("g{}/{}", class.to_lowercase(), attr.to_lowercase()), &at);
+                }
+                f.entries.push(EntryFact { class, attr, guarded, calls })
+            }
             Obs::Guard(m) => f.guard_methods.push(m),
         }
     }
+    f.examples = examples.into_iter().collect();
+    f.examples.sort();
     f.returns = returns.into_iter().map(|(k, (a, b))| (k, a, b)).collect();
     f.returns.sort();
     f.pairs = pairs.into_iter().map(|(k, (a, b))| (k, a, b)).collect();
@@ -787,24 +841,24 @@ pub fn check(root: Node, src: &[u8], norms: &Norms, out: &mut Vec<Finding>) {
                 }
                 if let Some(v) = norms.returns.get(&callee).filter(|v| norms.return_norm(v)) {
                     let shown = callee.rsplit([':', '>']).next().unwrap_or(&callee).to_string();
-                    out.push(Finding { range: at, level: Level::Warning, code: "learned-unchecked-return", args: vec![shown, v.0.to_string(), (v.0 + v.1).to_string()] });
+                    out.push(Finding { range: at, level: Level::Warning, code: "learned-unchecked-return", args: vec![shown, v.0.to_string(), (v.0 + v.1).to_string()], notes: norms.example(&format!("r{callee}")) });
                 }
             }
             Obs::Pair { opener, closed: false, at } => {
                 if let Some(v) = norms.pairs.get(&opener).filter(|v| pair_norm(v)) {
                     let shown = opener.rsplit([':', '>']).next().unwrap_or(&opener).to_string();
-                    out.push(Finding { range: at, level: Level::Warning, code: "learned-unclosed", args: vec![shown, v.0.to_string(), (v.0 + v.1).to_string()] });
+                    out.push(Finding { range: at, level: Level::Warning, code: "learned-unclosed", args: vec![shown, v.0.to_string(), (v.0 + v.1).to_string()], notes: norms.example(&format!("p{opener}")) });
                 }
             }
             Obs::Sql { escaped: false, superglobal: false, at, what } if sql_norm(norms.sql) => {
-                out.push(Finding { range: at, level: Level::Warning, code: "learned-raw-sql", args: vec![what, norms.sql.0.to_string(), (norms.sql.0 + norms.sql.1).to_string()] });
+                out.push(Finding { range: at, level: Level::Warning, code: "learned-raw-sql", args: vec![what, norms.sql.0.to_string(), (norms.sql.0 + norms.sql.1).to_string()], notes: norms.example("s") });
             }
             Obs::Entry { class, attr, method, guarded, calls, at, sensitive } => {
                 if guarded || !sensitive || calls.iter().any(|c| norms.guard_methods.contains(c)) {
                     continue;
                 }
                 if let Some(v) = norms.classes.get(&(class.to_lowercase(), attr.to_lowercase())).filter(|v| guard_norm(v)) {
-                    out.push(Finding { range: at, level: Level::Warning, code: "learned-missing-guard", args: vec![method, class, attr, v.0.to_string(), v.1.to_string()] });
+                    out.push(Finding { range: at, level: Level::Warning, code: "learned-missing-guard", args: vec![method, class.clone(), attr.clone(), v.0.to_string(), v.1.to_string()], notes: norms.example(&format!("g{}/{}", class.to_lowercase(), attr.to_lowercase())) });
                 }
             }
             _ => {}
@@ -826,7 +880,7 @@ mod tests {
     fn run(learn: &[&str], src: &str) -> Vec<(&'static str, String)> {
         let mut all: Vec<Facts> = learn.iter().map(|s| facts(tree(s).root_node(), s.as_bytes())).collect();
         all.push(facts(tree(src).root_node(), src.as_bytes()));
-        let norms = Norms::build(all.iter());
+        let norms = Norms::build(all.iter().enumerate().map(|(i, f)| (Path::new(["a.php", "b.php", "c.php", "d.php"][i.min(3)]), f)));
         let mut out = Vec::new();
         check(tree(src).root_node(), src.as_bytes(), &norms, &mut out);
         out.into_iter().map(|f| (f.code, src[f.range].to_string())).collect()

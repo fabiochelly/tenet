@@ -51,7 +51,7 @@ fn pos(text: &str, byte: usize) -> (usize, usize) {
 
 fn diag(text: &str, at: usize, len: usize, message: String) -> Diagnostic {
     let (line, col) = pos(text, at);
-    Diagnostic { line, col, end_line: line, end_col: col + len.max(1), severity: Severity::Warning, message, source: crate::inspect::SOURCE }
+    Diagnostic { line, col, end_line: line, end_col: col + len.max(1), severity: Severity::Warning, message, source: crate::inspect::SOURCE, related: Vec::new() }
 }
 
 pub fn check(text: &str) -> Vec<Diagnostic> {
