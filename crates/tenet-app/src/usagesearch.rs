@@ -413,6 +413,7 @@ fn kept(rel: &Path, skip: &[PathBuf]) -> bool {
 /// Les usages, en lignes de résultats triées par groupe, fichier et ligne, hors des dossiers
 /// `skip` (relatifs à la racine).
 pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: Target, dirty: HashMap<PathBuf, String>, skip: &[PathBuf], cancel: &AtomicBool) -> Vec<Hit> {
+    let started = std::time::Instant::now();
     let name = target.name().to_string();
     let family = target.family;
     let found: Mutex<Vec<(usize, Hit)>> = Mutex::new(Vec::new());
@@ -447,15 +448,37 @@ pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: 
             collect(rel, &text, refs);
         }
     });
+    let t_known = started.elapsed();
     // Les autres : lus, filtrés sur le nom, analysés (et leurs références gardées).
     let files = candidates_among(index.files.keys().filter(|p| !known.contains_key(*p) && kept(p, skip)), &root, family, &[&name], &dirty);
+    let t_read = started.elapsed();
     for_each_parsed(&index, &cache, &root, &files, cancel, &|rel, p| collect(rel, &p.text, &p.refs));
+    if crate::prof::enabled() {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        crate::prof::log(&format!(
+            "usages de « {name} » : {} fichiers aux références connues ({} avec un usage) en {:.1} ms, {} autres lus en {:.1} ms, {} analysés en {:.1} ms",
+            known.len(),
+            with_hits.len(),
+            ms(t_known),
+            index.files.len() - known.len(),
+            ms(t_read - t_known),
+            files.len(),
+            ms(started.elapsed() - t_read)
+        ));
+    }
     if !cancel.load(Ordering::Relaxed) {
         cache.save_later(&index, &root);
     }
+    let t_sort = std::time::Instant::now();
     let mut v = found.into_inner().unwrap();
-    v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.path.cmp(&b.1.path)).then(a.1.line.cmp(&b.1.line)));
-    v.into_iter().map(|(_, h)| h).collect()
+    // Les chemins comparés par octets (`search::path_order`, même ordre que `Path::cmp` sur ces
+    // chemins relatifs) : des dizaines de milliers d'usages se trient bien plus vite.
+    v.sort_by(|a, b| a.0.cmp(&b.0).then(crate::search::path_order(&a.1.path, &b.1.path)).then(a.1.line.cmp(&b.1.line)));
+    let v: Vec<Hit> = v.into_iter().map(|(_, h)| h).collect();
+    if crate::prof::enabled() {
+        crate::prof::log(&format!("usages de « {name} » : {} triés en {:.1} ms", v.len(), t_sort.elapsed().as_secs_f64() * 1000.0));
+    }
+    v
 }
 
 /// Une déclaration dont on veut compter les usages : (classe, nom) pour une méthode, (None,
@@ -778,3 +801,4 @@ mod minified_tests {
         assert!(!super::minified("x"));
     }
 }
+

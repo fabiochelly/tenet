@@ -93,6 +93,41 @@ fn find_done(h: &mut Harness) -> bool {
     find_files(h).is_some_and(|f| f.done() && f.count() > 0)
 }
 
+/// Le temps, depuis la dernière touche, jusqu'au premier résultat affiché dans la fenêtre de
+/// recherche, et jusqu'au dernier (noté dans le rapport).
+fn latency(h: &mut Harness) {
+    let t = Instant::now();
+    let mut first = None;
+    while t.elapsed() < Duration::from_secs(30) {
+        h.frame(Vec::new());
+        if first.is_none() && find_files(h).is_some_and(|f| f.current() && f.count() > 0) {
+            first = Some(t.elapsed());
+        }
+        if find_files(h).is_none_or(|f| f.done()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ms = |d: Option<Duration>| d.map_or("—".to_string(), |d| format!("{:.0} ms", d.as_secs_f64() * 1000.0));
+    let n = find_files(h).map_or(0, |f| f.count());
+    let note = format!("recherche : premier résultat affiché {} après la dernière touche, les {n} en {}", ms(first), ms(Some(t.elapsed())));
+    h.report.notes.push(note);
+}
+
+/// Attend la fin de la recherche de l'onglet actif, lancée à `t` ; note le temps et le nombre
+/// de résultats dans le rapport.
+fn tab_latency(h: &mut Harness, t: Instant, what: &str) {
+    while !tab_done(h) && t.elapsed() < Duration::from_secs(60) {
+        h.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ok = tab_done(h);
+    check(h, ok, "usages trouvés");
+    let note = format!("{what} : {} résultats en {:.0} ms", search_tab_count(h).unwrap_or(0), t.elapsed().as_secs_f64() * 1000.0);
+    h.report.notes.push(note);
+    h.settle(Duration::from_secs(10));
+}
+
 /// La recherche de l'onglet actif est finie.
 fn tab_done(h: &mut Harness) -> bool {
     match h.app.tabs.get(h.app.active) {
@@ -158,6 +193,7 @@ fn find_in_project(h: &mut Harness, c: &Corpus) {
     let typed = find_files(h).map(|f| f.q.text.clone());
     check(h, typed.as_deref() == Some("needle"), "« needle » tapé dans le champ");
     h.act("résultats au fil de l'eau");
+    latency(h);
     wait_until(h, Duration::from_secs(30), "recherche finie", find_done);
     let n = find_files(h).map_or(0, |f| f.count());
     check(h, n > 1000, "des milliers de résultats");
@@ -176,7 +212,7 @@ fn find_in_project(h: &mut Harness, c: &Corpus) {
     h.key(Key::Backspace, Modifiers::NONE);
     pump(h, Duration::from_millis(250));
     h.text("e");
-    pump(h, Duration::from_millis(300));
+    latency(h);
     h.settle(Duration::from_secs(20));
     let typed = find_files(h).map(|f| f.q.text.clone());
     check(h, typed.as_deref() == Some("needlee"), "texte affiné « needlee »");
@@ -372,10 +408,11 @@ fn usages(h: &mut Harness, c: &Corpus) {
     open_at(h, &helper, 2, 12);
     h.settle(Duration::from_secs(10));
     h.act("usages de la fonction");
+    let t = Instant::now();
     h.cmd(Cmd::FindUsages);
     let tab = matches!(h.app.tabs.get(h.app.active), Some(Tab::Search(_)));
     check(h, tab, "onglet des usages de la fonction");
-    wait_until(h, Duration::from_secs(60), "usages trouvés", tab_done);
+    tab_latency(h, t, "usages de shared_helper");
     check(h, search_tab_count(h).is_some_and(|n| n > 1000), "des milliers d'usages de shared_helper");
     let p = h.editor_point();
     h.move_to(p);
@@ -390,8 +427,9 @@ fn usages(h: &mut Harness, c: &Corpus) {
     h.act("usages de la méthode");
     open_at(h, &helper, 9, 21);
     h.settle(Duration::from_secs(10));
+    let t = Instant::now();
     h.cmd(Cmd::FindUsages);
-    wait_until(h, Duration::from_secs(60), "usages trouvés", tab_done);
+    tab_latency(h, t, "usages de Service::run");
     check(h, search_tab_count(h).is_some_and(|n| n > 1000), "des milliers d'usages de Service::run");
     h.act("usages de la classe");
     open_at(h, &helper, 7, 8);
@@ -777,6 +815,35 @@ fn small_project(c: &Corpus) -> PathBuf {
     dir
 }
 
+/// Rechercher dans un vrai projet (TENET_BENCH_PROJECT=dossier, une copie : l'application peut y
+/// écrire) : la latence de chaque recherche tapée (TENET_BENCH_QUERY, des mots séparés par des
+/// virgules, « function,load_clients » par défaut), une lettre toutes les 120 ms, trois fois.
+fn real_project_search(h: &mut Harness) {
+    let queries = std::env::var("TENET_BENCH_QUERY").unwrap_or_else(|_| "function,load_clients".into());
+    h.act("ouvrir la recherche");
+    h.cmd(Cmd::FindInProject);
+    if let Some(f) = find_files(h) {
+        f.q.text.clear();
+    }
+    for round in 0..3 {
+        for query in queries.split(',') {
+            h.act(&format!("taper {query}"));
+            for (i, c) in query.chars().enumerate() {
+                if i > 0 {
+                    pump(h, Duration::from_millis(120));
+                }
+                h.text(&c.to_string());
+            }
+            latency(h);
+            h.settle(Duration::from_secs(10));
+            h.act(&format!("effacer {query} (tour {round})"));
+            h.keys(Key::Backspace, Modifiers::NONE, query.chars().count());
+            h.settle(Duration::from_secs(10));
+        }
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+}
+
 pub(super) fn scenarios() -> Vec<Scenario> {
     fn s(name: &'static str, run: fn(&Corpus) -> Report) -> Scenario {
         Scenario { name, run }
@@ -803,6 +870,10 @@ pub(super) fn scenarios() -> Vec<Scenario> {
             let _ = t.join();
             let _ = std::fs::remove_dir_all(&dir);
             r
+        }),
+        s("nav_recherche_reelle", |_| match std::env::var_os("TENET_BENCH_PROJECT") {
+            Some(dir) => play("nav_recherche_reelle", Path::new(&dir), None, real_project_search),
+            None => Report { name: "nav_recherche_reelle (TENET_BENCH_PROJECT absent)".into(), ..Default::default() },
         }),
         s("nav_projet_disparu", |c| {
             let dir = small_project(c);

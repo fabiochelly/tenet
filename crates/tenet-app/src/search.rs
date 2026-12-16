@@ -23,11 +23,26 @@ pub struct Shared<T> {
     pub error: Option<String>,
     /// Durée de la recherche, figée à la fin.
     pub took: Option<std::time::Duration>,
+    /// Résultats déjà emportés par [`Job::take_new`] : comptent pour la limite.
+    taken: usize,
 }
 
 pub struct Job<T> {
     pub shared: Arc<Mutex<Shared<T>>>,
     cancel: Arc<AtomicBool>,
+}
+
+impl<T> Job<T> {
+    /// Les résultats arrivés depuis l'appel précédent, déplacés hors de la recherche (sans les
+    /// copier), dans l'ordre d'arrivée, et si elle est finie. Qui s'en sert garde et trie lui-
+    /// même les résultats : `items` ne garde que ceux pas encore emportés. Les résultats au-delà
+    /// de la limite sont écartés comme sans emport (les premiers arrivés restent).
+    pub fn take_new(&self) -> (Vec<T>, bool) {
+        let mut s = self.shared.lock().unwrap();
+        let items = std::mem::take(&mut s.items);
+        s.taken += items.len();
+        (items, s.done)
+    }
 }
 
 impl<T> Drop for Job<T> {
@@ -61,14 +76,21 @@ impl<T> Out<T> {
         {
             let mut s = self.shared.lock().unwrap();
             s.items.append(batch);
-            s.items.truncate(self.limit);
+            let room = self.limit.saturating_sub(s.taken);
+            s.items.truncate(room);
         }
-        if self.count.fetch_add(n, Ordering::Relaxed) + n >= self.limit {
+        let before = self.count.fetch_add(n, Ordering::Relaxed);
+        if before + n >= self.limit {
             self.cancel.store(true, Ordering::Relaxed);
         }
         let now = self.started.elapsed().as_millis() as usize;
         let last = self.last_repaint.load(Ordering::Relaxed);
-        if now >= last + REPAINT_EVERY.as_millis() as usize && self.last_repaint.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        // Les premiers résultats sont montrés aussitôt : attendre la fin des 50 premières ms
+        // retardait d'autant le premier résultat affiché.
+        if before == 0 {
+            self.last_repaint.store(now, Ordering::Relaxed);
+            self.ctx.request_repaint();
+        } else if now >= last + REPAINT_EVERY.as_millis() as usize && self.last_repaint.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             self.ctx.request_repaint();
         }
     }
@@ -103,7 +125,7 @@ pub fn job_all<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce(&Atomic
 }
 
 fn job<T: Send + 'static>(ctx: &egui::Context, limit: usize, work: impl FnOnce(Arc<Out<T>>) + Send + 'static) -> Job<T> {
-    let shared = Arc::new(Mutex::new(Shared { items: Vec::new(), done: false, error: None, took: None }));
+    let shared = Arc::new(Mutex::new(Shared { items: Vec::new(), done: false, error: None, took: None, taken: 0 }));
     let cancel = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let out = Arc::new(Out { shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone(), started, last_repaint: AtomicUsize::new(0), count: AtomicUsize::new(0), limit });
@@ -362,29 +384,50 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
                 let Ok(e) = entry else {
                     return WalkState::Continue;
                 };
-                // Un fichier au-delà de `sheet::BIG_FILE` n'est pas fouillé : il ralentirait toute la recherche.
-                if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().is_ok_and(|m| m.len() > crate::sheet::BIG_FILE) {
+                if !e.file_type().is_some_and(|t| t.is_file()) {
+                    return WalkState::Continue;
+                }
+                // Un fichier au-delà de `sheet::BIG_FILE` n'est pas fouillé : il ralentirait toute
+                // la recherche. Sa taille est lue sur le fichier ouvert (un appel système de moins
+                // par fichier qu'en la demandant par son chemin, puis en l'ouvrant).
+                let Ok(file) = std::fs::File::open(e.path()) else {
+                    return WalkState::Continue;
+                };
+                if file.metadata().is_ok_and(|m| m.len() > crate::sheet::BIG_FILE) {
                     return WalkState::Continue;
                 }
                 let rel = PathBuf::from(relative(&root, e.path()));
                 let mut hits = Vec::new();
-                let _ = searcher.search_path(
+                let _ = searcher.search_file(
                     &matcher,
-                    e.path(),
+                    &file,
                     UTF8(|lnum, line| {
                         let line = line.trim_end_matches(['\n', '\r']);
                         let mut ranges = Vec::new();
                         let mut repl = Vec::new();
-                        for caps in re.captures_iter(line).take(64) {
-                            let m = caps.get(0).expect("groupe 0");
-                            if m.is_empty() {
-                                continue;
+                        // Les colonnes (en caractères) comptées d'une occurrence à la suivante,
+                        // pas depuis le début de la ligne à chaque fois : une ligne minifiée de
+                        // centaines de Ko et ses 64 occurrences se recomptaient 64 fois.
+                        let (mut byte, mut col) = (0, 0);
+                        let mut add = |m: regex::Match| {
+                            col += line[byte..m.start()].chars().count();
+                            byte = m.start();
+                            ranges.push((col, col + m.as_str().chars().count()));
+                        };
+                        match &replace {
+                            // Les groupes ne servent qu'au texte de remplacement ($1…) : sans
+                            // remplacement, la recherche simple des occurrences (bien plus
+                            // rapide que celle des groupes) donne les mêmes.
+                            Some(with) => {
+                                for caps in re.captures_iter(line).take(64) {
+                                    let m = caps.get(0).expect("groupe 0");
+                                    if !m.is_empty() {
+                                        add(m);
+                                        repl.push(q.expand(&caps, with));
+                                    }
+                                }
                             }
-                            let a = line[..m.start()].chars().count();
-                            ranges.push((a, a + m.as_str().chars().count()));
-                            if let Some(with) = &replace {
-                                repl.push(q.expand(&caps, with));
-                            }
+                            None => re.find_iter(line).take(64).filter(|m| !m.is_empty()).for_each(&mut add),
                         }
                         if ranges.is_empty() {
                             return Ok(true);
@@ -415,15 +458,85 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
 pub fn path_order(a: &Path, b: &Path) -> std::cmp::Ordering {
     let key = |c: u8| if c == b'/' || (cfg!(windows) && c == b'\\') { 0 } else { c };
     let (a, b) = (a.as_os_str().as_encoded_bytes(), b.as_os_str().as_encoded_bytes());
-    match a.iter().zip(b).find(|(x, y)| x != y) {
-        Some((x, y)) => key(*x).cmp(&key(*y)),
-        None => a.len().cmp(&b.len()),
+    let i = common_prefix(a, b);
+    match (a.get(i), b.get(i)) {
+        (Some(x), Some(y)) => key(*x).cmp(&key(*y)),
+        _ => a.len().cmp(&b.len()),
     }
+}
+
+/// La longueur du début commun de deux suites d'octets, comparées par mots de 8 octets : les
+/// chemins des résultats partagent souvent des dizaines d'octets (dossiers), et le tri de 20 000
+/// résultats les compare des centaines de milliers de fois.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = u64::from_ne_bytes(a[i..i + 8].try_into().expect("8 octets"));
+        let y = u64::from_ne_bytes(b[i..i + 8].try_into().expect("8 octets"));
+        if x != y {
+            break;
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
 /// L'ordre des résultats : fichier, puis ligne.
 pub fn hit_order(a: &Hit, b: &Hit) -> std::cmp::Ordering {
     path_order(&a.path, &b.path).then(a.line.cmp(&b.line))
+}
+
+/// Ajoute `new` à `rows` (triés par [`hit_order`]) : même résultat que les ajouter puis tout
+/// retrier, bien plus vite. Les résultats d'une recherche arrivent fichier par fichier : ceux
+/// d'un fichier se suivent, déjà dans l'ordre des lignes, et un fichier n'arrive qu'une fois.
+/// Seuls ces paquets sont triés (des centaines, pas des dizaines de milliers de résultats),
+/// puis glissés à leur place. Si `new` n'a pas cette forme, ou qu'un de ses fichiers est déjà
+/// dans `rows`, tout est retrié.
+pub fn merge_hits(rows: &mut Vec<Hit>, new: Vec<Hit>) {
+    let same = |a: &Hit, b: &Hit| a.path.as_os_str() == b.path.as_os_str();
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut ok = true;
+    for (i, h) in new.iter().enumerate() {
+        match runs.last_mut() {
+            Some(r) if same(&new[r.start], h) => {
+                ok &= new[i - 1].line < h.line;
+                r.end = i + 1;
+            }
+            _ => runs.push(i..i + 1),
+        }
+    }
+    runs.sort_by(|a, b| path_order(&new[a.start].path, &new[b.start].path));
+    ok &= runs.windows(2).all(|w| path_order(&new[w[0].start].path, &new[w[1].start].path).is_lt());
+    if !ok {
+        rows.extend(new);
+        rows.sort_by(hit_order);
+        return;
+    }
+    let old = std::mem::take(rows);
+    let mut out: Vec<Hit> = Vec::with_capacity(old.len() + new.len());
+    let mut slots: Vec<Option<Hit>> = new.into_iter().map(Some).collect();
+    let mut old = old.into_iter().peekable();
+    for r in runs {
+        let first = slots[r.start].as_ref().expect("paquet");
+        while let Some(h) = old.next_if(|h| path_order(&h.path, &first.path).is_lt()) {
+            out.push(h);
+        }
+        if old.peek().is_some_and(|h| same(h, first)) {
+            // Un fichier déjà là (pas le cas d'une recherche) : le tri complet.
+            out.extend(old);
+            out.extend(slots.into_iter().flatten());
+            out.sort_by(hit_order);
+            *rows = out;
+            return;
+        }
+        out.extend(slots[r].iter_mut().map(|h| h.take().expect("une fois")));
+    }
+    out.extend(old);
+    *rows = out;
 }
 
 /// Correspondance floue (lettres dans l'ordre) ; le nom du fichier compte plus que le dossier.
@@ -496,6 +609,16 @@ fn word_starts(name: &[char]) -> Vec<bool> {
 /// `gen_phpcache` ou `getPhpCache`) ? Chaque lettre continue le mot en cours ou commence un
 /// mot suivant ; la première est un début de mot.
 pub fn camel_match(name: &str, query: &str) -> bool {
+    // Le cas courant (ASCII) sans allocation : appelé pour chaque symbole du projet qui contient
+    // les lettres tapées sans commencer par elles, à chaque touche (Ctrl-N).
+    if name.is_ascii() && query.len() <= 64 && query.is_ascii() {
+        return camel_match_ascii(name.as_bytes(), query.as_bytes());
+    }
+    camel_match_chars(name, query)
+}
+
+/// [`camel_match`] sur des caractères quelconques.
+fn camel_match_chars(name: &str, query: &str) -> bool {
     let n: Vec<char> = name.chars().collect();
     let q: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
     if q.is_empty() {
@@ -519,6 +642,42 @@ pub fn camel_match(name: &str, query: &str) -> bool {
         (i..low.len()).filter(|&k| starts[k] && low[k] == q[j]).any(|k| go(low, starts, q, k + 1, j + 1, depth + 1))
     }
     go(&low, &starts, &q, 0, 0, 0)
+}
+
+/// [`camel_match`] sur de l'ASCII : mêmes débuts de mots, même parcours, sur les octets.
+fn camel_match_ascii(name: &[u8], query: &[u8]) -> bool {
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    for &b in query.iter().filter(|&&b| !(b as char).is_whitespace()) {
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    let q = &buf[..len];
+    if q.is_empty() {
+        return true;
+    }
+    // Début de mot : comme `word_starts`, les classes de caractères d'ASCII étant les mêmes.
+    let start = |i: usize| {
+        let c = name[i];
+        i == 0 || {
+            let p = name[i - 1];
+            (c.is_ascii_alphanumeric() && !p.is_ascii_alphanumeric()) || (c.is_ascii_uppercase() && p.is_ascii_lowercase()) || (c.is_ascii_alphabetic() && p.is_ascii_digit())
+        }
+    };
+    fn go(name: &[u8], start: &dyn Fn(usize) -> bool, q: &[u8], i: usize, j: usize, depth: u32) -> bool {
+        if j == q.len() {
+            return true;
+        }
+        if depth > 400 {
+            return false;
+        }
+        let low = |k: usize| name[k].to_ascii_lowercase();
+        if i > 0 && i < name.len() && !start(i) && low(i) == q[j] && go(name, start, q, i + 1, j + 1, depth + 1) {
+            return true;
+        }
+        (i..name.len()).filter(|&k| start(k) && low(k) == q[j]).any(|k| go(name, start, q, k + 1, j + 1, depth + 1))
+    }
+    go(name, &start, q, 0, 0, 0)
 }
 
 /// Rang d'un symbole pour « Aller au symbole » : nom exact, préfixe, débuts de mots
@@ -558,6 +717,82 @@ mod tests {
         }
     }
 
+    /// Emporter les résultats au fil de l'eau garde la même limite : les premiers arrivés.
+    #[test]
+    fn take_new_keeps_the_limit() {
+        let ctx = egui::Context::default();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let job = job(&ctx, 5, move |out| {
+            out.flush(&mut vec![0, 1, 2]);
+            let _ = go_rx.recv();
+            out.flush(&mut vec![3, 4, 5, 6]);
+        });
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.extend(job.take_new().0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go_tx.send(()).unwrap();
+        loop {
+            let (new, done) = job.take_new();
+            got.extend(new);
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        got.extend(job.take_new().0);
+        assert_eq!(got, [0, 1, 2, 3, 4]);
+    }
+
+    /// La fusion par fichiers donne exactement le tri complet, quel que soit l'ordre d'arrivée,
+    /// y compris quand les lots n'ont pas la forme d'une recherche.
+    #[test]
+    fn merge_hits_same_as_sorting() {
+        let hit = |p: &str, line: usize| Hit { path: PathBuf::from(p), line, col: 0, text: String::new(), ranges: Vec::new(), repl: Vec::new(), group: None };
+        let key = |v: &[Hit]| v.iter().map(|h| (h.path.clone(), h.line)).collect::<Vec<_>>();
+        let files = ["b/x.php", "a.php", "a/b.php", "a-b.php", "c.php", "a/b/c.php", "z", "b/x.phpx"];
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..200 {
+            // Des lots : fichier par fichier (forme d'une recherche), ou en désordre.
+            let mut batches: Vec<Vec<Hit>> = Vec::new();
+            let mut order: Vec<&str> = files.to_vec();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next() % (i + 1));
+            }
+            let shaped = next() % 3 != 0;
+            for f in order.iter().take(next() % files.len() + 1) {
+                let n = next() % 4 + 1;
+                let mut lines: Vec<usize> = (0..n).map(|k| k * 3 + next() % 3).collect();
+                if !shaped {
+                    lines.reverse();
+                }
+                let file: Vec<Hit> = lines.into_iter().map(|l| hit(f, l)).collect();
+                if batches.is_empty() || next() % 2 == 0 {
+                    batches.push(file);
+                } else {
+                    batches.last_mut().unwrap().extend(file);
+                }
+            }
+            let mut merged = Vec::new();
+            let mut sorted = Vec::new();
+            for b in batches {
+                sorted.extend(b.clone());
+                sorted.sort_by(hit_order);
+                merge_hits(&mut merged, b);
+                assert_eq!(key(&merged), key(&sorted));
+            }
+        }
+        // Un fichier en deux lots : retrié.
+        let mut rows = vec![hit("a.php", 1), hit("b.php", 2)];
+        merge_hits(&mut rows, vec![hit("a.php", 0), hit("c.php", 0)]);
+        assert_eq!(key(&rows), key(&[hit("a.php", 0), hit("a.php", 1), hit("b.php", 2), hit("c.php", 0)]));
+    }
+
     #[test]
     fn path_order_is_component_order() {
         let mut v: Vec<PathBuf> = ["a.b/c", "a/b", "a/b/c", "a-b", "a", "b", "a/b.c", "ab/c"].iter().map(PathBuf::from).collect();
@@ -565,6 +800,41 @@ mod tests {
         by_path.sort();
         v.sort_by(|a, b| path_order(a, b));
         assert_eq!(v, by_path);
+        // Débuts communs de toutes longueurs (comparaison par mots de 8 octets).
+        let names = ["src/app/navigation/file.rs", "src/app/navigation/file.rs.bak", "src/app/navigation", "src/app/navigation-x/a", "src/app/navigatioN/a", "src/app/naviga", "s", "", "src/app/navigation/filE.rs"];
+        for a in names {
+            for b in names {
+                assert_eq!(path_order(Path::new(a), Path::new(b)), Path::new(a).cmp(Path::new(b)), "{a} / {b}");
+            }
+        }
+    }
+
+    /// La version ASCII sans allocation répond comme celle sur les caractères.
+    #[test]
+    fn camel_match_ascii_same_as_chars() {
+        let names = ["getPhpCache", "gen_phpcache", "ProjectIndex", "display_list", "HTTPServer2Go", "a1b2C3", "x", "", "__init__", "load-clients.php", "AbcABCabc", "$var_name9z"];
+        let queries = ["gpc", "GPC", "g p c", "genPh", "pi", "pj", "hs", "httpsg", "2g", "b2", "c3", "abc", "aa", "", " ", "ini", "lc", "lcp", "\x0bv", "vn9z", "zz"];
+        for n in names {
+            for q in queries {
+                assert_eq!(camel_match(n, q), camel_match_chars(n, q), "{n} / {q}");
+            }
+        }
+        let mut seed = 11u64;
+        let alphabet = b"aAbB_1-$ xX";
+        for _ in 0..20_000 {
+            let mut word = |max: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let len = (seed >> 40) as usize % max;
+                (0..len)
+                    .map(|k| {
+                        let r = seed.rotate_left(k as u32 * 5);
+                        alphabet[(r >> 59) as usize % alphabet.len()] as char
+                    })
+                    .collect::<String>()
+            };
+            let (n, q) = (word(12), word(5));
+            assert_eq!(camel_match(&n, &q), camel_match_chars(&n, &q), "{n:?} / {q:?}");
+        }
     }
 
     #[test]
@@ -633,6 +903,79 @@ mod tests {
             eprintln!("fichiers {n} en {walk:?} ; « function » {h} en {:?}", t.elapsed());
         }
     }
+
+    /// Le temps processeur du processus (tous ses fils), en ms.
+    fn cpu_ms() -> f64 {
+        #[cfg(unix)]
+        unsafe {
+            let mut u: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut u);
+            let tv = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+            tv(u.ru_utime) + tv(u.ru_stime)
+        }
+        #[cfg(not(unix))]
+        0.0
+    }
+
+    /// Latence de la recherche sur un vrai projet : premier résultat, dernier, nombre, et une
+    /// empreinte des résultats (pour vérifier qu'une optimisation n'en change ni le contenu ni
+    /// l'ordre). `TENET_BENCH=dossier cargo test --profile fast -p tenet-app bench_grep_latency
+    /// -- --ignored --nocapture` ; `TENET_BENCH_QUERIES=a,b` pour d'autres requêtes.
+    #[test]
+    #[ignore]
+    fn bench_grep_latency() {
+        use std::hash::{Hash, Hasher};
+        let Some(root) = std::env::var_os("TENET_BENCH").map(PathBuf::from) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        let queries: Vec<String> = std::env::var("TENET_BENCH_QUERIES").map(|q| q.split(',').map(str::to_string).collect()).unwrap_or_else(|_| ["function", "e", "load_clients", "zzqqxxnotfound", "Search"].map(String::from).to_vec());
+        let runs: usize = std::env::var("TENET_BENCH_RUNS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+        for q in &queries {
+            for (label, query, replace) in [("texte", Query { text: q.clone(), ..Default::default() }, None), ("regex+remplacement", Query { text: format!("{}(.)", regex::escape(q)), regex: true, ..Default::default() }, Some("<$1>"))] {
+                let (mut first, mut last) = (Vec::new(), Vec::new());
+                let mut prints = std::collections::BTreeSet::new();
+                let cpu0 = cpu_ms();
+                let mut print = 0;
+                let mut count = 0;
+                for _ in 0..runs {
+                    let t = Instant::now();
+                    let job = grep_query(&ctx, &root, &query, replace, None, &settings, &[]);
+                    let mut f = None;
+                    loop {
+                        let s = job.shared.lock().unwrap();
+                        if f.is_none() && !s.items.is_empty() {
+                            f = Some(t.elapsed());
+                        }
+                        if s.done {
+                            break;
+                        }
+                        drop(s);
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    last.push(t.elapsed().as_secs_f64() * 1000.0);
+                    first.push(f.unwrap_or(t.elapsed()).as_secs_f64() * 1000.0);
+                    let s = job.shared.lock().unwrap();
+                    count = s.items.len();
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for hit in &s.items {
+                        (&hit.path, hit.line, hit.col, &hit.text, &hit.ranges, &hit.repl).hash(&mut h);
+                    }
+                    print = h.finish();
+                    prints.insert(print);
+                }
+                let cpu = (cpu_ms() - cpu0) / runs as f64;
+                let med = |v: &mut Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    (v[0], v[v.len() / 2])
+                };
+                let ((f0, fm), (l0, lm)) = (med(&mut first), med(&mut last));
+                let stable = if prints.len() == 1 { "stable" } else { "VARIABLE" };
+                eprintln!("« {q} » {label} : {count} résultats · premier {f0:.1}/{fm:.1} ms · fini {l0:.1}/{lm:.1} ms (min/médiane) · processeur {cpu:.1} ms · empreinte {print:016x} ({stable})");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -653,3 +996,4 @@ mod word_tests {
         assert!(!s.items.is_empty() && s.items.iter().all(|h| h.path.ends_with("search.rs")));
     }
 }
+

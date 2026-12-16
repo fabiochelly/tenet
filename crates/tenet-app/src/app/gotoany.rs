@@ -638,4 +638,75 @@ mod tests {
         assert_eq!(line_row(&doc, Some(999), None, None)[0].jump.line, doc.len_lines() - 1);
         assert!(line_row(&doc, None, None, None).is_empty());
     }
+
+    /// Ctrl-N : les 200 premiers symboles, lettre après lettre (requête prolongée, raccourcie,
+    /// changée), sont ceux d'un classement complet de tous les symboles (tri stable).
+    #[test]
+    fn symbol_picker_same_as_full_ranking() {
+        let dir = std::env::temp_dir().join(format!("tenet-ctrl-n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let words = ["get", "set", "load", "Client", "user", "Name", "php", "cache", "List", "id", "Été"];
+        for f in 0..30 {
+            let mut src = String::from("<?php\n");
+            for k in 0..80 {
+                let n = f * 80 + k;
+                let name = format!("{}{}{}{}", words[n % 11], words[(n / 11) % 11], if n % 3 == 0 { "_" } else { "" }, words[(n / 121) % 11]);
+                src.push_str(&format!("function {name}{}() {{}}\n", n % 7));
+            }
+            std::fs::write(dir.join(format!("f{f}.php")), src).unwrap();
+        }
+        let first = dir.join("f0.php");
+        let mut h = Harness::new(&dir, Some(&first));
+        for _ in 0..600 {
+            if h.app.indexer.current().is_some_and(|i| i.symbols.len() >= 2400) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            h.frame(Vec::new());
+        }
+        let index = h.app.indexer.current().expect("index");
+        assert!(index.symbols.len() >= 2400);
+        let root = h.app.root.clone();
+        let reference = |h: &Harness, q: &str| -> Vec<usize> {
+            let q = q.trim();
+            if q.is_empty() {
+                return Vec::new();
+            }
+            let recent: Vec<&Path> = h.app.recent_files.iter().take(20).filter_map(|p| p.strip_prefix(&root).ok()).collect();
+            let mut v: Vec<(i64, usize)> = index
+                .symbols
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| Some((search::symbol_score(&s.name, q)? + recent.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64), i)))
+                .collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0));
+            v.into_iter().take(200).map(|(_, i)| i).collect()
+        };
+        h.cmd(Cmd::GotoSymbol);
+        let mut typed = String::new();
+        let steps: &[&str] = &["g", "e", "t", "u", "BACK", "BACK", "c", "BACK", "BACK", "BACK", "l", "c", "BACK", "o", "a", "d", "BACK", "BACK", "BACK", "BACK", "É", "t", "BACK", "BACK", " ", "n", "a"];
+        for step in steps {
+            if *step == "BACK" {
+                h.key(Key::Backspace, Modifiers::NONE);
+                typed.pop();
+            } else {
+                h.text(step);
+                typed.push_str(step);
+            }
+            h.frame(Vec::new());
+            let got = match &h.app.overlay {
+                Overlay::Symbols { query, cache, .. } => {
+                    assert_eq!(query, &typed);
+                    cache.1.clone()
+                }
+                _ => panic!("Ctrl-N fermé"),
+            };
+            assert_eq!(got, reference(&h, &typed), "« {typed} »");
+            if typed == "g" {
+                assert_eq!(got.len(), 200, "des centaines de symboles à classer");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

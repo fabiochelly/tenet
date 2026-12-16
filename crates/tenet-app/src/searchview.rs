@@ -546,6 +546,15 @@ fn hit_run(items: &[Hit], around: usize, path: &Path) -> std::ops::Range<usize> 
 }
 
 pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut View) -> Outcome {
+    let mut prof = crate::prof::Frame::new();
+    let outcome = show_inner(ui, root, head, items, view, &mut prof);
+    if let Some(p) = prof {
+        p.finish("  onglet de recherche");
+    }
+    outcome
+}
+
+fn show_inner(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut View, prof: &mut Option<crate::prof::Frame>) -> Outcome {
     let mut outcome = Outcome::None;
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
@@ -553,6 +562,7 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
     painter.rect_filled(full, 0.0, theme::EDITOR_BG);
     let mut flat = std::mem::take(&mut view.flat);
     flat.update(items, head.done, &view.collapsed);
+    crate::prof::mark(prof, "mise à plat");
     let (files, count) = (flat.files, flat.count);
 
     // ---- en-tête
@@ -683,6 +693,7 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
         view.shown_selected = Some(view.selected);
     }
 
+    crate::prof::mark(prof, "en-tête et clavier");
     // ---- disposition : liste à gauche, aperçu à droite (dessous si la fenêtre est étroite)
     let wide = body.width() >= 900.0;
     let (list_rect, preview_rect) = if wide {
@@ -850,11 +861,13 @@ pub fn show(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut V
     }
 
     view.flat = flat;
+    crate::prof::mark(prof, "liste");
 
     // ---- aperçu
     if let Some(o) = preview(ui, root, head, items, view, preview_rect) {
         outcome = o;
     }
+    crate::prof::mark(prof, "aperçu");
     outcome
 }
 

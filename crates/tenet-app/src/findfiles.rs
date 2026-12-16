@@ -4,6 +4,7 @@
 //! mode remplacement, chaque occurrence montre ce qu'elle deviendra ($1… développés).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, FontId, Frame, Id, Key, Margin, Modifiers, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -35,11 +36,14 @@ pub struct FindFiles {
     /// La recherche en cours (pour ne relancer que si elle change) et la dernière frappe.
     running: Option<(Query, Option<String>, Scope)>,
     edited: Instant,
-    /// Résultats triés (copie de ceux du travail, refaite quand il en arrive).
+    /// Résultats triés, emportés de la recherche à leur arrivée (sans copie).
     rows: Vec<Hit>,
     /// Ce qui se tire des résultats pour l'affichage, refait seulement quand ils changent.
     lay: Lay,
-    seen: (usize, bool),
+    /// Tous les résultats de la recherche lancée sont dans `rows`.
+    complete: bool,
+    /// Dernière reprise des résultats arrivés.
+    taken_at: Instant,
     selected: usize,
     reveal: bool,
     help: Option<bool>,
@@ -63,7 +67,9 @@ impl Lay {
         let mut lay = Lay { rows: Vec::with_capacity(hits.len() + 64), tops: Vec::with_capacity(hits.len() + 64), ..Default::default() };
         let mut y = 0.0;
         for (i, h) in hits.iter().enumerate() {
-            if i == 0 || hits[i - 1].path != h.path {
+            // Les octets des chemins, pas leurs composants (`Path::eq`, bien plus lent) : les
+            // chemins des résultats sont tous écrits de la même façon, et triés par octets.
+            if i == 0 || hits[i - 1].path.as_os_str() != h.path.as_os_str() {
                 lay.rows.push((true, i));
                 lay.tops.push(y);
                 y += FILE_ROW;
@@ -93,6 +99,16 @@ pub enum Outcome {
     Tab { q: Query, replace: Option<String>, scope: Option<PathBuf>, apply: bool },
 }
 
+/// La pause de frappe avant de lancer la recherche : la durée de la précédente, entre ces deux.
+const PAUSE_MIN: Duration = Duration::from_millis(40);
+const PAUSE_MAX: Duration = Duration::from_millis(140);
+/// La durée de la dernière recherche finie (en ms), d'une ouverture de la fenêtre à l'autre :
+/// la pause de frappe attendue avant d'en lancer une autre en dépend.
+static LAST_TOOK_MS: AtomicU64 = AtomicU64::new(140);
+
+/// Pendant la recherche, les résultats arrivés sont repris au plus à cette cadence.
+const TAKE_EVERY: Duration = Duration::from_millis(40);
+
 const ROW: f32 = 24.0;
 const FILE_ROW: f32 = 28.0;
 
@@ -112,7 +128,8 @@ impl FindFiles {
             edited: Instant::now() - Duration::from_secs(1),
             rows: Vec::new(),
             lay: Lay::default(),
-            seen: (0, false),
+            complete: false,
+            taken_at: Instant::now(),
             selected: 0,
             reveal: false,
             help: None,
@@ -130,7 +147,13 @@ impl FindFiles {
     /// La recherche voulue est lancée et finie.
     #[cfg(test)]
     pub fn done(&self) -> bool {
-        self.running.as_ref() == Some(&(self.q.clone(), self.replace.clone(), self.scope.clone())) && self.job.as_ref().is_some_and(|j| j.shared.lock().unwrap().done)
+        self.running.as_ref() == Some(&(self.q.clone(), self.replace.clone(), self.scope.clone())) && self.job.is_some() && self.complete
+    }
+
+    /// La recherche lancée est celle du texte et des options affichés.
+    #[cfg(test)]
+    pub fn current(&self) -> bool {
+        self.running.as_ref() == Some(&(self.q.clone(), self.replace.clone(), self.scope.clone()))
     }
 
     pub fn help_open(&self) -> bool {
@@ -151,45 +174,62 @@ impl FindFiles {
         if self.running.as_ref() != Some(&want) {
             if self.q.text.is_empty() {
                 self.job = None;
-                self.rows.clear();
-                self.lay = Lay::default();
+                self.clear_rows();
                 self.running = Some(want);
                 return;
             }
-            let wait = Duration::from_millis(140).saturating_sub(self.edited.elapsed());
+            // La pause de frappe attendue : celle d'une recherche rapide (petit projet, fichiers
+            // en cache) est courte, une recherche remplacée à la touche suivante ne coûtant
+            // presque rien ; celle d'une recherche lente, 140 ms, comme avant.
+            let pause = Duration::from_millis(LAST_TOOK_MS.load(Ordering::Relaxed)).clamp(PAUSE_MIN, PAUSE_MAX);
+            let wait = pause.saturating_sub(self.edited.elapsed());
             if !wait.is_zero() {
                 ctx.request_repaint_after(wait);
                 return;
             }
             self.job = Some(search::grep_query(ctx, root, &self.q, self.replace.as_deref(), self.scope_path().as_deref(), settings, excluded));
             self.running = Some(want);
-            self.seen = (usize::MAX, false);
+            self.clear_rows();
             self.selected = 0;
         }
-        if let Some(job) = &self.job {
-            let s = job.shared.lock().unwrap();
-            if (s.items.len(), s.done) != self.seen {
-                // Seuls les résultats arrivés depuis l'image précédente sont copiés (les
-                // recopier tous, 20 000, à chaque arrivée coûtait des ms par image). Finie, la
-                // recherche les a triés d'un coup : il n'y a à reprendre que s'il en manquait.
-                let had = if self.seen.0 == usize::MAX { 0 } else { self.seen.0.min(self.rows.len()) };
-                self.seen = (s.items.len(), s.done);
-                if had == 0 {
-                    self.rows.clear();
-                }
-                if s.done {
-                    if had != s.items.len() {
-                        self.rows = s.items.clone();
-                    }
-                } else if had <= s.items.len() {
-                    self.rows.extend_from_slice(&s.items[had..]);
-                    drop(s);
-                    self.rows.sort_by(search::hit_order);
+        if let Some(job) = &self.job
+            && !self.complete
+        {
+            // Pendant la recherche, les résultats sont repris au plus toutes les 40 ms (sauf les
+            // premiers) : chaque reprise refusionne toute la liste, et la frappe dans le champ
+            // fait des images bien plus souvent que ça.
+            let since = self.taken_at.elapsed();
+            if !self.rows.is_empty() && since < TAKE_EVERY {
+                ctx.request_repaint_after(TAKE_EVERY - since);
+                return;
+            }
+            self.taken_at = Instant::now();
+            // Les résultats arrivés depuis l'image précédente sont emportés, pas copiés (copier
+            // 20 000 résultats, leurs chemins et leurs textes, coûtait des ms par image), puis
+            // glissés parmi les autres fichier par fichier ([`search::merge_hits`]). Même ordre
+            // que celui de la recherche finie (fichier, puis ligne : une ligne n'a qu'un résultat).
+            let (new, done) = job.take_new();
+            if !new.is_empty() || done != self.complete {
+                search::merge_hits(&mut self.rows, new);
+                self.complete = done;
+                if done && let Some(took) = job.shared.lock().unwrap().took {
+                    LAST_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
                 }
                 self.selected = self.selected.min(self.rows.len().saturating_sub(1));
                 self.lay = Lay::new(&self.rows);
             }
         }
+    }
+
+    /// Oublie les résultats montrés ; des milliers se libèrent sur un autre fil (des dizaines
+    /// de milliers d'allocations : des ms sur le fil de l'interface, à la frappe).
+    fn clear_rows(&mut self) {
+        let rows = std::mem::take(&mut self.rows);
+        if rows.len() > 1000 {
+            crate::sheet::app::drop_later(rows);
+        }
+        self.lay = Lay::default();
+        self.complete = false;
     }
 
     fn file(&mut self, ctx: &egui::Context, root: &Path, rel: &Path, line: usize) -> Option<&mut FileCache> {
@@ -580,8 +620,8 @@ mod tests {
         assert_eq!(lay.row_of(2), 4);
     }
 
-    /// Les résultats arrivent par lots pendant la recherche : la fenêtre n'en copie que les
-    /// nouveaux, et finit avec la même liste triée que la recherche.
+    /// Les résultats arrivent par lots pendant la recherche : la fenêtre emporte les nouveaux,
+    /// et finit avec la même liste triée que la recherche.
     #[test]
     fn rows_follow_the_search_incrementally() {
         let ctx = egui::Context::default();
@@ -597,24 +637,32 @@ mod tests {
             s.items = vec![hit("b.php", 3, 1), hit("a.php", 1, 1)];
         }
         st.running = Some((st.q.clone(), st.replace.clone(), st.scope.clone()));
-        st.seen = (usize::MAX, false);
         st.job = Some(job);
         let root = Path::new("/");
+        st.taken_at = Instant::now() - Duration::from_secs(1);
         st.update(&ctx, root, &Settings::default(), &[]);
         assert_eq!(st.rows.iter().map(|h| h.path.to_str().unwrap()).collect::<Vec<_>>(), ["a.php", "b.php"]);
+        assert!(!st.done());
         let job = st.job.as_ref().unwrap();
         job.shared.lock().unwrap().items.push(hit("a.php", 0, 1));
+        // Reprise trop tôt après la précédente : rien de nouveau pour l'instant.
+        st.taken_at = Instant::now();
+        st.update(&ctx, root, &Settings::default(), &[]);
+        assert_eq!(st.rows.len(), 2);
+        st.taken_at = Instant::now() - Duration::from_secs(1);
         st.update(&ctx, root, &Settings::default(), &[]);
         assert_eq!(st.rows.iter().map(|h| (h.path.to_str().unwrap(), h.line)).collect::<Vec<_>>(), [("a.php", 0), ("a.php", 1), ("b.php", 3)]);
         assert_eq!(st.lay.rows.len(), 5);
-        // Finie : triée d'un coup par la recherche.
+        // Finie : les derniers arrivent avec la fin.
         {
             let mut s = st.job.as_ref().unwrap().shared.lock().unwrap();
-            s.items.sort_by(search::hit_order);
+            s.items.push(hit("a.php", 7, 1));
             s.done = true;
         }
+        st.taken_at = Instant::now() - Duration::from_secs(1);
         st.update(&ctx, root, &Settings::default(), &[]);
-        assert_eq!(st.rows.len(), 3);
+        assert_eq!(st.rows.iter().map(|h| (h.path.to_str().unwrap(), h.line)).collect::<Vec<_>>(), [("a.php", 0), ("a.php", 1), ("a.php", 7), ("b.php", 3)]);
         assert!(st.done());
     }
 }
+
