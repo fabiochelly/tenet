@@ -12,14 +12,169 @@
 //! minimap, plus une frappe au milieu du fichier (ses morceaux redessinés). Le scénario
 //! « defilement-gros » parcourt un fichier PHP de 10 Mo (TENET_BENCH_MB pour une autre taille)
 //! de bout en bout, l'arbre syntaxique réduit à une fenêtre autour de la vue (voir
-//! `tenet_core::window`) : temps des images, mémoire résidente.
+//! `tenet_core::window`) : temps des images, mémoire résidente. Le scénario « editeur-reel »
+//! joue les gestes courants (molette, pavé tactile, Page suivante, curseur, sélection, frappe)
+//! sur un vrai fichier, dans son projet, à l'échelle d'un écran dense :
+//!
+//!   TENET_BENCH_ALT_ROOT=projet TENET_BENCH_ALT_FILE=projet/classes/clients.php TENET_BENCH_ONLY=editeur-reel …
 
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, pos2, vec2};
 
 use super::*;
 
 pub(super) fn scenarios() -> Vec<Scenario> {
-    vec![Scenario { name: "defilement", run }, Scenario { name: "defilement-minimap", run: run_minimap }, Scenario { name: "defilement-gros", run: run_big }]
+    vec![
+        Scenario { name: "defilement", run },
+        Scenario { name: "defilement-minimap", run: run_minimap },
+        Scenario { name: "defilement-gros", run: run_big },
+        Scenario { name: "editeur-reel", run: run_real },
+    ]
+}
+
+/// L'éditeur sur un vrai fichier (TENET_BENCH_ALT_FILE, copié dans le projet du banc), à
+/// cadence d'écran et à l'échelle d'un écran dense (TENET_BENCH_PPP, 2,14 par défaut) : image
+/// sans événement, molette, pavé tactile, Page suivante, curseur, sélection au clavier, frappe
+/// au milieu du fichier. Pour chaque geste : le temps des images (médiane, p95, pire).
+/// TENET_BENCH_ALT_ROOT : le projet où l'ouvrir (sinon, une copie dans celui du banc).
+fn run_real(c: &corpus::Corpus) -> Report {
+    let Some(src) = std::env::var("TENET_BENCH_ALT_FILE").ok().map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
+        return Report { name: "editeur-reel (TENET_BENCH_ALT_FILE absent)".into(), ..Default::default() };
+    };
+    // TENET_BENCH_ALT_ROOT=dossier : le fichier est ouvert dans ce projet (une copie d'un vrai
+    // projet : index des classes, compteurs d'usages, inspections comme chez l'utilisateur).
+    let (root, file) = match std::env::var("TENET_BENCH_ALT_ROOT").ok().map(std::path::PathBuf::from).filter(|r| r.is_dir() && src.starts_with(r)) {
+        Some(root) => (root, src.clone()),
+        None => {
+            let file = c.root.join(format!("reel-{}", src.file_name().unwrap_or_default().to_string_lossy()));
+            let _ = std::fs::copy(&src, &file);
+            (c.root.clone(), file)
+        }
+    };
+    let ppp: f32 = std::env::var("TENET_BENCH_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(2.142857);
+    play("editeur-reel", &root, None, |h| {
+        h.ctx.set_pixels_per_point(ppp);
+        h.act("ouvrir");
+        h.open(&file);
+        h.settle(Duration::from_secs(15));
+        // L'index du projet fini (compteurs d'usages, méthodes inutilisées, inspections), comme
+        // dans une session qui dure.
+        let until = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < until && (h.app.indexer.is_busy() || h.app.indexer.current().is_none()) {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.settle(Duration::from_secs(15));
+        let p = h.editor_point();
+        h.move_to(p);
+        // Une longue session a déjà dessiné les glyphes du fichier (l'atlas des polices est
+        // chaud) : on le parcourt une fois avant de mesurer.
+        h.act("parcours");
+        let pages = h.app.editor().map_or(0, |t| t.doc.len_lines()) / 20 + 1;
+        h.keys(Key::PageDown, Modifiers::NONE, pages);
+        to_top(h);
+        h.move_to(p);
+        h.pace(Some(120.0));
+        let mut notes = vec![format!("{} · échelle {ppp}", src.display())];
+        let mut note = |h: &Harness, label: &str| notes.push(format!("{label} : {}", times(h, label)));
+        // TENET_BENCH_GESTES=molette,frappe… : ces gestes seulement ; TENET_BENCH_REPEAT=n : chacun
+        // n fois (pour un profileur).
+        let gestes: Vec<String> = std::env::var("TENET_BENCH_GESTES").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+        let on = |g: &str| gestes.is_empty() || gestes.iter().any(|x| x == g);
+        let reps: usize = std::env::var("TENET_BENCH_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+
+        if on("sans événement") {
+            h.act("sans événement");
+            for _ in 0..120 * reps {
+                h.frame(Vec::new());
+            }
+            note(h, "sans événement");
+        }
+
+        if on("molette") {
+            h.act("molette");
+            for k in 0..4 * reps {
+                // Vers le bas, puis (répétitions) de nouveau vers le haut.
+                let dy = if k / 4 % 2 == 0 { -1.0 } else { 1.0 };
+                for _ in 0..30 {
+                    h.frame(vec![wheel(dy)]);
+                }
+                let _ = gesture(h, Vec::new());
+            }
+            note(h, "molette");
+        }
+
+        if on("pavé tactile") {
+            h.act("pavé tactile");
+            for k in 0..reps {
+                let dy = if k % 2 == 0 { -6.0 } else { 6.0 };
+                let mut steps = vec![vec![pad(dy, TouchPhase::Start)]];
+                steps.extend((0..160).map(|_| vec![pad(dy, TouchPhase::Move)]));
+                steps.push(vec![pad(0.0, TouchPhase::End)]);
+                let _ = gesture(h, steps);
+            }
+            note(h, "pavé tactile");
+        }
+
+        if on("page suivante") {
+            to_top(h);
+            h.pace(Some(120.0));
+            h.act("page suivante");
+            for k in 0..30 * reps {
+                let key = if k / 30 % 2 == 0 { Key::PageDown } else { Key::PageUp };
+                let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+                let _ = gesture(h, vec![vec![ev(true)], vec![ev(false)]]);
+            }
+            note(h, "page suivante");
+        }
+
+        h.act("clic");
+        h.click(h.editor_point());
+        h.settle(Duration::from_secs(3));
+        h.pace(Some(120.0));
+        if on("curseur") {
+            h.act("curseur");
+            for _ in 0..reps {
+                h.keys(Key::ArrowDown, Modifiers::NONE, 40);
+                h.keys(Key::ArrowRight, Modifiers::NONE, 20);
+                h.keys(Key::ArrowUp, Modifiers::NONE, 40);
+            }
+            note(h, "curseur");
+        }
+
+        if on("sélection") {
+            h.act("sélection");
+            for _ in 0..reps {
+                h.keys(Key::ArrowDown, Modifiers::SHIFT, 30);
+                h.keys(Key::ArrowRight, Modifiers::SHIFT | Modifiers::COMMAND, 10);
+                h.key(Key::ArrowLeft, Modifiers::NONE);
+            }
+            note(h, "sélection");
+        }
+
+        if on("frappe") {
+            h.act("frappe");
+            for _ in 0..reps {
+                h.key(Key::Enter, Modifiers::NONE);
+                h.text("$total = $this->compute($client, 42) + strlen('abc');");
+                h.key(Key::Enter, Modifiers::NONE);
+                h.text("// commentaire de test pour le banc");
+                h.keys(Key::Backspace, Modifiers::NONE, 20);
+            }
+            note(h, "frappe");
+        }
+        h.pace(None);
+        h.act("calme");
+        h.settle(Duration::from_secs(5));
+        h.pace(Some(120.0));
+
+        h.act("molette après frappe");
+        for _ in 0..30 {
+            h.frame(vec![wheel(1.0)]);
+        }
+        let _ = gesture(h, Vec::new());
+        note(h, "molette après frappe");
+        h.report.notes = notes;
+    })
 }
 
 fn run(c: &corpus::Corpus) -> Report {

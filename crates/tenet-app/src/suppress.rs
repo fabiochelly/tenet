@@ -35,9 +35,10 @@ pub fn scopes(text: &str, lang: Language) -> Scopes {
     }
     let lines: Vec<&str> = text.lines().collect();
     // Les accolades, parenthèses, crochets et points-virgules de chaque ligne, hors chaînes :
-    // relevés une fois, au premier élément à délimiter (un fichier a souvent des dizaines de
-    // commentaires, et chaque élément se parcourait caractère par caractère).
-    let mut marks: Option<Vec<Vec<u8>>> = None;
+    // relevés une fois par ligne, à la demande (un fichier a souvent des dizaines de
+    // commentaires, et chaque élément se parcourait caractère par caractère ; la plupart des
+    // éléments n'ont besoin que de leurs propres lignes).
+    let mut marks: Vec<Option<Vec<u8>>> = vec![None; lines.len()];
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -76,7 +77,7 @@ pub fn scopes(text: &str, lang: Language) -> Scopes {
             s += 1;
         }
         if s < lines.len() {
-            let end = if lang == Language::Python { element_end_python(&lines, s) } else { element_end(marks.get_or_insert_with(|| lines.iter().map(|l| line_marks(l)).collect()), s) };
+            let end = if lang == Language::Python { element_end_python(&lines, s) } else { element_end(&lines, &mut marks, s) };
             out.push((start, end, codes));
         }
         i = end + 1;
@@ -105,35 +106,50 @@ fn element_end_python(lines: &[&str], s: usize) -> usize {
 }
 
 /// Les signes `{ ( [ ] ) } ;` d'une ligne, hors chaînes (une chaîne ne dépasse pas sa ligne).
+/// Lus octet par octet, les autres octets sautés d'un coup d'œil à une table : signes, guillemets
+/// et barre oblique inverse sont en ASCII, et aucun octet d'un caractère plus long ne leur
+/// ressemble (un élément mal délimité fait relever tout le reste du fichier, à chaque frappe).
 fn line_marks(l: &str) -> Vec<u8> {
+    const SEEN: [bool; 256] = {
+        let mut t = [false; 256];
+        let signs = b"'\"`{([})];";
+        let mut i = 0;
+        while i < signs.len() {
+            t[signs[i] as usize] = true;
+            i += 1;
+        }
+        t
+    };
+    let bytes = l.as_bytes();
     let mut out = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut prev = ' ';
-    for ch in l.chars() {
+    let mut quote: Option<u8> = None;
+    for (i, &ch) in bytes.iter().enumerate() {
+        if !SEEN[ch as usize] {
+            continue;
+        }
         match quote {
             Some(q) => {
-                if ch == q && prev != '\\' {
+                if ch == q && (i == 0 || bytes[i - 1] != b'\\') {
                     quote = None;
                 }
             }
             None => match ch {
-                '\'' | '"' | '`' => quote = Some(ch),
-                '{' | '(' | '[' | '}' | ')' | ']' | ';' => out.push(ch as u8),
-                _ => {}
+                b'\'' | b'"' | b'`' => quote = Some(ch),
+                _ => out.push(ch),
             },
         }
-        prev = ch;
     }
     out
 }
 
 /// Dernière ligne de l'élément qui commence à `s` : jusqu'à son `;` ou à l'accolade qui ferme son
-/// bloc (`marks` : les signes de chaque ligne, voir [`line_marks`]).
-fn element_end(marks: &[Vec<u8>], s: usize) -> usize {
+/// bloc (`marks` : les signes des lignes déjà relevées, voir [`line_marks`], complétés au fur et
+/// à mesure).
+fn element_end(lines: &[&str], marks: &mut [Option<Vec<u8>>], s: usize) -> usize {
     let mut depth = 0i32;
     let mut opened = false;
-    for (k, m) in marks.iter().enumerate().skip(s) {
-        for &ch in m {
+    for k in s..lines.len() {
+        for &ch in marks[k].get_or_insert_with(|| line_marks(lines[k])).iter() {
             match ch {
                 b'{' | b'(' | b'[' => {
                     depth += 1;
