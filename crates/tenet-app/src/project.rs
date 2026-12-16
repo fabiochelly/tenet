@@ -80,6 +80,8 @@ pub struct ProjectIndex {
     refs: HashMap<Box<str>, u32>,
     /// Classes, interfaces et traits du projet, reliés (marques d'héritage, hiérarchies).
     pub hierarchy: Arc<tenet_core::hierarchy::Hierarchy>,
+    /// Conventions apprises du projet (voir `tenet_core::beliefs`), tirées des faits des fichiers.
+    pub norms: Arc<tenet_core::beliefs::Norms>,
     /// Types PHP : nom court (minuscules) → (fichier, rang) des classes et des fonctions, et
     /// variables globales affectées par `new X` au niveau d'un fichier.
     types_classes: HashMap<String, Vec<(PathBuf, u32)>>,
@@ -161,6 +163,7 @@ impl ProjectIndex {
         self.php_classes = classes;
         self.refs = refs;
         self.hierarchy = Arc::new(hierarchy);
+        self.norms = Arc::new(tenet_core::beliefs::Norms::build(self.files.values().map(|f| &f.beliefs)));
         let (mut tc, mut tf, mut tg): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, String>) = Default::default();
         for (path, f) in &self.files {
             for (i, c) in f.phpt.classes.iter().enumerate() {
