@@ -64,11 +64,11 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
-    flat.walk(0, |_, n| {
+    flat.walk(0, |_, n, k| {
         if n.is_error() || n.is_missing() {
             return false;
         }
-        match kind(n) {
+        match k {
             "function_call_expression" => {
                 position_as_bool(n, src, out);
                 sprintf_args(n, src, out);

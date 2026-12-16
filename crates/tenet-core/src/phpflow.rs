@@ -30,11 +30,19 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 }
 
 fn is_function(n: Node) -> bool {
-    matches!(kind(n), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+    is_function_kind(kind(n))
+}
+
+fn is_function_kind(k: &str) -> bool {
+    matches!(k, "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
 }
 
 fn is_class(n: Node) -> bool {
-    matches!(kind(n), "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration" | "anonymous_class")
+    is_class_kind(kind(n))
+}
+
+fn is_class_kind(k: &str) -> bool {
+    matches!(k, "class_declaration" | "trait_declaration" | "enum_declaration" | "interface_declaration" | "anonymous_class")
 }
 
 /// Les nœuds d'une portée (corps d'une fonction, ou le fichier hors fonctions et classes), dans
@@ -44,10 +52,10 @@ fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
     let end = flat.end(scope);
     let mut i = scope;
     while i < end {
-        let n = flat.node(i);
-        if i != scope && (is_function(n) || is_class(n)) {
-            if kind(n) == "anonymous_function" {
-                for u in flat.children(i).filter(|&u| flat.node(u).kind() == "anonymous_function_use_clause") {
+        let (n, k) = (flat.node(i), flat.kind_at(i));
+        if i != scope && (is_function_kind(k) || is_class_kind(k)) {
+            if k == "anonymous_function" {
+                for u in flat.children(i).filter(|&u| flat.kind_at(u) == "anonymous_function_use_clause") {
                     out.push(flat.node(u));
                     out.extend(flat.children(u).map(|k| flat.node(k)));
                 }
@@ -64,8 +72,8 @@ fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
 /// Toutes les portées d'un fichier : le fichier lui-même, puis chaque fonction et méthode.
 fn scopes(flat: &Flat) -> Vec<usize> {
     let mut out = vec![0];
-    flat.walk(0, |i, n| {
-        if i != 0 && is_function(n) {
+    flat.walk(0, |i, _, k| {
+        if i != 0 && is_function_kind(k) {
             out.push(i);
         }
         true
@@ -87,8 +95,8 @@ pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Fin
         }
         taint(&nodes, src, out);
     }
-    flat.walk(0, |_, n| {
-        match kind(n) {
+    flat.walk(0, |_, n, k| {
+        match k {
             "compound_statement" | "case_statement" | "default_statement" | "colon_block" | "program" => unreachable(n, src, out),
             "class_declaration" | "enum_declaration" => unused_private(n, src, out),
             "binary_expression" => loose_numeric(n, src, out),

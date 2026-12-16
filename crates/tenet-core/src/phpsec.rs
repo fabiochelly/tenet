@@ -101,8 +101,8 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
-    flat.walk(0, |_, n| {
-        match kind(n) {
+    flat.walk(0, |_, n, k| {
+        match k {
             "binary_expression" => loose_hash(n, src, out),
             "function_call_expression" => match called(n, src).as_deref() {
                 // `str_shuffle()` d'une liste de caractères écrite en clair : le mot de passe
@@ -162,7 +162,7 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
             _ => {}
         }
         // Les jetons connus (clés AWS, Stripe, GitHub…) dans n'importe quelle chaîne.
-        if matches!(kind(n), "string" | "encapsed_string") {
+        if matches!(k, "string" | "encapsed_string") {
             known_token(n, src, out);
             return false;
         }

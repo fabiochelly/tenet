@@ -101,19 +101,23 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 }
 
 fn is_function(n: Node) -> bool {
-    matches!(kind(n), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+    is_function_kind(kind(n))
+}
+
+fn is_function_kind(k: &str) -> bool {
+    matches!(k, "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
 }
 
 /// Les nœuds d'une portée (fichier ou fonction), dans l'ordre du texte, sans ceux des fonctions
 /// imbriquées.
-fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
-    flat.preorder(scope, is_function).map(|(_, n)| n).collect()
+fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> (Vec<Node<'t>>, Vec<&'t str>) {
+    flat.preorder(scope, is_function_kind).map(|(i, n)| (n, flat.kind_at(i))).unzip()
 }
 
 fn scopes(flat: &Flat) -> Vec<usize> {
     let mut out = vec![0];
-    flat.walk(0, |i, n| {
-        if i != 0 && is_function(n) {
+    flat.walk(0, |i, _, k| {
+        if i != 0 && is_function_kind(k) {
             out.push(i);
         }
         true
@@ -217,9 +221,9 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &Flat, src: &[u8], out: &mut Vec<Finding>) {
     for scope in scopes(flat) {
-        let nodes = scope_nodes(flat, scope);
-        for (i, &n) in nodes.iter().enumerate() {
-            match kind(n) {
+        let (nodes, kinds) = scope_nodes(flat, scope);
+        for (i, (&n, k)) in nodes.iter().zip(kinds).enumerate() {
+            match k {
                 "function_call_expression" | "scoped_call_expression" => {
                     unchecked_failure(n, &nodes[..i], &nodes[i + 1..], src, out);
                     in_place_result(n, src, out);

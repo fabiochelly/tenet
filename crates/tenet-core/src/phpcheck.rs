@@ -589,9 +589,10 @@ fn literal_key(n: Node, src: &[u8]) -> Option<String> {
     }
 }
 
-fn visit(cx: &mut Ctx, n: Node) {
+/// `node_kind` : la sorte de `n`, lue dans le relevé.
+fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
     let src = cx.src;
-    match kind(n) {
+    match node_kind {
         "function_call_expression" => {
             let Some(f) = field(n, "function").filter(|f| matches!(kind(f), "name" | "qualified_name")) else { return };
             let name = text(f, src);
@@ -856,11 +857,11 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
     // Les nœuds relevés une fois, reparcourus par chaque famille d'inspections.
     let flat = Flat::new(root);
     let mut cx = Ctx { look, flat: &flat, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
-    flat.walk(0, |_, n| {
+    flat.walk(0, |_, n, k| {
         if n.is_error() || n.is_missing() {
             return false;
         }
-        visit(&mut cx, n);
+        visit(&mut cx, n, k);
         true
     });
     // `db::row()` sans ligne : false dans l'ancienne API ; une version typée qui renvoie

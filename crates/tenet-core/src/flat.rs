@@ -100,6 +100,9 @@ pub struct Flat<'t> {
     end: Vec<u32>,
     /// Pour chaque nœud, le rang de son parent.
     parent: Vec<u32>,
+    /// Pour chaque nœud, sa sorte : lue une fois, quand le nœud est en mémoire proche (la relire
+    /// ensuite va chercher le sous-arbre de Tree-sitter, éparpillé).
+    kinds: Vec<&'t str>,
 }
 
 impl<'t> Flat<'t> {
@@ -125,7 +128,8 @@ impl<'t> Flat<'t> {
             let p = parent[i] as usize;
             end[p] = end[p].max(end[i]);
         }
-        Flat { nodes, end, parent }
+        let kinds = nodes.iter().map(|&n| kind(n)).collect();
+        Flat { nodes, end, parent, kinds }
     }
 
     /// La racine du relevé.
@@ -135,6 +139,11 @@ impl<'t> Flat<'t> {
 
     pub fn node(&self, i: usize) -> Node<'t> {
         self.nodes[i]
+    }
+
+    /// La sorte du nœud de rang `i`.
+    pub fn kind_at(&self, i: usize) -> &'t str {
+        self.kinds[i]
     }
 
     /// Le rang qui suit le dernier descendant de `i`.
@@ -162,27 +171,27 @@ impl<'t> Flat<'t> {
 
     /// Le parcours sur pile des inspections, à l'identique :
     /// `pile = [i]; tant que pile.pop() → n : visite(n), et si elle le veut, pile.extend(enfants nommés de n)`.
-    /// Les enfants sortent donc du dernier au premier. `visit` rend `false` pour ne pas
-    /// descendre sous le nœud.
-    pub fn walk(&self, i: usize, mut visit: impl FnMut(usize, Node<'t>) -> bool) {
+    /// Les enfants sortent donc du dernier au premier. `visit` reçoit le rang, le nœud et sa
+    /// sorte, et rend `false` pour ne pas descendre sous le nœud.
+    pub fn walk(&self, i: usize, mut visit: impl FnMut(usize, Node<'t>, &'t str) -> bool) {
         let mut stack = vec![i];
         while let Some(i) = stack.pop() {
-            if visit(i, self.nodes[i]) {
+            if visit(i, self.nodes[i], self.kinds[i]) {
                 stack.extend(self.children(i));
             }
         }
     }
 
-    /// Le parcours dans l'ordre du texte (préfixe) depuis `i` : `skip` rend `true` pour un nœud
-    /// à écarter avec ses descendants (jamais appelé sur `i` lui-même).
-    pub fn preorder<'a, F: FnMut(Node<'t>) -> bool + 'a>(&'a self, i: usize, mut skip: F) -> impl Iterator<Item = (usize, Node<'t>)> + 'a {
+    /// Le parcours dans l'ordre du texte (préfixe) depuis `i` : `skip` rend `true` pour une
+    /// sorte de nœud à écarter avec ses descendants (jamais appelé sur `i` lui-même).
+    pub fn preorder<'a, F: FnMut(&'t str) -> bool + 'a>(&'a self, i: usize, mut skip: F) -> impl Iterator<Item = (usize, Node<'t>)> + 'a {
         let end = self.end[i] as usize;
         let mut j = i;
         std::iter::from_fn(move || {
             while j < end {
                 let k = j;
                 let n = self.nodes[k];
-                if k != i && skip(n) {
+                if k != i && skip(self.kinds[k]) {
                     j = self.end[k] as usize;
                     continue;
                 }
@@ -260,8 +269,9 @@ mod tests {
             stack.extend(n.named_children(&mut c));
         }
         let mut got = Vec::new();
-        flat.walk(0, |_, n| {
+        flat.walk(0, |i, n, k| {
             got.push(n.id());
+            assert_eq!((flat.node(i).id(), k), (n.id(), n.kind()));
             true
         });
         assert_eq!(got, expected);
@@ -308,7 +318,7 @@ mod tests {
             }
         }
         // Un sous-arbre écarté (les fonctions) : ni lui ni ses descendants.
-        let skipped: Vec<&str> = flat.preorder(0, |n| n.kind() == "function_definition").map(|(_, n)| n.kind()).collect();
+        let skipped: Vec<&str> = flat.preorder(0, |k| k == "function_definition").map(|(_, n)| n.kind()).collect();
         assert!(!skipped.contains(&"function_definition") && !skipped.contains(&"switch_statement"));
         assert!(skipped.contains(&"class_declaration"));
     }

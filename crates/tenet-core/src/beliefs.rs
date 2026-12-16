@@ -200,8 +200,8 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
 }
 
-fn is_function(n: Node) -> bool {
-    matches!(kind(n), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
+fn is_function_kind(k: &str) -> bool {
+    matches!(k, "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
 }
 
 /// Les nœuds de la fonction `f` (rang dans le relevé) dans l'ordre du texte, sans entrer dans
@@ -209,7 +209,7 @@ fn is_function(n: Node) -> bool {
 fn body_nodes<'t>(flat: &Flat<'t>, f: usize) -> Vec<Node<'t>> {
     let Some(body) = flat.node(f).child_by_field_name("body") else { return Vec::new() };
     let Some(b) = flat.children(f).find(|&k| flat.node(k).id() == body.id()) else { return Vec::new() };
-    flat.preorder(b, |n| is_function(n) || matches!(kind(n), "class_declaration" | "anonymous_class")).map(|(_, n)| n).collect()
+    flat.preorder(b, |k| is_function_kind(k) || matches!(k, "class_declaration" | "anonymous_class")).map(|(_, n)| n).collect()
 }
 
 /// La classe qui contient ce nœud (ancêtres lus dans le relevé : `Node::parent` redescend
@@ -755,8 +755,8 @@ fn entry(flat: &Flat, f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -
 /// Tout ce qu'un fichier montre.
 fn observe(flat: &Flat, src: &[u8]) -> Vec<Obs> {
     let mut out = Vec::new();
-    flat.walk(0, |i, n| {
-        if matches!(kind(n), "function_definition" | "method_declaration") {
+    flat.walk(0, |i, n, k| {
+        if matches!(k, "function_definition" | "method_declaration") {
             let nodes = body_nodes(flat, i);
             let params = entry(flat, n, &nodes, src, &mut out);
             returns(flat, &nodes, src, &mut out);
