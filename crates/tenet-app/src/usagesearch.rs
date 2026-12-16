@@ -16,9 +16,113 @@ use tenet_core::usages::{FileRefs, Match, MemberFilter, RefSite, UsageKind, Want
 use crate::project::ProjectIndex;
 use crate::search::Hit;
 
-/// Références par fichier (chemin relatif), valables pour une version de l'index.
+/// Références par fichier (chemin relatif), valables pour une version de l'index ; et les mots
+/// de chaque fichier déjà lu ([`Words`]), tant qu'il n'a pas changé.
 #[derive(Clone, Default)]
-pub struct RefCache(Arc<Mutex<Refs>>);
+pub struct RefCache(Arc<Mutex<Refs>>, Arc<std::sync::RwLock<HashMap<PathBuf, (std::sync::Weak<FileIndex>, Arc<Words>)>>>);
+
+use tenet_core::index::FileIndex;
+
+/// Un fichier de l'index : son chemin relatif et son analyse (la même d'une version de l'index
+/// à l'autre tant que le fichier n'a pas changé).
+type Entry<'a> = (&'a PathBuf, &'a Arc<FileIndex>);
+
+/// La famille de langages d'un fichier, comme `Family::of(Language::from_path(rel))`, sans ses
+/// allocations (nom en minuscules, chaque dossier du chemin examiné) : appelée pour chacun des
+/// fichiers du projet à chaque recherche d'usages (100 000 chemins : 50 ms). Seule l'extension
+/// donne ces langages ; les noms particuliers (`Dockerfile.php`, `.env.js`) passent par
+/// `from_path`.
+fn family_of(rel: &Path) -> Option<Family> {
+    let Some(name) = rel.file_name().and_then(|n| n.to_str()) else { return Family::of(Language::from_path(rel)) };
+    let starts = |p: &str| name.len() >= p.len() && name.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes());
+    if starts("dockerfile.") || starts(".env.") {
+        return Family::of(Language::from_path(rel));
+    }
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    let is = |list: &[&str]| list.iter().any(|e| ext.eq_ignore_ascii_case(e));
+    if is(&["php", "phtml", "inc", "php8"]) {
+        Some(Family::Php)
+    } else if is(&["py", "pyw", "pyi"]) {
+        Some(Family::Python)
+    } else if is(&["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"]) {
+        Some(Family::Js)
+    } else {
+        None
+    }
+}
+
+/// Les mots entiers d'un fichier (en minuscules pour PHP), en filtre de Bloom : un nom absent
+/// du filtre n'est sûrement pas cité en mot entier ([`Mentions`]), et le fichier n'a pas à être
+/// relu pour le savoir. Une recherche d'usages relisait chaque fois tous les fichiers du projet
+/// sans référence connue (ceux qui ne citaient pas les noms cherchés jusque-là), et les
+/// compteurs d'usages au-dessus des méthodes, à chaque enregistrement. Un nom présent peut
+/// l'être à tort (un sur cent environ) : le fichier est alors lu, comme avant.
+pub struct Words {
+    bits: Box<[u64]>,
+}
+
+impl Words {
+    /// Les noms qu'accepte [`whole_word_at`] : chaque suite de lettres, chiffres et `_` qui
+    /// commence par une lettre ou `_` ; dans une suite qui commence par un chiffre (nombre),
+    /// chacune de ses fins qui commence par une lettre ou `_`.
+    fn of(text: &[u8], php: bool) -> Self {
+        let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            if !word(text[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < text.len() && word(text[i]) {
+                i += 1;
+            }
+            runs.push((start, i));
+        }
+        // Environ 12 bits par mot (doublons compris : plus de place, jamais moins), 3 sondes :
+        // à peine 1 % de faux positifs ; 32 Ko au plus (un fichier minifié sature : lu chaque fois).
+        let n_bits = (runs.len() * 12).next_power_of_two().clamp(64, 1 << 18);
+        let mut w = Words { bits: vec![0u64; n_bits / 64].into_boxed_slice() };
+        for (a, b) in runs {
+            if !text[a].is_ascii_digit() {
+                w.insert(word_hash(&text[a..b], php));
+                continue;
+            }
+            for k in a + 1..b {
+                if text[k].is_ascii_alphabetic() || text[k] == b'_' {
+                    w.insert(word_hash(&text[k..b], php));
+                }
+            }
+        }
+        w
+    }
+
+    fn probes(&self, h: u64) -> [usize; 3] {
+        let mask = (self.bits.len() * 64 - 1) as u64;
+        let step = (h >> 32) | 1;
+        [0u64, 1, 2].map(|i| (h.wrapping_add(i.wrapping_mul(step)) & mask) as usize)
+    }
+
+    fn insert(&mut self, h: u64) {
+        for p in self.probes(h) {
+            self.bits[p / 64] |= 1 << (p % 64);
+        }
+    }
+
+    fn may_have(&self, h: u64) -> bool {
+        self.probes(h).iter().all(|p| self.bits[p / 64] & (1 << (p % 64)) != 0)
+    }
+}
+
+/// L'empreinte d'un mot (FNV-1a, mélangée), sans casse pour PHP.
+fn word_hash(w: &[u8], php: bool) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &c in w {
+        h = (h ^ u64::from(if php { c.to_ascii_lowercase() } else { c })).wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ (h >> 29)
+}
 
 #[derive(Default)]
 struct Refs {
@@ -173,11 +277,20 @@ pub struct Parsed {
 impl RefCache {
     /// Les références déjà connues de ces fichiers (sans les relire), pour cette version de
     /// l'index ; reprend celles gardées sur disque au premier appel.
-    fn known(&self, index: &Arc<ProjectIndex>, root: &Path, rels: &[&PathBuf]) -> HashMap<PathBuf, Arc<FileRefs>> {
+    /// `files` partagés entre ceux dont les références sont connues (et que `known_ok` accepte)
+    /// et les autres, dans leur ordre.
+    fn split<'a>(&self, index: &Arc<ProjectIndex>, root: &Path, files: Vec<Entry<'a>>, known_ok: impl Fn(&PathBuf) -> bool) -> (Vec<(&'a PathBuf, Arc<FileRefs>)>, Vec<Entry<'a>>) {
         let mut g = self.0.lock().unwrap();
         g.follow(index);
         g.load_disk(index, root);
-        rels.iter().filter_map(|r| Some(((*r).clone(), g.refs.get(*r)?.clone()))).collect()
+        let (mut known, mut other) = (Vec::new(), Vec::new());
+        for e in files {
+            match g.refs.get(e.0).filter(|_| known_ok(e.0)) {
+                Some(r) => known.push((e.0, r.clone())),
+                None => other.push(e),
+            }
+        }
+        (known, other)
     }
 
     /// Écrit les références sur disque si de nouvelles ont été calculées, sur un fil à part,
@@ -285,15 +398,44 @@ pub fn group_label(kind: UsageKind, m: Match) -> &'static str {
     }
 }
 
-/// Le nom cherché figure-t-il dans le texte (sans casse pour PHP) ? (Référence de [`Mentions`].)
+/// Le nom cherché figure-t-il dans le texte (sans casse pour PHP), là où il peut être un mot
+/// entier ([`whole_word_at`]) s'il a la forme d'un identifiant ? (Référence de [`Mentions`].)
 #[cfg(test)]
 fn mentions(text: &str, name: &str, family: Family) -> bool {
-    if family == Family::Php {
-        let lower = name.to_ascii_lowercase();
-        text.as_bytes().windows(lower.len().max(1)).any(|w| w.eq_ignore_ascii_case(lower.as_bytes()))
-    } else {
-        text.contains(name)
+    let (t, n) = (text.as_bytes(), name.as_bytes());
+    if name.is_empty() {
+        return family != Family::Php;
     }
+    let php = family == Family::Php;
+    (0..t.len().saturating_sub(n.len() - 1)).any(|i| {
+        let w = &t[i..i + n.len()];
+        (if php { w.eq_ignore_ascii_case(n) } else { w == n }) && (!identifier(name) || whole_word_at(t, i, i + n.len()))
+    })
+}
+
+/// Un nom en forme d'identifiant ASCII (lettre ou `_`, puis lettres, chiffres, `_`).
+fn identifier(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// L'occurrence `start..end` d'un identifiant peut-elle être une référence ? Une référence est
+/// une feuille de l'arbre de syntaxe dont le nom est le texte entier (après `\`, `.`, `$`, `?`
+/// ou des blancs) ; or tous ces analyseurs lisent un identifiant d'un seul tenant, lettres,
+/// chiffres et `_` compris : une lettre, un chiffre ou `_` juste après, ou un identifiant collé
+/// juste avant, et l'occurrence n'est qu'un morceau d'un nom plus long (`rerun`, `runner`),
+/// jamais une référence. Collé à un nombre (`0x1run`, code erroné) ou à un octet non ASCII, elle
+/// compte, par prudence.
+fn whole_word_at(text: &[u8], start: usize, end: usize) -> bool {
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    if text.get(end).is_some_and(|&c| word(c)) {
+        return false;
+    }
+    let mut i = start;
+    while i > 0 && word(text[i - 1]) {
+        i -= 1;
+    }
+    i == start || text[i].is_ascii_digit()
 }
 
 /// Plusieurs noms cherchés d'un coup : [`mentions`] pour chacun, en un passage.
@@ -301,6 +443,12 @@ struct Mentions {
     /// Un nom vide est dans tout texte (hors PHP, comme `str::contains`).
     all: bool,
     finder: Option<aho_corasick::AhoCorasick>,
+    /// Par motif : un identifiant, dont seules les occurrences en mot entier comptent. Un
+    /// fichier qui ne contient le nom que dans des mots plus longs n'est ni lu ni analysé.
+    whole: Vec<bool>,
+    /// L'empreinte de chaque nom ([`word_hash`]) si tous sont des identifiants : les mots d'un
+    /// fichier ([`Words`]) disent alors sans le relire qu'il n'en cite aucun.
+    hashes: Option<Vec<u64>>,
 }
 
 impl Mentions {
@@ -310,39 +458,82 @@ impl Mentions {
         let all = !php && names.iter().any(|n| n.is_empty());
         let patterns: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
         let finder = (!patterns.is_empty()).then(|| aho_corasick::AhoCorasick::builder().ascii_case_insensitive(php).build(&patterns).ok()).flatten();
-        Self { all, finder }
+        let whole: Vec<bool> = patterns.iter().map(|n| identifier(n)).collect();
+        let hashes = (!all && whole.iter().all(|&w| w)).then(|| patterns.iter().map(|n| word_hash(n.as_bytes(), php)).collect());
+        Self { all, finder, whole, hashes }
+    }
+
+    /// Le fichier de ces mots peut-il citer un des noms ? Non : sûrement pas ; oui : à vérifier.
+    fn maybe(&self, words: &Words) -> bool {
+        match &self.hashes {
+            Some(h) => h.iter().any(|&h| words.may_have(h)),
+            None => true,
+        }
     }
 
     fn any(&self, text: &str) -> bool {
-        self.all || self.finder.as_ref().is_some_and(|f| f.is_match(text))
+        if self.all {
+            return true;
+        }
+        let Some(f) = &self.finder else { return false };
+        if !self.whole.iter().any(|&w| w) {
+            return f.is_match(text);
+        }
+        // Toutes les occurrences, chevauchantes comprises : celle d'un nom écartée (`run` dans
+        // `runner`) peut couvrir celle d'un autre nom cherché (`runner`).
+        let t = text.as_bytes();
+        f.find_overlapping_iter(text).any(|m| !self.whole[m.pattern().as_usize()] || whole_word_at(t, m.start(), m.end()))
     }
 }
 
 /// Les fichiers du projet de cette famille de langages, et leur texte (onglets modifiés
 /// compris : `dirty`, chemins relatifs).
-pub(crate) fn candidates(index: &ProjectIndex, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
-    candidates_among(index.files.keys(), root, family, names, dirty)
+pub(crate) fn candidates(index: &ProjectIndex, cache: &RefCache, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
+    candidates_among(index, cache, index.files.iter().filter(|(p, _)| family_of(p) == Some(family)).collect(), root, family, names, dirty)
 }
 
-/// [`candidates`] parmi `files`.
-fn candidates_among<'a>(files: impl Iterator<Item = &'a PathBuf>, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
+/// [`candidates`] parmi `files` (de la famille).
+fn candidates_among(index: &ProjectIndex, cache: &RefCache, files: Vec<Entry>, root: &Path, family: Family, names: &[&str], dirty: &HashMap<PathBuf, String>) -> Vec<(PathBuf, Option<String>)> {
     // Tous les noms d'un seul passage sur le texte (les compteurs d'usages cherchent les
     // ~200 déclarations d'un fichier dans chacun des fichiers du projet) : même réponse que
     // `mentions` pour chaque nom.
     // Lus sur plusieurs fils : sur un gros projet, c'est l'essentiel du temps.
     let any_name = Mentions::new(names, family);
-    let files: Vec<&PathBuf> = files.filter(|rel| Family::of(Language::from_path(rel)) == Some(family)).collect();
+    let php = family == Family::Php;
     let out: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
-    par_each(&files, &AtomicBool::new(false), &|rel| {
-        let rel: &PathBuf = rel;
+    // Les mots des fichiers lus cette fois, gardés ensuite (une seule prise du verrou).
+    let learned: Mutex<Vec<(PathBuf, std::sync::Weak<FileIndex>, Arc<Words>)>> = Mutex::new(Vec::new());
+    par_each(&files, &AtomicBool::new(false), &|&(rel, fi)| {
         let found = match dirty.get(rel) {
             Some(t) => any_name.any(t).then(|| (rel.clone(), Some(t.clone()))),
-            None => std::fs::read_to_string(root.join(rel)).ok().filter(|t| any_name.any(t)).map(|_| (rel.clone(), None)),
+            None => {
+                // Les mots du fichier, gardés à sa dernière lecture s'il n'a pas changé depuis
+                // (même analyse dans l'index) : pas besoin de le relire s'ils ne contiennent
+                // aucun des noms.
+                let words = cache.1.read().unwrap_or_else(|e| e.into_inner()).get(rel).filter(|(at, _)| std::ptr::eq(at.as_ptr(), Arc::as_ptr(fi))).map(|(_, w)| w.clone());
+                if words.as_ref().is_some_and(|w| !any_name.maybe(w)) {
+                    return;
+                }
+                let text = std::fs::read_to_string(root.join(rel)).ok();
+                if let (Some(t), None) = (&text, &words) {
+                    learned.lock().unwrap().push((rel.clone(), Arc::downgrade(fi), Arc::new(Words::of(t.as_bytes(), php))));
+                }
+                text.filter(|t| any_name.any(t)).map(|_| (rel.clone(), None))
+            }
         };
         if let Some(f) = found {
             out.lock().unwrap().push(f);
         }
     });
+    let learned = learned.into_inner().unwrap();
+    if !learned.is_empty() {
+        let mut w = cache.1.write().unwrap_or_else(|e| e.into_inner());
+        // Les fichiers disparus de l'index ne gardent pas leurs mots indéfiniment.
+        if w.len() + learned.len() > index.files.len() + 1024 {
+            w.retain(|p, _| index.files.contains_key(p));
+        }
+        w.extend(learned.into_iter().map(|(p, at, words)| (p, (at, words))));
+    }
     let mut out = out.into_inner().unwrap();
     out.sort();
     out
@@ -420,9 +611,10 @@ pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: 
     // Les fichiers dont les références sont connues (calculées plus tôt, ou gardées sur
     // disque) ne sont pas relus pour savoir s'ils citent le nom, ni analysés : seuls ceux qui
     // ont un usage sont lus, pour le texte de leurs lignes.
-    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family) && !dirty.contains_key(*p) && kept(p, skip)).collect();
-    let known = cache.known(&index, &root, &mine);
-    let with_hits: Vec<(&PathBuf, &Arc<FileRefs>)> = known.iter().filter(|(_, r)| r.sites.iter().any(|s| target.matches(s).is_some())).collect();
+    // Les onglets modifiés (`dirty`) sont relus dans leur texte.
+    let mine: Vec<Entry> = index.files.iter().filter(|(p, _)| family_of(p) == Some(family) && kept(p, skip)).collect();
+    let (known, others) = cache.split(&index, &root, mine, |p| !dirty.contains_key(p));
+    let with_hits: Vec<&(&PathBuf, Arc<FileRefs>)> = known.iter().filter(|(_, r)| r.sites.iter().any(|s| target.matches(s).is_some())).collect();
     let collect = |rel: &Path, text: &str, refs: &FileRefs| {
         let mut local: Vec<(usize, Hit)> = Vec::new();
         let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
@@ -443,14 +635,15 @@ pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: 
         }
         found.lock().unwrap().extend(local);
     };
-    par_each(&with_hits, cancel, &|(rel, refs)| {
+    par_each(&with_hits, cancel, &|&&(rel, ref refs)| {
         if let Ok(text) = std::fs::read_to_string(root.join(rel)) {
             collect(rel, &text, refs);
         }
     });
     let t_known = started.elapsed();
     // Les autres : lus, filtrés sur le nom, analysés (et leurs références gardées).
-    let files = candidates_among(index.files.keys().filter(|p| !known.contains_key(*p) && kept(p, skip)), &root, family, &[&name], &dirty);
+    let n_others = others.len();
+    let files = candidates_among(&index, &cache, others, &root, family, &[&name], &dirty);
     let t_read = started.elapsed();
     for_each_parsed(&index, &cache, &root, &files, cancel, &|rel, p| collect(rel, &p.text, &p.refs));
     if crate::prof::enabled() {
@@ -460,7 +653,7 @@ pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: 
             known.len(),
             with_hits.len(),
             ms(t_known),
-            index.files.len() - known.len(),
+            n_others,
             ms(t_read - t_known),
             files.len(),
             ms(started.elapsed() - t_read)
@@ -511,17 +704,38 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
     };
     // Les fichiers dont les références sont connues (calculées plus tôt, ou gardées sur disque)
     // comptent sans être relus : un site ne correspond à un nom que si le texte le contient.
-    let mine: Vec<&PathBuf> = index.files.keys().filter(|p| Family::of(Language::from_path(p)) == Some(family) && kept(p, skip)).collect();
-    let known = cache.known(&index, &root, &mine);
-    for r in known.values() {
+    let mine: Vec<Entry> = index.files.iter().filter(|(p, _)| family_of(p) == Some(family) && kept(p, skip)).collect();
+    let (known, others) = cache.split(&index, &root, mine, |_| true);
+    for (_, r) in &known {
         add(r);
     }
-    let files = candidates_among(mine.into_iter().filter(|p| !known.contains_key(*p)), &root, family, &refs, &HashMap::new());
+    let files = candidates_among(&index, &cache, others, &root, family, &refs, &HashMap::new());
     for_each_parsed(&index, &cache, &root, &files, cancel, &|_, p| add(&p.refs));
     if !cancel.load(Ordering::Relaxed) {
         cache.save_later(&index, &root);
     }
     decls.into_iter().zip(totals).map(|(d, n)| (d.key, n.load(Ordering::Relaxed) as u32)).collect()
+}
+
+/// Banc : chaque référence de chaque fichier du projet passe-t-elle le filtre des noms cités
+/// ([`Mentions`]) ? (références vues, références que le filtre aurait fait manquer).
+#[cfg(test)]
+pub(crate) fn check_mentions(index: &Arc<ProjectIndex>, root: &Path) -> (usize, Vec<String>) {
+    let cache = RefCache::default();
+    let (mut seen, mut missed) = (0, Vec::new());
+    let mut rels: Vec<&PathBuf> = index.files.keys().collect();
+    rels.sort();
+    for rel in rels {
+        let Some(family) = Family::of(Language::from_path(rel)) else { continue };
+        let Some(p) = cache.get(index, root, rel, None) else { continue };
+        for s in &p.refs.sites {
+            seen += 1;
+            if !Mentions::new(&[&s.name], family).any(&p.text) {
+                missed.push(format!("{}:{} « {} »", rel.display(), s.line + 1, s.name));
+            }
+        }
+    }
+    (seen, missed)
 }
 
 #[cfg(test)]
@@ -530,14 +744,84 @@ mod tests {
 
     #[test]
     fn mentions_all_at_once_same_as_one_by_one() {
-        let texts = ["<?php $x->Load(); ", "class Foo extends BarBaz {}", "", "function été() { return dÉjà; }", "x"];
-        let names: [&[&str]; 6] = [&["load"], &["LOAD", "nothing"], &["barbaz", ""], &[""], &["été"], &["DÉJÀ", "zz"]];
+        let texts = ["<?php $x->Load(); ", "class Foo extends BarBaz {}", "", "function été() { return dÉjà; }", "x", "rerun(); runner_x(); run1", "$run", "'a.run'", "0x1run", "érun", "App\\Run", "xrun"];
+        let names: [&[&str]; 10] = [&["load"], &["LOAD", "nothing"], &["barbaz", ""], &[""], &["été"], &["DÉJÀ", "zz"], &["run"], &["run", "runner_x"], &["runner"], &["Run", "x"]];
         for family in [Family::Php, Family::Js] {
             for ns in names {
                 let m = Mentions::new(ns, family);
                 for t in texts {
                     assert_eq!(m.any(t), ns.iter().any(|n| mentions(t, n, family)), "{ns:?} / {t:?} / {family:?}");
                 }
+            }
+        }
+    }
+
+    /// Un nom n'est cité qu'en mot entier : pas dans un nom plus long.
+    #[test]
+    fn mentions_whole_words_only() {
+        let php = |t: &str, n: &str| Mentions::new(&[n], Family::Php).any(t);
+        assert!(!php("rerun(); runner(); $x->running;", "run"));
+        assert!(php("rerun(); $x->Run();", "run"));
+        assert!(php("$run = 1;", "run"));
+        assert!(php("use App\\Run;", "run"));
+        assert!(php("0x1run", "run"), "collé à un nombre : compté par prudence");
+        assert!(php("érun", "run"), "collé à un octet non ASCII : compté par prudence");
+        assert!(!php("run1 run_", "run"));
+        assert!(Mentions::new(&["run", "runner"], Family::Php).any("runner"));
+        assert!(!Mentions::new(&["run"], Family::Js).any("Run"));
+    }
+
+    /// La famille de langages d'un chemin : celle de `Language::from_path`.
+    #[test]
+    fn family_of_same_as_language() {
+        let names = ["a.php", "A.PHP", "x.phtml", "x.inc", "x.php8", "Dockerfile.php", "dockerfile.js", ".env.php", ".ENV.js", "a.py", "a.pyw", "a.pyi", "a.js", "a.mjs", "a.cjs", "a.jsx", "a.ts", "a.mts", "a.cts", "a.tsx", "a.TSX", "a.json", "a.rs", "Makefile", "crontab", "nginx.conf", "a.conf", "php", ".php", "a.b.php", "a.php.bak", "x.cron", "été.php", "a.dockerfile"];
+        for dir in ["", "nginx/", "etc/cron.d/", "src/deep/"] {
+            for n in names {
+                let p = PathBuf::from(format!("{dir}{n}"));
+                assert_eq!(family_of(&p), Family::of(Language::from_path(&p)), "{}", p.display());
+            }
+        }
+    }
+
+    /// Les mots gardés d'un fichier ne disent jamais « absent » d'un nom qu'il cite.
+    #[test]
+    fn words_never_miss_a_mention() {
+        let texts = ["<?php $x->Load(); rerun(); runner_x(); run1", "$run 'a.run' 0x1run 12abc_def érun App\\Run xrun", "", "x", "function été() { return dÉjà; }"];
+        let names = ["load", "LOAD", "run", "runner_x", "runner", "Run", "x", "abc_def", "def", "_def", "App", "zz", "été"];
+        for family in [Family::Php, Family::Js] {
+            for t in texts {
+                let words = Words::of(t.as_bytes(), family == Family::Php);
+                for n in names {
+                    let m = Mentions::new(&[n], family);
+                    if m.any(t) {
+                        assert!(m.maybe(&words), "{n:?} / {t:?} / {family:?}");
+                    }
+                }
+                // Un mot absent est (presque toujours) reconnu comme tel.
+                assert!(!Mentions::new(&["zzqqxx"], family).maybe(&words) || t.is_empty());
+            }
+        }
+    }
+
+    /// Chaque référence trouvée par l'analyse est un mot entier du texte : le filtre ne fait
+    /// jamais manquer un usage.
+    #[test]
+    fn every_reference_is_a_whole_word() {
+        let sources = [
+            (Language::Php, "<?php\nuse App\\Models\\Repo;\nclass Child extends Base implements Thing {\n  private Repo $repo;\n  function run(Base $b) { parent::save(); $this->repo->find(1); $b?->save(); echo \"{$c->save()} $c->total\"; helper(Base::KIND); self::$count++; \\App\\run(); $f = 'run'; }\n}\n"),
+            (Language::JavaScript, "import { run, Thing as T } from './a.js';\nclass A extends B { run() { this.x.run(); return new A(`${run()}`); } }\nconst o = { run }; o.run(); a?.b.run?.();\n"),
+        ];
+        for (lang, src) in sources {
+            let family = Family::of(lang).unwrap();
+            let rope = tenet_core::Rope::from_str(src);
+            let syntax = tenet_core::syntax::Syntax::new(lang, &rope).unwrap();
+            let h = tenet_core::hierarchy::Hierarchy::default();
+            let none = |_: &str| None;
+            let types = ProjectTypes { h: &h, family, fn_ret: &none };
+            let refs = file_refs(lang, syntax.tree().unwrap().root_node(), src.as_bytes(), &types);
+            assert!(refs.sites.len() > 5);
+            for s in &refs.sites {
+                assert!(Mentions::new(&[&s.name], family).any(src), "{lang:?} : « {} » ligne {}", s.name, s.line);
             }
         }
     }
