@@ -55,6 +55,12 @@ Les fonctions sont classées par importance : ① le cœur, sans lequel Tenet n'
 - Gravité réglable par inspection, par analyseur et par projet ; `@noinspection` respecté ;
   panneau Problèmes.
 - SQL dans les chaînes vérifié contre le schéma réel de la base du projet.
+- Audit de sécurité du projet, à la demande et en arrière-plan : Psalm (propagation des
+  entrées en PHP), Gitleaks (secrets dans tout l'historique git, valeurs masquées), Trivy
+  (Dockerfile, docker-compose), Opengrep (règles libres de Tenet et du projet), ZAP baseline
+  (application locale seulement). Outils téléchargés à la demande (versions épinglées,
+  SHA-256), rapports SARIF lus par un lecteur générique ; constats groupés par outil et
+  gravité, aussi dans le panneau Problèmes.
 
 ### 6. Git
 - Gouttière des modifications, blame, comparaison avec HEAD, panneau des modifications.

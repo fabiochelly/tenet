@@ -1244,6 +1244,9 @@ pub struct App {
     about: crate::aboutview::About,
     /// Outils externes : la fenêtre, les propositions et les téléchargements.
     tools_win: crate::toolsview::ToolsView,
+    /// Audit de sécurité : la fenêtre, et les (fichier, outil) mis dans les problèmes.
+    secaudit: crate::secauditview::SecAuditView,
+    secaudit_diags: Vec<(PathBuf, &'static str)>,
     /// Le guide pas à pas en cours (Maj-F1).
     guide: Option<crate::guide::Runner>,
     deploy_worker: Option<crate::deploy::Worker>,
@@ -1488,6 +1491,8 @@ impl App {
             deploy_win: Default::default(),
             about: Default::default(),
             tools_win: Default::default(),
+            secaudit: Default::default(),
+            secaudit_diags: Vec::new(),
             guide: None,
             deploy_worker: None,
             deploy_last: None,
@@ -3042,7 +3047,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.deploy_win.open || self.about.open || self.tools_win.open {
+        if self.deploy_win.open || self.about.open || self.tools_win.open || self.secaudit.open {
             return;
         }
         // Signets numérotés : Ctrl-Maj-chiffre pose, Ctrl-chiffre y va. La touche physique
@@ -3711,6 +3716,7 @@ impl App {
             }
             Cmd::InstallServers => self.tools_win.install(ctx, "lsp-servers"),
             Cmd::Tools => self.tools_win.show_tools(ctx, None),
+            Cmd::SecurityAudit => self.secaudit.show_audit(&self.root.clone()),
             Cmd::Deployments => self.deploy_win.open(&self.root),
             // Ctrl-D deux fois : comparer.
             Cmd::DeployMenu if matches!(self.overlay, Overlay::DeployMenu { .. }) => {
@@ -6152,6 +6158,33 @@ impl App {
         }
     }
 
+    /// Audit de sécurité : la fenêtre, puis ses constats dans les problèmes (ceux de l'audit
+    /// précédent retirés), à chaque outil fini.
+    fn secaudit_poll(&mut self, ctx: &egui::Context) {
+        for a in self.secaudit.show(ctx) {
+            match a {
+                crate::secauditview::Action::Open(path, line, col) => self.open(ctx, &path, Some((line, col))),
+                crate::secauditview::Action::Url(u) => {
+                    let _ = crate::platform::open_url(&u);
+                }
+            }
+        }
+        let Some(found) = self.secaudit.take_publish() else { return };
+        for (path, source) in std::mem::take(&mut self.secaudit_diags) {
+            self.put_diags(path, source, Vec::new());
+        }
+        let mut by: std::collections::BTreeMap<(PathBuf, &'static str), Vec<Diagnostic>> = Default::default();
+        for f in &found {
+            if let Some(p) = &f.path {
+                by.entry((p.clone(), f.tool)).or_default().push(f.diagnostic());
+            }
+        }
+        for ((path, source), list) in by {
+            self.secaudit_diags.push((path.clone(), source));
+            self.put_diags(path, source, list);
+        }
+    }
+
     /// Résultats d'un analyseur pour un fichier : gardés bruts, affichés sans les inspections
     /// désactivées.
     fn put_diags(&mut self, path: PathBuf, source: &'static str, list: Vec<Diagnostic>) {
@@ -7911,7 +7944,7 @@ impl App {
             Some(Tab::Editor(t)) => t.git_changes.1.clone(),
             _ => Vec::new(),
         };
-        let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open;
+        let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open || self.secaudit.open;
         self.update_inherit();
         if focused {
             self.track_edits();
@@ -10880,6 +10913,7 @@ impl eframe::App for App {
         self.remote_actions(&ctx, acts);
         self.about.show(&ctx);
         self.tools_win.show(&ctx);
+        self.secaudit_poll(&ctx);
         for id in self.tools_win.take_installed() {
             self.tool_installed(&ctx, id);
         }

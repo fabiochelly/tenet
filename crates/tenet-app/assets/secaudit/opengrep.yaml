@@ -1,0 +1,276 @@
+# Règles d'Opengrep écrites pour Tenet (licence MIT, celle de Tenet).
+#
+# Pourquoi pas le registre Semgrep ni opengrep-rules : le registre est sous « Semgrep Rules
+# License v1.0 » (usage interne seulement, redistribution et usage dans un produit interdits),
+# et opengrep-rules, son embranchement d'avant ce changement, porte LGPL-2.1 + « Commons
+# Clause » (pas une licence libre, et « pour la recherche, les tests et l'évaluation »).
+# Ces règles-ci, courtes et ciblées, sont libres ; un projet peut ajouter les siennes
+# (.opengrep.yml, .semgrep.yml ou un dossier .semgrep/ à sa racine).
+#
+# Identifiants sans point : Tenet garde ce qui suit le dernier point (Opengrep préfixe
+# l'identifiant par le chemin du fichier de règles), et `@noinspection <id>` le fait taire.
+rules:
+  # ------------------------------------------------------------------ PHP
+  - id: php-eval
+    languages: [php]
+    severity: ERROR
+    message: "eval() exécute du code construit à l'exécution : une entrée qui l'atteint devient du code"
+    metadata: { cwe: "CWE-95", security-severity: 8.0 }
+    pattern: eval(...);
+
+  - id: php-unserialize
+    languages: [php]
+    severity: WARNING
+    message: "unserialize() sans 'allowed_classes' => false : des données venues de l'extérieur peuvent instancier des objets (injection d'objet)"
+    metadata: { cwe: "CWE-502", security-severity: 6.5 }
+    patterns:
+      - pattern: unserialize($X)
+      - pattern-not: unserialize("...")
+
+  - id: php-shell-var
+    languages: [php]
+    severity: WARNING
+    message: "Commande système construite avec une variable : l'échapper (escapeshellarg) ou passer un tableau à proc_open"
+    metadata: { cwe: "CWE-78", security-severity: 7.0 }
+    patterns:
+      - pattern-either:
+          - pattern: exec($CMD, ...)
+          - pattern: shell_exec($CMD)
+          - pattern: system($CMD, ...)
+          - pattern: passthru($CMD, ...)
+          - pattern: popen($CMD, ...)
+          - pattern: proc_open($CMD, ...)
+      - pattern-not: exec("...", ...)
+      - pattern-not: shell_exec("...")
+      - pattern-not: system("...", ...)
+      - pattern-not: passthru("...", ...)
+      - pattern-not: popen("...", ...)
+      - pattern-not: proc_open([...], ...)
+      - pattern-not-regex: escapeshellarg|escapeshellcmd
+
+  - id: php-request-in-sql
+    languages: [php]
+    severity: ERROR
+    message: "Requête SQL construite avec une entrée de la requête HTTP : la passer en paramètre (requête préparée)"
+    metadata: { cwe: "CWE-89", security-severity: 9.0 }
+    patterns:
+      - pattern-either:
+          - pattern: '"$SQL" . $_GET[...]'
+          - pattern: '"$SQL" . $_POST[...]'
+          - pattern: '"$SQL" . $_REQUEST[...]'
+          - pattern: '"$SQL" . $_COOKIE[...]'
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: (?i)\b(select|insert|update|delete)\b.*\b(from|into|set|where)\b
+
+  - id: php-request-echo
+    languages: [php]
+    severity: ERROR
+    message: "Entrée de la requête HTTP affichée telle quelle : XSS (htmlspecialchars)"
+    metadata: { cwe: "CWE-79", security-severity: 7.5 }
+    patterns:
+      - pattern-either:
+          - pattern: echo <... $_GET[...] ...>;
+          - pattern: echo <... $_POST[...] ...>;
+          - pattern: echo <... $_REQUEST[...] ...>;
+          - pattern: print <... $_GET[...] ...>;
+          - pattern: print <... $_POST[...] ...>;
+      - pattern-not: echo <... htmlspecialchars(...) ...>;
+      - pattern-not: echo <... htmlentities(...) ...>;
+      - pattern-not: echo <... json_encode(...) ...>;
+      - pattern-not: echo <... (int) $X ...>;
+      - pattern-not: echo <... intval(...) ...>;
+
+  - id: php-request-include
+    languages: [php]
+    severity: ERROR
+    message: "Fichier inclus choisi par la requête HTTP : inclusion de fichier arbitraire"
+    metadata: { cwe: "CWE-98", security-severity: 9.0 }
+    pattern-either:
+      - pattern: include <... $_GET[...] ...>;
+      - pattern: include <... $_POST[...] ...>;
+      - pattern: include_once <... $_GET[...] ...>;
+      - pattern: require <... $_GET[...] ...>;
+      - pattern: require_once <... $_GET[...] ...>;
+      - pattern: require <... $_POST[...] ...>;
+
+  - id: php-request-file
+    languages: [php]
+    severity: WARNING
+    message: "Chemin de fichier venu de la requête HTTP : vérifier qu'il ne sort pas du dossier attendu (basename, realpath)"
+    metadata: { cwe: "CWE-22", security-severity: 7.0 }
+    patterns:
+      - pattern-either:
+          - pattern: $F(<... $_GET[...] ...>, ...)
+          - pattern: $F(<... $_POST[...] ...>, ...)
+          - pattern: $F(<... $_REQUEST[...] ...>, ...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(file_get_contents|file_put_contents|fopen|readfile|unlink|file|copy|rename|move_uploaded_file)$
+      - pattern-not: $F(<... basename(...) ...>, ...)
+
+  - id: php-extract-request
+    languages: [php]
+    severity: ERROR
+    message: "extract() sur une entrée de la requête : l'appelant écrase n'importe quelle variable"
+    metadata: { cwe: "CWE-621", security-severity: 8.0 }
+    pattern-either:
+      - pattern: extract($_GET, ...)
+      - pattern: extract($_POST, ...)
+      - pattern: extract($_REQUEST, ...)
+      - pattern: extract($_COOKIE, ...)
+
+  - id: php-request-redirect
+    languages: [php]
+    severity: WARNING
+    message: "Redirection vers une adresse choisie par la requête : redirection ouverte"
+    metadata: { cwe: "CWE-601", security-severity: 6.0 }
+    pattern-either:
+      - pattern: header("=~/^Location:/i" . <... $_GET[...] ...>, ...)
+      - pattern: header("=~/^Location:/i" . <... $_POST[...] ...>, ...)
+      - pattern: header("=~/^Location:/i" . <... $_REQUEST[...] ...>, ...)
+
+  - id: php-tls-off
+    languages: [php]
+    severity: WARNING
+    message: "Vérification du certificat TLS désactivée : l'échange peut être intercepté"
+    metadata: { cwe: "CWE-295", security-severity: 6.5 }
+    pattern-either:
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYPEER, 0)
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYPEER, false)
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYHOST, 0)
+      - pattern: curl_setopt($CH, CURLOPT_SSL_VERIFYHOST, false)
+      - pattern: "[..., CURLOPT_SSL_VERIFYPEER => false, ...]"
+      - pattern: "[..., CURLOPT_SSL_VERIFYPEER => 0, ...]"
+      - pattern: "[..., 'verify_peer' => false, ...]"
+
+  - id: php-weak-password-hash
+    languages: [php]
+    severity: WARNING
+    message: "Mot de passe haché par md5/sha1 : password_hash() (bcrypt, argon2)"
+    metadata: { cwe: "CWE-916", security-severity: 7.0 }
+    patterns:
+      - pattern-either:
+          - pattern: md5($P)
+          - pattern: sha1($P)
+          - pattern: hash("=~/^(md5|sha1)$/", $P)
+      - metavariable-regex:
+          metavariable: $P
+          regex: (?i).*(passw|pwd|mdp).*
+
+  - id: php-insecure-random-token
+    languages: [php]
+    severity: WARNING
+    message: "Jeton tiré de rand/mt_rand/uniqid : prévisible ; random_bytes() ou random_int()"
+    metadata: { cwe: "CWE-338", security-severity: 5.5 }
+    patterns:
+      - pattern-either:
+          - pattern: $T = <... rand(...) ...>;
+          - pattern: $T = <... mt_rand(...) ...>;
+          - pattern: $T = <... uniqid(...) ...>;
+      - metavariable-regex:
+          metavariable: $T
+          regex: (?i).*(token|secret|nonce|csrf|password|passwd|salt|apikey|api_key).*
+
+  - id: php-loose-hash-compare
+    languages: [php]
+    severity: WARNING
+    message: "Empreinte ou jeton comparé par == : comparaison lâche (« 0e… » == « 0e… ») et non constante ; hash_equals()"
+    metadata: { cwe: "CWE-697", security-severity: 5.5 }
+    patterns:
+      - pattern-either:
+          - pattern: $A == $B
+          - pattern: $A != $B
+      - metavariable-regex:
+          metavariable: $A
+          regex: (?i).*(hash|token|signature|hmac|digest).*
+      - pattern-not: $A == "..."
+      - pattern-not: $A != "..."
+      - pattern-not: $A == null
+      - pattern-not: $A != null
+
+  - id: php-cors-any-origin-credentials
+    languages: [php]
+    severity: WARNING
+    message: "CORS : origine reprise de la requête avec les cookies autorisés : tout site lit les réponses de l'utilisateur connecté"
+    metadata: { cwe: "CWE-942", security-severity: 6.5 }
+    pattern: 'header("Access-Control-Allow-Origin: " . $_SERVER["HTTP_ORIGIN"], ...)'
+
+  - id: php-preg-e
+    languages: [php]
+    severity: ERROR
+    message: "preg_replace avec le modificateur /e : exécute le remplacement comme du code"
+    metadata: { cwe: "CWE-95", security-severity: 8.0 }
+    pattern: preg_replace("=~/^(.).*\1[a-zA-Z]*e[a-zA-Z]*$/", ...)
+
+  # ------------------------------------------------------------------ JavaScript / TypeScript
+  - id: js-eval
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "eval / new Function / setTimeout(texte) : exécute du texte comme du code"
+    metadata: { cwe: "CWE-95", security-severity: 7.0 }
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: new Function(...)
+          - pattern: setTimeout("..." + $X, ...)
+          - pattern: setInterval("..." + $X, ...)
+          - pattern: setTimeout(`...`, ...)
+      - pattern-not: eval("...")
+
+  - id: js-location-to-html
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Adresse de la page (location, document.URL) écrite en HTML : XSS"
+    metadata: { cwe: "CWE-79", security-severity: 7.5 }
+    pattern-either:
+      - pattern: $E.innerHTML = <... location ...>
+      - pattern: $E.outerHTML = <... location ...>
+      - pattern: document.write(<... location ...>)
+      - pattern: $E.insertAdjacentHTML($P, <... location ...>)
+      - pattern: $E.innerHTML = <... document.URL ...>
+
+  - id: js-postmessage-any-origin
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "postMessage vers '*' : toute fenêtre peut recevoir le message"
+    metadata: { cwe: "CWE-345", security-severity: 5.0 }
+    pattern: $W.postMessage($M, "*")
+
+  # ------------------------------------------------------------------ Python
+  - id: py-shell-true
+    languages: [python]
+    severity: WARNING
+    message: "subprocess avec shell=True et une commande variable : injection de commande"
+    metadata: { cwe: "CWE-78", security-severity: 7.0 }
+    patterns:
+      - pattern: subprocess.$F($CMD, ..., shell=True, ...)
+      - pattern-not: subprocess.$F("...", ..., shell=True, ...)
+
+  - id: py-pickle-load
+    languages: [python]
+    severity: WARNING
+    message: "pickle / marshal sur des données qui peuvent venir de l'extérieur : exécution de code"
+    metadata: { cwe: "CWE-502", security-severity: 7.0 }
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: marshal.loads(...)
+
+  - id: py-yaml-load
+    languages: [python]
+    severity: WARNING
+    message: "yaml.load sans SafeLoader : instancie des objets Python ; yaml.safe_load"
+    metadata: { cwe: "CWE-502", security-severity: 7.0 }
+    patterns:
+      - pattern: yaml.load(...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load(..., Loader=SafeLoader, ...)
+      - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+
+  - id: py-tls-off
+    languages: [python]
+    severity: WARNING
+    message: "verify=False : certificat TLS non vérifié"
+    metadata: { cwe: "CWE-295", security-severity: 6.5 }
+    pattern: requests.$F(..., verify=False, ...)
