@@ -100,10 +100,10 @@ fn latency(h: &mut Harness) {
     let mut first = None;
     while t.elapsed() < Duration::from_secs(30) {
         h.frame(Vec::new());
-        if first.is_none() && find_files(h).is_some_and(|f| f.count() > 0) {
+        if first.is_none() && find_files(h).is_some_and(|f| f.current() && f.count() > 0) {
             first = Some(t.elapsed());
         }
-        if find_done(h) {
+        if find_files(h).is_none_or(|f| f.done()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -198,7 +198,7 @@ fn find_in_project(h: &mut Harness, c: &Corpus) {
     h.key(Key::Backspace, Modifiers::NONE);
     pump(h, Duration::from_millis(250));
     h.text("e");
-    pump(h, Duration::from_millis(300));
+    latency(h);
     h.settle(Duration::from_secs(20));
     let typed = find_files(h).map(|f| f.q.text.clone());
     check(h, typed.as_deref() == Some("needlee"), "texte affiné « needlee »");
@@ -799,6 +799,35 @@ fn small_project(c: &Corpus) -> PathBuf {
     dir
 }
 
+/// Rechercher dans un vrai projet (TENET_BENCH_PROJECT=dossier, une copie : l'application peut y
+/// écrire) : la latence de chaque recherche tapée (TENET_BENCH_QUERY, des mots séparés par des
+/// virgules, « function,load_clients » par défaut), une lettre toutes les 120 ms, trois fois.
+fn real_project_search(h: &mut Harness) {
+    let queries = std::env::var("TENET_BENCH_QUERY").unwrap_or_else(|_| "function,load_clients".into());
+    h.act("ouvrir la recherche");
+    h.cmd(Cmd::FindInProject);
+    if let Some(f) = find_files(h) {
+        f.q.text.clear();
+    }
+    for round in 0..3 {
+        for query in queries.split(',') {
+            h.act(&format!("taper {query}"));
+            for (i, c) in query.chars().enumerate() {
+                if i > 0 {
+                    pump(h, Duration::from_millis(120));
+                }
+                h.text(&c.to_string());
+            }
+            latency(h);
+            h.settle(Duration::from_secs(10));
+            h.act(&format!("effacer {query} (tour {round})"));
+            h.keys(Key::Backspace, Modifiers::NONE, query.chars().count());
+            h.settle(Duration::from_secs(10));
+        }
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+}
+
 pub(super) fn scenarios() -> Vec<Scenario> {
     fn s(name: &'static str, run: fn(&Corpus) -> Report) -> Scenario {
         Scenario { name, run }
@@ -825,6 +854,10 @@ pub(super) fn scenarios() -> Vec<Scenario> {
             let _ = t.join();
             let _ = std::fs::remove_dir_all(&dir);
             r
+        }),
+        s("nav_recherche_reelle", |_| match std::env::var_os("TENET_BENCH_PROJECT") {
+            Some(dir) => play("nav_recherche_reelle", Path::new(&dir), None, real_project_search),
+            None => Report { name: "nav_recherche_reelle (TENET_BENCH_PROJECT absent)".into(), ..Default::default() },
         }),
         s("nav_projet_disparu", |c| {
             let dir = small_project(c);

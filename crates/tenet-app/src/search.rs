@@ -490,6 +490,55 @@ pub fn hit_order(a: &Hit, b: &Hit) -> std::cmp::Ordering {
     path_order(&a.path, &b.path).then(a.line.cmp(&b.line))
 }
 
+/// Ajoute `new` à `rows` (triés par [`hit_order`]) : même résultat que les ajouter puis tout
+/// retrier, bien plus vite. Les résultats d'une recherche arrivent fichier par fichier : ceux
+/// d'un fichier se suivent, déjà dans l'ordre des lignes, et un fichier n'arrive qu'une fois.
+/// Seuls ces paquets sont triés (des centaines, pas des dizaines de milliers de résultats),
+/// puis glissés à leur place. Si `new` n'a pas cette forme, ou qu'un de ses fichiers est déjà
+/// dans `rows`, tout est retrié.
+pub fn merge_hits(rows: &mut Vec<Hit>, new: Vec<Hit>) {
+    let same = |a: &Hit, b: &Hit| a.path.as_os_str() == b.path.as_os_str();
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut ok = true;
+    for (i, h) in new.iter().enumerate() {
+        match runs.last_mut() {
+            Some(r) if same(&new[r.start], h) => {
+                ok &= new[i - 1].line < h.line;
+                r.end = i + 1;
+            }
+            _ => runs.push(i..i + 1),
+        }
+    }
+    runs.sort_by(|a, b| path_order(&new[a.start].path, &new[b.start].path));
+    ok &= runs.windows(2).all(|w| path_order(&new[w[0].start].path, &new[w[1].start].path).is_lt());
+    if !ok {
+        rows.extend(new);
+        rows.sort_by(hit_order);
+        return;
+    }
+    let old = std::mem::take(rows);
+    let mut out: Vec<Hit> = Vec::with_capacity(old.len() + new.len());
+    let mut slots: Vec<Option<Hit>> = new.into_iter().map(Some).collect();
+    let mut old = old.into_iter().peekable();
+    for r in runs {
+        let first = slots[r.start].as_ref().expect("paquet");
+        while let Some(h) = old.next_if(|h| path_order(&h.path, &first.path).is_lt()) {
+            out.push(h);
+        }
+        if old.peek().is_some_and(|h| same(h, first)) {
+            // Un fichier déjà là (pas le cas d'une recherche) : le tri complet.
+            out.extend(old);
+            out.extend(slots.into_iter().flatten());
+            out.sort_by(hit_order);
+            *rows = out;
+            return;
+        }
+        out.extend(slots[r].iter_mut().map(|h| h.take().expect("une fois")));
+    }
+    out.extend(old);
+    *rows = out;
+}
+
 /// Correspondance floue (lettres dans l'ordre) ; le nom du fichier compte plus que le dossier.
 pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
     if query.is_empty() {
@@ -648,6 +697,54 @@ mod tests {
         }
         got.extend(job.take_new().0);
         assert_eq!(got, [0, 1, 2, 3, 4]);
+    }
+
+    /// La fusion par fichiers donne exactement le tri complet, quel que soit l'ordre d'arrivée,
+    /// y compris quand les lots n'ont pas la forme d'une recherche.
+    #[test]
+    fn merge_hits_same_as_sorting() {
+        let hit = |p: &str, line: usize| Hit { path: PathBuf::from(p), line, col: 0, text: String::new(), ranges: Vec::new(), repl: Vec::new(), group: None };
+        let key = |v: &[Hit]| v.iter().map(|h| (h.path.clone(), h.line)).collect::<Vec<_>>();
+        let files = ["b/x.php", "a.php", "a/b.php", "a-b.php", "c.php", "a/b/c.php", "z", "b/x.phpx"];
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..200 {
+            // Des lots : fichier par fichier (forme d'une recherche), ou en désordre.
+            let mut batches: Vec<Vec<Hit>> = Vec::new();
+            let mut order: Vec<&str> = files.to_vec();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next() % (i + 1));
+            }
+            let shaped = next() % 3 != 0;
+            for f in order.iter().take(next() % files.len() + 1) {
+                let n = next() % 4 + 1;
+                let mut lines: Vec<usize> = (0..n).map(|k| k * 3 + next() % 3).collect();
+                if !shaped {
+                    lines.reverse();
+                }
+                let file: Vec<Hit> = lines.into_iter().map(|l| hit(f, l)).collect();
+                if batches.is_empty() || next() % 2 == 0 {
+                    batches.push(file);
+                } else {
+                    batches.last_mut().unwrap().extend(file);
+                }
+            }
+            let mut merged = Vec::new();
+            let mut sorted = Vec::new();
+            for b in batches {
+                sorted.extend(b.clone());
+                sorted.sort_by(hit_order);
+                merge_hits(&mut merged, b);
+                assert_eq!(key(&merged), key(&sorted));
+            }
+        }
+        // Un fichier en deux lots : retrié.
+        let mut rows = vec![hit("a.php", 1), hit("b.php", 2)];
+        merge_hits(&mut rows, vec![hit("a.php", 0), hit("c.php", 0)]);
+        assert_eq!(key(&rows), key(&[hit("a.php", 0), hit("a.php", 1), hit("b.php", 2), hit("c.php", 0)]));
     }
 
     #[test]
@@ -825,3 +922,4 @@ mod word_tests {
         assert!(!s.items.is_empty() && s.items.iter().all(|h| h.path.ends_with("search.rs")));
     }
 }
+

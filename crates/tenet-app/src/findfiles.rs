@@ -4,6 +4,7 @@
 //! mode remplacement, chaque occurrence montre ce qu'elle deviendra ($1… développés).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, FontId, Frame, Id, Key, Margin, Modifiers, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -98,6 +99,13 @@ pub enum Outcome {
     Tab { q: Query, replace: Option<String>, scope: Option<PathBuf>, apply: bool },
 }
 
+/// La pause de frappe avant de lancer la recherche : la durée de la précédente, entre ces deux.
+const PAUSE_MIN: Duration = Duration::from_millis(40);
+const PAUSE_MAX: Duration = Duration::from_millis(140);
+/// La durée de la dernière recherche finie (en ms), d'une ouverture de la fenêtre à l'autre :
+/// la pause de frappe attendue avant d'en lancer une autre en dépend.
+static LAST_TOOK_MS: AtomicU64 = AtomicU64::new(140);
+
 /// Pendant la recherche, les résultats arrivés sont repris au plus à cette cadence.
 const TAKE_EVERY: Duration = Duration::from_millis(40);
 
@@ -142,6 +150,12 @@ impl FindFiles {
         self.running.as_ref() == Some(&(self.q.clone(), self.replace.clone(), self.scope.clone())) && self.job.is_some() && self.complete
     }
 
+    /// La recherche lancée est celle du texte et des options affichés.
+    #[cfg(test)]
+    pub fn current(&self) -> bool {
+        self.running.as_ref() == Some(&(self.q.clone(), self.replace.clone(), self.scope.clone()))
+    }
+
     pub fn help_open(&self) -> bool {
         self.help.is_some()
     }
@@ -164,7 +178,11 @@ impl FindFiles {
                 self.running = Some(want);
                 return;
             }
-            let wait = Duration::from_millis(140).saturating_sub(self.edited.elapsed());
+            // La pause de frappe attendue : celle d'une recherche rapide (petit projet, fichiers
+            // en cache) est courte, une recherche remplacée à la touche suivante ne coûtant
+            // presque rien ; celle d'une recherche lente, 140 ms, comme avant.
+            let pause = Duration::from_millis(LAST_TOOK_MS.load(Ordering::Relaxed)).clamp(PAUSE_MIN, PAUSE_MAX);
+            let wait = pause.saturating_sub(self.edited.elapsed());
             if !wait.is_zero() {
                 ctx.request_repaint_after(wait);
                 return;
@@ -188,13 +206,15 @@ impl FindFiles {
             self.taken_at = Instant::now();
             // Les résultats arrivés depuis l'image précédente sont emportés, pas copiés (copier
             // 20 000 résultats, leurs chemins et leurs textes, coûtait des ms par image), puis
-            // fusionnés aux autres : le tri reconnaît la partie déjà triée. Même ordre que celui
-            // de la recherche finie (fichier, puis ligne : une ligne n'a qu'un résultat).
+            // glissés parmi les autres fichier par fichier ([`search::merge_hits`]). Même ordre
+            // que celui de la recherche finie (fichier, puis ligne : une ligne n'a qu'un résultat).
             let (new, done) = job.take_new();
             if !new.is_empty() || done != self.complete {
-                self.rows.extend(new);
-                self.rows.sort_by(search::hit_order);
+                search::merge_hits(&mut self.rows, new);
                 self.complete = done;
+                if done && let Some(took) = job.shared.lock().unwrap().took {
+                    LAST_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
+                }
                 self.selected = self.selected.min(self.rows.len().saturating_sub(1));
                 self.lay = Lay::new(&self.rows);
             }
