@@ -49,6 +49,14 @@ pub(super) struct Report {
     pub notes: Vec<String>,
     /// Le temps de chaque étape de la boucle d'image (voir prof.rs), image par image (µs).
     pub steps: Vec<Vec<(&'static str, u64)>>,
+    /// Le temps passé par le fil de l'interface prêt à calculer mais sans cœur (file
+    /// d'attente de l'ordonnanceur), image par image (ms).
+    pub run_delay: Vec<f64>,
+}
+
+/// L'attente cumulée du fil courant dans la file de l'ordonnanceur (ms ; Linux).
+fn run_delay_ms() -> f64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split_whitespace().nth(1)?.parse::<f64>().ok()).map_or(0.0, |ns| ns / 1e6)
 }
 
 impl Report {
@@ -121,6 +129,26 @@ impl Sampler {
     }
 }
 
+/// TENET_BENCH_LOAD=n : n fils qui calculent sans arrêt (une machine chargée : compilations,
+/// serveurs de langage, modèle local), le temps d'un scénario. Le fil de l'interface doit
+/// attendre son tour : l'heure d'une image s'allonge, pas son temps de processeur.
+static LOAD_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn load() {
+    let n: usize = std::env::var("TENET_BENCH_LOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    LOAD_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..n {
+        std::thread::spawn(|| {
+            let mut x = 0u64;
+            while !LOAD_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                for i in 0..100_000u64 {
+                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+                }
+            }
+        });
+    }
+}
+
 /// TENET_BENCH_NOISE=n : comme dans la vraie application, des fils de fond (n, en priorité
 /// basse) qui réveillent l'interface (`request_repaint`) toutes les 2 ms, et un rappel de
 /// réveil qui fait un appel système (eframe écrit dans le tube de la boucle d'événements, sous
@@ -179,6 +207,7 @@ impl Harness {
         theme::apply_style(&ctx, settings.ui_font_size, settings.code_font_size);
         let state = crate::settings::State::default();
         noise(&ctx);
+        load();
         let early = Early::start(root, open, &state, &settings);
         let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
         let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0), sampler: Sampler::start() };
@@ -213,6 +242,7 @@ impl Harness {
         };
         let t = Instant::now();
         let cpu = crate::prof::thread_cpu_ms();
+        let delay = run_delay_ms();
         let app = &mut self.app;
         let frame = &mut self.frame;
         let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
@@ -222,6 +252,7 @@ impl Harness {
         let ms = t.elapsed().as_secs_f64() * 1000.0 + carry_ms;
         self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu + carry_cpu);
         self.report.frames.push((self.action.clone(), ms));
+        self.report.run_delay.push(run_delay_ms() - delay);
         self.report.steps.push(std::mem::take(&mut *crate::prof::LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner())));
         let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
         (ms, again)
@@ -348,6 +379,7 @@ pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut h = Harness::new(root, open);
         f(&mut h);
+        LOAD_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(s) = h.sampler.take() {
             let lines = s.report();
             h.report.notes.extend(lines);
@@ -361,6 +393,7 @@ pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(
             report.unsettled = r.unsettled;
             report.notes = r.notes;
             report.steps = r.steps;
+            report.run_delay = r.run_delay;
         }
         Err(e) => report.panic = Some(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "panique".into())),
     }
@@ -690,10 +723,18 @@ fn bench_app() {
         }
         if !r.cpu.is_empty() {
             out.push_str(&format!("   processeur : médiane {:.2} ms · p95 {:.2} ms\n", Report::pct(r.cpu.clone(), 0.5), Report::pct(r.cpu.clone(), 0.95)));
+            // L'attente (heure moins processeur) : le fil prêt mais pas servi, ou endormi.
+            let wait: Vec<f64> = r.frames.iter().zip(&r.cpu).map(|(f, c)| (f.1 - c).max(0.0)).collect();
+            let total: f64 = wait.iter().sum();
+            let wall: f64 = r.frames.iter().map(|f| f.1).sum();
+            let rd = r.run_delay.clone();
+            out.push_str(&format!("   file d'attente de l'ordonnanceur : {:.0} ms en tout · p95 {:.2} ms · p99 {:.2} ms · pire {:.1} ms\n", rd.iter().sum::<f64>(), Report::pct(rd.clone(), 0.95), Report::pct(rd.clone(), 0.99), Report::pct(rd, 1.0)));
+            out.push_str(&format!("   attente : {:.0} ms en tout ({:.0} % de l'heure) · p95 {:.2} ms · p99 {:.2} ms · pire {:.1} ms · images au-delà de 16 ms : {}\n", total, 100.0 * total / wall.max(1e-9), Report::pct(wait.clone(), 0.95), Report::pct(wait.clone(), 0.99), Report::pct(wait, 1.0), r.frames.iter().filter(|f| f.1 > 16.0).count()));
             if std::env::var_os("TENET_BENCH_CPU").is_some() {
                 for a in actions {
                     let v: Vec<f64> = r.frames.iter().zip(&r.cpu).filter(|(f, _)| f.0 == a).map(|(_, c)| *c).collect();
-                    out.push_str(&format!("     {a} : {} images · médiane {:.2} · p95 {:.2} · pire {:.2} ms\n", v.len(), Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0)));
+                    let rd: Vec<f64> = r.frames.iter().zip(&r.run_delay).filter(|(f, _)| f.0 == a).map(|(_, d)| *d).collect();
+                    out.push_str(&format!("     {a} : {} images · médiane {:.2} · p95 {:.2} · pire {:.2} ms · file d'attente {:.0} ms, p95 {:.2} ms\n", v.len(), Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0), rd.iter().sum::<f64>(), Report::pct(rd, 0.95)));
                 }
             }
         }

@@ -183,8 +183,45 @@ fn real_project(h: &mut Harness, root: &Path) {
     pump(h, Duration::from_secs(12));
 }
 
+/// Le même projet, seulement le repos à 60 Hz et la frappe : court, pour comparer.
+fn quiet(h: &mut Harness, root: &Path) {
+    for d in ["assets", "classes", "layout"] {
+        h.app.tree.expanded.insert(root.join(d));
+    }
+    h.app.show_tree = true;
+    h.act("ouvrir les onglets");
+    for f in files_to_open(root) {
+        h.open(&f);
+        h.settle(Duration::from_secs(15));
+    }
+    h.settle(Duration::from_secs(20));
+    let p = h.editor_point();
+    h.move_to(p);
+    for _ in 0..3 {
+        h.act("repos");
+        pump(h, Duration::from_secs(3));
+        h.act("frappe");
+        h.click(p);
+        for c in "$total = $this->compute($client, 42);".chars() {
+            h.text(&c.to_string());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        h.keys(Key::Backspace, Modifiers::NONE, 37);
+    }
+}
+
 pub(super) fn scenarios() -> Vec<Scenario> {
-    vec![Scenario {
+    vec![
+    Scenario {
+        name: "reel_repos",
+        run: |c| {
+            let Some(root) = copy_project(c) else {
+                return Report { name: "reel_repos (TENET_BENCH_PROJECT absent)".into(), ..Default::default() };
+            };
+            play("reel_repos", &root.clone(), None, move |h| quiet(h, &root))
+        },
+    },
+    Scenario {
         name: "reel_projet",
         run: |c| {
             let Some(root) = copy_project(c) else {
@@ -192,5 +229,6 @@ pub(super) fn scenarios() -> Vec<Scenario> {
             };
             play("reel_projet", &root.clone(), None, move |h| real_project(h, &root))
         },
-    }]
+    },
+    ]
 }

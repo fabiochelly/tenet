@@ -7842,8 +7842,9 @@ impl App {
         let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
         crate::prof::mark(prof, "contexte des indications");
         self.update_usage_counts(&ctx);
-        self.update_unused();
         crate::prof::mark(prof, "compteurs d'usages");
+        self.update_unused();
+        crate::prof::mark(prof, "code inutilisé");
         let chips = match self.tabs.get(self.active) {
             Some(Tab::Editor(t)) => t.nav.chips.2.clone(),
             _ => Default::default(),
@@ -10968,7 +10969,9 @@ impl eframe::App for App {
 
         crate::prof::mark(&mut prof, "raccourcis+fenêtres");
         Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
+        crate::prof::mark(&mut prof, "barre du haut");
         Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(16, 4))).exact_size(30.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
+        crate::prof::mark(&mut prof, "barre d'état");
         if self.show_problems {
             let height = self.problems_height;
             let r = Panel::bottom("problems")
