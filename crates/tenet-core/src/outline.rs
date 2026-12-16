@@ -95,8 +95,9 @@ fn simple_patterns(lang: Language) -> Option<&'static [(&'static str, &'static s
     })
 }
 
-/// Un élément de la structure : `ancestors`, du plus haut au parent de `def`.
-fn item(def: Node, name: Node, mut kind: ItemKind, ancestors: &[Node], rope: &Rope) -> OutlineItem {
+/// Un élément de la structure : `ancestors`, du plus haut au parent de `def`. `top` : sa première
+/// ligne quand l'appelant la connaît déjà (voir `top_of`).
+fn item(def: Node, name: Node, mut kind: ItemKind, ancestors: &[Node], rope: &Rope, top: Option<usize>) -> OutlineItem {
     // Une fonction Python dans une classe est une méthode.
     let mut depth = 0;
     for p in ancestors.iter().rev() {
@@ -108,8 +109,35 @@ fn item(def: Node, name: Node, mut kind: ItemKind, ancestors: &[Node], rope: &Ro
         }
     }
     let r = name.byte_range();
-    let text = rope.byte_slice(r.start..r.end.min(rope.len_bytes())).to_string();
-    OutlineItem { kind, name: text, line: name.start_position().row, top_line: top_of(def, ancestors.last().copied()), end_line: end_of(def), depth: depth.min(8) }
+    // Sans passer par `Display` (le formatage coûtait plus que le reste de l'élément).
+    let text = String::from(rope.byte_slice(r.start..r.end.min(rope.len_bytes())));
+    let top_line = top.unwrap_or_else(|| top_of(def, ancestors.last().copied()));
+    OutlineItem { kind, name: text, line: name.start_position().row, top_line, end_line: end_of(def), depth: depth.min(8) }
+}
+
+/// Le frère précédent d'un nœud, tel que `top_of` le regarde : un commentaire, sa dernière ligne
+/// et la première ligne des commentaires collés qu'il termine.
+#[derive(Clone, Copy)]
+struct Sib {
+    comment: bool,
+    end_row: usize,
+    chain_top: usize,
+}
+
+/// Comme `top_of`, d'après le frère précédent déjà vu par le parcours : `Node::prev_sibling`
+/// repart du parent (lui-même retrouvé depuis la racine), des centaines de pas par élément d'une
+/// classe de 200 méthodes, à chaque frappe.
+fn top_from(start_row: usize, prev: Option<Sib>) -> usize {
+    match prev {
+        Some(p) if p.comment && p.end_row + 1 >= start_row => p.chain_top,
+        _ => start_row,
+    }
+}
+
+/// Ce qu'un nœud devient pour le suivant (`prev` : son propre frère précédent).
+fn sib_of(node: Node, prev: Option<Sib>) -> Sib {
+    let comment = node.kind() == "comment";
+    Sib { comment, end_row: node.end_position().row, chain_top: if comment { top_from(node.start_position().row, prev) } else { 0 } }
 }
 
 pub fn outline(syntax: &Syntax, rope: &Rope) -> Vec<OutlineItem> {
@@ -194,6 +222,8 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, s
     // Le motif de chaque genre de nœud (par numéro), trouvé à sa première rencontre : on évite
     // de comparer des chaînes sur chacun des dizaines de milliers de nœuds.
     let mut by_kind: Vec<Option<Option<usize>>> = vec![None; tree.language().node_kind_count() + 1];
+    // Le frère précédent du nœud courant à chaque profondeur (voir `top_from`).
+    let mut prevs: Vec<Option<Sib>> = vec![None];
     loop {
         let node = cursor.node();
         let find = || patterns.iter().position(|p| p.0 == node.kind());
@@ -208,22 +238,34 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, s
         if let Some(&(_, name_kind, kind)) = pattern.map(|i| &patterns[i])
             && let Some(name) = node.child_by_field_name("name").filter(|n| n.is_named() && n.kind() == name_kind)
         {
-            items.push((item(node, name, kind, &ancestors, rope), key_of(node)));
+            // Un élément décoré (Python) commence à son décorateur : le frère précédent est celui
+            // du parent.
+            let depth = prevs.len() - 1;
+            let top = match ancestors.last() {
+                Some(p) if p.kind() == "decorated_definition" => top_from(p.start_position().row, prevs[depth - 1]),
+                _ => top_from(node.start_position().row, prevs[depth]),
+            };
+            items.push((item(node, name, kind, &ancestors, rope, Some(top)), key_of(node)));
         }
         if skip.is_some_and(|s| s.contains(&node.id())) {
             empty.insert(node.id());
         } else if cursor.goto_first_child() {
             ancestors.push(node);
             found_before.push(items.len());
+            prevs.push(None);
             continue;
         }
         loop {
+            let left = cursor.node();
             if cursor.goto_next_sibling() {
+                let depth = prevs.len() - 1;
+                prevs[depth] = Some(sib_of(left, prevs[depth]));
                 break;
             }
             if !cursor.goto_parent() {
                 return items;
             }
+            prevs.pop();
             if let (Some(n), Some(before)) = (ancestors.pop(), found_before.pop())
                 && items.len() == before
                 && n.descendant_count() >= REUSE_MIN_NODES
@@ -261,7 +303,7 @@ fn outline_query(query: &tree_sitter::Query, tree: &Tree, rope: &Rope) -> Vec<(O
             up = p.parent();
         }
         ancestors.reverse();
-        items.push((item(def, name, kind, &ancestors, rope), key_of(def)));
+        items.push((item(def, name, kind, &ancestors, rope, None), key_of(def)));
     }
     items
 }
