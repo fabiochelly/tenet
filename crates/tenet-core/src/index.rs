@@ -120,10 +120,12 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
             collect_defines(tree.root_node(), text.as_bytes(), &mut defines);
         }
         lap(&mut clock, 2);
-        php = crate::phpcheck::declarations(tree.root_node(), text.as_bytes());
+        // Les nœuds relevés une fois pour les déclarations et les conventions.
+        let flat = crate::flat::Flat::new(tree.root_node());
+        php = crate::phpcheck::declarations_flat(&flat, text.as_bytes());
         lap(&mut clock, 6);
         phpt = crate::phptypes::extract(tree.root_node(), text.as_bytes());
-        beliefs = crate::beliefs::facts(tree.root_node(), text.as_bytes());
+        beliefs = crate::beliefs::facts_flat(&flat, text.as_bytes());
         lap(&mut clock, 7);
         for d in &defines {
             symbols.push(Symbol { name: d.name.clone(), kind: SymbolKind::Constant, line: d.line, container: None });

@@ -407,6 +407,13 @@ fn analysis_bench() {
             std::hint::black_box(tenet_core::phptypes::extract(tree.root_node(), text.as_bytes()));
         }
     }));
+    report("déclarations et faits, un relevé pour les deux (index_text)", measure(rounds, &instr, &mut || {
+        for (_, text, tree) in &trees {
+            let flat = tenet_core::flat::Flat::new(tree.root_node());
+            std::hint::black_box(phpcheck::declarations_flat(&flat, text.as_bytes()));
+            std::hint::black_box(beliefs::facts_flat(&flat, text.as_bytes()));
+        }
+    }));
     let index = Arc::new(index);
     crate::inspect::with_view(&index, |look| {
         let each = |f: &dyn Fn(tree_sitter::Node, &[u8], &mut Vec<phpcheck::Finding>)| {

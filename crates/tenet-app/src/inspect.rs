@@ -526,16 +526,18 @@ impl Inspector {
             let (tx, ctx, path, rel, root) = (self.tx.clone(), ctx.clone(), path.to_path_buf(), path.strip_prefix(root).unwrap_or(path).to_path_buf(), root.to_path_buf());
             std::thread::spawn(move || {
                 let text = rope.to_string();
+                // Les nœuds relevés une fois, pour les déclarations et les inspections.
+                let flat = tenet_core::flat::Flat::new(tree.root_node());
                 let read;
                 let live = match whole.as_ref().and_then(|w| w.php.as_ref()) {
                     Some(decls) => decls,
                     None => {
-                        read = phpcheck::declarations(tree.root_node(), text.as_bytes());
+                        read = phpcheck::declarations_flat(&flat, text.as_bytes());
                         &read
                     }
                 };
                 let view = View { index: index.as_deref(), skip: Some(&rel), live: Some(live) };
-                let found = phpcheck::check(tree.root_node(), text.as_bytes(), &view);
+                let found = phpcheck::check_flat(&flat, text.as_bytes(), &view);
                 let d = diagnostics(&found, &text, &root, &path);
                 let _ = tx.send(Msg::File(path, version, d));
                 ctx.request_repaint();

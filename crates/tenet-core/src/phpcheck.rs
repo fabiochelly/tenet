@@ -202,10 +202,14 @@ fn class_info(n: Node, src: &[u8]) -> Option<ClassInfo> {
 
 /// Les classes et fonctions déclarées dans un fichier PHP.
 pub fn declarations(root: Node, src: &[u8]) -> Decls {
+    declarations_flat(&Flat::new(root), src)
+}
+
+/// [`declarations`] sur les nœuds déjà relevés du fichier.
+pub fn declarations_flat(flat: &Flat, src: &[u8]) -> Decls {
     let mut d = Decls::default();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        match kind(n) {
+    flat.walk(0, |_, n, k| {
+        match k {
             "function_definition" => {
                 if let Some(f) = fn_info(n, src) {
                     d.functions.push(f);
@@ -218,9 +222,8 @@ pub fn declarations(root: Node, src: &[u8]) -> Decls {
             }
             _ => {}
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
     d
 }
 
@@ -835,6 +838,12 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
 
 /// Les anomalies d'un fichier PHP.
 pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
+    check_flat(&Flat::new(root), src, look)
+}
+
+/// [`check`] sur les nœuds déjà relevés du fichier (relevé partagé avec [`declarations_flat`]).
+pub fn check_flat(flat: &Flat, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
+    let root = flat.root();
     let file_text = std::str::from_utf8(src).unwrap_or("");
     let mut imported = HashSet::new();
     let mut stack = vec![root];
@@ -855,8 +864,7 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         root.named_children(&mut c).any(|n| kind(n) == "namespace_definition")
     };
     // Les nœuds relevés une fois, reparcourus par chaque famille d'inspections.
-    let flat = Flat::new(root);
-    let mut cx = Ctx { look, flat: &flat, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
+    let mut cx = Ctx { look, flat, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
     flat.walk(0, |_, n, k| {
         if n.is_error() || n.is_missing() {
             return false;
@@ -870,13 +878,13 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         Found::Yes(hits) => hits.iter().any(|(_, h)| h.f.may_fail()),
         _ => true,
     };
-    crate::phpflow::check_flat(&flat, src, row_may_fail, &mut cx.out);
-    crate::phplogic::check_flat(&flat, src, &mut cx.out);
-    crate::apiknow::check_flat(&flat, src, &mut cx.out);
+    crate::phpflow::check_flat(flat, src, row_may_fail, &mut cx.out);
+    crate::phplogic::check_flat(flat, src, &mut cx.out);
+    crate::apiknow::check_flat(flat, src, &mut cx.out);
     if let Some(n) = look.norms() {
-        crate::beliefs::check_flat(&flat, src, n, &mut cx.out);
+        crate::beliefs::check_flat(flat, src, n, &mut cx.out);
     }
-    crate::phpsec::check_flat(&flat, src, &mut cx.out);
+    crate::phpsec::check_flat(flat, src, &mut cx.out);
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }

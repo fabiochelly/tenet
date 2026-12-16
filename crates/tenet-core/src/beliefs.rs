@@ -776,6 +776,11 @@ fn observe(flat: &Flat, src: &[u8]) -> Vec<Obs> {
 
 /// La collecte d'un fichier PHP : pure, ne dépend que de son texte.
 pub fn facts(root: Node, src: &[u8]) -> Facts {
+    facts_flat(&Flat::new(root), src)
+}
+
+/// [`facts`] sur les nœuds déjà relevés du fichier.
+pub fn facts_flat(flat: &Flat, src: &[u8]) -> Facts {
     let mut f = Facts::default();
     let mut returns: HashMap<String, (u32, u32)> = HashMap::new();
     let mut pairs: HashMap<String, (u32, u32)> = HashMap::new();
@@ -784,7 +789,7 @@ pub fn facts(root: Node, src: &[u8]) -> Facts {
     let mut example = |key: String, at: &Range<usize>| {
         examples.entry(key).or_insert_with(|| line(at));
     };
-    for o in observe(&Flat::new(root), src) {
+    for o in observe(flat, src) {
         match o {
             Obs::Ret { callee, checked, at } => {
                 if checked {
