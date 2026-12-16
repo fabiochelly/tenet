@@ -253,6 +253,44 @@ fn ask_with(ctx: &egui::Context, model_setting: &str, system: String, user: Stri
     Ok(Job { shared, cancel, started: Instant::now() })
 }
 
+/// Une courte demande à un llama-server qui tourne déjà (le gros modèle de l'agent, chargé
+/// par lui) : rien n'est lancé ni chargé ici.
+pub fn ask_server(ctx: &egui::Context, addr: std::net::SocketAddr, system: String, user: String, max_tokens: usize) -> Job {
+    let shared = Arc::new(Mutex::new(State { phase: t("réflexion…").into(), ..Default::default() }));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (sh, cn, ctx) = (shared.clone(), cancel.clone(), ctx.clone());
+    std::thread::Builder::new()
+        .name("tenet-ai-server".into())
+        .spawn(move || {
+            let start = Instant::now();
+            let body = serde_json::json!({
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "temperature": 0.1,
+                "max_tokens": max_tokens,
+                "stream": true,
+                "chat_template_kwargs": {"enable_thinking": false},
+            });
+            let mut all = String::new();
+            let r = crate::ai::post_sse(addr, "/v1/chat/completions", &body, Duration::from_secs(120), &mut |v| {
+                if let Some(c) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
+                    all.push_str(c);
+                }
+                !cn.load(Ordering::SeqCst)
+            });
+            if let Ok(mut s) = sh.lock() {
+                s.text = all;
+                s.gen_ms = start.elapsed().as_millis() as u64;
+                if r.is_none() {
+                    s.error = Some(t("le modèle n'a pas répondu").into());
+                }
+                s.done = true;
+            }
+            ctx.request_repaint();
+        })
+        .ok();
+    Job { shared, cancel, started: Instant::now() }
+}
+
 /// La même demande, envoyée à Gemini ou Claude sur un fil à part.
 fn ask_remote(ctx: &egui::Context, remote: crate::textai::Remote, system: String, user: String, max_tokens: usize, stream: bool) -> Job {
     let shared = Arc::new(Mutex::new(State { phase: t(remote.phase()).into(), ..Default::default() }));

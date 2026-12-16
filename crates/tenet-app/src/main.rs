@@ -13,6 +13,8 @@ mod findui;
 mod ai;
 mod aicloud;
 mod aiask;
+mod advisories;
+mod aitriage;
 mod aiview;
 mod agent;
 mod agentview;

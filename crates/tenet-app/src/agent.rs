@@ -182,6 +182,17 @@ pub struct Request {
 static MODEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Le pid du llama-server de l'agent (0 : aucun), pour l'arrêter depuis l'interface.
 static SERVER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// L'adresse du llama-server de l'agent quand il tourne, pour qu'une courte demande (tri d'une
+/// alerte par l'IA) profite du gros modèle déjà chargé, sans jamais le charger elle-même.
+static SERVER_ADDR: Mutex<Option<std::net::SocketAddr>> = Mutex::new(None);
+
+/// Le serveur du gros modèle, seulement s'il est déjà chargé et prêt.
+pub fn ready_server() -> Option<std::net::SocketAddr> {
+    if model_state() != ModelState::Ready || SERVER_PID.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    *SERVER_ADDR.lock().ok()?
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModelState {
@@ -371,6 +382,9 @@ fn serve(w: &Work, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)>) 
             libc::setpriority(libc::PRIO_PROCESS, child.id(), 10);
         }
         SERVER_PID.store(child.id(), Ordering::SeqCst);
+        if let Ok(mut a) = SERVER_ADDR.lock() {
+            *a = Some(addr);
+        }
         *server = Some((child, addr, w.model.clone()));
         let until = Instant::now() + Duration::from_secs(240);
         while !crate::ai::healthy(addr) {

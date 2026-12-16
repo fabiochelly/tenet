@@ -168,6 +168,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Errores PHP realmente ocurridos, leídos en el registro del proyecto (archivo `error_log`, `php_errors.log`… o registros de los contenedores Docker del proyecto) y mostrados en su línea, con una marca en el margen.",
     ),
     (
+        "Failles connues des paquets installés (composer.lock) : les noms des paquets, et eux seuls, sont confrontés une fois par jour aux avis de sécurité publics de Packagist ; les paquets touchés sont signalés sur leur ligne de composer.json et composer.lock.",
+        "Known vulnerabilities of installed packages (composer.lock): the package names, and only them, are checked once a day against Packagist's public security advisories; affected packages are flagged on their line in composer.json and composer.lock.",
+        "Fallos conocidos de los paquetes instalados (composer.lock): los nombres de los paquetes, y solo ellos, se comparan una vez al día con los avisos de seguridad públicos de Packagist; los paquetes afectados se señalan en su línea de composer.json y composer.lock.",
+    ),
+    (
         "Le journal d'erreurs PHP à suivre (chemin absolu ou relatif au projet) ; vide : cherché dans le projet, puis dans les conteneurs Docker du projet.",
         "The PHP error log to follow (absolute path or relative to the project); empty: looked for in the project, then in the project's Docker containers.",
         "El registro de errores PHP a seguir (ruta absoluta o relativa al proyecto); vacío: se busca en el proyecto y luego en los contenedores Docker del proyecto.",
