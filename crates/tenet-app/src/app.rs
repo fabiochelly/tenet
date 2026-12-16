@@ -36,6 +36,7 @@ mod refactor;
 mod refactor_more;
 mod todo;
 mod aifix;
+mod triage;
 mod agentui;
 mod sidetabs;
 mod aidoc;
@@ -1230,6 +1231,13 @@ pub struct App {
     runtime: crate::runtime::Runtime,
     /// Version de chaque onglet déjà confrontée aux erreurs d'exécution (lignes réécrites).
     runtime_seen: HashMap<PathBuf, u64>,
+    /// Failles connues des dépendances (composer.lock confronté aux avis de Packagist).
+    advisories: crate::advisories::Checker,
+    /// Les verdicts de « Vérifier avec l'IA » (sur disque), la demande en cours, et ceux
+    /// affichés sur les constats : (fichier, ligne, code) → verdict.
+    triage: crate::aitriage::Store,
+    triage_job: Option<crate::aitriage::Pending>,
+    triage_shown: HashMap<(PathBuf, usize, String), crate::aitriage::Verdict>,
     /// Déploiements (une liste pour tous les projets), leur fenêtre, et les transferts.
     deploys: crate::deploy::Config,
     deploy_win: crate::deployview::DeployWindow,
@@ -1472,6 +1480,10 @@ impl App {
             magod: Default::default(),
             runtime: Default::default(),
             runtime_seen: HashMap::new(),
+            advisories: Default::default(),
+            triage: Default::default(),
+            triage_job: None,
+            triage_shown: HashMap::new(),
             deploys: crate::deploy::Config::load(),
             deploy_win: Default::default(),
             about: Default::default(),
@@ -2016,6 +2028,9 @@ impl App {
             }
             (d.line, text)
         });
+        // « Vérifier avec l'IA » : le constat jugeable de la ligne, et son verdict s'il est connu.
+        let triage = self.triage_target(&here);
+        let known = triage.as_ref().and_then(|(l, c, _)| self.triage_known(*l, c));
         if let Some(t) = self.editor() {
             let mut items = t.doc.intentions();
             if let Some(d) = here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
@@ -2031,13 +2046,31 @@ impl App {
             items.extend(import);
             // Chaque code présent sur la ligne (Mago, SQL, Tenet…), du plus grave au moins grave.
             let mut seen: Vec<String> = Vec::new();
+            let mut judged = 0..0;
             for d in &here {
                 if let Some(c) = crate::suppress::code_of(d)
                     && !seen.iter().any(|s| s == c)
                     && seen.len() < 3
                 {
                     seen.push(c.to_string());
+                    let from = items.len();
                     items.extend(suppress_intentions(&mut t.doc, c, d.line));
+                    if triage.as_ref().is_some_and(|(_, tc, _)| tc == c) {
+                        judged = from..items.len();
+                    }
+                }
+            }
+            if triage.is_some() {
+                let ask = tenet_core::intentions::Intention { title: crate::aitriage::ASK, edits: Vec::new(), caret: None };
+                // Fausse alerte selon l'IA : l'ignorer (@noinspection) vient en tête.
+                if known.as_ref().is_some_and(|v| v.kind == crate::aitriage::Kind::False) && !judged.is_empty() {
+                    let moved: Vec<_> = items.drain(judged).collect();
+                    let n = moved.len();
+                    items.splice(0..0, moved);
+                    items.insert(n, ask);
+                } else {
+                    let at = usize::from(items.first().is_some_and(|i| i.title == crate::runtime::FORGET));
+                    items.insert(at, ask);
                 }
             }
             let version = t.doc.version();
@@ -3369,6 +3402,14 @@ impl App {
             Cmd::AiExplain => self.ai_query(ctx, aifix::Query::Explain),
             Cmd::AiFixSelection => self.ai_query(ctx, aifix::Query::FixSelection),
             Cmd::AiSecurity => self.ai_query(ctx, aifix::Query::Security),
+            Cmd::CheckAdvisories => {
+                if self.root.join("composer.lock").is_file() {
+                    self.advisories.force(ctx, &self.root);
+                    self.message = Some((t("Failles des dépendances : vérification auprès de Packagist…").into(), false));
+                } else {
+                    self.message = Some((t("Pas de composer.lock dans ce projet").into(), true));
+                }
+            }
             Cmd::AgentAsk => self.agent_open(),
             Cmd::ToggleNameStyle => self.string_op(tenet_core::strmanip::Op::ToggleStyle),
             Cmd::FindUsages => {
@@ -4098,6 +4139,9 @@ impl App {
         let rules = self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)));
         let mut out = rules.shown(out);
         out.sort_by_key(|d| (d.line, d.col));
+        if let Some(p) = &t.doc.path {
+            self.triage_notes(p, &mut out);
+        }
         out
     }
 
@@ -4314,6 +4358,8 @@ impl App {
         self.poll_dialog(ctx);
         self.poll_magod(ctx);
         self.poll_runtime(ctx);
+        self.poll_advisories(ctx);
+        self.poll_triage();
         for r in self.linter.poll(ctx, &self.root, &self.settings) {
             // Un Mago par fichier lancé avant le Mago résident : son résultat arrive trop tard.
             if r.source == crate::magod::SOURCE && self.magod.ready {
@@ -10304,7 +10350,14 @@ impl App {
             }
             Action::StringsMenu => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
             Action::Intention(it, version) => {
-                if it.title == crate::runtime::FORGET && it.edits.is_empty() {
+                if it.title == crate::aitriage::ASK && it.edits.is_empty() {
+                    let line = self.editor().map(|t| t.doc.line_of(t.doc.primary().head));
+                    let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line))).collect();
+                    here.sort_by_key(|d| std::cmp::Reverse(d.severity));
+                    if let Some((l, code, problem)) = self.triage_target(&here) {
+                        self.triage_start(ctx, l, code, problem);
+                    }
+                } else if it.title == crate::runtime::FORGET && it.edits.is_empty() {
                     let at = self.editor().and_then(|t| Some((t.doc.path.clone()?, t.doc.line_of(t.doc.primary().head))));
                     if let Some((path, line)) = at {
                         // Toute erreur d'exécution qui couvre la ligne du curseur.

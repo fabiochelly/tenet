@@ -109,6 +109,10 @@ pub struct Settings {
     /// Le journal d'erreurs PHP à suivre (chemin absolu ou relatif au projet) ; vide : cherché
     /// dans le projet, puis dans les conteneurs Docker du projet.
     pub runtime_log: String,
+    /// Failles connues des paquets installés (composer.lock) : les noms des paquets, et eux
+    /// seuls, sont confrontés une fois par jour aux avis de sécurité publics de Packagist ; les
+    /// paquets touchés sont signalés sur leur ligne de composer.json et composer.lock.
+    pub dependency_advisories: bool,
     /// Aperçu des changements, fichier par fichier, avant d'appliquer une suppression sûre,
     /// une intégration de méthode, un déplacement de membres ou une extraction d'interface.
     pub refactor_preview: bool,
@@ -269,6 +273,7 @@ impl Default for Settings {
             usage_counts: true,
             runtime_errors: true,
             runtime_log: String::new(),
+            dependency_advisories: true,
             refactor_preview: true,
             breadcrumbs: false,
             tab_style: "neon".into(),
