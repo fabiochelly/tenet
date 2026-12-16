@@ -140,8 +140,14 @@ impl Job {
         let pid = SERVER_PID.load(Ordering::SeqCst);
         if pid != 0 && !self.done() {
             // SAFETY: un signal à notre propre processus llama-server (pid noté au lancement).
+            #[cfg(unix)]
             unsafe {
                 libc::kill(pid as i32, libc::SIGTERM);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).creation_flags(0x0800_0000).status();
             }
             alog("demande arrêtée : modèle libéré");
         }
@@ -378,6 +384,7 @@ fn serve(w: &Work, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)>) 
         };
         // Priorité basse : la machine reste réactive pendant le chargement et la génération.
         // SAFETY: setpriority sur notre propre processus enfant.
+        #[cfg(unix)]
         unsafe {
             libc::setpriority(libc::PRIO_PROCESS, child.id(), 10);
         }
