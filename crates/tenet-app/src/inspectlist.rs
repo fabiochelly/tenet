@@ -99,6 +99,7 @@ pub const KNOWN: &[Known] = &[
     k("Tenet · PHP", "unknown-constant", "error", "Constante de classe inconnue."),
     k("Tenet · PHP", "too-few-args", "error", "Appel avec moins d'arguments que de paramètres obligatoires."),
     k("Tenet · PHP", "named-arg-unknown", "error", "Argument nommé que la fonction n'a pas."),
+    k("Tenet · PHP", "swapped-args", "warning", "Deux arguments croisés : chacun porte le nom de l'autre paramètre."),
     k("Tenet · PHP", "private-access", "error", "Membre privé utilisé hors de sa classe."),
     k("Tenet · PHP", "protected-access", "error", "Membre protégé utilisé hors de sa famille de classes."),
     k("Tenet · PHP", "static-call-instance", "error", "Méthode d'instance appelée en statique (Classe::m())."),

@@ -653,7 +653,7 @@ fn guard_name(name: &str) -> bool {
 }
 
 /// Les attributs d'une méthode (`#[ajax, public_access]` → ["ajax", "public_access"]).
-fn attributes(m: Node, src: &[u8]) -> Vec<String> {
+pub(crate) fn attributes(m: Node, src: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut c = m.walk();
     for ch in m.named_children(&mut c).filter(|c| kind(c) == "attribute_list") {

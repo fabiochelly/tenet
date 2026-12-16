@@ -533,6 +533,42 @@ fn args_of<'s>(args: Node, src: &'s [u8]) -> Option<(usize, Vec<(&'s str, Range<
     Some((pos, named))
 }
 
+/// Le nom d'un argument, pour le comparer aux paramètres : `$date_fin`, `$this->dateFin` et
+/// `$dateFin` donnent `datefin` ; une autre expression, rien.
+fn arg_name(a: Node, src: &[u8]) -> Option<String> {
+    let e = a.named_child(0).filter(|_| a.named_child_count() == 1)?;
+    let raw = match e.kind() {
+        "variable_name" => text(e, src),
+        "member_access_expression" | "nullsafe_member_access_expression" => text(e.child_by_field_name("name")?, src),
+        _ => return None,
+    };
+    Some(norm_name(raw))
+}
+
+fn norm_name(s: &str) -> String {
+    s.trim_start_matches('$').chars().filter(|c| *c != '_').flat_map(char::to_lowercase).collect()
+}
+
+/// Deux arguments croisés : chacun porte le nom de l'autre paramètre (`f($fin, $debut)` pour
+/// `f($debut, $fin)`). Les noms disent ce qu'est une valeur ; les deux qui se répondent ne
+/// laissent guère de doute.
+fn check_swap(cx: &mut Ctx, args: Node, label: &str, params: &[String], decl: Option<Note>) {
+    let src = cx.src;
+    let mut c = args.walk();
+    let list: Vec<Node> = args.named_children(&mut c).filter(|a| a.kind() == "argument").take_while(|a| a.child_by_field_name("name").is_none()).collect();
+    let names: Vec<Option<String>> = list.iter().map(|a| arg_name(*a, src)).collect();
+    let ps: Vec<String> = params.iter().map(|p| norm_name(p)).collect();
+    for i in 0..names.len().min(ps.len()) {
+        for j in i + 1..names.len().min(ps.len()) {
+            if ps[i] != ps[j] && ps[i].len() > 1 && ps[j].len() > 1 && names[i].as_deref() == Some(ps[j].as_str()) && names[j].as_deref() == Some(ps[i].as_str()) {
+                let r = list[i].start_byte()..list[j].end_byte();
+                cx.push_notes(r, Level::Warning, "swapped-args", vec![label.to_string(), text(list[i], src).to_string(), text(list[j], src).to_string(), params[i].clone(), params[j].clone()], decl.into_iter().collect());
+                return;
+            }
+        }
+    }
+}
+
 fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usize, max: Option<usize>, params: &[String], strict_extra: bool, decl: Option<Note>) {
     let Some(args) = field(call, "arguments").or_else(|| {
         let mut c = call.walk();
@@ -541,6 +577,7 @@ fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usiz
         return;
     };
     let Some((pos, named)) = args_of(args, cx.src) else { return };
+    check_swap(cx, args, label, params, decl.clone());
     for (n, r) in &named {
         if !params.is_empty() && max.is_some() && !params.iter().any(|p| p == n) {
             cx.push_notes(r.clone(), Level::Error, "named-arg-unknown", vec![label.to_string(), format!("${n}")], decl.clone().into_iter().collect());
@@ -890,6 +927,10 @@ pub fn check_flat(flat: &Flat, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         crate::beliefs::check_flat(flat, src, n, &mut cx.out);
     }
     crate::phpsec::check_flat(flat, src, &mut cx.out);
+    // Une donnée de la requête dans le SQL : l'injection suivie (avec son chemin) suffit, l'écart
+    // à la convention du projet au même endroit ne la répète pas.
+    let injected: Vec<Range<usize>> = cx.out.iter().filter(|f| f.code == "sql-injection").map(|f| f.range.clone()).collect();
+    cx.out.retain(|f| f.code != "learned-raw-sql" || !injected.iter().any(|r| r.start < f.range.end && f.range.start < r.end));
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }
@@ -988,6 +1029,18 @@ pub(crate) mod tests {
         // db::row() : la variable qui reçoit le résultat.
         let n = notes("<?php\nfunction f($id) {\n  $r = db::row(\"SELECT * FROM t WHERE id=$id\");\n  return $r['x'];\n}\n", "unchecked-db-row");
         assert_eq!(n[0].0, "assigned");
+    }
+
+    #[test]
+    fn swapped_arguments() {
+        let src = "<?php\nfunction period($date_debut, $date_fin, $label = '') {}\nclass R {\n  public $dateFin;\n  function m($debut) {\n    period($this->dateFin, $debut);\n    period($date_fin, $date_debut, 'x');\n    period($date_debut, $date_fin);\n    period($a, $b);\n    period($date_fin, $x);\n  }\n}\n";
+        let found: Vec<String> = run(src).into_iter().filter(|(c, _)| *c == "swapped-args").map(|(_, t)| t).collect();
+        // `$this->dateFin` vaut `date_fin`, mais `$debut` n'est pas `date_debut` : rien. Seul le
+        // croisement complet compte.
+        assert_eq!(found, vec!["$date_fin, $date_debut"]);
+        // Fonction de PHP : leurs noms de paramètres aussi.
+        let src = "<?php\nfunction f($needle, $haystack) { return in_array($haystack, $needle); }\n";
+        assert_eq!(codes(src), vec!["swapped-args"]);
     }
 
     #[test]

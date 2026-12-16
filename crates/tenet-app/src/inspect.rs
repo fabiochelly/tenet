@@ -79,6 +79,7 @@ pub fn message(f: &Finding) -> String {
         "too-few-args" => tr!("`{}` : {} argument(s) donné(s), {} obligatoire(s)", a(0), a(1), a(2)),
         "too-many-args" => tr!("`{}` : {} argument(s) donné(s), {} au plus", a(0), a(1), a(2)),
         "named-arg-unknown" => tr!("`{}` n'a pas de paramètre `{}`", a(0), a(1)),
+        "swapped-args" => tr!("`{1}` : `{2}` et `{3}` semblent inversés (paramètres `{4}` puis `{5}`)", a(0), a(1), a(2), a(3), a(4)),
         "unknown-function" => tr!("Fonction `{}` inconnue", a(0)),
         "unknown-class" => tr!("Classe `{}` introuvable", a(0)),
         "unknown-method" => tr!("Méthode `{}()` inconnue dans `{}`", a(0), a(1)),

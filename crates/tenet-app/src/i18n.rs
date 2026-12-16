@@ -3201,6 +3201,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Première occurrence de `{}`", "First occurrence of `{}`", "Primera aparición de `{}`"),
     ("Ailleurs dans le projet, la convention est suivie", "Elsewhere in the project, the convention is followed", "En otra parte del proyecto, se sigue la convención"),
     ("Étape du chemin de la donnée", "Step of the data path", "Paso del camino del dato"),
+    ("`{1}` : `{2}` et `{3}` semblent inversés (paramètres `{4}` puis `{5}`)", "`{1}`: `{2}` and `{3}` look swapped (parameters `{4}` then `{5}`)", "`{1}`: `{2}` y `{3}` parecen invertidos (parámetros `{4}` y luego `{5}`)"),
+    ("Deux arguments croisés : chacun porte le nom de l'autre paramètre.", "Two crossed arguments: each bears the name of the other parameter.", "Dos argumentos cruzados: cada uno lleva el nombre del otro parámetro."),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).

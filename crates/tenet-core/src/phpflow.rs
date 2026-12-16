@@ -98,7 +98,7 @@ pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Fin
         if row_may_fail {
             db_row(flat, &nodes, &kinds, src, out);
         }
-        taint(&nodes, &kinds, src, out);
+        taint(flat.node(scope), &nodes, &kinds, src, out);
     }
     flat.walk(0, |_, n, k| {
         match k {
@@ -356,6 +356,68 @@ struct Taint<'s> {
     src: &'s [u8],
     /// Variables qui portent une donnée de la requête → le chemin qui l'y a menée.
     vars: HashMap<String, Vec<Note>>,
+    /// Paramètres du point d'entrée (`$args` d'une méthode `#[ajax]`) : remplis par la requête.
+    params: Vec<String>,
+    /// Clés vérifiées d'une entrée (`$args['id']` testé par `is_numeric`, ou réaffecté propre) :
+    /// les autres clés restent à vérifier.
+    clean: HashSet<(String, String)>,
+    /// Variables copiées d'une clé d'entrée (`$t = $args['t']`) → cette clé.
+    alias: HashMap<String, (String, String)>,
+}
+
+/// Les paramètres d'un point d'entrée (méthode publique marquée d'un attribut comme `#[ajax]`
+/// ou `#[Route]`) : ce que la requête HTTP y envoie. Un paramètre typé nombre, booléen ou objet
+/// ne porte rien de dangereux.
+fn entry_params(f: Node, src: &[u8]) -> Vec<String> {
+    if kind(f) != "method_declaration" {
+        return Vec::new();
+    }
+    let attrs = crate::beliefs::attributes(f, src);
+    if !attrs.iter().any(|a| !matches!(a.as_str(), "override" | "deprecated" | "returntypewillchange" | "pure" | "noreturn" | "sensitiveparameter")) {
+        return Vec::new();
+    }
+    let mut c = f.walk();
+    let public = f.named_children(&mut c).find(|c| kind(c) == "visibility_modifier").is_none_or(|v| text(v, src).eq_ignore_ascii_case("public"));
+    if !public {
+        return Vec::new();
+    }
+    let Some(ps) = field(f, "parameters") else { return Vec::new() };
+    let mut c = ps.walk();
+    ps.named_children(&mut c)
+        .filter(|p| kind(p) == "simple_parameter")
+        .filter(|p| field(p, "type").is_none_or(|t| matches!(text(t, src).trim_start_matches('?').to_ascii_lowercase().as_str(), "array" | "string" | "mixed")))
+        .filter_map(|p| field(p, "name").map(|n| text(n, src).to_string()))
+        .collect()
+}
+
+/// `n` (dans la condition `top`) n'est que testé pour sa présence : `isset(…)`, `empty(…)`,
+/// `array_key_exists(…)`, `… ?? …`.
+fn presence_only(n: Node, top: Node, src: &[u8]) -> bool {
+    let mut up = n.parent();
+    while let Some(p) = up {
+        let head = text(p, src).trim_start().to_ascii_lowercase();
+        if kind(p).contains("isset") || kind(p).contains("empty") || (kind(p) == "function_call_expression" && (head.starts_with("isset") || head.starts_with("empty") || head.starts_with("array_key_exists"))) || (kind(p) == "binary_expression" && op(p, src) == "??") {
+            return true;
+        }
+        if p.id() == top.id() || is_function(p) {
+            break;
+        }
+        up = p.parent();
+    }
+    false
+}
+
+/// `$x['clé']` (clé écrite en clair) : la variable et la clé.
+fn keyed<'s>(n: Node, src: &'s [u8]) -> Option<(&'s str, &'s str)> {
+    if kind(n) != "subscript_expression" {
+        return None;
+    }
+    let obj = n.named_child(0).filter(|o| kind(o) == "variable_name")?;
+    let k = n.named_child(1)?;
+    if !matches!(kind(k), "string" | "encapsed_string" | "name" | "integer" | "string_content") {
+        return None;
+    }
+    Some((text(obj, src), text(k, src).trim_matches(['\'', '"'])))
 }
 
 /// Une donnée de la requête trouvée dans une expression : son nom, et le chemin depuis l'entrée
@@ -388,14 +450,21 @@ impl Taint<'_> {
     /// `'a' . $x . 'b' . …` sur des milliers de termes est un arbre aussi profond.
     fn of(&self, n: Node) -> Option<Flow> {
         let src = self.src;
-        let mut stack = vec![n];
+        // Chaque nœud porte l'indice de ce que les conditions des ternaires qui l'entourent ont
+        // vérifié (`preg_match($re, $args['ids']) ? "… $args[ids]" : …`) : `guards[0]` est vide.
+        let mut guards: Vec<HashSet<String>> = vec![HashSet::new()];
+        let mut stack = vec![(n, 0usize)];
         let mut next: Vec<Node> = Vec::new();
-        while let Some(n) = stack.pop() {
+        while let Some((n, g)) = stack.pop() {
             next.clear();
+            let mut body_guard = None;
             match kind(n) {
                 "variable_name" => {
                     let v = text(n, src);
-                    if SOURCES.contains(&v) {
+                    if guards[g].contains(v) {
+                        continue;
+                    }
+                    if SOURCES.contains(&v) || self.params.iter().any(|p| p == v) {
                         // `$_GET['id']` plutôt que `$_GET` seul.
                         let at = n.parent().filter(|p| kind(p) == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == n.id())).unwrap_or(n);
                         return Some((v.to_string(), vec![Note::here(at.byte_range(), "source", text(at, src))]));
@@ -412,7 +481,7 @@ impl Taint<'_> {
                             if k.starts_with("HTTP_") || matches!(k, "REQUEST_URI" | "QUERY_STRING" | "PHP_SELF" | "PATH_INFO") {
                                 return Some((format!("$_SERVER['{k}']"), vec![Note::here(n.byte_range(), "source", text(n, src))]));
                             }
-                        } else {
+                        } else if keyed(n, src).is_none_or(|(v, k)| !self.clean.contains(&(v.to_string(), k.to_string())) && !guards[g].contains(&format!("{v}\0{k}"))) {
                             next.push(obj);
                         }
                     }
@@ -428,7 +497,18 @@ impl Taint<'_> {
                     }
                 }
                 "conditional_expression" => {
-                    next.extend(field(n, "body"));
+                    // Ce que la condition vérifie vaut dans la branche « vrai ».
+                    let checked = field(n, "condition").map(|c| self.checked_in(c)).unwrap_or_default();
+                    if let Some(b) = field(n, "body") {
+                        if checked.is_empty() {
+                            next.push(b);
+                        } else {
+                            let mut set = guards[g].clone();
+                            set.extend(checked);
+                            guards.push(set);
+                            body_guard = Some((b, guards.len() - 1));
+                        }
+                    }
                     next.extend(field(n, "alternative"));
                 }
                 "assignment_expression" => next.extend(field(n, "right")),
@@ -452,9 +532,34 @@ impl Taint<'_> {
                 _ => {}
             }
             // À l'envers sur la pile : la première sous-expression sort la première.
-            stack.extend(next.iter().rev());
+            stack.extend(next.iter().rev().map(|x| (*x, g)));
+            stack.extend(body_guard);
         }
         None
+    }
+
+    /// Ce qu'une condition vérifie : les clés d'entrée testées (`$args['id']` passé à
+    /// `preg_match`, comparé…, pas seulement `isset`), noté `variable\0clé`, et les variables
+    /// passées à une fonction qui vérifie (`is_numeric($x)`).
+    fn checked_in(&self, c: Node) -> Vec<String> {
+        let src = self.src;
+        let mut out = Vec::new();
+        let mut stack = vec![c];
+        while let Some(x) = stack.pop() {
+            if let Some((v, k)) = keyed(x, src)
+                && !presence_only(x, c, src)
+            {
+                out.push(format!("{v}\0{k}"));
+            }
+            if validates(x, src) {
+                let mut vs = Vec::new();
+                vars_in(x, src, &mut vs);
+                out.extend(vs.into_iter().filter(|v| !self.params.iter().any(|p| p == v) && !SOURCES.contains(v)).map(String::from));
+            }
+            let mut cc = x.walk();
+            stack.extend(x.named_children(&mut cc));
+        }
+        out
     }
 }
 
@@ -463,9 +568,15 @@ fn validates(n: Node, src: &[u8]) -> bool {
     match kind(n) {
         "function_call_expression" => field(n, "function").is_some_and(|f| {
             let f = text(f, src).to_ascii_lowercase();
-            f.starts_with("is_") || f.starts_with("ctype_") || matches!(f.as_str(), "preg_match" | "in_array" | "array_key_exists" | "filter_var" | "checkdate" | "strlen" | "mb_strlen" | "settype")
+            f.starts_with("is_") || f.starts_with("ctype_") || matches!(f.as_str(), "preg_match" | "in_array" | "array_key_exists" | "filter_var" | "checkdate" | "strlen" | "mb_strlen" | "settype" | "hash_equals")
         }),
-        "scoped_call_expression" => field(n, "name").is_some_and(|m| text(m, src).to_ascii_lowercase().starts_with("is_")),
+        // `csrf::check($args, "rename|$field")` : le jeton signé par le serveur lie ces valeurs,
+        // qui ne peuvent plus être changées par la requête.
+        "scoped_call_expression" => {
+            let m = field(n, "name").map(|m| text(m, src).to_ascii_lowercase()).unwrap_or_default();
+            let scope = field(n, "scope").map(|x| text(x, src).to_ascii_lowercase()).unwrap_or_default();
+            m.starts_with("is_") || scope.contains("csrf") || m.contains("csrf") || m.contains("hmac") || m.contains("signature")
+        }
         _ => false,
     }
 }
@@ -491,17 +602,20 @@ fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
     }
 }
 
-fn taint(nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
-    let mut t = Taint { src, vars: HashMap::new() };
+fn taint(scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
+    let mut t = Taint { src, vars: HashMap::new(), params: entry_params(scope, src), clean: HashSet::new(), alias: HashMap::new() };
     // Rien à suivre dans une portée qui ne lit pas la requête.
-    if !nodes.iter().zip(kinds).any(|(n, k)| *k == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
+    if t.params.is_empty() && !nodes.iter().zip(kinds).any(|(n, k)| *k == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
         return;
     }
+    let entry = |v: &str, t: &Taint| SOURCES.contains(&v) || t.params.iter().any(|p| p == v);
     let mut reported: HashSet<usize> = HashSet::new();
     let mut report = |out: &mut Vec<Finding>, node: Node, code: &'static str, (what, steps): Flow| {
         if reported.insert(node.start_byte()) {
             // Les étapes dans l'expression signalée elle-même n'apprennent rien.
             let r = node.byte_range();
+            // Le message nomme l'entrée elle-même (`$args['status']`), pas la dernière copie.
+            let what = steps.first().filter(|n| n.what == "source").map_or(what, |n| n.arg.clone());
             let notes = steps.into_iter().filter(|n| !matches!(&n.at, crate::phpcheck::Place::Here(x) if x.start >= r.start && x.end <= r.end)).collect();
             out.push(Finding { range: r, level: Level::Warning, code, args: vec![what], notes });
         }
@@ -513,21 +627,53 @@ fn taint(nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
             vars_in(c, src, &mut vs);
             for v in vs {
                 t.vars.remove(v);
+                // Une copie d'une clé d'entrée (`$t = $args['t']`) vérifiée : la clé l'est aussi.
+                if let Some(key) = t.alias.get(v) {
+                    t.clean.insert(key.clone());
+                }
+            }
+            // Une clé d'une entrée testée (`is_numeric($args['id'])`, `in_array($_GET['t'], …)`) :
+            // cette clé seule ; `isset` et `empty` ne disent que sa présence.
+            let mut stack = vec![c];
+            while let Some(x) = stack.pop() {
+                if let Some((v, k)) = keyed(x, src).filter(|(v, _)| entry(v, &t))
+                    && !presence_only(x, c, src)
+                {
+                    t.clean.insert((v.to_string(), k.to_string()));
+                }
+                let mut cc = x.walk();
+                stack.extend(x.named_children(&mut cc));
             }
             continue;
         }
         match kind(n) {
             "assignment_expression" | "augmented_assignment_expression" => {
                 let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) else { continue };
+                // `$args['id'] = (int)$args['id']` : la clé devient sûre (ou ne l'est plus).
+                if let Some((v, k)) = keyed(l, src).filter(|(v, _)| entry(v, &t)) {
+                    let key = (v.to_string(), k.to_string());
+                    if t.of(r).is_some() {
+                        t.clean.remove(&key);
+                    } else if kind(n) == "assignment_expression" {
+                        t.clean.insert(key);
+                    }
+                    continue;
+                }
                 if kind(l) != "variable_name" {
                     continue;
                 }
                 let name = text(l, src).to_string();
+                t.alias.remove(&name);
                 if let Some((_, steps)) = t.of(r) {
+                    if let Some((v, k)) = keyed(r, src).filter(|(v, _)| entry(v, &t)) {
+                        t.alias.insert(name.clone(), (v.to_string(), k.to_string()));
+                    }
                     let steps = through(steps, l, src);
                     t.vars.insert(name, steps);
                 } else if kind(n) == "assignment_expression" {
                     t.vars.remove(&name);
+                    // `$app = db::esc($app)` : le paramètre réaffecté propre n'est plus une entrée.
+                    t.params.retain(|p| *p != name);
                 }
             }
             "foreach_statement" => {
@@ -812,6 +958,45 @@ extract($row);
             "code-injection:'return ' . $_GET['expr'] . ';'",
             "mass-assignment:$_POST",
         ]);
+    }
+
+    #[test]
+    fn entry_point_parameters_are_request_data() {
+        let class = |body: &str| format!("<?php\nclass C {{\n  #[ajax]\n  public function a(array $args): array {{\n{body}\n  }}\n}}\n");
+        // Une clé brute dans le SQL ; une clé castée ou testée ne l'est pas.
+        let src = class("    $id = (int)$args['id'];\n    $name = $args['name'];\n    db::query(\"UPDATE t SET n='$name' WHERE id=$id\");");
+        assert_eq!(hits(&src, "sql-injection"), vec!["\"UPDATE t SET n='$name' WHERE id=$id\""]);
+        let src = class("    if (!is_numeric($args['id'])) die();\n    db::query(\"DELETE FROM t WHERE id=\" . $args['id']);");
+        assert!(hits(&src, "sql-injection").is_empty());
+        // La vérification d'une clé ne vaut pas pour une autre.
+        let src = class("    if (!is_numeric($args['id'])) die();\n    db::query(\"DELETE FROM t WHERE n=\" . $args['name']);");
+        assert_eq!(hits(&src, "sql-injection").len(), 1);
+        // isset ne dit que la présence.
+        let src = class("    if (!isset($args['id'])) die();\n    db::query(\"DELETE FROM t WHERE id=\" . $args['id']);");
+        assert_eq!(hits(&src, "sql-injection").len(), 1);
+        // Réaffectée propre.
+        let src = class("    $args['id'] = (int)$args['id'];\n    db::query(\"DELETE FROM t WHERE id=\" . $args['id']);");
+        assert!(hits(&src, "sql-injection").is_empty());
+        // Paramètre typé nombre, méthode sans attribut ou privée : rien.
+        let src = "<?php\nclass C {\n  #[ajax]\n  public function a(int $id): array {\n    db::query(\"DELETE FROM t WHERE id=$id\");\n  }\n  public function b(array $args) {\n    db::query(\"DELETE FROM t WHERE id=\" . $args['id']);\n  }\n}\n";
+        assert!(hits(src, "sql-injection").is_empty());
+        // Vérifiée par sa copie.
+        let src = class("    $t = $args['t'];\n    if (!preg_match('/^\\d+$/', $t)) die();\n    db::query(\"DELETE FROM t WHERE id IN ($args[t])\");");
+        assert!(hits(&src, "sql-injection").is_empty());
+        // Vérifiée dans la condition du ternaire : seulement dans sa branche « vrai ».
+        let src = class("    $w = preg_match('/^\\d+$/', $args['ids']) ? \"WHERE id IN ($args[ids])\" : '';\n    db::rows(\"SELECT * FROM t $w\");");
+        assert!(hits(&src, "sql-injection").is_empty());
+        let src = class("    $w = preg_match('/^\\d+$/', $args['ids']) ? '' : \"WHERE id IN ($args[ids])\";\n    db::rows(\"SELECT * FROM t $w\");");
+        assert_eq!(hits(&src, "sql-injection").len(), 1);
+        // Liée au jeton CSRF signé par le serveur.
+        let src = class("    $f = $args['field'];\n    csrf::check($args, \"rename|$f\");\n    db::query(\"UPDATE t SET $f=1\");");
+        assert!(hits(&src, "sql-injection").is_empty());
+        // Paramètre réaffecté propre.
+        let src = "<?php\nclass C {\n  #[ajax]\n  public function r(string $app): array {\n    $app = db::esc($app);\n    return db::rows(\"SELECT * FROM t WHERE a='$app'\");\n  }\n}\n";
+        assert!(hits(src, "sql-injection").is_empty());
+        // Les superglobales aussi, clé par clé.
+        let src = "<?php\nfunction f() {\n  if (!ctype_digit($_GET['id'])) die();\n  db::query(\"DELETE FROM t WHERE id=\" . $_GET['id']);\n  db::query(\"DELETE FROM t WHERE n=\" . $_GET['n']);\n}\n";
+        assert_eq!(hits(src, "sql-injection"), vec!["\"DELETE FROM t WHERE n=\" . $_GET['n']"]);
     }
 
     #[test]
