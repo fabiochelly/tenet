@@ -94,8 +94,12 @@ const SECRET_NAMES: &[&str] = &["password", "passwd", "pwd", "secret", "apikey",
 const AUTH_COOKIE: &[&str] = &["token", "session", "sess", "sid", "auth", "remember", "login", "jwt", "csrf", "phpsessid", "rememberme"];
 
 pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    check_flat(&crate::flat::Flat::new(root), src, out);
+}
+
+/// [`check`] sur les nœuds déjà relevés du fichier.
+pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
+    flat.walk(0, |_, n| {
         match n.kind() {
             "binary_expression" => loose_hash(n, src, out),
             "function_call_expression" => match called(n, src).as_deref() {
@@ -158,11 +162,10 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
         // Les jetons connus (clés AWS, Stripe, GitHub…) dans n'importe quelle chaîne.
         if matches!(n.kind(), "string" | "encapsed_string") {
             known_token(n, src, out);
-            continue;
+            return false;
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
 }
 
 /// Un littéral : nombre, booléen, null, ou chaîne sans variable.

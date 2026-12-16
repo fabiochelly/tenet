@@ -851,28 +851,28 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         root.named_children(&mut c).any(|n| n.kind() == "namespace_definition")
     };
     let mut cx = Ctx { look, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    // Les nœuds relevés une fois, reparcourus par chaque famille d'inspections.
+    let flat = crate::flat::Flat::new(root);
+    flat.walk(0, |_, n| {
         if n.is_error() || n.is_missing() {
-            continue;
+            return false;
         }
         visit(&mut cx, n);
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
     // `db::row()` sans ligne : false dans l'ancienne API ; une version typée qui renvoie
     // toujours un tableau ne laisse rien à vérifier.
     let row_may_fail = match cx.method(&key("db"), "row", true) {
         Found::Yes(hits) => hits.iter().any(|(_, h)| h.f.may_fail()),
         _ => true,
     };
-    crate::phpflow::check(root, src, row_may_fail, &mut cx.out);
-    crate::phplogic::check(root, src, &mut cx.out);
-    crate::apiknow::check(root, src, &mut cx.out);
+    crate::phpflow::check_flat(&flat, src, row_may_fail, &mut cx.out);
+    crate::phplogic::check_flat(&flat, src, &mut cx.out);
+    crate::apiknow::check_flat(&flat, src, &mut cx.out);
     if let Some(n) = look.norms() {
-        crate::beliefs::check(root, src, n, &mut cx.out);
+        crate::beliefs::check_flat(&flat, src, n, &mut cx.out);
     }
-    crate::phpsec::check(root, src, &mut cx.out);
+    crate::phpsec::check_flat(&flat, src, &mut cx.out);
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }

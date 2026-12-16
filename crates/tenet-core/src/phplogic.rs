@@ -57,10 +57,14 @@ fn first_line(n: Node, src: &[u8]) -> std::ops::Range<usize> {
 }
 
 pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    check_flat(&crate::flat::Flat::new(root), src, out);
+}
+
+/// [`check`] sur les nœuds déjà relevés du fichier.
+pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
+    flat.walk(0, |_, n| {
         if n.is_error() || n.is_missing() {
-            continue;
+            return false;
         }
         match n.kind() {
             "function_call_expression" => {
@@ -79,9 +83,8 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
             "switch_block" => fallthrough(n, src, out),
             _ => {}
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
 }
 
 // ---------------------------------------------------------------- position lue comme un booléen

@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use crate::flat::Flat;
 use crate::phpcheck::{Finding, Level, Note};
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -38,63 +39,63 @@ fn is_class(n: Node) -> bool {
 
 /// Les nœuds d'une portée (corps d'une fonction, ou le fichier hors fonctions et classes), dans
 /// l'ordre du texte. Les fonctions imbriquées n'y sont pas, sauf leur clause `use (…)`.
-fn scope_nodes<'t>(scope: Node<'t>) -> Vec<Node<'t>> {
+fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
     let mut out = Vec::new();
-    let mut stack = vec![scope];
-    while let Some(n) = stack.pop() {
-        if n.id() != scope.id() && (is_function(n) || is_class(n)) {
+    let end = flat.end(scope);
+    let mut i = scope;
+    while i < end {
+        let n = flat.node(i);
+        if i != scope && (is_function(n) || is_class(n)) {
             if n.kind() == "anonymous_function" {
-                let mut c = n.walk();
-                for u in n.named_children(&mut c).filter(|u| u.kind() == "anonymous_function_use_clause") {
-                    out.push(u);
-                    let mut cc = u.walk();
-                    out.extend(u.named_children(&mut cc));
+                for u in flat.children(i).filter(|&u| flat.node(u).kind() == "anonymous_function_use_clause") {
+                    out.push(flat.node(u));
+                    out.extend(flat.children(u).map(|k| flat.node(k)));
                 }
             }
+            i = flat.end(i);
             continue;
         }
         out.push(n);
-        let mut c = n.walk();
-        let kids: Vec<Node> = n.named_children(&mut c).collect();
-        stack.extend(kids.into_iter().rev());
+        i += 1;
     }
     out
 }
 
 /// Toutes les portées d'un fichier : le fichier lui-même, puis chaque fonction et méthode.
-fn scopes<'t>(root: Node<'t>) -> Vec<Node<'t>> {
-    let mut out = vec![root];
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if n.id() != root.id() && is_function(n) {
-            out.push(n);
+fn scopes(flat: &Flat) -> Vec<usize> {
+    let mut out = vec![0];
+    flat.walk(0, |i, n| {
+        if i != 0 && is_function(n) {
+            out.push(i);
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
     out
 }
 
 /// `row_may_fail` : `db::row()` du projet peut renvoyer false (sinon `unchecked-db-row` se tait).
 pub fn check(root: Node, src: &[u8], row_may_fail: bool, out: &mut Vec<Finding>) {
-    for scope in scopes(root) {
-        let nodes = scope_nodes(scope);
+    check_flat(&Flat::new(root), src, row_may_fail, out);
+}
+
+/// [`check`] sur les nœuds déjà relevés du fichier.
+pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Finding>) {
+    for scope in scopes(flat) {
+        let nodes = scope_nodes(flat, scope);
         if row_may_fail {
             db_row(&nodes, src, out);
         }
         taint(&nodes, src, out);
     }
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    flat.walk(0, |_, n| {
         match n.kind() {
             "compound_statement" | "case_statement" | "default_statement" | "colon_block" | "program" => unreachable(n, src, out),
             "class_declaration" | "enum_declaration" => unused_private(n, src, out),
             "binary_expression" => loose_numeric(n, src, out),
             _ => {}
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
 }
 
 // ---------------------------------------------------------------- db::row non vérifié

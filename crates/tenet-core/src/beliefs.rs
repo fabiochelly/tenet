@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::Node;
 
+use crate::flat::Flat;
 use crate::phpcheck::{Finding, Level, Note, Place};
 
 /// Une norme n'existe qu'à partir de ce nombre de cas conformes…
@@ -203,21 +204,12 @@ fn is_function(n: Node) -> bool {
     matches!(n.kind(), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function")
 }
 
-/// Les nœuds d'une fonction dans l'ordre du texte, sans entrer dans les fonctions imbriquées.
-fn body_nodes(f: Node) -> Vec<Node> {
-    let mut out = Vec::new();
-    let Some(body) = f.child_by_field_name("body") else { return out };
-    let mut stack = vec![body];
-    while let Some(n) = stack.pop() {
-        if is_function(n) || matches!(n.kind(), "class_declaration" | "anonymous_class") {
-            continue;
-        }
-        out.push(n);
-        let mut c = n.walk();
-        let kids: Vec<Node> = n.named_children(&mut c).collect();
-        stack.extend(kids.into_iter().rev());
-    }
-    out
+/// Les nœuds de la fonction `f` (rang dans le relevé) dans l'ordre du texte, sans entrer dans
+/// les fonctions et classes imbriquées.
+fn body_nodes<'t>(flat: &Flat<'t>, f: usize) -> Vec<Node<'t>> {
+    let Some(body) = flat.node(f).child_by_field_name("body") else { return Vec::new() };
+    let Some(b) = flat.children(f).find(|&k| flat.node(k).id() == body.id()) else { return Vec::new() };
+    flat.preorder(b, |n| is_function(n) || matches!(n.kind(), "class_declaration" | "anonymous_class")).map(|(_, n)| n).collect()
 }
 
 /// La classe qui contient ce nœud.
@@ -767,20 +759,18 @@ fn entry(f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -> Vec<String>
 }
 
 /// Tout ce qu'un fichier montre.
-fn observe(root: Node, src: &[u8]) -> Vec<Obs> {
+fn observe(flat: &Flat, src: &[u8]) -> Vec<Obs> {
     let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
+    flat.walk(0, |i, n| {
         if matches!(n.kind(), "function_definition" | "method_declaration") {
-            let nodes = body_nodes(n);
+            let nodes = body_nodes(flat, i);
             let params = entry(n, &nodes, src, &mut out);
             returns(n, &nodes, src, &mut out);
             pairs(n, &nodes, src, &mut out);
             sql(n, &nodes, src, &params, &mut out);
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
     out
 }
 
@@ -794,7 +784,7 @@ pub fn facts(root: Node, src: &[u8]) -> Facts {
     let mut example = |key: String, at: &Range<usize>| {
         examples.entry(key).or_insert_with(|| line(at));
     };
-    for o in observe(root, src) {
+    for o in observe(&Flat::new(root), src) {
         match o {
             Obs::Ret { callee, checked, at } => {
                 if checked {
@@ -835,7 +825,12 @@ pub fn facts(root: Node, src: &[u8]) -> Facts {
 
 /// Les écarts d'un fichier aux normes du projet.
 pub fn check(root: Node, src: &[u8], norms: &Norms, out: &mut Vec<Finding>) {
-    for o in observe(root, src) {
+    check_flat(&Flat::new(root), src, norms, out);
+}
+
+/// [`check`] sur les nœuds déjà relevés du fichier.
+pub fn check_flat(flat: &Flat, src: &[u8], norms: &Norms, out: &mut Vec<Finding>) {
+    for o in observe(flat, src) {
         match o {
             Obs::Ret { callee, checked: false, at } => {
                 // `db::row` a son inspection, plus fine (requêtes qui trouvent toujours une ligne).
@@ -970,3 +965,4 @@ mod tests {
         assert!(run(&[&learn], checked).is_empty());
     }
 }
+

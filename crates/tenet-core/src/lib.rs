@@ -12,6 +12,7 @@ pub mod encoding;
 pub mod docs;
 pub mod emmet;
 pub mod document;
+pub mod flat;
 pub mod fold;
 pub mod hierarchy;
 pub mod generate;

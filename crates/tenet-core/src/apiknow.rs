@@ -29,6 +29,7 @@ use std::sync::OnceLock;
 
 use tree_sitter::Node;
 
+use crate::flat::Flat;
 use crate::phpcheck::{Finding, Level, Note};
 
 // ---------------------------------------------------------------- la base
@@ -105,31 +106,18 @@ fn is_function(n: Node) -> bool {
 
 /// Les nœuds d'une portée (fichier ou fonction), dans l'ordre du texte, sans ceux des fonctions
 /// imbriquées.
-fn scope_nodes<'t>(scope: Node<'t>) -> Vec<Node<'t>> {
-    let mut out = Vec::new();
-    let mut stack = vec![scope];
-    while let Some(n) = stack.pop() {
-        if n.id() != scope.id() && is_function(n) {
-            continue;
-        }
-        out.push(n);
-        let mut c = n.walk();
-        let kids: Vec<Node> = n.named_children(&mut c).collect();
-        stack.extend(kids.into_iter().rev());
-    }
-    out
+fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
+    flat.preorder(scope, is_function).map(|(_, n)| n).collect()
 }
 
-fn scopes<'t>(root: Node<'t>) -> Vec<Node<'t>> {
-    let mut out = vec![root];
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if n.id() != root.id() && is_function(n) {
-            out.push(n);
+fn scopes(flat: &Flat) -> Vec<usize> {
+    let mut out = vec![0];
+    flat.walk(0, |i, n| {
+        if i != 0 && is_function(n) {
+            out.push(i);
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
+        true
+    });
     out
 }
 
@@ -223,8 +211,13 @@ fn use_of(n: Node, src: &[u8]) -> Option<&'static str> {
 // ---------------------------------------------------------------- inspections
 
 pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
-    for scope in scopes(root) {
-        let nodes = scope_nodes(scope);
+    check_flat(&Flat::new(root), src, out);
+}
+
+/// [`check`] sur les nœuds déjà relevés du fichier.
+pub fn check_flat(flat: &Flat, src: &[u8], out: &mut Vec<Finding>) {
+    for scope in scopes(flat) {
+        let nodes = scope_nodes(flat, scope);
         for (i, &n) in nodes.iter().enumerate() {
             match n.kind() {
                 "function_call_expression" | "scoped_call_expression" => {
