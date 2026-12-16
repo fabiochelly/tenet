@@ -272,12 +272,51 @@ fn index_digest(ix: &ProjectIndex) -> u64 {
     h.finish()
 }
 
-/// Le temps de processeur du fil courant, en ms : peu sensible à la charge de la machine
-/// (d'autres compilations sur les mêmes cœurs).
+/// Le temps de processeur du fil courant, en ms : moins sensible à la charge de la machine que le
+/// temps écoulé (d'autres compilations sur les mêmes cœurs), sans en être à l'abri.
 fn thread_cpu_ms() -> f64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6
+}
+
+/// Les instructions exécutées par le fil courant (espace utilisateur), d'après les compteurs du
+/// processeur : la mesure stable d'un banc sur une machine chargée. Un compteur par type de
+/// cœur (processeurs hybrides : `cpu_core` et `cpu_atom`), additionnés ; aucun si le noyau les
+/// refuse (`perf_event_paranoid`).
+struct Instructions(Vec<i32>);
+
+impl Instructions {
+    fn open() -> Self {
+        let pmus: Vec<u64> = ["cpu", "cpu_core", "cpu_atom"].iter().filter_map(|d| std::fs::read_to_string(format!("/sys/bus/event_source/devices/{d}/type")).ok()?.trim().parse().ok()).collect();
+        let fds = pmus
+            .into_iter()
+            .filter_map(|pmu| {
+                // perf_event_attr : type PERF_TYPE_HARDWARE (0), taille, config (type du cœur << 32
+                // | PERF_COUNT_HW_INSTRUCTIONS), drapeaux exclude_kernel et exclude_hv.
+                let mut attr = [0u8; 128];
+                attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
+                attr[8..16].copy_from_slice(&((pmu << 32) | 1).to_ne_bytes());
+                attr[40..48].copy_from_slice(&((1u64 << 5) | (1u64 << 6)).to_ne_bytes());
+                let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0u64) } as i32;
+                (fd >= 0).then_some(fd)
+            })
+            .collect();
+        Instructions(fds)
+    }
+
+    /// En millions, depuis l'ouverture.
+    fn now(&self) -> f64 {
+        self.0
+            .iter()
+            .map(|fd| {
+                let mut v = 0u64;
+                unsafe { libc::read(*fd, &mut v as *mut u64 as *mut libc::c_void, 8) };
+                v
+            })
+            .sum::<u64>() as f64
+            / 1e6
+    }
 }
 
 /// La médiane d'une série de mesures.
@@ -286,11 +325,28 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// Une étape mesurée : (temps de processeur, millions d'instructions), médianes.
+fn measure(rounds: usize, instr: &Instructions, f: &mut dyn FnMut()) -> (f64, f64) {
+    let (mut t, mut i) = (Vec::new(), Vec::new());
+    for _ in 0..rounds {
+        let (t0, i0) = (thread_cpu_ms(), instr.now());
+        f();
+        t.push(thread_cpu_ms() - t0);
+        i.push(instr.now() - i0);
+    }
+    (median(t), median(i))
+}
+
+fn report(what: &str, (ms, mi): (f64, f64)) {
+    println!("{ms:>9.1} ms {mi:>9.0} M instr.  {what}");
+}
+
 /// Le coût de l'analyse de code, étape par étape, sur un vrai projet (lu seulement) : tables de
 /// l'index, conventions apprises, collecte des faits, chaque famille d'inspections sur un fil,
 /// le balayage du projet sur tous les cœurs, et le filtre des diagnostics fait à chaque image.
-/// Médiane de TENET_BENCH_ROUNDS passes (7 par défaut), en temps de processeur du fil (sauf
-/// le balayage sur tous les cœurs, en temps écoulé). TENET_AUDIT_EXCLUDED=1 : sans les
+/// Médiane de TENET_BENCH_ROUNDS passes (7 par défaut), en temps de processeur du fil et en
+/// instructions (stables quelle que soit la charge de la machine) ; le balayage sur tous les
+/// cœurs, en temps écoulé. TENET_AUDIT_EXCLUDED=1 : sans les
 /// dossiers exclus de la session ; TENET_BENCH_OUT : fichier où écrire chaque constat (avec ses
 /// étapes), pour comparer avant et après une optimisation.
 ///
@@ -313,18 +369,12 @@ fn analysis_bench() {
     let t = Instant::now();
     let mut index = build_without(&root, &settings, &excluded);
     println!("{:>9.1} ms  index ({} fichiers)", ms(t), index.files.len());
-    let series = |f: &mut dyn FnMut()| {
-        median((0..rounds).map(|_| {
-            let t = thread_cpu_ms();
-            f();
-            thread_cpu_ms() - t
-        }).collect())
-    };
-    println!("{:>9.1} ms  rebuild", series(&mut || index.rebuild()));
-    println!("{:>9.1} ms  Norms::build", series(&mut || {
+    let instr = Instructions::open();
+    report("rebuild", measure(rounds, &instr, &mut || index.rebuild()));
+    report("Norms::build", measure(rounds, &instr, &mut || {
         std::hint::black_box(beliefs::Norms::build(index.files.iter().map(|(p, f)| (p.as_path(), &f.beliefs))));
     }));
-    println!("{:>9.1} ms  empreinte des déclarations", series(&mut || {
+    report("empreinte des déclarations", measure(rounds, &instr, &mut || {
         std::hint::black_box(crate::inspect::decls_print_for_bench(&index));
     }));
 
@@ -341,7 +391,7 @@ fn analysis_bench() {
         })
         .collect();
     println!("          {} fichiers PHP, {} Ko", trees.len(), trees.iter().map(|t| t.1.len()).sum::<usize>() / 1024);
-    println!("{:>9.1} ms  beliefs::facts (un fil)", series(&mut || {
+    report("beliefs::facts (un fil)", measure(rounds, &instr, &mut || {
         for (_, text, tree) in &trees {
             std::hint::black_box(beliefs::facts(tree.root_node(), text.as_bytes()));
         }
@@ -349,26 +399,24 @@ fn analysis_bench() {
     let index = Arc::new(index);
     crate::inspect::with_view(&index, |look| {
         let each = |f: &dyn Fn(tree_sitter::Node, &[u8], &mut Vec<phpcheck::Finding>)| {
-            median((0..rounds).map(|_| {
-                let t = thread_cpu_ms();
+            measure(rounds, &instr, &mut || {
                 for (_, text, tree) in &trees {
                     let mut out = Vec::new();
                     f(tree.root_node(), text.as_bytes(), &mut out);
                     std::hint::black_box(out);
                 }
-                thread_cpu_ms() - t
-            }).collect())
+            })
         };
-        let all = each(&|r, s, o| o.extend(phpcheck::check(r, s, look)));
-        let flow = each(&|r, s, o| phpflow::check(r, s, true, o));
-        let logic = each(&|r, s, o| phplogic::check(r, s, o));
-        let api = each(&|r, s, o| apiknow::check(r, s, o));
+        report("phpcheck::check (un fil), dont, chacune seule (relevé des nœuds compris) :", each(&|r, s, o| o.extend(phpcheck::check(r, s, look))));
+        report("  phpflow", each(&|r, s, o| phpflow::check(r, s, true, o)));
+        report("  phplogic", each(&|r, s, o| phplogic::check(r, s, o)));
+        report("  apiknow", each(&|r, s, o| apiknow::check(r, s, o)));
         let norms = look.norms().unwrap();
-        let bel = each(&|r, s, o| beliefs::check(r, s, norms, o));
-        let sec = each(&|r, s, o| phpsec::check(r, s, o));
-        println!("{all:>9.1} ms  phpcheck::check (un fil), dont :");
-        println!("{:>9.1} ms    descente de phpcheck", all - flow - logic - api - bel - sec);
-        println!("{flow:>9.1} ms    phpflow\n{logic:>9.1} ms    phplogic\n{api:>9.1} ms    apiknow\n{bel:>9.1} ms    beliefs::check\n{sec:>9.1} ms    phpsec");
+        report("  beliefs::check", each(&|r, s, o| beliefs::check(r, s, norms, o)));
+        report("  phpsec", each(&|r, s, o| phpsec::check(r, s, o)));
+        report("  relevé des nœuds", each(&|r, _, _| {
+            std::hint::black_box(tenet_core::flat::Flat::new(r));
+        }));
         let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
         let wall = median((0..rounds).map(|_| {
             let t = Instant::now();
@@ -404,19 +452,20 @@ fn analysis_bench() {
     let lists: Vec<Vec<crate::editor::Diagnostic>> = per.into_values().map(|l| rules.classify(l)).filter(|l| !l.is_empty()).collect();
     let n: usize = lists.iter().map(Vec::len).sum();
     let biggest = lists.iter().max_by_key(|l| l.len()).cloned().unwrap_or_default();
-    println!("{:>9.3} ms  Rules::classify, {n} diagnostics de {} fichiers", series(&mut || {
+    report(&format!("Rules::classify, {n} diagnostics de {} fichiers", lists.len()), measure(rounds, &instr, &mut || {
         for l in &lists {
             std::hint::black_box(rules.classify(l.clone()));
         }
-    }), lists.len());
-    println!("{:>9.3} ms  Rules::shown, les mêmes", series(&mut || {
+    }));
+    report("Rules::shown, les mêmes", measure(rounds, &instr, &mut || {
         for l in &lists {
             std::hint::black_box(rules.shown(l.clone()));
         }
     }));
-    println!("{:>9.3} ms  Rules::shown, une image du plus chargé ({} diagnostics), moyenne de 1000", series(&mut || {
+    let (ms, mi) = measure(rounds, &instr, &mut || {
         for _ in 0..1000 {
             std::hint::black_box(rules.shown(biggest.clone()));
         }
-    }) / 1000.0, biggest.len());
+    });
+    report(&format!("Rules::shown, une image du plus chargé ({} diagnostics), pour 1000 images", biggest.len()), (ms, mi));
 }
