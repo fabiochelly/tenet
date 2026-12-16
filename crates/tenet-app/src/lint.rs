@@ -352,6 +352,8 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
             let mut list = parse_oxlint(&value);
             let text = text.map(str::to_string).or_else(|| std::fs::read_to_string(path).ok()).unwrap_or_default();
             crate::jspolicy::oxlint(&mut list, path, &text);
+            // Failles devinables : HTML venu de l'adresse, écouteurs « message ».
+            list.extend(crate::jssec::check(&text));
             list
         }
         _ => {

@@ -118,6 +118,22 @@ pub const KNOWN: &[Known] = &[
     k("Tenet · PHP", "sprintf-args", "warning", "sprintf() ou printf() avec plus ou moins d'arguments que le format n'en demande."),
     k("Tenet · PHP", "bool-strict-compare", "warning", "Fonction qui renvoie un booléen comparée par === à un nombre ou une chaîne : toujours faux."),
     k("Tenet · PHP", "division-by-zero", "warning", "Division ou modulo par le littéral 0."),
+    k("Tenet · PHP", "code-injection", "warning", "eval(), assert() ou create_function() d'une donnée de la requête HTTP."),
+    k("Tenet · PHP", "object-injection", "warning", "unserialize() d'une donnée de la requête HTTP (injection d'objets PHP)."),
+    k("Tenet · PHP", "file-inclusion", "warning", "include ou require d'un chemin venu de la requête HTTP."),
+    k("Tenet · PHP", "open-redirect", "warning", "Redirection (header Location) vers une adresse venue de la requête HTTP."),
+    k("Tenet · PHP", "ssrf", "warning", "Adresse venue de la requête HTTP passée à curl, file_get_contents ou un client HTTP."),
+    k("Tenet · PHP", "header-injection", "warning", "En-têtes de mail() venus de la requête HTTP."),
+    k("Tenet · PHP", "mass-assignment", "warning", "extract() de la requête HTTP : chaque paramètre devient une variable."),
+    k("Tenet · PHP", "loose-hash-compare", "warning", "== ou != sur un hash, un jeton ou une signature : hash_equals()."),
+    k("Tenet · PHP", "weak-random", "warning", "rand(), mt_rand(), uniqid()… pour un jeton, un mot de passe ou un sel."),
+    k("Tenet · PHP", "weak-password-hash", "warning", "md5() ou sha1() d'un mot de passe au lieu de password_hash()."),
+    k("Tenet · PHP", "insecure-cookie", "warning", "Cookie de session ou de connexion posé sans httponly."),
+    k("Tenet · PHP", "unchecked-upload", "warning", "move_uploaded_file() avec le nom de l'utilisateur, sans contrôle de l'extension."),
+    k("Tenet · PHP", "hardcoded-secret", "warning", "Mot de passe, clé d'API ou jeton écrit en dur dans le code."),
+    k("Tenet · PHP", "xxe", "warning", "XML lu avec LIBXML_NOENT : entités externes résolues (XXE)."),
+    k("Tenet · PHP", "dom-xss", "warning", "JavaScript : donnée de l'adresse (location, URLSearchParams) écrite par innerHTML, document.write ou .html()."),
+    k("Tenet · PHP", "message-origin", "warning", "JavaScript : écouteur « message » de la fenêtre qui ne vérifie jamais event.origin."),
     k("Tenet · PHP", "unused-private", "info", "Méthode ou propriété privée jamais utilisée."),
     k("Tenet · PHP", "deprecated", "info", "Fonction ou méthode marquée @deprecated."),
     // tenet : SQL
@@ -184,6 +200,9 @@ pub const KNOWN: &[Known] = &[
     k("oxlint", "eslint(no-useless-escape)", "weak", "Barre oblique inverse inutile dans une chaîne."),
     k("oxlint", "eslint(no-debugger)", "warning", "Instruction debugger oubliée."),
     k("oxlint", "eslint(no-undef)", "error", "Variable jamais déclarée."),
+    k("oxlint", "eslint(no-eval)", "warning", "eval() : exécute du texte comme du code."),
+    k("oxlint", "eslint(no-implied-eval)", "warning", "setTimeout('code'), new Function(…) : du texte exécuté comme du code."),
+    k("oxlint", "eslint(no-script-url)", "warning", "Lien javascript: dans le code."),
 ];
 
 /// Les groupes, dans l'ordre de la liste.

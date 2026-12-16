@@ -7,7 +7,12 @@
 //! - `loose-numeric-string` : `==` avec une chaîne comme '0123', que PHP compare en nombre ;
 //! - `sql-injection`, `xss`, `command-injection`, `path-injection` : une donnée de la requête
 //!   HTTP (`$_GET`, `$_POST`…) qui arrive telle quelle dans une requête SQL, un `echo`, une
-//!   commande système ou un chemin de fichier.
+//!   commande système ou un chemin de fichier ;
+//! - `object-injection` (`unserialize`), `file-inclusion` (`include`/`require`), `open-redirect`
+//!   (`header('Location: ' . …)`), `ssrf` (URL vers `curl`, `file_get_contents('http…')`, un
+//!   client HTTP), `header-injection` (en-têtes de `mail()`), `code-injection` (`eval`,
+//!   `assert`, `create_function`), `mass-assignment` (`extract()` de la requête) : la même
+//!   donnée, vers d'autres usages dangereux.
 //!
 //! Même principe que le reste des inspections : dans le doute, ne rien dire. Une donnée qui
 //! passe par une fonction inconnue, un cast numérique ou une condition (`if`, `preg_match`…)
@@ -516,24 +521,49 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
                 if let Some(a) = n.named_child(0)
                     && let Some(s) = t.of(a)
                 {
-                    report(out, a, "path-injection", s);
+                    report(out, a, "file-inclusion", s);
+                }
+            }
+            // Un client HTTP (Guzzle…) : `$client->get($url)`, `$http->request('GET', $url)`.
+            "member_call_expression" if http_client_call(n, src).is_some() => {
+                let i = http_client_call(n, src).unwrap_or(0);
+                if let Some(args) = n.child_by_field_name("arguments") {
+                    let mut c = args.walk();
+                    let list: Vec<Node> = args.named_children(&mut c).filter(|a| a.kind() == "argument").collect();
+                    if let Some(a) = list.get(i)
+                        && let Some(s) = t.of(*a)
+                    {
+                        report(out, *a, "ssrf", s);
+                    }
                 }
             }
             "function_call_expression" => {
                 let Some(f) = n.child_by_field_name("function") else { continue };
                 let f = text(f, src).to_ascii_lowercase();
-                let code = match f.as_str() {
-                    "exec" | "system" | "passthru" | "shell_exec" | "popen" | "proc_open" | "pcntl_exec" => "command-injection",
-                    "file_get_contents" | "readfile" | "fopen" | "unlink" | "file" | "file_put_contents" | "copy" | "rename" | "mkdir" | "rmdir" | "opendir" | "scandir" => "path-injection",
-                    "mysqli_query" => "sql-injection",
-                    "eval" => "code-injection",
-                    _ => continue,
-                };
                 let Some(args) = n.child_by_field_name("arguments") else { continue };
                 let mut c = args.walk();
                 let list: Vec<Node> = args.named_children(&mut c).filter(|a| a.kind() == "argument").collect();
-                let target = if f == "mysqli_query" { list.get(1) } else { list.first() };
-                if let Some(a) = target
+                let arg_text = |i: usize| list.get(i).map_or("", |a| text(*a, src));
+                let (code, target) = match f.as_str() {
+                    "exec" | "system" | "passthru" | "shell_exec" | "popen" | "proc_open" | "pcntl_exec" => ("command-injection", 0),
+                    // Une adresse web écrite en tête : c'est une requête vers un serveur (SSRF).
+                    "file_get_contents" | "fopen" | "file" | "readfile" if url_prefix(arg_text(0)) => ("ssrf", 0),
+                    "file_get_contents" | "readfile" | "fopen" | "unlink" | "file" | "file_put_contents" | "copy" | "rename" | "mkdir" | "rmdir" | "opendir" | "scandir" => ("path-injection", 0),
+                    "mysqli_query" => ("sql-injection", 1),
+                    "eval" | "assert" => ("code-injection", 0),
+                    "create_function" => ("code-injection", 1),
+                    // `['allowed_classes' => false]` : aucun objet ne peut en sortir.
+                    "unserialize" if !arg_text(1).to_ascii_lowercase().contains("allowed_classes") => ("object-injection", 0),
+                    "extract" => ("mass-assignment", 0),
+                    "curl_init" => ("ssrf", 0),
+                    "curl_setopt" if arg_text(1).eq_ignore_ascii_case("CURLOPT_URL") => ("ssrf", 2),
+                    // Redirection vers une adresse venue de la requête : seulement si elle suit
+                    // directement « Location: » (`/page?id=…` reste sur le site).
+                    "header" if redirect_target(arg_text(0)) => ("open-redirect", 0),
+                    "mail" => ("header-injection", 3),
+                    _ => continue,
+                };
+                if let Some(a) = list.get(target)
                     && let Some(s) = t.of(*a)
                 {
                     report(out, *a, code, s);
@@ -541,6 +571,36 @@ fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
             }
             _ => {}
         }
+    }
+}
+
+/// Le texte d'un argument commence par une adresse web écrite en clair (`'https://…' . $x`).
+fn url_prefix(arg: &str) -> bool {
+    let a = arg.trim_start_matches(['\'', '"']).to_ascii_lowercase();
+    a.starts_with("http://") || a.starts_with("https://") || a.starts_with("ftp://")
+}
+
+/// `header('Location: ' . $x)`, `header("Location: $x")` : la cible vient juste après.
+fn redirect_target(arg: &str) -> bool {
+    let a = arg.trim_start_matches(['\'', '"']).to_ascii_lowercase();
+    let Some(rest) = a.strip_prefix("location:").or_else(|| a.strip_prefix("refresh:")) else { return false };
+    let rest = rest.trim_start_matches(' ');
+    // Refresh : `0; url=…`.
+    let rest = rest.split_once("url=").map_or(rest, |(_, r)| r);
+    rest.starts_with(['\'', '"', '$', '{'])
+}
+
+/// Un appel de client HTTP sur un objet nommé comme tel (`$client`, `$http`, `$guzzle`) :
+/// l'indice de l'argument qui porte l'adresse.
+fn http_client_call(n: Node, src: &[u8]) -> Option<usize> {
+    let obj = n.child_by_field_name("object").map(|o| text(o, src).to_ascii_lowercase())?;
+    if !["client", "http", "guzzle", "curl"].iter().any(|w| obj.contains(w)) {
+        return None;
+    }
+    match n.child_by_field_name("name").map(|m| text(m, src).to_ascii_lowercase())?.as_str() {
+        "get" | "post" | "put" | "patch" | "delete" | "head" | "getasync" | "postasync" => Some(0),
+        "request" | "requestasync" => Some(1),
+        _ => None,
     }
 }
 
@@ -644,6 +704,50 @@ function inner() { echo $_GET['q']; }
             "path-injection:'/data/' . $f",
             "command-injection:'ls ' . $_GET['d']",
             "xss:$_GET['q']",
+        ]);
+    }
+
+    #[test]
+    fn request_data_reaching_other_sinks() {
+        let src = "<?php
+$o = unserialize($_COOKIE['cart']);
+$ok = unserialize(base64_decode($_POST['d']));
+$safe = json_decode($_POST['j'], true);
+$plain = unserialize($_POST['s'], ['allowed_classes' => false]);
+include $_GET['page'] . '.php';
+$p = $_GET['p'];
+if (in_array($p, ['a', 'b'], true)) { include \"pages/$p.php\"; }
+header('Location: ' . $_GET['next']);
+header('Location: /fiche.php?id=' . $_GET['id']);
+header(\"Location: {$_POST['url']}\");
+$u = $_GET['url'];
+$ch = curl_init($u);
+curl_setopt($ch, CURLOPT_URL, $_POST['target']);
+curl_setopt($ch, CURLOPT_POSTFIELDS, $_POST['body']);
+$html = file_get_contents('https://api.example.com/?q=' . $_GET['q']);
+$r = $client->get($_GET['feed']);
+$r = $http->request('GET', $_POST['endpoint']);
+$r = $repo->get($_GET['id']);
+mail('a@b.c', 'Sujet', 'Corps', 'From: ' . $_POST['email']);
+eval('return ' . $_GET['expr'] . ';');
+extract($_POST);
+extract($row);
+";
+        let r: Vec<String> = crate::phpcheck::tests::run(src).into_iter().filter(|(c, _)| ["object-injection", "file-inclusion", "open-redirect", "ssrf", "header-injection", "code-injection", "mass-assignment", "path-injection"].contains(c)).map(|(c, t)| format!("{c}:{t}")).collect();
+        assert_eq!(r, vec![
+            "object-injection:$_COOKIE['cart']",
+            "object-injection:base64_decode($_POST['d'])",
+            "file-inclusion:$_GET['page'] . '.php'",
+            "open-redirect:'Location: ' . $_GET['next']",
+            "open-redirect:\"Location: {$_POST['url']}\"",
+            "ssrf:$u",
+            "ssrf:$_POST['target']",
+            "ssrf:'https://api.example.com/?q=' . $_GET['q']",
+            "ssrf:$_GET['feed']",
+            "ssrf:$_POST['endpoint']",
+            "header-injection:'From: ' . $_POST['email']",
+            "code-injection:'return ' . $_GET['expr'] . ';'",
+            "mass-assignment:$_POST",
         ]);
     }
 

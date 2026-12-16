@@ -81,6 +81,7 @@ mod sqlcheck;
 mod sheet;
 mod phpmsg;
 mod jspolicy;
+mod jssec;
 mod pypolicy;
 mod inspect;
 mod runtime;
