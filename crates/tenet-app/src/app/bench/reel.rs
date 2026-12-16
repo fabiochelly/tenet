@@ -156,6 +156,21 @@ fn real_project(h: &mut Harness, root: &Path) {
         }
     }
 
+    // Ouvrir un projet : la liste des projets récents (TENET_BENCH_RECENT=dossier,dossier… :
+    // de vrais projets, lus seulement), deux fois (la seconde, leurs icônes sont connues).
+    if let Ok(v) = std::env::var("TENET_BENCH_RECENT") {
+        h.app.state.recent_projects = v.split(',').map(PathBuf::from).filter(|p| p.is_dir()).collect();
+    }
+    for k in 0..2 {
+        h.act(if k == 0 { "projets (premier)" } else { "projets" });
+        h.cmd(Cmd::OpenProject);
+        pump(h, Duration::from_millis(400));
+        h.text("e");
+        h.keys(Key::ArrowDown, Modifiers::NONE, 3);
+        h.key(Key::Escape, Modifiers::NONE);
+        h.settle(Duration::from_secs(3));
+    }
+
     h.act("fichiers récents");
     for _ in 0..4 {
         h.cmd(Cmd::RecentFiles);
