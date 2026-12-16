@@ -46,9 +46,11 @@ fn is_class_kind(k: &str) -> bool {
 }
 
 /// Les nœuds d'une portée (corps d'une fonction, ou le fichier hors fonctions et classes), dans
-/// l'ordre du texte. Les fonctions imbriquées n'y sont pas, sauf leur clause `use (…)`.
-fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
+/// l'ordre du texte. Les fonctions imbriquées n'y sont pas, sauf leur clause `use (…)`. À côté,
+/// la sorte de chaque nœud, lue dans le relevé.
+fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> (Vec<Node<'t>>, Vec<&'t str>) {
     let mut out = Vec::new();
+    let mut kinds = Vec::new();
     let end = flat.end(scope);
     let mut i = scope;
     while i < end {
@@ -57,16 +59,19 @@ fn scope_nodes<'t>(flat: &Flat<'t>, scope: usize) -> Vec<Node<'t>> {
             if k == "anonymous_function" {
                 for u in flat.children(i).filter(|&u| flat.kind_at(u) == "anonymous_function_use_clause") {
                     out.push(flat.node(u));
+                    kinds.push(flat.kind_at(u));
                     out.extend(flat.children(u).map(|k| flat.node(k)));
+                    kinds.extend(flat.children(u).map(|k| flat.kind_at(k)));
                 }
             }
             i = flat.end(i);
             continue;
         }
         out.push(n);
+        kinds.push(k);
         i += 1;
     }
-    out
+    (out, kinds)
 }
 
 /// Toutes les portées d'un fichier : le fichier lui-même, puis chaque fonction et méthode.
@@ -89,11 +94,11 @@ pub fn check(root: Node, src: &[u8], row_may_fail: bool, out: &mut Vec<Finding>)
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Finding>) {
     for scope in scopes(flat) {
-        let nodes = scope_nodes(flat, scope);
+        let (nodes, kinds) = scope_nodes(flat, scope);
         if row_may_fail {
-            db_row(&nodes, src, out);
+            db_row(flat, &nodes, &kinds, src, out);
         }
-        taint(&nodes, src, out);
+        taint(&nodes, &kinds, src, out);
     }
     flat.walk(0, |_, n, k| {
         match k {
@@ -142,8 +147,8 @@ fn first_arg<'t>(call: Node<'t>) -> Option<Node<'t>> {
 }
 
 /// La lecture est-elle sans danger sur false ? Sous `isset`, `empty`, à gauche de `??`, ou `@`.
-fn guarded_read(mut n: Node, src: &[u8]) -> bool {
-    while let Some(p) = n.parent() {
+fn guarded_read<'t>(flat: &Flat<'t>, mut n: Node<'t>, src: &[u8]) -> bool {
+    while let Some(p) = flat.parent(n) {
         match kind(p) {
             "function_call_expression" if field(p, "function").is_some_and(|f| matches!(text(f, src).to_ascii_lowercase().as_str(), "isset" | "empty")) => return true,
             "binary_expression" if field(p, "left").is_some_and(|l| l.id() == n.id()) && op(p, src) == "??" => return true,
@@ -163,9 +168,9 @@ fn op<'a>(n: Node, src: &'a [u8]) -> &'a str {
     }
 }
 
-fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
+fn db_row(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
     for (i, a) in nodes.iter().enumerate() {
-        if kind(a) != "assignment_expression" || a.parent().is_none_or(|p| kind(p) != "expression_statement") {
+        if kinds[i] != "assignment_expression" || flat.parent(a).is_none_or(|p| kind(p) != "expression_statement") {
             continue;
         }
         let (Some(left), Some(right)) = (field(a, "left"), field(a, "right")) else { continue };
@@ -179,9 +184,10 @@ fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
                 let name = text(arg, src);
                 nodes[..i]
                     .iter()
+                    .zip(&kinds[..i])
                     .rev()
-                    .find(|n| kind(n) == "assignment_expression" && field(n, "left").is_some_and(|l| text(l, src) == name))
-                    .and_then(|n| field(n, "right"))
+                    .find(|(n, k)| **k == "assignment_expression" && field(n, "left").is_some_and(|l| text(l, src) == name))
+                    .and_then(|(n, _)| field(n, "right"))
                     .map_or("", |r| text(r, src))
             } else {
                 text(arg, src)
@@ -191,13 +197,13 @@ fn db_row(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
             }
         }
         // La première mention de la variable après l'affectation.
-        let Some(next) = nodes[i + 1..].iter().find(|n| kind(n) == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
-        let Some(sub) = next.parent().filter(|p| kind(p) == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == next.id())) else { continue };
+        let Some((next, _)) = nodes[i + 1..].iter().zip(&kinds[i + 1..]).find(|(n, k)| **k == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
+        let Some(sub) = flat.parent(next).filter(|p| kind(p) == "subscript_expression" && p.named_child(0).is_some_and(|o| o.id() == next.id())) else { continue };
         // Une écriture ($row['x'] = …) n'est pas une lecture.
-        if sub.parent().is_some_and(|p| matches!(kind(p), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(p, "left").is_some_and(|l| l.id() == sub.id())) {
+        if flat.parent(sub).is_some_and(|p| matches!(kind(p), "assignment_expression" | "augmented_assignment_expression" | "reference_assignment_expression") && field(p, "left").is_some_and(|l| l.id() == sub.id())) {
             continue;
         }
-        if guarded_read(sub, src) {
+        if guarded_read(flat, sub, src) {
             continue;
         }
         out.push(Finding { range: sub.byte_range(), level: Level::Warning, code: "unchecked-db-row", args: vec![var.to_string(), text(sub, src).to_string()], notes: vec![Note::here(a.byte_range(), "assigned", var)] });
@@ -477,10 +483,10 @@ fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
     }
 }
 
-fn taint(nodes: &[Node], src: &[u8], out: &mut Vec<Finding>) {
+fn taint(nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
     let mut t = Taint { src, vars: HashMap::new() };
     // Rien à suivre dans une portée qui ne lit pas la requête.
-    if !nodes.iter().any(|n| kind(n) == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
+    if !nodes.iter().zip(kinds).any(|(n, k)| *k == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
         return;
     }
     let mut reported: HashSet<usize> = HashSet::new();

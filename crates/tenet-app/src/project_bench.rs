@@ -396,6 +396,17 @@ fn analysis_bench() {
             std::hint::black_box(beliefs::facts(tree.root_node(), text.as_bytes()));
         }
     }));
+    // Les autres passes PHP de l'index, faites avec `beliefs::facts` sur chaque fichier.
+    report("phpcheck::declarations (un fil)", measure(rounds, &instr, &mut || {
+        for (_, text, tree) in &trees {
+            std::hint::black_box(phpcheck::declarations(tree.root_node(), text.as_bytes()));
+        }
+    }));
+    report("phptypes::extract (un fil)", measure(rounds, &instr, &mut || {
+        for (_, text, tree) in &trees {
+            std::hint::black_box(tenet_core::phptypes::extract(tree.root_node(), text.as_bytes()));
+        }
+    }));
     let index = Arc::new(index);
     crate::inspect::with_view(&index, |look| {
         let each = |f: &dyn Fn(tree_sitter::Node, &[u8], &mut Vec<phpcheck::Finding>)| {

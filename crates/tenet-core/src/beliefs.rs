@@ -205,11 +205,11 @@ fn is_function_kind(k: &str) -> bool {
 }
 
 /// Les nœuds de la fonction `f` (rang dans le relevé) dans l'ordre du texte, sans entrer dans
-/// les fonctions et classes imbriquées.
-fn body_nodes<'t>(flat: &Flat<'t>, f: usize) -> Vec<Node<'t>> {
-    let Some(body) = flat.node(f).child_by_field_name("body") else { return Vec::new() };
-    let Some(b) = flat.children(f).find(|&k| flat.node(k).id() == body.id()) else { return Vec::new() };
-    flat.preorder(b, |k| is_function_kind(k) || matches!(k, "class_declaration" | "anonymous_class")).map(|(_, n)| n).collect()
+/// les fonctions et classes imbriquées ; à côté, la sorte de chacun, lue dans le relevé.
+fn body_nodes<'t>(flat: &Flat<'t>, f: usize) -> (Vec<Node<'t>>, Vec<&'t str>) {
+    let Some(body) = field(flat.node(f), "body") else { return Default::default() };
+    let Some(b) = flat.children(f).find(|&k| flat.node(k).id() == body.id()) else { return Default::default() };
+    flat.preorder(b, |k| is_function_kind(k) || matches!(k, "class_declaration" | "anonymous_class")).map(|(i, n)| (n, flat.kind_at(i))).unzip()
 }
 
 /// La classe qui contient ce nœud (ancêtres lus dans le relevé : `Node::parent` redescend
@@ -256,7 +256,11 @@ fn callee(flat: &Flat, n: Node, src: &[u8]) -> Option<String> {
 }
 
 fn is_call(n: Node) -> bool {
-    matches!(kind(n), "function_call_expression" | "scoped_call_expression" | "member_call_expression" | "nullsafe_member_call_expression")
+    is_call_kind(kind(n))
+}
+
+fn is_call_kind(k: &str) -> bool {
+    matches!(k, "function_call_expression" | "scoped_call_expression" | "member_call_expression" | "nullsafe_member_call_expression")
 }
 
 /// Le nom seul d'un appel (sans receveur), en minuscules.
@@ -359,10 +363,10 @@ fn learned_callee(flat: &Flat, n: Node, src: &[u8]) -> Option<String> {
     (k.contains(':') || k.contains('>') || !crate::phpcheck::is_native_function(&k)).then_some(k)
 }
 
-fn returns(flat: &Flat, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
+fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Obs>) {
     for (i, a) in nodes.iter().enumerate() {
         // Lecture directe du résultat : `f()['a']`, `f()->m()`.
-        if is_call(*a) {
+        if is_call_kind(kinds[i]) {
             if let Some(k) = learned_callee(flat, *a, src)
                 && let Some((d, safe)) = deref(flat, *a, src)
             {
@@ -370,7 +374,7 @@ fn returns(flat: &Flat, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
             }
             continue;
         }
-        if kind(a) != "assignment_expression" {
+        if kinds[i] != "assignment_expression" {
             continue;
         }
         let (Some(left), Some(right)) = (field(a, "left"), field(a, "right")) else { continue };
@@ -386,7 +390,7 @@ fn returns(flat: &Flat, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
             continue;
         }
         let var = text(left, src);
-        let Some(next) = nodes[i + 1..].iter().find(|n| kind(n) == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
+        let Some((next, _)) = nodes[i + 1..].iter().zip(&kinds[i + 1..]).find(|(n, k)| **k == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
         // Réaffectée avant toute lecture : rien à dire.
         if flat.parent(next).is_some_and(|p| kind(p) == "assignment_expression" && field(p, "left").is_some_and(|l| l.id() == next.id())) {
             continue;
@@ -434,9 +438,9 @@ fn closers(name: &str) -> Option<Vec<String>> {
     None
 }
 
-fn pairs(flat: &Flat, f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) {
+fn pairs(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Obs>) {
     let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
-    let names: Vec<(Node, String)> = nodes.iter().filter(|n| is_call(**n)).filter_map(|n| Some((*n, callee(flat, *n, src).or_else(|| call_name(*n, src))?))).collect();
+    let names: Vec<(Node, String)> = nodes.iter().zip(kinds).filter(|(_, k)| is_call_kind(k)).filter_map(|(n, _)| Some((*n, callee(flat, *n, src).or_else(|| call_name(*n, src))?))).collect();
     let mut seen = HashSet::new();
     for (n, name) in &names {
         let Some(ends) = closers(name) else { continue };
@@ -535,13 +539,13 @@ fn sql_values<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
 /// (`preg_match('/^\d+$/', $ids)`, `csrf::verify("x::$field", …)`, `is_valid_date($d)`) ou à un
 /// appel seul qui arrête la requête s'il échoue (`csrf::check($args, "…$field")`), ou clé d'une
 /// liste blanche (`$this->fields[$field]`).
-fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], src: &[u8]) -> bool {
+fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], kinds: &[&str], src: &[u8]) -> bool {
     // `$args[k]` (dans une chaîne) et `$args['k']` sont la même valeur, et une variable qui en a
     // reçu la copie (`$k = $args['k']`) aussi.
     let norm = |t: &str| t.chars().filter(|c| !matches!(c, '\'' | '"' | '{' | '}' | ' ')).collect::<String>();
     let target = norm(name);
     let mut names = vec![target.clone()];
-    for a in nodes.iter().filter(|a| a.end_byte() <= before && kind(a) == "assignment_expression") {
+    for (a, _) in nodes.iter().zip(kinds).filter(|(a, k)| a.end_byte() <= before && **k == "assignment_expression") {
         if let (Some(l), Some(r)) = (field(a, "left"), field(a, "right"))
             && kind(l) == "variable_name"
             && norm(text(r, src)) == target
@@ -549,7 +553,7 @@ fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], src: &[u8])
             names.push(text(l, src).to_string());
         }
     }
-    nodes.iter().filter(|m| m.end_byte() <= before && matches!(kind(m), "variable_name" | "subscript_expression") && names.contains(&norm(text(**m, src)))).any(|m| {
+    nodes.iter().zip(kinds).filter(|(m, k)| m.end_byte() <= before && matches!(**k, "variable_name" | "subscript_expression") && names.contains(&norm(text(**m, src)))).any(|(m, _)| {
         if flat.parent(m).is_some_and(|p| kind(p) == "subscript_expression" && p.named_child(1).is_some_and(|i| i.id() == m.id())) {
             return true;
         }
@@ -571,9 +575,9 @@ fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], src: &[u8])
     })
 }
 
-fn sql(flat: &Flat, nodes: &[Node], src: &[u8], params: &[String], out: &mut Vec<Obs>) {
-    for n in nodes {
-        if !matches!(kind(n), "encapsed_string" | "binary_expression") {
+fn sql(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], params: &[String], out: &mut Vec<Obs>) {
+    for (n, k) in nodes.iter().zip(kinds) {
+        if !matches!(*k, "encapsed_string" | "binary_expression") {
             continue;
         }
         // Le texte entier seulement (pas chaque morceau d'une concaténation).
@@ -592,14 +596,14 @@ fn sql(flat: &Flat, nodes: &[Node], src: &[u8], params: &[String], out: &mut Vec
             // Une variable : sa dernière affectation dans la fonction, avant le SQL.
             let resolved = if kind(v) == "variable_name" {
                 let name = text(v, src);
-                nodes.iter().rev().filter(|a| a.end_byte() <= n.start_byte() && kind(a) == "assignment_expression").find(|a| field(a, "left").is_some_and(|l| text(l, src) == name)).and_then(|a| field(a, "right"))
+                nodes.iter().zip(kinds).rev().filter(|(a, k)| a.end_byte() <= n.start_byte() && **k == "assignment_expression").find(|(a, _)| field(a, "left").is_some_and(|l| text(l, src) == name)).and_then(|(a, _)| field(a, "right"))
             } else {
                 None
             };
             let target = resolved.unwrap_or(v);
             if let Some(sg) = request_data(target, src, params) {
                 // Une fois par valeur et par requête ; une valeur vérifiée avant n'est pas brute.
-                if !seen.insert(text(v, src)) || validated(flat, text(v, src), n.start_byte(), nodes, src) || (target.id() != v.id() && validated(flat, text(target, src), n.start_byte(), nodes, src)) {
+                if !seen.insert(text(v, src)) || validated(flat, text(v, src), n.start_byte(), nodes, kinds, src) || (target.id() != v.id() && validated(flat, text(target, src), n.start_byte(), nodes, kinds, src)) {
                     continue;
                 }
                 out.push(Obs::Sql { escaped: false, superglobal: sg, at: v.byte_range(), what: text(v, src).to_string() });
@@ -686,21 +690,21 @@ fn in_condition<'t>(flat: &Flat<'t>, mut n: Node<'t>, src: &[u8]) -> bool {
 /// Un point d'entrée qui fait quelque chose : du SQL, ou un appel qui écrit, efface, exporte…
 /// Ceux qui ne font que rendre des constantes (listes, textes d'aide) n'ont pas besoin de
 /// contrôle, même dans une classe qui contrôle tout.
-fn sensitive(nodes: &[Node], src: &[u8]) -> bool {
+fn sensitive(nodes: &[Node], kinds: &[&str], src: &[u8]) -> bool {
     const VERBS: [&str; 14] = ["save", "delete", "update", "insert", "remove", "write", "drop", "exec", "toggle", "enable", "disable", "export", "import", "unlink"];
-    nodes.iter().any(|n| match kind(n) {
+    nodes.iter().zip(kinds).any(|(n, k)| match *k {
         "string" | "encapsed_string" => looks_sql(text(*n, src).trim_start_matches(['"', '\''])),
-        _ if is_call(*n) => call_name(*n, src).is_some_and(|c| VERBS.iter().any(|v| c.contains(v))),
+        _ if is_call_kind(k) => call_name(*n, src).is_some_and(|c| VERBS.iter().any(|v| c.contains(v))),
         _ => false,
     })
 }
 
-fn entry(flat: &Flat, f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -> Vec<String> {
+fn entry(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Obs>) -> Vec<String> {
     // Un contrôle : un appel au nom de contrôle (`authorized()`, `have_rights()`, `csrf::verify()`,
     // `hash_equals()`), la session, ou une condition sur un jeton (`$token`, `$signature`).
-    let direct = nodes.iter().any(|n| {
-        (is_call(*n) && call_name(*n, src).is_some_and(|c| guard_name(&c)))
-            || (kind(n) == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(flat, *n, src))))
+    let direct = nodes.iter().zip(kinds).any(|(n, k)| {
+        (is_call_kind(k) && call_name(*n, src).is_some_and(|c| guard_name(&c)))
+            || (*k == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(flat, *n, src))))
     });
     let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
     if direct && !own.is_empty() {
@@ -738,7 +742,9 @@ fn entry(flat: &Flat, f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -
     }
     let calls: Vec<String> = nodes
         .iter()
-        .filter(|n| matches!(kind(n), "member_call_expression" | "scoped_call_expression"))
+        .zip(kinds)
+        .filter(|(_, k)| matches!(**k, "member_call_expression" | "scoped_call_expression"))
+        .map(|(n, _)| n)
         .filter(|n| {
             let recv = field(n, "object").or_else(|| field(n, "scope")).map(|r| text(r, src).to_lowercase()).unwrap_or_default();
             matches!(recv.as_str(), "$this" | "self" | "static" | "parent")
@@ -747,7 +753,7 @@ fn entry(flat: &Flat, f: Node, nodes: &[Node], src: &[u8], out: &mut Vec<Obs>) -
         .collect();
     let class = class_of(flat, f, src).unwrap_or_default();
     let at = field(f, "name").map_or(f.byte_range(), |n| n.byte_range());
-    let sensitive = sensitive(nodes, src);
+    let sensitive = sensitive(nodes, kinds, src);
     out.push(Obs::Entry { class, attr: attr.clone(), method: own, guarded: direct, calls, at, sensitive });
     params
 }
@@ -757,11 +763,11 @@ fn observe(flat: &Flat, src: &[u8]) -> Vec<Obs> {
     let mut out = Vec::new();
     flat.walk(0, |i, n, k| {
         if matches!(k, "function_definition" | "method_declaration") {
-            let nodes = body_nodes(flat, i);
-            let params = entry(flat, n, &nodes, src, &mut out);
-            returns(flat, &nodes, src, &mut out);
-            pairs(flat, n, &nodes, src, &mut out);
-            sql(flat, &nodes, src, &params, &mut out);
+            let (nodes, kinds) = body_nodes(flat, i);
+            let params = entry(flat, n, &nodes, &kinds, src, &mut out);
+            returns(flat, &nodes, &kinds, src, &mut out);
+            pairs(flat, n, &nodes, &kinds, src, &mut out);
+            sql(flat, &nodes, &kinds, src, &params, &mut out);
         }
         true
     });
