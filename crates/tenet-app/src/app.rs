@@ -792,7 +792,7 @@ struct AreaOut {
 }
 
 /// Une ligne de sélecteur.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PickRow {
     /// Une image (icône de projet) à la place de l'icône.
     image: Option<PathBuf>,
@@ -884,11 +884,13 @@ enum Overlay {
         query: String,
         selected: usize,
     },
-    /// Ctrl-N : symboles du projet.
+    /// Ctrl-N : symboles du projet. `cache` : la requête classée, les 200 meilleurs (rangs dans
+    /// `ProjectIndex::symbols`), tous ceux qui y répondent (avant les dossiers exclus) et la
+    /// version de l'index (son adresse) dont ces rangs viennent.
     Symbols {
         query: String,
         selected: usize,
-        cache: (String, Vec<usize>),
+        cache: (String, Vec<usize>, Vec<u32>, usize),
     },
     /// Ctrl-G : méthodes et fonctions du fichier.
     Members {
@@ -3694,7 +3696,7 @@ impl App {
             Cmd::CompareFolders => self.compare_folders(ctx, None),
             Cmd::GotoSymbol => {
                 let query = self.selection_text().unwrap_or_default();
-                self.overlay = Overlay::Symbols { query, selected: 0, cache: (String::from("\u{1}"), Vec::new()) };
+                self.overlay = Overlay::Symbols { query, selected: 0, cache: (String::from("\u{1}"), Vec::new(), Vec::new(), 0) };
             }
             Cmd::GotoMember => {
                 if let Some(t) = self.editor() {
@@ -9142,6 +9144,13 @@ impl App {
     /// comme un menu.
     #[allow(clippy::too_many_arguments)]
     fn picker_at(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, rows: &[PickRow], selected: &mut usize, footer: &str, width: f32, anchor: Option<egui::Pos2>, browse: Option<&str>) -> Option<(usize, bool)> {
+        Self::picker_lazy(ctx, title, hint, query, rows.len(), &|i| rows[i].clone(), selected, footer, width, anchor, browse)
+    }
+
+    /// [`Self::picker_at`] sur `n` lignes faites à la demande par `make_row` : seules les lignes
+    /// visibles (13) le sont, à chaque image, au lieu de toutes celles de la liste.
+    #[allow(clippy::too_many_arguments)]
+    fn picker_lazy(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, n: usize, make_row: &dyn Fn(usize) -> PickRow, selected: &mut usize, footer: &str, width: f32, anchor: Option<egui::Pos2>, browse: Option<&str>) -> Option<(usize, bool)> {
         const ROW: f32 = 34.0;
         const SHOWN: usize = 13;
         let (up, down, enter, shift_enter, pgup, pgdn) = ctx.input_mut(|i| {
@@ -9154,7 +9163,6 @@ impl App {
                 i.consume_key(Modifiers::NONE, Key::PageDown),
             )
         });
-        let n = rows.len();
         if n > 0 {
             if down {
                 *selected = (*selected + 1).min(n - 1);
@@ -9260,7 +9268,7 @@ impl App {
                     let w = width - 12.0;
                     ui.set_width(w);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    if rows.is_empty() {
+                    if n == 0 {
                         let (r, _) = ui.allocate_exact_size(vec2(w, 70.0), Sense::hover());
                         let msg = if query.trim().is_empty() { t("Rien à afficher").to_string() } else { tr!("Rien ne correspond à « {} »", query.trim()) };
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::FAINT);
@@ -9268,7 +9276,8 @@ impl App {
                     }
                     let q = query.trim().to_string();
                     let offset = selected.saturating_sub(SHOWN - 1);
-                    for (i, row) in rows.iter().enumerate().skip(offset).take(SHOWN) {
+                    for i in offset..(offset + SHOWN).min(n) {
+                        let row = &make_row(i);
                         let (r, resp) = ui.allocate_exact_size(vec2(w, ROW), Sense::click());
                         let sel = i == *selected;
                         let h = widgets::ease(ctx, resp.id, resp.hovered() && !sel);
@@ -9447,9 +9456,16 @@ impl App {
                         let from = if cache.0 == *query { cache.1.min(s.items.len()) } else { 0 };
                         let to = (from + PER_FRAME).min(s.items.len());
                         let mut scored: Vec<(i64, String)> = if from == 0 { Vec::new() } else { std::mem::take(&mut cache.2) };
-                        let mut fresh: Vec<(i64, &String)> = s.items[from..to].iter().filter_map(|p| search::fuzzy_score(p, query).map(|sc| (sc, p))).collect();
-                        fresh.sort_by(|a, b| b.0.cmp(&a.0));
-                        scored.extend(fresh.into_iter().take(200).map(|(sc, p)| (sc, p.clone())));
+                        // Les 200 meilleurs nouveaux seulement sont triés (score décroissant, puis
+                        // ordre d'arrivée : celui du tri stable de tous).
+                        let mut fresh: Vec<(i64, usize)> = s.items[from..to].iter().enumerate().filter_map(|(k, p)| search::fuzzy_score(p, query).map(|sc| (sc, k))).collect();
+                        let order = |a: &(i64, usize), b: &(i64, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+                        if fresh.len() > 200 {
+                            fresh.select_nth_unstable_by(199, order);
+                            fresh.truncate(200);
+                        }
+                        fresh.sort_unstable_by(order);
+                        scored.extend(fresh.into_iter().map(|(sc, k)| (sc, s.items[from + k].clone())));
                         scored.sort_by(|a, b| b.0.cmp(&a.0));
                         scored.truncate(200);
                         *cache = (query.clone(), to, scored);
@@ -9459,26 +9475,26 @@ impl App {
                     }
                     (s.items.len(), s.done, s.error.clone())
                 };
-                let rows: Vec<PickRow> = cache
-                    .2
-                    .iter()
-                    .map(|(_, p)| {
-                        let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
-                        let abs = root.join(p);
-                        let icon = icons::file_icon(name);
-                        PickRow {
-                            main: name.to_string(),
-                            detail: dir.to_string(),
-                            icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })),
-                            main_color: self.git_marks.1.get(&abs).copied(),
-                            file_meta: crate::filemeta::meta(&abs).map(|(size, at)| (crate::filemeta::size(size), crate::filemeta::date(at))),
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
+                // Seules les lignes visibles sont faites (13 sur 200), avec leur taille et leur
+                // date : pas les 200 à chaque image.
+                let git_marks = &self.git_marks.1;
+                let row = |k: usize| {
+                    let p = &cache.2[k].1;
+                    let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
+                    let abs = root.join(p);
+                    let icon = icons::file_icon(name);
+                    PickRow {
+                        main: name.to_string(),
+                        detail: dir.to_string(),
+                        icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })),
+                        main_color: git_marks.get(&abs).copied(),
+                        file_meta: crate::filemeta::meta(&abs).map(|(size, at)| (crate::filemeta::size(size), crate::filemeta::date(at))),
+                        ..Default::default()
+                    }
+                };
                 let footer = err.unwrap_or(if done { format!("{total} fichiers") } else { format!("{total} fichiers…") });
                 let title = if *compare { t("Comparer le fichier actif avec…") } else { "" };
-                if let Some((i, _)) = Self::picker(ctx, title, t("Fichier…"), query, &rows, selected, &footer, 760.0) {
+                if let Some((i, _)) = Self::picker_lazy(ctx, title, t("Fichier…"), query, cache.2.len(), &row, selected, &footer, 760.0, None, None) {
                     let p = root.join(&cache.2[i].1);
                     action = Some(if *compare { Action::CompareWith(p) } else { Action::Open(p, None, None) });
                 }
@@ -9992,57 +10008,66 @@ impl App {
                     Self::picker(ctx, t("Symboles du projet"), t("Indexation en cours…"), query, &[], selected, "", 760.0);
                     return;
                 };
-                if cache.0 != *query {
+                let version = Arc::as_ptr(&index) as usize;
+                if cache.0 != *query || cache.3 != version {
                     let started = crate::prof::enabled().then(Instant::now);
                     let q = query.trim().to_string();
                     let recent_rel: Vec<&Path> = recent_files.iter().take(20).filter_map(|p| p.strip_prefix(&root).ok()).collect();
-                    let mut scored: Vec<(i64, usize)> = if q.is_empty() {
-                        Vec::new()
-                    } else {
+                    // Une requête qui prolonge la précédente (une lettre de plus) ne retient que
+                    // des symboles qui répondaient déjà à celle-ci : seuls ceux-là sont renotés.
+                    // (ASCII seulement : la mise en minuscules d'autres alphabets dépend du
+                    // contexte, et une lettre de plus pourrait changer celle des précédentes.)
+                    let prev = cache.0.trim();
+                    let narrower = cache.3 == version && !prev.is_empty() && q.starts_with(prev) && q.is_ascii() && prev.is_ascii();
+                    let candidates: Box<dyn Iterator<Item = usize>> = if narrower { Box::new(std::mem::take(&mut cache.2).into_iter().map(|i| i as usize)) } else { Box::new(0..index.symbols.len()) };
+                    let mut matches: Vec<u32> = Vec::new();
+                    let mut scored: Vec<(i64, usize)> = Vec::new();
+                    if !q.is_empty() {
                         // Le score d'abord : il écarte presque tous les symboles avant les
                         // comparaisons de chemins (dossiers exclus, fichiers récents).
-                        index
-                            .symbols
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, s)| {
-                                let sc = search::symbol_score(&s.name, &q)?;
-                                if excluded_rel.iter().any(|d| s.path.starts_with(d)) {
-                                    return None;
-                                }
-                                // Les fichiers ouverts récemment d'abord, à pertinence voisine.
-                                let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
-                                Some((sc + recent, i))
-                            })
-                            .collect()
-                    };
-                    scored.sort_by(|a, b| b.0.cmp(&a.0));
-                    *cache = (query.clone(), scored.into_iter().take(200).map(|(_, i)| i).collect());
+                        for i in candidates {
+                            let s = &index.symbols[i];
+                            let Some(sc) = search::symbol_score(&s.name, &q) else { continue };
+                            matches.push(i as u32);
+                            if excluded_rel.iter().any(|d| s.path.starts_with(d)) {
+                                continue;
+                            }
+                            // Les fichiers ouverts récemment d'abord, à pertinence voisine.
+                            let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
+                            scored.push((sc + recent, i));
+                        }
+                    }
+                    // Les 200 meilleurs seulement sont triés : score décroissant, puis rang dans
+                    // l'index (l'ordre du tri stable de toute la liste).
+                    let order = |a: &(i64, usize), b: &(i64, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+                    if scored.len() > 200 {
+                        scored.select_nth_unstable_by(199, order);
+                        scored.truncate(200);
+                    }
+                    scored.sort_unstable_by(order);
+                    *cache = (query.clone(), scored.into_iter().map(|(_, i)| i).collect(), matches, version);
                     if let Some(t) = started {
                         crate::prof::log(&format!("Ctrl-N « {q} » : {} symboles, {:.2} ms", index.symbols.len(), t.elapsed().as_secs_f64() * 1000.0));
                     }
                 }
-                let rows: Vec<PickRow> = cache
-                    .1
-                    .iter()
-                    .map(|&i| {
-                        let s = &index.symbols[i];
-                        let main = match &s.container {
-                            Some(c) => format!("{c}::{}", s.name),
-                            None => s.name.clone(),
-                        };
-                        PickRow {
-                            main,
-                            detail: format!("{}:{}", s.path.display(), s.line + 1),
-                            icon: Some((symbol_icon(s.kind), Color32::WHITE)),
-                            right: String::new(),
-                            indent: 0,
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
+                // Seules les lignes visibles sont faites (13 sur 200), à chaque image.
+                let row = |k: usize| {
+                    let s = &index.symbols[cache.1[k]];
+                    let main = match &s.container {
+                        Some(c) => format!("{c}::{}", s.name),
+                        None => s.name.clone(),
+                    };
+                    PickRow {
+                        main,
+                        detail: format!("{}:{}", s.path.display(), s.line + 1),
+                        icon: Some((symbol_icon(s.kind), Color32::WHITE)),
+                        right: String::new(),
+                        indent: 0,
+                        ..Default::default()
+                    }
+                };
                 let footer = tr!("{} symboles dans {} fichiers", index.symbols.len(), index.files.len());
-                if let Some((i, _)) = Self::picker(ctx, t("Symboles du projet"), t("Classe, méthode, fonction, constante…"), query, &rows, selected, &footer, 820.0) {
+                if let Some((i, _)) = Self::picker_lazy(ctx, t("Symboles du projet"), t("Classe, méthode, fonction, constante…"), query, cache.1.len(), &row, selected, &footer, 820.0, None, None) {
                     let s = &index.symbols[cache.1[i]];
                     action = Some(Action::Open(root.join(&s.path), Some(s.line), Some(s.name.clone())));
                 }

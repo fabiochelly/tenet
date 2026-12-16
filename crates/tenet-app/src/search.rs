@@ -609,6 +609,16 @@ fn word_starts(name: &[char]) -> Vec<bool> {
 /// `gen_phpcache` ou `getPhpCache`) ? Chaque lettre continue le mot en cours ou commence un
 /// mot suivant ; la première est un début de mot.
 pub fn camel_match(name: &str, query: &str) -> bool {
+    // Le cas courant (ASCII) sans allocation : appelé pour chaque symbole du projet qui contient
+    // les lettres tapées sans commencer par elles, à chaque touche (Ctrl-N).
+    if name.is_ascii() && query.len() <= 64 && query.is_ascii() {
+        return camel_match_ascii(name.as_bytes(), query.as_bytes());
+    }
+    camel_match_chars(name, query)
+}
+
+/// [`camel_match`] sur des caractères quelconques.
+fn camel_match_chars(name: &str, query: &str) -> bool {
     let n: Vec<char> = name.chars().collect();
     let q: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
     if q.is_empty() {
@@ -632,6 +642,42 @@ pub fn camel_match(name: &str, query: &str) -> bool {
         (i..low.len()).filter(|&k| starts[k] && low[k] == q[j]).any(|k| go(low, starts, q, k + 1, j + 1, depth + 1))
     }
     go(&low, &starts, &q, 0, 0, 0)
+}
+
+/// [`camel_match`] sur de l'ASCII : mêmes débuts de mots, même parcours, sur les octets.
+fn camel_match_ascii(name: &[u8], query: &[u8]) -> bool {
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    for &b in query.iter().filter(|&&b| !(b as char).is_whitespace()) {
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    let q = &buf[..len];
+    if q.is_empty() {
+        return true;
+    }
+    // Début de mot : comme `word_starts`, les classes de caractères d'ASCII étant les mêmes.
+    let start = |i: usize| {
+        let c = name[i];
+        i == 0 || {
+            let p = name[i - 1];
+            (c.is_ascii_alphanumeric() && !p.is_ascii_alphanumeric()) || (c.is_ascii_uppercase() && p.is_ascii_lowercase()) || (c.is_ascii_alphabetic() && p.is_ascii_digit())
+        }
+    };
+    fn go(name: &[u8], start: &dyn Fn(usize) -> bool, q: &[u8], i: usize, j: usize, depth: u32) -> bool {
+        if j == q.len() {
+            return true;
+        }
+        if depth > 400 {
+            return false;
+        }
+        let low = |k: usize| name[k].to_ascii_lowercase();
+        if i > 0 && i < name.len() && !start(i) && low(i) == q[j] && go(name, start, q, i + 1, j + 1, depth + 1) {
+            return true;
+        }
+        (i..name.len()).filter(|&k| start(k) && low(k) == q[j]).any(|k| go(name, start, q, k + 1, j + 1, depth + 1))
+    }
+    go(name, &start, q, 0, 0, 0)
 }
 
 /// Rang d'un symbole pour « Aller au symbole » : nom exact, préfixe, débuts de mots
@@ -760,6 +806,34 @@ mod tests {
             for b in names {
                 assert_eq!(path_order(Path::new(a), Path::new(b)), Path::new(a).cmp(Path::new(b)), "{a} / {b}");
             }
+        }
+    }
+
+    /// La version ASCII sans allocation répond comme celle sur les caractères.
+    #[test]
+    fn camel_match_ascii_same_as_chars() {
+        let names = ["getPhpCache", "gen_phpcache", "ProjectIndex", "display_list", "HTTPServer2Go", "a1b2C3", "x", "", "__init__", "load-clients.php", "AbcABCabc", "$var_name9z"];
+        let queries = ["gpc", "GPC", "g p c", "genPh", "pi", "pj", "hs", "httpsg", "2g", "b2", "c3", "abc", "aa", "", " ", "ini", "lc", "lcp", "\x0bv", "vn9z", "zz"];
+        for n in names {
+            for q in queries {
+                assert_eq!(camel_match(n, q), camel_match_chars(n, q), "{n} / {q}");
+            }
+        }
+        let mut seed = 11u64;
+        let alphabet = b"aAbB_1-$ xX";
+        for _ in 0..20_000 {
+            let mut word = |max: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let len = (seed >> 40) as usize % max;
+                (0..len)
+                    .map(|k| {
+                        let r = seed.rotate_left(k as u32 * 5);
+                        alphabet[(r >> 59) as usize % alphabet.len()] as char
+                    })
+                    .collect::<String>()
+            };
+            let (n, q) = (word(12), word(5));
+            assert_eq!(camel_match(&n, &q), camel_match_chars(&n, &q), "{n:?} / {q:?}");
         }
     }
 
