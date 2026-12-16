@@ -2004,7 +2004,9 @@ impl App {
                 self.closed.push(p.clone());
             }
         }
-        self.remove_tab(index);
+        // Libéré sur un autre fil : un gros document (arbre syntaxique, historique, caches de
+        // l'affichage) coûtait jusqu'à 65 ms à l'image du Ctrl-W.
+        drop_later(self.remove_tab(index));
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -2135,7 +2137,7 @@ impl App {
         let mut i = 0;
         while i < self.tabs.len() {
             if matches!(&self.tabs[i], Tab::Editor(e) if e.doc.path.as_deref().is_some_and(gone)) {
-                self.remove_tab(i);
+                drop_later(self.remove_tab(i));
                 if self.active > i || self.active >= self.tabs.len() {
                     self.active = self.active.saturating_sub(1);
                 }
@@ -6111,7 +6113,7 @@ impl App {
                         && let Tab::Editor(e) = &self.tabs[i]
                         && !e.doc.is_dirty()
                     {
-                        self.remove_tab(i);
+                        drop_later(self.remove_tab(i));
                         if self.active >= self.tabs.len() {
                             self.active = self.tabs.len().saturating_sub(1);
                         }
@@ -11054,13 +11056,14 @@ impl eframe::App for App {
                 .show(ui, |ui| self.tree_ui(&ctx, ui));
             self.tree_width = r.response.rect.width();
         }
+        crate::prof::mark(&mut prof, "explorateur");
         // Éditeurs côte à côte : chaque groupe a sa barre (voir split_ui).
         if self.split.is_none() {
             Panel::top("tabs").frame(Frame::new().fill(theme::FIELD)).exact_size(40.0).show_separator_line(false).show(ui, |ui| self.tabs_ui(&ctx, ui));
         }
         self.split_sync(&ctx);
 
-        crate::prof::mark(&mut prof, "explorateur+onglets");
+        crate::prof::mark(&mut prof, "onglets");
         self.track_locations();
         if self.session_check.elapsed() > Duration::from_secs(15) {
             self.session_check = Instant::now();
@@ -11234,7 +11237,7 @@ impl eframe::App for App {
                         let rel = path.strip_prefix(&top).unwrap_or(&path).to_path_buf();
                         self.start_git(crate::git::mark_resolved(&ctx, &top, rel));
                         let i = self.active;
-                        self.remove_tab(i);
+                        drop_later(self.remove_tab(i));
                         self.active = i.min(self.tabs.len().saturating_sub(1));
                     }
                     Err(e) => self.message = Some((tr!("Échec de l'écriture de {} : {}", path.display(), e), true)),
@@ -12287,6 +12290,17 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
 }
 
 /// L'icône d'un onglet (barre et menu des onglets).
+/// Libère un onglet fermé sur un fil à part : la dernière référence à un gros document (arbre
+/// syntaxique, historique, caches de l'affichage) ne coûte rien au fil de l'interface. Les
+/// éditeurs seulement : les autres onglets sont petits, ou libèrent déjà leurs données en fond
+/// (tableaux).
+fn drop_later(tab: Tab) {
+    match tab {
+        Tab::Editor(e) => crate::sheet::app::drop_later(e),
+        other => drop(other),
+    }
+}
+
 fn tab_icon(tab: &Tab, title: &str) -> Icon {
     match tab {
         Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(title),

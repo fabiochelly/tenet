@@ -247,7 +247,10 @@ impl App {
     }
 
     pub(super) fn clear_tabs(&mut self) {
-        self.tabs.clear();
+        // Changement de projet : les documents sont libérés sur un autre fil.
+        for tab in std::mem::take(&mut self.tabs) {
+            super::drop_later(tab);
+        }
         self.split = None;
     }
 
