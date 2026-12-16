@@ -291,6 +291,10 @@ pub fn oxlint_config(root: &Path) -> Option<PathBuf> {
     let globals: serde_json::Map<String, serde_json::Value> = project_globals(root).into_iter().map(|g| (g, "writable".into())).collect();
     let mut rules = serde_json::Map::new();
     rules.insert("no-undef".into(), "warn".into());
+    // Failles : `setTimeout('code')`, `new Function(…)`, liens `javascript:` (`eval` est déjà
+    // dans « correctness »).
+    rules.insert("no-implied-eval".into(), "warn".into());
+    rules.insert("no-script-url".into(), "warn".into());
     for r in OXLINT_OFF {
         let name = r.strip_prefix("eslint(").map_or_else(|| r.replace('(', "/").trim_end_matches(')').to_string(), |n| n.trim_end_matches(')').to_string());
         rules.insert(name, "off".into());

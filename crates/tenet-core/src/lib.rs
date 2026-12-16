@@ -29,6 +29,7 @@ pub mod phpcheck;
 pub mod phpflow;
 pub mod phplogic;
 pub mod apiknow;
+pub mod phpsec;
 pub mod phptypes;
 pub mod quickinfo;
 pub mod selection;

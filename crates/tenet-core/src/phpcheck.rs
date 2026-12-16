@@ -772,6 +772,7 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
     if let Some(n) = look.norms() {
         crate::beliefs::check(root, src, n, &mut cx.out);
     }
+    crate::phpsec::check(root, src, &mut cx.out);
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }
