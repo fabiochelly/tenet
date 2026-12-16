@@ -132,6 +132,15 @@ impl<'t> Flat<'t> {
         Flat { nodes, end, parent, kinds }
     }
 
+    /// Le nombre de nœuds relevés.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
     /// La racine du relevé.
     pub fn root(&self) -> Node<'t> {
         self.nodes[0]

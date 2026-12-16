@@ -88,31 +88,36 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         return FileIndex::default();
     };
     lap(&mut clock, 0);
+    // PHP : les nœuds relevés une fois pour la structure, les déclarations, les conventions et
+    // les types.
+    let flat = syntax.tree().filter(|_| lang == Language::Php).map(|t| crate::flat::Flat::new(t.root_node()));
+    let items: Vec<(ItemKind, String, usize, usize)> = match &flat {
+        Some(flat) => php_outline(flat, text),
+        None => outline(&syntax, &rope).into_iter().map(|i| (i.kind, i.name, i.line, i.depth)).collect(),
+    };
     let mut symbols = Vec::new();
     let mut class: Option<(String, usize)> = None;
-    for item in outline(&syntax, &rope) {
-        let kind = match item.kind {
+    for (item_kind, name, line, depth) in items {
+        let kind = match item_kind {
             ItemKind::Class => SymbolKind::Class,
             ItemKind::Method => SymbolKind::Method,
             ItemKind::Function => SymbolKind::Function,
             ItemKind::Selector | ItemKind::AtRule => SymbolKind::Class,
         };
         if kind == SymbolKind::Class {
-            class = Some((item.name.clone(), item.depth));
+            class = Some((name.clone(), depth));
         }
         let container = match (&class, kind) {
-            (Some((name, depth)), SymbolKind::Method) if item.depth > *depth => Some(name.clone()),
+            (Some((class_name, class_depth)), SymbolKind::Method) if depth > *class_depth => Some(class_name.clone()),
             _ => None,
         };
-        symbols.push(Symbol { name: item.name, kind, line: item.line, container });
+        symbols.push(Symbol { name, kind, line, container });
     }
     lap(&mut clock, 1);
     let mut defines = Vec::new();
     let mut php = crate::phpcheck::Decls::default();
     let mut phpt = crate::phptypes::FileTypes::default();
     let mut beliefs = crate::beliefs::Facts::default();
-    // PHP : les nœuds relevés une fois pour les déclarations, les conventions et les types.
-    let flat = syntax.tree().filter(|_| lang == Language::Php).map(|t| crate::flat::Flat::new(t.root_node()));
     if let Some(flat) = &flat
         && let Some(tree) = syntax.tree()
     {
@@ -151,6 +156,36 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
     let refs = references(text);
     lap(&mut clock, 5);
     FileIndex { symbols, defines, sigs, php, refs, types, phpt, beliefs }
+}
+
+/// La structure d'un fichier PHP telle que l'index la lit de `outline` (sorte, nom, ligne,
+/// profondeur), d'après les nœuds déjà relevés : les mêmes déclarations (classes, interfaces,
+/// traits, enums, méthodes, fonctions dont le champ `name` est un nœud `name`), dans le même
+/// ordre, la profondeur comptée de la même façon (ancêtres `class_declaration` et
+/// `declaration_list`, au plus 8), triées par ligne et sans doublon (même ligne, même nom).
+fn php_outline(flat: &crate::flat::Flat, text: &str) -> Vec<(ItemKind, String, usize, usize)> {
+    let mut items = Vec::new();
+    // Pour chaque nœud, le nombre de ses ancêtres qui comptent pour la profondeur : un nœud suit
+    // toujours son parent dans le relevé.
+    let mut depth: Vec<u32> = Vec::with_capacity(flat.len());
+    for i in 0..flat.len() {
+        let d = flat.parent_of(i).map_or(0, |p| depth[p] + matches!(flat.kind_at(p), "class_declaration" | "declaration_list") as u32);
+        depth.push(d);
+        let kind = match flat.kind_at(i) {
+            "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => ItemKind::Class,
+            "method_declaration" => ItemKind::Method,
+            "function_definition" => ItemKind::Function,
+            _ => continue,
+        };
+        let n = flat.node(i);
+        let Some(name) = crate::flat::field(n, "name").filter(|x| x.is_named() && crate::flat::kind(*x) == "name") else { continue };
+        let r = name.byte_range();
+        let name_text = text.get(r.start..r.end.min(text.len())).unwrap_or_default().to_string();
+        items.push((kind, name_text, name.start_position().row, (d as usize).min(8)));
+    }
+    items.sort_by_key(|i| i.2);
+    items.dedup_by(|a, b| a.2 == b.2 && a.1 == b.1);
+    items
 }
 
 /// Les noms référencés dans un texte : suivis de `(`, ou précédés de `->`, `?->`, `::`, `.`
@@ -374,5 +409,22 @@ mod prefilter_tests {
         }
         let php = "<?php\nif (!defined('A')) define('A', 1);\n";
         assert_eq!(index_text(Language::Php, php).defines.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La structure PHP lue dans le relevé est celle de `outline` (sorte, nom, ligne, profondeur).
+    #[test]
+    fn php_outline_matches_outline() {
+        let src = "<?php\nnamespace A;\n/** doc */\nabstract class K extends P {\n  function a() { $f = function () {}; }\n  /** x */ public static function b(): int { return 1; } function c() {}\n}\ninterface I { function i(); }\ntrait T { function t() { if (1) { function inner() {} } } }\nenum E { case X; function e() {} }\nfunction free() { class Late { function l() {} } }\nif (!function_exists('g')) { function g() {} }\n$o = new class { function anon() {} };\nfunction free() {}\nclass { function broken( }\n";
+        let rope = Rope::from_str(src);
+        let syntax = Syntax::new(Language::Php, &rope).unwrap();
+        let flat = crate::flat::Flat::new(syntax.tree().unwrap().root_node());
+        let expected: Vec<(ItemKind, String, usize, usize)> = outline(&syntax, &rope).into_iter().map(|i| (i.kind, i.name, i.line, i.depth)).collect();
+        assert!(expected.len() >= 12, "{expected:?}");
+        assert_eq!(php_outline(&flat, src), expected);
     }
 }
