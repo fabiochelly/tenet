@@ -147,13 +147,14 @@ impl App {
         }
         let (system, user) = aitriage::prompt(&rel, doc.language.name(), &problem, line, region.start, &region.text, &sigs);
         // Jamais de chargement du gros modèle pour ça : Gemini ou Claude s'ils sont choisis ;
-        // sinon le gros modèle local seulement s'il tourne déjà pour l'agent ; sinon le petit.
-        let job = if crate::textai::active(crate::textai::Use::Doc).is_none()
-            && let Some(addr) = crate::agent::ready_server()
-        {
+        // sinon le gros modèle local seulement s'il tourne déjà pour l'agent. Pas le petit
+        // modèle local : il raisonne trop mal pour juger un constat (il ferait du bruit).
+        let job = if crate::textai::active(crate::textai::Use::Doc).is_some() {
+            aiask::ask(ctx, &self.settings.local_model, system, user, 400)
+        } else if let Some(addr) = crate::agent::ready_server() {
             Ok(aiask::ask_server(ctx, addr, system, user, 400))
         } else {
-            aiask::ask(ctx, &self.settings.local_model, system, user, 400)
+            Err(t("Vérification par l'IA : choisissez Gemini ou Claude pour le texte, ou chargez le modèle de l'agent (il n'est jamais chargé pour ça)").to_string())
         };
         match job {
             Ok(job) => {

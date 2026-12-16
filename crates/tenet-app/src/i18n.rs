@@ -988,6 +988,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Envoyer sur le serveur", "Upload to server", "Enviar al servidor"),
     ("Envoyer {} fichiers sur le serveur", "Upload {} files to server", "Enviar {} archivos al servidor"),
     ("Sélectionner ses fichiers", "Select its files", "Seleccionar sus archivos"),
+    ("Vérification par l'IA : choisissez Gemini ou Claude pour le texte, ou chargez le modèle de l'agent (il n'est jamais chargé pour ça)", "AI check: choose Gemini or Claude for text, or load the agent's model (it is never loaded for this)", "Verificación por la IA: elija Gemini o Claude para el texto, o cargue el modelo del agente (nunca se carga para esto)"),
     // Failles des dépendances (Packagist) et « Vérifier avec l'IA ».
     ("Vérifier les failles des dépendances", "Check dependency vulnerabilities", "Comprobar fallos de las dependencias"),
     ("{} {} : faille connue — {} ({}{}) [{}]", "{} {}: known vulnerability — {} ({}{}) [{}]", "{} {}: fallo conocido — {} ({}{}) [{}]"),
