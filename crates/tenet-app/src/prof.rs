@@ -149,6 +149,9 @@ pub struct Frame {
     cpu: f64,
     last: Instant,
     steps: Vec<(&'static str, u64)>,
+    /// Banc d'essai : le temps de processeur de chaque étape (µs), et la dernière lecture.
+    #[cfg(test)]
+    cpu_steps: (Vec<(&'static str, u64)>, f64),
     /// Image surveillée par le chien de garde (celle de l'application, pas les sous-mesures).
     watched: bool,
 }
@@ -157,7 +160,7 @@ impl Frame {
     pub fn new() -> Option<Self> {
         enabled().then(|| {
             let now = Instant::now();
-            Self { start: now, cpu: thread_cpu_ms(), last: now, steps: Vec::new(), watched: false }
+            Self { start: now, cpu: thread_cpu_ms(), last: now, steps: Vec::new(), #[cfg(test)] cpu_steps: (Vec::new(), bench_base()), watched: false }
         })
     }
 
@@ -170,7 +173,7 @@ impl Frame {
         let now = Instant::now();
         BUSY_SINCE.store(now.duration_since(epoch()).as_millis() as u64 + 1, Ordering::Relaxed);
         *STEP.lock().unwrap_or_else(|e| e.into_inner()) = "début";
-        Some(Self { start: now, cpu: thread_cpu_ms(), last: now, steps: Vec::with_capacity(32), watched: true })
+        Some(Self { start: now, cpu: thread_cpu_ms(), last: now, steps: Vec::with_capacity(32), #[cfg(test)] cpu_steps: (Vec::new(), bench_base()), watched: true })
     }
 
     /// Fin d'une étape.
@@ -178,6 +181,13 @@ impl Frame {
         let now = Instant::now();
         self.steps.push((label, (now - self.last).as_micros() as u64));
         self.last = now;
+        #[cfg(test)]
+        {
+            // TENET_BENCH_STEPS=faults : les défauts de page du fil (en « µs » : un par unité).
+            let cpu = if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "faults") { thread_faults() as f64 / 1000.0 } else { thread_cpu_ms() };
+            self.cpu_steps.0.push((label, ((cpu - self.cpu_steps.1) * 1000.0).round() as u64));
+            self.cpu_steps.1 = cpu;
+        }
         if self.watched {
             *STEP.lock().unwrap_or_else(|e| e.into_inner()) = label;
         }
@@ -187,6 +197,13 @@ impl Frame {
     /// calculé seulement alors).
     pub fn finish_watched(self, what: &str, frame_nr: u64, context: impl FnOnce() -> String) {
         BUSY_SINCE.store(0, Ordering::Relaxed);
+        #[cfg(test)]
+        if self.watched {
+            // TENET_BENCH_STEPS=cpu (ou faults) : le temps de processeur (les défauts de page)
+            // plutôt que l'heure.
+            let cpu = std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "cpu" || v == "faults");
+            *LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner()) = if cpu { self.cpu_steps.0.clone() } else { self.steps.clone() };
+        }
         let total = self.start.elapsed().as_micros() as u64;
         // Les toutes premières images (création de la fenêtre, polices) ne disent rien.
         if self.watched && total >= SLOW_US && frame_nr > 3 {
@@ -208,6 +225,32 @@ impl Frame {
             crate::prof::log(&format!("{what} {:.1} ms (processeur {:.1} ms) : {}", total as f64 / 1000.0, thread_cpu_ms() - self.cpu, detail.join(", ")));
         }
     }
+}
+
+/// Les étapes de la dernière image surveillée (banc d'essai : temps par étape).
+#[cfg(test)]
+pub(crate) static LAST_STEPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Banc d'essai : le point de départ des mesures par étape (processeur ou défauts de page).
+#[cfg(test)]
+fn bench_base() -> f64 {
+    if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "faults") { thread_faults() as f64 / 1000.0 } else { thread_cpu_ms() }
+}
+
+/// Banc d'essai : les défauts de page (mineurs et majeurs) du fil courant.
+#[cfg(test)]
+fn thread_faults() -> u64 {
+    // SAFETY: rusage est une structure C d'entiers, valide remplie de zéros ; getrusage écrit
+    // dans `u`, sur la pile.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) };
+    (u.ru_minflt + u.ru_majflt) as u64
+}
+
+/// Banc d'essai : la dernière étape finie de l'image en cours (None hors image).
+#[cfg(test)]
+pub(crate) fn current_step() -> Option<&'static str> {
+    (BUSY_SINCE.load(Ordering::Relaxed) != 0).then(|| *STEP.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Fin d'une étape, si la mesure est active.

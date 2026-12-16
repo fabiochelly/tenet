@@ -28,6 +28,7 @@ pub(super) mod views;
 pub(super) mod hex;
 pub(super) mod extreme;
 pub(super) mod scroll;
+pub(super) mod reel;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];
@@ -46,6 +47,16 @@ pub(super) struct Report {
     pub unsettled: Vec<String>,
     /// Mesures propres au scénario (retards du défilement…), ajoutées telles quelles au rapport.
     pub notes: Vec<String>,
+    /// Le temps de chaque étape de la boucle d'image (voir prof.rs), image par image (µs).
+    pub steps: Vec<Vec<(&'static str, u64)>>,
+    /// Le temps passé par le fil de l'interface prêt à calculer mais sans cœur (file
+    /// d'attente de l'ordonnanceur), image par image (ms).
+    pub run_delay: Vec<f64>,
+}
+
+/// L'attente cumulée du fil courant dans la file de l'ordonnanceur (ms ; Linux).
+fn run_delay_ms() -> f64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split_whitespace().nth(1)?.parse::<f64>().ok()).map_or(0.0, |ns| ns / 1e6)
 }
 
 impl Report {
@@ -79,6 +90,93 @@ impl Report {
     }
 }
 
+/// TENET_BENCH_WCHAN=1 : un fil regarde le fil de l'interface toutes les 0,5 ms pendant les
+/// images : son état (R : calcule ou attend un cœur ; S/D : endormi) et, endormi, la fonction du
+/// noyau où il attend (futex : un verrou ; filemap/folio : le disque…), rangés par étape. Une
+/// étape longue qui ne calcule pas se lit ainsi.
+pub(super) struct Sampler {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(String, String), u64>>>,
+}
+
+impl Sampler {
+    fn start() -> Option<Self> {
+        std::env::var_os("TENET_BENCH_WCHAN")?;
+        // SAFETY: lit l'identifiant du fil appelant, sans effet de bord.
+        let tid = unsafe { libc::gettid() };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(String, String), u64>>> = Default::default();
+        let (st, se) = (stop.clone(), seen.clone());
+        std::thread::spawn(move || {
+            let dir = format!("/proc/self/task/{tid}");
+            while !st.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_micros(500));
+                let Some(step) = crate::prof::current_step() else { continue };
+                let state = std::fs::read_to_string(format!("{dir}/stat")).ok().and_then(|s| s.rsplit_once(')').and_then(|(_, t)| t.split_whitespace().next().map(str::to_string))).unwrap_or_default();
+                let what = if state == "R" { "R".to_string() } else { format!("{state} {}", std::fs::read_to_string(format!("{dir}/wchan")).unwrap_or_default()) };
+                *se.lock().unwrap().entry((step.to_string(), what)).or_default() += 1;
+            }
+        });
+        Some(Self { stop, seen })
+    }
+
+    fn report(&self) -> Vec<String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = self.seen.lock().unwrap();
+        let mut v: Vec<(&(String, String), &u64)> = seen.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        v.into_iter().take(40).map(|((step, what), n)| format!("échantillons : après « {step} » · {what} · {n}")).collect()
+    }
+}
+
+/// TENET_BENCH_LOAD=n : n fils qui calculent sans arrêt (une machine chargée : compilations,
+/// serveurs de langage, modèle local), le temps d'un scénario. Le fil de l'interface doit
+/// attendre son tour : l'heure d'une image s'allonge, pas son temps de processeur.
+static LOAD_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn load() {
+    let n: usize = std::env::var("TENET_BENCH_LOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    LOAD_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..n {
+        std::thread::spawn(|| {
+            let mut x = 0u64;
+            while !LOAD_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                for i in 0..100_000u64 {
+                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+                }
+            }
+        });
+    }
+}
+
+/// TENET_BENCH_NOISE=n : comme dans la vraie application, des fils de fond (n, en priorité
+/// basse) qui réveillent l'interface (`request_repaint`) toutes les 2 ms, et un rappel de
+/// réveil qui fait un appel système (eframe écrit dans le tube de la boucle d'événements, sous
+/// le verrou du contexte).
+fn noise(ctx: &egui::Context) {
+    let n: usize = std::env::var("TENET_BENCH_NOISE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || while rx.recv().is_ok() {});
+    let tx = std::sync::Mutex::new(tx);
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = tx.lock().unwrap().send(());
+        let _ = std::fs::metadata("/proc/self/stat");
+    });
+    for _ in 0..n {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            crate::platform::background_thread();
+            loop {
+                std::thread::sleep(Duration::from_millis(2));
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
 /// L'application pilotée image par image.
 pub(super) struct Harness {
     pub ctx: egui::Context,
@@ -95,6 +193,7 @@ pub(super) struct Harness {
     /// Le temps (heure, processeur) d'un appel direct à l'application (ouvrir, commande),
     /// compté dans l'image qui suit : dans la vraie application, il se fait dans une image.
     carry: (f64, f64),
+    sampler: Option<Sampler>,
 }
 
 impl Harness {
@@ -102,12 +201,16 @@ impl Harness {
     pub fn new(root: &Path, open: Option<&Path>) -> Self {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx, None, None);
-        let settings = crate::settings::Settings { ai_completion: false, ..Default::default() };
+        // TENET_BENCH_SETTINGS=fichier : des réglages (ceux de l'utilisateur, sans ses clés).
+        let base = std::env::var_os("TENET_BENCH_SETTINGS").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<crate::settings::Settings>(&t).ok()).unwrap_or_default();
+        let settings = crate::settings::Settings { ai_completion: false, ..base };
         theme::apply_style(&ctx, settings.ui_font_size, settings.code_font_size);
         let state = crate::settings::State::default();
+        noise(&ctx);
+        load();
         let early = Early::start(root, open, &state, &settings);
         let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
-        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0) };
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0), sampler: Sampler::start() };
         h.settle(Duration::from_secs(20));
         h
     }
@@ -126,8 +229,11 @@ impl Harness {
             }
             None => self.start.elapsed().as_secs_f64(),
         };
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(screen().2), ..Default::default() });
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SCREEN[0], SCREEN[1]))),
+            viewports,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(screen().0, screen().1))),
             time: Some(time),
             predicted_dt: self.pace.map_or(1.0 / 60.0, |p| p.0 as f32),
             focused: true,
@@ -136,6 +242,7 @@ impl Harness {
         };
         let t = Instant::now();
         let cpu = crate::prof::thread_cpu_ms();
+        let delay = run_delay_ms();
         let app = &mut self.app;
         let frame = &mut self.frame;
         let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
@@ -145,6 +252,8 @@ impl Harness {
         let ms = t.elapsed().as_secs_f64() * 1000.0 + carry_ms;
         self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu + carry_cpu);
         self.report.frames.push((self.action.clone(), ms));
+        self.report.run_delay.push(run_delay_ms() - delay);
+        self.report.steps.push(std::mem::take(&mut *crate::prof::LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner())));
         let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
         (ms, again)
     }
@@ -243,8 +352,19 @@ impl Harness {
 
     /// Le centre de la zone d'édition (approximatif : à droite de l'explorateur).
     pub fn editor_point(&self) -> Pos2 {
-        pos2(SCREEN[0] * 0.6, SCREEN[1] * 0.5)
+        pos2(screen().0 * 0.6, screen().1 * 0.5)
     }
+}
+
+/// La fenêtre simulée : largeur, hauteur (points) et pixels par point. TENET_BENCH_SCREEN=LxH
+/// et TENET_BENCH_PPP=2 la rapprochent d'un vrai écran (celui du chien de garde : 1322×793 points
+/// à l'échelle 2,14, soit 1416×850 et 2 avant le zoom de l'interface à 15 points).
+fn screen() -> (f32, f32, f32) {
+    static S: std::sync::OnceLock<(f32, f32, f32)> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let (w, h) = std::env::var("TENET_BENCH_SCREEN").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((SCREEN[0], SCREEN[1]));
+        (w, h, std::env::var("TENET_BENCH_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+    })
 }
 
 /// Un scénario : un nom et ce qu'il joue.
@@ -259,6 +379,11 @@ pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut h = Harness::new(root, open);
         f(&mut h);
+        LOAD_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(s) = h.sampler.take() {
+            let lines = s.report();
+            h.report.notes.extend(lines);
+        }
         std::mem::take(&mut h.report)
     }));
     match result {
@@ -267,6 +392,8 @@ pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(
             report.cpu = r.cpu;
             report.unsettled = r.unsettled;
             report.notes = r.notes;
+            report.steps = r.steps;
+            report.run_delay = r.run_delay;
         }
         Err(e) => report.panic = Some(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "panique".into())),
     }
@@ -504,6 +631,7 @@ fn scenarios() -> Vec<Scenario> {
     v.extend(hex::scenarios());
     v.extend(extreme::scenarios());
     v.extend(scroll::scenarios());
+    v.extend(reel::scenarios());
     v
 }
 
@@ -595,11 +723,48 @@ fn bench_app() {
         }
         if !r.cpu.is_empty() {
             out.push_str(&format!("   processeur : médiane {:.2} ms · p95 {:.2} ms\n", Report::pct(r.cpu.clone(), 0.5), Report::pct(r.cpu.clone(), 0.95)));
+            // L'attente (heure moins processeur) : le fil prêt mais pas servi, ou endormi.
+            let wait: Vec<f64> = r.frames.iter().zip(&r.cpu).map(|(f, c)| (f.1 - c).max(0.0)).collect();
+            let total: f64 = wait.iter().sum();
+            let wall: f64 = r.frames.iter().map(|f| f.1).sum();
+            let rd = r.run_delay.clone();
+            out.push_str(&format!("   file d'attente de l'ordonnanceur : {:.0} ms en tout · p95 {:.2} ms · p99 {:.2} ms · pire {:.1} ms\n", rd.iter().sum::<f64>(), Report::pct(rd.clone(), 0.95), Report::pct(rd.clone(), 0.99), Report::pct(rd, 1.0)));
+            out.push_str(&format!("   attente : {:.0} ms en tout ({:.0} % de l'heure) · p95 {:.2} ms · p99 {:.2} ms · pire {:.1} ms · images au-delà de 16 ms : {}\n", total, 100.0 * total / wall.max(1e-9), Report::pct(wait.clone(), 0.95), Report::pct(wait.clone(), 0.99), Report::pct(wait, 1.0), r.frames.iter().filter(|f| f.1 > 16.0).count()));
             if std::env::var_os("TENET_BENCH_CPU").is_some() {
                 for a in actions {
                     let v: Vec<f64> = r.frames.iter().zip(&r.cpu).filter(|(f, _)| f.0 == a).map(|(_, c)| *c).collect();
-                    out.push_str(&format!("     {a} : {} images · médiane {:.2} · p95 {:.2} · pire {:.2} ms\n", v.len(), Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0)));
+                    let rd: Vec<f64> = r.frames.iter().zip(&r.run_delay).filter(|(f, _)| f.0 == a).map(|(_, d)| *d).collect();
+                    out.push_str(&format!("     {a} : {} images · médiane {:.2} · p95 {:.2} · pire {:.2} ms · file d'attente {:.0} ms, p95 {:.2} ms\n", v.len(), Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0), rd.iter().sum::<f64>(), Report::pct(rd, 0.95)));
                 }
+            }
+        }
+        // TENET_BENCH_STEPS=1 : par action, le temps de chaque étape de la boucle d'image
+        // (médiane, p95, pire), celles qui dépassent 0,3 ms au pire.
+        if std::env::var_os("TENET_BENCH_STEPS").is_some() && !r.steps.is_empty() {
+            let mut acts: Vec<&str> = Vec::new();
+            for (l, _) in &r.frames {
+                if !acts.contains(&l.as_str()) {
+                    acts.push(l);
+                }
+            }
+            for a in acts {
+                let frames: Vec<&Vec<(&str, u64)>> = r.frames.iter().zip(&r.steps).filter(|(f, _)| f.0 == a).map(|(_, s)| s).collect();
+                let mut labels: Vec<&str> = Vec::new();
+                for s in &frames {
+                    for (l, _) in s.iter() {
+                        if !labels.contains(l) {
+                            labels.push(l);
+                        }
+                    }
+                }
+                let mut lines = Vec::new();
+                for l in labels {
+                    let v: Vec<f64> = frames.iter().map(|s| s.iter().filter(|x| x.0 == l).map(|x| x.1).sum::<u64>() as f64 / 1000.0).collect();
+                    if Report::pct(v.clone(), 1.0) >= 0.3 {
+                        lines.push(format!("{l} {:.2}/{:.2}/{:.1}", Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0)));
+                    }
+                }
+                out.push_str(&format!("     [{a}] {} images · étapes (médiane/p95/pire ms) : {}\n", frames.len(), lines.join(", ")));
             }
         }
         if let Some(m) = memory::report(before) {
