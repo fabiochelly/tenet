@@ -102,6 +102,10 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
 /// Les noms référencés dans un texte : suivis de `(`, ou précédés de `->`, `?->`, `::`, `.`
 /// ou `new`, sauf les déclarations (`function x(`, `def x(`). Un balayage d'octets, sans
 /// arbre : quelques ms pour un gros fichier.
+///
+/// À part, sous leur propre clé, les noms appelés par une chaîne : `x@` pour `'x@Classe'`
+/// (appel de méthode par un moteur JS), `'x'` pour un nom seul entre guillemets (rappel
+/// `[$this, 'x']`, `call_user_func('x')`). Ils font qu'une méthode n'est pas « inutilisée ».
 pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
     let b = text.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
@@ -136,6 +140,12 @@ pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
         let decl = ["function", "def", "fn", "fun"].iter().any(|k| before.ends_with(k.as_bytes()) && (before.len() == k.len() || !ident(before[before.len() - k.len() - 1])));
         if (call || member || new) && !decl {
             *counts.entry(word.to_ascii_lowercase()).or_default() += 1;
+        }
+        let quote = |c: u8| c == b'\'' || c == b'"' || c == b'`';
+        if i + 1 < b.len() && b[i] == b'@' && ident(b[i + 1]) {
+            *counts.entry(format!("{}@", word.to_ascii_lowercase())).or_default() += 1;
+        } else if start > 0 && quote(b[start - 1]) && i < b.len() && b[i] == b[start - 1] {
+            *counts.entry(format!("'{}'", word.to_ascii_lowercase())).or_default() += 1;
         }
     }
     let mut v: Vec<(Box<str>, u32)> = counts.into_iter().map(|(k, n)| (k.into_boxed_str(), n)).collect();
@@ -240,6 +250,16 @@ mod refs_tests {
         assert_eq!(get("total"), 1);
         assert_eq!(get("trim"), 1);
         assert_eq!(get("function"), 0);
+    }
+
+    #[test]
+    fn counts_names_called_by_strings() {
+        let r = super::references("call('save@Client', x); cb = [$this, 'refresh']; \"mail@example\"; 'two words'");
+        let get = |k: &str| r.iter().find(|(n, _)| &**n == k).map(|x| x.1).unwrap_or(0);
+        assert_eq!(get("save@"), 1);
+        assert_eq!(get("'refresh'"), 1);
+        assert_eq!(get("'two'"), 0);
+        assert_eq!(get("save"), 0);
     }
 }
 

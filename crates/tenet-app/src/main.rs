@@ -83,6 +83,7 @@ mod phpmsg;
 mod jspolicy;
 mod pypolicy;
 mod inspect;
+mod runtime;
 mod jsonedit;
 mod inspectlist;
 #[cfg(test)]

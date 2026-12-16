@@ -761,6 +761,7 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         stack.extend(n.named_children(&mut c));
     }
     crate::phpflow::check(root, src, &mut cx.out);
+    crate::phplogic::check(root, src, &mut cx.out);
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }

@@ -5,8 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Copies gardées par fichier.
-const KEEP: usize = 200;
+/// Copies gardées par fichier, au plus.
+const KEEP: usize = 1000;
+const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
+/// Conservation : toutes les copies 3 jours, puis la dernière de chaque heure jusqu'à 30 jours,
+/// la dernière de chaque jour jusqu'à 90 jours (3 mois) ; au-delà, plus rien.
+const ALL_FOR: u64 = 3 * DAY;
+const HOURLY_FOR: u64 = 30 * DAY;
+const KEEP_FOR: u64 = 90 * DAY;
 /// Au-delà, pas de copie (fichiers générés, gros jeux de données).
 const MAX_BYTES: usize = 2 << 20;
 
@@ -63,27 +70,70 @@ pub fn record(path: &Path, text: String) {
             return;
         }
         let _ = std::fs::write(dir.join("path"), path.to_string_lossy().as_bytes());
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let ms = now_ms();
         let _ = std::fs::write(dir.join(format!("{ms}.txt")), text);
-        for old in list.iter().skip(KEEP - 1) {
-            let _ = std::fs::remove_file(&old.file);
+        let ms_list: Vec<u64> = list.iter().map(|v| v.ms).collect();
+        for k in expired(&ms_list, ms) {
+            let _ = std::fs::remove_file(&list[k].file);
         }
     });
 }
 
-/// Un commit vient d'être fait (HEAD est passé de `old` à `new`) : l'historique local des
-/// fichiers qu'il contient repart de zéro (git a pris le relais).
-pub fn clear_committed(root: &Path, old: &str, new: &str) {
-    let (root, old, new) = (root.to_path_buf(), old.to_string(), new.to_string());
-    std::thread::spawn(move || {
-        let out = crate::platform::command("git").arg("-C").arg(&root).args(["diff", "--name-only", "--relative", &old, &new]).output();
-        let Ok(out) = out else { return };
-        if !out.status.success() {
-            return;
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Les copies à supprimer (indices dans `ms`, du plus récent au plus ancien) à la date `now`,
+/// une copie plus récente venant d'être ajoutée : voir `ALL_FOR`, `HOURLY_FOR`, `KEEP_FOR`.
+fn expired(ms: &[u64], now: u64) -> Vec<usize> {
+    let mut out = Vec::new();
+    // La tranche (heure ou jour) de la dernière copie gardée : une plus ancienne dans la même
+    // tranche est en trop.
+    let mut last_slot = None;
+    let mut kept = 1;
+    for (k, &t) in ms.iter().enumerate() {
+        let age = now.saturating_sub(t);
+        let slot = if age < ALL_FOR {
+            None
+        } else if age < HOURLY_FOR {
+            Some((1, t / HOUR))
+        } else {
+            Some((2, t / DAY))
+        };
+        let drop = age >= KEEP_FOR || kept >= KEEP || (slot.is_some() && slot == last_slot);
+        if drop {
+            out.push(k);
+        } else {
+            kept += 1;
+            last_slot = slot;
         }
-        for rel in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some(dir) = dir_of(&root.join(rel)) {
-                let _ = std::fs::remove_dir_all(dir);
+    }
+    out
+}
+
+/// Au démarrage, en tâche de fond : l'historique de tous les fichiers est éclairci (les copies
+/// trop vieilles partent), y compris celui des fichiers qu'on n'ouvre plus.
+pub fn sweep() {
+    std::thread::spawn(|| {
+        let Some(root) = crate::platform::state_dir().map(|d| d.join("tenet").join("history")) else { return };
+        let now = now_ms();
+        for dir in std::fs::read_dir(&root).into_iter().flatten().filter_map(Result::ok) {
+            let dir = dir.path();
+            let mut list: Vec<(u64, PathBuf)> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter_map(|e| Some((e.file_name().to_string_lossy().strip_suffix(".txt")?.parse().ok()?, e.path())))
+                .collect();
+            list.sort_by_key(|v| std::cmp::Reverse(v.0));
+            let ms: Vec<u64> = list.iter().map(|v| v.0).collect();
+            let gone = expired(&ms, now);
+            if gone.len() == list.len() {
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            for k in gone {
+                let _ = std::fs::remove_file(&list[k].1);
             }
         }
     });
@@ -190,5 +240,24 @@ mod tests {
         let b = parse_blame(out);
         assert_eq!(b.len(), 1);
         assert!(b[0].ends_with(" Ada"));
+    }
+
+    /// 3 jours entiers, puis une par heure, puis une par jour, rien après 90 jours.
+    #[test]
+    fn keeps_three_months_thinned() {
+        // `now` tombe à minuit pile : les paires sont prises au milieu d'une heure et d'un jour,
+        // jamais à cheval sur une limite de tranche.
+        let now = 1000 * DAY;
+        let ms = [
+            now - HOUR,                    // gardée (récente)
+            now - HOUR - 1,                // gardée (récente)
+            now - 4 * DAY - HOUR / 4,      // gardée (dernière de son heure)
+            now - 4 * DAY - HOUR / 2,      // même heure : en trop
+            now - 40 * DAY - 6 * HOUR,     // gardée (dernière de son jour)
+            now - 40 * DAY - 12 * HOUR,    // même jour : en trop
+            now - 91 * DAY,                // trop vieille
+        ];
+        let gone = expired(&ms, now);
+        assert_eq!(gone, vec![3, 5, 6]);
     }
 }

@@ -85,6 +85,11 @@ pub struct Document {
     /// Gros fichier : les lignes que montre l'éditeur (voir `set_view_lines`).
     view_lines: Range<usize>,
     saved_version: u64,
+    /// Le texte enregistré (ou ouvert) : annuler jusqu'à le retrouver rend le document « propre ».
+    /// Cloner une corde ne copie rien (morceaux partagés).
+    saved_rope: Rope,
+    /// `is_dirty` pour une version : (version << 1) | modifié ; u64::MAX : pas encore calculé.
+    dirty_memo: std::sync::atomic::AtomicU64,
     outline: Option<(u64, Vec<OutlineItem>)>,
     /// Ce que le dernier calcul de la structure a appris (voir outline::Reuse).
     outline_reuse: Option<outline::Reuse>,
@@ -258,6 +263,8 @@ impl Document {
         let rope = Rope::from_str(text);
         let syntax = Syntax::for_editor(language, &rope);
         Self {
+            saved_rope: rope.clone(),
+            dirty_memo: std::sync::atomic::AtomicU64::new(u64::MAX),
             rope,
             sels: vec![Selection::cursor(0)],
             primary: 0,
@@ -387,7 +394,7 @@ impl Document {
         let clean = !self.is_dirty();
         self.version += 1;
         if clean {
-            self.saved_version = self.version;
+            self.mark_saved();
         }
     }
 
@@ -418,7 +425,7 @@ impl Document {
             let _ = std::fs::set_permissions(&tmp, meta.permissions());
         }
         std::fs::rename(&tmp, path)?;
-        self.saved_version = self.version;
+        self.mark_saved();
         self.history.seal();
         Ok(())
     }
@@ -445,13 +452,13 @@ impl Document {
     /// du document qui doit être celle-ci).
     pub fn apply_reload(&mut self, edit: Option<(Range<usize>, String)>) -> bool {
         let Some((range, middle)) = edit else {
-            self.saved_version = self.version;
+            self.mark_saved();
             return false;
         };
         self.seal_history();
         self.apply(vec![(range, middle)], crate::history::Kind::Other);
         self.seal_history();
-        self.saved_version = self.version;
+        self.mark_saved();
         true
     }
 
@@ -471,13 +478,32 @@ impl Document {
             v.1.wrap = None;
         }
         other.version = version;
-        other.saved_version = version;
+        other.mark_saved();
         *self = other;
         self.clamp_sels();
     }
 
+    /// Le texte actuel est celui enregistré (ou ouvert).
+    fn mark_saved(&mut self) {
+        self.saved_version = self.version;
+        self.saved_rope = self.rope.clone();
+    }
+
+    /// Modifié depuis l'enregistrement (ou l'ouverture) : une autre version, et un autre texte
+    /// (annuler jusqu'au texte enregistré n'en laisse rien). La comparaison ne se fait qu'à
+    /// longueur égale, une fois par version.
     pub fn is_dirty(&self) -> bool {
-        self.version != self.saved_version
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.version == self.saved_version {
+            return false;
+        }
+        let memo = self.dirty_memo.load(Relaxed);
+        if memo != u64::MAX && memo >> 1 == self.version {
+            return memo & 1 == 1;
+        }
+        let dirty = self.rope.len_bytes() != self.saved_rope.len_bytes() || self.rope != self.saved_rope;
+        self.dirty_memo.store(self.version << 1 | dirty as u64, Relaxed);
+        dirty
     }
 
     pub fn primary(&self) -> Selection {
@@ -1156,7 +1182,7 @@ impl Document {
         self.version += 1;
         self.syntax_bumps += 1;
         if clean {
-            self.saved_version = self.version;
+            self.mark_saved();
         }
         true
     }
@@ -3805,6 +3831,30 @@ mod reindent_real {
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+
+    /// Annuler jusqu'au texte ouvert : le document n'est plus modifié ; refaire : il l'est.
+    #[test]
+    fn undoing_back_to_the_saved_text_is_clean() {
+        let mut d = Document::new("abc\n", Language::Plain);
+        d.set_cursor(3, false);
+        d.type_text("d");
+        d.seal_history();
+        d.type_text("e");
+        assert!(d.is_dirty());
+        while d.undo() {}
+        assert_eq!(d.rope.to_string(), "abc\n");
+        assert!(!d.is_dirty());
+        d.redo();
+        assert!(d.is_dirty());
+        // Même longueur, autre texte : modifié.
+        let mut d = Document::new("abc", Language::Plain);
+        d.set_cursor(0, false);
+        d.type_text("x");
+        d.set_cursor(4, false);
+        d.backspace(false);
+        assert_eq!(d.rope.len_bytes(), 3);
+        assert!(d.is_dirty());
+    }
 
     #[test]
     fn reload_replaces_only_the_changed_middle() {

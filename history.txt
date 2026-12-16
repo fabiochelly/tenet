@@ -1,0 +1,75 @@
+Tenet — historique des fonctions importantes (d'après git, du plus récent au plus ancien)
+
+2026-12-14  (versions 0.2.2 à 0.2.4)
+  - Agent IA local (Qwen sur llama.cpp) : plan, critique, application sur une copie en mémoire,
+    contrôles et relecture avant toute modification, comparaison des propositions
+  - Panneau de gauche : onglets Local / Remote, serveurs distants cliquables
+  - Historique local sur Ctrl-H, hiérarchie des types sur Ctrl-Maj-H
+  - Reformatage (Ctrl-L) : alignement des = et des => comme IntelliJ
+  - Sélecteur de couleurs redessiné
+  - Autocomplétion par Claude fiabilisée
+
+2026-12-13  (versions 0.1.7 à 0.2.1)
+  - Très gros fichiers : arbre syntaxique limité à la partie affichée au-delà de 5 Mo
+    (10 Mo de PHP : 491 Mo d'arbre ramenés à 13 Mo)
+  - Alertes réduites aux vrais bugs (Python, JavaScript, TypeScript), mesurées sur corpus
+  - Ctrl-clic et documentation PHP améliorés
+  - Bandeau du serveur distant
+
+2026-12-12  (versions 0.1.3 à 0.1.6)
+  - Débogueur DAP : points d'arrêt, pile, variables, exécuter jusqu'au curseur, évaluer,
+    PHP / Xdebug dans Docker
+  - Git avancé : rebase interactif, cherry-pick, revert, mise de côté (shelve), commit partiel
+  - Multibuffer : extraits de plusieurs fichiers modifiables dans un onglet
+  - Éditeurs côte à côte (groupes d'onglets divisés)
+  - Défilement collant et minimap
+  - Refactorisations : suppression sûre, intégrer une méthode, monter / descendre des membres,
+    extraire une interface
+  - Emmet (HTML, JSX, CSS) déployé par Tab
+  - Serveur distant : explorateur SFTP, édition directe, détection des conflits
+  - Vue Docker : conteneurs, compose, journaux, shell, images, volumes, réseaux
+  - Diagnostics : gravité réglable par inspection, par analyseur et par projet ; doublons retirés
+  - Formulaire des réglages à côté de settings.json
+  - Survol des variables : type et valeur
+  - Autocomplétion par Gemini ou Claude
+  - Encodage d'origine conservé à l'enregistrement
+  - Menu natif sur macOS, échelle de l'interface, icône du projet
+
+2026-12-11
+  - Éditeur hexa ; scripts du projet (F10) et lancement du fichier courant (F5) ;
+    fichiers d'un zip modifiables
+  - Guide interactif (Maj-F1), terminal
+  - Chien de garde et glisser-déposer du texte
+  - Aperçu des images, zips et binaires ; police d'interface native
+  - Langages imbriqués : HTML, CSS, JS, JSON dans les chaînes PHP ; CSS et JS dans le HTML
+  - Usages et inspections gardés sur disque (relancement plus rapide)
+
+2026-12-10
+  - Lanceur de tests (PHPUnit, Pest, Jest, Vitest, cargo test)
+  - Raccourcis clavier personnalisables (keymap.json)
+  - Retour à la ligne automatique et sélection en colonne
+  - Complétion selon le type (PHP), modèles de code, postfixes, Générer, Entourer de, imports
+  - Navigation : implémentations, hiérarchies, emplacements récents, TODO, inférence de types PHP
+  - Cache de l'index sur disque (index prêt en ~150 ms), démarrage accéléré
+  - IA : message de commit, PHPDoc, corriger, expliquer, chercher des failles
+    (locale, Gemini ou Claude)
+  - Diagnostics en français clair et nouvelles inspections PHP (injections, db::row…)
+  - Blame et historique git du fichier ; sous-menu Git de l'explorateur
+  - Tableur intégré pour gros fichiers CSV
+  - Base de données intégrée (tenet-sql, tenet-db, tenet-dbui) ; correction SQL par l'IA
+  - Portabilité macOS et Windows, paquets .dmg et installateur, outils externes téléchargés
+  - Thèmes de coloration (Graphite par défaut, VS Code, One Dark Pro, Dracula…)
+  - Recherche / remplacement dans le fichier et dans le projet, en direct
+  - Menu de déploiement (Ctrl-D : envoyer, comparer, récupérer)
+
+2026-12-09
+  - Premier commit de Tenet
+  - Déploiements SSH / SFTP
+  - Client HTTP (.http / .rest)
+  - Aperçu Markdown
+  - Comparaison de dossiers
+  - Refactorisations : extraire variable / constante / méthode, intégrer, changer la signature,
+    déplacer une classe
+  - Compteurs d'usages
+  - Signets numérotés
+  - Alt-Entrée : déclarer le type d'une variable (@var)

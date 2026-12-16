@@ -14,6 +14,14 @@
 //! - TENET_AUDIT_DISABLED : codes désactivés (comme le réglage `disabled_inspections`) ;
 //! - TENET_AUDIT_LEVEL : niveau d'affichage mesuré (errors, important, all ; défaut important) ;
 //! - TENET_AUDIT_OUT : fichier où écrire chaque constat (une ligne, avec le code source visé).
+//!
+//! Le zoo de bogues (`tests/bugzoo`) : des fichiers PHP, JS et Python où chaque bogue posé
+//! exprès porte un repère `BUG:xx` sur sa ligne, et deux fichiers sains (`Ok.php`, `ok.js`).
+//! `bug_zoo` passe toute la chaîne (analyseurs, puis filtre de l'affichage) et note chaque
+//! repère : bien visible (erreur, avertissement), faible (pointillé, information) ou manqué ;
+//! puis le bruit (constats montrés loin de tout repère).
+//!   cargo test --profile fast -p tenet-app bug_zoo -- --ignored --nocapture
+//! (TENET_AUDIT_LSP=1 pour y ajouter intelephense et typescript-language-server.)
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -154,27 +162,15 @@ fn table(title: &str, rows: &BTreeMap<(String, String, &'static str), usize>, to
     }
 }
 
-#[test]
-#[ignore]
-fn diag_audit() {
-    let Some(root) = std::env::var_os("TENET_AUDIT_ROOT").map(PathBuf::from) else { return };
-    let root = root.canonicalize().unwrap();
-    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
-    let disabled: Vec<String> = env("TENET_AUDIT_DISABLED", "").split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
-    let level = Level::parse(&env("TENET_AUDIT_LEVEL", "weak"));
-    let mut php = Vec::new();
-    for d in env("TENET_AUDIT_PHP", "classes").split(',') {
-        files_in(&root.join(d.trim()), ".php", &mut php);
-    }
-    let mut js = Vec::new();
-    files_in(&root.join(env("TENET_AUDIT_JS", "assets/src")), ".js", &mut js);
-    println!("Projet {} : {} fichiers PHP, {} JS", root.display(), php.len(), js.len());
-
+/// Tous les constats bruts, fichier par fichier et analyseur par analyseur : syntaxe,
+/// inspections de tenet, Mago, oxlint, outils Python, et (TENET_AUDIT_LSP) les serveurs de
+/// langage sur les `lsp_php` plus gros fichiers PHP et tout le JS.
+fn collect(root: &Path, php: &[PathBuf], js: &[PathBuf], py: &[PathBuf], settings: &Settings, lsp_php: usize) -> PerFile {
     let mut per: PerFile = BTreeMap::new();
-    let wanted: std::collections::HashSet<PathBuf> = php.iter().chain(&js).cloned().collect();
+    let wanted: std::collections::HashSet<PathBuf> = php.iter().chain(js).cloned().collect();
 
     // Syntaxe (Tree-sitter), comme l'onglet actif.
-    for p in php.iter().chain(&js) {
+    for p in php.iter().chain(js) {
         let text = std::fs::read_to_string(p).unwrap_or_default();
         let doc = Document::new(&text, Language::from_path(p));
         let list: Vec<Diagnostic> = doc
@@ -191,16 +187,15 @@ fn diag_audit() {
 
     // Inspections de Tenet, avec l'index du projet.
     let t = Instant::now();
-    let settings = Settings::default();
-    let ix = crate::project::build(&root, &settings);
-    for (p, d) in crate::inspect::check_files(&ix, &php) {
+    let ix = crate::project::build(root, settings);
+    for (p, d) in crate::inspect::check_files(&ix, php) {
         per.entry(p).or_default().insert(crate::inspect::SOURCE, d);
     }
     println!("index + inspections : {:.1} s", t.elapsed().as_secs_f64());
 
     // Mago résident.
     let t = Instant::now();
-    match mago(&root) {
+    match mago(root) {
         Ok(all) => {
             for (p, d) in all.into_iter().filter(|(p, _)| wanted.contains(p)) {
                 per.entry(p).or_default().insert(crate::magod::SOURCE, d);
@@ -211,9 +206,9 @@ fn diag_audit() {
     }
 
     // oxlint.
-    if let Some(exe) = crate::lint::find_tool("oxlint", &root, &settings) {
-        for p in &js {
-            match crate::lint::run_tool("oxlint", &exe, &root, p, None, "1G") {
+    if let Some(exe) = crate::lint::find_tool("oxlint", root, settings) {
+        for p in js {
+            match crate::lint::run_tool("oxlint", &exe, root, p, None, "1G") {
                 Ok(d) => {
                     per.entry(p.clone()).or_default().insert("oxlint", d);
                 }
@@ -224,12 +219,50 @@ fn diag_audit() {
 
     if std::env::var_os("TENET_AUDIT_LSP").is_some() {
         // Les plus gros fichiers PHP et tout le JS de l'échantillon.
-        let mut big = php.clone();
+        let mut big = php.to_vec();
         big.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).map_or(0, |m| m.len())));
-        big.truncate(12);
+        big.truncate(lsp_php);
         big.extend(js.iter().cloned());
-        lsp(&root, &big, &mut per);
+        lsp(root, &big, &mut per);
     }
+
+    // Python : ruff, ty, basedpyright, comme à l'enregistrement.
+    for tool in ["ruff", "ty", "basedpyright"] {
+        let Some(exe) = crate::lint::find_tool(tool, root, settings) else {
+            println!("{tool} absent");
+            continue;
+        };
+        for p in py {
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            match crate::lint::run_tool(tool, &exe, root, p, Some(&text), "1G") {
+                Ok(d) => {
+                    per.entry(p.clone()).or_default().insert(tool, d);
+                }
+                Err(e) => println!("{tool} {} : {e}", p.display()),
+            }
+        }
+    }
+    per
+}
+
+#[test]
+#[ignore]
+fn diag_audit() {
+    let Some(root) = std::env::var_os("TENET_AUDIT_ROOT").map(PathBuf::from) else { return };
+    let root = root.canonicalize().unwrap();
+    let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    let disabled: Vec<String> = env("TENET_AUDIT_DISABLED", "").split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    let level = Level::parse(&env("TENET_AUDIT_LEVEL", "weak"));
+    let mut php = Vec::new();
+    for d in env("TENET_AUDIT_PHP", "classes").split(',') {
+        files_in(&root.join(d.trim()), ".php", &mut php);
+    }
+    let mut js = Vec::new();
+    files_in(&root.join(env("TENET_AUDIT_JS", "assets/src")), ".js", &mut js);
+    println!("Projet {} : {} fichiers PHP, {} JS", root.display(), php.len(), js.len());
+
+    let settings = Settings::default();
+    let per = collect(&root, &php, &js, &[], &settings, 12);
 
     // Comptes : bruts (avant tout filtre), affichés hier, affichés maintenant.
     let rules = diagfilter::Rules::new(&settings, Some(&root));
@@ -302,5 +335,84 @@ fn diag_audit() {
     if let Ok(out) = std::env::var("TENET_AUDIT_OUT") {
         std::fs::write(&out, lines_out.join("\n")).unwrap();
         println!("détail : {out}");
+    }
+}
+
+/// La gravité montrée, la meilleure d'abord (pour noter un repère).
+fn shown_rank(s: Severity) -> u8 {
+    match s {
+        Severity::Error => 3,
+        Severity::Warning => 2,
+        Severity::Weak => 1,
+        Severity::Info => 0,
+    }
+}
+
+/// Le zoo de bogues : chaque repère `BUG:xx` noté bien visible, faible ou manqué, puis le bruit.
+#[test]
+#[ignore]
+fn bug_zoo() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bugzoo").canonicalize().unwrap();
+    let (mut php, mut js, mut py) = (Vec::new(), Vec::new(), Vec::new());
+    files_in(&root.join("classes"), ".php", &mut php);
+    files_in(&root.join("assets/src"), ".js", &mut js);
+    files_in(&root.join("py"), ".py", &mut py);
+    let settings = Settings::default();
+    let per = collect(&root, &php, &js, &py, &settings, php.len());
+    let rules = diagfilter::Rules::new(&settings, Some(&root));
+
+    // (langage, visibles, faibles, manqués)
+    let mut score: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    let mut noise = Vec::new();
+    println!();
+    for p in php.iter().chain(&js).chain(&py) {
+        let text = std::fs::read_to_string(p).unwrap();
+        let lang = Language::from_path(p);
+        let by = per.get(p).cloned().unwrap_or_default();
+        let shown = rules.shown(by.values().flat_map(|l| crate::suppress::filter(Some(&text), lang, rules.classify(l.clone()), &[])).collect());
+        let marks: Vec<(usize, String)> = text
+            .lines()
+            .enumerate()
+            .filter_map(|(i, l)| l.split_once("BUG:").map(|(_, r)| (i, r.trim().to_string())))
+            .collect();
+        let kind = match p.extension().and_then(|e| e.to_str()) {
+            Some("php") => "PHP",
+            Some("js") => "JS",
+            _ => "Python",
+        };
+        let entry = score.entry(kind).or_default();
+        for (line, label) in &marks {
+            let near: Vec<&Diagnostic> = shown.iter().filter(|d| d.line + 1 >= *line && d.line <= line + 1).collect();
+            let best = near.iter().map(|d| shown_rank(d.severity)).max();
+            let verdict = match best {
+                Some(2..) => {
+                    entry.0 += 1;
+                    "VISIBLE"
+                }
+                Some(_) => {
+                    entry.1 += 1;
+                    "faible "
+                }
+                None => {
+                    entry.2 += 1;
+                    "manqué "
+                }
+            };
+            let who: Vec<String> = near.iter().map(|d| format!("{}:{}:{}", d.source, code(d), sev(d.severity))).collect();
+            println!("{verdict}  {:<55} {}", label.chars().take(55).collect::<String>(), who.join(" ; "));
+        }
+        for d in &shown {
+            if !marks.iter().any(|(l, _)| d.line + 1 >= *l && d.line <= l + 1) && d.severity >= Severity::Warning {
+                noise.push(format!("{}:{}  {} {} {}", p.strip_prefix(&root).unwrap_or(p).display(), d.line + 1, d.source, sev(d.severity), d.message.lines().next().unwrap_or("")));
+            }
+        }
+    }
+    println!("\n== score (bien visible / faible / manqué) ==");
+    for (k, (v, w, m)) in &score {
+        println!("{k:<7} {v:>3} / {w:>3} / {m:>3}   sur {}", v + w + m);
+    }
+    println!("\n== bruit : avertissements et erreurs loin de tout repère ({}) ==", noise.len());
+    for n in &noise {
+        println!("  {n}");
     }
 }

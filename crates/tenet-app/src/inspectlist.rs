@@ -112,6 +112,12 @@ pub const KNOWN: &[Known] = &[
     k("Tenet · PHP", "unchecked-db-row", "warning", "Résultat de db::row() utilisé sans vérifier qu'une ligne a été trouvée."),
     k("Tenet · PHP", "unreachable", "warning", "Code jamais atteint, après un return, throw, exit ou break."),
     k("Tenet · PHP", "loose-numeric-string", "warning", "== avec une chaîne comme '0123', que PHP compare comme un nombre."),
+    k("Tenet · PHP", "position-as-bool", "warning", "strpos(), array_search()… lus comme un booléen : la position ou la clé 0 passe pour « pas trouvé »."),
+    k("Tenet · PHP", "loop-off-by-one", "warning", "Boucle for jusqu'à <= count($a) qui lit $a[$i] : une case de trop."),
+    k("Tenet · PHP", "switch-fallthrough", "warning", "case qui continue dans le suivant sans break ni commentaire « fall through »."),
+    k("Tenet · PHP", "sprintf-args", "warning", "sprintf() ou printf() avec plus ou moins d'arguments que le format n'en demande."),
+    k("Tenet · PHP", "bool-strict-compare", "warning", "Fonction qui renvoie un booléen comparée par === à un nombre ou une chaîne : toujours faux."),
+    k("Tenet · PHP", "division-by-zero", "warning", "Division ou modulo par le littéral 0."),
     k("Tenet · PHP", "unused-private", "info", "Méthode ou propriété privée jamais utilisée."),
     k("Tenet · PHP", "deprecated", "info", "Fonction ou méthode marquée @deprecated."),
     // tenet : SQL

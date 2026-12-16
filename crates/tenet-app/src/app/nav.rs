@@ -29,6 +29,31 @@ pub(super) struct TabNav {
     pub chips: (u64, usize, Arc<HashMap<usize, u32>>),
     /// Comme `inherit_band`, pour `chips`.
     pub chips_band: Option<Range<usize>>,
+    /// Ce sur quoi la liste des déclarations inutilisées a été calculée (compteurs, version,
+    /// marques d'héritage, index) : elle n'est refaite que si l'un d'eux change.
+    pub unused_key: (usize, u64, usize, usize),
+}
+
+/// Le code d'inspection d'une déclaration jamais utilisée, celui d'IntelliJ : le commentaire
+/// `@noinspection PhpUnused` (ou `noinspection JSUnusedGlobalSymbols`) déjà écrit pour
+/// IntelliJ la fait taire ici aussi.
+pub(crate) fn unused_code(lang: Language) -> Option<&'static str> {
+    match lang {
+        Language::Php => Some("PhpUnused"),
+        Language::JavaScript | Language::TypeScript | Language::Tsx => Some("JSUnusedGlobalSymbols"),
+        _ => None,
+    }
+}
+
+/// La colonne (en caractères) du nom déclaré sur la ligne : après `function` s'il y est.
+fn name_col(line: &str, name: &str) -> Option<usize> {
+    let from = line.find("function").map_or(0, |i| i + "function".len());
+    let at = line[from..].match_indices(name).map(|(i, _)| from + i).find(|&i| {
+        let before = line[..i].chars().next_back();
+        let after = line[i + name.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })?;
+    Some(line[..at].chars().count())
 }
 
 /// Les éléments de la structure qui touchent `band` (tout, sans bande), depuis la dernière
@@ -544,6 +569,66 @@ impl App {
         self.active = self.tabs.len() - 1;
     }
 
+    /// Les méthodes et fonctions de l'onglet actif que rien n'utilise : leur nom grisé, comme
+    /// dans IntelliJ (code `PhpUnused`, que `@noinspection` et Alt-Entrée font taire). D'après
+    /// les compteurs d'usages précis ; dans le doute, rien : méthodes magiques et
+    /// constructeurs, méthodes qui redéfinissent ou sont redéfinies (marques d'héritage), noms
+    /// appelés par une chaîne (`'x@Classe'`, `[$this, 'x']`), méthodes à attribut (`#[Route]`)
+    /// et tests.
+    pub(super) fn update_unused(&mut self) {
+        let Some(index) = self.indexer.current() else { return };
+        let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
+        let Some(code) = unused_code(t.doc.language) else { return };
+        let Some(path) = t.doc.path.clone() else { return };
+        let key = (Arc::as_ptr(&t.nav.chips.2) as usize, t.nav.chips.0, Arc::as_ptr(&t.nav.marks) as usize, Arc::as_ptr(&index) as usize);
+        if t.nav.unused_key == key {
+            return;
+        }
+        t.nav.unused_key = key;
+        let chips = t.nav.chips.2.clone();
+        let test_file = path.file_stem().is_some_and(|s| s.to_string_lossy().ends_with("Test"));
+        let mut list = Vec::new();
+        let mut classes: Vec<(String, usize)> = Vec::new();
+        let outline = t.doc.outline().to_vec();
+        for it in &outline {
+            while classes.last().is_some_and(|(_, d)| *d >= it.depth) {
+                classes.pop();
+            }
+            let class = classes.last().map(|(n, _)| n.clone());
+            match it.kind {
+                ItemKind::Class => {
+                    classes.push((it.name.clone(), it.depth));
+                    continue;
+                }
+                ItemKind::Method => {}
+                ItemKind::Function if it.depth == 0 => {}
+                _ => continue,
+            }
+            let name = it.name.as_str();
+            if chips.get(&it.line) != Some(&0)
+                || name.starts_with("__")
+                || name == "constructor"
+                || class.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name))
+                || (test_file && name.starts_with("test"))
+                || t.nav.marks.iter().any(|m| m.line == it.line && m.member.is_some())
+                || index.ref_count(&format!("{name}@")) > 0
+                || index.ref_count(&format!("'{name}'")) > 0
+            {
+                continue;
+            }
+            // Un attribut ou une annotation de routage juste au-dessus : appelée par un cadriciel.
+            let above = (it.top_line..it.line).map(|l| t.doc.line_text(l).into_owned()).collect::<Vec<_>>().join("\n");
+            if above.contains("#[") || above.contains("@Route") || above.contains("@api") {
+                continue;
+            }
+            let text = t.doc.line_text(it.line);
+            let Some(col) = name_col(&text, name) else { continue };
+            let what = if class.is_some() { tr!("La méthode `{}()` n'est jamais utilisée", name) } else { tr!("La fonction `{}()` n'est jamais utilisée", name) };
+            list.push(Diagnostic { line: it.line, col, end_line: it.line, end_col: col + name.chars().count(), severity: Severity::Weak, message: format!("{what} [{code}]"), source: crate::editor::UNUSED_SOURCE });
+        }
+        self.put_diags(path, crate::editor::UNUSED_SOURCE, list);
+    }
+
     /// Compteurs d'usages précis des déclarations de l'onglet actif : calculés en arrière-plan
     /// à chaque nouvelle version de l'index, puis rangés par ligne à chaque modification.
     pub(super) fn update_usage_counts(&mut self, ctx: &egui::Context) {
@@ -673,5 +758,30 @@ mod tests {
         h.settle(Duration::from_secs(2));
         assert_eq!(line(&mut h), 3, "$this->base_convert ne mène pas à la méthode");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Méthodes jamais utilisées : grisées (code PhpUnused), sauf celles qu'un appel, une
+    /// chaîne `x@Classe`, un rappel `'x'` ou un `@noinspection PhpUnused` couvrent.
+    #[test]
+    fn unused_methods_are_faded() {
+        let dir = std::env::temp_dir().join(format!("tenet-unused-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = dir.join("client.php");
+        let src = "<?php\nclass Client\n{\n    public function used()\n    {\n    }\n\n    public function orphan()\n    {\n    }\n\n    public function viaJs()\n    {\n    }\n\n    public function viaCallback()\n    {\n    }\n\n    /** @noinspection PhpUnused */\n    public function silenced()\n    {\n    }\n\n    public function __toString(): string\n    {\n        $this->used();\n        return array_map([$this, 'viaCallback'], [])[0] ?? '';\n    }\n}\n";
+        std::fs::write(&a, src).unwrap();
+        std::fs::write(dir.join("engine.js"), "call('viaJs@Client');\n").unwrap();
+        let mut h = Harness::new(&dir, Some(&a));
+        h.open(&a);
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..40 {
+            h.settle(Duration::from_millis(250));
+            names = h.app.active_diagnostics().into_iter().filter(|d| d.fades()).map(|d| d.message).collect();
+            if !names.is_empty() {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].contains("orphan") && names[0].ends_with("[PhpUnused]"), "{names:?}");
     }
 }

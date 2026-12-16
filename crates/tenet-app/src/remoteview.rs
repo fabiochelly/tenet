@@ -117,11 +117,22 @@ impl Remote {
         self.worker(ctx).start(d, Op::Connect);
     }
 
+    /// Se déconnecte ; si c'est le serveur affiché, le panneau revient à la liste des déploiements.
     pub fn disconnect(&mut self, ctx: &egui::Context, d: &Deployment) {
         self.status.remove(&d.id);
         if self.current.as_deref() == Some(&d.id) {
+            self.current = None;
             self.dirs.clear();
             self.expanded.clear();
+            self.errors.clear();
+            self.loading.clear();
+            self.selected = None;
+            self.rename = None;
+            self.create = None;
+            self.delete = None;
+        }
+        if self.password.as_ref().is_some_and(|(id, ..)| *id == d.id) {
+            self.password = None;
         }
         self.worker(ctx).start(d, Op::Disconnect);
     }
@@ -171,6 +182,12 @@ impl Remote {
         };
         for e in events {
             match e {
+                // Arrêté pendant la connexion : la connexion arrivée après coup est refermée.
+                Event::Connected { id, .. } if self.status.get(&id) != Some(&Status::Connecting) => {
+                    if let Some(d) = Self::deploy(deploys, &id).cloned() {
+                        self.worker(ctx).start(&d, Op::Disconnect);
+                    }
+                }
                 Event::Connected { id, result } => match result {
                     Ok(root) => {
                         self.status.insert(id.clone(), Status::Connected(root.clone()));
@@ -391,6 +408,8 @@ impl Remote {
         let width = panel_rect.width();
         let cols = width > 330.0;
         let mut act: Option<(RowAct, String, bool)> = None;
+        // Les dossiers distants des correspondances enregistrées : eux et tout leur contenu sur fond vert.
+        let mapped: Vec<String> = d.mappings.iter().map(|m| m.remote.trim()).filter(|r| !r.is_empty()).map(|r| if r == "/" { r.to_string() } else { r.trim_end_matches('/').to_string() }).collect();
         egui::ScrollArea::vertical().id_salt("side-remote").auto_shrink([false, false]).show_rows(ui, 24.0, rows.len(), |ui, range| {
             for (path, depth, e) in &rows[range] {
                 let is_dir = e.stat.dir;
@@ -398,6 +417,11 @@ impl Remote {
                 let sel = self.selected.as_ref().is_some_and(|(p, _)| p == path);
                 let h = widgets::ease(ctx, resp.id, resp.hovered());
                 let fr = rect.shrink2(vec2(4.0, 0.0));
+                if mapped.iter().any(|m| is_under(path, m)) {
+                    // Sans arrondi et sur l'interligne : un seul bloc pour toute l'arborescence.
+                    let gap = ui.spacing().item_spacing.y / 2.0;
+                    ui.painter().rect_filled(rect.expand2(vec2(0.0, gap)), 0.0, theme::SUCCESS.gamma_multiply(0.12));
+                }
                 if sel {
                     ui.painter().rect_filled(fr, 6.0, theme::mix(theme::FIELD, theme::ACCENT, 0.2));
                 } else if h > 0.0 {
@@ -841,5 +865,24 @@ fn remote_card(ctx: &egui::Context, ui: &mut egui::Ui, name: &str, address: &str
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         resp
+    }
+}
+
+/// `path` est le dossier distant `dir` ou se trouve dessous.
+fn is_under(path: &str, dir: &str) -> bool {
+    dir == "/" || path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_under;
+
+    #[test]
+    fn mapped_subtree() {
+        assert!(is_under("/var/www/site", "/var/www/site"));
+        assert!(is_under("/var/www/site/a/b.php", "/var/www/site"));
+        assert!(!is_under("/var/www/site2", "/var/www/site"));
+        assert!(!is_under("/var/www", "/var/www/site"));
+        assert!(is_under("/etc", "/"));
     }
 }

@@ -40,6 +40,9 @@ pub enum Severity {
     Error,
 }
 
+/// La source des déclarations jamais utilisées (voir `Diagnostic::fades`).
+pub const UNUSED_SOURCE: &str = "inutilisé";
+
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub line: usize,
@@ -52,6 +55,12 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// Déclaration jamais utilisée (méthode, fonction) : son nom est grisé, comme dans IntelliJ,
+    /// au lieu d'être souligné.
+    pub fn fades(&self) -> bool {
+        self.source == UNUSED_SOURCE
+    }
+
     /// Erreur de syntaxe : le fichier ne peut pas être chargé du tout.
     pub fn breaks_syntax(&self) -> bool {
         self.severity == Severity::Error
@@ -2757,6 +2766,10 @@ impl EditorView {
                 }
                 None => Vec::new(),
             };
+            // Méthodes et fonctions jamais utilisées : leur nom grisé.
+            for d in opts.diagnostics.iter().filter(|d| d.fades() && d.line == line) {
+                fade.push((d.col.min(line_len), (if d.end_line == line { d.end_col } else { line_len }).min(line_len)));
+            }
             if let Some(w) = win {
                 fade = fade.into_iter().filter(|f| f.1 > w.c0 && f.0 < w.c1).map(|f| (w.local(f.0), w.local(f.1))).collect();
             }
@@ -3211,12 +3224,14 @@ impl EditorView {
                 };
                 b = b2.max(a + 1);
                 let quiet = d.severity <= Severity::Weak && !opts.loud_weak;
-                if !quiet {
+                if !quiet && !d.fades() {
                     worst = worst.max(Some(d.severity));
                 }
                 for (x0, x1, ry) in segs(a, b.min(line_len)) {
                     let x1 = x1.max(x0 + m.char_w);
-                    if quiet {
+                    if d.fades() {
+                        // Grisé plus haut : rien sous le nom, l'infobulle reste.
+                    } else if quiet {
                         dotted(&text_painter, x0, x1, ry + m.line_h - 2.0, d.severity.color());
                     } else {
                         wavy(&text_painter, x0, x1, ry + m.line_h - 3.0, d.severity.color());
@@ -3233,7 +3248,9 @@ impl EditorView {
                     }
                 }
             }
-            if let Some(sev) = worst {
+            // Une erreur réellement survenue à l'exécution : un éclair à la place du point.
+            let ran = opts.diagnostics.iter().filter(|d| d.source == crate::runtime::SOURCE && d.line == line).map(|d| d.severity).max();
+            if let Some(sev) = worst.max(ran) {
                 let c = pos2(rect.left() + gl.diag_x, y + m.line_h / 2.0);
                 // Cliquable : un halo au survol annonce le menu (ignorer…).
                 let hot = hover_p.is_some_and(|p| (p.x - c.x).abs() <= m.char_w.max(6.0) && p.y >= y && p.y < y + m.line_h);
@@ -3241,7 +3258,12 @@ impl EditorView {
                     painter.circle_filled(c, 7.0, crate::widgets::alpha(sev.color(), 0.18));
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                painter.circle_filled(c, if hot { 3.6 } else { 3.0 }, sev.color());
+                if let Some(rs) = ran {
+                    let s = (m.line_h * 0.72).clamp(9.0, 15.0);
+                    crate::icons::paint(&painter, crate::icons::Icon::Bolt, Rect::from_center_size(c, vec2(s, s)), rs.color());
+                } else {
+                    painter.circle_filled(c, if hot { 3.6 } else { 3.0 }, sev.color());
+                }
             }
             if spark_line == Some(line) {
                 spark_at = Some(pos2(x_of(line_len), row_y(line_len) + m.line_h / 2.0));

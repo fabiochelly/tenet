@@ -102,6 +102,13 @@ pub struct Settings {
     pub inspection_levels: BTreeMap<String, String>,
     /// Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).
     pub usage_counts: bool,
+    /// Erreurs PHP réellement survenues, lues dans le journal du projet (fichier `error_log`,
+    /// `php_errors.log`… ou journaux des conteneurs Docker du projet) et montrées sur leur
+    /// ligne, avec une marque dans la marge.
+    pub runtime_errors: bool,
+    /// Le journal d'erreurs PHP à suivre (chemin absolu ou relatif au projet) ; vide : cherché
+    /// dans le projet, puis dans les conteneurs Docker du projet.
+    pub runtime_log: String,
     /// Aperçu des changements, fichier par fichier, avant d'appliquer une suppression sûre,
     /// une intégration de méthode, un déplacement de membres ou une extraction d'interface.
     pub refactor_preview: bool,
@@ -260,6 +267,8 @@ impl Default for Settings {
             diagnostics_level_by_source: BTreeMap::new(),
             inspection_levels: BTreeMap::new(),
             usage_counts: true,
+            runtime_errors: true,
+            runtime_log: String::new(),
             refactor_preview: true,
             breadcrumbs: false,
             tab_style: "neon".into(),

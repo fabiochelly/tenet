@@ -163,6 +163,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Vista previa de los cambios, archivo por archivo, antes de aplicar una eliminación segura, una integración de método, un movimiento de miembros o una extracción de interfaz.",
     ),
     (
+        "Erreurs PHP réellement survenues, lues dans le journal du projet (fichier `error_log`, `php_errors.log`… ou journaux des conteneurs Docker du projet) et montrées sur leur ligne, avec une marque dans la marge.",
+        "PHP errors that really happened, read from the project's log (an `error_log` or `php_errors.log` file… or the logs of the project's Docker containers) and shown on their line, with a mark in the gutter.",
+        "Errores PHP realmente ocurridos, leídos en el registro del proyecto (archivo `error_log`, `php_errors.log`… o registros de los contenedores Docker del proyecto) y mostrados en su línea, con una marca en el margen.",
+    ),
+    (
+        "Le journal d'erreurs PHP à suivre (chemin absolu ou relatif au projet) ; vide : cherché dans le projet, puis dans les conteneurs Docker du projet.",
+        "The PHP error log to follow (absolute path or relative to the project); empty: looked for in the project, then in the project's Docker containers.",
+        "El registro de errores PHP a seguir (ruta absoluta o relativa al proyecto); vacío: se busca en el proyecto y luego en los contenedores Docker del proyecto.",
+    ),
+    (
         "Nombre d'usages en fin de ligne des classes, fonctions et méthodes (clic : les usages).",
         "Number of usages at the end of the line of classes, functions and methods (click: the usages).",
         "Número de usos al final de la línea de clases, funciones y métodos (clic: los usos).",

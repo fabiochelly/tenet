@@ -1,8 +1,8 @@
-//! Historique local d'un fichier : le texte d'une version, et en bas une frise chronologique.
-//! La molette sur la frise (ou ← →) remonte le temps : le texte change de version, la vue se
-//! place sur ce qui a changé à cet enregistrement, surligné ; la marge dit en quoi chaque ligne
-//! diffère du fichier actuel. « Restaurer » remet la version dans l'éditeur (annulable),
-//! « Comparer » ouvre la comparaison côte à côte.
+//! Historique local d'un fichier, dans son onglet : une frise chronologique en bas de l'éditeur
+//! (Ctrl-H). La molette sur la frise (ou ← →) remonte le temps : le texte de l'éditeur laisse la
+//! place à la version choisie, la vue se place sur ce qui a changé à cet enregistrement,
+//! surligné ; la marge dit en quoi chaque ligne diffère du fichier actuel. « Restaurer » remet la
+//! version dans l'éditeur (annulable), « Comparer » ouvre la comparaison côte à côte.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,8 +42,10 @@ struct Rendered {
     removed: usize,
 }
 
+/// Hauteur de la frise.
+pub const STRIP_H: f32 = 78.0;
+
 pub struct HistoryTab {
-    pub title: String,
     pub path: PathBuf,
     lang: Language,
     entries: Vec<Entry>,
@@ -76,6 +78,12 @@ pub struct HistoryTab {
     jobs: HashMap<usize, Slot<Rendered>>,
     /// La vue attend la version choisie pour se placer sur ses changements (sautant ou non).
     focus_pending: Option<bool>,
+    /// Relire les versions à cette heure (un enregistrement vient d'en ajouter une).
+    reload_at: Option<std::time::Instant>,
+    /// La frise demande à être fermée.
+    pub close_request: bool,
+    /// Ligne en haut de l'éditeur : la version passée s'ouvre au même endroit.
+    pub anchor: f32,
 }
 
 type Slot<T> = Arc<std::sync::Mutex<Option<T>>>;
@@ -101,7 +109,6 @@ pub fn ago(ms: u64) -> String {
 
 impl HistoryTab {
     pub fn new(path: PathBuf, current: &str, live_version: u64) -> Self {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let entries = vec![Entry { ms: None, bytes: current.len(), lines: Arc::new(lines_of(current)) }];
         // Les copies se lisent sur un autre fil : la vue s'ouvre tout de suite.
         let list = crate::history::versions(&path);
@@ -128,8 +135,7 @@ impl HistoryTab {
             slot
         });
         let selected = 0;
-        let mut tab = Self {
-            title: tr!("{} — historique", name),
+        let tab = Self {
             lang: Language::from_path(&path),
             path,
             entries,
@@ -151,8 +157,10 @@ impl HistoryTab {
             listed,
             jobs: HashMap::new(),
             focus_pending: None,
+            reload_at: None,
+            close_request: false,
+            anchor: 0.0,
         };
-        tab.focus_step(true);
         tab
     }
 
@@ -167,12 +175,13 @@ impl HistoryTab {
             && let Some(more) = slot.lock().ok().and_then(|mut s| s.take())
         {
             self.loading = None;
+            // Une relecture (après un enregistrement) remplace les versions déjà là.
+            let keep = self.entries[self.selected].ms;
+            self.entries.truncate(1);
             self.entries.extend(more);
-            // Ouverte sur la version la plus récente, comme avant la lecture en arrière-plan.
-            if self.selected == 0 && self.entries.len() > 1 {
-                self.selected = 1;
-                self.focus_step(true);
-            }
+            self.cache.clear();
+            self.jobs.clear();
+            self.selected = keep.and_then(|ms| self.entries.iter().position(|e| e.ms == Some(ms))).unwrap_or(0);
         }
         let done: Vec<usize> = self.jobs.iter().filter(|(_, s)| s.lock().is_ok_and(|s| s.is_some())).map(|(i, _)| *i).collect();
         for i in done {
@@ -249,8 +258,15 @@ impl HistoryTab {
     fn select(&mut self, i: usize) {
         let i = i.min(self.entries.len() - 1);
         if i != self.selected {
+            // Depuis l'éditeur : la version passée part de l'endroit où on était.
+            if self.selected == 0 {
+                self.scroll = self.anchor;
+                self.target = self.anchor;
+            }
             self.selected = i;
-            self.focus_step(false);
+            if i > 0 {
+                self.focus_step(false);
+            }
         }
     }
 
@@ -261,96 +277,222 @@ impl HistoryTab {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool) {
+    /// Une version autre que l'actuelle est affichée (le texte de l'éditeur est remplacé par
+    /// elle, en lecture seule).
+    pub fn past(&self) -> bool {
+        self.selected > 0
+    }
+
+    /// Le fichier vient d'être enregistré : la frise relit ses versions (la copie s'écrit sur un
+    /// autre fil, d'où le délai).
+    pub fn saved(&mut self) {
+        self.reload_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+    }
+
+    /// Revient à la version actuelle.
+    pub fn back_to_now(&mut self) {
+        self.selected = 0;
+    }
+
+    fn reload(&mut self) {
+        let list = crate::history::versions(&self.path);
+        self.listed = list.len();
+        let slot: Slot<Vec<Entry>> = Default::default();
+        let out = slot.clone();
+        let mut last = self.entries[0].lines.join("\n");
+        std::thread::spawn(move || {
+            let mut entries = Vec::new();
+            for v in list {
+                let Ok(text) = std::fs::read_to_string(&v.file) else { continue };
+                let text = text.replace("\r\n", "\n");
+                if text == last {
+                    continue;
+                }
+                entries.push(Entry { ms: Some(v.ms), bytes: text.len(), lines: Arc::new(lines_of(&text)) });
+                last = text;
+            }
+            if let Ok(mut s) = out.lock() {
+                *s = Some(entries);
+            }
+        });
+        self.loading = Some(slot);
+    }
+
+    /// La frise, en bas de l'éditeur : la version affichée, les actions, et les versions du plus
+    /// ancien (à gauche) à « Maintenant » (à droite). Molette, clic ou glisser : remonter le temps.
+    pub fn strip(&mut self, ui: &mut Ui, strip: Rect) {
         let ctx = ui.ctx().clone();
-        if self.poll() {
+        if let Some(at) = self.reload_at
+            && std::time::Instant::now() >= at
+        {
+            self.reload_at = None;
+            self.reload();
+        }
+        if self.reload_at.is_some() || self.poll() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
-        let full = ui.available_rect_before_wrap();
         let n = self.entries.len();
-        let pad = 10.0;
-        let header_h = 52.0;
-        let strip_h = 86.0;
-        let body = Rect::from_min_max(pos2(full.min.x + pad, full.min.y + pad + header_h + 6.0), pos2(full.max.x - pad, full.max.y - strip_h - pad - 6.0));
-        let strip = Rect::from_min_max(pos2(full.min.x + pad, full.max.y - strip_h - pad), pos2(full.max.x - pad, full.max.y - pad));
-        let row_h = m.line_h;
-        let view_rows = body.height() / row_h;
+        let painter = ui.painter().clone();
+        painter.rect_filled(strip, 0.0, theme::mix(theme::EDITOR_BG, theme::SOLID, 0.7));
+        painter.hline(strip.x_range(), strip.top() + 0.5, Stroke::new(1.0, theme::BORDER));
 
-        // Clavier : ← plus ancien, → plus récent ; Début / Fin ; ↑ ↓ Pages : le texte.
-        let free = ctx.memory(|mm| mm.focused().is_none());
-        if free {
-            let (older, newer, first, last, up, down, pgup, pgdn, restore) = ctx.input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::ArrowLeft),
-                    i.consume_key(Modifiers::NONE, Key::ArrowRight),
-                    i.consume_key(Modifiers::NONE, Key::Home),
-                    i.consume_key(Modifiers::NONE, Key::End),
-                    i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                    i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                    i.consume_key(Modifiers::NONE, Key::PageUp),
-                    i.consume_key(Modifiers::NONE, Key::PageDown),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if older {
-                self.select(self.selected + 1);
-            }
-            if newer && self.selected > 0 {
-                self.select(self.selected - 1);
-            }
-            if first {
-                self.select(n - 1);
-            }
-            if last {
-                self.select(0);
-            }
-            if up {
-                self.target -= 3.0;
-            }
-            if down {
-                self.target += 3.0;
-            }
-            if pgup {
-                self.target -= view_rows * 0.9;
-            }
-            if pgdn {
-                self.target += view_rows * 0.9;
-            }
-            if restore && self.selected > 0 {
-                self.restore_request = Some(self.entries[self.selected].lines.join("\n"));
-            }
-        }
-
-        // Molette : sur la frise, on change de version ; sur le texte, on le fait défiler.
-        let pointer = ui.input(|i| i.pointer.hover_pos());
-        let on_strip = pointer.is_some_and(|p| strip.contains(p));
-        if ui.rect_contains_pointer(full) {
+        // Molette sur la frise : une version par cran, vers le haut on remonte le temps.
+        if ui.rect_contains_pointer(strip) {
             let events = ui.input(|i| i.events.clone());
             let mut steps = 0i32;
             for e in events {
                 if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
                     if modifiers.command {
-                        self.zoom_request += crate::widgets::zoom_steps(&mut self.zoom_acc, unit, delta.y);
                         continue;
                     }
-                    if on_strip {
-                        // Vers le haut : on remonte le temps, une version par cran.
-                        let d = if delta.y != 0.0 { delta.y } else { delta.x };
-                        match unit {
-                            egui::MouseWheelUnit::Point => {
-                                self.wheel_acc += d;
-                                while self.wheel_acc >= 40.0 {
-                                    steps += 1;
-                                    self.wheel_acc -= 40.0;
-                                }
-                                while self.wheel_acc <= -40.0 {
-                                    steps -= 1;
-                                    self.wheel_acc += 40.0;
-                                }
+                    let d = if delta.y != 0.0 { delta.y } else { delta.x };
+                    match unit {
+                        egui::MouseWheelUnit::Point => {
+                            self.wheel_acc += d;
+                            while self.wheel_acc >= 40.0 {
+                                steps += 1;
+                                self.wheel_acc -= 40.0;
                             }
-                            _ if d != 0.0 => steps += (d.abs().round().max(1.0) * d.signum()) as i32,
-                            _ => {}
+                            while self.wheel_acc <= -40.0 {
+                                steps -= 1;
+                                self.wheel_acc += 40.0;
+                            }
                         }
+                        _ if d != 0.0 => steps += (d.abs().round().max(1.0) * d.signum()) as i32,
+                        _ => {}
+                    }
+                }
+            }
+            if steps != 0 {
+                let to = (self.selected as i32 + steps).clamp(0, n as i32 - 1) as usize;
+                self.select(to);
+            }
+        }
+
+        // ---- ligne du haut : la version affichée et son écart, les actions
+        let cy = strip.top() + 15.0;
+        let i = self.selected;
+        let mut job = egui::text::LayoutJob::default();
+        let small = FontId::proportional(11.5);
+        let fmt = |c: Color32| egui::TextFormat::simple(small.clone(), c);
+        let semi = |c: Color32| egui::TextFormat::simple(widgets::semibold(11.5), c);
+        icons::paint(&painter, icons::Icon::History, Rect::from_center_size(pos2(strip.min.x + 18.0, cy), vec2(13.0, 13.0)), if i > 0 { theme::ACCENT_TEXT } else { theme::MUTED });
+        match self.entries[i].ms {
+            None => {
+                job.append(t("Maintenant"), 0.0, semi(theme::TEXT));
+                let count = if self.loading.is_some() { self.listed } else { n - 1 };
+                let hint = if count == 0 { t("aucune version enregistrée : chaque enregistrement en garde une, pendant 3 mois").to_string() } else { tr!("{} versions sur 3 mois  ·  molette, clic ou glisser sur la frise : remonter le temps", count) };
+                job.append(&format!("   {hint}"), 0.0, fmt(theme::FAINT));
+            }
+            Some(ms) => {
+                job.append(&crate::history::format_ms(ms, true), 0.0, semi(theme::TEXT));
+                job.append(&format!("  ·  {}", ago(ms)), 0.0, fmt(theme::MUTED));
+                if let Some(r) = self.cache.get(&i) {
+                    if r.added == 0 && r.removed == 0 {
+                        job.append(&format!("  ·  {}", t("identique à la version actuelle")), 0.0, fmt(theme::FAINT));
+                    } else {
+                        job.append("  ·  ", 0.0, fmt(theme::FAINT));
+                        job.append(&format!("−{} ", r.removed), 0.0, semi(theme::DANGER));
+                        job.append(&format!("+{}", r.added), 0.0, semi(theme::SUCCESS));
+                        job.append(&format!(" {}", t("par rapport à l'actuel")), 0.0, fmt(theme::FAINT));
+                    }
+                }
+                job.append(&format!("   {}", t("← → versions  ·  Entrée : restaurer  ·  Échap : revenir")), 0.0, fmt(theme::FAINT));
+            }
+        }
+        let g = painter.layout_job(job);
+        painter.with_clip_rect(Rect::from_min_max(strip.min, pos2(strip.max.x - 250.0, strip.max.y))).galley(pos2(strip.min.x + 32.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+
+        // Boutons à droite.
+        let mut rx = strip.max.x - 8.0;
+        let mut button = |label: &str, primary: bool, id: &str| -> bool {
+            let g = painter.layout_no_wrap(label.to_string(), widgets::semibold(11.5), theme::TEXT);
+            let w = if label.chars().count() == 1 { 22.0 } else { g.size().x + 18.0 };
+            let r = Rect::from_min_max(pos2(rx - w, cy - 11.0), pos2(rx, cy + 11.0));
+            let resp = ui.interact(r, ui.scope_id().with(id), Sense::click());
+            let h = widgets::ease(&ctx, resp.id, resp.hovered());
+            let fill = if primary { theme::mix(theme::ACCENT, theme::ACCENT_TEXT, h * 0.25) } else { theme::mix(theme::SOLID, theme::RAISE_2, h) };
+            painter.rect(r, 6.0, fill, Stroke::new(1.0, if primary { theme::ACCENT } else { theme::mix(theme::BORDER, theme::BORDER_STRONG, h) }), StrokeKind::Inside);
+            let c = if primary { Color32::WHITE } else { theme::mix(theme::MUTED, theme::TEXT, h) };
+            painter.galley(pos2(r.center().x - g.size().x / 2.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, c);
+            rx = r.min.x - 6.0;
+            resp.clicked()
+        };
+        if button("×", false, "tl-close") {
+            self.close_request = true;
+        }
+        if i > 0 {
+            if button(t("Restaurer"), true, "tl-restore") {
+                self.restore_request = Some(self.entries[i].lines.join("\n"));
+            }
+            if button(t("Comparer"), false, "tl-compare") {
+                self.compare_request = Some((self.label(i), self.entries[i].lines.join("\n")));
+            }
+            if button(t("Maintenant"), false, "tl-now") {
+                self.select(0);
+            }
+        }
+
+        // ---- la frise
+        let band = Rect::from_min_max(pos2(strip.min.x, strip.top() + 28.0), strip.max);
+        self.timeline(ui, band);
+    }
+
+    /// Le texte d'une version passée, à la place de l'éditeur (`selected > 0`).
+    pub fn body(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool, body: Rect) {
+        let ctx = ui.ctx().clone();
+        let row_h = m.line_h;
+        let view_rows = (body.height() - 8.0) / row_h;
+
+        // Clavier : ← plus ancien, → plus récent ; ↑ ↓ Pages : le texte ; Entrée restaure ;
+        // Échap revient à maintenant. L'éditeur n'est pas affiché : ces touches sont à la frise.
+        let (older, newer, up, down, pgup, pgdn, restore, escape) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(Modifiers::NONE, Key::ArrowRight),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::PageUp),
+                i.consume_key(Modifiers::NONE, Key::PageDown),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if older {
+            self.select(self.selected + 1);
+        }
+        if newer {
+            self.select(self.selected - 1);
+        }
+        if escape {
+            self.select(0);
+        }
+        if up {
+            self.target -= 3.0;
+        }
+        if down {
+            self.target += 3.0;
+        }
+        if pgup {
+            self.target -= view_rows * 0.9;
+        }
+        if pgdn {
+            self.target += view_rows * 0.9;
+        }
+        if restore && self.selected > 0 {
+            self.restore_request = Some(self.entries[self.selected].lines.join("\n"));
+        }
+        if self.selected == 0 {
+            return;
+        }
+
+        // Molette : le texte défile ; Ctrl-molette : zoom.
+        if ui.rect_contains_pointer(body) {
+            let events = ui.input(|i| i.events.clone());
+            for e in events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+                    if modifiers.command {
+                        self.zoom_request += crate::widgets::zoom_steps(&mut self.zoom_acc, unit, delta.y);
                         continue;
                     }
                     let delta = if modifiers.shift { vec2(delta.y, delta.x) } else { delta };
@@ -365,10 +507,6 @@ impl HistoryTab {
                         self.scroll = self.target;
                     }
                 }
-            }
-            if steps != 0 {
-                let to = (self.selected as i32 + steps).clamp(0, n as i32 - 1) as usize;
-                self.select(to);
             }
         }
 
@@ -387,64 +525,9 @@ impl HistoryTab {
         }
 
         let painter = ui.painter().clone();
-
-        // ---- en-tête : fichier, version, écart avec l'actuel, actions
-        let hr = Rect::from_min_size(pos2(full.min.x + pad, full.min.y + pad), vec2(full.width() - 2.0 * pad, header_h));
-        painter.rect(hr, 8.0, theme::SOLID, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
-        let cy = hr.center().y;
-        let name = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        icons::paint_color(&painter, icons::file_icon(&name), Rect::from_min_size(pos2(hr.min.x + 14.0, cy - 8.0), vec2(16.0, 16.0)));
-        let g = painter.layout_no_wrap(name, widgets::medium(14.0), theme::TEXT);
-        let mut x = hr.min.x + 40.0;
-        let gw = g.size().x;
-        painter.galley(pos2(x, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
-        x += gw + 12.0;
-        let (pill_text, pill_fill, pill_color) = match self.entries[i].ms {
-            None => (t("version actuelle").to_string(), theme::mix(theme::SOLID, theme::ACCENT, 0.22), theme::ACCENT_TEXT),
-            Some(ms) => (format!("{}  ·  {}", crate::history::format_ms(ms, true), ago(ms)), theme::RAISE_2, theme::TEXT),
-        };
-        let lg = painter.layout_no_wrap(pill_text, FontId::proportional(12.0), pill_color);
-        let pill = Rect::from_min_size(pos2(x, cy - 11.0), vec2(lg.size().x + 18.0, 22.0));
-        painter.rect_filled(pill, 11.0, pill_fill);
-        painter.galley(pos2(pill.min.x + 9.0, widgets::snap(&ctx, cy - lg.size().y / 2.0)), lg, pill_color);
-        x = pill.max.x + 14.0;
-        if let Some(r) = self.cache.get(&i)
-            && i > 0
-        {
-            let mut job = egui::text::LayoutJob::default();
-            if r.added == 0 && r.removed == 0 {
-                job.append(t("identique à la version actuelle"), 0.0, egui::TextFormat::simple(FontId::proportional(12.0), theme::FAINT));
-            } else {
-                job.append(t("par rapport à l'actuel : "), 0.0, egui::TextFormat::simple(FontId::proportional(12.0), theme::FAINT));
-                job.append(&format!("−{} ", r.removed), 0.0, egui::TextFormat::simple(widgets::semibold(12.0), theme::DANGER));
-                job.append(&format!("+{}", r.added), 0.0, egui::TextFormat::simple(widgets::semibold(12.0), theme::SUCCESS));
-            }
-            let g = painter.layout_job(job);
-            painter.galley(pos2(x, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::FAINT);
-        }
-        // Boutons à droite.
-        let mut rx = hr.max.x - 10.0;
-        let mut button = |label: &str, primary: bool, enabled: bool, id: &str| -> bool {
-            let g = painter.layout_no_wrap(label.to_string(), widgets::semibold(12.0), if enabled { theme::TEXT } else { theme::FAINT });
-            let r = Rect::from_min_max(pos2(rx - g.size().x - 24.0, cy - 14.0), pos2(rx, cy + 14.0));
-            let resp = ui.interact(r, ui.scope_id().with(id), if enabled { Sense::click() } else { Sense::hover() });
-            let h = widgets::ease(&ctx, resp.id, resp.hovered() && enabled);
-            let fill = if primary && enabled { theme::mix(theme::ACCENT, theme::ACCENT_TEXT, h * 0.25) } else { theme::mix(theme::RAISE, theme::RAISE_2, h) };
-            painter.rect(r, 7.0, fill, Stroke::new(1.0, if primary && enabled { theme::ACCENT } else { theme::BORDER_STRONG }), StrokeKind::Inside);
-            painter.galley(pos2(r.min.x + 12.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, if primary && enabled { Color32::WHITE } else if enabled { theme::TEXT } else { theme::FAINT });
-            rx = r.min.x - 8.0;
-            enabled && resp.clicked()
-        };
-        if button(t("Restaurer cette version"), true, i > 0, "hist-restore") {
-            self.restore_request = Some(self.entries[i].lines.join("\n"));
-        }
-        if button(t("Comparer avec l'actuel"), false, i > 0, "hist-compare") {
-            self.compare_request = Some((self.label(i), self.entries[i].lines.join("\n")));
-        }
-
-        // ---- texte de la version
-        painter.rect(body, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
-        let clip = body.shrink(1.0);
+        // Un voile d'accent sur le fond : on regarde le passé.
+        painter.rect_filled(body, 0.0, theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.035));
+        let clip = body;
         let pt = painter.with_clip_rect(clip);
         let digits = total.to_string().len().max(3);
         let gutter_w = (digits as f32 + 3.0) * m.char_w;
@@ -464,14 +547,14 @@ impl HistoryTab {
         let Some(r) = self.cache.get(&i) else {
             // Préparée sur un autre fil : bientôt là.
             painter.text(body.center(), Align2::CENTER_CENTER, t("Chargement…"), FontId::proportional(13.0), theme::FAINT);
-            self.timeline(ui, strip);
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
             return;
         };
         let lines = self.entries[i].lines.clone();
         let step_fill = theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.13);
         for line in first..last {
             let y = body.top() + 4.0 + (line as f32 - first as f32 - frac) * row_h;
-            let lr = Rect::from_min_max(pos2(body.min.x + 1.0, y), pos2(body.max.x - 1.0, y + row_h));
+            let lr = Rect::from_min_max(pos2(body.min.x, y), pos2(body.max.x, y + row_h));
             if r.step.get(line).copied().unwrap_or(false) {
                 pt.rect_filled(lr, 0.0, step_fill);
                 pt.rect_filled(Rect::from_min_size(lr.min, vec2(2.0, row_h)), 0.0, theme::ACCENT);
@@ -486,8 +569,7 @@ impl HistoryTab {
                 pt.rect_filled(Rect::from_min_size(pos2(code_x - 10.0, y + 1.0), vec2(3.0, row_h - 2.0)), 1.0, c);
             }
             if r.gone_before.binary_search(&line).is_ok() {
-                let ty = y;
-                pt.add(egui::Shape::convex_polygon(vec![pos2(code_x - 11.0, ty - 4.0), pos2(code_x - 5.0, ty), pos2(code_x - 11.0, ty + 4.0)], theme::GIT_DELETED, Stroke::NONE));
+                pt.add(egui::Shape::convex_polygon(vec![pos2(code_x - 11.0, y - 4.0), pos2(code_x - 5.0, y), pos2(code_x - 11.0, y + 4.0)], theme::GIT_DELETED, Stroke::NONE));
             }
             pt.text(pos2(code_x - 16.0, y + row_h / 2.0), Align2::RIGHT_CENTER, (line + 1).to_string(), m.font.clone(), if r.step.get(line).copied().unwrap_or(false) { theme::MUTED } else { theme::LINE_NUMBER });
             let spans = r.spans.get(&line).map_or(&[][..], |v| v.as_slice());
@@ -517,24 +599,19 @@ impl HistoryTab {
             let b = lane.top() + lane.height() * ((self.scroll + view_rows) / total as f32).min(1.0);
             pt.rect_filled(Rect::from_min_max(pos2(lane.min.x - 1.0, a), pos2(lane.max.x + 1.0, b.max(a + 6.0))), 2.0, Color32::from_white_alpha(22));
         }
-        if n == 1 {
-            painter.text(body.center(), Align2::CENTER_CENTER, t("Pas encore de version enregistrée : chaque enregistrement en ajoute une"), FontId::proportional(13.0), theme::FAINT);
-        }
-
-        // ---- frise chronologique
-        self.timeline(ui, strip);
+        // Un liseré d'accent : ce n'est pas le fichier actuel, et il n'est pas modifiable.
+        painter.rect_stroke(body.shrink(0.5), 0.0, Stroke::new(1.0, theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.45)), StrokeKind::Inside);
     }
 
     fn timeline(&mut self, ui: &mut Ui, strip: Rect) {
         let ctx = ui.ctx().clone();
         let painter = ui.painter().clone();
         let n = self.entries.len();
-        painter.rect(strip, 8.0, theme::SOLID, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
         let inner = strip.shrink2(vec2(28.0, 0.0));
         // Du plus ancien (à gauche) au plus récent (« Maintenant », à droite), à pas réguliers.
         let gap = (inner.width() / (n.max(2) - 1) as f32).clamp(22.0, 90.0);
         let span = gap * (n.max(1) - 1) as f32;
-        let track_y = strip.top() + 46.0;
+        let track_y = strip.top() + 26.0;
         // Défilement : la version choisie reste visible.
         let max_off = (span - inner.width()).max(0.0);
         let x_raw = |k: usize| span - k as f32 * gap;
@@ -583,8 +660,8 @@ impl HistoryTab {
             if let Some(ms) = self.entries[k].ms {
                 let day = crate::history::format_ms(ms, false);
                 if day != last_day {
-                    pt.vline(x - gap / 2.0, (track_y + 10.0)..=(strip.bottom() - 8.0), Stroke::new(1.0, theme::BORDER));
-                    pt.text(pos2(x - gap / 2.0 + 5.0, strip.bottom() - 14.0), Align2::LEFT_CENTER, &day, FontId::proportional(11.0), theme::FAINT);
+                    pt.vline(x - gap / 2.0, (track_y + 9.0)..=(strip.bottom() - 4.0), Stroke::new(1.0, theme::BORDER));
+                    pt.text(pos2(x - gap / 2.0 + 5.0, strip.bottom() - 9.0), Align2::LEFT_CENTER, &day, FontId::proportional(11.0), theme::FAINT);
                     last_day = day;
                 }
             }
@@ -604,7 +681,7 @@ impl HistoryTab {
                 };
                 let c = if sel { theme::TEXT } else { theme::MUTED };
                 let font = if sel { widgets::semibold(12.0) } else { FontId::proportional(11.5) };
-                pt.text(pos2(x, track_y - 18.0), Align2::CENTER_CENTER, text, font, c);
+                pt.text(pos2(x, track_y - 14.0), Align2::CENTER_CENTER, text, font, c);
             }
             if hot && let Some(ms) = self.entries[k].ms {
                 let tip = format!("{}  ·  {}  ·  {:.1} Ko", crate::history::format_ms(ms, true), ago(ms), self.entries[k].bytes as f64 / 1024.0);
@@ -613,10 +690,6 @@ impl HistoryTab {
                 });
             }
         }
-        // Aide, à gauche.
-        let hint = tr!("{} versions  ·  molette sur la frise ou ← → : remonter le temps  ·  Entrée : restaurer", n - 1);
-        let g = painter.layout_no_wrap(hint, FontId::proportional(11.0), theme::FAINT);
-        pt.galley(pos2(strip.min.x + 14.0, strip.top() + 7.0), g, theme::FAINT);
         if resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
@@ -676,7 +749,6 @@ mod tests {
     #[test]
     fn step_marks_lines_changed_by_a_save() {
         let mut tab = HistoryTab {
-            title: String::new(),
             path: PathBuf::from("x.txt"),
             lang: Language::Plain,
             entries: vec![
@@ -702,6 +774,9 @@ mod tests {
             listed: 2,
             jobs: HashMap::new(),
             focus_pending: None,
+            reload_at: None,
+            close_request: false,
+            anchor: 0.0,
         };
         tab.render(1);
         tab.render(2);

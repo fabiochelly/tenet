@@ -1,7 +1,7 @@
 //! La fenêtre des déploiements : la liste (commune à tous les projets) à gauche, la fiche
 //! choisie à droite (connexion SSH, correspondances, usage par le projet ouvert).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tenet_db::config::SshAuth;
@@ -31,12 +31,17 @@ pub struct DeployWindow {
     hosts: Option<Vec<SshHost>>,
     /// Résultat du dernier test, par déploiement.
     pub tests: HashMap<String, Option<Result<String, String>>>,
+    /// Un test vient d'être lancé : le formulaire défile jusqu'à son statut, jusqu'au résultat.
+    reveal_test: bool,
     message: Option<(String, bool)>,
     /// Suppression demandée : un second clic confirme.
     confirm_delete: bool,
     dirty: bool,
     /// Le parcours du serveur ouvert sous une correspondance.
     browse: Option<Browse>,
+    /// Où le parcours s'est dessiné (image précédente) : la molette au-dessus ne fait défiler
+    /// que lui, pas la fiche.
+    browse_rect: Option<Rect>,
 }
 
 /// Parcours des dossiers distants, pour le chemin d'une correspondance.
@@ -46,12 +51,42 @@ struct Browse {
     mapping: usize,
     /// Le dossier demandé, en attente de réponse.
     pending: Option<String>,
-    /// Le dossier affiché (absolu) et ses sous-dossiers.
+    /// La demande en attente change la racine de l'arbre (sinon elle ouvre un nœud).
+    rooting: bool,
+    /// La racine de l'arbre (absolue) ; vide avant la première réponse.
     dir: String,
-    dirs: Vec<String>,
+    /// Les sous-dossiers déjà lus, par dossier absolu.
+    children: HashMap<String, Vec<String>>,
+    /// Les nœuds ouverts.
+    expanded: HashSet<String>,
+    /// Le dossier choisi (« Choisir ce dossier »).
+    selected: String,
     error: Option<String>,
     /// Le chemin saisi n'existe pas : repartir du dossier de connexion.
     retry_home: bool,
+    /// Amener le parcours entier dans la vue (à l'ouverture, une fois chargé).
+    reveal: bool,
+    /// Le nœud qu'on vient d'ouvrir : ses sous-dossiers sont amenés dans la vue.
+    reveal_node: Option<String>,
+}
+
+impl Browse {
+    fn new(id: &str, mapping: usize) -> Self {
+        Browse {
+            id: id.to_string(),
+            mapping,
+            pending: None,
+            rooting: true,
+            dir: String::new(),
+            children: HashMap::new(),
+            expanded: HashSet::new(),
+            selected: String::new(),
+            error: None,
+            retry_home: false,
+            reveal: true,
+            reveal_node: None,
+        }
+    }
 }
 
 impl DeployWindow {
@@ -81,9 +116,22 @@ impl DeployWindow {
         b.pending = None;
         match result {
             Ok((dir, dirs)) => {
-                b.dir = dir;
-                b.dirs = dirs;
+                b.children.insert(dir.clone(), dirs);
                 b.error = None;
+                if b.rooting {
+                    // Remonter d'un cran garde l'ancienne racine ouverte sous la nouvelle.
+                    if !b.dir.is_empty() {
+                        b.expanded.insert(b.dir.clone());
+                    }
+                    if b.selected.is_empty() {
+                        b.selected = dir.clone();
+                    }
+                    b.expanded.insert(dir.clone());
+                    b.dir = dir;
+                } else {
+                    b.expanded.insert(dir.clone());
+                    b.reveal_node = Some(dir);
+                }
             }
             // Le chemin saisi est introuvable : le dossier de connexion, avec l'erreur affichée.
             Err(e) => {
@@ -244,11 +292,18 @@ impl DeployWindow {
 
     fn list(&mut self, ui: &mut Ui, rect: Rect, root: &Path) {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 10.0))));
+        // Dupliquer et supprimer : deux icônes sur la fiche survolée (la corbeille rougit et
+        // attend un second clic pour supprimer).
+        let mut duplicate = None;
+        let mut delete = None;
+        let hover_list = child.rect_contains_pointer(rect);
         egui::ScrollArea::vertical().id_salt("deploy-list").auto_shrink([false, false]).max_height(rect.height() - 60.0).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             for (i, d) in self.config.deployments.iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-                let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+                let confirming = self.confirm_delete && i == self.selected;
+                let row_hover = hover_list && ui.rect_contains_pointer(r);
+                let h = widgets::ease(ui.ctx(), resp.id, row_hover);
                 let sel = i == self.selected;
                 if sel {
                     ui.painter().rect_filled(r, 8.0, theme::mix(theme::FIELD, theme::ACCENT, 0.18));
@@ -259,13 +314,43 @@ impl DeployWindow {
                 let dot = if used { theme::SUCCESS } else { theme::FAINT };
                 ui.painter().circle_filled(pos2(r.left() + 16.0, r.top() + 18.0), 3.5, dot);
                 let name = if d.name.is_empty() { t("(sans nom)").to_string() } else { d.name.clone() };
-                ui.painter().text(pos2(r.left() + 30.0, r.top() + 18.0), Align2::LEFT_CENTER, name, widgets::medium(13.5), theme::TEXT);
                 let addr = if d.ssh.host.is_empty() { t("hôte à renseigner").to_string() } else { d.address() };
-                ui.painter().text(pos2(r.left() + 30.0, r.top() + 36.0), Align2::LEFT_CENTER, addr, FontId::proportional(12.0), theme::MUTED);
-                if used {
+                // Nom et adresse s'arrêtent avant les icônes (ou la pastille) : « … » au-delà.
+                let icons_shown = row_hover || confirming;
+                let pill_w = if used && !icons_shown { ui.painter().layout_no_wrap(t("ce projet").to_string(), FontId::proportional(10.5), theme::SUCCESS).size().x + 14.0 + 18.0 } else { 0.0 };
+                let right: f32 = if icons_shown { 76.0 } else { 10.0 };
+                let room = |extra: f32| (r.width() - 30.0 - right.max(extra)).max(20.0);
+                for (text, font, color, y, room) in [(name, widgets::medium(13.5), theme::TEXT, 18.0, room(pill_w)), (addr, FontId::proportional(12.0), theme::MUTED, 36.0, room(0.0))] {
+                    let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+                    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                    let g = ui.painter().layout_job(job);
+                    ui.painter().galley(pos2(r.left() + 30.0, widgets::snap(ui.ctx(), r.top() + y - g.size().y / 2.0)), g, color);
+                }
+                let mut on_icon = false;
+                if row_hover || confirming {
+                    let trash = Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), vec2(26.0, 26.0));
+                    let copy = Rect::from_center_size(pos2(trash.center().x - 30.0, r.center().y), vec2(26.0, 26.0));
+                    let cresp = widgets::icon_button(ui, copy, Id::unique(("deploy-dup", i)), Icon::Copy, 14.0, false).on_hover_text(t("Dupliquer"));
+                    if cresp.clicked() {
+                        duplicate = Some(i);
+                    }
+                    let tid = Id::unique(("deploy-del", i));
+                    let tresp = if confirming {
+                        let tr_ = ui.interact(trash, tid, Sense::click());
+                        ui.painter().rect_filled(trash, 6.0, theme::DANGER.gamma_multiply(if tr_.hovered() { 0.35 } else { 0.22 }));
+                        icons::paint(ui.painter(), Icon::Trash, Rect::from_center_size(trash.center(), vec2(14.0, 14.0)), theme::DANGER);
+                        tr_.on_hover_text(t("Confirmer la suppression"))
+                    } else {
+                        widgets::icon_button(ui, trash, tid, Icon::Trash, 14.0, false).on_hover_text(t("Supprimer"))
+                    };
+                    if tresp.clicked() {
+                        delete = Some(i);
+                    }
+                    on_icon = cresp.hovered() || tresp.hovered();
+                } else if used {
                     pill(ui.painter(), pos2(r.right() - 10.0, r.top() + 18.0), &t("ce projet"), theme::SUCCESS);
                 }
-                if resp.clicked() {
+                if resp.clicked() && !on_icon {
                     self.selected = i;
                     self.confirm_delete = false;
                 }
@@ -275,6 +360,22 @@ impl DeployWindow {
                 ui.label(egui::RichText::new(t("Aucun déploiement. Créez-en un, ou importez ceux d'IntelliJ.")).color(theme::MUTED).size(12.5));
             }
         });
+        if let Some(i) = delete {
+            if self.confirm_delete && self.selected == i {
+                let id = self.config.deployments[i].id.clone();
+                self.config.remove(&id);
+                self.selected = self.selected.min(self.config.deployments.len().saturating_sub(1));
+                self.browse = None;
+                self.confirm_delete = false;
+                self.dirty = true;
+            } else {
+                self.selected = i;
+                self.confirm_delete = true;
+            }
+        }
+        if let Some(i) = duplicate {
+            self.duplicate(i, root);
+        }
         let add = Rect::from_min_size(pos2(rect.left() + 10.0, rect.bottom() - 44.0), vec2(rect.width() - 20.0, 32.0));
         if button(ui, add, "deploy-new", &t("Nouveau déploiement"), Some(Icon::Plus), false).clicked() {
             let mut d = Deployment::new(&t("Nouveau déploiement"));
@@ -287,6 +388,28 @@ impl DeployWindow {
         }
     }
 
+    /// Copie la fiche `i` (telle qu'à l'écran : la fiche suit chaque frappe) sous un nouvel
+    /// identifiant, juste après l'originale ; le secret saisi (pas encore scellé) la suit, le
+    /// scellé est copié avec elle.
+    fn duplicate(&mut self, i: usize, root: &Path) {
+        let Some(d) = self.config.deployments.get(i).cloned() else { return };
+        let mut copy = d.clone();
+        copy.id = Deployment::new("").id;
+        copy.name = tr!("{} (copie)", if d.name.is_empty() { t("(sans nom)").to_string() } else { d.name.clone() });
+        copy.origin.clear();
+        if let Some(plain) = self.secrets.get(&d.id).cloned() {
+            self.secrets.insert(copy.id.clone(), plain);
+        }
+        if self.config.uses(root, &d.id) {
+            self.config.set_used(root, &copy.id, true);
+        }
+        self.selected = i + 1;
+        self.config.deployments.insert(self.selected, copy);
+        self.browse = None;
+        self.confirm_delete = false;
+        self.dirty = true;
+    }
+
     fn form(&mut self, ui: &mut Ui, rect: Rect, root: &Path) -> Option<Request> {
         let mut req = None;
         let mut req_browse: Option<Request> = None;
@@ -297,9 +420,11 @@ impl DeployWindow {
         let mut d2 = d.clone();
         let mut used = self.config.uses(root, &d.id);
         let used_before = used;
-        let mut delete = false;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(24.0, 16.0))));
-        egui::ScrollArea::vertical().id_salt(("deploy-form", d.id.clone())).auto_shrink([false, false]).show(&mut child, |ui| {
+        let over_browser = self.browse.is_some() && self.browse_rect.zip(ui.ctx().pointer_hover_pos()).is_some_and(|(r, p)| r.contains(p));
+        let wheel = egui::containers::scroll_area::ScrollSource { mouse_wheel: !over_browser, ..egui::containers::scroll_area::ScrollSource::ALL };
+        let browse_max = rect.height() * 0.7;
+        egui::ScrollArea::vertical().id_salt(("deploy-form", d.id.clone())).scroll_source(wheel).auto_shrink([false, false]).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             let w = ui.available_width();
             label(ui, &t("Nom"));
@@ -383,7 +508,8 @@ impl DeployWindow {
             section(ui, &t("Correspondances"));
             ui.label(egui::RichText::new(t("Un fichier ou un dossier local, et son chemin sur le serveur. Le plus précis l'emporte.")).color(theme::FAINT).size(12.0));
             let mut remove = None;
-            let mut browse_at: Option<(usize, String)> = None;
+            // (correspondance, dossier, change la racine)
+            let mut browse_at: Option<(usize, String, bool)> = None;
             let mut browse_close = false;
             for (i, m) in d2.mappings.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -404,7 +530,7 @@ impl DeployWindow {
                         if open_here {
                             browse_close = true;
                         } else {
-                            browse_at = Some((i, m.remote.trim().to_string()));
+                            browse_at = Some((i, m.remote.trim().to_string(), true));
                         }
                     }
                     let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
@@ -417,8 +543,11 @@ impl DeployWindow {
                     ui.label(egui::RichText::new(tr!("introuvable en local : {}", m.local.display())).color(theme::WARNING).size(11.5));
                 }
                 if let Some(b) = self.browse.as_mut().filter(|b| b.id == d.id && b.mapping == i) {
-                    match browser(ui, b, w) {
-                        Some(BrowseAction::Go(dir)) => browse_at = Some((i, dir)),
+                    let (action, r) = browser(ui, b, w, browse_max);
+                    self.browse_rect = Some(r);
+                    match action {
+                        Some(BrowseAction::Go(dir)) => browse_at = Some((i, dir, true)),
+                        Some(BrowseAction::Expand(dir)) => browse_at = Some((i, dir, false)),
                         Some(BrowseAction::Choose(dir)) => {
                             m.remote = dir;
                             browse_close = true;
@@ -430,19 +559,21 @@ impl DeployWindow {
             }
             if let Some(b) = self.browse.as_mut().filter(|b| b.id == d.id && b.retry_home) {
                 b.retry_home = false;
-                browse_at = Some((b.mapping, String::new()));
+                browse_at = Some((b.mapping, String::new(), true));
             }
             if browse_close || remove.is_some() {
                 self.browse = None;
+                self.browse_rect = None;
             }
-            if let Some((i, dir)) = browse_at {
+            if let Some((i, dir, rooting)) = browse_at {
                 match self.with_secrets(&d2) {
                     Ok(conn) => {
-                        let b = self.browse.get_or_insert_with(|| Browse { id: d.id.clone(), mapping: i, pending: None, dir: String::new(), dirs: Vec::new(), error: None, retry_home: false });
+                        let b = self.browse.get_or_insert_with(|| Browse::new(&d.id, i));
                         if b.id != d.id || b.mapping != i {
-                            *b = Browse { id: d.id.clone(), mapping: i, pending: None, dir: String::new(), dirs: Vec::new(), error: None, retry_home: false };
+                            *b = Browse::new(&d.id, i);
                         }
                         b.pending = Some(dir.clone());
+                        b.rooting = rooting;
                         if !dir.is_empty() {
                             b.error = None;
                         }
@@ -466,35 +597,24 @@ impl DeployWindow {
                 if ui.add(egui::Button::new(egui::RichText::new(t("Tester la connexion")).color(theme::TEXT)).min_size(vec2(150.0, 28.0)).corner_radius(6.0)).clicked() {
                     req = Some(());
                 }
-                ui.add_space(8.0);
-                let label = if self.confirm_delete { t("Confirmer la suppression") } else { t("Supprimer") };
-                if ui.add(egui::Button::new(egui::RichText::new(label).color(theme::DANGER)).min_size(vec2(110.0, 28.0)).corner_radius(6.0)).clicked() {
-                    if self.confirm_delete {
-                        delete = true;
-                    }
-                    self.confirm_delete = !self.confirm_delete;
-                }
             });
-            match self.tests.get(&d.id) {
-                Some(None) => {
-                    ui.label(egui::RichText::new(t("Connexion en cours…")).color(theme::MUTED).size(12.5));
+            let status = match self.tests.get(&d.id) {
+                Some(None) => Some(ui.label(egui::RichText::new(t("Connexion en cours…")).color(theme::MUTED).size(12.5))),
+                Some(Some(Ok(m))) => Some(ui.label(egui::RichText::new(format!("✓ {m}")).color(theme::SUCCESS).size(12.5))),
+                Some(Some(Err(e))) => Some(ui.label(egui::RichText::new(format!("✕ {e}")).color(theme::DANGER).size(12.5))),
+                None => None,
+            };
+            // Le statut du test, sous les boutons, est souvent hors de vue : on l'y amène.
+            if self.reveal_test
+                && let Some(r) = status
+            {
+                ui.add_space(8.0);
+                r.scroll_to_me(Some(egui::Align::Max));
+                if matches!(self.tests.get(&d.id), Some(Some(_))) {
+                    self.reveal_test = false;
                 }
-                Some(Some(Ok(m))) => {
-                    ui.label(egui::RichText::new(format!("✓ {m}")).color(theme::SUCCESS).size(12.5));
-                }
-                Some(Some(Err(e))) => {
-                    ui.label(egui::RichText::new(format!("✕ {e}")).color(theme::DANGER).size(12.5));
-                }
-                None => {}
             }
         });
-        if delete {
-            self.config.remove(&d.id);
-            self.selected = self.selected.min(self.config.deployments.len().saturating_sub(1));
-            self.confirm_delete = false;
-            self.dirty = true;
-            return None;
-        }
         if d2 != d {
             self.config.deployments[self.selected] = d2.clone();
             self.dirty = true;
@@ -513,6 +633,7 @@ impl DeployWindow {
                 }
             };
             self.tests.insert(d.id.clone(), None);
+            self.reveal_test = true;
             return Some(Request::Test(test));
         }
         req_browse
@@ -520,8 +641,10 @@ impl DeployWindow {
 }
 
 enum BrowseAction {
-    /// Ouvrir ce dossier.
+    /// Prendre ce dossier comme racine de l'arbre.
     Go(String),
+    /// Lire les sous-dossiers de ce nœud (il s'ouvre à la réponse).
+    Expand(String),
     /// Prendre ce dossier comme chemin distant.
     Choose(String),
     Close,
@@ -540,22 +663,20 @@ fn remote_join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
-/// Le parcours des dossiers distants, sous la correspondance : chemin, dossier parent,
-/// sous-dossiers (un clic entre), et « Choisir ce dossier ».
-fn browser(ui: &mut Ui, b: &Browse, w: f32) -> Option<BrowseAction> {
+/// Le parcours des dossiers distants, sous la correspondance : un arbre (+ / − ouvre un
+/// dossier, ses sous-dossiers indentés dessous ; un clic sur le nom le choisit), le dossier
+/// parent de la racine, et « Choisir ce dossier ». Haut au plus de `max_h`. Rend aussi sa place.
+fn browser(ui: &mut Ui, b: &mut Browse, w: f32, max_h: f32) -> (Option<BrowseAction>, Rect) {
     let mut action = None;
-    egui::Frame::new().fill(theme::FIELD).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(8.0).inner_margin(Margin::same(8)).show(ui, |ui| {
+    let frame = egui::Frame::new().fill(theme::FIELD).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(8.0).inner_margin(Margin::same(8)).show(ui, |ui| {
         ui.set_width(w - 18.0);
         ui.horizontal(|ui| {
             let up = ui.add_enabled(!b.dir.is_empty() && b.dir != "/" && b.pending.is_none(), egui::Button::new("↑").min_size(vec2(26.0, 22.0)).corner_radius(5.0));
             if up.on_hover_text(t("Dossier parent")).clicked() {
                 action = Some(BrowseAction::Go(remote_parent(&b.dir)));
             }
-            let shown = if b.dir.is_empty() { t("Connexion…").to_string() } else { b.dir.clone() };
+            let shown = if b.dir.is_empty() { t("Connexion…").to_string() } else { b.selected.clone() };
             ui.label(egui::RichText::new(shown).monospace().color(theme::TEXT));
-            if b.pending.is_some() && !b.dir.is_empty() {
-                ui.spinner();
-            }
         });
         if let Some(e) = &b.error {
             ui.label(egui::RichText::new(format!("✕ {e}")).color(theme::DANGER).size(12.0));
@@ -566,30 +687,113 @@ fn browser(ui: &mut Ui, b: &Browse, w: f32) -> Option<BrowseAction> {
                 ui.label(egui::RichText::new(t("Connexion au serveur…")).color(theme::MUTED).size(12.5));
             });
         } else if !b.dir.is_empty() {
-            egui::ScrollArea::vertical().id_salt(("deploy-browse", b.id.as_str(), b.mapping)).max_height(420.0).min_scrolled_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
-                if b.dirs.is_empty() {
-                    ui.label(egui::RichText::new(t("Aucun sous-dossier")).color(theme::FAINT).size(12.0));
-                }
-                for name in &b.dirs {
-                    let row = ui.add(egui::Button::new(egui::RichText::new(format!("📁  {name}")).size(13.5).color(if name.starts_with('.') { theme::MUTED } else { theme::TEXT })).frame(false).min_size(vec2(w - 40.0, 26.0)));
-                    if row.clicked() && b.pending.is_none() {
-                        action = Some(BrowseAction::Go(remote_join(&b.dir, name)));
-                    }
-                }
+            // L'en-tête et les boutons prennent environ 80 points. Au moins 10 lignes, même
+            // quand l'arbre s'ouvre en bas de la fiche (la place restante y est petite : la
+            // fiche défile pour le montrer).
+            const MIN_H: f32 = 10.0 * 24.0;
+            let tree_h = (max_h - 80.0).max(MIN_H);
+            egui::ScrollArea::vertical().id_salt(("deploy-browse", b.id.as_str(), b.mapping)).max_height(tree_h).min_scrolled_height(MIN_H).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let root = b.dir.clone();
+                tree_row(ui, b, &root, &root, 0, w - 40.0, &mut action);
             });
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let choose = ui.add_enabled(!b.dir.is_empty() && b.pending.is_none(), egui::Button::new(egui::RichText::new(t("Choisir ce dossier")).color(theme::ACCENT_TEXT)).min_size(vec2(140.0, 26.0)).corner_radius(6.0));
+            let choose = ui.add_enabled(!b.selected.is_empty() && b.pending.is_none(), egui::Button::new(egui::RichText::new(t("Choisir ce dossier")).color(theme::ACCENT_TEXT)).min_size(vec2(140.0, 26.0)).corner_radius(6.0));
             if choose.clicked() {
-                action = Some(BrowseAction::Choose(b.dir.clone()));
+                action = Some(BrowseAction::Choose(b.selected.clone()));
             }
             if ui.add(egui::Button::new(t("Annuler")).min_size(vec2(80.0, 26.0)).corner_radius(6.0)).clicked() {
                 action = Some(BrowseAction::Close);
             }
         });
     });
-    action
+    let r = frame.response.rect;
+    // À l'ouverture : le parcours entier dans la vue, une fois l'arbre chargé.
+    if b.reveal {
+        ui.scroll_to_rect(r, None);
+        if !b.dir.is_empty() && b.pending.is_none() {
+            b.reveal = false;
+        }
+    }
+    (action, r)
+}
+
+/// Une ligne de l'arbre (+ / −, dossier, nom), puis ses sous-dossiers s'il est ouvert.
+fn tree_row(ui: &mut Ui, b: &mut Browse, path: &str, name: &str, depth: usize, w: f32, action: &mut Option<BrowseAction>) {
+    const ROW: f32 = 24.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, ROW), Sense::click());
+    let open = b.expanded.contains(path);
+    let kids = b.children.get(path).cloned();
+    let loading = b.pending.as_deref() == Some(path);
+    let leaf = kids.as_ref().is_some_and(|k| k.is_empty());
+    let sel = b.selected == path;
+    let p = ui.painter();
+    let h = widgets::ease(ui.ctx(), resp.id, resp.hovered());
+    if sel {
+        p.rect_filled(r, 5.0, theme::mix(theme::FIELD, theme::ACCENT, 0.22));
+    } else if h > 0.0 {
+        p.rect_filled(r, 5.0, theme::RAISE_2.gamma_multiply(0.7 * h));
+    }
+    let x = r.min.x + 4.0 + depth as f32 * 18.0;
+    let cy = r.center().y;
+    // La case + / − (absente pour un dossier sans sous-dossier).
+    let bx = Rect::from_center_size(pos2(x + 6.0, cy), vec2(11.0, 11.0));
+    let box_hit = Rect::from_center_size(bx.center(), vec2(20.0, ROW));
+    if !leaf {
+        let c = if ui.rect_contains_pointer(box_hit) { theme::TEXT } else { theme::MUTED };
+        p.rect_stroke(bx, 2.0, Stroke::new(1.0, c), egui::StrokeKind::Inside);
+        p.hline(bx.min.x + 2.5..=bx.max.x - 2.5, cy, Stroke::new(1.2, c));
+        if !open {
+            p.vline(bx.center().x, bx.min.y + 2.5..=bx.max.y - 2.5, Stroke::new(1.2, c));
+        }
+    }
+    icons::paint(p, Icon::Folder, Rect::from_min_size(pos2(x + 18.0, cy - 7.0), vec2(14.0, 14.0)), if name.starts_with('.') { theme::FAINT } else { theme::ACCENT_TEXT });
+    let color = if name.starts_with('.') { theme::MUTED } else { theme::TEXT };
+    let g = p.layout_no_wrap(name.to_string(), FontId::proportional(13.0), color);
+    let gw = g.size().x;
+    p.galley(pos2(x + 38.0, cy - g.size().y / 2.0), g, color);
+    if loading {
+        let s = Rect::from_center_size(pos2(x + 38.0 + gw + 14.0, cy), vec2(12.0, 12.0));
+        ui.put(s, egui::Spinner::new().size(12.0));
+    }
+    let on_box = resp.interact_pointer_pos().is_some_and(|q| box_hit.contains(q));
+    if (resp.clicked() && on_box && !leaf) || resp.double_clicked() {
+        if open {
+            b.expanded.remove(path);
+        } else if kids.is_some() {
+            b.expanded.insert(path.to_string());
+            b.reveal_node = Some(path.to_string());
+        } else if b.pending.is_none() {
+            *action = Some(BrowseAction::Expand(path.to_string()));
+        }
+    } else if resp.clicked() {
+        b.selected = path.to_string();
+    }
+    if !open {
+        return;
+    }
+    let Some(kids) = kids else { return };
+    let top = r;
+    let mut last = r;
+    for k in &kids {
+        let child = remote_join(path, k);
+        tree_row(ui, b, &child, k, depth + 1, w, action);
+        last = ui.min_rect().intersect(Rect::from_min_max(pos2(r.min.x, top.min.y), pos2(r.max.x, f32::INFINITY)));
+    }
+    // Un nœud qu'on vient d'ouvrir : lui et ses sous-dossiers dans la vue (le nœud en haut si
+    // tout ne tient pas).
+    if b.reveal_node.as_deref() == Some(path) {
+        b.reveal_node = None;
+        let all = top.union(last);
+        let view = ui.clip_rect();
+        if all.height() > view.height() {
+            ui.scroll_to_rect(top, Some(egui::Align::Min));
+        } else {
+            ui.scroll_to_rect(all, None);
+        }
+    }
 }
 
 /// La première clé privée de ~/.ssh, pour préremplir.

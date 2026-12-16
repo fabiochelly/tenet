@@ -100,6 +100,8 @@ struct EditorTab {
     /// Commentaires `@noinspection` du texte, pour la version notée : recalculés seulement quand
     /// le texte change (chaque résultat d'analyseur les relisait).
     scopes: (u64, Option<Arc<crate::suppress::Scopes>>),
+    /// Historique local : la frise en bas de l'éditeur (Ctrl-H), si elle est ouverte.
+    timeline: Option<Box<crate::historyview::HistoryTab>>,
 }
 
 type GitBase = Arc<Mutex<Option<Option<Arc<Vec<String>>>>>>;
@@ -239,7 +241,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), edited_at: None, seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None) }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), edited_at: None, seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None), timeline: None }
     }
 }
 
@@ -262,7 +264,6 @@ enum Tab {
     Editor(Box<EditorTab>),
     Search(Box<SearchTab>),
     Diff(Box<DiffTab>),
-    History(Box<crate::historyview::HistoryTab>),
     Log(Box<crate::logview::LogTab>),
     Merge(Box<crate::mergeview::MergeTab>),
     Folder(Box<crate::folderview::FolderTab>),
@@ -504,47 +505,68 @@ impl ChangeTree {
             let all_untracked = files.iter().all(|(c, _)| c.trim() == "??");
             let state = check_state(app, &files);
             let resp = App::side_row(ctx, ui, indent(depth), Some(if closed { Icon::IjFolder } else { Icon::IjFolderOpen }), &label, &files.len().to_string(), None, false);
+            let abs_files: Vec<PathBuf> = files.iter().map(|(_, r)| top.join(r)).collect();
             if check_box(ui, &resp, depth as f32 * 14.0, state) {
                 ev.check.push((files, state != Some(true)));
+            } else if resp.clicked() && SelectHow::of(ui) != SelectHow::Only {
+                // Ctrl-clic ou Maj-clic sur un dossier : tous ses fichiers rejoignent la sélection.
+                ev.select = Some((abs_files.clone(), SelectHow::Toggle));
             } else if resp.clicked() {
                 ev.toggle = Some(path.clone());
             }
-            // Un dossier fait seulement de fichiers non suivis : on peut l'ignorer d'un coup.
-            if all_untracked {
-                let abs = top.join(&path);
-                resp.context_menu(|ui| {
-                    if widgets::Item::new(t("Ajouter au .gitignore")).icon(Some(Icon::EyeOff)).show(ui).clicked() {
-                        ev.ignore = Some((abs.clone(), true));
-                        ui.close();
-                    }
-                });
-            }
+            let abs = top.join(&path);
+            resp.context_menu(|ui| {
+                upload_item(app, ui, abs_files.clone(), ev);
+                if !abs_files.is_empty() && widgets::Item::new(t("Sélectionner ses fichiers")).icon(Some(Icon::Check)).show(ui).clicked() {
+                    ev.select = Some((abs_files.clone(), SelectHow::Only));
+                    ui.close();
+                }
+                // Un dossier fait seulement de fichiers non suivis : on peut l'ignorer d'un coup.
+                if all_untracked && widgets::Item::new(t("Ajouter au .gitignore")).icon(Some(Icon::EyeOff)).show(ui).clicked() {
+                    ev.ignore = Some((abs.clone(), true));
+                    ui.close();
+                }
+            });
             if !closed {
                 node.show(app, ctx, ui, top, path, depth + 1, active, ev);
             }
         }
         for (code, rel) in &self.files {
+            let path = top.join(rel);
+            ev.order.push(path.clone());
             if skip_row(ui) {
                 continue;
             }
-            let path = top.join(rel);
             let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (label, color) = git_code(code);
-            let resp = App::side_row(ctx, ui, indent(depth), Some(icons::file_icon(&name)), &name, "", Some((label, color)), active == Some(path.as_path()));
+            let selected = app.changes_sel.contains(&path);
+            let resp = App::side_row(ctx, ui, indent(depth), Some(icons::file_icon(&name)), &name, "", Some((label, color)), active == Some(path.as_path()) || selected);
             let on = app.commit_checked(code, rel);
             // Des blocs écartés : le fichier n'est validé qu'en partie.
             let partial = on && app.commit_hunks.get(rel).is_some_and(|x| !x.is_empty());
             if check_box(ui, &resp, depth as f32 * 14.0, if partial { None } else { Some(on) }) {
                 ev.check.push((vec![(code.clone(), rel.clone())], !on || partial));
-            } else if resp.clicked() {
+            } else if resp.clicked() && SelectHow::of(ui) != SelectHow::Only {
+                // Ctrl-clic : ajoute ou retire ; Maj-clic : la plage depuis le dernier choisi.
+                ev.select = Some((vec![path.clone()], SelectHow::of(ui)));
+            } else if resp.double_clicked() {
+                // Double-clic : le diff (ou la fusion d'un conflit) ; un clic ne fait que choisir.
                 if is_conflict(code) {
                     ev.merge = Some(path.clone());
                 } else {
                     ev.diff = Some(path.clone());
                 }
+            } else if resp.clicked() {
+                ev.select = Some((vec![path.clone()], SelectHow::Only));
             }
             let untracked = code.trim() == "??";
+            // Clic droit hors de la sélection : ce fichier seul est choisi.
+            if resp.secondary_clicked() && !selected {
+                ev.select = Some((vec![path.clone()], SelectHow::Only));
+            }
+            let targets = if selected && app.changes_sel.len() > 1 { app.changes_sel.clone() } else { vec![path.clone()] };
             resp.on_hover_text(format!("{}\n{}", rel.display(), git_code_text(code))).context_menu(|ui| {
+                upload_item(app, ui, targets.clone(), ev);
                 if !untracked && ui.button(t("Comparer avec HEAD")).clicked() {
                     ev.diff = Some(path.clone());
                     ui.close();
@@ -619,6 +641,52 @@ struct ChangeEvents {
     hunks: Option<PathBuf>,
     /// Mettre de côté, ce fichier coché d'avance.
     shelve: Option<PathBuf>,
+    /// Les fichiers dans l'ordre de l'affichage (chemins absolus), pour la sélection par plage.
+    order: Vec<PathBuf>,
+    /// Un clic sur des fichiers : remplacer la sélection, l'y ajouter ou l'en retirer (Ctrl),
+    /// ou prendre la plage depuis l'ancre (Maj).
+    select: Option<(Vec<PathBuf>, SelectHow)>,
+    /// Fichiers à envoyer sur le serveur (chemins absolus).
+    upload: Option<Vec<PathBuf>>,
+}
+
+/// Comment un clic modifie la sélection de la vue « Modifications ».
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectHow {
+    Only,
+    Toggle,
+    Range,
+}
+
+impl SelectHow {
+    fn of(ui: &Ui) -> Self {
+        let m = ui.input(|i| i.modifiers);
+        if m.shift {
+            Self::Range
+        } else if m.command {
+            Self::Toggle
+        } else {
+            Self::Only
+        }
+    }
+}
+
+/// L'entrée « envoyer sur le serveur » d'un menu de la vue « Modifications » : `files` (absolus,
+/// les supprimés écartés), si le projet a un déploiement.
+fn upload_item(app: &App, ui: &mut Ui, files: Vec<PathBuf>, ev: &mut ChangeEvents) {
+    if app.deploys.of_project(&app.root).is_empty() {
+        return;
+    }
+    let files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+    if files.is_empty() {
+        return;
+    }
+    let label = if files.len() == 1 { t("Envoyer sur le serveur").to_string() } else { tr!("Envoyer {} fichiers sur le serveur", files.len()) };
+    let keys = if files.len() == 1 { String::new() } else { "Ctrl-↑".to_string() };
+    if widgets::Item::new(&label).icon(Some(Icon::Push)).keys(&keys).show(ui).clicked() {
+        ev.upload = Some(files);
+        ui.close();
+    }
 }
 
 /// État git d'un fichier en conflit (UU, AA, DD, AU…).
@@ -696,7 +764,6 @@ impl Tab {
             Tab::Search(s) if s.replace.is_some() => tr!("Remplacer : {}", s.query),
             Tab::Search(s) => tr!("Recherche : {}", s.query),
             Tab::Diff(d) => d.title.clone(),
-            Tab::History(h) => h.title.clone(),
             Tab::Log(l) => l.title.clone(),
             Tab::Merge(m) => m.title.clone(),
             Tab::Folder(f) => f.title(),
@@ -1159,6 +1226,10 @@ pub struct App {
     smart: crate::smart::Smart,
     inspector: crate::inspect::Inspector,
     magod: crate::magod::Daemon,
+    /// Erreurs PHP réellement survenues (journal d'erreurs), sur leurs lignes.
+    runtime: crate::runtime::Runtime,
+    /// Version de chaque onglet déjà confrontée aux erreurs d'exécution (lignes réécrites).
+    runtime_seen: HashMap<PathBuf, u64>,
     /// Déploiements (une liste pour tous les projets), leur fenêtre, et les transferts.
     deploys: crate::deploy::Config,
     deploy_win: crate::deployview::DeployWindow,
@@ -1176,6 +1247,9 @@ pub struct App {
     remote: crate::remoteview::Remote,
     /// Explorateur : éléments sélectionnés (Ctrl-clic, Maj-clic), point de départ d'une plage.
     tree_sel: Vec<PathBuf>,
+    /// Le dernier clic est tombé dans le panneau de gauche : Ctrl-↑ envoie sa sélection
+    /// (explorateur) ou ses fichiers cochés (modifications) plutôt que le fichier ouvert.
+    side_active: bool,
     /// À montrer dans l'explorateur (clic dans le fil d'Ariane) : défilé jusqu'à lui à la
     /// prochaine image, puis mis en évidence un instant.
     tree_reveal: Option<PathBuf>,
@@ -1266,6 +1340,10 @@ pub struct App {
     git_pending: Option<usize>,
     /// Vue « Modifications » : dossiers et groupes repliés.
     changes_collapsed: HashSet<PathBuf>,
+    /// Vue « Modifications » : fichiers sélectionnés (absolus) pour l'envoi sur le serveur
+    /// (Ctrl-clic, Maj-clic, Ctrl-A), et le dernier choisi, point de départ d'une plage.
+    changes_sel: Vec<PathBuf>,
+    changes_anchor: Option<PathBuf>,
     /// Essais : TENET_TEST_IGNORE déjà appliqué.
     test_ignored: bool,
     /// Opération git en cours (commit, push…), une à la fois.
@@ -1326,6 +1404,8 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context, root: PathBuf, open: Option<PathBuf>, settings: Settings, state: State, early: Early, message: Option<String>) -> Self {
+        // L'historique local garde 3 mois : les copies plus vieilles partent, en tâche de fond.
+        crate::history::sweep();
         let mut app = Self {
             root: root.clone(),
             base_code_size: settings.code_font_size,
@@ -1390,6 +1470,8 @@ impl App {
             smart: Default::default(),
             inspector: Default::default(),
             magod: Default::default(),
+            runtime: Default::default(),
+            runtime_seen: HashMap::new(),
             deploys: crate::deploy::Config::load(),
             deploy_win: Default::default(),
             about: Default::default(),
@@ -1400,6 +1482,7 @@ impl App {
             deploy_request: None,
             remote: Default::default(),
             tree_sel: Vec::new(),
+            side_active: false,
             tree_reveal: None,
             project_icons: HashMap::new(),
             dialog_for_icon: false,
@@ -1447,6 +1530,8 @@ impl App {
             git_marks: (u64::MAX, Default::default()),
             git_pending: None,
             changes_collapsed: HashSet::new(),
+            changes_sel: Vec::new(),
+            changes_anchor: None,
             test_ignored: false,
             git_job: None,
             commit_msg: String::new(),
@@ -1740,6 +1825,9 @@ impl App {
             Ok(()) => {
                 let (lang, text) = (t.doc.language, t.doc.rope.to_string());
                 crate::history::record(&path, text.clone());
+                if let Some(h) = &mut t.timeline {
+                    h.saved();
+                }
                 // Un fichier distant (cache) repart sur son serveur ; il n'est pas du projet.
                 if self.remote.saved(ctx, &self.deploys, &path) {
                     self.message = Some((tr!("Enregistré localement, envoi vers {}…", self.remote.label_of(&path).unwrap_or_default()), false));
@@ -1934,6 +2022,10 @@ impl App {
                 items.extend(type_intentions(&mut t.doc, d));
             }
             items.extend(refactor::intentions(&t.doc));
+            // Une erreur survenue à l'exécution sur la ligne : l'oublier (rien n'est écrit).
+            if here.iter().any(|d| d.source == crate::runtime::SOURCE) {
+                items.insert(0, tenet_core::intentions::Intention { title: crate::runtime::FORGET, edits: Vec::new(), caret: None });
+            }
             let import = self.import_intention();
             let Some(t) = self.editor() else { return };
             items.extend(import);
@@ -2142,6 +2234,7 @@ impl App {
         self.diag_rules = None;
         self.inspector = Default::default();
         self.magod = Default::default();
+        self.runtime_seen.clear();
         self.find = FindBar::default();
         self.root = root.clone();
         self.state.touch_project(&root);
@@ -2235,24 +2328,18 @@ impl App {
         }
     }
 
-    /// Ouvre (ou retrouve) l'onglet d'historique local d'un fichier, juste après l'onglet actif.
-    fn open_history(&mut self, path: &Path) {
-        if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::History(h) if h.path == path)) {
-            self.active = i;
+    /// Ouvre ou ferme la frise d'historique local en bas de l'éditeur actif.
+    fn toggle_timeline(&mut self) {
+        let Some(e) = self.editor() else { return };
+        if e.timeline.take().is_some() {
             return;
         }
-        let live = self.tabs.iter().find_map(|t| match t {
-            Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some((e.doc.rope.to_string(), e.doc.version())),
-            _ => None,
-        });
-        let (text, version) = live.unwrap_or_else(|| (std::fs::read_to_string(path).unwrap_or_default(), u64::MAX));
-        let tab = crate::historyview::HistoryTab::new(path.to_path_buf(), &text, version);
-        if tab.versions() == 0 {
-            self.message = Some((t("Aucune version enregistrée de ce fichier : chaque enregistrement en garde une").into(), false));
-        }
-        let at = (self.active + 1).min(self.tabs.len());
-        self.insert_tab(at, Tab::History(Box::new(tab)));
-        self.active = at;
+        let Some(path) = e.doc.path.clone() else {
+            self.message = Some((t("Le fichier n'est pas encore enregistré : il n'a pas d'historique").into(), false));
+            return;
+        };
+        let tab = crate::historyview::HistoryTab::new(path, &e.doc.rope.to_string(), e.doc.version());
+        e.timeline = Some(Box::new(tab));
     }
 
     /// Alt-M : une opération de manipulation de texte sur l'onglet actif.
@@ -3258,9 +3345,7 @@ impl App {
                 }
             }
             Cmd::LocalHistory => {
-                if let Some(path) = self.editor().and_then(|t| t.doc.path.clone()) {
-                    self.open_history(&path);
-                }
+                self.toggle_timeline();
             }
             Cmd::Terminal => {
                 if self.terminals.is_empty() {
@@ -3600,17 +3685,27 @@ impl App {
                     self.deploy(ctx, DeployOp::Upload, files);
                 }
             }
-            Cmd::DeployUploadFile | Cmd::DeployDownloadFile | Cmd::DeployCompare => {
-                let op = match cmd {
-                    Cmd::DeployUploadFile => DeployOp::Upload,
-                    Cmd::DeployDownloadFile => DeployOp::Download,
-                    _ => DeployOp::Compare,
-                };
-                match self.editor().and_then(|t| t.doc.path.clone()) {
-                    Some(p) => self.deploy(ctx, op, vec![p]),
-                    None => self.message = Some((t("Aucun fichier ouvert").to_string(), true)),
+            // Le panneau de gauche a la main : sa sélection part, pas le fichier ouvert.
+            Cmd::DeployUploadFile if let Some(files) = self.side_upload_files() => {
+                if files.is_empty() {
+                    self.message = Some((t("Aucun fichier choisi à envoyer").to_string(), false));
+                } else {
+                    self.deploy_or_ask(ctx, DeployOp::Upload, files, true);
                 }
             }
+            Cmd::DeployUploadFile => match self.editor().and_then(|t| t.doc.path.clone()) {
+                Some(p) => self.deploy_or_ask(ctx, DeployOp::Upload, vec![p], true),
+                None => self.message = Some((t("Aucun fichier ouvert").to_string(), true)),
+            },
+            Cmd::DeployDownloadFile => match self.editor().and_then(|t| t.doc.path.clone()) {
+                Some(p) => self.deploy(ctx, DeployOp::Download, vec![p]),
+                None => self.message = Some((t("Aucun fichier ouvert").to_string(), true)),
+            },
+            // Ctrl-↓ : la même liste que Ctrl-↑, puis le diff avec la version du serveur.
+            Cmd::DeployCompare => match self.editor().and_then(|t| t.doc.path.clone()) {
+                Some(p) => self.deploy_or_ask(ctx, DeployOp::Compare, vec![p], true),
+                None => self.message = Some((t("Aucun fichier ouvert").to_string(), true)),
+            },
             Cmd::Databases => {
                 self.db_mode = !self.db_mode;
                 if self.db_mode && self.db_ui.is_none() {
@@ -3913,7 +4008,6 @@ impl App {
             }
             Some(Tab::Search(_)) => "recherche".into(),
             Some(Tab::Diff(_)) => "diff".into(),
-            Some(Tab::History(_)) => "historique".into(),
             Some(Tab::Log(_)) => "journal git".into(),
             Some(Tab::Merge(_)) => "fusion".into(),
             Some(Tab::Folder(_)) => "dossier".into(),
@@ -4219,6 +4313,7 @@ impl App {
     fn background(&mut self, ctx: &egui::Context) {
         self.poll_dialog(ctx);
         self.poll_magod(ctx);
+        self.poll_runtime(ctx);
         for r in self.linter.poll(ctx, &self.root, &self.settings) {
             // Un Mago par fichier lancé avant le Mago résident : son résultat arrive trop tard.
             if r.source == crate::magod::SOURCE && self.magod.ready {
@@ -4663,6 +4758,9 @@ impl App {
         crate::prof::mark(&mut prof, "marques git");
         // En haut : les onglets Local, Serveur, Git ; le contenu en dessous.
         let full = ui.max_rect();
+        if let Some(pos) = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None }) {
+            self.side_active = full.contains(pos);
+        }
         // Les onglets Local / Remote : seulement pour l'explorateur.
         let content = if matches!(self.side_view, SideView::Project | SideView::Remote) {
             let strip = Rect::from_min_size(full.min, vec2(full.width(), sidetabs::HEIGHT));
@@ -4822,7 +4920,6 @@ impl App {
             Tab::Sheet(s) => s.path().map(Path::to_path_buf),
             Tab::Hex(h) => Some(h.path.clone()),
             Tab::Diff(d) => Some(d.path.clone()),
-            Tab::History(h) => Some(h.path.clone()),
             Tab::Log(l) => l.file.as_ref().map(|f| l.top.join(f)),
             _ => None,
         }
@@ -5858,9 +5955,34 @@ impl App {
         g.files.iter().filter(|(code, _)| !code.contains('D')).map(|(_, rel)| g.top.join(rel)).filter(|p| p.starts_with(&self.root) && p.is_file()).collect()
     }
 
+    /// Ce que Ctrl-↑ envoie quand le panneau de gauche a la main : la sélection de
+    /// l'explorateur, ou les fichiers cochés de la vue des modifications (pas les supprimés).
+    /// `None` : c'est le fichier ouvert qui part.
+    fn side_upload_files(&self) -> Option<Vec<PathBuf>> {
+        if !self.show_tree || !self.side_active {
+            return None;
+        }
+        match self.side_view {
+            SideView::Project if !self.tree_sel.is_empty() => Some(self.tree_sel.iter().filter(|p| p.exists()).cloned().collect()),
+            SideView::Changes if !self.changes_sel.is_empty() => Some(self.changes_sel.iter().filter(|p| p.is_file()).cloned().collect()),
+            SideView::Changes => {
+                let status = self.git_status.lock().unwrap();
+                let g = status.as_ref()?;
+                Some(g.files.iter().filter(|(code, rel)| !code.contains('D') && self.commit_checked(code, rel)).map(|(_, rel)| g.top.join(rel)).filter(|p| p.starts_with(&self.root) && p.is_file()).collect())
+            }
+            _ => None,
+        }
+    }
+
     /// Un transfert : avec le déploiement du projet qui couvre ces chemins, ou au choix s'il
     /// y en a plusieurs.
     fn deploy(&mut self, ctx: &egui::Context, op: DeployOp, paths: Vec<PathBuf>) {
+        self.deploy_or_ask(ctx, op, paths, false);
+    }
+
+    /// Comme `deploy`, mais avec `ask` la liste s'ouvre même pour un seul déploiement :
+    /// Entrée valide (Ctrl-↑, pour ne rien envoyer par mégarde).
+    fn deploy_or_ask(&mut self, ctx: &egui::Context, op: DeployOp, paths: Vec<PathBuf>, ask: bool) {
         let mine = self.deploys.of_project(&self.root);
         if mine.is_empty() {
             self.message = Some((t("Aucun déploiement pour ce projet : choisissez-en un ou créez-le").to_string(), true));
@@ -5870,7 +5992,7 @@ impl App {
         let ids: Vec<String> = mine.iter().filter(|d| paths.iter().any(|p| d.covers(p))).map(|d| d.id.clone()).collect();
         match ids.len() {
             0 => self.message = Some((t("Hors des correspondances des déploiements du projet").to_string(), true)),
-            1 => {
+            1 if !ask => {
                 let d = self.deploys.deployments.iter().find(|d| d.id == ids[0]).cloned().expect("déploiement");
                 self.deploy_with(ctx, op, paths, &d);
             }
@@ -6090,6 +6212,37 @@ impl App {
         let paths: Vec<PathBuf> = self.raw_diags.keys().cloned().collect();
         for p in paths {
             self.refilter(&p, None);
+        }
+    }
+
+    /// Erreurs d'exécution : le journal suivi pour un projet PHP ; les nouvelles erreurs vont
+    /// sur leurs lignes, et celles des lignes réécrites dans un onglet s'en vont.
+    fn poll_runtime(&mut self, ctx: &egui::Context) {
+        let php = self.frame_nr > 2 && (self.state.sessions.get(&self.root).is_some_and(|s| s.php) || self.indexer.current().is_some_and(|i| i.has_php()) || self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)));
+        self.runtime.ensure(ctx, &self.root, self.settings.runtime_errors && php, &self.settings.runtime_log);
+        let mut touched = self.runtime.poll();
+        if let Some(src) = self.runtime.announce()
+            && self.message.is_none()
+        {
+            self.message = Some((tr!("Erreurs d'exécution PHP : suivi de {}", src), false));
+        }
+        for tab in &self.tabs {
+            let Tab::Editor(e) = tab else { continue };
+            let Some(path) = &e.doc.path else { continue };
+            let v = e.doc.version();
+            if self.runtime_seen.get(path) == Some(&v) || !self.runtime.has(path) {
+                continue;
+            }
+            self.runtime_seen.insert(path.clone(), v);
+            let n = e.doc.len_lines();
+            let text = |l: usize| (l < n).then(|| e.doc.line_text(l).trim_end_matches(['\n', '\r']).to_string());
+            if self.runtime.follow_text(path, &text) && !touched.contains(path) {
+                touched.push(path.clone());
+            }
+        }
+        for p in touched {
+            let list = self.runtime.diagnostics(&p);
+            self.put_diags(p, crate::runtime::SOURCE, list);
         }
     }
 
@@ -6402,6 +6555,43 @@ impl App {
         }
     }
 
+    /// Applique un clic à la sélection de la vue « Modifications » ; `order` : les fichiers
+    /// affichés, dans l'ordre, pour une plage (Maj-clic).
+    fn select_changes(&mut self, paths: Vec<PathBuf>, how: SelectHow, order: &[PathBuf]) {
+        match how {
+            SelectHow::Only => {
+                self.changes_anchor = paths.first().cloned();
+                self.changes_sel = paths;
+            }
+            SelectHow::Toggle => {
+                // Tous déjà choisis : ils sortent ; sinon, ils entrent.
+                if paths.iter().all(|p| self.changes_sel.contains(p)) {
+                    self.changes_sel.retain(|p| !paths.contains(p));
+                } else {
+                    for p in &paths {
+                        if !self.changes_sel.contains(p) {
+                            self.changes_sel.push(p.clone());
+                        }
+                    }
+                }
+                if paths.len() == 1 {
+                    self.changes_anchor = paths.first().cloned();
+                }
+            }
+            SelectHow::Range => {
+                let Some(to) = paths.first() else { return };
+                let find = |p: &PathBuf| order.iter().position(|q| q == p);
+                match (self.changes_anchor.as_ref().and_then(find), find(to)) {
+                    (Some(a), Some(b)) => self.changes_sel = order[a.min(b)..=a.max(b)].to_vec(),
+                    _ => {
+                        self.changes_sel = vec![to.clone()];
+                        self.changes_anchor = Some(to.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Le fichier (chemin relatif au dépôt) est-il coché pour la validation ? Les fichiers
     /// suivis le sont par défaut, les nouveaux non (comme IntelliJ).
     fn commit_checked(&self, code: &str, rel: &Path) -> bool {
@@ -6583,31 +6773,56 @@ impl App {
         let status = model.as_ref().map(|m| &m.status);
         crate::prof::mark(&mut prof, "modèle");
         let (ahead, behind) = status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
-        let pull_tip = commands::with_keys(&if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer", behind) } else { t("Mettre à jour (pull)").to_string() }, Cmd::GitPull);
-        let push_tip = commands::with_keys(&if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer", ahead) } else { t("Pousser (push)").to_string() }, Cmd::GitPush);
-        let ops_tip = &commands::with_keys(t("Branches, mises de côté…"), Cmd::GitOperations);
-        let shelve_tip = &commands::with_keys(t("Mettre de côté des fichiers ou des blocs (shelve)…"), Cmd::GitShelve);
-        let multi_tip = commands::with_keys(t("Ouvrir les modifications en multibuffer"), Cmd::MultibufferChanges);
-        match Self::side_head(ctx, ui, t("Modifications"), &[(Icon::IjRefresh, t("Relire l'état git")), (Icon::Push, &push_tip), (Icon::Pull, &pull_tip), (Icon::GitBranch, ops_tip), (Icon::Stash, shelve_tip), (Icon::Layers, &multi_tip)]) {
-            Some(0) => self.refresh_git(ctx),
-            Some(1) => self.run(ctx, Cmd::GitPush),
-            Some(2) => self.run(ctx, Cmd::GitPull),
-            Some(3) => self.run(ctx, Cmd::GitOperations),
-            Some(4) => self.run(ctx, Cmd::GitShelve),
-            Some(5) => self.multibuffer_from_changes(),
-            _ => {}
+        // Un seul bouton menu (☰) : les commandes git courantes dans sa fenêtre.
+        let pull_label = if behind > 0 { tr!("Mettre à jour (pull) : {} commit(s) à récupérer", behind) } else { commands::entry(Cmd::GitPull).label().to_string() };
+        let push_label = if ahead > 0 { tr!("Pousser (push) : {} commit(s) à envoyer", ahead) } else { commands::entry(Cmd::GitPush).label().to_string() };
+        Self::side_head(ctx, ui, t("Modifications"), &[]);
+        let head = ui.min_rect();
+        let mr = Rect::from_center_size(pos2(head.max.x - 16.0, head.top() + 15.0), vec2(24.0, 24.0));
+        let mid = egui::Id::unique("changes-menu");
+        let open = egui::Popup::is_id_open(ctx, egui::Popup::default_response_id(&ui.interact(mr, mid, Sense::hover())));
+        let resp = widgets::icon_button(ui, mr, mid, Icon::Hamburger, 14.0, open).on_hover_text(t("Menu"));
+        // Pastilles « à pousser / à tirer » à gauche du bouton.
+        for (k, (n, c)) in [(ahead, theme::ACCENT), (behind, theme::WARNING)].into_iter().filter(|(n, _)| *n > 0).enumerate() {
+            let p = pos2(mr.min.x - 9.0 - 16.0 * k as f32, mr.center().y);
+            ui.painter().circle_filled(p, 6.5, c);
+            ui.painter().text(p, egui::Align2::CENTER_CENTER, n.min(99).to_string(), widgets::semibold(9.0), Color32::BLACK);
         }
-        // Pastilles « à pousser / à tirer » sur les boutons.
-        {
-            let head = ui.min_rect();
-            let y = head.top() + 6.0;
-            for (n, k, c) in [(ahead, 1.0, theme::ACCENT), (behind, 2.0, theme::WARNING)] {
-                if n > 0 {
-                    let x = head.max.x - 16.0 - 28.0 * k + 9.0;
-                    ui.painter().circle_filled(pos2(x, y), 6.5, c);
-                    ui.painter().text(pos2(x, y), egui::Align2::CENTER_CENTER, n.min(99).to_string(), widgets::semibold(9.0), Color32::BLACK);
+        let mut pick = None;
+        let mut refresh = false;
+        egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| {
+            widgets::width(ui, 320.0);
+            let mut item = |ui: &mut Ui, cmd: Cmd, label: Option<&str>| {
+                let e = commands::entry(cmd);
+                if widgets::Item::new(label.unwrap_or(e.label())).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
+                    pick = Some(cmd);
+                    ui.close();
                 }
+            };
+            item(ui, Cmd::GitPull, Some(&pull_label));
+            item(ui, Cmd::GitPush, Some(&push_label));
+            item(ui, Cmd::GitCommit, None);
+            widgets::sep(ui);
+            item(ui, Cmd::GitLog, None);
+            item(ui, Cmd::FileHistory, None);
+            widgets::sep(ui);
+            item(ui, Cmd::GitOperations, None);
+            item(ui, Cmd::GitShelve, None);
+            item(ui, Cmd::GitShelf, None);
+            widgets::sep(ui);
+            item(ui, Cmd::MultibufferChanges, None);
+            if widgets::Item::new(t("Relire l'état git")).icon(Some(Icon::IjRefresh)).show(ui).clicked() {
+                refresh = true;
+                ui.close();
             }
+        });
+        if refresh {
+            self.refresh_git(ctx);
+        }
+        match pick {
+            Some(Cmd::MultibufferChanges) => self.multibuffer_from_changes(),
+            Some(cmd) => self.run(ctx, cmd),
+            None => {}
         }
         if let Some(job) = &self.git_job {
             ui.add_space(2.0);
@@ -6641,13 +6856,13 @@ impl App {
         // prend le reste.
         let box_h = self.commit_box_h.clamp(150.0, (ui.available_height() - 80.0).max(150.0));
         let list_h = (ui.available_height() - box_h).max(60.0);
-        egui::ScrollArea::vertical().id_salt("side-changes").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+        let list = egui::ScrollArea::vertical().id_salt("side-changes").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             if status.files.is_empty() {
                 ui.add_space(10.0);
                 ui.label(RichText::new(t("   Aucune modification")).color(theme::FAINT));
             }
-            for ((title, key), (files, tree)) in [(t("Conflits (clic : résoudre)"), "conflicts"), (t("Modifiés"), "tracked"), (t("Non suivis"), "untracked")].into_iter().zip(groups.iter()) {
+            for ((title, key), (files, tree)) in [(t("Conflits (double-clic : résoudre)"), "conflicts"), (t("Modifiés"), "tracked"), (t("Non suivis"), "untracked")].into_iter().zip(groups.iter()) {
                 if files.is_empty() {
                     continue;
                 }
@@ -6657,10 +6872,22 @@ impl App {
                 let closed = self.changes_collapsed.contains(&gkey) != (key == "untracked");
                 let state = check_state(self, files);
                 let resp = Self::side_row(ctx, ui, 20.0, Some(if closed { Icon::ChevronRight } else { Icon::ChevronDown }), title, &files.len().to_string(), None, false);
+                let abs_files: Vec<PathBuf> = files.iter().map(|(_, r)| status.top.join(r)).collect();
                 if check_box(ui, &resp, 0.0, state) {
                     ev.check.push((files.clone(), state != Some(true)));
+                } else if resp.clicked() && SelectHow::of(ui) != SelectHow::Only {
+                    ev.select = Some((abs_files.clone(), SelectHow::Toggle));
                 } else if resp.clicked() {
                     ev.toggle = Some(gkey.clone());
+                }
+                if key != "conflicts" {
+                    resp.context_menu(|ui| {
+                        upload_item(self, ui, abs_files.clone(), &mut ev);
+                        if widgets::Item::new(t("Tout sélectionner")).icon(Some(Icon::Check)).keys("Ctrl-A").show(ui).clicked() {
+                            ev.select = Some((abs_files.clone(), SelectHow::Only));
+                            ui.close();
+                        }
+                    });
                 }
                 if closed {
                     continue;
@@ -6671,6 +6898,23 @@ impl App {
             ui.add_space(12.0);
         });
         crate::prof::mark(&mut prof, "liste");
+        // La sélection (envoi sur le serveur) : Ctrl-A et Échap avec le pointeur sur la liste.
+        let over = ui.rect_contains_pointer(list.inner_rect);
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if over && !typing && matches!(self.overlay, Overlay::None) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+                ev.select = Some((status.files.iter().filter(|(c, _)| !c.contains('D')).map(|(_, r)| status.top.join(r)).collect(), SelectHow::Only));
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.changes_sel.clear();
+            }
+        }
+        if let Some((paths, how)) = ev.select.take() {
+            self.select_changes(paths, how, &ev.order);
+        }
+        self.changes_sel.retain(|p| status.files.iter().any(|(_, r)| status.top.join(r) == *p));
+        if let Some(files) = ev.upload.take() {
+            self.deploy_or_ask(ctx, DeployOp::Upload, files, true);
+        }
         if let Some(k) = ev.toggle
             && !self.changes_collapsed.remove(&k)
         {
@@ -7480,6 +7724,7 @@ impl App {
         let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
         crate::prof::mark(prof, "contexte des indications");
         self.update_usage_counts(&ctx);
+        self.update_unused();
         crate::prof::mark(prof, "compteurs d'usages");
         let chips = match self.tabs.get(self.active) {
             Some(Tab::Editor(t)) => t.nav.chips.2.clone(),
@@ -7751,7 +7996,26 @@ impl App {
                 }
                 t.view.find_matches = matches.unwrap_or_default();
                 crate::prof::mark(prof, "avant l'éditeur");
-                crate::mdview::show(ui, &mut t.view, &mut t.doc, &metrics, &opts);
+                if let Some(h) = &mut t.timeline {
+                    // Frise d'historique : en bas ; au-dessus, l'éditeur, ou la version passée choisie.
+                    let full = ui.available_rect_before_wrap();
+                    let strip = Rect::from_min_max(pos2(full.min.x, full.max.y - crate::historyview::STRIP_H), full.max);
+                    let above = Rect::from_min_max(full.min, pos2(full.max.x, strip.top()));
+                    h.anchor = t.doc.vrow_to_line((t.view.scroll_y() / metrics.line_h).max(0.0) as usize).0 as f32;
+                    h.strip(ui, strip);
+                    if h.past() && h.live_version != t.doc.version() {
+                        h.set_current(&t.doc.rope.to_string(), t.doc.version());
+                    }
+                    if h.past() {
+                        h.body(ui, &metrics, self.settings.smooth_scroll, above);
+                    } else {
+                        let mut eui = ui.new_child(egui::UiBuilder::new().max_rect(above).layout(*ui.layout()));
+                        crate::mdview::show(&mut eui, &mut t.view, &mut t.doc, &metrics, &opts);
+                    }
+                    ui.advance_cursor_after_rect(full);
+                } else {
+                    crate::mdview::show(ui, &mut t.view, &mut t.doc, &metrics, &opts);
+                }
                 crate::prof::mark(prof, "éditeur");
                 // Débogueur : la valeur au survol, sous le mot et en tête de la documentation ;
                 // elle s'en va quand la souris quitte le mot et la carte.
@@ -7846,25 +8110,6 @@ impl App {
             Some(Tab::Sheet(s)) => s.show(ui),
             Some(Tab::Media(m)) => m.show(ui),
             Some(Tab::Hex(h)) => h.show(ui, code_size, hex_keys),
-            Some(Tab::History(h)) => {
-                // L'entrée « actuelle » suit le tampon de l'éditeur.
-                let path = h.path.clone();
-                let live = self.tabs.iter().find_map(|t| match t {
-                    Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some((e.doc.version(), e)),
-                    _ => None,
-                });
-                let update = live.filter(|(v, _)| {
-                    let Some(Tab::History(h)) = self.tabs.get(self.active) else { return false };
-                    *v != h.live_version
-                });
-                let update = update.map(|(v, e)| (v, e.doc.rope.to_string()));
-                if let Some(Tab::History(h)) = self.tabs.get_mut(self.active) {
-                    if let Some((v, text)) = update {
-                        h.set_current(&text, v);
-                    }
-                    h.show(ui, &metrics, self.settings.smooth_scroll);
-                }
-            }
             Some(Tab::Diff(d)) => {
                 if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed, self.settings.trackpad_speed.clamp(0.2, 10.0)) {
                     self.state.diff_framed = !self.state.diff_framed;
@@ -8100,7 +8345,6 @@ impl App {
                         }
                         Tab::Search(s) => s.query.clone(),
                         Tab::Diff(d) => d.path.display().to_string(),
-                        Tab::History(h) => h.path.display().to_string(),
                         Tab::Merge(m) => m.path.display().to_string(),
                         Tab::Folder(f) => f.tooltip(),
                         Tab::Media(m) => m.path.display().to_string(),
@@ -8775,13 +9019,13 @@ impl App {
     /// Entrée. Renvoie l'indice choisi et si Maj était enfoncée.
     #[allow(clippy::too_many_arguments)]
     fn picker(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, rows: &[PickRow], selected: &mut usize, footer: &str, width: f32) -> Option<(usize, bool)> {
-        Self::picker_at(ctx, title, hint, query, rows, selected, footer, width, None)
+        Self::picker_at(ctx, title, hint, query, rows, selected, footer, width, None, None)
     }
 
     /// Le sélecteur, centré en haut de l'écran, ou déroulé depuis `anchor` (coin haut-gauche),
     /// comme un menu.
     #[allow(clippy::too_many_arguments)]
-    fn picker_at(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, rows: &[PickRow], selected: &mut usize, footer: &str, width: f32, anchor: Option<egui::Pos2>) -> Option<(usize, bool)> {
+    fn picker_at(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, rows: &[PickRow], selected: &mut usize, footer: &str, width: f32, anchor: Option<egui::Pos2>, browse: Option<&str>) -> Option<(usize, bool)> {
         const ROW: f32 = 34.0;
         const SHOWN: usize = 13;
         let (up, down, enter, shift_enter, pgup, pgdn) = ctx.input_mut(|i| {
@@ -8859,6 +9103,21 @@ impl App {
                 icons::paint(&pt, Icon::Magnifier, Rect::from_center_size(badge.center(), vec2(16.0, 16.0)), findui::FIND_TINT);
                 let esc = widgets::key_cap(&pt, row.max.x - 16.0, row.center().y, "Échap");
                 let mut right = esc.min.x - 12.0;
+                // Un bouton dans la ligne de saisie (« Parcourir… ») : toujours visible, sans
+                // défiler. Choisi, il rend l'indice usize::MAX.
+                if let Some(label) = browse {
+                    let g = pt.layout_no_wrap(label.to_string(), widgets::semibold(12.5), theme::TEXT);
+                    let br = Rect::from_min_max(pos2(right - g.size().x - 40.0, row.center().y - 15.0), pos2(right, row.center().y + 15.0));
+                    let resp = ui.interact(br, egui::Id::unique("picker-browse"), Sense::click());
+                    let h = widgets::ease(ctx, resp.id, resp.hovered());
+                    pt.rect(br, 8.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+                    icons::paint(&pt, Icon::Folder, Rect::from_min_size(pos2(br.min.x + 10.0, br.center().y - 8.0), vec2(16.0, 16.0)), theme::ACCENT_TEXT);
+                    pt.galley(pos2(br.min.x + 32.0, widgets::snap(ctx, br.center().y - g.size().y / 2.0)), g, theme::TEXT);
+                    if resp.on_hover_text(format!("{}  ·  Ctrl-O", t("Choisir n'importe quel dossier"))).clicked() {
+                        chosen = Some((usize::MAX, false));
+                    }
+                    right = br.min.x - 12.0;
+                }
                 if !title.is_empty() {
                     let g = pt.layout_no_wrap(title.to_string(), FontId::proportional(12.0), theme::FAINT);
                     right -= g.size().x;
@@ -9413,9 +9672,10 @@ impl App {
                 let mut clicked = None;
                 let screen = ctx.content_rect();
                 let title = match op {
-                    DeployOp::Upload => t("Envoyer vers…"),
-                    DeployOp::Download => t("Récupérer depuis…"),
-                    DeployOp::Compare => t("Comparer avec…"),
+                    DeployOp::Upload if paths.len() > 1 => tr!("Envoyer {} fichiers vers…", paths.len()),
+                    DeployOp::Upload => t("Envoyer vers…").to_string(),
+                    DeployOp::Download => t("Récupérer depuis…").to_string(),
+                    DeployOp::Compare => t("Comparer avec…").to_string(),
                 };
                 let resp = egui::Area::new(egui::Id::unique("deploy-pick")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.18)).order(egui::Order::Foreground).show(ctx, |ui| {
                     overlay_frame().inner_margin(6).show(ui, |ui| {
@@ -9739,7 +9999,6 @@ impl App {
                         Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
                         Tab::Search(_) => Icon::IjFind,
                         Tab::Diff(_) => Icon::IjVcsDiff,
-                        Tab::History(_) => Icon::History,
                         Tab::Log(_) => Icon::IjCommit,
                         Tab::Merge(_) => Icon::IjVcsMerge,
                         Tab::Folder(_) => Icon::IjFolder,
@@ -9796,7 +10055,7 @@ impl App {
                     (paths, self.state.recent_projects.len())
                 };
                 let filtered: Vec<usize> = (0..paths.len()).filter(|&i| typed_path || q.is_empty() || search::fuzzy_score(&paths[i].to_string_lossy(), &q).is_some()).collect();
-                let mut rows: Vec<PickRow> = filtered
+                let rows: Vec<PickRow> = filtered
                     .iter()
                     .map(|&i| {
                         let p = &paths[i];
@@ -9812,15 +10071,13 @@ impl App {
                         }
                     })
                     .collect();
-                // Dernière ligne : le dialogue du système.
-                rows.push(PickRow { main: t("Parcourir…").to_string(), detail: t("Choisir n'importe quel dossier").to_string(), badge: Some(("…", theme::FAINT)), ..Default::default() });
                 if tab && typed_path && let Some(&i) = filtered.get(*selected) {
                     *query = format!("{}/", paths[i].display());
                     *selected = 0;
                 }
                 let footer = t("Entrée : dans cette fenêtre  ·  Maj-Entrée : nouvelle fenêtre  ·  / ou ~ : chemin (Tab complète)  ·  Ctrl-O : parcourir…");
                 let anchor = *anchor;
-                if let Some((i, shift)) = Self::picker_at(ctx, t("Ouvrir un projet"), t("Projet ou chemin…"), query, &rows, selected, footer, if anchor.is_some() { 620.0 } else { 760.0 }, anchor) {
+                if let Some((i, shift)) = Self::picker_at(ctx, t("Ouvrir un projet"), t("Projet ou chemin…"), query, &rows, selected, footer, if anchor.is_some() { 620.0 } else { 760.0 }, anchor, Some(t("Parcourir…"))) {
                     action = Some(match filtered.get(i) {
                         Some(&k) => Action::Project(paths[k].clone(), shift),
                         None => Action::Browse,
@@ -10047,7 +10304,18 @@ impl App {
             }
             Action::StringsMenu => self.overlay = Overlay::Strings { query: String::new(), selected: 0 },
             Action::Intention(it, version) => {
-                if let Some(cmd) = refactor::command_of(&it) {
+                if it.title == crate::runtime::FORGET && it.edits.is_empty() {
+                    let at = self.editor().and_then(|t| Some((t.doc.path.clone()?, t.doc.line_of(t.doc.primary().head))));
+                    if let Some((path, line)) = at {
+                        // Toute erreur d'exécution qui couvre la ligne du curseur.
+                        let lines: Vec<usize> = self.runtime.hits.iter().filter(|h| h.path == path).map(|h| h.line).filter(|&l| l == line).collect();
+                        for l in lines {
+                            self.runtime.forget(&path, l);
+                        }
+                        let list = self.runtime.diagnostics(&path);
+                        self.put_diags(path, crate::runtime::SOURCE, list);
+                    }
+                } else if let Some(cmd) = refactor::command_of(&it) {
                     self.run(ctx, cmd);
                 } else if let Some(t) = self.editor()
                     && t.doc.version() == version
@@ -10482,7 +10750,9 @@ impl eframe::App for App {
         }
         // Diagnostic : TENET_TEST_HISTORY=fichier ouvre son historique local.
         if let Some(f) = std::env::var_os("TENET_TEST_HISTORY").filter(|_| !self.test_search_done) {
-            self.open_history(Path::new(&f));
+            let ctx = ui.ctx().clone();
+            self.open(&ctx, Path::new(&f), None);
+            self.toggle_timeline();
             self.test_search_done = true;
         }
         // Diagnostic : TENET_TEST_DIFF=fichier ouvre sa comparaison avec HEAD.
@@ -10741,10 +11011,10 @@ impl eframe::App for App {
         let head = self.git_status.lock().unwrap().as_ref().map(|g| g.head.clone());
         if let Some(head) = head.filter(|h| !h.is_empty() && *h != self.git_head) {
             let first = self.git_head.is_empty();
-            let old = std::mem::replace(&mut self.git_head, head.clone());
+            self.git_head = head.clone();
             if !first {
-                // Commit : l'historique local des fichiers validés se vide (git a pris le relais).
-                crate::history::clear_committed(&self.root, &old, &head);
+                // Commit : les marques de la gouttière repartent de HEAD. L'historique local, lui,
+                // reste (3 mois) : il garde les étapes intermédiaires que git n'a pas vues.
                 for tab in &mut self.tabs {
                     if let Tab::Editor(t) = tab {
                         t.git_base = None;
@@ -10884,32 +11154,35 @@ impl eframe::App for App {
             self.insert_tab(at, Tab::Diff(Box::new(tab)));
             self.active = at;
         }
-        // Historique local : restaurer une version, ou la comparer à l'actuelle.
+        // Historique local : restaurer une version, la comparer à l'actuelle, fermer la frise.
         let hist = match self.tabs.get_mut(self.active) {
-            Some(Tab::History(h)) => Some((h.path.clone(), h.restore_request.take(), h.compare_request.take())),
+            Some(Tab::Editor(t)) => t.timeline.as_mut().map(|h| (h.path.clone(), h.restore_request.take(), h.compare_request.take(), std::mem::take(&mut h.close_request), std::mem::take(&mut h.zoom_request))),
             _ => None,
         };
-        if let Some((path, restore, compare)) = hist {
-            if let Some(text) = restore {
-                let back = self.active;
-                self.open(&ctx, &path, None);
-                if let Some(t) = self.editor() {
-                    // L'état actuel reste dans l'historique : la restauration se défait aussi par là.
-                    crate::history::record(&path, t.doc.rope.to_string());
-                    let len = t.doc.rope.len_chars();
-                    t.doc.seal_history();
-                    t.doc.apply(vec![(0..len, text)], Kind::Other);
-                    t.doc.seal_history();
+        if let Some((path, restore, compare, close, zoom)) = hist {
+            if zoom != 0 {
+                self.zoom(&ctx, zoom as f32);
+            }
+            if let Some(Tab::Editor(e)) = self.tabs.get_mut(self.active) {
+                if close {
+                    e.timeline = None;
                 }
-                self.message = Some((t("Version restaurée dans l'éditeur (Ctrl-Z pour annuler)").into(), false));
-                let _ = back;
+                if let Some(text) = restore {
+                    // L'état actuel reste dans l'historique : la restauration se défait aussi par là.
+                    crate::history::record(&path, e.doc.rope.to_string());
+                    let len = e.doc.rope.len_chars();
+                    e.doc.seal_history();
+                    e.doc.apply(vec![(0..len, text)], Kind::Other);
+                    e.doc.seal_history();
+                    if let Some(h) = &mut e.timeline {
+                        h.back_to_now();
+                        h.saved();
+                    }
+                    self.message = Some((t("Version restaurée dans l'éditeur (Ctrl-Z pour annuler)").into(), false));
+                }
             }
             if let Some((label, old)) = compare {
-                let current = self.tabs.iter().find_map(|t| match t {
-                    Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()) => Some(e.doc.rope.to_string()),
-                    _ => None,
-                });
-                let current = current.or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
+                let current = self.editor().map(|e| e.doc.rope.to_string()).unwrap_or_default();
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let tab = DiffTab::new(format!("{name} ↔ {label}"), path.clone(), label, &old, t("version actuelle").to_string(), &current, Language::from_path(&path));
                 let at = (self.active + 1).min(self.tabs.len());
@@ -10974,7 +11247,6 @@ impl eframe::App for App {
         let (goto, zoom) = match self.tabs.get_mut(self.active) {
             Some(Tab::Editor(t)) => (t.view.goto_request.take(), std::mem::take(&mut t.view.zoom_request)),
             Some(Tab::Diff(d)) => (None, std::mem::take(&mut d.zoom_request)),
-            Some(Tab::History(h)) => (None, std::mem::take(&mut h.zoom_request)),
             _ => (None, 0),
         };
         crate::prof::mark(&mut prof, "reste");
@@ -11382,8 +11654,12 @@ fn suppress_intentions(doc: &mut Document, code: &str, line: usize) -> Vec<tenet
     let byte = |doc: &Document, l: usize| doc.rope.char_to_byte(doc.line_start(l));
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let mut out = Vec::new();
+    let unused = ["PhpUnused", "JSUnusedGlobalSymbols"].contains(&code);
     let at = byte(doc, line);
-    out.push(Intention { title: leak(tr!("Ignorer « {} » pour cette instruction", code)), edits: vec![(at..at, crate::suppress::comment(lang, code, &indent(doc, line)))], caret: None });
+    // Déclaration inutilisée : seulement au niveau de la méthode (comme IntelliJ), plus bas.
+    if !unused {
+        out.push(Intention { title: leak(tr!("Ignorer « {} » pour cette instruction", code)), edits: vec![(at..at, crate::suppress::comment(lang, code, &indent(doc, line)))], caret: None });
+    }
     if let Some((top, _)) = doc.member_at(line) {
         let first = doc.line_text(top);
         // Une doc /** sur plusieurs lignes reçoit la mention ; sinon, un commentaire au-dessus.
@@ -11394,7 +11670,11 @@ fn suppress_intentions(doc: &mut Document, code: &str, line: usize) -> Vec<tenet
             let at = byte(doc, top);
             (at..at, crate::suppress::comment(lang, code, &indent(doc, top)))
         };
-        out.push(Intention { title: leak(tr!("Ignorer « {} » pour la fonction", code)), edits: vec![edit], caret: None });
+        let title = if unused { tr!("Marquer comme utilisée (@noinspection {})", code) } else { tr!("Ignorer « {} » pour la fonction", code) };
+        out.push(Intention { title: leak(title), edits: vec![edit], caret: None });
+    }
+    if unused {
+        return out;
     }
     let head = if doc.line_text(0).trim_start().starts_with("<?php") || doc.line_text(0).starts_with("#!") { 1 } else { 0 };
     let at = byte(doc, head.min(doc.len_lines().saturating_sub(1)));
@@ -11886,7 +12166,6 @@ fn tab_icon(tab: &Tab, title: &str) -> Icon {
         Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(title),
         Tab::Search(_) => Icon::IjFind,
         Tab::Diff(_) => Icon::IjVcsDiff,
-        Tab::History(_) => Icon::History,
         Tab::Log(_) => Icon::IjCommit,
         Tab::Merge(_) => Icon::IjVcsMerge,
         Tab::Folder(_) => Icon::IjFolder,
@@ -11995,5 +12274,58 @@ mod relocate_tests {
         // Sans le disque : le plan, au plus proche.
         let mut doc = Document::new(&live, tenet_core::Language::Php);
         assert_eq!(relocate_line(&mut doc, None, 3, "g"), 8);
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::bench::Harness;
+    use super::*;
+
+    /// Une erreur écrite dans le journal du projet arrive sur sa ligne (marque « exécution »),
+    /// compte ses répétitions, puis s'en va quand la ligne est réécrite.
+    #[test]
+    fn runtime_errors_reach_their_line() {
+        let dir = std::env::temp_dir().join(format!("tenet-runtime-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::platform::canonical(&dir);
+        let a = dir.join("a.php");
+        std::fs::write(&a, "<?php\n$x = 1;\necho $y;\n").unwrap();
+        let log = dir.join("php_errors.log");
+        let line = format!("[16-Dec-2026 14:02:11 Europe/Paris] PHP Warning:  Undefined variable $y in {} on line 3\n", a.display());
+        std::fs::write(&log, &line).unwrap();
+        let mut h = Harness::new(&dir, Some(&a));
+        h.open(&a);
+        let runtime = |h: &mut Harness| h.app.active_diagnostics().into_iter().filter(|d| d.source == crate::runtime::SOURCE).collect::<Vec<_>>();
+        let mut found = Vec::new();
+        for _ in 0..40 {
+            h.settle(Duration::from_millis(200));
+            found = runtime(&mut h);
+            if !found.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].line, found[0].severity), (2, Severity::Warning));
+        assert!(found[0].message.contains("Undefined variable $y") && found[0].message.contains("14:02"), "{}", found[0].message);
+        // Le journal grandit : la même erreur compte deux fois.
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&log).unwrap(), line.as_bytes()).unwrap();
+        for _ in 0..20 {
+            h.settle(Duration::from_millis(200));
+            if runtime(&mut h).first().is_some_and(|d| d.message.contains("2 fois")) {
+                break;
+            }
+        }
+        assert!(runtime(&mut h)[0].message.contains("2 fois"), "{:?}", runtime(&mut h));
+        // La ligne corrigée : l'erreur s'en va.
+        {
+            let t = h.app.editor().unwrap();
+            let (s, e) = (t.doc.line_start(2), t.doc.line_start(2) + t.doc.line_len(2));
+            t.doc.apply(vec![(s..e, "echo $x;".to_string())], Kind::Other);
+        }
+        h.settle(Duration::from_millis(400));
+        assert!(runtime(&mut h).is_empty(), "{:?}", runtime(&mut h));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -142,7 +142,28 @@ const PHP_FOREGROUND: &[&str] = &[
     "arguments.count", "return.missing", "new.abstract", "new.interface", "staticmethod.nonstatic", "argument.unknown",
     "method.private", "method.protected", "property.private", "property.protected", "staticmethod.private", "staticmethod.protected",
     "p1005", "p1008", "p1009", "p1010", "p1011", "p1012", "p1013", "p1014", "p1075", "p1119",
+    // Erreurs que PHP lève à coup sûr (corpus de bogues `tests/bugzoo`, vus en faible avant) :
+    // méthode d'interface ou abstraite non écrite (fatale au chargement), `match` qui oublie un
+    // cas d'une énumération (`UnhandledMatchError`), classe d'exception inconnue dans un `catch`
+    // (4 vrais bogues sur crmchelly : `AwsException` sans `use`), membre privé ou protégé appelé
+    // du dehors, propriété `readonly` réécrite (intelephense).
+    // Pas la valeur « toujours null » de Mago seule : sur crmchelly, 13 constats, tous faux
+    // (bibliothèque fpdi, statiques remplies ailleurs) ; elle remonte par accord (`agree`).
+    "unimplemented-abstract-method", "unimplemented-abstract-property-hook", "p1037", "match-not-exhaustive",
+    "non-existent-catch-type", "p1080", "p1056",
 ];
+
+/// Codes de Mago au premier plan seulement quand le message dit l'erreur sûre : visibilité
+/// (« Cannot access private method… ») ou `readonly` ; sinon (valeur peut-être `false`, union)
+/// ce sont des doutes d'inférence, faibles comme avant.
+fn php_certain_by_message(code: &str, first: &str) -> bool {
+    let visibility = || (first.contains("Cannot access private") || first.contains("Cannot access protected")) && !names_union(first);
+    match code {
+        "invalid-method-access" | "invalid-property-access" => visibility(),
+        "invalid-property-write" => first.contains("readonly") || visibility(),
+        _ => false,
+    }
+}
 
 /// PHP : erreurs de type au premier plan seulement quand un tableau ou un objet est opposé à
 /// un scalaire (une TypeError sûre, pas une coercition : arguments échangés, 39 sur 40).
@@ -370,6 +391,7 @@ impl Rules {
     /// Les diagnostics montrés : doublons retirés, chacun au seuil de son analyseur.
     pub fn shown(&self, mut list: Vec<Diagnostic>) -> Vec<Diagnostic> {
         corroborate(&mut list);
+        agree(&mut list);
         dedupe_db_row(&mut list);
         dedupe_sources(&mut list);
         list.retain(|d| self.level_for(d.source).admits(d));
@@ -437,7 +459,7 @@ impl Rules {
                             if PHP_OFF_BY_DEFAULT.contains(&code) {
                                 return None;
                             }
-                            let keep = PHP_FOREGROUND.contains(&code) || (PHP_TYPE_CERTAIN.contains(&code) && opposes_array_or_object(first));
+                            let keep = PHP_FOREGROUND.contains(&code) || php_certain_by_message(code, first) || (PHP_TYPE_CERTAIN.contains(&code) && opposes_array_or_object(first));
                             let maybe = (code == "variable.undefined" && (first.contains("might not") || first.contains("peut-être")))
                                 || (matches!(code, "non-existent-class-like" | "class.notfound" | "p1009") && quoted(first).any(template_name));
                             if !keep || maybe {
@@ -460,6 +482,7 @@ impl Rules {
 /// Les diagnostics montrés au niveau `level` : doublons retirés, puis ceux que le niveau admet.
 pub fn shown(mut list: Vec<Diagnostic>, level: Level) -> Vec<Diagnostic> {
     corroborate(&mut list);
+    agree(&mut list);
     dedupe_db_row(&mut list);
     dedupe_sources(&mut list);
     list.retain(|d| level.admits(d));
@@ -502,7 +525,8 @@ fn family(d: &Diagnostic) -> Option<&'static str> {
     Some(match code {
         "unknown-function" | "non-existent-function" | "function.notFound" | "P1010" => "function",
         "unknown-method" | "non-existent-method" | "method.notFound" | "staticMethod.notFound" | "P1013" | "non-documented-method" => "method",
-        "unknown-class" | "non-existent-class" | "non-existent-class-like" | "class.notFound" | "P1009" | "non-existent-attribute-class" | "attribute.notFound" => "class",
+        "unknown-class" | "non-existent-class" | "non-existent-class-like" | "class.notFound" | "P1009" | "non-existent-attribute-class" | "attribute.notFound" | "non-existent-catch-type" => "class",
+        "unimplemented-abstract-method" | "P1037" => "abstract-impl",
         "unknown-constant" | "non-existent-class-constant" | "classConstant.notFound" | "P1012" => "constant",
         "non-existent-constant" | "constant.notFound" | "P1011" => "global-constant",
         "non-existent-property" | "property.notFound" | "staticProperty.notFound" | "P1014" | "non-documented-property" => "property",
@@ -519,6 +543,95 @@ fn family(d: &Diagnostic) -> Option<&'static str> {
         "2554" => "arity",
         _ => return None,
     })
+}
+
+/// Codes de types sûrs (ni union ni « peut-être ») que Mago, PHPStan et intelephense donnent
+/// chacun à leur façon : seuls, ils restent faibles (inférence souvent à côté sur du PHP
+/// dynamique, voir [`PHP_FOREGROUND`]) ; deux analyseurs indépendants d'accord sur une ligne,
+/// c'est presque toujours un vrai bogue.
+const PHP_TYPE_AGREEMENT: &[&str] = &["invalid-argument", "invalid-return-statement", "null-argument", "argument.type", "return.type", "p1006", "null-property-access", "method-access-on-null", "null-array-access"];
+
+/// Le genre de problème sur lequel deux analyseurs peuvent s'accorder (voir [`agree`]) : les
+/// codes de chacun, mis en correspondance un à un. Python : ty, basedpyright, ruff ; JS / TS :
+/// typescript-language-server et oxlint. Les codes d'hygiène (non utilisé, style) n'y sont
+/// pas : deux outils d'accord sur une variable inutilisée ne font pas un bogue.
+fn agree_family(d: &Diagnostic) -> Option<&'static str> {
+    let code = code_of(d)?.to_ascii_lowercase();
+    if php_source(d.source) {
+        return PHP_TYPE_AGREEMENT.contains(&code.as_str()).then_some("php-type");
+    }
+    Some(match code.as_str() {
+        // Python : attribut, indice, itération ou appel sur une valeur qui peut être None.
+        "missing-union-attribute" | "possibly-missing-attribute" | "reportoptionalmemberaccess" | "reportoptionalsubscript" | "reportoptionaliterable" | "reportoptionalcall" | "reportoptionaloperand" => "py-none",
+        // Python : valeur renvoyée du mauvais type, ou `return` manquant sur un chemin.
+        "invalid-return-type" | "invalid-explicit-return" | "invalid-implicit-return" | "reportreturntype" => "py-return",
+        // Python : argument du mauvais type, manquant, en trop ou inconnu.
+        "invalid-argument-type" | "missing-argument" | "too-many-positional-arguments" | "unknown-argument" | "reportargumenttype" | "reportcallissue" => "py-arg",
+        // Python : attribut inconnu.
+        "unresolved-attribute" | "missing-attribute" | "possibly-unbound-attribute" | "reportattributeaccessissue" => "py-attr",
+        // Python : nom inconnu ou peut-être non défini.
+        "unresolved-reference" | "possibly-unresolved-reference" | "possibly-unbound" | "reportundefinedvariable" | "reportpossiblyunbound" | "reportpossiblyunboundvariable" | "f821" => "py-name",
+        // JS / TS.
+        "eslint(no-undef)" | "2304" | "2552" => "js-name",
+        "eslint(no-unreachable)" | "7027" => "js-unreachable",
+        "eslint(no-dupe-keys)" | "1117" => "js-dupe-key",
+        "eslint(no-const-assign)" | "2588" => "js-const",
+        "eslint(no-use-before-define)" | "2448" => "js-tdz",
+        _ => return None,
+    })
+}
+
+/// Promotion par accord : un constat faible que deux analyseurs différents font sur la même
+/// ligne, pour le même genre de problème ([`agree_family`]), remonte en avertissement. Le plus
+/// clair reste, les autres sont fondus dedans (« aussi signalé par »). Prudence : jamais
+/// au-delà de l'avertissement.
+/// - PHP : seulement les codes de [`PHP_TYPE_AGREEMENT`], sans union ni doute dans le message
+///   (les « possibly- » ne votent pas) ;
+/// - Python, JS / TS : une union qui contient `Any` ou `Unknown` ne vote pas (le type réel est
+///   inconnu) ; un « peut-être None » vote, puisque l'autre outil doit l'avoir vu aussi.
+pub fn agree(list: &mut Vec<Diagnostic>) {
+    let votes = |d: &Diagnostic| -> Option<&'static str> {
+        let first = d.message.lines().next().unwrap_or("");
+        let fam = agree_family(d)?;
+        let ok = if fam == "php-type" {
+            d.severity == Severity::Weak && !names_union(first) && !first.contains('|') && !first.contains("peut être") && !first.contains("might") && !first.contains("`never`")
+        } else {
+            matches!(d.severity, Severity::Weak | Severity::Warning) && !union_with_any(first) && !first.contains("`never`")
+        };
+        ok.then_some(fam)
+    };
+    let mut groups: HashMap<(usize, &'static str), Vec<usize>> = HashMap::new();
+    for (i, d) in list.iter().enumerate() {
+        if let Some(f) = votes(d) {
+            groups.entry((d.line, f)).or_default().push(i);
+        }
+    }
+    let mut drop = vec![false; list.len()];
+    let mut any = false;
+    for ids in groups.values() {
+        let mut sources: Vec<&str> = ids.iter().map(|&i| list[i].source).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        if sources.len() < 2 {
+            continue;
+        }
+        // Le plus grave d'abord, puis le plus clair.
+        let best = *ids.iter().min_by_key(|&&i| (std::cmp::Reverse(list[i].severity), rank(list[i].source))).unwrap();
+        let others: Vec<&str> = sources.into_iter().filter(|s| *s != list[best].source).collect();
+        list[best].severity = list[best].severity.max(Severity::Warning);
+        list[best].message.push_str(&format!("\n→ {}", crate::i18n::tr!("aussi signalé par {}", others.join(", "))));
+        for &i in ids.iter().filter(|&&i| list[i].source != list[best].source) {
+            drop[i] = true;
+            any = true;
+        }
+    }
+    if any {
+        let mut k = 0;
+        list.retain(|_| {
+            k += 1;
+            !drop[k - 1]
+        });
+    }
 }
 
 /// L'analyseur dont on garde le message quand plusieurs disent la même chose : le plus clair.
@@ -755,6 +868,94 @@ mod tests {
         assert_eq!(sev("Attribute `x` is not defined on `None` in union `A | None` [missing-union-attribute]", Severity::Error), Some(Severity::Warning));
         // Une vraie erreur reste rouge.
         assert_eq!(sev("Name `foo` used when not defined [unresolved-reference]", Severity::Error), Some(Severity::Error));
+    }
+
+    /// Ce que PHP lève à coup sûr reste au premier plan ; le même code sur un doute (union,
+    /// valeur peut-être `false`) reste faible.
+    #[test]
+    fn certain_php_errors_stay_in_front() {
+        let r = Rules::default();
+        let sev = |m: Diagnostic| r.classify(vec![m]).pop().map(|x| x.severity);
+        assert_eq!(sev(msg(1, Severity::Error, "Class `App\\Repo` does not implement the abstract method `all`. [unimplemented-abstract-method]", "Mago")), Some(Severity::Error));
+        assert_eq!(sev(msg(1, Severity::Error, "'App\\Repo' does not implement method 'all' [P1037]", "intelephense")), Some(Severity::Error));
+        assert_eq!(sev(msg(1, Severity::Warning, "Non-exhaustive `match` expression: subject of type `enum(App\\Status)` is not fully handled. [match-not-exhaustive]", "Mago")), Some(Severity::Warning));
+        // Le null « certain » de Mago, seul : faible (faux sur des bibliothèques, voir plus haut).
+        assert_eq!(sev(msg(1, Severity::Warning, "Accès à une propriété d'une valeur toujours null [null-property-access]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Error, "Attempting to catch an undefined class or interface: `App\\Nope`. [non-existent-catch-type]", "Mago")), Some(Severity::Error));
+        assert_eq!(sev(msg(1, Severity::Error, "Cannot access private method `App\\User::secret`. [invalid-method-access]", "Mago")), Some(Severity::Error));
+        assert_eq!(sev(msg(1, Severity::Error, "Cannot initialize readonly property `App\\User::$id` from within `App\\Service`. [invalid-property-write]", "Mago")), Some(Severity::Error));
+        assert_eq!(sev(msg(1, Severity::Error, "Cannot access private method App\\User::secret() from Service scope. [P1080]", "intelephense")), Some(Severity::Error));
+        // Le même code sur un doute : faible.
+        assert_eq!(sev(msg(1, Severity::Warning, "`fetchColumn()` appelée sur une valeur qui peut être `faux` (type `PDOStatement|false`) : vérifiez-la avant [invalid-method-access]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Warning, "Écriture invalide dans `$x` [invalid-property-write]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Warning, "Accès à une propriété d'une valeur qui peut être null [possibly-null-property-access]", "Mago")), Some(Severity::Weak));
+    }
+
+    /// Deux analyseurs PHP d'accord sur un type sûr : un avertissement, une seule fois ; un
+    /// seul analyseur, ou une union : faible, tel quel.
+    #[test]
+    fn two_php_analysers_agreeing_on_a_type() {
+        let r = Rules::default();
+        let both = r.classify(vec![
+            msg(4, Severity::Warning, "`App\\Service::aa()` doit renvoyer `int`, renvoie ici `string` [invalid-return-statement]", "Mago"),
+            msg(4, Severity::Error, "Expected type 'int'. Found 'string'. [P1006]", "intelephense"),
+        ]);
+        let out = shown(both, Level::All);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!((out[0].source, out[0].severity), ("Mago", Severity::Warning));
+        assert!(out[0].message.contains("intelephense"));
+        // Seul : reste faible.
+        let alone = shown(r.classify(vec![msg(4, Severity::Warning, "`f()` doit renvoyer `int`, renvoie ici `string` [invalid-return-statement]", "Mago")]), Level::All);
+        assert_eq!(alone[0].severity, Severity::Weak);
+        // Une union d'un côté : pas d'accord.
+        let maybe = shown(
+            r.classify(vec![
+                msg(4, Severity::Warning, "`f()` doit renvoyer `string`, renvoie ici `null|string` [invalid-return-statement]", "Mago"),
+                msg(4, Severity::Error, "Expected type 'string'. Found 'string|null'. [P1006]", "intelephense"),
+            ]),
+            Level::All,
+        );
+        assert!(maybe.iter().all(|d| d.severity == Severity::Weak), "{maybe:?}");
+        // Deux constats du même analyseur ne s'accordent pas entre eux.
+        let same = shown(r.classify(vec![msg(4, Severity::Warning, "a `int` b `string` [invalid-argument]", "Mago"), msg(4, Severity::Warning, "c `int` d `string` [invalid-argument]", "Mago")]), Level::All);
+        assert!(same.iter().all(|d| d.severity == Severity::Weak));
+    }
+
+    #[test]
+    fn python_and_js_analysers_agreeing() {
+        // Python : ty et basedpyright voient tous deux `.name` sur un Optional.
+        let none = shown(
+            vec![
+                msg(16, Severity::Weak, "Attribute `name` is not defined on `None` in union `User | None` [missing-union-attribute]", "ty"),
+                msg(16, Severity::Weak, "\"name\" is not a known attribute of \"None\" [reportOptionalMemberAccess]", "basedpyright"),
+            ],
+            Level::All,
+        );
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert_eq!(none[0].severity, Severity::Warning);
+        assert!(none[0].message.contains("aussi signalé par"));
+        // Une union avec Any : pas de vote.
+        let any = shown(
+            vec![
+                msg(3, Severity::Weak, "Attribute `x` is not defined on `None` in union `Any | None` [missing-union-attribute]", "ty"),
+                msg(3, Severity::Weak, "\"x\" is not a known attribute of \"None\" [reportOptionalMemberAccess]", "basedpyright"),
+            ],
+            Level::All,
+        );
+        assert!(any.iter().all(|d| d.severity == Severity::Weak), "{any:?}");
+        // Deux genres différents sur une ligne : pas d'accord.
+        let apart = shown(vec![msg(5, Severity::Weak, "x [missing-union-attribute]", "ty"), msg(5, Severity::Weak, "y [reportReturnType]", "basedpyright")], Level::All);
+        assert!(apart.iter().all(|d| d.severity == Severity::Weak), "{apart:?}");
+        // Seul : reste faible.
+        let alone = shown(vec![msg(5, Severity::Weak, "x [reportOptionalMemberAccess]", "basedpyright")], Level::All);
+        assert_eq!(alone[0].severity, Severity::Weak);
+        // JS : oxlint et TypeScript sur un nom inconnu.
+        let js = shown(vec![msg(9, Severity::Weak, "'totl' is not defined. [eslint(no-undef)]", "oxlint"), msg(9, Severity::Weak, "Cannot find name 'totl'. [2304]", "typescript-language-server")], Level::All);
+        assert_eq!(js.len(), 1, "{js:?}");
+        assert_eq!(js[0].severity, Severity::Warning);
+        // Hygiène : deux outils d'accord sur une variable inutilisée ne la font pas remonter.
+        let unused = shown(vec![msg(2, Severity::Weak, "'x' is declared but its value is never read. [6133]", "typescript-language-server"), msg(2, Severity::Weak, "Variable 'x' is declared but never used. [eslint(no-unused-vars)]", "oxlint")], Level::All);
+        assert!(unused.iter().all(|d| d.severity == Severity::Weak), "{unused:?}");
     }
 
     #[test]
