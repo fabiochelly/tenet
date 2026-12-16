@@ -377,6 +377,8 @@ pub enum Level {
     /// Plante à l'exécution.
     Error,
     Warning,
+    /// Avertissement faible (pointillé discret) : bug possible, selon les données.
+    Weak,
     /// Remarque discrète (déprécié…).
     Info,
 }
@@ -762,6 +764,7 @@ pub fn check(root: Node, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
     }
     crate::phpflow::check(root, src, &mut cx.out);
     crate::phplogic::check(root, src, &mut cx.out);
+    crate::apiknow::check(root, src, &mut cx.out);
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
 }

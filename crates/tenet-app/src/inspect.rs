@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use tenet_core::phpcheck::{self, ClassInfo, Decls, FnInfo, Finding, Level, Lookup, key};
 
 use crate::editor::{Diagnostic, Severity};
-use crate::i18n::tr;
+use crate::i18n::{t, tr};
 use crate::project::ProjectIndex;
 use tenet_core::index::FileIndex;
 
@@ -80,6 +80,34 @@ pub fn message(f: &Finding) -> String {
         "bool-strict-compare" if a(2).is_empty() => tr!("`{}()` renvoie un booléen : `{}` est toujours faux", a(0), a(1)),
         "bool-strict-compare" => tr!("`{}()` renvoie un booléen : `{}` est toujours vrai", a(0), a(1)),
         "division-by-zero" => tr!("Division par zéro (`{}` 0) : DivisionByZeroError", a(0)),
+        // Connaissance des API (tenet_core::apiknow).
+        "unchecked-failure" => {
+            let lang = match crate::i18n::lang() {
+                crate::i18n::Lang::Fr => 0,
+                crate::i18n::Lang::En => 1,
+                crate::i18n::Lang::Es => 2,
+            };
+            let how = match a(2).as_str() {
+                "array" => t("lu comme un tableau"),
+                "object" => t("lu comme un objet"),
+                _ => t("passé à une autre fonction"),
+            };
+            tr!("`{}()` renvoie {} en cas d'échec, et son résultat est {} sans vérification : {}", a(0), a(1), how, tenet_core::apiknow::fix(f.args.first().map_or("", String::as_str), lang))
+        }
+        "unchecked-match" => tr!("Le résultat de `{}()` est ignoré : sans correspondance, `{}` est vide et `{}` n'existe pas", a(0), a(1), a(2)),
+        "in-place-result" if matches!(a(0).as_str(), "array_push" | "array_unshift") => tr!("`{}()` renvoie le nombre d'éléments : le tableau est remplacé par un entier", a(0)),
+        "in-place-result" => tr!("`{}()` modifie le tableau sur place et renvoie true : son résultat n'est pas le tableau", a(0)),
+        "date-format" => match a(1).as_str() {
+            "m-minutes" => tr!("Format de date `{}` : après l'heure, `m` est le mois ; les minutes s'écrivent `i`", a(0)),
+            "S-secondes" => tr!("Format de date `{}` : `S` est le suffixe anglais du jour (st, nd) ; les secondes s'écrivent `s`", a(0)),
+            "i-mois" => tr!("Format de date `{}` : `i` est la minute ; le mois s'écrit `m`", a(0)),
+            "D-jour" => tr!("Format de date `{}` : `D` est le nom abrégé du jour (Mon) ; le jour du mois s'écrit `d`", a(0)),
+            "strftime" => tr!("Format de date `{}` : les `%` sont ceux de MySQL ou de strftime, que date() recopie tels quels (écrivez `Y-m-d`)", a(0)),
+            _ => tr!("Format de date `{}` : en PHP chaque lettre compte (`YYYY` écrit l'année quatre fois) ; `Y` est déjà l'année sur 4 chiffres, `d` le jour, `m` le mois", a(0)),
+        },
+        "implode-order" => tr!("`{}({}, {})` : ancien ordre des arguments, retiré de PHP 8 (TypeError) ; le séparateur vient en premier", a(0), a(1), a(2)),
+        "datetime-alias" => tr!("`{}()` modifie `{}` lui-même et renvoie le même objet : `{}` et `{}` sont la même date, décalée ; clonez d'abord ou utilisez DateTimeImmutable", a(2), a(0), a(1), a(0)),
+        "mailer-unchecked" => tr!("`{}->send()` renvoie false quand le courriel ne part pas (PHPMailer sans exceptions) : le résultat est ignoré, l'échec passe inaperçu ; testez-le, ou créez `new PHPMailer(true)`", a(0)),
         "sql-injection" => tr!("Injection SQL possible : `{}` vient de la requête HTTP et entre dans le SQL sans db::esc() ni (int)", a(0)),
         "xss" => tr!("Faille XSS : `{}` vient de la requête HTTP et est affiché sans htmlspecialchars()", a(0)),
         "command-injection" => tr!("Injection de commande : `{}` vient de la requête HTTP ; passez-le par escapeshellarg()", a(0)),
@@ -106,6 +134,7 @@ fn diagnostics(found: &[Finding], text: &str) -> Vec<Diagnostic> {
             let severity = match f.level {
                 Level::Error => Severity::Error,
                 Level::Warning => Severity::Warning,
+                Level::Weak => Severity::Weak,
                 Level::Info => Severity::Info,
             };
             Diagnostic { line, col, end_line, end_col, severity, message: message(f), source: SOURCE }
