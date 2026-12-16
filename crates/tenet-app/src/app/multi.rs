@@ -24,6 +24,19 @@ const MERGE_GAP: usize = 2;
 /// Un fichier nouveau (pas dans HEAD) : ses premières lignes seulement.
 const NEW_FILE_LINES: usize = 400;
 
+/// Un multibuffer en préparation : ses fichiers sans onglet sont lus et analysés sur un autre
+/// fil (des dizaines de fichiers : l'interface ne se fige plus en attendant).
+pub(super) struct PendingMulti {
+    title: String,
+    origin: Origin,
+    locs: Vec<Loc>,
+    bases: HashMap<PathBuf, Arc<Vec<String>>>,
+    dropped: usize,
+    kept: HashSet<PathBuf>,
+    slot: Arc<Mutex<Option<HashMap<PathBuf, Document>>>>,
+    wake: Wake,
+}
+
 /// Le multibuffer actif dessiné ; ce qu'il demande (ouvrir, commande) revient à l'application.
 pub(super) fn frame(tabs: &mut [Tab], active: usize, ui: &mut Ui, root: &Path, m: &crate::editor::Metrics, opts: &ViewOptions, diags: &dyn Fn(&Path) -> Vec<Diagnostic>) -> Vec<multibuffer::Action> {
     let (before, rest) = tabs.split_at_mut(active);
@@ -58,10 +71,57 @@ impl App {
                 self.tabs.push(Tab::Editor(Box::new(tab)));
             }
         }
-        // Les fichiers sans onglet : lus et analysés en parallèle.
+        // Les fichiers sans onglet : lus et analysés en parallèle, sur un autre fil.
         let open: HashSet<PathBuf> = self.tabs.iter().filter_map(|t| if let Tab::Editor(e) = t { e.doc.path.clone() } else { None }).collect();
         let missing: Vec<PathBuf> = files.iter().filter(|p| kept.contains(*p) && !open.contains(*p)).cloned().collect();
-        let own = preload(&missing);
+        if missing.is_empty() {
+            self.finish_multibuffer(title, origin, locs, bases, dropped, kept, HashMap::new());
+            return;
+        }
+        let slot: Arc<Mutex<Option<HashMap<PathBuf, Document>>>> = Arc::new(Mutex::new(None));
+        let wake: Wake = Arc::new(Mutex::new(None));
+        let (s, w) = (slot.clone(), wake.clone());
+        std::thread::Builder::new()
+            .name("tenet-multi-open".into())
+            .spawn(move || {
+                *s.lock().unwrap() = Some(preload(&missing));
+                if let Some(ctx) = w.lock().unwrap().as_ref() {
+                    ctx.request_repaint();
+                }
+            })
+            .ok();
+        self.message = Some((tr!("Ouverture du multibuffer : {} fichiers…", files.len().min(MAX_FILES)), false));
+        // Une ouverture plus récente remplace celle qui attend encore.
+        self.multi_pending = Some(PendingMulti { title, origin, locs, bases, dropped, kept, slot, wake });
+    }
+
+    /// Le multibuffer en préparation, ouvert quand ses fichiers sont prêts.
+    pub(super) fn poll_multibuffer(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.multi_pending else { return };
+        let ready = p.slot.lock().unwrap().take();
+        let Some(mut own) = ready else {
+            p.wake.lock().unwrap().get_or_insert_with(|| ctx.clone());
+            // Le fil a pu finir avant d'avoir de quoi réveiller l'interface.
+            if p.slot.lock().unwrap().is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        };
+        let Some(p) = self.multi_pending.take() else { return };
+        // Un fichier ouvert dans un onglet entre-temps : l'onglet fait foi.
+        for t in &self.tabs {
+            if let Tab::Editor(e) = t
+                && let Some(path) = &e.doc.path
+            {
+                own.remove(path);
+            }
+        }
+        self.message = None;
+        self.finish_multibuffer(p.title, p.origin, p.locs, p.bases, p.dropped, p.kept, own);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_multibuffer(&mut self, title: String, origin: Origin, locs: Vec<Loc>, bases: HashMap<PathBuf, Arc<Vec<String>>>, dropped: usize, kept: HashSet<PathBuf>, own: HashMap<PathBuf, Document>) {
         let mut lens: HashMap<PathBuf, usize> = own.iter().map(|(p, d)| (p.clone(), d.len_lines())).collect();
         for t in &self.tabs {
             if let Tab::Editor(e) = t
@@ -382,6 +442,12 @@ mod tests {
         let mut h = Harness::new(&dir, None);
         h.settle(Duration::from_secs(5));
         h.cmd(Cmd::MultibufferChanges);
+        // Les fichiers sont lus sur un autre fil : l'onglet s'ouvre à leur arrivée.
+        let start = std::time::Instant::now();
+        while !matches!(h.app.tabs.get(h.app.active), Some(Tab::Multi(_))) && start.elapsed() < Duration::from_secs(10) {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for _ in 0..4 {
             h.frame(Vec::new());
         }

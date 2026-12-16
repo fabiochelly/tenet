@@ -1401,6 +1401,9 @@ pub struct App {
     /// Documents déjà lus et analysés (en parallèle, au rétablissement de la session), que
     /// `open` prend au lieu de relire le fichier.
     preloaded: HashMap<PathBuf, Document>,
+    /// Le multibuffer dont les fichiers sont lus et analysés sur un autre fil (l'onglet s'ouvre
+    /// à leur arrivée).
+    multi_pending: Option<multi::PendingMulti>,
     /// Les fichiers de la session encore analysés par le fil du lancement ; en attendant, leurs
     /// onglets montrent le texte sans couleurs.
     early_docs: Option<EarlyDocs>,
@@ -1583,6 +1586,7 @@ impl App {
             frame_us: 0,
             test_search_done: false,
             preloaded: HashMap::new(),
+            multi_pending: None,
             early_docs: None,
             awaiting: HashSet::new(),
             parsing: Vec::new(),
@@ -3688,8 +3692,9 @@ impl App {
             }
             Cmd::Palette => self.overlay = Overlay::Palette { query: String::new(), selected: 0, goto: Box::default() },
             Cmd::GotoFile => {
+                let query = self.selection_text().unwrap_or_default();
                 let job = search::list_files(ctx, &self.root, &self.settings, &self.excluded);
-                self.overlay = Overlay::Files { query: String::new(), job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: false };
+                self.overlay = Overlay::Files { query, job, selected: 0, cache: (String::from("\u{1}"), 0, Vec::new()), compare: false };
             }
             Cmd::CompareWith => {
                 let job = search::list_files(ctx, &self.root, &self.settings, &self.excluded);
@@ -3858,11 +3863,20 @@ impl App {
     }
 
     /// Le texte sélectionné, s'il tient sur une ligne.
+    /// Le texte sélectionné (sur une ligne) de l'éditeur actif, ou de l'extrait du multibuffer
+    /// qui a le clavier : il pré-remplit les recherches et les sélecteurs.
     fn selection_text(&mut self) -> Option<String> {
-        let t = self.editor()?;
-        let s = t.doc.primary();
-        let text = t.doc.rope.slice(s.range()).to_string();
-        (!text.is_empty() && !text.contains('\n')).then_some(text)
+        let doc = match self.tabs.get(self.active)? {
+            Tab::Editor(t) => &t.doc,
+            Tab::Multi(m) => {
+                let ex = &m.buf.excerpts;
+                let i = m.buf.focused().or_else(|| ex.iter().position(|e| !e.doc.primary().range().is_empty()))?;
+                &ex[i].doc
+            }
+            _ => return None,
+        };
+        let text = doc.rope.slice(doc.primary().range()).to_string();
+        (!text.trim().is_empty() && !text.contains('\n')).then_some(text)
     }
 
     fn zoom(&mut self, ctx: &egui::Context, delta: f32) {
@@ -8967,8 +8981,12 @@ impl App {
                     Some(findui::Opts { case: &mut self.find.case, word: &mut self.find.word, regex: &mut self.find.regex }),
                     syntax,
                 );
-                if std::mem::take(&mut self.find.focus) && !f.resp.has_focus() {
-                    f.resp.request_focus();
+                if std::mem::take(&mut self.find.focus) {
+                    // Ctrl-F sur une sélection : la recherche reprise, toute sélectionnée.
+                    findui::select_all(ui.ctx(), f.resp.id, &self.find.query);
+                    if !f.resp.has_focus() {
+                        f.resp.request_focus();
+                    }
                 }
                 toggled |= f.toggled;
                 if f.help {
@@ -9254,6 +9272,7 @@ impl App {
                 let field = Rect::from_min_max(pos2(row.min.x + 50.0, row.min.y), pos2(right, row.max.y));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(Layout::left_to_right(Align::Center)));
                 child.spacing_mut().interact_size.y = 0.0;
+                let fresh_text = query.clone();
                 let edit = child.add(
                     egui::TextEdit::singleline(query)
                         .font(FontId::proportional(16.0))
@@ -9263,6 +9282,11 @@ impl App {
                         .desired_width(field.width())
                         .hint_text(RichText::new(hint).size(16.0).color(theme::FAINT)),
                 );
+                // À l'ouverture, un texte pré-rempli (la sélection) est tout sélectionné : la
+                // frappe le remplace.
+                if !edit.has_focus() && !fresh_text.is_empty() {
+                    findui::select_all(ctx, edit.id, &fresh_text);
+                }
                 keep_focus(&edit);
                 changed = edit.changed();
                 pt.hline(row.x_range(), pt.round_to_pixel_center(row.max.y - 0.5), Stroke::new(1.0, theme::BORDER));
@@ -11159,6 +11183,7 @@ impl eframe::App for App {
         crate::prof::mark(&mut prof, "sql");
         self.poll_inspect(&ctx);
         crate::prof::mark(&mut prof, "inspections");
+        self.poll_multibuffer(&ctx);
         // git status régulier (toutes les 5 s) : explorateur à jour, et si HEAD a changé
         // (commit, checkout), les marques de la gouttière repartent de la nouvelle version.
         if self.git_checked.elapsed() > Duration::from_secs(5) {

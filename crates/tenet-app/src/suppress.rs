@@ -105,14 +105,17 @@ fn element_end_python(lines: &[&str], s: usize) -> usize {
     e
 }
 
-/// Les signes `{ ( [ ] ) } ;` d'une ligne, hors chaînes (une chaîne ne dépasse pas sa ligne).
+/// Les signes `{ ( [ ] ) } ;` d'une ligne, hors chaînes (une chaîne ne dépasse pas sa ligne) et
+/// hors commentaires : `//`, `/* … */`, et les lignes d'un bloc de documentation (` * …`). Une
+/// parenthèse dans un commentaire, suivie d'une apostrophe (« (comme pour l'équipe) »), laissait
+/// sinon l'élément ouvert jusqu'à la fin du fichier.
 /// Lus octet par octet, les autres octets sautés d'un coup d'œil à une table : signes, guillemets
 /// et barre oblique inverse sont en ASCII, et aucun octet d'un caractère plus long ne leur
 /// ressemble (un élément mal délimité fait relever tout le reste du fichier, à chaque frappe).
 fn line_marks(l: &str) -> Vec<u8> {
     const SEEN: [bool; 256] = {
         let mut t = [false; 256];
-        let signs = b"'\"`{([})];";
+        let signs = b"'\"`{([})];/";
         let mut i = 0;
         while i < signs.len() {
             t[signs[i] as usize] = true;
@@ -123,9 +126,23 @@ fn line_marks(l: &str) -> Vec<u8> {
     let bytes = l.as_bytes();
     let mut out = Vec::new();
     let mut quote: Option<u8> = None;
+    // Dans un commentaire `/* … */` jusqu'à cette position (une ligne ` * …` d'un bloc de
+    // documentation commence dedans).
+    let t = l.trim_start();
+    let mut skip_to = if t.starts_with('*') && !t.starts_with("*/") { l.find("*/").map_or(bytes.len(), |e| e + 2) } else { 0 };
     for (i, &ch) in bytes.iter().enumerate() {
-        if !SEEN[ch as usize] {
+        if i < skip_to || !SEEN[ch as usize] {
             continue;
+        }
+        if quote.is_none() && ch == b'/' {
+            match bytes.get(i + 1) {
+                Some(b'/') => break,
+                Some(b'*') => {
+                    skip_to = l[i + 2..].find("*/").map_or(bytes.len(), |e| i + 2 + e + 2);
+                    continue;
+                }
+                _ => continue,
+            }
         }
         match quote {
             Some(q) => {
@@ -220,6 +237,18 @@ mod tests {
         let list = vec![diag(3, "possibly-null-array-access"), diag(4, "possibly-null-array-access"), diag(8, "mixed-assignment"), diag(10, "possibly-null-array-access")];
         let kept: Vec<usize> = filter(Some(text), Language::Php, list, &[]).iter().map(|d| d.line).collect();
         assert_eq!(kept, vec![4, 10]);
+    }
+
+    #[test]
+    fn comments_do_not_unbalance_an_element() {
+        // Parenthèse ouverte dans un commentaire, puis une apostrophe : la fonction se ferme
+        // quand même à son accolade.
+        let text = "<?php\nclass C {\n    /** @noinspection PhpUnused */\n    function a() {\n        // pour l'équipe (comme avant) et l'autre (\n        /* l'un ( */ $x = 1;\n        /**\n         * l'id (voir\n         */\n        return 1;\n    }\n    function b() {\n        $y = $r['a'];\n    }\n}\n";
+        let kept: Vec<usize> = filter(Some(text), Language::Php, vec![diag(9, "PhpUnused"), diag(12, "PhpUnused")], &[]).iter().map(|d| d.line).collect();
+        assert_eq!(kept, vec![12]);
+        assert_eq!(line_marks("$a = 1; // f(x"), b";".to_vec());
+        assert_eq!(line_marks("$a = '//' . f(1);"), b"();".to_vec());
+        assert_eq!(line_marks("$a = 8 / 2;"), b";".to_vec());
     }
 
     #[test]

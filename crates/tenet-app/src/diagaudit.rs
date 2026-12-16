@@ -37,7 +37,7 @@ use crate::diagfilter::{self, Level};
 use crate::editor::{Diagnostic, Severity};
 use crate::settings::Settings;
 
-type PerFile = BTreeMap<PathBuf, HashMap<&'static str, Vec<Diagnostic>>>;
+type PerFile = BTreeMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>;
 
 fn files_in(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };

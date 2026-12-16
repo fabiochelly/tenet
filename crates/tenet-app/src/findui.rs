@@ -474,3 +474,10 @@ pub fn text_button(ui: &mut Ui, id: Id, text: &str, tip: &str, primary: bool, en
     resp.clicked() && enabled
 }
 
+
+/// Le texte d'un champ tout sélectionné (un texte pré-rempli, que la frappe remplace).
+pub fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+    state.store(ctx, id);
+}

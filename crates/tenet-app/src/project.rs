@@ -151,6 +151,9 @@ impl ProjectIndex {
                         sig_names.entry(s.name.to_ascii_lowercase()).or_default().push((path.clone(), i as u32));
                     }
                 }
+                for v in sig_names.values_mut() {
+                    v.sort();
+                }
                 sig_names
             });
             let php = scope.spawn(|| {
@@ -162,6 +165,11 @@ impl ProjectIndex {
                     for (i, x) in f.php.classes.iter().enumerate() {
                         classes.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
                     }
+                }
+                // Ordre stable d'un démarrage à l'autre : la classe retenue parmi plusieurs
+                // homonymes, et l'étape « cherché dans » d'un constat, ne dépendent plus de la table.
+                for v in fns.values_mut().chain(classes.values_mut()) {
+                    v.sort();
                 }
                 (fns, classes)
             });

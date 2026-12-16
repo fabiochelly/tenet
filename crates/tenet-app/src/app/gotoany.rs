@@ -639,6 +639,37 @@ mod tests {
         assert!(line_row(&doc, None, None, None).is_empty());
     }
 
+    /// Le texte sélectionné pré-remplit Ctrl-N, Ctrl-Maj-N, Ctrl-F et Ctrl-Maj-F ; une
+    /// sélection sur plusieurs lignes, non.
+    #[test]
+    fn selection_fills_the_first_field() {
+        let dir = std::env::temp_dir().join(format!("tenet-sel-fill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.php");
+        std::fs::write(&file, "<?php\nfunction load_clients() {}\nload_clients();\n").unwrap();
+        let mut h = Harness::new(&dir, Some(&file));
+        let select = |h: &mut Harness, from: usize, to: usize| {
+            let Some(Tab::Editor(t)) = h.app.tabs.get_mut(h.app.active) else { panic!("pas d'éditeur") };
+            t.doc.set_cursor(from, false);
+            t.doc.set_cursor(to, true);
+        };
+        let at = "<?php\nfunction ".len();
+        select(&mut h, at, at + "load_clients".len());
+        h.cmd(Cmd::GotoFile);
+        assert!(matches!(&h.app.overlay, Overlay::Files { query, .. } if query == "load_clients"));
+        h.app.overlay = Overlay::None;
+        h.cmd(Cmd::GotoSymbol);
+        assert!(matches!(&h.app.overlay, Overlay::Symbols { query, .. } if query == "load_clients"));
+        h.app.overlay = Overlay::None;
+        h.cmd(Cmd::Find);
+        assert_eq!(h.app.find.query, "load_clients");
+        select(&mut h, 0, at + 3);
+        h.cmd(Cmd::GotoSymbol);
+        assert!(matches!(&h.app.overlay, Overlay::Symbols { query, .. } if query.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Ctrl-N : les 200 premiers symboles, lettre après lettre (requête prolongée, raccourcie,
     /// changée), sont ceux d'un classement complet de tous les symboles (tri stable).
     #[test]

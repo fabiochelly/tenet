@@ -616,7 +616,7 @@ pub fn agree(list: &mut Vec<Diagnostic>) {
             continue;
         }
         // Le plus grave d'abord, puis le plus clair.
-        let best = *ids.iter().min_by_key(|&&i| (std::cmp::Reverse(list[i].severity), rank(list[i].source))).unwrap();
+        let best = *ids.iter().min_by_key(|&&i| (std::cmp::Reverse(list[i].severity), rank(list[i].source), list[i].source)).unwrap();
         let others: Vec<&str> = sources.into_iter().filter(|s| *s != list[best].source).collect();
         list[best].severity = list[best].severity.max(Severity::Warning);
         list[best].message.push_str(&format!("\n→ {}", crate::i18n::tr!("aussi signalé par {}", others.join(", "))));
@@ -673,7 +673,9 @@ pub fn dedupe_sources(list: &mut Vec<Diagnostic>) {
     let mut steps: Vec<(usize, usize)> = Vec::new();
     let whole = |d: &Diagnostic| d.end_col <= d.col && d.end_line == d.line;
     let overlap = |a: &Diagnostic, b: &Diagnostic| whole(a) || whole(b) || (a.col < b.end_col.max(b.col + 1) && b.col < a.end_col.max(a.col + 1));
-    let better = |a: &Diagnostic, b: &Diagnostic| (std::cmp::Reverse(a.severity), rank(a.source)) < (std::cmp::Reverse(b.severity), rank(b.source));
+    // À égalité, le nom de l'analyseur départage : le constat gardé ne dépend pas de l'ordre
+    // d'arrivée des analyseurs (ty ou basedpyright, l'un ou l'autre selon le plus rapide).
+    let better = |a: &Diagnostic, b: &Diagnostic| (std::cmp::Reverse(a.severity), rank(a.source), a.source) < (std::cmp::Reverse(b.severity), rank(b.source), b.source);
     for ids in groups.values().filter(|g| g.len() > 1) {
         for &i in ids {
             let best = ids.iter().copied().filter(|&j| j == i || (list[j].source != list[i].source && overlap(&list[i], &list[j]))).fold(i, |b, j| if better(&list[j], &list[b]) { j } else { b });

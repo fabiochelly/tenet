@@ -371,6 +371,8 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                     help_at = Some((false, f.resp.rect.left_bottom()));
                 }
                 if std::mem::take(&mut st.focus) {
+                    // La sélection de l'éditeur reprise : toute sélectionnée, la frappe la remplace.
+                    findui::select_all(ui.ctx(), f.resp.id, &st.q.text);
                     f.resp.request_focus();
                 }
                 let regex = st.q.regex;
