@@ -23,11 +23,26 @@ pub struct Shared<T> {
     pub error: Option<String>,
     /// Durée de la recherche, figée à la fin.
     pub took: Option<std::time::Duration>,
+    /// Résultats déjà emportés par [`Job::take_new`] : comptent pour la limite.
+    taken: usize,
 }
 
 pub struct Job<T> {
     pub shared: Arc<Mutex<Shared<T>>>,
     cancel: Arc<AtomicBool>,
+}
+
+impl<T> Job<T> {
+    /// Les résultats arrivés depuis l'appel précédent, déplacés hors de la recherche (sans les
+    /// copier), dans l'ordre d'arrivée, et si elle est finie. Qui s'en sert garde et trie lui-
+    /// même les résultats : `items` ne garde que ceux pas encore emportés. Les résultats au-delà
+    /// de la limite sont écartés comme sans emport (les premiers arrivés restent).
+    pub fn take_new(&self) -> (Vec<T>, bool) {
+        let mut s = self.shared.lock().unwrap();
+        let items = std::mem::take(&mut s.items);
+        s.taken += items.len();
+        (items, s.done)
+    }
 }
 
 impl<T> Drop for Job<T> {
@@ -61,7 +76,8 @@ impl<T> Out<T> {
         {
             let mut s = self.shared.lock().unwrap();
             s.items.append(batch);
-            s.items.truncate(self.limit);
+            let room = self.limit.saturating_sub(s.taken);
+            s.items.truncate(room);
         }
         let before = self.count.fetch_add(n, Ordering::Relaxed);
         if before + n >= self.limit {
@@ -109,7 +125,7 @@ pub fn job_all<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce(&Atomic
 }
 
 fn job<T: Send + 'static>(ctx: &egui::Context, limit: usize, work: impl FnOnce(Arc<Out<T>>) + Send + 'static) -> Job<T> {
-    let shared = Arc::new(Mutex::new(Shared { items: Vec::new(), done: false, error: None, took: None }));
+    let shared = Arc::new(Mutex::new(Shared { items: Vec::new(), done: false, error: None, took: None, taken: 0 }));
     let cancel = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let out = Arc::new(Out { shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone(), started, last_repaint: AtomicUsize::new(0), count: AtomicUsize::new(0), limit });
@@ -442,10 +458,31 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
 pub fn path_order(a: &Path, b: &Path) -> std::cmp::Ordering {
     let key = |c: u8| if c == b'/' || (cfg!(windows) && c == b'\\') { 0 } else { c };
     let (a, b) = (a.as_os_str().as_encoded_bytes(), b.as_os_str().as_encoded_bytes());
-    match a.iter().zip(b).find(|(x, y)| x != y) {
-        Some((x, y)) => key(*x).cmp(&key(*y)),
-        None => a.len().cmp(&b.len()),
+    let i = common_prefix(a, b);
+    match (a.get(i), b.get(i)) {
+        (Some(x), Some(y)) => key(*x).cmp(&key(*y)),
+        _ => a.len().cmp(&b.len()),
     }
+}
+
+/// La longueur du début commun de deux suites d'octets, comparées par mots de 8 octets : les
+/// chemins des résultats partagent souvent des dizaines d'octets (dossiers), et le tri de 20 000
+/// résultats les compare des centaines de milliers de fois.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = u64::from_ne_bytes(a[i..i + 8].try_into().expect("8 octets"));
+        let y = u64::from_ne_bytes(b[i..i + 8].try_into().expect("8 octets"));
+        if x != y {
+            break;
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
 /// L'ordre des résultats : fichier, puis ligne.
@@ -585,6 +622,34 @@ mod tests {
         }
     }
 
+    /// Emporter les résultats au fil de l'eau garde la même limite : les premiers arrivés.
+    #[test]
+    fn take_new_keeps_the_limit() {
+        let ctx = egui::Context::default();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let job = job(&ctx, 5, move |out| {
+            out.flush(&mut vec![0, 1, 2]);
+            let _ = go_rx.recv();
+            out.flush(&mut vec![3, 4, 5, 6]);
+        });
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.extend(job.take_new().0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go_tx.send(()).unwrap();
+        loop {
+            let (new, done) = job.take_new();
+            got.extend(new);
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        got.extend(job.take_new().0);
+        assert_eq!(got, [0, 1, 2, 3, 4]);
+    }
+
     #[test]
     fn path_order_is_component_order() {
         let mut v: Vec<PathBuf> = ["a.b/c", "a/b", "a/b/c", "a-b", "a", "b", "a/b.c", "ab/c"].iter().map(PathBuf::from).collect();
@@ -592,6 +657,13 @@ mod tests {
         by_path.sort();
         v.sort_by(|a, b| path_order(a, b));
         assert_eq!(v, by_path);
+        // Débuts communs de toutes longueurs (comparaison par mots de 8 octets).
+        let names = ["src/app/navigation/file.rs", "src/app/navigation/file.rs.bak", "src/app/navigation", "src/app/navigation-x/a", "src/app/navigatioN/a", "src/app/naviga", "s", "", "src/app/navigation/filE.rs"];
+        for a in names {
+            for b in names {
+                assert_eq!(path_order(Path::new(a), Path::new(b)), Path::new(a).cmp(Path::new(b)), "{a} / {b}");
+            }
+        }
     }
 
     #[test]

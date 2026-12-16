@@ -93,6 +93,27 @@ fn find_done(h: &mut Harness) -> bool {
     find_files(h).is_some_and(|f| f.done() && f.count() > 0)
 }
 
+/// Le temps, depuis la dernière touche, jusqu'au premier résultat affiché dans la fenêtre de
+/// recherche, et jusqu'au dernier (noté dans le rapport).
+fn latency(h: &mut Harness) {
+    let t = Instant::now();
+    let mut first = None;
+    while t.elapsed() < Duration::from_secs(30) {
+        h.frame(Vec::new());
+        if first.is_none() && find_files(h).is_some_and(|f| f.count() > 0) {
+            first = Some(t.elapsed());
+        }
+        if find_done(h) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ms = |d: Option<Duration>| d.map_or("—".to_string(), |d| format!("{:.0} ms", d.as_secs_f64() * 1000.0));
+    let n = find_files(h).map_or(0, |f| f.count());
+    let note = format!("recherche : premier résultat affiché {} après la dernière touche, les {n} en {}", ms(first), ms(Some(t.elapsed())));
+    h.report.notes.push(note);
+}
+
 /// La recherche de l'onglet actif est finie.
 fn tab_done(h: &mut Harness) -> bool {
     match h.app.tabs.get(h.app.active) {
@@ -158,6 +179,7 @@ fn find_in_project(h: &mut Harness, c: &Corpus) {
     let typed = find_files(h).map(|f| f.q.text.clone());
     check(h, typed.as_deref() == Some("needle"), "« needle » tapé dans le champ");
     h.act("résultats au fil de l'eau");
+    latency(h);
     wait_until(h, Duration::from_secs(30), "recherche finie", find_done);
     let n = find_files(h).map_or(0, |f| f.count());
     check(h, n > 1000, "des milliers de résultats");
