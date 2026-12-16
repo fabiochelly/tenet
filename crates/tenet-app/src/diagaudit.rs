@@ -64,7 +64,7 @@ fn mago_bin() -> Option<PathBuf> {
 }
 
 /// Le Mago résident, comme l'IDE le lance : tous les constats du premier passage.
-fn mago(root: &Path) -> Result<Vec<(PathBuf, Vec<Diagnostic>)>, String> {
+pub(crate) fn mago(root: &Path) -> Result<Vec<(PathBuf, Vec<Diagnostic>)>, String> {
     let bin = mago_bin().ok_or("tenet-mago introuvable (TENET_MAGO_BIN)")?;
     let mut child = std::process::Command::new(bin)
         .arg(root)

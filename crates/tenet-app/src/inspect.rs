@@ -551,6 +551,12 @@ pub(crate) fn decls_print_for_bench(ix: &ProjectIndex) -> u64 {
     decls_print(ix)
 }
 
+/// L'index vu par les inspections, sans fichier en cours d'édition (banc d'essai).
+#[cfg(test)]
+pub(crate) fn with_view<R>(ix: &ProjectIndex, f: impl FnOnce(&dyn Lookup) -> R) -> R {
+    f(&View { index: Some(ix), skip: None, live: None })
+}
+
 /// Les inspections de fichiers du disque, avec l'index du projet (audit sans fenêtre).
 #[cfg(test)]
 pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf, Vec<Diagnostic>)> {

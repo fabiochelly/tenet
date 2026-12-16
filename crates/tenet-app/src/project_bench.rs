@@ -271,3 +271,152 @@ fn index_digest(ix: &ProjectIndex) -> u64 {
     }
     h.finish()
 }
+
+/// Le temps de processeur du fil courant, en ms : peu sensible à la charge de la machine
+/// (d'autres compilations sur les mêmes cœurs).
+fn thread_cpu_ms() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6
+}
+
+/// La médiane d'une série de mesures.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Le coût de l'analyse de code, étape par étape, sur un vrai projet (lu seulement) : tables de
+/// l'index, conventions apprises, collecte des faits, chaque famille d'inspections sur un fil,
+/// le balayage du projet sur tous les cœurs, et le filtre des diagnostics fait à chaque image.
+/// Médiane de TENET_BENCH_ROUNDS passes (7 par défaut), en temps de processeur du fil (sauf
+/// le balayage sur tous les cœurs, en temps écoulé). TENET_AUDIT_EXCLUDED=1 : sans les
+/// dossiers exclus de la session ; TENET_BENCH_OUT : fichier où écrire chaque constat (avec ses
+/// étapes), pour comparer avant et après une optimisation.
+///
+///   TENET_BENCH_ROOT=/chemin/projet cargo test --profile fast -p tenet-app analysis_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn analysis_bench() {
+    use tenet_core::{apiknow, beliefs, phpcheck, phpflow, phplogic, phpsec};
+    let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from) else { return };
+    let root = root.canonicalize().unwrap();
+    let rounds: usize = std::env::var("TENET_BENCH_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(7);
+    let excluded: Vec<PathBuf> = if std::env::var_os("TENET_AUDIT_EXCLUDED").is_some() {
+        let file = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state/tenet/state.json");
+        let state: crate::settings::State = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        state.sessions.get(&root).map(|s| s.excluded.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let settings = Settings::default();
+    let t = Instant::now();
+    let mut index = build_without(&root, &settings, &excluded);
+    println!("{:>9.1} ms  index ({} fichiers)", ms(t), index.files.len());
+    let series = |f: &mut dyn FnMut()| {
+        median((0..rounds).map(|_| {
+            let t = thread_cpu_ms();
+            f();
+            thread_cpu_ms() - t
+        }).collect())
+    };
+    println!("{:>9.1} ms  rebuild", series(&mut || index.rebuild()));
+    println!("{:>9.1} ms  Norms::build", series(&mut || {
+        std::hint::black_box(beliefs::Norms::build(index.files.iter().map(|(p, f)| (p.as_path(), &f.beliefs))));
+    }));
+    println!("{:>9.1} ms  empreinte des déclarations", series(&mut || {
+        std::hint::black_box(crate::inspect::decls_print_for_bench(&index));
+    }));
+
+    let mut rels: Vec<PathBuf> = index.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).cloned().collect();
+    rels.sort();
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&tenet_core::syntax::php_language()).unwrap();
+    let trees: Vec<(PathBuf, String, tree_sitter::Tree)> = rels
+        .iter()
+        .filter_map(|rel| {
+            let text = std::fs::read_to_string(root.join(rel)).ok()?;
+            let tree = parser.parse(&text, None)?;
+            Some((rel.clone(), text, tree))
+        })
+        .collect();
+    println!("          {} fichiers PHP, {} Ko", trees.len(), trees.iter().map(|t| t.1.len()).sum::<usize>() / 1024);
+    println!("{:>9.1} ms  beliefs::facts (un fil)", series(&mut || {
+        for (_, text, tree) in &trees {
+            std::hint::black_box(beliefs::facts(tree.root_node(), text.as_bytes()));
+        }
+    }));
+    let index = Arc::new(index);
+    crate::inspect::with_view(&index, |look| {
+        let each = |f: &dyn Fn(tree_sitter::Node, &[u8], &mut Vec<phpcheck::Finding>)| {
+            median((0..rounds).map(|_| {
+                let t = thread_cpu_ms();
+                for (_, text, tree) in &trees {
+                    let mut out = Vec::new();
+                    f(tree.root_node(), text.as_bytes(), &mut out);
+                    std::hint::black_box(out);
+                }
+                thread_cpu_ms() - t
+            }).collect())
+        };
+        let all = each(&|r, s, o| o.extend(phpcheck::check(r, s, look)));
+        let flow = each(&|r, s, o| phpflow::check(r, s, true, o));
+        let logic = each(&|r, s, o| phplogic::check(r, s, o));
+        let api = each(&|r, s, o| apiknow::check(r, s, o));
+        let norms = look.norms().unwrap();
+        let bel = each(&|r, s, o| beliefs::check(r, s, norms, o));
+        let sec = each(&|r, s, o| phpsec::check(r, s, o));
+        println!("{all:>9.1} ms  phpcheck::check (un fil), dont :");
+        println!("{:>9.1} ms    descente de phpcheck", all - flow - logic - api - bel - sec);
+        println!("{flow:>9.1} ms    phpflow\n{logic:>9.1} ms    phplogic\n{api:>9.1} ms    apiknow\n{bel:>9.1} ms    beliefs::check\n{sec:>9.1} ms    phpsec");
+        let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
+        let wall = median((0..rounds).map(|_| {
+            let t = Instant::now();
+            std::hint::black_box(phpcheck::check_all(&abs, look));
+            ms(t)
+        }).collect());
+        println!("{wall:>9.1} ms  check_all (tous les cœurs, temps écoulé, lecture et analyse comprises)");
+        if let Some(out) = std::env::var_os("TENET_BENCH_OUT") {
+            let mut lines = Vec::new();
+            for (rel, text, tree) in &trees {
+                lines.push(format!("{}\tfaits\t{:?}", rel.display(), beliefs::facts(tree.root_node(), text.as_bytes())));
+                for f in phpcheck::check(tree.root_node(), text.as_bytes(), look) {
+                    lines.push(format!("{}\t{:?}\t{:?}\t{}\t{:?}\t{:?}", rel.display(), f.range, f.level, f.code, f.args, f.notes));
+                }
+            }
+            std::fs::write(&out, lines.join("\n")).unwrap();
+            println!("          {} constats écrits", lines.len());
+        }
+    });
+
+    // Le filtre de l'affichage, refait à chaque image sur les diagnostics du fichier affiché :
+    // tenet et Mago (s'il est là), classés comme dans l'IDE.
+    let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
+    let mut per: std::collections::HashMap<PathBuf, Vec<crate::editor::Diagnostic>> = crate::inspect::check_files(&index, &abs).into_iter().collect();
+    if let Ok(mago) = crate::diagaudit::mago(&root) {
+        for (p, d) in mago {
+            if let Some(l) = per.get_mut(&p) {
+                l.extend(d);
+            }
+        }
+    }
+    let rules = crate::diagfilter::Rules::new(&settings, Some(&root));
+    let lists: Vec<Vec<crate::editor::Diagnostic>> = per.into_values().map(|l| rules.classify(l)).filter(|l| !l.is_empty()).collect();
+    let n: usize = lists.iter().map(Vec::len).sum();
+    let biggest = lists.iter().max_by_key(|l| l.len()).cloned().unwrap_or_default();
+    println!("{:>9.3} ms  Rules::classify, {n} diagnostics de {} fichiers", series(&mut || {
+        for l in &lists {
+            std::hint::black_box(rules.classify(l.clone()));
+        }
+    }), lists.len());
+    println!("{:>9.3} ms  Rules::shown, les mêmes", series(&mut || {
+        for l in &lists {
+            std::hint::black_box(rules.shown(l.clone()));
+        }
+    }));
+    println!("{:>9.3} ms  Rules::shown, une image du plus chargé ({} diagnostics), moyenne de 1000", series(&mut || {
+        for _ in 0..1000 {
+            std::hint::black_box(rules.shown(biggest.clone()));
+        }
+    }) / 1000.0, biggest.len());
+}
