@@ -632,6 +632,34 @@ pub fn signatures_in(lang: Language, root: Node, src: &[u8]) -> Vec<Signature> {
     out
 }
 
+/// [`signatures_in`] sur des nœuds déjà relevés (l'index relève ceux d'un fichier PHP une fois
+/// pour toutes ses passes) : le même parcours, le parent d'un bloc lu dans le relevé plutôt que
+/// redescendu depuis la racine.
+pub fn signatures_flat(lang: Language, flat: &crate::flat::Flat, src: &[u8]) -> Vec<Signature> {
+    let mut out = Vec::new();
+    flat.walk(0, |i, n, k| {
+        if let Some(s) = from_node(lang, n, src) {
+            out.push(s);
+        }
+        !(matches!(k, "compound_statement" | "statement_block" | "block")
+            && flat.parent_of(i).is_some_and(|p| {
+                matches!(
+                    flat.kind_at(p),
+                    "function_definition"
+                        | "method_declaration"
+                        | "function_declaration"
+                        | "method_definition"
+                        | "arrow_function"
+                        | "function_expression"
+                        | "anonymous_function"
+                        | "generator_function_declaration"
+                )
+            }))
+    });
+    out.sort_by_key(|s| s.line);
+    out
+}
+
 // ---------------------------------------------------------------- appel sous le curseur
 
 /// Ce que l'on sait du receveur d'un appel.

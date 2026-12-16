@@ -111,7 +111,9 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
     let mut php = crate::phpcheck::Decls::default();
     let mut phpt = crate::phptypes::FileTypes::default();
     let mut beliefs = crate::beliefs::Facts::default();
-    if lang == Language::Php
+    // PHP : les nœuds relevés une fois pour les déclarations, les conventions et les types.
+    let flat = syntax.tree().filter(|_| lang == Language::Php).map(|t| crate::flat::Flat::new(t.root_node()));
+    if let Some(flat) = &flat
         && let Some(tree) = syntax.tree()
     {
         // Pas d'appel `define(` possible dans le texte (la plupart des fichiers : `defined(` et
@@ -120,12 +122,10 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
             collect_defines(tree.root_node(), text.as_bytes(), &mut defines);
         }
         lap(&mut clock, 2);
-        // Les nœuds relevés une fois pour les déclarations et les conventions.
-        let flat = crate::flat::Flat::new(tree.root_node());
-        php = crate::phpcheck::declarations_flat(&flat, text.as_bytes());
+        php = crate::phpcheck::declarations_flat(flat, text.as_bytes());
         lap(&mut clock, 6);
-        phpt = crate::phptypes::extract(tree.root_node(), text.as_bytes());
-        beliefs = crate::beliefs::facts_flat(&flat, text.as_bytes());
+        phpt = crate::phptypes::extract_flat(flat, text.as_bytes());
+        beliefs = crate::beliefs::facts_flat(flat, text.as_bytes());
         lap(&mut clock, 7);
         for d in &defines {
             symbols.push(Symbol { name: d.name.clone(), kind: SymbolKind::Constant, line: d.line, container: None });
@@ -133,10 +133,14 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         collect_consts(tree.root_node(), text.as_bytes(), &mut symbols);
         lap(&mut clock, 8);
     }
-    let sigs = crate::signature::signatures(&syntax, &rope, lang);
+    let sigs = match &flat {
+        Some(flat) => crate::signature::signatures_flat(lang, flat, text.as_bytes()),
+        None => crate::signature::signatures(&syntax, &rope, lang),
+    };
     lap(&mut clock, 3);
-    let types = match syntax.tree() {
-        Some(tree) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
+    let types = match (syntax.tree(), &flat) {
+        (_, Some(flat)) => crate::hierarchy::type_decls_flat(flat, text.as_bytes()),
+        (Some(tree), None) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
         _ => Vec::new(),
     };
     lap(&mut clock, 4);

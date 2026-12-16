@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 use tree_sitter::{Node, Parser, Tree};
 
-use crate::flat::{field, kind as node_kind};
+use crate::flat::{Flat, field, kind as node_kind};
 pub use crate::phpcheck::{ClassKind, Vis};
 use crate::signature::Param;
 
@@ -510,12 +510,47 @@ struct Extractor<'a> {
     ns: String,
     uses: Vec<Use>,
     out: FileTypes,
+    /// Les nœuds du fichier déjà relevés (index) : les corps de méthodes s'y reparcourent sans
+    /// redescendre l'arbre.
+    flat: Option<&'a Flat<'a>>,
+}
+
+/// Ce que fait le parcours d'un nœud du fichier, une fois le nœud lu.
+enum Step<'a> {
+    /// Ses enfants nommés, à parcourir.
+    Descend,
+    /// Rien sous lui.
+    Skip,
+    /// Ce seul enfant (le corps d'un espace de noms).
+    Only(Node<'a>),
 }
 
 /// Ce que déclare un fichier PHP (arbre déjà analysé).
 pub fn extract(root: Node, src: &[u8]) -> FileTypes {
-    let mut x = Extractor { src, ns: String::new(), uses: Vec::new(), out: FileTypes::default() };
+    let mut x = Extractor { src, ns: String::new(), uses: Vec::new(), out: FileTypes::default(), flat: None };
     x.walk(root);
+    x.out.namespace = x.ns.clone();
+    x.out.uses = x.uses.clone();
+    x.out
+}
+
+/// [`extract`] sur les nœuds déjà relevés du fichier (l'index les relève une fois pour toutes
+/// ses passes) : même résultat, mêmes parcours dans le même ordre, lus dans le relevé.
+pub fn extract_flat<'a>(flat: &'a Flat<'a>, src: &'a [u8]) -> FileTypes {
+    let mut x = Extractor { src, ns: String::new(), uses: Vec::new(), out: FileTypes::default(), flat: Some(flat) };
+    // Le parcours de `walk`, sur les rangs du relevé : une pile, les enfants dans l'ordre.
+    let mut stack = vec![0];
+    while let Some(i) = stack.pop() {
+        match x.step(flat.node(i), flat.kind_at(i)) {
+            Step::Descend => {
+                let from = stack.len();
+                stack.extend(flat.children(i));
+                stack[from..].reverse();
+            }
+            Step::Skip => {}
+            Step::Only(body) => stack.extend(flat.index(body)),
+        }
+    }
     x.out.namespace = x.ns.clone();
     x.out.uses = x.uses.clone();
     x.out
@@ -526,27 +561,39 @@ impl<'a> Extractor<'a> {
         text(n, self.src)
     }
 
-    fn walk(&mut self, root: Node) {
+    fn walk(&mut self, root: Node<'a>) {
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
-            match node_kind(n) {
+            match self.step(n, node_kind(n)) {
+                Step::Descend => {
+                    let mut c = n.walk();
+                    let kids: Vec<Node> = n.named_children(&mut c).collect();
+                    stack.extend(kids.into_iter().rev());
+                }
+                Step::Skip => {}
+                Step::Only(body) => stack.push(body),
+            }
+        }
+    }
+
+    /// Un nœud du parcours de [`Self::walk`] : ce qu'il déclare, et ce qui reste à parcourir sous lui.
+    fn step(&mut self, n: Node<'a>, kind: &str) -> Step<'a> {
+        {
+            match kind {
                 "namespace_definition" => {
                     self.ns = field(n, "name").map(|x| self.t(x).to_string()).unwrap_or_default();
                     self.uses.clear();
-                    if let Some(body) = field(n, "body") {
-                        stack.push(body);
-                    }
-                    continue;
+                    return field(n, "body").map_or(Step::Skip, Step::Only);
                 }
                 "namespace_use_declaration" => {
                     self.use_decl(n);
-                    continue;
+                    return Step::Skip;
                 }
                 "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => {
                     if let Some(c) = self.class(n) {
                         self.out.classes.push(c);
                     }
-                    continue;
+                    return Step::Skip;
                 }
                 "function_definition" => {
                     if let Some(sig) = crate::signature::from_node(crate::Language::Php, n, self.src) {
@@ -555,9 +602,9 @@ impl<'a> Extractor<'a> {
                         let fqn = if self.ns.is_empty() { sig.name.clone() } else { format!("{}\\{}", self.ns, sig.name) };
                         self.out.functions.push(Function { name: sig.name, fqn, ret, params, doc: first_sentence(&sig.doc), line: n.start_position().row });
                     }
-                    continue;
+                    return Step::Skip;
                 }
-                "anonymous_function" | "arrow_function" | "method_declaration" => continue,
+                "anonymous_function" | "arrow_function" | "method_declaration" => return Step::Skip,
                 "assignment_expression" => {
                     if let (Some(l), Some(r)) = (field(n, "left"), field(n, "right"))
                         && node_kind(l) == "variable_name"
@@ -573,9 +620,26 @@ impl<'a> Extractor<'a> {
                 }
                 _ => {}
             }
-            let mut c = n.walk();
-            let kids: Vec<Node> = n.named_children(&mut c).collect();
-            stack.extend(kids.into_iter().rev());
+        }
+        Step::Descend
+    }
+
+    /// Le parcours sur pile de `top` et de ses descendants nommés (les enfants sortent du dernier
+    /// au premier), `visit` rendant `false` pour ne pas descendre sous un nœud : dans le relevé
+    /// des nœuds s'il y en a un, sinon dans l'arbre, dans le même ordre.
+    fn walk_from(&self, top: Node<'a>, mut visit: impl FnMut(Node<'a>, &str) -> bool) {
+        if let Some(flat) = self.flat
+            && let Some(i) = flat.index(top)
+        {
+            flat.walk(i, |_, n, k| visit(n, k));
+            return;
+        }
+        let mut stack = vec![top];
+        while let Some(n) = stack.pop() {
+            if visit(n, node_kind(n)) {
+                let mut c = n.walk();
+                stack.extend(n.named_children(&mut c));
+            }
         }
     }
 
@@ -639,7 +703,7 @@ impl<'a> Extractor<'a> {
             .collect()
     }
 
-    fn class(&mut self, n: Node) -> Option<Class> {
+    fn class(&mut self, n: Node<'a>) -> Option<Class> {
         let kind = match node_kind(n) {
             "class_declaration" => ClassKind::Class,
             "interface_declaration" => ClassKind::Interface,
@@ -793,7 +857,7 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn method(&self, c: &mut Class, m: Node) {
+    fn method(&self, c: &mut Class, m: Node<'a>) {
         let Some(sig) = crate::signature::from_node(crate::Language::Php, m, self.src) else { return };
         let mut x = Member::new(&sig.name, MemberKind::Method);
         x.vis = vis_of(m, self.src);
@@ -833,49 +897,50 @@ impl<'a> Extractor<'a> {
 
     /// Type de retour d'une fonction sans déclaration : tous ses `return` donnent `$this`
     /// (→ static) ou `new X` (→ X).
-    fn infer_return(&self, f: Node, _class: Option<&str>) -> String {
+    fn infer_return(&self, f: Node<'a>, _class: Option<&str>) -> String {
         let Some(body) = field(f, "body") else { return String::new() };
         let mut found: Option<String> = None;
-        let mut stack = vec![body];
-        while let Some(n) = stack.pop() {
-            match node_kind(n) {
-                "anonymous_function" | "arrow_function" | "function_definition" | "class_declaration" => continue,
-                "return_statement" => {
-                    let Some(e) = n.named_child(0) else { return String::new() };
-                    let ty = match node_kind(e) {
-                        "variable_name" if self.t(e) == "$this" => "static".to_string(),
-                        "object_creation_expression" => match class_name_child(e) {
-                            Some(cn) => resolve_name(self.t(cn), &self.ns, &self.uses),
-                            None => return String::new(),
-                        },
-                        _ => return String::new(),
-                    };
-                    match &found {
-                        Some(f) if *f != ty => return String::new(),
-                        _ => found = Some(ty),
-                    }
-                    continue;
-                }
-                _ => {}
+        // Un `return` qui ne dit rien du type : la réponse est vide, le reste n'est plus lu.
+        let mut unknown = false;
+        self.walk_from(body, |n, k| {
+            if unknown {
+                return false;
             }
-            let mut c = n.walk();
-            stack.extend(n.named_children(&mut c));
-        }
-        found.unwrap_or_default()
+            match k {
+                "anonymous_function" | "arrow_function" | "function_definition" | "class_declaration" => false,
+                "return_statement" => {
+                    let ty = match n.named_child(0) {
+                        Some(e) => match node_kind(e) {
+                            "variable_name" if self.t(e) == "$this" => Some("static".to_string()),
+                            "object_creation_expression" => class_name_child(e).map(|cn| resolve_name(self.t(cn), &self.ns, &self.uses)),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    match (ty, &found) {
+                        (None, _) => unknown = true,
+                        (Some(ty), Some(f)) if *f != ty => unknown = true,
+                        (Some(ty), _) => found = Some(ty),
+                    }
+                    false
+                }
+                _ => true,
+            }
+        });
+        if unknown { String::new() } else { found.unwrap_or_default() }
     }
 
     /// `$this->x = new X` ou `$this->x = $param` dans les méthodes : le type des propriétés
     /// non typées, et les propriétés affectées sans être déclarées.
-    fn assigned_props(&self, c: &mut Class, m: Node) {
+    fn assigned_props(&self, c: &mut Class, m: Node<'a>) {
         let Some(body) = field(m, "body") else { return };
         // Types des paramètres de la méthode (code ou phpdoc).
         let params: Vec<Param> = crate::signature::from_node(crate::Language::Php, m, self.src).map(|s| self.resolve_params(s.params)).unwrap_or_default();
-        let mut stack = vec![body];
-        while let Some(n) = stack.pop() {
-            if matches!(node_kind(n), "anonymous_function" | "arrow_function" | "class_declaration") {
-                continue;
+        self.walk_from(body, |n, k| {
+            if matches!(k, "anonymous_function" | "arrow_function" | "class_declaration") {
+                return false;
             }
-            if node_kind(n) == "assignment_expression"
+            if k == "assignment_expression"
                 && let (Some(l), Some(r)) = (field(n, "left"), field(n, "right"))
                 && node_kind(l) == "member_access_expression"
                 && field(l, "object").is_some_and(|o| self.t(o) == "$this")
@@ -903,9 +968,8 @@ impl<'a> Extractor<'a> {
                     }
                 }
             }
-            let mut cur = n.walk();
-            stack.extend(n.named_children(&mut cur));
-        }
+            true
+        });
     }
 }
 

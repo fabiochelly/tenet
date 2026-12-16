@@ -322,4 +322,44 @@ mod tests {
         assert!(!skipped.contains(&"function_definition") && !skipped.contains(&"switch_statement"));
         assert!(skipped.contains(&"class_declaration"));
     }
+
+    /// Les passes de l'index lues dans le relevé rendent exactement ce que rendent leurs
+    /// parcours de l'arbre : types déclarés, signatures, types pour l'inférence.
+    #[test]
+    fn index_passes_on_flat_match_tree_walks() {
+        let src = r#"<?php
+namespace App\Models;
+use Lib\{Base, Other as O};
+/** @property int $id */
+abstract class User extends Base implements \JsonSerializable, O {
+    use Helpers; const K = 1, L = 'x';
+    private ?Db $db = null; /** @var Post[] */ public $posts;
+    public function __construct(private Db $d, public int $n = 0) { $this->db = new Db(); $this->x = $d; $f = function () { $this->y = new Z(); }; }
+    /** Fait. @param int $a */
+    public function self($a) { if ($a) { return $this; } return $this; }
+    public static function make() { return new User(); }
+    public function mixed() { if (1) return new A(); return new B(); }
+    abstract protected function abs(int $x): string;
+}
+interface I { public function f(); }
+trait T { function g() { return new self(); } }
+enum E: string { case A = 'a'; }
+function free(int $x = 2) { $g = new Gamma(); return new Gamma(); }
+$app = new \App\Kernel(); $app2 = new Other();
+if (true) { class Late { function h() {} } }
+namespace Second;
+class Again { function i() { $this->z = 1; } }
+"#;
+        let mut p = tree_sitter::Parser::new();
+        p.set_language(&crate::syntax::php_language()).unwrap();
+        let tree = p.parse(src, None).unwrap();
+        let flat = Flat::new(tree.root_node());
+        let b = src.as_bytes();
+        let lang = crate::Language::Php;
+        assert_eq!(format!("{:?}", crate::hierarchy::type_decls_flat(&flat, b)), format!("{:?}", crate::hierarchy::type_decls(lang, tree.root_node(), b)));
+        assert_eq!(format!("{:?}", crate::signature::signatures_flat(lang, &flat, b)), format!("{:?}", crate::signature::signatures_in(lang, tree.root_node(), b)));
+        let types = crate::phptypes::extract_flat(&flat, b);
+        assert_eq!(format!("{types:?}"), format!("{:?}", crate::phptypes::extract(tree.root_node(), b)));
+        assert!(types.classes.len() >= 6 && types.functions.len() == 1 && types.globals.len() == 2);
+    }
 }

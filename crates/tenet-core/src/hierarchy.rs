@@ -171,6 +171,23 @@ pub fn type_decls(lang: Language, root: Node, src: &[u8]) -> Vec<TypeDecl> {
     out
 }
 
+/// [`type_decls`] d'un fichier PHP dont les nœuds sont déjà relevés (l'index les relève une fois
+/// pour toutes ses passes) : le même parcours, dans le même ordre, sans redescendre l'arbre.
+pub fn type_decls_flat(flat: &crate::flat::Flat, src: &[u8]) -> Vec<TypeDecl> {
+    let mut out = Vec::new();
+    flat.walk(0, |_, n, k| {
+        if matches!(k, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration")
+            && let Some(d) = php_type(n, src)
+        {
+            out.push(d);
+        }
+        // Ni les commentaires ni les chaînes ne déclarent de type (écartés, comme dans `type_decls`).
+        !matches!(k, "comment" | "string" | "encapsed_string")
+    });
+    out.sort_by_key(|d| d.line);
+    out
+}
+
 fn method_of(lang: Language, m: Node, name: Node, src: &[u8], is_abstract: bool, is_static: bool) -> MethodDecl {
     let ret = crate::signature::from_node(lang, m, src).map(|s| s.ret).unwrap_or_default();
     MethodDecl { name: text(name, src).to_string(), line: name.start_position().row, is_abstract, is_static, ret }
