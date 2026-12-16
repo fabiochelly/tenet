@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use tree_sitter::{Node, Parser, Tree};
 
 pub use crate::phpcheck::{ClassKind, Vis};
+use crate::flat::{field, kind as node_kind};
 use crate::signature::Param;
 
 // ---------------------------------------------------------------- modèle
@@ -410,12 +411,12 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 
 fn has_child(n: Node, kind: &str) -> bool {
     let mut c = n.walk();
-    n.children(&mut c).any(|ch| ch.kind() == kind)
+    n.children(&mut c).any(|ch| node_kind(ch) == kind)
 }
 
 fn vis_of(n: Node, src: &[u8]) -> Vis {
     let mut c = n.walk();
-    n.children(&mut c).find(|x| x.kind() == "visibility_modifier").map_or(Vis::Public, |v| match text(v, src) {
+    n.children(&mut c).find(|x| node_kind(x) == "visibility_modifier").map_or(Vis::Public, |v| match text(v, src) {
         "private" => Vis::Private,
         "protected" => Vis::Protected,
         _ => Vis::Public,
@@ -424,20 +425,20 @@ fn vis_of(n: Node, src: &[u8]) -> Vis {
 
 fn names_in(n: Node, src: &[u8]) -> Vec<String> {
     let mut c = n.walk();
-    n.named_children(&mut c).filter(|x| matches!(x.kind(), "name" | "qualified_name")).map(|x| text(x, src).to_string()).collect()
+    n.named_children(&mut c).filter(|x| matches!(node_kind(x), "name" | "qualified_name")).map(|x| text(x, src).to_string()).collect()
 }
 
 /// Le commentaire `/** … */` collé au-dessus d'un nœud (attributs sautés).
 fn doc_before<'a>(n: Node, src: &'a [u8]) -> Option<&'a str> {
     let mut prev = n.prev_sibling();
     while let Some(p) = prev {
-        if p.kind() == "attribute_list" {
+        if node_kind(p) == "attribute_list" {
             prev = p.prev_sibling();
             continue;
         }
         break;
     }
-    let c = prev.filter(|p| p.kind() == "comment")?;
+    let c = prev.filter(|p| node_kind(p) == "comment")?;
     let t = text(c, src);
     t.starts_with("/**").then_some(t)
 }
@@ -528,11 +529,11 @@ impl<'a> Extractor<'a> {
     fn walk(&mut self, root: Node) {
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
-            match n.kind() {
+            match node_kind(n) {
                 "namespace_definition" => {
-                    self.ns = n.child_by_field_name("name").map(|x| self.t(x).to_string()).unwrap_or_default();
+                    self.ns = field(n, "name").map(|x| self.t(x).to_string()).unwrap_or_default();
                     self.uses.clear();
-                    if let Some(body) = n.child_by_field_name("body") {
+                    if let Some(body) = field(n, "body") {
                         stack.push(body);
                     }
                     continue;
@@ -558,9 +559,9 @@ impl<'a> Extractor<'a> {
                 }
                 "anonymous_function" | "arrow_function" | "method_declaration" => continue,
                 "assignment_expression" => {
-                    if let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
-                        && l.kind() == "variable_name"
-                        && r.kind() == "object_creation_expression"
+                    if let (Some(l), Some(r)) = (field(n, "left"), field(n, "right"))
+                        && node_kind(l) == "variable_name"
+                        && node_kind(r) == "object_creation_expression"
                         && let Some(cn) = class_name_child(r)
                     {
                         let name = self.t(l).trim_start_matches('$').to_string();
@@ -581,7 +582,7 @@ impl<'a> Extractor<'a> {
     fn use_decl(&mut self, n: Node) {
         let decl_kind = {
             let mut c = n.walk();
-            let k = n.children(&mut c).find_map(|ch| match ch.kind() {
+            let k = n.children(&mut c).find_map(|ch| match node_kind(ch) {
                 "function" => Some(UseKind::Function),
                 "const" => Some(UseKind::Const),
                 _ => None,
@@ -592,12 +593,12 @@ impl<'a> Extractor<'a> {
         let mut clauses = Vec::new();
         let mut c = n.walk();
         for ch in n.named_children(&mut c) {
-            match ch.kind() {
+            match node_kind(ch) {
                 "namespace_name" | "qualified_name" | "name" => prefix = self.t(ch).trim_start_matches('\\').to_string(),
                 "namespace_use_clause" => clauses.push(ch),
                 "namespace_use_group" => {
                     let mut cc = ch.walk();
-                    clauses.extend(ch.named_children(&mut cc).filter(|x| x.kind() == "namespace_use_clause"));
+                    clauses.extend(ch.named_children(&mut cc).filter(|x| node_kind(x) == "namespace_use_clause"));
                 }
                 _ => {}
             }
@@ -606,15 +607,15 @@ impl<'a> Extractor<'a> {
             let mut kind = decl_kind;
             let mut cc = cl.walk();
             for k in cl.children(&mut cc) {
-                match k.kind() {
+                match node_kind(k) {
                     "function" => kind = UseKind::Function,
                     "const" => kind = UseKind::Const,
                     _ => {}
                 }
             }
-            let alias_node = cl.child_by_field_name("alias");
+            let alias_node = field(cl, "alias");
             let mut cc = cl.walk();
-            let Some(name) = cl.named_children(&mut cc).find(|x| matches!(x.kind(), "qualified_name" | "name") && Some(*x) != alias_node) else { continue };
+            let Some(name) = cl.named_children(&mut cc).find(|x| matches!(node_kind(x), "qualified_name" | "name") && Some(*x) != alias_node) else { continue };
             let raw = self.t(name).trim_start_matches('\\');
             let fqn = if prefix.is_empty() { raw.to_string() } else { format!("{prefix}\\{raw}") };
             let alias = alias_node.map(|a| self.t(a).to_string()).unwrap_or_else(|| short(&fqn).to_string());
@@ -639,20 +640,20 @@ impl<'a> Extractor<'a> {
     }
 
     fn class(&mut self, n: Node) -> Option<Class> {
-        let kind = match n.kind() {
+        let kind = match node_kind(n) {
             "class_declaration" => ClassKind::Class,
             "interface_declaration" => ClassKind::Interface,
             "trait_declaration" => ClassKind::Trait,
             _ => ClassKind::Enum,
         };
-        let name = self.t(n.child_by_field_name("name")?).to_string();
+        let name = self.t(field(n, "name")?).to_string();
         let fqn = if self.ns.is_empty() { name.clone() } else { format!("{}\\{}", self.ns, name) };
         let mut c = Class { name, fqn, kind, line: n.start_position().row, span: (n.start_byte(), n.end_byte()), ..Default::default() };
         c.is_abstract = has_child(n, "abstract_modifier");
         c.is_final = has_child(n, "final_modifier");
         let mut cur = n.walk();
         for ch in n.named_children(&mut cur) {
-            match ch.kind() {
+            match node_kind(ch) {
                 "base_clause" if kind == ClassKind::Interface => c.interfaces.extend(names_in(ch, self.src).iter().map(|x| resolve_name(x, &self.ns, &self.uses))),
                 "base_clause" => c.parent = names_in(ch, self.src).first().map(|x| resolve_name(x, &self.ns, &self.uses)),
                 "class_interface_clause" => c.interfaces.extend(names_in(ch, self.src).iter().map(|x| resolve_name(x, &self.ns, &self.uses))),
@@ -661,7 +662,7 @@ impl<'a> Extractor<'a> {
         }
         if kind == ClassKind::Enum {
             // Un enum à valeurs (`enum X: string`) a `->value` ; tous ont `->name`.
-            let backed = n.child_by_field_name("body").is_some_and(|b| self.src[n.start_byte()..b.start_byte()].contains(&b':'));
+            let backed = field(n, "body").is_some_and(|b| self.src[n.start_byte()..b.start_byte()].contains(&b':'));
             let mut m = Member::new("name", MemberKind::Property);
             m.ty = "string".into();
             m.magic = true;
@@ -679,21 +680,21 @@ impl<'a> Extractor<'a> {
         if let Some(doc) = doc_before(n, self.src) {
             self.class_doc(&mut c, doc);
         }
-        let Some(body) = n.child_by_field_name("body") else { return Some(c) };
+        let Some(body) = field(n, "body") else { return Some(c) };
         let mut cur = body.walk();
         let members: Vec<Node> = body.named_children(&mut cur).collect();
         for m in &members {
-            match m.kind() {
+            match node_kind(m) {
                 "use_declaration" => c.traits.extend(names_in(*m, self.src).iter().map(|x| resolve_name(x, &self.ns, &self.uses))),
                 "const_declaration" => {
                     let vis = vis_of(*m, self.src);
                     let mut cc = m.walk();
-                    for el in m.named_children(&mut cc).filter(|e| e.kind() == "const_element") {
+                    for el in m.named_children(&mut cc).filter(|e| node_kind(e) == "const_element") {
                         if let Some(nm) = el.named_child(0) {
                             let mut k = Member::new(self.t(nm), MemberKind::Constant);
                             k.vis = vis;
                             k.is_static = true;
-                            k.ty = el.named_child(1).map(|v| literal_type(v.kind()).to_string()).unwrap_or_default();
+                            k.ty = el.named_child(1).map(|v| literal_type(node_kind(v)).to_string()).unwrap_or_default();
                             k.doc = el.named_child(1).map(|v| self.t(v).chars().take(40).collect()).unwrap_or_default();
                             k.line = el.start_position().row;
                             c.members.push(k);
@@ -701,7 +702,7 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 "enum_case" => {
-                    if let Some(nm) = m.child_by_field_name("name") {
+                    if let Some(nm) = field(m, "name") {
                         let mut k = Member::new(self.t(nm), MemberKind::Case);
                         k.is_static = true;
                         k.ty = c.fqn.clone();
@@ -716,7 +717,7 @@ impl<'a> Extractor<'a> {
         }
         // Propriétés affectées sans être déclarées, et type des propriétés non typées.
         for m in &members {
-            if m.kind() == "method_declaration" {
+            if node_kind(m) == "method_declaration" {
                 self.assigned_props(&mut c, *m);
             }
         }
@@ -770,13 +771,13 @@ impl<'a> Extractor<'a> {
     fn property(&self, c: &mut Class, m: Node) {
         let vis = vis_of(m, self.src);
         let is_static = has_child(m, "static_modifier");
-        let declared = m.child_by_field_name("type").map(|t| resolve_type(self.t(t), &self.ns, &self.uses)).unwrap_or_default();
+        let declared = field(m, "type").map(|t| resolve_type(self.t(t), &self.ns, &self.uses)).unwrap_or_default();
         let doc = doc_before(m, self.src);
         let doc_ty = doc.and_then(doc_var).map(|(t, _)| resolve_type(&t, &self.ns, &self.uses));
         let summary = doc.map(|d| first_sentence(&crate::signature::parse_docblock(d).summary)).unwrap_or_default();
         let mut cur = m.walk();
-        for el in m.named_children(&mut cur).filter(|e| e.kind() == "property_element") {
-            let Some(name) = el.child_by_field_name("name").or_else(|| el.named_child(0)) else { continue };
+        for el in m.named_children(&mut cur).filter(|e| node_kind(e) == "property_element") {
+            let Some(name) = field(el, "name").or_else(|| el.named_child(0)) else { continue };
             let mut p = Member::new(self.t(name).trim_start_matches('$'), MemberKind::Property);
             p.vis = vis;
             p.is_static = is_static;
@@ -786,7 +787,7 @@ impl<'a> Extractor<'a> {
             p.ty = match (&doc_ty, declared.as_str()) {
                 (Some(d), "" | "array" | "mixed" | "object" | "iterable" | "?array") if !d.is_empty() => d.clone(),
                 _ if !declared.is_empty() => declared.clone(),
-                _ => el.child_by_field_name("default_value").map(|v| literal_type(v.kind()).to_string()).unwrap_or_default(),
+                _ => field(el, "default_value").map(|v| literal_type(node_kind(v)).to_string()).unwrap_or_default(),
             };
             c.members.push(p);
         }
@@ -806,18 +807,18 @@ impl<'a> Extractor<'a> {
         x.params = self.resolve_params(sig.params);
         // Paramètres promus : des propriétés.
         if x.name.eq_ignore_ascii_case("__construct")
-            && let Some(ps) = m.child_by_field_name("parameters")
+            && let Some(ps) = field(m, "parameters")
         {
             let mut cur = ps.walk();
-            for p in ps.named_children(&mut cur).filter(|p| p.kind() == "property_promotion_parameter") {
-                let Some(name) = p.child_by_field_name("name") else { continue };
+            for p in ps.named_children(&mut cur).filter(|p| node_kind(p) == "property_promotion_parameter") {
+                let Some(name) = field(p, "name") else { continue };
                 let mut prop = Member::new(self.t(name).trim_start_matches('$'), MemberKind::Property);
-                prop.vis = p.child_by_field_name("visibility").map_or(Vis::Public, |v| match self.t(v) {
+                prop.vis = field(p, "visibility").map_or(Vis::Public, |v| match self.t(v) {
                     "private" => Vis::Private,
                     "protected" => Vis::Protected,
                     _ => Vis::Public,
                 });
-                prop.ty = p.child_by_field_name("type").map(|t| resolve_type(self.t(t), &self.ns, &self.uses)).unwrap_or_default();
+                prop.ty = field(p, "type").map(|t| resolve_type(self.t(t), &self.ns, &self.uses)).unwrap_or_default();
                 if prop.ty.is_empty() || prop.ty == "array" {
                     if let Some(doc_ty) = x.params.iter().find(|q| q.name == prop.name).map(|q| q.ty.clone()).filter(|t| !t.is_empty()) {
                         prop.ty = doc_ty;
@@ -833,15 +834,15 @@ impl<'a> Extractor<'a> {
     /// Type de retour d'une fonction sans déclaration : tous ses `return` donnent `$this`
     /// (→ static) ou `new X` (→ X).
     fn infer_return(&self, f: Node, _class: Option<&str>) -> String {
-        let Some(body) = f.child_by_field_name("body") else { return String::new() };
+        let Some(body) = field(f, "body") else { return String::new() };
         let mut found: Option<String> = None;
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
-            match n.kind() {
+            match node_kind(n) {
                 "anonymous_function" | "arrow_function" | "function_definition" | "class_declaration" => continue,
                 "return_statement" => {
                     let Some(e) = n.named_child(0) else { return String::new() };
-                    let ty = match e.kind() {
+                    let ty = match node_kind(e) {
                         "variable_name" if self.t(e) == "$this" => "static".to_string(),
                         "object_creation_expression" => match class_name_child(e) {
                             Some(cn) => resolve_name(self.t(cn), &self.ns, &self.uses),
@@ -866,22 +867,22 @@ impl<'a> Extractor<'a> {
     /// `$this->x = new X` ou `$this->x = $param` dans les méthodes : le type des propriétés
     /// non typées, et les propriétés affectées sans être déclarées.
     fn assigned_props(&self, c: &mut Class, m: Node) {
-        let Some(body) = m.child_by_field_name("body") else { return };
+        let Some(body) = field(m, "body") else { return };
         // Types des paramètres de la méthode (code ou phpdoc).
         let params: Vec<Param> = crate::signature::from_node(crate::Language::Php, m, self.src).map(|s| self.resolve_params(s.params)).unwrap_or_default();
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
-            if matches!(n.kind(), "anonymous_function" | "arrow_function" | "class_declaration") {
+            if matches!(node_kind(n), "anonymous_function" | "arrow_function" | "class_declaration") {
                 continue;
             }
-            if n.kind() == "assignment_expression"
-                && let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
-                && l.kind() == "member_access_expression"
-                && l.child_by_field_name("object").is_some_and(|o| self.t(o) == "$this")
-                && let Some(name) = l.child_by_field_name("name").filter(|x| x.kind() == "name")
+            if node_kind(n) == "assignment_expression"
+                && let (Some(l), Some(r)) = (field(n, "left"), field(n, "right"))
+                && node_kind(l) == "member_access_expression"
+                && field(l, "object").is_some_and(|o| self.t(o) == "$this")
+                && let Some(name) = field(l, "name").filter(|x| node_kind(x) == "name")
             {
                 let name = self.t(name);
-                let ty = match r.kind() {
+                let ty = match node_kind(r) {
                     "object_creation_expression" => class_name_child(r).map(|cn| resolve_name(self.t(cn), &self.ns, &self.uses)).unwrap_or_default(),
                     "variable_name" => params.iter().find(|p| p.name == self.t(r).trim_start_matches('$')).map(|p| p.ty.clone()).unwrap_or_default(),
                     k => literal_type(k).to_string(),
@@ -933,7 +934,7 @@ fn literal_type(kind: &str) -> &'static str {
 /// Le nom de classe d'un `new X(…)` (rien pour une classe anonyme).
 fn class_name_child(n: Node) -> Option<Node> {
     let mut c = n.walk();
-    n.named_children(&mut c).find(|x| matches!(x.kind(), "name" | "qualified_name" | "relative_name"))
+    n.named_children(&mut c).find(|x| matches!(node_kind(x), "name" | "qualified_name" | "relative_name"))
 }
 
 // ---------------------------------------------------------------- natifs
@@ -1147,7 +1148,7 @@ impl<'a> Infer<'a> {
     pub fn scope_at(&self, at: usize) -> Node<'a> {
         let mut n = self.root.descendant_for_byte_range(at, at);
         while let Some(x) = n {
-            if FUNCTION_LIKE.contains(&x.kind()) && x.start_byte() < at {
+            if FUNCTION_LIKE.contains(&node_kind(x)) && x.start_byte() < at {
                 // Dans la liste des paramètres ou le corps, pas sur le mot-clé.
                 return x;
             }
@@ -1163,7 +1164,7 @@ impl<'a> Infer<'a> {
             return String::new();
         }
         let txt = |x: Node| text(x, s);
-        match n.kind() {
+        match node_kind(n) {
             "parenthesized_expression" | "expression_statement" => n.named_child(0).map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default(),
             "variable_name" => {
                 let name = txt(n);
@@ -1178,18 +1179,18 @@ impl<'a> Infer<'a> {
                 None => String::new(),
             },
             "member_call_expression" | "nullsafe_member_call_expression" | "member_access_expression" | "nullsafe_member_access_expression" => {
-                let (Some(obj), Some(name)) = (n.child_by_field_name("object"), n.child_by_field_name("name")) else { return String::new() };
-                if name.kind() != "name" {
+                let (Some(obj), Some(name)) = (field(n, "object"), field(n, "name")) else { return String::new() };
+                if node_kind(name) != "name" {
                     return String::new();
                 }
                 let recv = self.type_of(obj, s, at, depth + 1);
-                let kind = if n.kind().ends_with("call_expression") { MemberKind::Method } else { MemberKind::Property };
+                let kind = if node_kind(n).ends_with("call_expression") { MemberKind::Method } else { MemberKind::Property };
                 self.member_type(&recv, txt(name), kind)
             }
             "scoped_call_expression" | "scoped_property_access_expression" => {
-                let (Some(scope), Some(name)) = (n.child_by_field_name("scope"), n.child_by_field_name("name")) else { return String::new() };
+                let (Some(scope), Some(name)) = (field(n, "scope"), field(n, "name")) else { return String::new() };
                 let recv = self.scope_type(scope, s, at, depth);
-                let kind = if n.kind() == "scoped_call_expression" { MemberKind::Method } else { MemberKind::Property };
+                let kind = if node_kind(n) == "scoped_call_expression" { MemberKind::Method } else { MemberKind::Property };
                 self.member_type(&recv, txt(name).trim_start_matches('$'), kind)
             }
             "class_constant_access_expression" => {
@@ -1204,23 +1205,23 @@ impl<'a> Infer<'a> {
                 String::new()
             }
             "function_call_expression" => {
-                let Some(f) = n.child_by_field_name("function") else { return String::new() };
-                if !matches!(f.kind(), "name" | "qualified_name") {
+                let Some(f) = field(n, "function") else { return String::new() };
+                if !matches!(node_kind(f), "name" | "qualified_name") {
                     return String::new();
                 }
                 self.db.function(txt(f)).map(|f| f.ret.clone()).unwrap_or_default()
             }
             "subscript_expression" => n.named_child(0).map(|c| element_type(&self.type_of(c, s, at, depth + 1))).unwrap_or_default(),
-            "assignment_expression" => n.child_by_field_name("right").map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default(),
+            "assignment_expression" => field(n, "right").map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default(),
             "clone_expression" => n.named_child(0).map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default(),
             "binary_expression" => {
-                let op = n.child_by_field_name("operator").map(txt).unwrap_or("");
+                let op = field(n, "operator").map(txt).unwrap_or("");
                 if op == "??" {
-                    let l = n.child_by_field_name("left").map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default();
+                    let l = field(n, "left").map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default();
                     if !class_types(&l).is_empty() {
                         return l;
                     }
-                    return n.child_by_field_name("right").map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default();
+                    return field(n, "right").map(|c| self.type_of(c, s, at, depth + 1)).unwrap_or_default();
                 }
                 String::new()
             }
@@ -1251,7 +1252,7 @@ impl<'a> Infer<'a> {
 
     /// Ce qui précède `::` : un nom de classe, `self`/`static`/`parent`, ou une expression.
     fn scope_type(&self, scope: Node, s: &[u8], at: usize, depth: u32) -> String {
-        match scope.kind() {
+        match node_kind(scope) {
             "name" | "qualified_name" | "relative_scope" => self.class_ref(text(scope, s), at),
             _ => self.type_of(scope, s, at, depth + 1),
         }
@@ -1287,7 +1288,7 @@ impl<'a> Infer<'a> {
 
     fn var_type_uncached(&self, name: &str, at: usize, scope: Node<'a>, depth: u32) -> String {
         let mut facts: Vec<(usize, Fact<'a>)> = Vec::new();
-        let body = if scope.kind() == "program" { Some(scope) } else { scope.child_by_field_name("body") };
+        let body = if node_kind(scope) == "program" { Some(scope) } else { field(scope, "body") };
         if let Some(body) = body {
             self.collect_facts(body, name, at, &mut facts);
         }
@@ -1303,24 +1304,24 @@ impl<'a> Infer<'a> {
                 return ty;
             }
         }
-        if scope.kind() == "program" {
+        if node_kind(scope) == "program" {
             return String::new();
         }
         // Paramètres (types du code, ou de la phpdoc).
-        if let Some(ps) = scope.child_by_field_name("parameters") {
+        if let Some(ps) = field(scope, "parameters") {
             let mut c = ps.walk();
             for p in ps.named_children(&mut c) {
-                let Some(pn) = p.child_by_field_name("name") else { continue };
+                let Some(pn) = field(p, "name") else { continue };
                 if self.t(pn).trim_start_matches('$') != name {
                     continue;
                 }
-                if let Some(t) = p.child_by_field_name("type") {
+                if let Some(t) = field(p, "type") {
                     let ty = resolve_type(self.t(t), &self.db.current.namespace, &self.db.current.uses);
                     if !matches!(ty.as_str(), "array" | "?array" | "iterable" | "mixed" | "object") {
                         return ty;
                     }
                 }
-                if matches!(scope.kind(), "function_definition" | "method_declaration")
+                if matches!(node_kind(scope), "function_definition" | "method_declaration")
                     && let Some(sig) = crate::signature::from_node(crate::Language::Php, scope, self.src)
                     && let Some(sp) = sig.params.iter().find(|x| x.name == name)
                 {
@@ -1330,11 +1331,11 @@ impl<'a> Infer<'a> {
             }
         }
         // Fermetures : `use ($x)` et fonctions fléchées voient la fonction englobante.
-        let captured = match scope.kind() {
+        let captured = match node_kind(scope) {
             "arrow_function" => true,
             "anonymous_function" => {
                 let mut c = scope.walk();
-                scope.named_children(&mut c).filter(|x| x.kind() == "anonymous_function_use_clause").any(|u| {
+                scope.named_children(&mut c).filter(|x| node_kind(x) == "anonymous_function_use_clause").any(|u| {
                     let mut cc = u.walk();
                     u.named_children(&mut cc).any(|v| self.t(v).trim_start_matches('&').trim_start_matches('$') == name)
                 })
@@ -1352,21 +1353,21 @@ impl<'a> Infer<'a> {
     }
 
     fn is_var(&self, n: Node, name: &str) -> bool {
-        n.kind() == "variable_name" && self.t(n).trim_start_matches('$') == name
+        node_kind(n) == "variable_name" && self.t(n).trim_start_matches('$') == name
     }
 
     /// `$x instanceof X` dans une condition (pas sous une négation) : X.
     fn instanceof_in(&self, cond: Node, name: &str, negated: bool) -> Option<String> {
         let mut stack = vec![(cond, false)];
         while let Some((n, neg)) = stack.pop() {
-            match n.kind() {
+            match node_kind(n) {
                 "binary_expression" => {
-                    let op = n.child_by_field_name("operator").map(|o| self.t(o)).unwrap_or("");
+                    let op = field(n, "operator").map(|o| self.t(o)).unwrap_or("");
                     if op == "instanceof" {
                         if neg == negated
-                            && let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+                            && let (Some(l), Some(r)) = (field(n, "left"), field(n, "right"))
                             && self.is_var(l, name)
-                            && matches!(r.kind(), "name" | "qualified_name")
+                            && matches!(node_kind(r), "name" | "qualified_name")
                         {
                             return Some(self.resolve(self.t(r)));
                         }
@@ -1393,10 +1394,10 @@ impl<'a> Infer<'a> {
 
     /// Le bloc se termine-t-il par une sortie (`return`, `throw`, `continue`, `break`, `exit`) ?
     fn exits(&self, body: Node) -> bool {
-        let last = if body.kind() == "compound_statement" { body.named_child((body.named_child_count() as u32).saturating_sub(1)) } else { Some(body) };
+        let last = if node_kind(body) == "compound_statement" { body.named_child((body.named_child_count() as u32).saturating_sub(1)) } else { Some(body) };
         last.is_some_and(|l| {
-            matches!(l.kind(), "return_statement" | "throw_expression" | "continue_statement" | "break_statement" | "exit_statement")
-                || (l.kind() == "expression_statement" && l.named_child(0).is_some_and(|e| matches!(e.kind(), "throw_expression" | "exit_statement") || self.t(e).starts_with("exit") || self.t(e).starts_with("die")))
+            matches!(node_kind(l), "return_statement" | "throw_expression" | "continue_statement" | "break_statement" | "exit_statement")
+                || (node_kind(l) == "expression_statement" && l.named_child(0).is_some_and(|e| matches!(node_kind(e), "throw_expression" | "exit_statement") || self.t(e).starts_with("exit") || self.t(e).starts_with("die")))
         })
     }
 
@@ -1406,12 +1407,12 @@ impl<'a> Infer<'a> {
             if n.start_byte() >= at {
                 continue;
             }
-            match n.kind() {
+            match node_kind(n) {
                 k if FUNCTION_LIKE.contains(&k) && n.id() != body.id() => continue,
                 "class_declaration" => continue,
                 "assignment_expression" | "augmented_assignment_expression" => {
                     if n.end_byte() <= at
-                        && let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+                        && let (Some(l), Some(r)) = (field(n, "left"), field(n, "right"))
                         && self.is_var(l, name)
                     {
                         out.push((n.end_byte(), Fact::Expr(r)));
@@ -1429,9 +1430,9 @@ impl<'a> Infer<'a> {
                             None => {
                                 // `/** @var X */` au-dessus de `$x = …;`
                                 if let Some(next) = n.next_named_sibling()
-                                    && next.kind() == "expression_statement"
-                                    && let Some(a) = next.named_child(0).filter(|a| a.kind() == "assignment_expression")
-                                    && a.child_by_field_name("left").is_some_and(|l| self.is_var(l, name))
+                                    && node_kind(next) == "expression_statement"
+                                    && let Some(a) = next.named_child(0).filter(|a| node_kind(a) == "assignment_expression")
+                                    && field(a, "left").is_some_and(|l| self.is_var(l, name))
                                     && a.end_byte() <= at
                                 {
                                     out.push((a.end_byte() + 1, Fact::Type(ty)));
@@ -1443,10 +1444,10 @@ impl<'a> Infer<'a> {
                 }
                 "foreach_statement" => {
                     let mut c = n.walk();
-                    let kids: Vec<Node> = n.named_children(&mut c).filter(|x| x.kind() != "comment").collect();
+                    let kids: Vec<Node> = n.named_children(&mut c).filter(|x| node_kind(x) != "comment").collect();
                     if let (Some(coll), Some(target)) = (kids.first(), kids.get(1)) {
-                        let value = if target.kind() == "pair" { target.named_child((target.named_child_count() as u32).saturating_sub(1)) } else { Some(*target) };
-                        let value = value.map(|v| if v.kind() == "by_ref" { v.named_child(0).unwrap_or(v) } else { v });
+                        let value = if node_kind(target) == "pair" { target.named_child((target.named_child_count() as u32).saturating_sub(1)) } else { Some(*target) };
+                        let value = value.map(|v| if node_kind(v) == "by_ref" { v.named_child(0).unwrap_or(v) } else { v });
                         if let Some(v) = value
                             && self.is_var(v, name)
                             && v.end_byte() <= at
@@ -1457,22 +1458,22 @@ impl<'a> Infer<'a> {
                 }
                 "catch_clause" => {
                     if n.end_byte() >= at
-                        && let (Some(t), Some(v)) = (n.child_by_field_name("type"), n.child_by_field_name("name"))
+                        && let (Some(t), Some(v)) = (field(n, "type"), field(n, "name"))
                         && self.is_var(v, name)
                     {
-                        let first = if t.kind() == "type_list" { t.named_child(0).unwrap_or(t) } else { t };
+                        let first = if node_kind(t) == "type_list" { t.named_child(0).unwrap_or(t) } else { t };
                         out.push((v.end_byte(), Fact::Type(self.resolve(self.t(first)))));
                     }
                 }
                 "if_statement" | "while_statement" => {
-                    if let (Some(cond), Some(b)) = (n.child_by_field_name("condition"), n.child_by_field_name("body")) {
+                    if let (Some(cond), Some(b)) = (field(n, "condition"), field(n, "body")) {
                         if b.start_byte() <= at
                             && at <= b.end_byte()
                             && let Some(ty) = self.instanceof_in(cond, name, false)
                         {
                             out.push((b.start_byte(), Fact::Type(ty)));
                         } else if n.end_byte() <= at
-                            && n.kind() == "if_statement"
+                            && node_kind(n) == "if_statement"
                             && self.exits(b)
                             && let Some(ty) = self.instanceof_in(cond, name, true)
                         {
@@ -1482,8 +1483,8 @@ impl<'a> Infer<'a> {
                 }
                 "function_call_expression" => {
                     if n.end_byte() <= at
-                        && n.child_by_field_name("function").is_some_and(|f| self.t(f).eq_ignore_ascii_case("assert"))
-                        && let Some(args) = n.child_by_field_name("arguments")
+                        && field(n, "function").is_some_and(|f| self.t(f).eq_ignore_ascii_case("assert"))
+                        && let Some(args) = field(n, "arguments")
                         && let Some(ty) = self.instanceof_in(args.named_child(0).and_then(|a| a.named_child(0)).unwrap_or(args), name, false)
                     {
                         out.push((n.end_byte(), Fact::Type(ty)));
@@ -1785,7 +1786,7 @@ pub fn complete_with(src: &str, pos: usize, project: &dyn Classes, base: Option<
 fn in_instance_method(root: Node, at: usize) -> bool {
     let mut n = root.descendant_for_byte_range(at, at);
     while let Some(x) = n {
-        match x.kind() {
+        match node_kind(x) {
             "method_declaration" => return !has_child(x, "static_modifier"),
             "anonymous_function" | "arrow_function" if has_child(x, "static_modifier") => return false,
             "function_definition" | "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" => return false,
@@ -1864,8 +1865,8 @@ fn expr_type(infer: &Infer, expr: &str, at: usize) -> Option<String> {
     let mini = format!("<?php {expr};");
     let tree = parse(&mini)?;
     let stmt = tree.root_node().named_child(1)?;
-    let e = if stmt.kind() == "expression_statement" { stmt.named_child(0)? } else { stmt };
-    if e.has_error() && e.kind() == "ERROR" {
+    let e = if node_kind(stmt) == "expression_statement" { stmt.named_child(0)? } else { stmt };
+    if e.has_error() && node_kind(e) == "ERROR" {
         return None;
     }
     let ty = infer.type_of(e, mini.as_bytes(), at, 0);
