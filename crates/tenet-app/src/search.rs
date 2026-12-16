@@ -63,12 +63,18 @@ impl<T> Out<T> {
             s.items.append(batch);
             s.items.truncate(self.limit);
         }
-        if self.count.fetch_add(n, Ordering::Relaxed) + n >= self.limit {
+        let before = self.count.fetch_add(n, Ordering::Relaxed);
+        if before + n >= self.limit {
             self.cancel.store(true, Ordering::Relaxed);
         }
         let now = self.started.elapsed().as_millis() as usize;
         let last = self.last_repaint.load(Ordering::Relaxed);
-        if now >= last + REPAINT_EVERY.as_millis() as usize && self.last_repaint.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        // Les premiers résultats sont montrés aussitôt : attendre la fin des 50 premières ms
+        // retardait d'autant le premier résultat affiché.
+        if before == 0 {
+            self.last_repaint.store(now, Ordering::Relaxed);
+            self.ctx.request_repaint();
+        } else if now >= last + REPAINT_EVERY.as_millis() as usize && self.last_repaint.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             self.ctx.request_repaint();
         }
     }
@@ -362,29 +368,50 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
                 let Ok(e) = entry else {
                     return WalkState::Continue;
                 };
-                // Un fichier au-delà de `sheet::BIG_FILE` n'est pas fouillé : il ralentirait toute la recherche.
-                if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().is_ok_and(|m| m.len() > crate::sheet::BIG_FILE) {
+                if !e.file_type().is_some_and(|t| t.is_file()) {
+                    return WalkState::Continue;
+                }
+                // Un fichier au-delà de `sheet::BIG_FILE` n'est pas fouillé : il ralentirait toute
+                // la recherche. Sa taille est lue sur le fichier ouvert (un appel système de moins
+                // par fichier qu'en la demandant par son chemin, puis en l'ouvrant).
+                let Ok(file) = std::fs::File::open(e.path()) else {
+                    return WalkState::Continue;
+                };
+                if file.metadata().is_ok_and(|m| m.len() > crate::sheet::BIG_FILE) {
                     return WalkState::Continue;
                 }
                 let rel = PathBuf::from(relative(&root, e.path()));
                 let mut hits = Vec::new();
-                let _ = searcher.search_path(
+                let _ = searcher.search_file(
                     &matcher,
-                    e.path(),
+                    &file,
                     UTF8(|lnum, line| {
                         let line = line.trim_end_matches(['\n', '\r']);
                         let mut ranges = Vec::new();
                         let mut repl = Vec::new();
-                        for caps in re.captures_iter(line).take(64) {
-                            let m = caps.get(0).expect("groupe 0");
-                            if m.is_empty() {
-                                continue;
+                        // Les colonnes (en caractères) comptées d'une occurrence à la suivante,
+                        // pas depuis le début de la ligne à chaque fois : une ligne minifiée de
+                        // centaines de Ko et ses 64 occurrences se recomptaient 64 fois.
+                        let (mut byte, mut col) = (0, 0);
+                        let mut add = |m: regex::Match| {
+                            col += line[byte..m.start()].chars().count();
+                            byte = m.start();
+                            ranges.push((col, col + m.as_str().chars().count()));
+                        };
+                        match &replace {
+                            // Les groupes ne servent qu'au texte de remplacement ($1…) : sans
+                            // remplacement, la recherche simple des occurrences (bien plus
+                            // rapide que celle des groupes) donne les mêmes.
+                            Some(with) => {
+                                for caps in re.captures_iter(line).take(64) {
+                                    let m = caps.get(0).expect("groupe 0");
+                                    if !m.is_empty() {
+                                        add(m);
+                                        repl.push(q.expand(&caps, with));
+                                    }
+                                }
                             }
-                            let a = line[..m.start()].chars().count();
-                            ranges.push((a, a + m.as_str().chars().count()));
-                            if let Some(with) = &replace {
-                                repl.push(q.expand(&caps, with));
-                            }
+                            None => re.find_iter(line).take(64).filter(|m| !m.is_empty()).for_each(&mut add),
                         }
                         if ranges.is_empty() {
                             return Ok(true);
@@ -631,6 +658,79 @@ mod tests {
                 std::fs::write(dump, v.join("\n") + "\n").unwrap();
             }
             eprintln!("fichiers {n} en {walk:?} ; « function » {h} en {:?}", t.elapsed());
+        }
+    }
+
+    /// Le temps processeur du processus (tous ses fils), en ms.
+    fn cpu_ms() -> f64 {
+        #[cfg(unix)]
+        unsafe {
+            let mut u: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut u);
+            let tv = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+            tv(u.ru_utime) + tv(u.ru_stime)
+        }
+        #[cfg(not(unix))]
+        0.0
+    }
+
+    /// Latence de la recherche sur un vrai projet : premier résultat, dernier, nombre, et une
+    /// empreinte des résultats (pour vérifier qu'une optimisation n'en change ni le contenu ni
+    /// l'ordre). `TENET_BENCH=dossier cargo test --profile fast -p tenet-app bench_grep_latency
+    /// -- --ignored --nocapture` ; `TENET_BENCH_QUERIES=a,b` pour d'autres requêtes.
+    #[test]
+    #[ignore]
+    fn bench_grep_latency() {
+        use std::hash::{Hash, Hasher};
+        let Some(root) = std::env::var_os("TENET_BENCH").map(PathBuf::from) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        let queries: Vec<String> = std::env::var("TENET_BENCH_QUERIES").map(|q| q.split(',').map(str::to_string).collect()).unwrap_or_else(|_| ["function", "e", "load_clients", "zzqqxxnotfound", "Search"].map(String::from).to_vec());
+        let runs: usize = std::env::var("TENET_BENCH_RUNS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+        for q in &queries {
+            for (label, query, replace) in [("texte", Query { text: q.clone(), ..Default::default() }, None), ("regex+remplacement", Query { text: format!("{}(.)", regex::escape(q)), regex: true, ..Default::default() }, Some("<$1>"))] {
+                let (mut first, mut last) = (Vec::new(), Vec::new());
+                let mut prints = std::collections::BTreeSet::new();
+                let cpu0 = cpu_ms();
+                let mut print = 0;
+                let mut count = 0;
+                for _ in 0..runs {
+                    let t = Instant::now();
+                    let job = grep_query(&ctx, &root, &query, replace, None, &settings, &[]);
+                    let mut f = None;
+                    loop {
+                        let s = job.shared.lock().unwrap();
+                        if f.is_none() && !s.items.is_empty() {
+                            f = Some(t.elapsed());
+                        }
+                        if s.done {
+                            break;
+                        }
+                        drop(s);
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    last.push(t.elapsed().as_secs_f64() * 1000.0);
+                    first.push(f.unwrap_or(t.elapsed()).as_secs_f64() * 1000.0);
+                    let s = job.shared.lock().unwrap();
+                    count = s.items.len();
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for hit in &s.items {
+                        (&hit.path, hit.line, hit.col, &hit.text, &hit.ranges, &hit.repl).hash(&mut h);
+                    }
+                    print = h.finish();
+                    prints.insert(print);
+                }
+                let cpu = (cpu_ms() - cpu0) / runs as f64;
+                let med = |v: &mut Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    (v[0], v[v.len() / 2])
+                };
+                let ((f0, fm), (l0, lm)) = (med(&mut first), med(&mut last));
+                let stable = if prints.len() == 1 { "stable" } else { "VARIABLE" };
+                eprintln!("« {q} » {label} : {count} résultats · premier {f0:.1}/{fm:.1} ms · fini {l0:.1}/{lm:.1} ms (min/médiane) · processeur {cpu:.1} ms · empreinte {print:016x} ({stable})");
+            }
         }
     }
 }
