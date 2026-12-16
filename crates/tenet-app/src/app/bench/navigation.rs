@@ -114,6 +114,20 @@ fn latency(h: &mut Harness) {
     h.report.notes.push(note);
 }
 
+/// Attend la fin de la recherche de l'onglet actif, lancée à `t` ; note le temps et le nombre
+/// de résultats dans le rapport.
+fn tab_latency(h: &mut Harness, t: Instant, what: &str) {
+    while !tab_done(h) && t.elapsed() < Duration::from_secs(60) {
+        h.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ok = tab_done(h);
+    check(h, ok, "usages trouvés");
+    let note = format!("{what} : {} résultats en {:.0} ms", search_tab_count(h).unwrap_or(0), t.elapsed().as_secs_f64() * 1000.0);
+    h.report.notes.push(note);
+    h.settle(Duration::from_secs(10));
+}
+
 /// La recherche de l'onglet actif est finie.
 fn tab_done(h: &mut Harness) -> bool {
     match h.app.tabs.get(h.app.active) {
@@ -394,10 +408,11 @@ fn usages(h: &mut Harness, c: &Corpus) {
     open_at(h, &helper, 2, 12);
     h.settle(Duration::from_secs(10));
     h.act("usages de la fonction");
+    let t = Instant::now();
     h.cmd(Cmd::FindUsages);
     let tab = matches!(h.app.tabs.get(h.app.active), Some(Tab::Search(_)));
     check(h, tab, "onglet des usages de la fonction");
-    wait_until(h, Duration::from_secs(60), "usages trouvés", tab_done);
+    tab_latency(h, t, "usages de shared_helper");
     check(h, search_tab_count(h).is_some_and(|n| n > 1000), "des milliers d'usages de shared_helper");
     let p = h.editor_point();
     h.move_to(p);
@@ -412,8 +427,9 @@ fn usages(h: &mut Harness, c: &Corpus) {
     h.act("usages de la méthode");
     open_at(h, &helper, 9, 21);
     h.settle(Duration::from_secs(10));
+    let t = Instant::now();
     h.cmd(Cmd::FindUsages);
-    wait_until(h, Duration::from_secs(60), "usages trouvés", tab_done);
+    tab_latency(h, t, "usages de Service::run");
     check(h, search_tab_count(h).is_some_and(|n| n > 1000), "des milliers d'usages de Service::run");
     h.act("usages de la classe");
     open_at(h, &helper, 7, 8);

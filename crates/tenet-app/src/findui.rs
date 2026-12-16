@@ -54,6 +54,20 @@ pub fn regex_problem(pattern: &str) -> Option<(String, std::ops::Range<usize>)> 
     if pattern.is_empty() {
         return None;
     }
+    // Le dernier motif vérifié et sa réponse : la fenêtre le demande à chaque image (titre et
+    // champ), et compiler un motif avec \w prend des centaines de µs.
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(String, Option<(String, std::ops::Range<usize>)>)>> = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(hit) = LAST.with(|l| l.borrow().as_ref().filter(|(p, _)| p == pattern).map(|(_, r)| r.clone())) {
+        return hit;
+    }
+    let r = regex_problem_uncached(pattern);
+    LAST.with(|l| *l.borrow_mut() = Some((pattern.to_string(), r.clone())));
+    r
+}
+
+fn regex_problem_uncached(pattern: &str) -> Option<(String, std::ops::Range<usize>)> {
     match regex_syntax::ast::parse::Parser::new().parse(pattern) {
         Err(e) => {
             let sp = e.span();
@@ -459,3 +473,4 @@ pub fn text_button(ui: &mut Ui, id: Id, text: &str, tip: &str, primary: bool, en
     ui.painter().galley_with_override_text_color(pos2(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0), g, color);
     resp.clicked() && enabled
 }
+
