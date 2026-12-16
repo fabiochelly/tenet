@@ -118,6 +118,14 @@ pub const KNOWN: &[Known] = &[
     k("Tenet · PHP", "sprintf-args", "warning", "sprintf() ou printf() avec plus ou moins d'arguments que le format n'en demande."),
     k("Tenet · PHP", "bool-strict-compare", "warning", "Fonction qui renvoie un booléen comparée par === à un nombre ou une chaîne : toujours faux."),
     k("Tenet · PHP", "division-by-zero", "warning", "Division ou modulo par le littéral 0."),
+    // tenet : connaissance des API de PHP (data/php-api.json)
+    k("Tenet · PHP", "unchecked-failure", "warning", "Fonction qui renvoie false ou null en cas d'échec (DateTime::createFromFormat, getimagesize, mysqli_fetch_assoc…) dont le résultat est employé sans vérification."),
+    k("Tenet · PHP", "unchecked-match", "warning", "Résultat de preg_match() ignoré, puis $m[1] lu : sans correspondance, $m est vide."),
+    k("Tenet · PHP", "in-place-result", "warning", "Résultat de sort(), usort(), shuffle()… (true) pris pour le tableau ; $a = array_push($a, …)."),
+    k("Tenet · PHP", "date-format", "warning", "Format de date faux : H:m (m est le mois), Y-i-d, H:i:S, Y-m-D, %Y-%m-%d, YYYY."),
+    k("Tenet · PHP", "implode-order", "warning", "implode($liste, ',') : ancien ordre des arguments, retiré de PHP 8."),
+    k("Tenet · PHP", "datetime-alias", "warning", "$fin = $debut->modify(…) sur un DateTime : les deux variables sont le même objet."),
+    k("Tenet · PHP", "mailer-unchecked", "weak", "PHPMailer sans exceptions : résultat de send() ignoré, un courriel non parti passe inaperçu."),
     k("Tenet · PHP", "unused-private", "info", "Méthode ou propriété privée jamais utilisée."),
     k("Tenet · PHP", "deprecated", "info", "Fonction ou méthode marquée @deprecated."),
     // tenet : SQL
