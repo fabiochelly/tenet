@@ -6620,6 +6620,7 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "memchr",
  "memmap2",
  "mimalloc",
  "objc2 0.6.5",

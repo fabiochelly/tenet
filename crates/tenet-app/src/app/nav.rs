@@ -18,6 +18,9 @@ pub(super) struct TabNav {
     pub inherit_band: Option<Range<usize>>,
     /// Les mêmes, telles que la hiérarchie les donne (cibles des clics).
     pub marks: Arc<Vec<Mark>>,
+    /// Les déclarations (classe ?, nom, ligne, classe contenante) dont viennent les marques :
+    /// mêmes noms dans le même ordre, les marques ne font que suivre les lignes.
+    pub inherit_items: Vec<(bool, String, usize, Option<String>)>,
     /// Durée du dernier calcul des marques, en µs.
     pub us: u64,
     /// Nombres d'usages précis du fichier : (index du projet, fichier, (classe, nom) → nombre).
@@ -32,6 +35,76 @@ pub(super) struct TabNav {
     /// Ce sur quoi la liste des déclarations inutilisées a été calculée (compteurs, version,
     /// marques d'héritage, index) : elle n'est refaite que si l'un d'eux change.
     pub unused_key: (usize, u64, usize, usize),
+    /// Les lignes des commentaires `noinspection` (numéro, texte) quand la liste des
+    /// déclarations inutilisées a été donnée : la même liste avec les mêmes commentaires ne
+    /// se refiltre pas (voir `update_unused`).
+    pub unused_comments: Vec<(usize, String)>,
+}
+
+/// Les lignes qui contiennent `noinspection` (numéro, texte), lues morceau par morceau dans le
+/// texte (sans le copier en entier) : un mot coupé entre deux morceaux est cherché dans leur
+/// jointure.
+fn noinspection_lines(rope: &tenet_core::Rope) -> Vec<(usize, String)> {
+    const WORD: &[u8] = b"noinspection";
+    static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> = std::sync::LazyLock::new(|| memchr::memmem::Finder::new(WORD));
+    let mut hits: Vec<usize> = Vec::new();
+    let mut base = 0;
+    // La fin du morceau précédent (moins d'un mot), pour les mots à cheval.
+    let mut carry: Vec<u8> = Vec::new();
+    for chunk in rope.chunks() {
+        let bytes = chunk.as_bytes();
+        if !carry.is_empty() {
+            let mut joint = std::mem::take(&mut carry);
+            let from = base - joint.len();
+            joint.extend_from_slice(&bytes[..bytes.len().min(WORD.len() - 1)]);
+            if let Some(k) = FINDER.find(&joint) {
+                hits.push(from + k);
+            }
+        }
+        hits.extend(FINDER.find_iter(bytes).map(|k| base + k));
+        carry.extend_from_slice(&bytes[bytes.len().saturating_sub(WORD.len() - 1)..]);
+        base += bytes.len();
+    }
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for b in hits {
+        let line = rope.byte_to_line(b);
+        if out.last().is_none_or(|l| l.0 != line) {
+            out.push((line, rope.line(line).to_string()));
+        }
+    }
+    out
+}
+
+/// Les marques d'héritage calculées sur les déclarations `old`, pour `new` : None si les
+/// déclarations ont changé (noms, ordre, classes) ; Some(None) si rien n'a bougé ; sinon les
+/// marques sur leurs nouvelles lignes (chacune vient d'une déclaration, dans l'ordre).
+fn follow_lines(old: &[(bool, String, usize, Option<String>)], new: &[(bool, String, usize, Option<String>)], marks: &[Mark]) -> Option<Option<Vec<Mark>>> {
+    if old.len() != new.len() || old.iter().zip(new).any(|(a, b)| a.0 != b.0 || a.1 != b.1 || a.3 != b.3) {
+        return None;
+    }
+    if old.iter().zip(new).all(|(a, b)| a.2 == b.2) {
+        return Some(None);
+    }
+    let mut out = Vec::with_capacity(marks.len());
+    let mut j = 0;
+    for mk in marks {
+        let from = |it: &(bool, String, usize, Option<String>)| {
+            it.2 == mk.line
+                && if it.0 { mk.member.is_none() && mk.class == it.1 } else { mk.member.as_deref() == Some(it.1.as_str()) && it.3.as_deref() == Some(mk.class.as_str()) }
+        };
+        while j < old.len() && !from(&old[j]) {
+            j += 1;
+        }
+        let it = new.get(j)?;
+        out.push(Mark { line: it.2, ..mk.clone() });
+        j += 1;
+    }
+    Some(Some(out))
+}
+
+/// Deux listes de diagnostics identiques (positions, gravité, message, source).
+fn same_diags(a: &[Diagnostic], b: &[Diagnostic]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.line, x.col, x.end_line, x.end_col, x.severity, x.source, &x.message) == (y.line, y.col, y.end_line, y.end_col, y.severity, y.source, &y.message) && x.related == y.related)
 }
 
 /// Le code d'inspection d'une déclaration jamais utilisée, celui d'IntelliJ : le commentaire
@@ -151,6 +224,22 @@ impl App {
         };
         let rel = t.doc.path.as_ref().and_then(|p| p.strip_prefix(&root).ok()).map(Path::to_path_buf);
         let items = outline_items(banded(t.doc.outline(), band.clone()));
+        // Les mêmes déclarations (une frappe dans un corps de méthode, presque toujours) : les
+        // marques ne dépendent que des noms et de l'index, elles suivent les lignes. Les
+        // recalculer coûte une recherche dans la hiérarchie par déclaration.
+        if t.nav.inherit.1 == ptr
+            && t.nav.inherit_band == band
+            && let Some(moved) = follow_lines(&t.nav.inherit_items, &items, &t.nav.marks)
+        {
+            if let Some(marks) = moved {
+                let gutter = t.nav.inherit.2.iter().zip(&marks).map(|(g, mk)| crate::editor::GutterMark { line: mk.line, ..g.clone() }).collect();
+                t.nav.inherit.2 = Arc::new(gutter);
+                t.nav.marks = Arc::new(marks);
+            }
+            t.nav.inherit.0 = version;
+            t.nav.inherit_items = items;
+            return;
+        }
         let list: Vec<Item> = items.iter().map(|(is_class, name, line, container)| Item { is_class: *is_class, name, line: *line, container: container.as_deref() }).collect();
         let h = &index.hierarchy;
         let marks = h.marks(family, rel.as_deref(), &list);
@@ -177,6 +266,7 @@ impl App {
             })
             .collect();
         t.nav.inherit = (version, ptr, Arc::new(gutter));
+        t.nav.inherit_items = items;
         t.nav.inherit_band = band;
         t.nav.marks = Arc::new(marks);
         t.nav.us = started.elapsed().as_micros() as u64;
@@ -626,6 +716,15 @@ impl App {
             let what = if class.is_some() { tr!("La méthode `{}()` n'est jamais utilisée", name) } else { tr!("La fonction `{}()` n'est jamais utilisée", name) };
             list.push(Diagnostic { line: it.line, col, end_line: it.line, end_col: col + name.chars().count(), severity: Severity::Weak, message: format!("{what} [{code}]"), source: crate::editor::UNUSED_SOURCE, related: Vec::new() });
         }
+        // La même liste, et les mêmes commentaires `noinspection` (la frappe dans un corps de
+        // méthode, presque toujours) : rien à refiltrer. Refiltrer relit les portées des
+        // commentaires dans tout le texte, à chaque frappe (1,4 ms sur 4 600 lignes).
+        let comments = noinspection_lines(&t.doc.rope);
+        let before = self.raw_diags.get(&path).and_then(|m| m.get(crate::editor::UNUSED_SOURCE)).map_or(&[][..], Vec::as_slice);
+        if same_diags(before, &list) && comments == t.nav.unused_comments {
+            return;
+        }
+        t.nav.unused_comments = comments;
         self.put_diags(path, crate::editor::UNUSED_SOURCE, list);
     }
 
@@ -728,6 +827,40 @@ mod tests {
     use crate::commands::Cmd;
     use std::time::Duration;
 
+    /// Les marques d'héritage suivent leurs déclarations quand des lignes s'insèrent ; des
+    /// noms changés les font recalculer.
+    #[test]
+    fn inherit_marks_follow_lines() {
+        use tenet_core::hierarchy::Mark;
+        let it = |c: bool, n: &str, l: usize, k: Option<&str>| (c, n.to_string(), l, k.map(str::to_string));
+        let old = vec![it(true, "A", 1, None), it(false, "f", 3, Some("A")), it(false, "g", 3, Some("A")), it(false, "h", 9, Some("A"))];
+        let mk = |line: usize, member: Option<&str>| Mark { line, up: Some(false), down: None, class: "A".into(), member: member.map(str::to_string), up_types: vec!["B".into()], down_n: 0 };
+        let marks = vec![mk(1, None), mk(3, Some("g")), mk(9, Some("h"))];
+        assert_eq!(super::follow_lines(&old, &old, &marks), Some(None));
+        let new = vec![it(true, "A", 1, None), it(false, "f", 3, Some("A")), it(false, "g", 4, Some("A")), it(false, "h", 10, Some("A"))];
+        let moved = super::follow_lines(&old, &new, &marks).flatten().unwrap();
+        assert_eq!(moved.iter().map(|m| m.line).collect::<Vec<_>>(), [1, 4, 10]);
+        assert_eq!(moved[1].member.as_deref(), Some("g"));
+        let renamed = vec![it(true, "A", 1, None), it(false, "f", 3, Some("A")), it(false, "gg", 4, Some("A")), it(false, "h", 10, Some("A"))];
+        assert_eq!(super::follow_lines(&old, &renamed, &marks), None);
+    }
+
+    /// Les lignes des commentaires `noinspection`, mot coupé entre deux morceaux du texte
+    /// compris : les mêmes qu'en cherchant ligne par ligne.
+    #[test]
+    fn noinspection_lines_across_chunks() {
+        let mut text = String::new();
+        for k in 0..3000 {
+            // Des longueurs variées : le mot tombe à toutes les places possibles d'un morceau.
+            text.push_str(&"x".repeat(k % 37));
+            text.push_str(if k % 7 == 0 { " /** @noinspection PhpUnused */\n" } else { " code();\n" });
+        }
+        let rope = tenet_core::Rope::from_str(&text);
+        assert!(rope.chunks().count() > 10);
+        let want: Vec<(usize, String)> = text.split_inclusive('\n').enumerate().filter(|(_, l)| l.contains("noinspection")).map(|(k, l)| (k, l.to_string())).collect();
+        assert_eq!(super::noinspection_lines(&rope), want);
+    }
+
     /// Ctrl-clic sur `base_convert(…)` sans receveur : la fonction de PHP, pas la méthode
     /// homonyme de la classe ; `$this->base_convert(…)` mène à la méthode.
     #[test]
@@ -780,8 +913,29 @@ mod tests {
                 break;
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(names[0].contains("orphan") && names[0].ends_with("[PhpUnused]"), "{names:?}");
+        // Le commentaire tapé au-dessus de la méthode, sur sa ligne (rien ne se décale) : elle
+        // n'est plus grisée, sans attendre l'analyse.
+        let faded = |h: &mut Harness| h.app.active_diagnostics().into_iter().filter(|d| d.fades()).count();
+        {
+            let t = h.app.editor().unwrap();
+            let p = t.doc.line_start(6);
+            t.doc.set_cursor(p, false);
+            t.doc.type_text("    /** @noinspection PhpUnused */");
+        }
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert_eq!(faded(&mut h), 0);
+        // Retiré : grisée de nouveau.
+        {
+            let t = h.app.editor().unwrap();
+            let (a, b) = (t.doc.line_start(6), t.doc.line_start(7) - 1);
+            t.doc.apply(vec![(a..b, String::new())], tenet_core::history::Kind::Other);
+        }
+        h.frame(Vec::new());
+        h.frame(Vec::new());
+        assert_eq!(faded(&mut h), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
