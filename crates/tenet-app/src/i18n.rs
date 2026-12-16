@@ -80,18 +80,27 @@ pub fn t_doc(fr: &str) -> String {
     }
 }
 
-/// Remplit les `{}` d'un modèle, dans l'ordre.
+/// Remplit les `{}` d'un modèle, dans l'ordre ; `{1}`, `{2}`… désignent un argument par son
+/// rang (depuis 1), pour une traduction qui change l'ordre des mots.
 pub fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(template.len() + 16);
-    let mut args = args.iter();
+    let mut next = args.iter();
     let mut rest = template;
-    while let Some(i) = rest.find("{}") {
+    while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);
-        if let Some(a) = args.next() {
-            let _ = write!(out, "{a}");
+        let after = &rest[i + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if after.as_bytes().get(digits) == Some(&b'}') {
+            let a = if digits == 0 { next.next() } else { after[..digits].parse::<usize>().ok().and_then(|n| args.get(n.wrapping_sub(1))) };
+            if let Some(a) = a {
+                let _ = write!(out, "{a}");
+            }
+            rest = &after[digits + 1..];
+        } else {
+            out.push('{');
+            rest = after;
         }
-        rest = &rest[i + 2..];
     }
     out.push_str(rest);
     out
@@ -1737,7 +1746,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("`{}` est privée et la classe ne s'en sert jamais : à supprimer ?", "`{}` is private and never used by its class: remove it?", "`{}` es privada y la clase nunca la usa: ¿eliminarla?"),
     ("`{}()` renvoie 0 quand l'élément est en première position : lu comme un booléen, 0 passe pour « pas trouvé » (comparez à false avec `!== false`)", "`{}()` returns 0 when the item is in first position: read as a boolean, 0 passes for \"not found\" (compare with `!== false`)", "`{}()` devuelve 0 cuando el elemento está en primera posición: leído como booleano, 0 pasa por «no encontrado» (compare con `!== false`)"),
     ("Le projet vérifie le résultat de `{}()` avant de s'en servir ({} appels sur {}) : ici, il est lu sans vérification", "The project checks the result of `{}()` before using it ({} calls out of {}): here it is read unchecked", "El proyecto comprueba el resultado de `{}()` antes de usarlo ({} llamadas de {}): aquí se lee sin comprobar"),
-    ("`{}` : aucun contrôle de droits, alors que {} points d'entrée #[{}] sur {} de la classe {} en font un", "`{}`: no access check, while {} of the {} #[{}] entry points of class {} do one", "`{}`: ningún control de permisos, mientras que {} de los {} puntos de entrada #[{}] de la clase {} lo hacen"),
+    ("`{1}` : aucun contrôle de droits, alors que {2} points d'entrée #[{3}] sur {4} de la classe {5} en font un", "`{1}`: no access check, while {2} of the {4} #[{3}] entry points of class {5} do one", "`{1}`: ningún control de permisos, mientras que {2} de los {4} puntos de entrada #[{3}] de la clase {5} lo hacen"),
     ("`{}()` sans sa fermeture dans la fonction, alors que le projet la referme {} fois sur {}", "`{}()` without its closing call in the function, while the project closes it {} times out of {}", "`{}()` sin su cierre en la función, mientras que el proyecto lo cierra {} veces de {}"),
     ("`{}` vient de la requête et entre tel quel dans le SQL, alors que le projet caste ou échappe ces valeurs {} fois sur {}", "`{}` comes from the request and goes into the SQL as is, while the project casts or escapes such values {} times out of {}", "`{}` viene de la petición y entra tal cual en el SQL, mientras que el proyecto convierte o escapa esos valores {} veces de {}"),
     ("`{}` : au dernier tour, `{}` lit une case après la fin du tableau (`<` plutôt que `<=`)", "`{}`: on the last iteration, `{}` reads one element past the end of the array (`<` rather than `<=`)", "`{}`: en la última vuelta, `{}` lee una posición después del final del array (`<` en vez de `<=`)"),
@@ -3292,6 +3301,12 @@ mod tests {
         let missing: Vec<&String> = keys.iter().filter(|k| !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "sans traduction : {missing:#?}");
         assert_eq!(table().len(), TABLE.len() + crate::i18n_code::TABLE.len() + crate::i18n_docs::TABLE.len() + crate::i18n_debug::TABLE.len() + crate::i18n_git::TABLE.len() + crate::i18n_remote::TABLE.len() + crate::i18n_goto::TABLE.len() + crate::i18n_multi::TABLE.len() + crate::i18n_refactor::TABLE.len() + crate::i18n_split::TABLE.len() + crate::i18n_agent::TABLE.len(), "entrée en double dans la table");
+    }
+
+    #[test]
+    fn fills_by_rank() {
+        assert_eq!(super::fill("{2} sur {1}, {}", &[&"a", &"b"]), "b sur a, a");
+        assert_eq!(super::fill("{x} {}", &[&1]), "{x} 1");
     }
 
     #[test]

@@ -100,7 +100,7 @@ pub fn message(f: &Finding) -> String {
         "loose-numeric-string" => tr!("`{}` compare {} comme un nombre ('0123' == '123', '1e3' == '1000') : utilisez `===`", a(1), a(0)),
         "position-as-bool" => tr!("`{}()` renvoie 0 quand l'élément est en première position : lu comme un booléen, 0 passe pour « pas trouvé » (comparez à false avec `!== false`)", a(0)),
         "learned-unchecked-return" => tr!("Le projet vérifie le résultat de `{}()` avant de s'en servir ({} appels sur {}) : ici, il est lu sans vérification", a(0), a(1), a(2)),
-        "learned-missing-guard" => tr!("`{}` : aucun contrôle de droits, alors que {} points d'entrée #[{}] sur {} de la classe {} en font un", a(0), a(3), a(2), a(4), a(1)),
+        "learned-missing-guard" => tr!("`{1}` : aucun contrôle de droits, alors que {2} points d'entrée #[{3}] sur {4} de la classe {5} en font un", a(0), a(3), a(2), a(4), a(1)),
         "learned-unclosed" => tr!("`{}()` sans sa fermeture dans la fonction, alors que le projet la referme {} fois sur {}", a(0), a(1), a(2)),
         "learned-raw-sql" => tr!("`{}` vient de la requête et entre tel quel dans le SQL, alors que le projet caste ou échappe ces valeurs {} fois sur {}", a(0), a(1), a(2)),
         "loop-off-by-one" => tr!("`{}` : au dernier tour, `{}` lit une case après la fin du tableau (`<` plutôt que `<=`)", a(0), a(1)),

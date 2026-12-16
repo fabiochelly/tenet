@@ -113,7 +113,7 @@ Les fonctions sont classées par importance : ① le cœur, sans lequel Tenet n'
 
 ### 13. Déploiement et serveur distant
 - Déploiements SSH / SFTP : correspondances local / distant, envoi des fichiers non commités,
-  comparaison avec la version du serveur (`Ctrl-Maj-D`).
+  comparaison avec la version du serveur (`Ctrl-↓`), liste des déploiements (`Ctrl-Maj-D`).
 - Explorateur du serveur distant, édition directe avec renvoi atomique et détection des
   conflits.
 

@@ -66,6 +66,8 @@ pub struct EntryFact {
     pub attr: String,
     pub guarded: bool,
     pub calls: Vec<String>,
+    /// Sa ligne (depuis 0) : un point d'entrée contrôlé sert d'exemple à côté d'un écart.
+    pub line: u32,
 }
 
 /// Les normes du projet, tirées des faits de tous ses fichiers.
@@ -92,12 +94,12 @@ impl Norms {
     /// Les normes de tous les fichiers du projet (chemin, faits).
     pub fn build<'a>(all: impl Iterator<Item = (&'a Path, &'a Facts)>) -> Self {
         let mut n = Norms::default();
-        let mut entries: Vec<&EntryFact> = Vec::new();
-        let mut examples: HashMap<&str, (&Path, u32)> = HashMap::new();
+        let mut entries: Vec<(&Path, &EntryFact)> = Vec::new();
+        let mut examples: HashMap<String, (&Path, u32)> = HashMap::new();
         for (path, f) in all {
             for (k, line) in &f.examples {
                 // Le même exemple d'un lancement à l'autre : le plus petit chemin.
-                let e = examples.entry(k.as_str()).or_insert((path, *line));
+                let e = examples.entry(k.clone()).or_insert((path, *line));
                 if (path, *line) < *e {
                     *e = (path, *line);
                 }
@@ -115,14 +117,20 @@ impl Norms {
             n.sql.0 += f.sql.0;
             n.sql.1 += f.sql.1;
             n.guard_methods.extend(f.guard_methods.iter().cloned());
-            entries.extend(f.entries.iter());
+            entries.extend(f.entries.iter().map(|e| (path, e)));
         }
-        for e in entries {
+        for (path, e) in entries {
             let ok = e.guarded || e.calls.iter().any(|c| n.guard_methods.contains(c));
             let t = n.classes.entry((e.class.to_lowercase(), e.attr.to_lowercase())).or_default();
             t.1 += 1;
             if ok {
                 t.0 += 1;
+                // Contrôlé directement ou par une méthode qui contrôle : un exemple.
+                let k = format!("g{}/{}", e.class.to_lowercase(), e.attr.to_lowercase());
+                let ex = examples.entry(k).or_insert((path, e.line));
+                if (path, e.line) < *ex {
+                    *ex = (path, e.line);
+                }
             }
         }
         n.examples = examples
@@ -134,7 +142,7 @@ impl Norms {
                 (Some("g"), Some(g)) => g.split_once('/').and_then(|(c, a)| n.classes.get(&(c.to_string(), a.to_string()))).is_some_and(guard_norm),
                 _ => false,
             })
-            .map(|(k, (p, l))| (k.to_string(), (p.to_path_buf(), l)))
+            .map(|(k, (p, l))| (k, (p.to_path_buf(), l)))
             .collect();
         // Seules les normes actives comptent pour l'empreinte : un compte qui bouge sans
         // franchir un seuil ne fait pas tout revérifier.
@@ -810,12 +818,7 @@ pub fn facts(root: Node, src: &[u8]) -> Facts {
                     f.sql.1 += 1
                 }
             }
-            Obs::Entry { class, attr, guarded, calls, at, .. } => {
-                if guarded {
-                    example(format!("g{}/{}", class.to_lowercase(), attr.to_lowercase()), &at);
-                }
-                f.entries.push(EntryFact { class, attr, guarded, calls })
-            }
+            Obs::Entry { class, attr, guarded, calls, at, .. } => f.entries.push(EntryFact { class, attr, guarded, calls, line: line(&at) }),
             Obs::Guard(m) => f.guard_methods.push(m),
         }
     }
@@ -931,6 +934,12 @@ mod tests {
         learn.push_str("  #[ajax]\n  public function accept(array $args): array {\n    $token = $args['t'];\n    if (!$token) die();\n    db::query(\"DELETE FROM t WHERE a=1\");\n    return [];\n  }\n}\n");
         let found = run(&[], &learn);
         assert_eq!(found, vec![("learned-missing-guard", "naked".to_string())]);
+        // L'écart montre un point d'entrée contrôlé de la classe (le premier : sa méthode, ligne 4).
+        let all = [facts(tree(&learn).root_node(), learn.as_bytes())];
+        let norms = Norms::build(all.iter().map(|f| (Path::new("ops.php"), f)));
+        let mut out = Vec::new();
+        check(tree(&learn).root_node(), learn.as_bytes(), &norms, &mut out);
+        assert_eq!(out[0].notes, vec![Note { at: Place::Line(Some(PathBuf::from("ops.php")), 4), what: "example", arg: String::new() }]);
     }
 
     #[test]

@@ -775,7 +775,7 @@ mod tests {
         let km = Keymap::defaults();
         assert!(km.conflicts().is_empty(), "{:?}", km.conflicts());
         assert_eq!(km.display(Cmd::Duplicate), "Ctrl-D");
-        assert_eq!(km.display(Cmd::DeployMenu), "Ctrl-Maj-D");
+        assert_eq!(km.display(Cmd::Deployments), "Ctrl-Maj-D");
         assert_eq!(km.display(Cmd::GotoDeclaration), "Ctrl-B · Ctrl-clic");
     }
 
@@ -796,7 +796,7 @@ mod tests {
         let app = |k: Key, m: Modifiers| km.command(Scope::App, k, m, |_| true);
         assert_eq!(app(Key::D, Modifiers::ALT | Modifiers::SHIFT), Some(Cmd::Duplicate));
         assert_eq!(app(Key::D, Modifiers::COMMAND), None);
-        assert_eq!(app(Key::D, Modifiers::COMMAND | Modifiers::SHIFT), Some(Cmd::DeployMenu));
+        assert_eq!(app(Key::D, Modifiers::COMMAND | Modifiers::SHIFT), Some(Cmd::Deployments));
         assert_eq!(app(Key::F7, Modifiers::ALT), None);
         assert_eq!(app(Key::P, Modifiers::COMMAND | Modifiers::SHIFT), Some(Cmd::ParameterInfo));
     }
