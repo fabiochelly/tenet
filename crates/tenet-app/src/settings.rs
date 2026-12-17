@@ -215,6 +215,10 @@ pub struct Settings {
     /// Analyseurs actifs : mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Les erreurs de syntaxe (tous langages)
     /// sont toujours signalées.
     pub linters: Vec<String>,
+    /// Valide le HTML (html-validate, installé avec les outils, à l'enregistrement) ; les pages
+    /// modèles déclarées dans `.tenet/inspections.json` (`templates`) sont lues marqueurs
+    /// neutralisés.
+    pub html_validate: bool,
     /// Serveurs de langage, par famille (« php », « typescript », « python », « rust ») : la
     /// commande à lancer, ou [] pour n'en utiliser aucun. Absent : le premier trouvé.
     pub lsp: BTreeMap<String, Vec<String>>,
@@ -306,6 +310,7 @@ impl Default for Settings {
             shelf_remove_applied: true,
             search_exclude: vec![".git".into(), "node_modules".into(), ".venv".into(), "__pycache__".into(), ".idea".into(), "target".into(), ".tenet".into()],
             linters: vec!["mago".into(), "phpstan".into(), "ruff".into(), "ty".into(), "oxlint".into()],
+            html_validate: true,
             lsp: BTreeMap::new(),
             phpstan_memory: "2G".into(),
             tools: BTreeMap::new(),
@@ -363,6 +368,9 @@ impl Settings {
     }
 
     pub fn linter(&self, name: &str) -> bool {
+        if name == "html-validate" {
+            return self.html_validate;
+        }
         self.linters.iter().any(|l| l == name)
     }
 }
@@ -380,6 +388,10 @@ pub struct State {
     pub project_icons: std::collections::BTreeMap<PathBuf, String>,
     /// Le formulaire à droite de settings.json est replié.
     pub settings_form_hidden: bool,
+    /// Dossiers favoris du dialogue « Ouvrir un projet » (colonne de gauche).
+    pub folder_bookmarks: Vec<PathBuf>,
+    /// Ce dialogue ne montre que les dossiers qui mènent à un dépôt git.
+    pub folder_git_only: bool,
 }
 
 /// Ce qu'on retrouve en rouvrant un projet : onglets (curseur, défilement, replis), onglet
@@ -545,5 +557,41 @@ impl State {
         let keep = self.recent_projects.clone();
         self.sessions.retain(|p, _| keep.contains(p));
         self.save();
+    }
+}
+
+/// Favoris et filtre git du dialogue « Ouvrir un projet ». Dans leur propre fichier, relu à
+/// chaque ouverture : chaque fenêtre de Tenet garde sa copie de state.json et l'écrit en
+/// partant, ce qui écrasait le choix fait dans une autre.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FolderPrefs {
+    pub bookmarks: Vec<PathBuf>,
+    pub git_only: bool,
+}
+
+impl FolderPrefs {
+    fn path() -> Option<PathBuf> {
+        Some(crate::platform::state_dir()?.join("tenet").join("folders.json"))
+    }
+
+    /// Le fichier, ou à défaut ce qu'en gardait state.json.
+    pub fn load(state: &State) -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| Self { bookmarks: state.folder_bookmarks.clone(), git_only: state.folder_git_only })
+    }
+
+    pub fn save(&self) {
+        let Some(p) = Self::path() else { return };
+        let Ok(text) = serde_json::to_vec_pretty(self) else { return };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = p.with_extension(format!("json.{}", std::process::id()));
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }

@@ -153,6 +153,9 @@ impl Linter {
                 }
             }
             Language::JavaScript | Language::TypeScript | Language::Tsx if trigger == Trigger::Save && settings.linter("oxlint") => jobs.push("oxlint"),
+            // Node démarre en ~0,3 s : à l'enregistrement seulement. Les blocs d'un gabarit
+            // sont vérifiés pendant la frappe par pagetpl.
+            Language::Html if trigger == Trigger::Save && settings.linter("html-validate") => jobs.push("html-validate"),
             _ => {}
         }
         for tool in jobs {
@@ -211,14 +214,14 @@ impl Linter {
 
 /// Outils qui analysent le texte en mémoire (entrée standard), même non enregistré.
 fn reads_text(tool: &str) -> bool {
-    matches!(tool, "ruff" | "mago")
+    matches!(tool, "ruff" | "mago" | "html-validate")
 }
 
 /// Codes de Mago écartés : les plus stricts (types `mixed`, types moins précis, redondances,
 /// annotations manquantes), à la manière d'un niveau moyen de PHPStan. Le reste — `null` ou
 /// `false` utilisés sans vérification, appels invalides, noms inconnus — est gardé.
 /// Les analyseurs externes, par leur nom dans le réglage `linters` (aussi la clé de leurs résultats).
-pub const TOOLS: &[&str] = &["mago", "phpstan", "ruff", "ty", "basedpyright", "oxlint"];
+pub const TOOLS: &[&str] = &["mago", "phpstan", "ruff", "ty", "basedpyright", "oxlint", "html-validate"];
 
 pub const MAGO_IGNORED: &[&str] = &[
     "mixed-argument", "mixed-array-access", "mixed-array-assignment", "mixed-array-index", "mixed-assignment", "mixed-clone", "mixed-destructuring-shape",
@@ -242,6 +245,43 @@ fn mago_config(root: &Path) -> PathBuf {
          [source]\npaths = [\".\"]\nincludes = [\"vendor\"]\nexcludes = [\"vendor\", \"node_modules\", \".git\", \".venv\", \".tenet\"]\n\n\
          [analyzer]\nfind-unused-definitions = false\nignore = [{ignore}]\n"
     );
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        let _ = std::fs::create_dir_all(root.join(".tenet"));
+        let _ = std::fs::write(&path, text);
+    }
+    path
+}
+
+/// Règles de html-validate écartées : style d'écriture (`<br/>`, espaces en fin de ligne,
+/// `style=`), accessibilité et attributs anciens des courriels HTML (des milliers de constats
+/// sur un projet réel, aucun bug). Restent la structure (balises mal fermées ou mal placées),
+/// les doublons (`id`, attributs), les attributs et entités invalides, les noms inconnus.
+pub const HTML_VALIDATE_OFF: &[&str] = &[
+    "no-inline-style", "no-trailing-whitespace", "void-style", "prefer-tbody", "no-self-closing", "no-implicit-input-type", "no-implicit-button-type",
+    "attribute-boolean-style", "attribute-empty-style", "attr-case", "attr-quotes", "element-case", "doctype-style", "no-style-tag", "long-title",
+    "no-deprecated-attr", "deprecated", "no-conditional-comment", "text-content", "element-required-content", "element-required-attributes",
+    "valid-autocomplete", "input-attributes", "presentation-role-style", "no-redundant-role", "no-redundant-for", "aria-allowed-attr",
+    "aria-label-misuse", "hidden-focusable", "input-missing-label", "no-autoplay", "prefer-native-element", "prefer-button", "unique-landmark",
+    "require-sri", "require-csp-nonce", "autocomplete-password", "no-unknown-elements", "missing-doctype", "tel-non-breaking", "no-utf8-bom", "form-dup-name", "no-implicit-close",
+    "wcag/h30", "wcag/h32", "wcag/h36", "wcag/h37", "wcag/h63", "wcag/h67", "wcag/h71",
+];
+
+/// .tenet/htmlvalidate.json, régénéré par tenet (un `.htmlvalidate.json` du projet prend le
+/// dessus) : la configuration recommandée, moins les règles de [`HTML_VALIDATE_OFF`].
+fn html_validate_config(root: &Path) -> PathBuf {
+    let path = root.join(".tenet/htmlvalidate.json");
+    let rules: serde_json::Map<String, Value> = HTML_VALIDATE_OFF.iter().map(|r| (r.to_string(), Value::from("off"))).collect();
+    // Les balises de mPDF (pages imprimées, factures en PDF) : connues, pas d'« élément inconnu ».
+    let flow = serde_json::json!({ "flow": true, "void": true });
+    let block = serde_json::json!({ "flow": true, "permittedContent": ["@flow"] });
+    let mut mpdf = serde_json::Map::new();
+    for e in ["pagebreak", "formfeed", "columns", "columnbreak", "column_break", "tocpagebreak", "tocentry", "indexentry", "indexinsert", "sethtmlpageheader", "sethtmlpagefooter", "setpageheader", "setpagefooter", "barcode", "watermarktext", "watermarkimage", "bookmark", "annotation", "dottab", "toc"] {
+        mpdf.insert(e.into(), flow.clone());
+    }
+    for e in ["htmlpageheader", "htmlpagefooter"] {
+        mpdf.insert(e.into(), block.clone());
+    }
+    let text = serde_json::to_string_pretty(&serde_json::json!({ "root": true, "extends": ["html-validate:recommended"], "elements": ["html5", mpdf], "rules": rules })).unwrap_or_default() + "\n";
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         let _ = std::fs::create_dir_all(root.join(".tenet"));
         let _ = std::fs::write(&path, text);
@@ -322,11 +362,24 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
             }
             cmd.args(["--format", "json"]).arg(path);
         }
+        "html-validate" => {
+            if !root.join(".htmlvalidate.json").exists() && !root.join(".htmlvalidate.mjs").exists() && !root.join(".htmlvalidate.cjs").exists() {
+                cmd.arg("--config").arg(html_validate_config(root));
+            }
+            cmd.args(["--formatter", "json", "--stdin", "--stdin-filename"]).arg(path);
+        }
         _ => return Err(tr!("outil inconnu : {}", tool)),
     }
+    // Un gabarit : le validateur lit ses marqueurs neutralisés (mêmes lignes et colonnes).
+    let masked = if tool == "html-validate" {
+        let disk = if text.is_none() { std::fs::read_to_string(path).ok() } else { None };
+        text.or(disk.as_deref()).and_then(|t| crate::pagetpl::masked(root, path, t)).or(disk)
+    } else {
+        None
+    };
     let mut child = cmd.spawn().map_err(|e| format!("{tool} : {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        if let Some(t) = text {
+        if let Some(t) = masked.as_deref().or(text) {
             let _ = stdin.write_all(t.as_bytes());
         }
     }
@@ -348,6 +401,17 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
             list
         }
         "mago" => parse_mago(&value, text.unwrap_or("")),
+        "html-validate" => {
+            let mut list = parse_html_validate(&value);
+            // `&nbsp` sans point-virgule : « entité inconnue » suffit, sans « & brut » au même endroit.
+            let refs: Vec<(usize, usize)> = list.iter().filter(|d| d.message.ends_with("[unrecognized-char-ref]")).map(|d| (d.line, d.col)).collect();
+            list.retain(|d| !(d.message.ends_with("[no-raw-characters]") && refs.contains(&(d.line, d.col))));
+            let disk = if text.is_none() { std::fs::read_to_string(path).ok() } else { None };
+            if let Some(t) = text.or(disk.as_deref()) {
+                crate::pagetpl::refine(root, path, t, &mut list);
+            }
+            list
+        }
         "oxlint" => {
             let mut list = parse_oxlint(&value);
             let text = text.map(str::to_string).or_else(|| std::fs::read_to_string(path).ok()).unwrap_or_default();
@@ -491,6 +555,29 @@ fn parse_ty(v: &Value) -> Vec<Diagnostic> {
                 None => format!("{text} [{code}]"),
             };
             Diagnostic { line, col, end_line, end_col, severity, message, source: "ty", related: Vec::new() }
+        })
+        .collect()
+}
+
+/// Les règles de html-validate qui signalent une page mal formée (balises mal fermées,
+/// attributs cassés) : des erreurs ; le reste, des avertissements.
+const HTML_VALIDATE_ERRORS: &[&str] = &["parser-error", "close-order", "close-attr", "no-dup-attr", "attr-delimiter", "no-raw-characters", "unrecognized-char-ref"];
+
+/// html-validate : une liste de fichiers et leurs messages ; ligne et colonne à partir de 1,
+/// `size` en caractères.
+fn parse_html_validate(v: &Value) -> Vec<Diagnostic> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f.get("messages").and_then(Value::as_array).into_iter().flatten())
+        .map(|m| {
+            let line = m.get("line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+            let col = m.get("column").and_then(Value::as_u64).unwrap_or(1).max(1) as usize - 1;
+            let len = m.get("size").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+            let code = m.get("ruleId").and_then(Value::as_str).unwrap_or("");
+            let severity = if HTML_VALIDATE_ERRORS.contains(&code) { Severity::Error } else { Severity::Warning };
+            let message = format!("{} [{code}]", m.get("message").and_then(Value::as_str).unwrap_or(""));
+            Diagnostic { line, col, end_line: line, end_col: col + len, severity, message, source: "html-validate", related: Vec::new() }
         })
         .collect()
 }

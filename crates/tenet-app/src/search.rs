@@ -220,10 +220,15 @@ pub fn code_files_without(root: &Path, settings: &Settings, extensions: &[&str],
 }
 
 /// Les dépôts git sous un dossier (projets proposés par « Ouvrir un projet »).
-pub fn find_repos(ctx: &egui::Context, base: &Path) -> Job<String> {
-    let base = base.to_path_buf();
+pub fn find_repos(ctx: &egui::Context, bases: &[PathBuf]) -> Job<String> {
+    let bases = bases.to_vec();
     job(ctx, 5000, move |out| {
-        let mut w = WalkBuilder::new(&base);
+        let Some(first) = bases.first() else { return };
+        let mut w = WalkBuilder::new(first);
+        for b in &bases[1..] {
+            w.add(b);
+        }
+        let mut seen = std::collections::HashSet::new();
         w.standard_filters(false)
             .max_depth(Some(4))
             .filter_entry(|e| e.file_type().is_some_and(|t| t.is_dir()) && !matches!(e.file_name().to_str(), Some(".git" | "node_modules" | "vendor" | "target" | ".venv" | "__pycache__")));
@@ -232,7 +237,7 @@ pub fn find_repos(ctx: &egui::Context, base: &Path) -> Job<String> {
             if out.stopped() {
                 break;
             }
-            if e.depth() > 0 && e.path().join(".git").exists() {
+            if e.depth() > 0 && e.path().join(".git").exists() && seen.insert(e.path().to_path_buf()) {
                 batch.push(e.path().to_string_lossy().into_owned());
                 out.flush(&mut batch);
             }

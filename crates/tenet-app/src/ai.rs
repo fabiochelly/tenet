@@ -33,7 +33,7 @@ pub fn trace_path() -> Option<PathBuf> {
 }
 
 /// L'heure locale, « 2026-12-10 01:12:45.123 ».
-fn now_text() -> String {
+pub(crate) fn now_text() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     #[cfg(unix)]
     {

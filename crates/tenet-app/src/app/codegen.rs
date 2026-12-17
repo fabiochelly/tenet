@@ -129,7 +129,7 @@ pub(super) fn show(ctx: &egui::Context, lang: Language, dialog: &mut Dialog) -> 
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     for (i, item) in entry.items.iter().enumerate() {
                         let row = ui.horizontal(|ui| {
-                            ui.checkbox(&mut checks[i], RichText::new(&item.label).monospace().size(13.0).color(theme::TEXT));
+                            crate::widgets::checkbox(ui, &mut checks[i], RichText::new(&item.label).monospace().size(13.0).color(theme::TEXT));
                             if !item.detail.is_empty() {
                                 ui.label(RichText::new(&item.detail).size(11.5).color(theme::FAINT));
                             }
@@ -142,7 +142,7 @@ pub(super) fn show(ctx: &egui::Context, lang: Language, dialog: &mut Dialog) -> 
                 if !entry.options.is_empty() {
                     ui.add_space(6.0);
                     for (k, (label, _)) in entry.options.iter().enumerate() {
-                        ui.checkbox(&mut options[k], RichText::new(t(label)).size(12.0).color(theme::MUTED));
+                        crate::widgets::checkbox(ui, &mut options[k], RichText::new(t(label)).size(12.0).color(theme::MUTED));
                     }
                 }
                 ui.add_space(6.0);

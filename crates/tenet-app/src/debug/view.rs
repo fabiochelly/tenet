@@ -450,7 +450,7 @@ impl Debugger {
             let mut changed = None;
             for (k, f) in s.exceptions.iter().enumerate() {
                 let mut on = f.on;
-                let r = ui.checkbox(&mut on, egui::RichText::new(&f.label).size(12.5));
+                let r = crate::widgets::checkbox(ui, &mut on, egui::RichText::new(&f.label).size(12.5));
                 let r = if f.description.is_empty() { r } else { r.on_hover_text(&f.description) };
                 if r.changed() {
                     changed = Some((k, on));
@@ -791,7 +791,7 @@ impl Debugger {
                 ui.label(egui::RichText::new(t("Message (point de trace : écrit sans s'arrêter, {expression} remplacée)")).size(12.0).color(theme::MUTED));
                 ui.add(egui::TextEdit::singleline(&mut log).hint_text("total = {total}").desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
                 ui.add_space(4.0);
-                ui.checkbox(&mut disabled, t("Désactivé"));
+                crate::widgets::checkbox(ui, &mut disabled, t("Désactivé"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if widgets::action_button(ui, t("Valider"), false).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {

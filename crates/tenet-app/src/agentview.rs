@@ -161,7 +161,7 @@ impl AgentPanel {
         if let Some(c) = &self.cursor {
             let name = c.rel.rsplit('/').next().unwrap_or(&c.rel);
             let label = if c.selection { tr!("Partir de la sélection : {} · lignes {}–{}", name, c.start, c.end) } else { tr!("Partir de la fonction du curseur : {} · lignes {}–{}", name, c.start, c.end) };
-            ui.checkbox(&mut self.use_cursor, RichText::new(label).size(12.5).color(theme::MUTED));
+            crate::widgets::checkbox(ui, &mut self.use_cursor, RichText::new(label).size(12.5).color(theme::MUTED));
         }
         ui.label(
             RichText::new(t("Il planifie, fait critiquer son plan, modifie une copie en mémoire, se fait contrôler et relire. Rien ne change dans vos fichiers sans votre accord."))

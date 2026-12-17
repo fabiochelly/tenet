@@ -482,13 +482,13 @@ impl FolderTab {
         {
             let ui = &mut child;
             let label = |s: &str| RichText::new(s).size(12.0).color(theme::MUTED);
-            if ui.checkbox(&mut self.differences_only, label(t("Seulement les différences"))).changed() {
+            if crate::widgets::checkbox(ui, &mut self.differences_only, label(t("Seulement les différences"))).changed() {
                 self.visible_changed = true;
             }
-            if ui.checkbox(&mut self.options.respect_gitignore, label(t("Respecter .gitignore"))).changed() {
+            if crate::widgets::checkbox(ui, &mut self.options.respect_gitignore, label(t("Respecter .gitignore"))).changed() {
                 self.rescan(&ctx);
             }
-            if ui.checkbox(&mut self.options.quick, label(t("Rapide (taille et date)"))).on_hover_text(t("Fichiers de même taille et de même date tenus pour identiques, sans les lire")).changed() {
+            if crate::widgets::checkbox(ui, &mut self.options.quick, label(t("Rapide (taille et date)"))).on_hover_text(t("Fichiers de même taille et de même date tenus pour identiques, sans les lire")).changed() {
                 self.rescan(&ctx);
             }
             ui.add_space(8.0);

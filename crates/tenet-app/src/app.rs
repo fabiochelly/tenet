@@ -822,6 +822,8 @@ enum DeployOp {
 
 enum Overlay {
     None,
+    /// « Parcourir… » : un dossier de projet à choisir dans un arbre (dossiers cachés compris).
+    Folders(Box<crate::folderpick::FolderPick>),
     /// Mettre à la corbeille ces fichiers et dossiers de l'explorateur ?
     DeleteFiles { paths: Vec<PathBuf> },
     /// Ctrl-D : que faire avec le serveur ? Puis U envoie, D compare, R récupère, A envoie les
@@ -1246,6 +1248,13 @@ pub struct App {
     state: State,
     base_code_size: f32,
     message: Option<(String, bool)>,
+    /// Le panneau des messages du pied de fenêtre, ouvert d'un clic.
+    message_open: bool,
+    /// Où le message est dessiné dans le pied de fenêtre (essais).
+    message_hit: Rect,
+    /// Les messages passés dans le pied de fenêtre (le plus récent à la fin) : un message est
+    /// vite remplacé par le suivant, le panneau les garde tous. (heure, texte, erreur)
+    message_log: std::collections::VecDeque<(String, String, bool)>,
     /// Le refus d'une refactorisation, en bulle près du curseur (voir `refactor::Refusal`).
     refusal: Option<refactor::Refusal>,
     tree: Tree,
@@ -1395,6 +1404,8 @@ pub struct App {
     db_mode: bool,
     /// Fichiers déjà vérifiés : (version du document, génération du catalogue).
     sql_checked: HashMap<PathBuf, (u64, u64)>,
+    /// Gabarits déjà vérifiés : version du document (pagetpl).
+    tpl_checked: HashMap<PathBuf, u64>,
     /// Vérification en attente : (fichier, version, depuis).
     sql_pending: Option<(PathBuf, u64, Instant)>,
     /// Vérification en cours sur un autre fil : (fichier, version, génération, résultat).
@@ -1517,6 +1528,8 @@ pub struct App {
     /// Le multibuffer dont les fichiers sont lus et analysés sur un autre fil (l'onglet s'ouvre
     /// à leur arrivée).
     multi_pending: Option<multi::PendingMulti>,
+    /// Le pavé tactile dans les listes (vitesse et élan, voir [`widgets::PadScroll`]).
+    pad_scroll: widgets::PadScroll,
     /// Les fichiers de la session encore analysés par le fil du lancement ; en attendant, leurs
     /// onglets montrent le texte sans couleurs.
     early_docs: Option<EarlyDocs>,
@@ -1545,6 +1558,9 @@ impl App {
             settings,
             state,
             message: message.map(|e| (e, true)),
+            message_open: false,
+            message_hit: Rect::NOTHING,
+            message_log: std::collections::VecDeque::new(),
             refusal: None,
             tree: Tree::default(),
             show_tree: true,
@@ -1597,6 +1613,7 @@ impl App {
             docker_back: None,
             db_mode: false,
             sql_checked: HashMap::new(),
+            tpl_checked: HashMap::new(),
             sql_pending: None,
             sql_job: None,
             indexer: early.indexer,
@@ -1706,6 +1723,7 @@ impl App {
             test_search_done: false,
             preloaded: HashMap::new(),
             multi_pending: None,
+            pad_scroll: widgets::PadScroll::default(),
             early_docs: None,
             awaiting: HashSet::new(),
             parsing: Vec::new(),
@@ -1990,6 +2008,8 @@ impl App {
                 }
                 if path == crate::diagfilter::project_file(&self.root) {
                     self.diag_rules = None;
+                    // Les gabarits déclarés ont pu changer : revérifiés.
+                    self.tpl_checked.clear();
                     self.refilter_all();
                 }
                 if crate::keymap::path().as_deref() == Some(path.as_path()) {
@@ -2318,7 +2338,7 @@ impl App {
             self.lsp.restart(&s.lsp);
         }
         let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level || s.diagnostics_level_by_source != self.settings.diagnostics_level_by_source;
-        let linters_changed = s.linters != self.settings.linters;
+        let linters_changed = s.linters != self.settings.linters || s.html_validate != self.settings.html_validate;
         let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
         self.settings = s;
         // keymap.json : libellés et raccourcis écrits dans la nouvelle langue.
@@ -2362,7 +2382,7 @@ impl App {
                     self.lsp.restart(&s.lsp);
                 }
                 let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level || s.diagnostics_level_by_source != self.settings.diagnostics_level_by_source;
-                let linters_changed = s.linters != self.settings.linters;
+                let linters_changed = s.linters != self.settings.linters || s.html_validate != self.settings.html_validate;
                 let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
                 self.settings = s;
                 if lang_changed {
@@ -2408,6 +2428,7 @@ impl App {
         self.excluded.clear();
         self.sql_db = None;
         self.sql_checked.clear();
+        self.tpl_checked.clear();
         self.sql_job = None;
         self.nav_back.clear();
         self.nav_fwd.clear();
@@ -3238,7 +3259,11 @@ impl App {
             // Onglet de données : il garde ses touches (Ctrl-S, Ctrl-Z, Ctrl-F, Ctrl-G, F2, F3,
             // Ctrl-D, Ctrl-E, Ctrl-B…) ; à tenet, celles de la fenêtre, des onglets et du projet.
             let debugging = self.debugger.active();
+            // Le sélecteur de projet garde Ctrl-O (parcourir les dossiers dans le sélecteur) :
+            // sinon « Ouvrir un fichier » lancerait le dialogue du système.
+            let projects_open = matches!(self.overlay, Overlay::Projects { .. });
             let allow = |cmd: Cmd| {
+                !(projects_open && cmd == Cmd::OpenFile) &&
                 // F7, F8, Maj-F8, Ctrl-F2, Ctrl-F5 : au débogueur seulement pendant une session
                 // (la comparaison garde F7 pour aller à la différence suivante).
                 !(!debugging && matches!(cmd, Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugStop | Cmd::DebugRestart | Cmd::DebugResume | Cmd::DebugRunToCursor | Cmd::DebugEvaluate))
@@ -3448,10 +3473,10 @@ impl App {
             }
             Cmd::OpenFile => self.start_dialog(ctx, DialogKind::OpenFile),
             Cmd::OpenProject => {
-                let base = crate::platform::home().map(|h| h.join("Work")).filter(|p| p.is_dir()).unwrap_or_else(|| self.root.parent().unwrap_or(&self.root).to_path_buf());
+                let bases = project_bases(&self.state.recent_projects, &self.root);
                 let anchor = self.projects_anchor.take();
                 self.projects_opened = ctx.cumulative_frame_nr();
-                self.overlay = Overlay::Projects { query: String::new(), job: search::find_repos(ctx, &base), selected: 0, anchor };
+                self.overlay = Overlay::Projects { query: String::new(), job: search::find_repos(ctx, &bases), selected: 0, anchor };
             }
             Cmd::Save => {
                 // Comme IntelliJ, Ctrl-S enregistre tout (le fichier actif d'abord, pour le message).
@@ -4245,6 +4270,7 @@ impl App {
             Overlay::Guide { .. } => "guide",
             Overlay::Palette { .. } => "palette",
             Overlay::Projects { .. } => "projets",
+            Overlay::Folders(_) => "dossiers",
             Overlay::SqlDb { .. } => "base SQL",
             Overlay::Refactor { .. } => "refactorisation",
             Overlay::RecentLocs { .. } => "emplacements récents",
@@ -6156,6 +6182,26 @@ impl App {
         self.sql_job = Some((path, version, generation, slot));
     }
 
+    /// Les blocs du gabarit actif (fichiers déclarés dans `.tenet/inspections.json`), vérifiés
+    /// à chaque version : un parcours linéaire du texte, sans arbre.
+    fn poll_templates(&mut self) {
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return };
+        let Some(path) = t.doc.path.clone() else { return };
+        let version = t.doc.version();
+        if self.tpl_checked.get(&path) == Some(&version) {
+            return;
+        }
+        self.tpl_checked.insert(path.clone(), version);
+        let Some(syntax) = crate::pagetpl::syntax_for(&self.root, &path) else {
+            // Plus déclaré comme gabarit : ses constats partent.
+            self.put_diags(path, crate::pagetpl::SOURCE, Vec::new());
+            return;
+        };
+        let text = t.doc.rope.to_string();
+        let diags = crate::pagetpl::diagnostics(&text, &syntax);
+        self.put_diags(path, crate::pagetpl::SOURCE, diags);
+    }
+
     /// Les entrées « serveur » du menu de l'explorateur, si un déploiement du projet couvre
     /// ce chemin.
     fn deploy_menu(&self, ui: &mut Ui, path: &Path, is_dir: bool) -> Option<DeployOp> {
@@ -7333,7 +7379,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let before = self.commit_amend;
-                    ui.checkbox(&mut self.commit_amend, RichText::new(t("Modifier le dernier commit")).size(12.0).color(theme::MUTED));
+                    crate::widgets::checkbox(ui, &mut self.commit_amend, RichText::new(t("Modifier le dernier commit")).size(12.0).color(theme::MUTED));
                     if self.commit_amend && !before && self.commit_msg.trim().is_empty() {
                         self.commit_msg = crate::git::last_message(&status.top);
                     }
@@ -8813,7 +8859,9 @@ impl App {
     }
 
     fn status_ui(&mut self, ui: &mut Ui) {
+        self.log_message();
         let mut undo_level = false;
+        let mut open_message = false;
         // Essais : TENET_TEST_IGNORE=chemin l'ajoute au .gitignore (une fois).
         if let Some(p) = std::env::var_os("TENET_TEST_IGNORE")
             && self.git_status.lock().unwrap().is_some()
@@ -8943,16 +8991,26 @@ impl App {
                     // Une erreur : pastille et texte clair sur un fond teinté, pas du texte rouge.
                     let g = ui.fonts_mut(|f| f.layout_no_wrap(first.to_string(), FontId::proportional(12.0), theme::TEXT));
                     let w = (g.size().x + 34.0).min(room);
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
                     let p = ui.painter_at(r);
-                    p.rect(r, 5.0, theme::mix(theme::SOLID, theme::DANGER, 0.14), Stroke::new(1.0, theme::DANGER.gamma_multiply(0.35)), egui::StrokeKind::Inside);
+                    self.message_hit = r;
+                    let fill = if resp.hovered() { 0.24 } else { 0.14 };
+                    p.rect(r, 5.0, theme::mix(theme::SOLID, theme::DANGER, fill), Stroke::new(1.0, theme::DANGER.gamma_multiply(0.35)), egui::StrokeKind::Inside);
                     crate::diagview::badge(&p, pos2(r.left() + 13.0, r.center().y), 11.0, Severity::Error);
                     p.galley(pos2(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, theme::TEXT);
-                    resp.on_hover_text(msg.as_str());
+                    // Le message entier d'un clic (git en donne plusieurs lignes, la première
+                    // est souvent coupée).
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Cliquer pour voir le message entier et les précédents")).clicked() {
+                        open_message = true;
+                    }
                 } else {
                     let undo = self.level_undo.as_ref().is_some_and(|u| u.message == *msg);
                     ui.allocate_ui(vec2(if undo { (room - 70.0).max(40.0) } else { room }, 20.0), |ui| {
-                        ui.add(egui::Label::new(RichText::new(first).size(12.0).color(theme::MUTED)).truncate()).on_hover_text(msg.as_str());
+                        let r = ui.add(egui::Label::new(RichText::new(first).size(12.0).color(theme::MUTED)).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(msg.as_str());
+                        self.message_hit = r.rect;
+                        if r.clicked() {
+                            open_message = true;
+                        }
                     });
                     // Gravité d'une inspection changée : « Annuler ».
                     if undo && ui.link(RichText::new(t("Annuler")).size(12.0)).clicked() {
@@ -8961,8 +9019,17 @@ impl App {
                 }
             } else if let Some((tool, e)) = self.tool_errors.iter().next() {
                 ui.allocate_ui(vec2(room, 20.0), |ui| {
-                    ui.add(egui::Label::new(RichText::new(e).size(12.0).color(theme::WARNING)).truncate()).on_hover_text(*tool);
+                    let r = ui.add(egui::Label::new(RichText::new(e).size(12.0).color(theme::WARNING)).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*tool);
+                    if r.clicked() {
+                        open_message = true;
+                    }
                 });
+            } else if !self.message_log.is_empty() {
+                // Plus de message : les précédents restent à un clic.
+                let r = ui.add(egui::Label::new(RichText::new("🕘").size(12.0).color(theme::FAINT)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Messages précédents"));
+                if r.clicked() {
+                    open_message = true;
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let frame = self.frame_us;
@@ -8998,6 +9065,115 @@ impl App {
         if undo_level {
             let ctx = ui.ctx().clone();
             self.undo_inspection_level(&ctx);
+        }
+        if open_message {
+            self.message_open = !self.message_open;
+        }
+        self.message_detail(ui.ctx(), ui.max_rect());
+    }
+
+    /// Note le message du pied de fenêtre s'il a changé : le panneau garde les 100 derniers.
+    fn log_message(&mut self) {
+        let Some((msg, error)) = &self.message else { return };
+        if self.message_log.back().is_some_and(|(_, m, _)| m == msg) {
+            return;
+        }
+        // « 2026-12-10 01:12:45.123 » → « 01:12:45 ».
+        let now = crate::ai::now_text().get(11..19).unwrap_or("").to_string();
+        self.message_log.push_back((now, msg.clone(), *error));
+        if self.message_log.len() > 100 {
+            self.message_log.pop_front();
+        }
+    }
+
+    /// Le panneau des messages, au-dessus du pied de fenêtre : le message en cours, les
+    /// erreurs des analyseurs, puis les messages précédents, en entier, sélectionnables et à
+    /// copier. Refermé par Échap, un clic ailleurs ou « Fermer ».
+    fn message_detail(&mut self, ctx: &egui::Context, bar: Rect) {
+        if !self.message_open {
+            return;
+        }
+        let width = (ctx.content_rect().width() - 40.0).clamp(240.0, 760.0);
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut clear = false;
+        let current = self.message.clone();
+        let tools: Vec<(String, String)> = self.tool_errors.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        // Le message en cours est le dernier de l'historique : pas deux fois.
+        let skip = usize::from(current.as_ref().is_some_and(|(m, _)| self.message_log.back().is_some_and(|(_, l, _)| l == m)));
+        let past: Vec<(String, String, bool)> = self.message_log.iter().rev().skip(skip).cloned().collect();
+        let now_time = self.message_log.back().filter(|_| skip == 1).map(|e| e.0.clone()).unwrap_or_default();
+        let text_of = |ui: &mut Ui, msg: &str, error: bool, time: &str| {
+            ui.horizontal_top(|ui| {
+                if error {
+                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    crate::diagview::badge(ui.painter(), r.center(), 11.0, Severity::Error);
+                }
+                if !time.is_empty() {
+                    ui.label(RichText::new(time).monospace().size(11.0).color(theme::FAINT));
+                }
+                ui.add(egui::Label::new(RichText::new(msg).monospace().size(12.0).color(theme::TEXT)).wrap().selectable(true));
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if ui.small_button("⎘").on_hover_text(t("Copier")).clicked() {
+                        ui.ctx().copy_text(msg.to_string());
+                    }
+                });
+            });
+        };
+        let resp = egui::Area::new(egui::Id::new("status-message-detail"))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(bar.left() + 8.0, bar.top() - 6.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                widgets::menu_frame().inner_margin(10).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("Messages")).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(t("Fermer")).clicked() {
+                                close = true;
+                            }
+                            if !past.is_empty() && ui.button(t("Effacer l'historique")).clicked() {
+                                clear = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.6).max(200.0)).auto_shrink([false, true]).show(ui, |ui| {
+                        if let Some((msg, error)) = &current {
+                            text_of(ui, msg, *error, &now_time);
+                        }
+                        for (tool, e) in &tools {
+                            text_of(ui, &format!("{tool} : {e}"), false, "");
+                        }
+                        if !past.is_empty() {
+                            if current.is_some() || !tools.is_empty() {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.label(RichText::new(t("Messages précédents")).size(11.0).color(theme::MUTED));
+                            }
+                            for (time, msg, error) in &past {
+                                text_of(ui, msg, *error, time);
+                            }
+                        }
+                        if current.is_none() && tools.is_empty() && past.is_empty() {
+                            ui.label(RichText::new(t("Aucun message")).color(theme::MUTED));
+                        }
+                    });
+                });
+            })
+            .response;
+        // Un clic dans le pied de fenêtre (celui qui vient d'ouvrir le panneau, ou qui le
+        // referme) n'est pas « ailleurs » : sinon le panneau se referme dans la même image.
+        if resp.clicked_elsewhere() && !ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()).is_some_and(|p| p.y >= bar.top() - 6.0)) {
+            close = true;
+        }
+        if clear {
+            let keep = self.message_log.pop_back().filter(|_| skip == 1);
+            self.message_log.clear();
+            self.message_log.extend(keep);
+        }
+        if close {
+            self.message_open = false;
         }
     }
 
@@ -10432,14 +10608,50 @@ impl App {
                     });
                 }
             }
+            Overlay::Folders(pick) => match {
+                let out = pick.show(ctx, overlay_frame());
+                // Favoris et filtre : gardés d'une ouverture à l'autre.
+                if std::mem::take(&mut pick.dirty) {
+                    let prefs = crate::settings::FolderPrefs { bookmarks: pick.bookmarks.clone(), git_only: pick.git_only };
+                    prefs.save();
+                    self.state.folder_bookmarks = prefs.bookmarks;
+                    self.state.folder_git_only = prefs.git_only;
+                    self.state.save();
+                }
+                out
+            } {
+                Some(crate::folderpick::Outcome::Open(path, new_window)) => action = Some(Action::Project(path, new_window)),
+                Some(crate::folderpick::Outcome::Cancel) => {
+                    self.overlay = Overlay::None;
+                    return;
+                }
+                None => {}
+            },
             Overlay::Projects { query, job, selected, anchor } => {
                 let browse = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
+                let mut browse_now = false;
                 let tab = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
                 let q = query.trim().to_string();
                 // Un chemin tapé (/…, ~/…) : ses sous-dossiers, complétés par Tab.
                 let typed_path = q.starts_with('/') || q.starts_with('~');
+                // Retour arrière sur « …/dossier/ » : le dossier parent.
+                if typed_path && q.ends_with('/') && q.len() > 1 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
+                    let up = PathBuf::from(expand_tilde(q.trim_end_matches('/')));
+                    if let Some(parent) = up.parent() {
+                        *query = if parent == Path::new("/") { "/".into() } else { format!("{}/", parent.display()) };
+                        *selected = 0;
+                    }
+                }
+                let q = query.trim().to_string();
                 let (paths, recent): (Vec<PathBuf>, usize) = if typed_path {
-                    (path_candidates(&q), 0)
+                    let mut paths = path_candidates(&q);
+                    // En parcourant : « .. » juste après « Ouvrir ce dossier ».
+                    if q.ends_with('/')
+                        && let Some(parent) = paths.first().filter(|p| p.is_dir()).and_then(|p| p.parent()).map(Path::to_path_buf)
+                    {
+                        paths.insert(1, parent);
+                    }
+                    (paths, 0)
                 } else {
                     let mut paths: Vec<PathBuf> = self.state.recent_projects.clone();
                     let s = job.shared.lock().unwrap();
@@ -10477,15 +10689,25 @@ impl App {
                         }
                     }
                 }
+                // En parcourant (chemin tapé finissant par /), la première ligne est le dossier
+                // lui-même : l'ouvrir ; les autres sont ses sous-dossiers : y entrer.
+                let here = typed_path && q.ends_with('/') && paths.first().is_some_and(|p| p.is_dir());
                 let rows: Vec<PickRow> = filtered
                     .iter()
                     .map(|&i| {
                         let p = &paths[i];
+                        if here && i == 0 {
+                            return PickRow { main: t("Ouvrir ce dossier").to_string(), detail: p.display().to_string(), badge: Some(("↵", theme::ACCENT_TEXT)), ..Default::default() };
+                        }
+                        if here && i == 1 {
+                            return PickRow { main: "..".into(), detail: tr!("dossier parent : {}", p.display()), badge: Some(("‹", theme::MUTED)), ..Default::default() };
+                        }
+                        let hidden = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
                         PickRow {
                             main: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
                             detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
-                            badge: Some(if i < recent { ("●", theme::ACCENT_TEXT) } else { ("○", theme::FAINT) }),
-                            right: if *p == root { "ouvert".into() } else { String::new() },
+                            badge: Some(if typed_path { ("›", if hidden { theme::FAINT } else { theme::MUTED }) } else if i < recent { ("●", theme::ACCENT_TEXT) } else { ("○", theme::FAINT) }),
+                            right: if *p == root { "ouvert".into() } else if typed_path && p.join(".git").exists() { "git".into() } else { String::new() },
                             // Les projets récents seulement (leurs icônes cherchées plus haut, sur un
                             // autre fil : une vingtaine d'accès au disque par dossier).
                             image: (i < recent).then(|| self.project_icons.get(p).cloned().flatten()).flatten(),
@@ -10497,16 +10719,29 @@ impl App {
                     *query = format!("{}/", paths[i].display());
                     *selected = 0;
                 }
-                let footer = t("Entrée : dans cette fenêtre  ·  Maj-Entrée : nouvelle fenêtre  ·  / ou ~ : chemin (Tab complète)  ·  Ctrl-O : parcourir…");
+                let footer = if typed_path {
+                    t("Entrée : entrer dans le dossier  ·  première ligne : ouvrir ce dossier (Maj : nouvelle fenêtre)  ·  Ctrl-Entrée : ouvrir le dossier choisi  ·  Tab complète")
+                } else {
+                    t("Entrée : dans cette fenêtre  ·  Maj-Entrée : nouvelle fenêtre  ·  / ou ~ : chemin (Tab complète)  ·  Ctrl-O : parcourir…")
+                };
+                let open_chosen = typed_path && ctx.input(|i| i.modifiers.command && i.key_down(Key::Enter));
                 let anchor = *anchor;
                 if let Some((i, shift)) = Self::picker_at(ctx, t("Ouvrir un projet"), t("Projet ou chemin…"), query, &rows, selected, footer, if anchor.is_some() { 620.0 } else { 760.0 }, anchor, Some(t("Parcourir…"))) {
-                    action = Some(match filtered.get(i) {
-                        Some(&k) => Action::Project(paths[k].clone(), shift),
-                        None => Action::Browse,
-                    });
+                    match filtered.get(i) {
+                        // Un sous-dossier, en parcourant : on y entre (Ctrl-Entrée : l'ouvrir).
+                        Some(&k) if typed_path && !(here && k == 0) && !open_chosen => {
+                            *query = format!("{}/", paths[k].display());
+                            *selected = 0;
+                        }
+                        Some(&k) => action = Some(Action::Project(paths[k].clone(), shift)),
+                        // « Parcourir… » : l'arbre des dossiers de Tenet (pas le dialogue du
+                        // système, qui ne montre pas les dossiers cachés).
+                        None => browse_now = true,
+                    }
                 }
-                if browse {
-                    action = Some(Action::Browse);
+                if browse || browse_now {
+                    self.overlay = Overlay::Folders(Box::new({ let prefs = crate::settings::FolderPrefs::load(&self.state); crate::folderpick::FolderPick::new(&root, &self.state.recent_projects, prefs.bookmarks, prefs.git_only) }));
+                    return;
                 }
                 // Déroulée comme un menu : elle se referme comme un menu, quand un autre menu
                 // s'ouvre ou qu'on clique ailleurs (l'éditeur, un panneau…).
@@ -10794,7 +11029,6 @@ impl App {
                     self.switch_project(ctx, path);
                 }
             }
-            Action::Browse => self.start_dialog(ctx, DialogKind::OpenProject),
         }
     }
 }
@@ -10833,7 +11067,6 @@ enum Action {
     Tab(usize),
     RunScript(crate::scripts::Script),
     Project(PathBuf, bool),
-    Browse,
 }
 
 /// Un fichier extrait d'une archive, à y remettre quand il est enregistré.
@@ -11114,6 +11347,7 @@ impl eframe::App for App {
                     }
                 }
                 "deploy" => self.run(&ctx, Cmd::Deployments),
+                "folders" => self.overlay = Overlay::Folders(Box::new({ let prefs = crate::settings::FolderPrefs::load(&self.state); crate::folderpick::FolderPick::new(&self.root, &self.state.recent_projects, prefs.bookmarks, prefs.git_only) })),
                 "databases" => self.run(&ctx, Cmd::Databases),
                 "docker" => self.run(&ctx, Cmd::Docker),
                 "about" => self.run(&ctx, Cmd::About),
@@ -11224,6 +11458,8 @@ impl eframe::App for App {
             if ctx.options(|o| o.input_options.line_scroll_speed) != want {
                 ctx.options_mut(|o| o.input_options.line_scroll_speed = want);
             }
+            // Pavé tactile : la vitesse et l'élan de l'éditeur.
+            self.pad_scroll.apply(ctx, self.settings.trackpad_speed.clamp(0.2, 10.0), self.settings.trackpad_inertia);
         }
         self.background(&ctx);
         crate::prof::mark(&mut prof, "fond");
@@ -11434,6 +11670,7 @@ impl eframe::App for App {
         self.poll_lsp(&ctx);
         crate::prof::mark(&mut prof, "lsp");
         self.poll_sql(&ctx);
+        self.poll_templates();
         crate::prof::mark(&mut prof, "sql");
         self.poll_inspect(&ctx);
         crate::prof::mark(&mut prof, "inspections");
@@ -11983,11 +12220,44 @@ mod ai_tests {
 /// Une expression qui trouve `word` en mot entier (« $x » compris).
 /// Les dossiers qui complètent un chemin tapé : le dossier lui-même s'il existe et finit
 /// par « / », puis ses sous-dossiers dont le nom commence par (ou contient) la fin tapée.
-fn path_candidates(q: &str) -> Vec<PathBuf> {
-    let expanded = match q.strip_prefix('~') {
+/// Où chercher des projets (dépôts git) : ~/Work, et les dossiers des projets récents et du
+/// projet ouvert (`~/biodrive/devs/.secondary/cream` : `.secondary`, et `devs` qui le
+/// contient, un dossier caché ne venant pas seul). Ni le dossier personnel entier, ni / , ni
+/// les dossiers temporaires.
+fn project_bases(recent: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    let home = crate::platform::home();
+    let tmp = std::env::temp_dir();
+    let mut out: Vec<PathBuf> = home.iter().map(|h| h.join("Work")).filter(|p| p.is_dir()).collect();
+    for p in std::iter::once(root).chain(recent.iter().map(PathBuf::as_path)) {
+        let Some(parent) = p.parent() else { continue };
+        let mut cands = vec![parent];
+        if parent.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            && let Some(gp) = parent.parent()
+        {
+            cands.push(gp);
+        }
+        for c in cands {
+            let banned = c.parent().is_none() || home.as_deref().is_some_and(|h| h.starts_with(c)) || c.starts_with(&tmp) || c.starts_with("/tmp");
+            // Déjà couvert par une base qui le contient (la recherche descend de 4 niveaux).
+            if banned || out.iter().any(|b| c.starts_with(b) && c.components().count() - b.components().count() <= 2) || !c.is_dir() {
+                continue;
+            }
+            out.retain(|b| !(b.starts_with(c) && b.components().count() - c.components().count() <= 2));
+            out.push(c.to_path_buf());
+        }
+    }
+    out
+}
+
+fn expand_tilde(q: &str) -> String {
+    match q.strip_prefix('~') {
         Some(rest) => format!("{}{rest}", crate::platform::home().unwrap_or_default().display()),
         None => q.to_string(),
-    };
+    }
+}
+
+fn path_candidates(q: &str) -> Vec<PathBuf> {
+    let expanded = expand_tilde(q);
     let (dir, prefix) = match expanded.rfind('/') {
         Some(i) => (&expanded[..=i], &expanded[i + 1..]),
         None => ("/", expanded.as_str()),
@@ -12005,9 +12275,8 @@ fn path_candidates(q: &str) -> Vec<PathBuf> {
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir())))
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') && !prefix.starts_with('.') {
-                return None;
-            }
+            // Les dossiers cachés (`.secondary`) aussi, triés avec les autres comme `ls` (en
+            // tête) : le dialogue du système ne les montre pas.
             let n = name.to_lowercase();
             let rank = if n.starts_with(&lower) { 0 } else if n.contains(&lower) { 1 } else { return None };
             Some((rank, n, e.path()))
@@ -12052,7 +12321,8 @@ mod path_tests {
         assert_eq!(names(&format!("{base}/al")), ["Alpha", "zalpha"]);
         let all = names(&format!("{base}/"));
         assert_eq!(all[0], dir.file_name().unwrap().to_string_lossy());
-        assert_eq!(&all[1..], ["Alpha", "beta", "zalpha"]);
+        // Les dossiers cachés aussi, après les autres.
+        assert_eq!(&all[1..], [".cache", "Alpha", "beta", "zalpha"]);
         assert_eq!(names(&format!("{base}/.c")), [".cache"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }

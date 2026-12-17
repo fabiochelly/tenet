@@ -462,3 +462,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod message_tests {
+    use super::super::bench::Harness;
+
+    /// Un clic sur le message du pied de fenêtre ouvre le panneau des messages, qui reste
+    /// ouvert (le clic qui l'ouvre n'est pas un « clic ailleurs ») ; un second le referme. Les
+    /// messages remplacés restent dans l'historique.
+    #[test]
+    fn a_click_on_the_footer_message_opens_the_panel() {
+        let dir = std::env::temp_dir().join(format!("tenet-msg-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = Harness::new(&dir, None);
+        h.app.message = Some(("premier".into(), false));
+        h.frame(Vec::new());
+        h.app.message = Some(("The following paths are ignored:\nbatches".into(), true));
+        h.frame(Vec::new());
+        let screen = h.ctx.content_rect();
+        let at = h.app.message_hit.center();
+        h.click(at);
+        for _ in 0..5 {
+            h.frame(Vec::new());
+        }
+        assert!(h.app.message_open, "panneau refermé aussitôt");
+        assert_eq!(h.app.message_log.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), vec!["premier", "The following paths are ignored:\nbatches"]);
+        h.click(at);
+        h.frame(Vec::new());
+        assert!(!h.app.message_open);
+        // Ouvert, puis un clic dans l'éditeur le referme.
+        h.click(at);
+        h.click(egui::pos2(screen.center().x, screen.center().y));
+        h.frame(Vec::new());
+        assert!(!h.app.message_open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod project_picker_tests {
+    use std::path::PathBuf;
+
+    /// Le sélecteur de projets cherche aussi là où sont les projets récents, dossiers cachés
+    /// compris (`devs/.secondary/cream` : `.secondary` et `devs`), jamais tout le dossier
+    /// personnel ni les dossiers temporaires ; le chemin tapé montre les dossiers cachés après
+    /// les autres.
+    #[test]
+    fn hidden_project_folders_are_found() {
+        let home = crate::platform::home().unwrap();
+        let dir = home.join(format!(".cache/tenet-bases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["devs/.secondary/cream/.git", "devs/.secondary/other/.git", "devs/visible"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let recent = vec![dir.join("devs/.secondary/cream"), home.clone(), std::env::temp_dir().join("x/y")];
+        let bases = super::super::project_bases(&recent, &recent[0]);
+        assert!(bases.contains(&dir.join("devs")), "{bases:?}");
+        assert!(!bases.contains(&dir.join("devs/.secondary")), "{bases:?}");
+        assert!(bases.iter().all(|b| !home.starts_with(b) && !b.starts_with(std::env::temp_dir())), "{bases:?}");
+        let listed: Vec<PathBuf> = super::super::path_candidates(&format!("{}/", dir.join("devs").display()));
+        let names: Vec<String> = listed.iter().skip(1).map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec![".secondary", "visible"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod project_browse_tests {
+    use super::super::bench::Harness;
+    use super::super::Overlay;
+    use crate::commands::Cmd;
+    use egui::{Key, Modifiers};
+
+    /// Ctrl-O dans le sélecteur de projet : l'arbre des dossiers de Tenet, pas le dialogue du
+    /// système. Le champ a le focus : on efface, on tape « .se », Tab complète le dossier
+    /// caché, « cr » + Tab, Entrée ouvre le projet.
+    #[test]
+    fn browse_into_a_hidden_folder_and_open_it() {
+        let dir = std::env::temp_dir().join(format!("tenet-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["devs/current", "devs/.secondary/cream", "devs/visible"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        let mut h = Harness::new(&dir.join("devs/current"), None);
+        h.cmd(Cmd::OpenProject);
+        h.key(Key::O, Modifiers::COMMAND);
+        assert!(matches!(h.app.overlay, Overlay::Folders(_)), "pas l'arbre des dossiers");
+        h.frame(Vec::new());
+        h.keys(Key::Backspace, Modifiers::NONE, "current/".len());
+        h.text(".se");
+        h.key(Key::Tab, Modifiers::NONE);
+        h.text("cr");
+        h.key(Key::Tab, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        for _ in 0..20 {
+            h.frame(Vec::new());
+        }
+        assert_eq!(h.app.root, dir.join("devs/.secondary/cream"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

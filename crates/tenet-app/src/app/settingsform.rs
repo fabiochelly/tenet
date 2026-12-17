@@ -775,7 +775,7 @@ fn control(
         Value::Null if k.numeric => {
             let mut auto = value.is_null();
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut auto, t("automatique")).changed() {
+                if crate::widgets::checkbox(ui, &mut auto, t("automatique")).changed() {
                     changes.push(if auto { set(None) } else { set(Some("14".into())) });
                 }
                 if let Some(mut v) = value.as_f64() {
@@ -963,7 +963,7 @@ fn inspections(ui: &mut Ui, form: &mut Form, obj: &serde_json::Map<String, Value
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         search_field(ui, &mut form.inspect_filter, (ui.available_width() - 200.0).max(80.0));
-        ui.checkbox(&mut form.only_changed, t("seulement les modifiées"));
+        crate::widgets::checkbox(ui, &mut form.only_changed, t("seulement les modifiées"));
     });
     ui.add_space(4.0);
     let rows = inspectlist::rows(&levels, &disabled, seen, &form.inspect_filter, form.only_changed);

@@ -199,6 +199,16 @@ pub static TOOLS: &[Tool] = &[
         homepage: "https://www.npmjs.com/",
     },
     Tool {
+        id: "html-validate",
+        name: "html-validate",
+        purpose: "Validation du HTML (et des pages modèles déclarées dans .tenet/inspections.json)",
+        group: "Analyse du HTML",
+        version: "npm",
+        kind: Kind::Npm { packages: &["html-validate@11"], bins: &["html-validate"] },
+        assets: &[],
+        homepage: "https://html-validate.org/",
+    },
+    Tool {
         id: "font-jetbrains-mono",
         name: "JetBrains Mono",
         purpose: "Police à chasse fixe du code",
@@ -481,7 +491,7 @@ pub fn status(t: &Tool) -> Status {
             }
             if crate::fonts::has_family(family) { Status::System(PathBuf::new()) } else { Status::Missing }
         }
-        Kind::Npm { bins, .. } => {
+        Kind::Npm { packages, bins } => {
             // Tous les programmes : une installation d'avant l'ajout d'un serveur (pyright
             // avant basedpyright) est à compléter.
             let dir = servers_dir().join("node_modules/.bin");
@@ -489,7 +499,7 @@ pub fn status(t: &Tool) -> Status {
                 && bins.iter().all(|b| platform::find_in([dir.clone()], b).is_some())
                 // TypeScript 7 (le portage en Go) n'a plus de tsserver : le serveur de
                 // langage n'y démarre pas.
-                && servers_dir().join("node_modules/typescript/lib/tsserver.js").is_file()
+                && (!packages.iter().any(|p| p.starts_with("typescript@") || *p == "typescript") || servers_dir().join("node_modules/typescript/lib/tsserver.js").is_file())
             {
                 return Status::Tenet(p);
             }

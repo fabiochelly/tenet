@@ -17,6 +17,7 @@ pub mod fold;
 pub mod hierarchy;
 pub mod generate;
 pub mod history;
+pub mod htmltpl;
 pub mod http;
 pub mod ignore_rules;
 pub mod imports;

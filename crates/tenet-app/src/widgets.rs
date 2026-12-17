@@ -46,6 +46,41 @@ pub fn tip(resp: Response, text: impl FnOnce() -> String) -> Response {
     })
 }
 
+/// Case à cocher à la Bootstrap : carré arrondi, rempli de la couleur d'accent avec une coche
+/// blanche quand elle est cochée, bord discret sinon (celle d'egui n'a qu'une coche sans
+/// cadre). Même usage que `ui.checkbox` : la réponse est « changée » au clic.
+pub fn checkbox(ui: &mut Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> Response {
+    let text: egui::WidgetText = text.into();
+    let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    let box_size = 16.0;
+    let gap = 8.0;
+    let size = egui::vec2(box_size + if galley.size().x > 0.0 { gap + galley.size().x } else { 0.0 }, galley.size().y.max(box_size + 2.0));
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let hot = ease(ui.ctx(), resp.id, resp.hovered());
+        let b = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - box_size / 2.0), egui::vec2(box_size, box_size));
+        let p = ui.painter();
+        if *on {
+            p.rect(b, 4.0, theme::mix(theme::ACCENT, Color32::WHITE, 0.08 * hot), Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+            let c = b.center();
+            p.add(egui::Shape::line(vec![c + egui::vec2(-4.0, 0.2), c + egui::vec2(-1.2, 3.0), c + egui::vec2(4.2, -2.8)], Stroke::new(1.8, Color32::WHITE)));
+        } else {
+            p.rect(b, 4.0, theme::FIELD, Stroke::new(1.0, theme::mix(theme::BORDER_STRONG, theme::ACCENT, 0.6 * hot)), egui::StrokeKind::Inside);
+        }
+        if resp.has_focus() {
+            p.rect_stroke(b.expand(2.5), 5.5, Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.45)), egui::StrokeKind::Outside);
+        }
+        let color = ui.style().visuals.text_color();
+        p.galley(egui::pos2(b.right() + gap, rect.center().y - galley.size().y / 2.0), galley, color);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CheckBox, ui.is_enabled(), *on, ""));
+    resp
+}
+
 pub fn menu_frame() -> egui::Frame {
     egui::Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(8).inner_margin(6).shadow(egui::Shadow {
         offset: [0, 10],
@@ -432,4 +467,122 @@ pub fn glow_ellipse(painter: &egui::Painter, base: egui::Pos2, half: f32, height
         }
     }
     painter.add(mesh);
+}
+
+/// Le pavé tactile dans les listes (explorateur, panneaux, résultats) : la vitesse et l'élan de
+/// l'éditeur. egui y fait défiler du mouvement brut des doigts, qui s'arrête net au lâcher :
+/// l'explorateur avançait 2,5 fois moins vite que le texte. L'éditeur lit lui-même les
+/// événements et ignore `smooth_scroll_delta`, que seules les listes consomment.
+#[derive(Default)]
+pub struct PadScroll {
+    velocity: egui::Vec2,
+    coast: egui::Vec2,
+    last: Option<std::time::Instant>,
+}
+
+impl PadScroll {
+    /// À appeler au début de l'image, avant les listes.
+    pub fn apply(&mut self, ctx: &egui::Context, speed: f32, inertia: bool) {
+        let now = std::time::Instant::now();
+        let mut extra = egui::Vec2::ZERO;
+        let mut moved = false;
+        let events: Vec<(egui::MouseWheelUnit, egui::Vec2, egui::TouchPhase, egui::Modifiers)> =
+            ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseWheel { unit, delta, phase, modifiers, .. } = e { Some((*unit, *delta, *phase, *modifiers)) } else { None }).collect());
+        for (unit, delta, phase, modifiers) in events {
+            if modifiers.command {
+                continue;
+            }
+            if unit != egui::MouseWheelUnit::Point {
+                // Une molette reprend la main : plus d'élan.
+                self.coast = egui::Vec2::ZERO;
+                continue;
+            }
+            moved = true;
+            let delta = if modifiers.shift { egui::vec2(delta.y, delta.x) } else { delta };
+            let d = delta * speed;
+            extra += d - delta;
+            match phase {
+                egui::TouchPhase::Start => {
+                    self.velocity = egui::Vec2::ZERO;
+                    self.coast = egui::Vec2::ZERO;
+                }
+                egui::TouchPhase::Move => {
+                    self.coast = egui::Vec2::ZERO;
+                    if let Some(last) = self.last {
+                        let dt = now.duration_since(last).as_secs_f32().clamp(0.004, 0.1);
+                        self.velocity = self.velocity * 0.6 + (d / dt) * 0.4;
+                    }
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    let fresh = self.last.is_some_and(|l| now.duration_since(l).as_secs_f32() < 0.06);
+                    if inertia && fresh && self.velocity.length() > 120.0 {
+                        self.coast = self.velocity;
+                    }
+                    self.velocity = egui::Vec2::ZERO;
+                }
+            }
+            self.last = Some(now);
+        }
+        // Élan : décroît en ~0,3 s, comme dans l'éditeur.
+        if !moved && self.coast != egui::Vec2::ZERO {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+            extra += self.coast * dt;
+            self.coast *= (-dt / 0.32).exp();
+            if self.coast.length() < 40.0 {
+                self.coast = egui::Vec2::ZERO;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        if extra != egui::Vec2::ZERO {
+            ctx.input_mut(|i| i.smooth_scroll_delta += extra);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pad_tests {
+    use super::PadScroll;
+
+    fn wheel(dy: f32, phase: egui::TouchPhase) -> egui::Event {
+        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), phase, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel }
+    }
+
+    /// Une image : les événements donnés, ce que les listes reçoivent à faire défiler.
+    fn frame(ctx: &egui::Context, pad: &mut PadScroll, t: f64, events: Vec<egui::Event>) -> f32 {
+        let mut got = 0.0;
+        let raw = egui::RawInput { time: Some(t), events, ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| {
+            pad.apply(ui.ctx(), 2.5, true);
+            got = ui.input(|i| i.smooth_scroll_delta.y);
+        });
+        got
+    }
+
+    #[test]
+    fn trackpad_lists_get_editor_speed_and_coast() {
+        let ctx = egui::Context::default();
+        let mut pad = PadScroll::default();
+        let mut moved = 0.0;
+        let mut t = 0.0;
+        moved += frame(&ctx, &mut pad, t, vec![wheel(0.0, egui::TouchPhase::Start)]);
+        for _ in 0..10 {
+            t += 0.016;
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            moved += frame(&ctx, &mut pad, t, vec![wheel(-10.0, egui::TouchPhase::Move)]);
+        }
+        // Dix pas de 10 points : 250 points, comme dans l'éditeur (vitesse 2,5).
+        assert!((moved + 250.0).abs() < 30.0, "{moved}");
+        t += 0.016;
+        frame(&ctx, &mut pad, t, vec![wheel(0.0, egui::TouchPhase::End)]);
+        // Après le lâcher, l'élan continue dans le même sens, puis s'arrête.
+        let mut coast = 0.0;
+        for _ in 0..120 {
+            t += 0.016;
+            coast += frame(&ctx, &mut pad, t, Vec::new());
+        }
+        assert!(coast < -50.0, "élan {coast}");
+        t += 0.016;
+        assert_eq!(frame(&ctx, &mut pad, t, Vec::new()), 0.0);
+    }
 }

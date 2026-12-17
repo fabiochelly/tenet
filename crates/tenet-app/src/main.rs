@@ -81,6 +81,8 @@ mod settings;
 mod settings_help;
 mod smart;
 mod snippets;
+mod folderpick;
+mod pagetpl;
 mod sqlcheck;
 mod sheet;
 mod phpmsg;

@@ -661,7 +661,7 @@ pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog, at: Op
                 name_field(ui, "refactor-name-field", name, fresh, t("Nom"));
                 if *count > 1 {
                     ui.add_space(4.0);
-                    ui.checkbox(all, tr!("Remplacer les {} occurrences (Alt-A)", count));
+                    crate::widgets::checkbox(ui, all, tr!("Remplacer les {} occurrences (Alt-A)", count));
                 }
                 ui.label(RichText::new(t("Entrée : extraire — Échap : annuler")).size(11.5).color(theme::FAINT));
             });

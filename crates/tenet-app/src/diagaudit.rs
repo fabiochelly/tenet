@@ -226,6 +226,31 @@ fn collect(root: &Path, php: &[PathBuf], js: &[PathBuf], py: &[PathBuf], setting
         }
     }
 
+    // HTML (TENET_AUDIT_HTML : dossiers, séparés par des virgules) : les blocs des gabarits
+    // déclarés et html-validate, comme à l'enregistrement.
+    if let Ok(dirs) = std::env::var("TENET_AUDIT_HTML") {
+        let mut html = Vec::new();
+        for d in dirs.split(',') {
+            files_in(&root.join(d.trim()), ".htm", &mut html);
+        }
+        let exe = crate::lint::find_tool("html-validate", root, settings);
+        println!("HTML : {} fichiers, html-validate {}", html.len(), if exe.is_some() { "présent" } else { "absent" });
+        for p in &html {
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            if let Some(syntax) = crate::pagetpl::syntax_for(root, p) {
+                per.entry(p.clone()).or_default().insert(crate::pagetpl::SOURCE, crate::pagetpl::diagnostics(&text, &syntax));
+            }
+            if let Some(exe) = &exe {
+                match crate::lint::run_tool("html-validate", exe, root, p, Some(&text), "1G") {
+                    Ok(d) => {
+                        per.entry(p.clone()).or_default().insert("html-validate", d);
+                    }
+                    Err(e) => println!("html-validate {} : {e}", p.display()),
+                }
+            }
+        }
+    }
+
     if std::env::var_os("TENET_AUDIT_LSP").is_some() {
         // Les plus gros fichiers PHP et tout le JS de l'échantillon.
         let mut big = php.to_vec();

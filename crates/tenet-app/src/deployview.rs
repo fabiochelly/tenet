@@ -591,7 +591,7 @@ impl DeployWindow {
             ui.add_space(10.0);
             section(ui, &t("Projet"));
             let pname = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ui.checkbox(&mut used, tr!("Utilisé par le projet {}", pname));
+            crate::widgets::checkbox(ui, &mut used, tr!("Utilisé par le projet {}", pname));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(egui::RichText::new(t("Tester la connexion")).color(theme::TEXT)).min_size(vec2(150.0, 28.0)).corner_radius(6.0)).clicked() {

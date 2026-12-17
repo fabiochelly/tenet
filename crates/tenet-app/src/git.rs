@@ -64,7 +64,12 @@ pub(crate) fn run_cmd(cmd: &mut Command) -> Result<String, String> {
         .find(|l| l.starts_with("error:") || l.starts_with("fatal:") || l.starts_with("CONFLICT") || l.starts_with("hint: Updates were rejected"))
         .or_else(|| all.lines().map(str::trim).find(|l| !l.is_empty()))
         .unwrap_or("git a échoué");
-    Err(line.trim_start_matches("error: ").trim_start_matches("fatal: ").to_string())
+    // La ligne principale d'abord (le pied de fenêtre la montre), puis le reste du message de
+    // git sans ses conseils (« hint: ») : la liste des chemins en cause, par exemple, visible
+    // d'un clic sur le message.
+    let rest: Vec<&str> = all.lines().map(str::trim_end).filter(|l| !l.trim().is_empty() && l.trim() != line && !l.trim_start().starts_with("hint:")).take(40).collect();
+    let head = line.trim_start_matches("error: ").trim_start_matches("fatal: ");
+    Err(if rest.is_empty() { head.to_string() } else { format!("{head}\n{}", rest.join("\n")) })
 }
 
 pub fn spawn(ctx: &egui::Context, kind: JobKind, label: String, f: impl FnOnce() -> Result<String, String> + Send + 'static) -> Job {
@@ -114,17 +119,44 @@ fn push_error(stderr: &str) -> String {
         .to_string()
 }
 
+/// Met des fichiers ou dossiers dans l'index. Ceux que git suit déjà passent par `add -u`
+/// (modifiés, supprimés) : un fichier suivi dans un dossier ignoré (`/batches/` dans le
+/// .gitignore) y entre, alors que `add -A` l'indexe puis échoue sur le dossier ignoré. Les
+/// autres (nouveaux) par `add` : un fichier ignoré n'y est pas ajouté sans `-f`.
+pub(crate) fn stage(top: &Path, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    // Les chemins dont l'index connaît quelque chose (un fichier supprimé du disque y est
+    // encore) ; les autres sont de nouveaux fichiers ou dossiers.
+    let mut ls = vec!["ls-files", "-z", "--cached", "--"];
+    ls.extend(paths.iter().map(String::as_str));
+    let known = run(top, &ls)?;
+    let known: Vec<&str> = known.split('\0').filter(|p| !p.is_empty()).collect();
+    let (tracked, new): (Vec<&str>, Vec<&str>) = paths.iter().map(String::as_str).partition(|p| {
+        let dir = format!("{}/", p.trim_end_matches('/'));
+        known.iter().any(|k| k == p || k.starts_with(&dir))
+    });
+    if !tracked.is_empty() {
+        let mut args = vec!["add", "-u", "--"];
+        args.extend(&tracked);
+        run(top, &args)?;
+    }
+    if !new.is_empty() {
+        let mut args = vec!["add", "-A", "--"];
+        args.extend(new);
+        run(top, &args)?;
+    }
+    Ok(())
+}
+
 /// Valide les fichiers donnés (chemins relatifs à `top`), puis pousse si demandé.
 pub fn commit(ctx: &egui::Context, top: &Path, files: Vec<PathBuf>, message: String, amend: bool, push: bool) -> Job {
     let top = top.to_path_buf();
     let label = if push { t("Validation et envoi…") } else { t("Validation…") }.to_string();
     spawn(ctx, JobKind::Commit, label, move || {
         let paths: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        if !paths.is_empty() {
-            let mut add = vec!["add", "-A", "--"];
-            add.extend(paths.iter().map(String::as_str));
-            run(&top, &add)?;
-        }
+        stage(&top, &paths)?;
         let mut args = vec!["commit", "-m", message.as_str()];
         if amend {
             args.push("--amend");
@@ -224,9 +256,7 @@ pub fn add(ctx: &egui::Context, top: &Path, files: Vec<PathBuf>) -> Job {
     let top = top.to_path_buf();
     spawn(ctx, JobKind::Resolve, t("Ajout à git…").to_string(), move || {
         let paths: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        let mut args = vec!["add", "-A", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        run(&top, &args)?;
+        stage(&top, &paths)?;
         Ok(tr!("Ajouté à git : {}", paths.join(", ")))
     })
 }
@@ -414,6 +444,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tracked_file_in_an_ignored_folder_is_staged() {
+        let d = repo();
+        std::fs::create_dir_all(d.join("batches")).unwrap();
+        std::fs::write(d.join("batches/m.py"), "a\n").unwrap();
+        std::fs::write(d.join("gone.txt"), "g\n").unwrap();
+        run(&d, &["add", "."]).unwrap();
+        run(&d, &["commit", "-qm", "init"]).unwrap();
+        std::fs::write(d.join(".gitignore"), "/batches/\n").unwrap();
+        std::fs::write(d.join("batches/m.py"), "b\n").unwrap();
+        std::fs::remove_file(d.join("gone.txt")).unwrap();
+        std::fs::create_dir_all(d.join("dir")).unwrap();
+        std::fs::write(d.join("dir/new.txt"), "n\n").unwrap();
+        stage(&d, &["batches/m.py".into(), "gone.txt".into(), ".gitignore".into(), "dir".into()]).unwrap();
+        let st = run(&d, &["status", "--porcelain"]).unwrap();
+        let mut lines: Vec<&str> = st.lines().collect();
+        lines.sort();
+        assert_eq!(lines, vec!["A  .gitignore", "A  dir/new.txt", "D  gone.txt", "M  batches/m.py"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn commit_only_checked_files_then_stash_and_branches() {
         let d = repo();
         std::fs::write(d.join("a.txt"), "a\n").unwrap();
@@ -424,7 +475,7 @@ mod tests {
         std::fs::write(d.join("b.txt"), "b2\n").unwrap();
         std::fs::write(d.join("new.txt"), "n\n").unwrap();
         // Comme `commit()`, sans fil : add puis commit des seuls fichiers cochés.
-        run(&d, &["add", "-A", "--", "a.txt", "new.txt"]).unwrap();
+        stage(&d, &["a.txt".into(), "new.txt".into()]).unwrap();
         run(&d, &["commit", "-m", "deux", "--", "a.txt", "new.txt"]).unwrap();
         let st = run(&d, &["status", "--porcelain"]).unwrap();
         assert_eq!(st.trim(), "M b.txt");

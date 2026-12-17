@@ -3192,12 +3192,9 @@ impl EditorView {
                     let ry = if laid.rows.is_empty() { y } else { origin.y + pa.min.y };
                     let c = pos2(origin.x + (pa.min.x + pb.min.x) / 2.0, ry + m.line_h / 2.0);
                     let d = (m.font.size * 0.62).min(m.char_w * 1.0);
-                    // Un liseré seulement pour une couleur qu'on ne verrait pas sur le fond
-                    // (très foncée ou presque transparente).
-                    // Luminance en entiers sur les composantes stockées (prémultipliées : une
-                    // couleur transparente compte comme sombre, ce qu'elle paraît sur le fond).
-                    let lum = (54 * color.r() as u32 + 183 * color.g() as u32 + 19 * color.b() as u32) >> 8;
-                    let stroke = if lum < 56 { Stroke::new(1.0, Color32::from_white_alpha(70)) } else { Stroke::NONE };
+                    // Un liseré clair seulement pour une couleur qui se confond avec le fond
+                    // (presque noire, bleu nuit, presque transparente) : un rouge vif s'en passe.
+                    let stroke = if swatch_hidden(color, theme::EDITOR_BG) { Stroke::new(1.0, Color32::from_white_alpha(110)) } else { Stroke::NONE };
                     text_painter.circle(c, d / 2.0, color, stroke);
                     // Survol : un anneau autour, il se clique (le pointeur main est posé en fin
                     // d'image, dans `color_picker`, pour ne pas être écrasé par celui du texte).
@@ -5318,6 +5315,21 @@ struct ColorPick {
     /// La zone du sélecteur à l'image précédente (un clic ailleurs le ferme).
     area: Option<Rect>,
 }
+/// Une pastille de couleur invisible sur `bg` : le rapport de contraste (WCAG) entre la
+/// couleur posée sur le fond et le fond lui-même sous 1,5. Les couleurs sont prémultipliées : une
+/// couleur transparente se compose avec le fond, comme à l'écran.
+fn swatch_hidden(color: Color32, bg: Color32) -> bool {
+    fn lin(c: f32) -> f32 {
+        if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    let lum = |r: f32, g: f32, b: f32| 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    let k = 1.0 - color.a() as f32 / 255.0;
+    let over = |c: u8, f: u8| ((c as f32 + f as f32 * k) / 255.0).min(1.0);
+    let fg = lum(over(color.r(), bg.r()), over(color.g(), bg.g()), over(color.b(), bg.b()));
+    let back = lum(bg.r() as f32 / 255.0, bg.g() as f32 / 255.0, bg.b() as f32 / 255.0);
+    (fg.max(back) + 0.05) / (fg.min(back) + 0.05) < 1.5
+}
+
 
 fn css_colors(lang: tenet_core::Language, text: &str, spans: &[(usize, usize, Highlight)]) -> Vec<(usize, Color32)> {
     if !text.contains('#') && !text.contains("rgb") && !text.contains("RGB") {
@@ -6082,6 +6094,18 @@ mod text_drag_tests {
         let all: String = doc.rope.to_string();
         let sel: String = doc.rope.slice(placed).into();
         Some((all, sel))
+    }
+
+    #[test]
+    fn swatch_ring_only_when_the_color_disappears() {
+        use egui::Color32;
+        let bg = crate::theme::EDITOR_BG;
+        for hidden in [Color32::BLACK, Color32::from_rgb(0, 0, 0x80), Color32::from_rgb(0x22, 0x22, 0x22), Color32::from_rgb(0x1a, 0x10, 0x30), Color32::from_rgba_unmultiplied(255, 0, 0, 10)] {
+            assert!(super::swatch_hidden(hidden, bg), "{hidden:?}");
+        }
+        for seen in [Color32::RED, Color32::from_rgb(0, 0, 255), Color32::from_rgb(0x80, 0, 0), Color32::from_rgb(0x55, 0x55, 0x55), Color32::WHITE, Color32::from_rgb(0, 0x80, 0)] {
+            assert!(!super::swatch_hidden(seen, bg), "{seen:?}");
+        }
     }
 
     #[test]

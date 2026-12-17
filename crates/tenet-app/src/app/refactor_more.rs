@@ -916,7 +916,7 @@ pub(super) fn show(ctx: &egui::Context, root: &Path, dialog: &mut Dialog, _at: O
                 } else {
                     hint(ui, t("Tous les appels du projet"));
                 }
-                ui.checkbox(&mut d.delete, t("Supprimer la déclaration s'il ne reste aucun appel"));
+                crate::widgets::checkbox(ui, &mut d.delete, t("Supprimer la déclaration s'il ne reste aucun appel"));
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::action_button(ui, t("Aperçu…"), false).clicked() {
@@ -950,7 +950,7 @@ fn members_ui(ctx: &egui::Context, d: &mut MembersDialog) -> Option<Done> {
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             for (i, m) in d.info.members.iter().enumerate() {
                 let label = RichText::new(&m.label).monospace().size(12.5);
-                ui.checkbox(&mut d.checked[i], label);
+                crate::widgets::checkbox(ui, &mut d.checked[i], label);
             }
         });
         ui.add_space(4.0);
@@ -983,12 +983,12 @@ fn interface_ui(ctx: &egui::Context, root: &Path, d: &mut InterfaceDialog) -> Op
         if d.name != before && d.auto_target {
             d.target = interface_target(root, d);
         }
-        ui.checkbox(&mut d.abstract_class, t("Classe abstraite (au lieu d'une interface)"));
+        crate::widgets::checkbox(ui, &mut d.abstract_class, t("Classe abstraite (au lieu d'une interface)"));
         ui.add_space(4.0);
         hint(ui, t("Méthodes publiques reprises :"));
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             for (k, &i) in d.candidates.iter().enumerate() {
-                ui.checkbox(&mut d.checked[k], RichText::new(&d.info.members[i].label).monospace().size(12.5));
+                crate::widgets::checkbox(ui, &mut d.checked[k], RichText::new(&d.info.members[i].label).monospace().size(12.5));
             }
         });
         ui.add_space(4.0);

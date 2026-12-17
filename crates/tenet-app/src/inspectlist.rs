@@ -216,6 +216,20 @@ pub const KNOWN: &[Known] = &[
     k("oxlint", "eslint(no-eval)", "warning", "eval() : exécute du texte comme du code."),
     k("oxlint", "eslint(no-implied-eval)", "warning", "setTimeout('code'), new Function(…) : du texte exécuté comme du code."),
     k("oxlint", "eslint(no-script-url)", "warning", "Lien javascript: dans le code."),
+    // Gabarits (pages modèles déclarées dans .tenet/inspections.json)
+    k("Template", "template-stray-close", "error", "Fermeture de bloc sans ouverture : le moteur la laisse telle quelle dans la page."),
+    k("Template", "template-crossed-close", "error", "Blocs croisés : la fermeture sort telle quelle dans la page."),
+    k("Template", "template-crossed", "error", "Bloc fermé après un bloc ouvert avant lui."),
+    k("Template", "template-unclosed", "error", "Bloc jamais fermé."),
+    k("Template", "template-block-html", "warning", "Bloc qui ouvre une balise sans la fermer, ou ferme une balise ouverte hors de lui."),
+    // html-validate
+    k("html-validate", "close-order", "error", "Balise fermée dans le mauvais ordre, ou jamais fermée."),
+    k("html-validate", "no-dup-id", "warning", "Même id sur deux éléments."),
+    k("html-validate", "no-dup-attr", "error", "Même attribut deux fois sur un élément."),
+    k("html-validate", "element-permitted-content", "warning", "Élément interdit à cet endroit (un bloc dans un élément de texte…)."),
+    k("html-validate", "element-name", "warning", "Nom d'élément inconnu."),
+    k("html-validate", "attribute-allowed-values", "warning", "Valeur d'attribut invalide."),
+    k("html-validate", "unrecognized-char-ref", "error", "Entité HTML inconnue ou sans point-virgule."),
 ];
 
 /// Les groupes, dans l'ordre de la liste.
