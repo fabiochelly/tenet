@@ -111,3 +111,37 @@ fn index_bytes_by_field() {
     drop(all);
     println!("   {:>7.2} Mo  le reste (FileIndex eux-mêmes)", b - live());
 }
+
+/// Les références de chaque fichier (`usages::file_refs`, gardées par la recherche d'usages et
+/// les compteurs) : octets par site, et la part des noms.
+#[test]
+#[ignore]
+fn file_refs_bytes() {
+    use tenet_core::usages::{RefTarget, file_refs};
+    let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from) else { return };
+    let mut all = Vec::new();
+    let base = live();
+    for p in files(&root) {
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        let lang = Language::from_path(&p);
+        let rope = tenet_core::Rope::from_str(&text);
+        let Some(syntax) = tenet_core::syntax::Syntax::new(lang, &rope) else { continue };
+        let Some(tree) = syntax.tree() else { continue };
+        let refs = file_refs(lang, tree.root_node(), text.as_bytes(), &tenet_core::typeinfer::NoTypes);
+        drop(syntax);
+        all.push(refs);
+    }
+    let total = live() - base;
+    let sites: usize = all.iter().map(|r| r.sites.len()).sum();
+    let cap: usize = all.iter().map(|r| r.sites.capacity()).sum();
+    let callables: usize = all.iter().map(|r| r.callables.len()).sum();
+    let names: std::collections::HashSet<&str> = all.iter().flat_map(|r| r.sites.iter().map(|s| &*s.name)).collect();
+    let classes = all.iter().flat_map(|r| r.sites.iter()).filter(|s| matches!(s.target, RefTarget::Member(Some(_)))).count();
+    println!(
+        "{} fichiers : {total:.2} Mo, {sites} sites (capacité {cap}, {} octets chacun), {callables} fonctions, {} noms distincts, {classes} classes de receveur ; {:.0} octets par site",
+        all.len(),
+        std::mem::size_of::<tenet_core::usages::RefSite>(),
+        names.len(),
+        total * 1048576.0 / sites.max(1) as f64
+    );
+}
