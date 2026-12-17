@@ -44,6 +44,13 @@ pub struct FindFiles {
     complete: bool,
     /// Dernière reprise des résultats arrivés.
     taken_at: Instant,
+    /// Recherche relancée : les résultats montrés sont encore ceux de la précédente, et ceux de
+    /// la nouvelle s'amassent ici, échangés d'un coup quand elle finit (ou après [`HOLD`]) ; la
+    /// liste ne se vide pas à chaque frappe pour se remplir des mêmes résultats.
+    fresh: Option<(Instant, Vec<Hit>)>,
+    /// Le compte montré (occurrences, fichiers) : celui de la dernière recherche finie, remplacé
+    /// seulement quand la suivante finit (rien d'autre ne s'affiche à sa place entre-temps).
+    shown: Option<(usize, usize)>,
     selected: usize,
     reveal: bool,
     help: Option<bool>,
@@ -112,6 +119,9 @@ static LAST_TOOK_MS: AtomicU64 = AtomicU64::new(140);
 
 /// Pendant la recherche, les résultats arrivés sont repris au plus à cette cadence.
 const TAKE_EVERY: Duration = Duration::from_millis(40);
+/// Recherche relancée pendant la frappe : les anciens résultats restent montrés jusqu'à la fin
+/// de la nouvelle, au plus ce temps (une recherche lente montre ensuite les siens au fil de l'eau).
+const HOLD: Duration = Duration::from_millis(250);
 
 const ROW: f32 = 24.0;
 const FILE_ROW: f32 = 28.0;
@@ -134,6 +144,8 @@ impl FindFiles {
             lay: Lay::default(),
             complete: false,
             taken_at: Instant::now(),
+            fresh: None,
+            shown: None,
             selected: 0,
             reveal: false,
             help: None,
@@ -181,6 +193,7 @@ impl FindFiles {
             if self.q.text.is_empty() {
                 self.job = None;
                 self.clear_rows();
+                self.shown = None;
                 self.running = Some(want);
                 return;
             }
@@ -195,8 +208,38 @@ impl FindFiles {
             }
             self.job = Some(search::grep_query(ctx, root, &self.q, self.replace.as_deref(), self.scope_path().as_deref(), settings, excluded));
             self.running = Some(want);
-            self.clear_rows();
-            self.selected = 0;
+            self.complete = false;
+            if self.rows.is_empty() {
+                self.fresh = None;
+                self.selected = 0;
+            } else {
+                self.fresh = Some((Instant::now(), Vec::new()));
+            }
+        }
+        if let Some(job) = &self.job
+            && let Some((since, fresh)) = &mut self.fresh
+        {
+            let (new, done) = job.take_new();
+            search::merge_hits(fresh, new);
+            if !done && since.elapsed() < HOLD {
+                ctx.request_repaint_after(Duration::from_millis(15));
+                return;
+            }
+            // L'échange : la ligne choisie reste choisie si elle est encore trouvée.
+            let (_, fresh) = self.fresh.take().unwrap();
+            let was = self.rows.get(self.selected).map(|h| (h.path.clone(), h.line));
+            let old = std::mem::replace(&mut self.rows, fresh);
+            if old.len() > 1000 {
+                crate::sheet::app::drop_later(old);
+            }
+            self.selected = was.and_then(|(p, l)| self.rows.iter().position(|h| h.path == p && h.line == l)).unwrap_or(0);
+            self.complete = done;
+            if done && let Some(took) = job.shared.lock().unwrap().took {
+                LAST_TOOK_MS.store(took.as_millis() as u64, Ordering::Relaxed);
+            }
+            self.lay = Lay::new(&self.rows);
+            self.taken_at = Instant::now();
+            return;
         }
         if let Some(job) = &self.job
             && !self.complete
@@ -236,6 +279,7 @@ impl FindFiles {
         }
         self.lay = Lay::default();
         self.complete = false;
+        self.fresh = None;
     }
 
     fn file(&mut self, ctx: &egui::Context, root: &Path, rel: &Path, line: usize) -> Option<&mut FileCache> {
@@ -287,6 +331,9 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
     let width = (screen.width() - 80.0).clamp(560.0, 1040.0);
     let height = (screen.height() - 120.0).clamp(420.0, 760.0);
     let (files_n, matches) = (st.lay.files, st.lay.matches);
+    if st.complete {
+        st.shown = Some((matches, files_n));
+    }
     let (done, error) = st.job.as_ref().map_or((true, None), |j| {
         let s = j.shared.lock().unwrap();
         (s.done, s.error.clone())
@@ -319,11 +366,12 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                         (e.clone(), theme::DANGER)
                     } else if st.q.text.is_empty() {
                         (String::new(), theme::FAINT)
-                    } else if n == 0 && done && !pending {
-                        (t("Aucun résultat").to_string(), theme::DANGER)
                     } else {
-                        let more = if done && !pending { "" } else { " …" };
-                        (format!("{}{more}", tr!("{} occurrence(s) dans {} fichier(s)", matches, files_n)), theme::MUTED)
+                        match st.shown {
+                            Some((0, _)) => (t("Aucun résultat").to_string(), theme::DANGER),
+                            Some((m, f)) => (tr!("{} occurrence(s) dans {} fichier(s)", m, f), theme::MUTED),
+                            None => (String::new(), theme::FAINT),
+                        }
                     };
                     if !summary.0.is_empty() {
                         let tint = if summary.1 == theme::MUTED { findui::FIND_TINT } else { summary.1 };
@@ -678,6 +726,45 @@ mod tests {
         st.taken_at = Instant::now() - Duration::from_secs(1);
         st.update(&ctx, root, &Settings::default(), &[]);
         assert_eq!(st.rows.iter().map(|h| (h.path.to_str().unwrap(), h.line)).collect::<Vec<_>>(), [("a.php", 0), ("a.php", 1), ("a.php", 7), ("b.php", 3)]);
+        assert!(st.done());
+    }
+
+    /// Recherche relancée à la frappe : la liste et le compte de la précédente restent montrés
+    /// jusqu'à la fin de la nouvelle, puis sont remplacés d'un coup (la ligne choisie suivie).
+    #[test]
+    fn relaunched_search_swaps_results_at_the_end() {
+        let ctx = egui::Context::default();
+        let root = Path::new("/");
+        let mut st = FindFiles::new("x".into(), false, None, None);
+        st.rows = vec![hit("a.php", 1, 1), hit("b.php", 3, 1)];
+        st.lay = Lay::new(&st.rows);
+        st.complete = true;
+        st.selected = 1;
+        st.shown = Some((2, 2));
+        let job = search::job_all(&ctx, |_| Vec::new());
+        while !job.shared.lock().unwrap().done {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let mut s = job.shared.lock().unwrap();
+            s.done = false;
+            s.items = vec![hit("b.php", 3, 1)];
+        }
+        st.running = Some((st.q.clone(), st.replace.clone(), st.scope.clone()));
+        st.job = Some(job);
+        st.complete = false;
+        st.fresh = Some((Instant::now(), Vec::new()));
+        st.update(&ctx, root, &Settings::default(), &[]);
+        assert_eq!(st.rows.len(), 2, "la liste précédente reste montrée");
+        assert_eq!(st.shown, Some((2, 2)));
+        {
+            let mut s = st.job.as_ref().unwrap().shared.lock().unwrap();
+            s.items.push(hit("c.php", 0, 2));
+            s.done = true;
+        }
+        st.update(&ctx, root, &Settings::default(), &[]);
+        assert_eq!(st.rows.iter().map(|h| (h.path.to_str().unwrap(), h.line)).collect::<Vec<_>>(), [("b.php", 3), ("c.php", 0)]);
+        assert_eq!(st.selected, 0, "la ligne choisie (b.php:3) reste choisie");
         assert!(st.done());
     }
 }
