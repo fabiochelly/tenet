@@ -190,6 +190,40 @@ pub(crate) struct LangConfig {
     pub highlights: Query,
     pub(crate) capture_map: Vec<Option<Highlight>>,
     pub outline: Option<Query>,
+    /// La grammaire et le texte de la requête de coloration, pour en tirer [`Self::strings`].
+    language: tree_sitter::Language,
+    highlight_source: String,
+    /// La requête de coloration réduite à ses chaînes (voir `sql_strings_in`), compilée à la
+    /// première recherche de SQL.
+    strings: OnceLock<Option<Query>>,
+}
+
+impl LangConfig {
+    /// La requête de coloration où seules restent les captures de chaînes (`Highlight::String`)
+    /// et les motifs qui en ont : mêmes motifs, mêmes numéros de capture, mêmes chaînes trouvées
+    /// dans le même ordre, sans évaluer tout le reste de la coloration sur tout le fichier.
+    fn strings(&self) -> Option<&Query> {
+        self.strings
+            .get_or_init(|| {
+                let mut q = Query::new(&self.language, &self.highlight_source).ok()?;
+                if q.capture_names().len() != self.capture_map.len() {
+                    return None;
+                }
+                let string = |i: usize| self.capture_map[i] == Some(Highlight::String);
+                for p in 0..q.pattern_count() {
+                    let has = q.capture_quantifiers(p).iter().enumerate().any(|(i, c)| string(i) && *c != tree_sitter::CaptureQuantifier::Zero);
+                    if !has {
+                        q.disable_pattern(p);
+                    }
+                }
+                let others: Vec<String> = q.capture_names().iter().enumerate().filter(|(i, _)| !string(*i)).map(|(_, n)| n.to_string()).collect();
+                for n in others {
+                    q.disable_capture(&n);
+                }
+                Some(q)
+            })
+            .as_ref()
+    }
 }
 
 const PHP_OUTLINE: &str = r#"
@@ -373,7 +407,7 @@ fn try_build(language: tree_sitter::Language, highlights: &str, outline: &str) -
     };
     let capture_map = hq.capture_names().iter().map(|n| Highlight::from_capture(n)).collect();
     let outline = (!outline.is_empty()).then(|| Query::new(&language, outline).ok()).flatten();
-    Some(LangConfig { highlights: hq, capture_map, outline })
+    Some(LangConfig { highlights: hq, capture_map, outline, language, highlight_source: highlights.to_string(), strings: OnceLock::new() })
 }
 
 /// Compile d'avance la grammaire et les requêtes d'un langage (plus de 100 ms pour PHP), par
@@ -485,10 +519,15 @@ const PAINT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Les requêtes SQL des chaînes de l'arbre (voir `Syntax::sql_strings`).
 pub(crate) fn sql_strings_in(config: &LangConfig, tree: &Tree, rope: &Rope) -> Vec<SqlString> {
+    sql_strings_with(config, config.strings().unwrap_or(&config.highlights), tree, rope)
+}
+
+/// [`sql_strings_in`] avec cette requête : celle de coloration, ou sa réduction aux chaînes.
+fn sql_strings_with(config: &LangConfig, query: &Query, tree: &Tree, rope: &Rope) -> Vec<SqlString> {
     let mut cursor = QueryCursor::new();
     let mut out: Vec<SqlString> = Vec::new();
     let mut last_end = 0;
-    let mut captures = cursor.captures(&config.highlights, tree.root_node(), RopeText(rope));
+    let mut captures = cursor.captures(query, tree.root_node(), RopeText(rope));
     while let Some((m, index)) = captures.next() {
         let cap = m.captures()[*index];
         let r = cap.node.byte_range();
@@ -1209,6 +1248,26 @@ fn paint_injection(paint: &mut [u8], start_byte: usize, rope: &Rope, node: Node,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La requête réduite aux chaînes trouve exactement les mêmes chaînes SQL que la requête de
+    /// coloration entière (chaînes imbriquées, interpolées, heredoc, nowdoc, concaténées).
+    #[test]
+    fn sql_strings_reduced_query_matches_highlights() {
+        let cases = [
+            (Language::Php, "<?php\n$a = \"SELECT * FROM t WHERE id = $id\";\n$b = 'UPDATE t SET x = 1 WHERE y = 2';\n$c = <<<SQL\nSELECT a FROM b WHERE c = {$d}\nSQL;\n$e = <<<'SQL'\nDELETE FROM t WHERE 1\nSQL;\n$f = 'SELECT x FROM y WHERE ' . $w;\nf(\"INSERT INTO t VALUES (%s)\", 'abc', \"x\");\n$g = \"SELECT {$h['k']} FROM t\";\n"),
+            (Language::JavaScript, "const q = `SELECT * FROM t WHERE id = ${id}`;\nlet r = 'DELETE FROM t WHERE a = 1' + x;\nf(\"UPDATE t SET a = 1 WHERE b\");\n"),
+            (Language::Python, "q = f\"SELECT * FROM t WHERE id = {i}\"\nr = 'INSERT INTO t VALUES (1)'\ns = \"\"\"\nSELECT a\nFROM b WHERE c\n\"\"\"\n"),
+        ];
+        for (lang, src) in cases {
+            let rope = Rope::from_str(src);
+            let syntax = Syntax::new(lang, &rope).unwrap();
+            let tree = syntax.tree().unwrap();
+            let full = format!("{:?}", sql_strings_with(syntax.config, &syntax.config.highlights, tree, &rope));
+            let reduced = syntax.config.strings().expect("requête réduite");
+            assert_eq!(format!("{:?}", sql_strings_with(syntax.config, reduced, tree, &rope)), full, "{lang:?}");
+            assert!(full.matches("content").count() >= 2, "{lang:?} {full}");
+        }
+    }
     use crate::Document;
 
     #[test]
