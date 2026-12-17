@@ -465,6 +465,80 @@ fn usages(h: &mut Harness, c: &Corpus) {
     idle(h, "repos final");
 }
 
+/// Les sélecteurs, image par image : structure d'un fichier de 4 000 méthodes (Ctrl-G), palette
+/// des commandes, « aller à » de la palette (symbole d'un fichier, fichier parmi 20 000), fichiers
+/// récents. Chacun ouvert sans rien taper (images de repos), parcouru, filtré.
+fn pickers(h: &mut Harness, c: &Corpus) {
+    // Un fichier de 4 000 méthodes d'une ligne (Huge.php, trop gros, n'a sa structure qu'à part).
+    let many = c.root.join("src/Members.php");
+    let body: String = (0..4000).map(|i| format!("    public function method{i}(): int {{ return {i}; }}\n")).collect();
+    let _ = std::fs::write(&many, format!("<?php\nclass Members\n{{\n{body}}}\n"));
+    h.act("ouvrir Members.php");
+    h.open(&many);
+    h.settle(Duration::from_secs(15));
+    h.act("structure : ouvrir");
+    h.cmd(Cmd::GotoMember);
+    let ok = matches!(&h.app.overlay, Overlay::Members { items, .. } if items.len() > 4000);
+    check(h, ok, "structure de Members.php ouverte");
+    h.act("structure : images");
+    pump(h, Duration::from_millis(300));
+    h.act("structure : flèches");
+    h.keys(Key::ArrowDown, Modifiers::NONE, 30);
+    h.act("structure : frappe");
+    h.text("method12");
+    h.act("structure : flèches filtrées");
+    h.keys(Key::ArrowDown, Modifiers::NONE, 20);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+    h.act("palette : ouvrir");
+    h.cmd(Cmd::Palette);
+    check(h, matches!(h.app.overlay, Overlay::Palette { .. }), "palette ouverte");
+    h.act("palette : images");
+    pump(h, Duration::from_millis(300));
+    h.act("palette : flèches");
+    h.keys(Key::ArrowDown, Modifiers::NONE, 30);
+    h.act("palette : frappe");
+    h.text("split");
+    h.act("palette : flèches filtrées");
+    h.keys(Key::ArrowDown, Modifiers::NONE, 10);
+    h.act("palette : effacer");
+    h.keys(Key::Backspace, Modifiers::NONE, 5);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+    h.act("aller à : symbole");
+    h.cmd(Cmd::Palette);
+    h.text("Members@method12");
+    h.settle(Duration::from_secs(10));
+    h.act("aller à : symbole, flèches");
+    h.keys(Key::ArrowDown, Modifiers::NONE, 10);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+    h.act("aller à : fichier");
+    h.cmd(Cmd::Palette);
+    h.text("file1:");
+    h.settle(Duration::from_secs(10));
+    h.act("aller à : fichier, frappe");
+    h.text("2");
+    h.settle(Duration::from_secs(10));
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+    close_all(h);
+    for f in c.editor_files.iter().take(6) {
+        h.open(f);
+    }
+    h.settle(Duration::from_secs(15));
+    close_all(h);
+    h.act("récents : ouvrir");
+    h.cmd(Cmd::RecentFiles);
+    check(h, matches!(h.app.overlay, Overlay::Recent { .. }), "fichiers récents ouverts");
+    h.act("récents : images");
+    pump(h, Duration::from_millis(300));
+    h.act("récents : flèches");
+    h.keys(Key::ArrowDown, Modifiers::NONE, 10);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+}
+
 /// L'explorateur : dossier de 60 niveaux, 20 000 fichiers dépliés, liens, illisibles.
 fn explorer(h: &mut Harness, c: &Corpus) {
     let root = c.root.clone();
@@ -853,6 +927,7 @@ pub(super) fn scenarios() -> Vec<Scenario> {
         s("nav_remplacer", |c| play("nav_remplacer", &c.root, None, replace_in_project)),
         s("nav_fichiers", |c| play("nav_fichiers", &c.root, None, |h| files_picker(h, c))),
         s("nav_symboles", |c| play("nav_symboles", &c.root, None, symbols)),
+        s("nav_selecteurs", |c| play("nav_selecteurs", &c.root, None, |h| pickers(h, c))),
         s("nav_usages", |c| play("nav_usages", &c.root, None, |h| usages(h, c))),
         s("nav_explorateur", |c| play("nav_explorateur", &c.root, None, |h| explorer(h, c))),
         s("nav_panneaux", |c| play("nav_panneaux", &c.root, None, |h| side_panels(h, c))),

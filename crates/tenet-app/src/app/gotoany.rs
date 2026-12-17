@@ -200,6 +200,9 @@ pub struct State {
     origin: Option<Origin>,
     /// L'onglet ouvert pour l'aperçu (refermé si on n'y reste pas).
     preview_tab: Option<PathBuf>,
+    /// La palette (hors « aller à ») : l'empreinte de sa requête et de ses lignes (onglets,
+    /// projets, langue), et le classement qui en découle (rangs : commandes, onglets, projets).
+    pub(super) palette: (Option<u64>, Vec<usize>),
 }
 
 impl State {
@@ -280,11 +283,26 @@ impl App {
                 let to = (from + PER_FRAME).min(s.items.len());
                 let recent: Vec<String> = self.recent_files.iter().take(20).filter_map(|p| p.strip_prefix(&root).ok()).map(|p| p.to_string_lossy().into_owned()).collect();
                 let mut scored: Vec<(i64, String)> = if from == 0 { Vec::new() } else { std::mem::take(&mut st.rank.2) };
-                scored.extend(s.items[from..to].iter().filter_map(|p| {
-                    let sc = search::fuzzy_score(p, fq)?;
-                    let bonus = recent.iter().position(|r| r == p).map_or(0, |k| 600 - 30 * k as i64);
-                    Some((sc + bonus, p.clone()))
-                }));
+                // Les 50 meilleurs nouveaux seulement, notés par leur rang (score décroissant,
+                // puis ordre d'arrivée : celui du tri stable de tous), puis copiés : trier et
+                // copier les milliers de chemins retenus d'une première lettre coûtait des
+                // dizaines de ms par image.
+                let mut fresh: Vec<(i64, usize)> = s.items[from..to]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, p)| {
+                        let sc = search::fuzzy_score(p, fq)?;
+                        let bonus = recent.iter().position(|r| r == p).map_or(0, |k| 600 - 30 * k as i64);
+                        Some((sc + bonus, k))
+                    })
+                    .collect();
+                let order = |a: &(i64, usize), b: &(i64, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+                if fresh.len() > 50 {
+                    fresh.select_nth_unstable_by(49, order);
+                    fresh.truncate(50);
+                }
+                fresh.sort_unstable_by(order);
+                scored.extend(fresh.into_iter().map(|(sc, k)| (sc, s.items[from + k].clone())));
                 scored.sort_by(|a, b| b.0.cmp(&a.0));
                 scored.truncate(50);
                 st.rank = (fq.to_string(), to, scored);

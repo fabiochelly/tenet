@@ -27,10 +27,10 @@ use crate::usagesearch::{RefCache, Target};
 
 /// Les instructions exécutées par ce fil et les fils qu'il lance ensuite (comptées à leur fin),
 /// en espace utilisateur, d'après les compteurs du processeur (un par type de cœur).
-struct Instructions(Vec<i32>);
+pub(crate) struct Instructions(Vec<i32>);
 
 impl Instructions {
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         let pmus: Vec<u64> = ["cpu", "cpu_core", "cpu_atom"].iter().filter_map(|d| std::fs::read_to_string(format!("/sys/bus/event_source/devices/{d}/type")).ok()?.trim().parse().ok()).collect();
         let fds = pmus
             .into_iter()
@@ -49,7 +49,7 @@ impl Instructions {
     }
 
     /// En millions, depuis l'ouverture.
-    fn now(&self) -> f64 {
+    pub(crate) fn now(&self) -> f64 {
         self.0
             .iter()
             .map(|fd| {
@@ -79,7 +79,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 /// Mesure `f` `rounds` fois : (millions d'instructions, ms de processeur, ms écoulées), médianes,
 /// et l'empreinte rendue (la même à chaque passe, sinon signalée).
-fn measure(what: &str, rounds: usize, instr: &Instructions, f: &mut dyn FnMut() -> u64) {
+pub(crate) fn measure(what: &str, rounds: usize, instr: &Instructions, f: &mut dyn FnMut() -> u64) {
     let (mut mi, mut cpu, mut wall) = (Vec::new(), Vec::new(), Vec::new());
     let mut prints = std::collections::BTreeSet::new();
     for _ in 0..rounds {
