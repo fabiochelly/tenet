@@ -896,6 +896,14 @@ fn bench_app() {
                 let big: Vec<String> = s.iter().filter(|x| x.1 >= 1000).map(|(l, v)| format!("{l} {:.1}", *v as f64 / 1000.0)).collect();
                 out.push_str(&format!("     image {k} ({}) : {:.1} ms, {i:.1} M · {}\n", f.0, f.1, big.join(", ")));
             }
+            // TENET_BENCH_FRAMES=action : en plus, chaque image de cette action, étape par étape
+            // (celles au-dessus du seuil), pour voir laquelle coûte dans les pires.
+            if let Ok(want) = std::env::var("TENET_BENCH_FRAMES") {
+                for (k, (f, s)) in r.frames.iter().zip(&r.steps).filter(|(f, _)| f.0 == want).enumerate() {
+                    let parts: Vec<String> = s.iter().filter(|x| x.1 >= 300).map(|(l, v)| format!("{l} {:.1}", *v as f64 / 1000.0)).collect();
+                    out.push_str(&format!("       {want} n° {k} : {:.2} ms · {}\n", f.1, parts.join(", ")));
+                }
+            }
         }
         if let Some(m) = memory::report(before) {
             out.push_str(&format!("   mémoire : {m}\n"));
