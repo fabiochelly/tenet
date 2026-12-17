@@ -92,19 +92,6 @@ fn index_bytes_by_field() {
     }
     let total = live() - base;
     println!("{} fichiers, {:.1} Mo de source, index {total:.2} Mo", all.len(), source as f64 / 1048576.0);
-    // Le même index relu du cache sur disque (ce que trouve un lancement suivant).
-    {
-        use tenet_core::index_cache::{self, Key, Stamp};
-        let file = std::env::temp_dir().join(format!("tenet-index-memory-{}.bin", std::process::id()));
-        let stamp = Stamp::of(&std::fs::metadata(&root).unwrap()).unwrap();
-        let names: Vec<PathBuf> = (0..all.len()).map(|i| PathBuf::from(format!("f{i}"))).collect();
-        index_cache::save(&file, &Key::current(), names.iter().map(|p| p.as_path()).zip(all.iter()).map(|(p, x)| (p, stamp, x))).unwrap();
-        let b = live();
-        let loaded = index_cache::load(&file, &Key::current()).unwrap();
-        println!("relu du cache : {:.2} Mo ({} entrées, table comprise)", live() - b, loaded.len());
-        drop(loaded);
-        let _ = std::fs::remove_file(&file);
-    }
     let mut field = |name: &str, f: &mut dyn FnMut(&mut FileIndex)| {
         let b = live();
         for x in all.iter_mut() {
