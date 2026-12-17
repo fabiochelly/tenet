@@ -216,6 +216,51 @@ enum Obs {
     Guard(String),
 }
 
+/// Ce que cherche un parcours : tout ce que le fichier montre (la collecte des faits), ou
+/// seulement ce qui peut s'écarter des normes du projet (la vérification) : un appel sans norme
+/// sur son résultat, une ouverture sans norme de fermeture, du SQL quand le projet n'a pas de
+/// norme d'échappement, un point d'entrée d'une classe sans norme de contrôle n'y sont pas
+/// examinés de près, et les cas conformes ne sont pas notés.
+#[derive(Clone, Copy)]
+enum Want<'a> {
+    All,
+    Deviations { norms: &'a Norms, pairs: bool, sql: bool },
+}
+
+impl<'a> Want<'a> {
+    fn deviations(norms: &'a Norms) -> Self {
+        Want::Deviations { norms, pairs: norms.pairs.values().any(pair_norm), sql: sql_norm(norms.sql) }
+    }
+
+    fn all(self) -> bool {
+        matches!(self, Want::All)
+    }
+
+    /// Un résultat de `callee` lu sans vérification peut faire un constat.
+    fn ret(self, callee: &str) -> bool {
+        match self {
+            Want::All => true,
+            Want::Deviations { norms, .. } => callee != "db::row" && norms.returns.get(callee).is_some_and(|v| norms.return_norm(v)),
+        }
+    }
+
+    /// Une ouverture `opener` sans sa fermeture peut faire un constat.
+    fn pair(self, opener: &str) -> bool {
+        match self {
+            Want::All => true,
+            Want::Deviations { norms, .. } => norms.pairs.get(opener).is_some_and(pair_norm),
+        }
+    }
+
+    /// Le point d'entrée d'une classe et d'un attribut peut faire un constat.
+    fn entry(self, class: &str, attr: &str) -> bool {
+        match self {
+            Want::All => true,
+            Want::Deviations { norms, .. } => norms.classes.get(&(class.to_lowercase(), attr.to_lowercase())).is_some_and(guard_norm),
+        }
+    }
+}
+
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
     std::str::from_utf8(&src[n.byte_range()]).unwrap_or("")
 }
@@ -385,11 +430,12 @@ fn learned_callee(flat: &Flat, n: Node, src: &[u8]) -> Option<String> {
     (k.contains(':') || k.contains('>') || !crate::phpcheck::is_native_function(&k)).then_some(k)
 }
 
-fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Obs>) {
+fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, out: &mut Vec<Obs>) {
     for (i, a) in nodes.iter().enumerate() {
         // Lecture directe du résultat : `f()['a']`, `f()->m()`.
         if is_call_kind(kinds[i]) {
             if let Some(k) = learned_callee(flat, *a, src)
+                && want.ret(&k)
                 && let Some((d, safe)) = deref(flat, *a, src)
             {
                 out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
@@ -403,10 +449,10 @@ fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Ve
         if kind(left) != "variable_name" || !is_call(right) {
             continue;
         }
-        let Some(k) = learned_callee(flat, right, src) else { continue };
+        let Some(k) = learned_callee(flat, right, src).filter(|k| want.ret(k)) else { continue };
         // L'affectation dans une condition (`if ($x = f())`, `if (!$x = f())`) : vérifiée.
         if flat.parent(a).is_some_and(|p| kind(p) != "expression_statement") {
-            if checks(flat, *a, src) {
+            if want.all() && checks(flat, *a, src) {
                 out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
             }
             continue;
@@ -419,7 +465,7 @@ fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Ve
         }
         if let Some((d, safe)) = deref(flat, *next, src) {
             out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
-        } else if checks(flat, *next, src) {
+        } else if want.all() && checks(flat, *next, src) {
             out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
         }
     }
@@ -460,13 +506,16 @@ fn closers(name: &str) -> Option<Vec<String>> {
     None
 }
 
-fn pairs(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Obs>) {
+fn pairs(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, out: &mut Vec<Obs>) {
+    if let Want::Deviations { pairs: false, .. } = want {
+        return;
+    }
     let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
     let names: Vec<(Node, String)> = nodes.iter().zip(kinds).filter(|(_, k)| is_call_kind(k)).filter_map(|(n, _)| Some((*n, callee(flat, *n, src).or_else(|| call_name(*n, src))?))).collect();
     let mut seen = HashSet::new();
     for (n, name) in &names {
         let Some(ends) = closers(name) else { continue };
-        if !seen.insert(name.clone()) {
+        if !seen.insert(name.clone()) || !want.pair(name) {
             continue;
         }
         // Une fonction qui ouvre pour les autres (`begin()`, `open_file()`) : rien à dire.
@@ -597,7 +646,10 @@ fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], kinds: &[&s
     })
 }
 
-fn sql(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], params: &[String], out: &mut Vec<Obs>) {
+fn sql(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], params: &[String], want: Want, out: &mut Vec<Obs>) {
+    if let Want::Deviations { sql: false, .. } = want {
+        return;
+    }
     for (n, k) in nodes.iter().zip(kinds) {
         if !matches!(*k, "encapsed_string" | "binary_expression") {
             continue;
@@ -638,7 +690,7 @@ fn sql(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], params: &[String
                     continue;
                 }
                 out.push(Obs::Sql { escaped: false, superglobal: sg, at: v.byte_range(), what: text(v, src).to_string() });
-            } else if escaped_expr(target, src) == Some(true) && (resolved.is_some() || kind(v) != "variable_name") {
+            } else if want.all() && escaped_expr(target, src) == Some(true) && (resolved.is_some() || kind(v) != "variable_name") {
                 // Une valeur sûre ne compte que si elle vient visiblement de la requête :
                 // `(int)$args['id']`, ou une variable affectée ainsi.
                 let mut c = target.walk();
@@ -730,16 +782,25 @@ fn sensitive(nodes: &[Node], kinds: &[&str], src: &[u8]) -> bool {
     })
 }
 
-fn entry(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Obs>) -> Vec<String> {
+fn entry(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, out: &mut Vec<Obs>) -> Vec<String> {
     // Un contrôle : un appel au nom de contrôle (`authorized()`, `have_rights()`, `csrf::verify()`,
     // `hash_equals()`), la session, ou une condition sur un jeton (`$token`, `$signature`).
-    let direct = nodes.iter().zip(kinds).any(|(n, k)| {
-        (is_call_kind(k) && call_name(*n, src).is_some_and(|c| guard_name(&c)))
-            || (*k == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(flat, *n, src))))
-    });
+    let direct = || {
+        nodes.iter().zip(kinds).any(|(n, k)| {
+            (is_call_kind(k) && call_name(*n, src).is_some_and(|c| guard_name(&c)))
+                || (*k == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(flat, *n, src))))
+        })
+    };
     let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
-    if direct && !own.is_empty() {
-        out.push(Obs::Guard(own.clone()));
+    // La vérification ne se sert pas des méthodes qui contrôlent : cherché seulement pour un
+    // point d'entrée qui peut s'écarter de la norme de sa classe.
+    let mut guarded = None;
+    if want.all() {
+        let d = direct();
+        if d && !own.is_empty() {
+            out.push(Obs::Guard(own.clone()));
+        }
+        guarded = Some(d);
     }
     if kind(f) != "method_declaration" {
         return Vec::new();
@@ -771,6 +832,10 @@ fn entry(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: 
     if statements <= 1 {
         return params;
     }
+    let class = class_of(flat, f, src).unwrap_or_default();
+    if !want.entry(&class, attr) {
+        return params;
+    }
     let calls: Vec<String> = nodes
         .iter()
         .zip(kinds)
@@ -782,23 +847,22 @@ fn entry(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: 
         })
         .filter_map(|n| call_name(*n, src))
         .collect();
-    let class = class_of(flat, f, src).unwrap_or_default();
     let at = field(f, "name").map_or(f.byte_range(), |n| n.byte_range());
     let sensitive = sensitive(nodes, kinds, src);
-    out.push(Obs::Entry { class, attr: attr.clone(), method: own, guarded: direct, calls, at, sensitive });
+    out.push(Obs::Entry { class, attr: attr.clone(), method: own, guarded: guarded.unwrap_or_else(direct), calls, at, sensitive });
     params
 }
 
-/// Tout ce qu'un fichier montre.
-fn observe(flat: &Flat, src: &[u8]) -> Vec<Obs> {
+/// Ce qu'un fichier montre (tout, ou ce que cherche `want`).
+fn observe(flat: &Flat, src: &[u8], want: Want) -> Vec<Obs> {
     let mut out = Vec::new();
     flat.walk(0, |i, n, k| {
         if matches!(k, "function_definition" | "method_declaration") {
             let (nodes, kinds) = body_nodes(flat, i);
-            let params = entry(flat, n, &nodes, &kinds, src, &mut out);
-            returns(flat, &nodes, &kinds, src, &mut out);
-            pairs(flat, n, &nodes, &kinds, src, &mut out);
-            sql(flat, &nodes, &kinds, src, &params, &mut out);
+            let params = entry(flat, n, &nodes, &kinds, src, want, &mut out);
+            returns(flat, &nodes, &kinds, src, want, &mut out);
+            pairs(flat, n, &nodes, &kinds, src, want, &mut out);
+            sql(flat, &nodes, &kinds, src, &params, want, &mut out);
         }
         true
     });
@@ -823,7 +887,7 @@ pub fn facts_flat(flat: &Flat, src: &[u8]) -> Facts {
     let mut example = |key: String, at: &Range<usize>| {
         examples.entry(key).or_insert_with(|| line(at));
     };
-    for o in observe(flat, src) {
+    for o in observe(flat, src, Want::All) {
         match o {
             Obs::Ret { callee, checked, at } => {
                 if checked {
@@ -869,7 +933,7 @@ pub fn check(root: Node, src: &[u8], norms: &Norms, out: &mut Vec<Finding>) {
 
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &Flat, src: &[u8], norms: &Norms, out: &mut Vec<Finding>) {
-    for o in observe(flat, src) {
+    for o in observe(flat, src, Want::deviations(norms)) {
         match o {
             Obs::Ret { callee, checked: false, at } => {
                 // `db::row` a son inspection, plus fine (requêtes qui trouvent toujours une ligne).
