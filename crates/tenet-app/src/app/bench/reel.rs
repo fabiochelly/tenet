@@ -29,7 +29,7 @@ fn pump(h: &mut Harness, d: Duration) {
 }
 
 /// La copie du projet dans le dossier du banc.
-fn copy_project(c: &Corpus) -> Option<PathBuf> {
+pub(super) fn copy_project(c: &Corpus) -> Option<PathBuf> {
     let src = PathBuf::from(std::env::var_os("TENET_BENCH_PROJECT")?);
     if !src.is_dir() {
         return None;
