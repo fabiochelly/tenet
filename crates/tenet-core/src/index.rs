@@ -138,13 +138,14 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         collect_consts(tree.root_node(), text.as_bytes(), &mut symbols);
         lap(&mut clock, 8);
     }
-    let sigs = match &flat {
-        Some(flat) => crate::signature::signatures_flat(lang, flat, text.as_bytes()),
-        None => crate::signature::signatures(&syntax, &rope, lang),
+    // PHP : le type de retour de chaque signature resservi à la hiérarchie des types.
+    let (sigs, rets) = match &flat {
+        Some(flat) => crate::signature::signatures_flat_rets(lang, flat, text.as_bytes()),
+        None => (crate::signature::signatures(&syntax, &rope, lang), Default::default()),
     };
     lap(&mut clock, 3);
     let types = match (syntax.tree(), &flat) {
-        (_, Some(flat)) => crate::hierarchy::type_decls_flat(flat, text.as_bytes()),
+        (_, Some(flat)) => crate::hierarchy::type_decls_flat_with(flat, text.as_bytes(), Some(&rets)),
         (Some(tree), None) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
         _ => Vec::new(),
     };
