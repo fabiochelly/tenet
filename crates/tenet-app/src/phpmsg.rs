@@ -4,7 +4,7 @@
 //! phrase, pour qui veut le détail.
 
 use crate::i18n::{fill, t};
-use regex::{Regex, RegexSet};
+use regex::Regex;
 use std::sync::OnceLock;
 
 /// Les règles : motif du message anglais de PHPStan, phrase (les `{}` reçoivent les groupes
@@ -71,17 +71,57 @@ fn compiled() -> &'static Compiled {
     R.get_or_init(|| Compiled::new(&rules(), "motif PHPStan"))
 }
 
-/// Les motifs d'une liste de règles, compilés une fois : un ensemble, qui dit en un passage sur
-/// le message lesquels y correspondent, et chacun à part, pour en lire les groupes.
+/// Les motifs d'une liste de règles. Chacun ancré au début du message commence par un texte
+/// fixe (« Attempting to call method `… ») : seuls les motifs dont un début possible est celui
+/// du message sont essayés, dans l'ordre, chacun compilé à son premier essai. Un ensemble de
+/// tous les motifs (RegexSet) répondait en un passage, mais ses caches (un par fil qui lisait
+/// des messages) et ceux des motifs compilés d'avance gardaient une quarantaine de Mo pour les
+/// seuls motifs de Mago (`\w` en Unicode, `.+` : des automates énormes).
 struct Compiled {
-    set: RegexSet,
-    each: Vec<Regex>,
+    rules: Vec<Rule>,
+    what: &'static str,
+}
+
+struct Rule {
+    pattern: &'static str,
+    /// Les débuts possibles d'une correspondance (None : n'importe lequel).
+    starts: Option<Vec<Vec<u8>>>,
+    re: OnceLock<Regex>,
 }
 
 impl Compiled {
-    fn new(rules: &[(&'static str, &'static str)], what: &str) -> Self {
-        Compiled { set: RegexSet::new(rules.iter().map(|(p, _)| p)).expect(what), each: rules.iter().map(|(p, _)| Regex::new(p).expect(what)).collect() }
+    fn new(rules: &[(&'static str, &'static str)], what: &'static str) -> Self {
+        let rules = rules.iter().map(|&(pattern, _)| Rule { pattern, starts: starts(pattern), re: OnceLock::new() }).collect();
+        Compiled { rules, what }
     }
+
+    /// Le motif de la règle `i`, compilé à son premier usage.
+    fn re(&self, i: usize) -> &Regex {
+        let r = &self.rules[i];
+        r.re.get_or_init(|| Regex::new(r.pattern).expect(self.what))
+    }
+
+    /// La première règle (dans l'ordre) dont le motif correspond au message, et ses groupes.
+    fn first<'m>(&self, message: &'m str) -> Option<(usize, regex::Captures<'m>)> {
+        self.rules.iter().enumerate().filter(|(_, r)| r.starts.as_ref().is_none_or(|s| s.iter().any(|lit| message.as_bytes().starts_with(lit)))).find_map(|(i, _)| Some((i, self.re(i).captures(message)?)))
+    }
+}
+
+/// Les débuts possibles d'une correspondance d'un motif ancré au début du texte (`^`) : un
+/// message qui ne commence par aucun ne peut pas lui correspondre. None : motif non ancré, ou
+/// début quelconque.
+fn starts(pattern: &str) -> Option<Vec<Vec<u8>>> {
+    use regex_syntax::hir::{HirKind, Look, literal::{ExtractKind, Extractor}};
+    let hir = regex_syntax::parse(pattern).ok()?;
+    let anchored = match hir.kind() {
+        HirKind::Concat(parts) => parts.first().is_some_and(|h| matches!(h.kind(), HirKind::Look(Look::Start))),
+        _ => false,
+    };
+    if !anchored {
+        return None;
+    }
+    let seq = Extractor::new().kind(ExtractKind::Prefix).extract(&hir);
+    Some(seq.literals()?.iter().map(|l| l.as_bytes().to_vec()).collect())
 }
 
 /// Un type trop long (array{…} détaillé) est abrégé ; vrai/faux dans la langue.
@@ -105,8 +145,7 @@ pub fn humanize(message: &str) -> Option<String> {
 /// phrases traduites) ne sont refaites que pour un message qui en a une.
 fn rewrite(rules: fn() -> Vec<(&'static str, &'static str)>, res: &Compiled, message: &str) -> Option<String> {
     let message = message.trim();
-    let i = res.set.matches(message).into_iter().next()?;
-    let c = res.each[i].captures(message)?;
+    let (i, c) = res.first(message)?;
     let caps: Vec<String> = c.iter().skip(1).map(|m| arg(m.map_or("", |m| m.as_str()))).collect();
     Some(numbered(rules()[i].1, &caps))
 }
@@ -442,9 +481,12 @@ mod tests {
         assert_eq!(humanize("Function foo invoked with 3 parameters, 1-2 required.").unwrap(), "`foo()` appelée avec 3 argument(s), 1-2 attendu(s)");
         assert!(humanize("Something PHPStan says that we do not know.").is_none());
         // Tous les motifs se compilent.
-        assert_eq!(compiled().each.len(), rules().len());
-        assert_eq!(mago_compiled().each.len(), mago_rules().len());
-        assert_eq!(ty_compiled().each.len(), ty_rules().len());
+        for (c, n) in [(compiled(), rules().len()), (mago_compiled(), mago_rules().len()), (ty_compiled(), ty_rules().len())] {
+            assert_eq!(c.rules.len(), n);
+            for i in 0..n {
+                let _ = c.re(i);
+            }
+        }
     }
 
 
