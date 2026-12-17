@@ -653,3 +653,49 @@ fn bigfile_bench() {
         println!("          {} lignes écrites", lines.len());
     }
 }
+
+/// Le coût des vérifications des gabarits (marqueurs `{nom}`, `{{…}}`, `{% … %}`…) sur les
+/// fichiers d'un projet qui en déclare (`.tenet/inspections.json`), un par un : marqueurs,
+/// analyse (blocs, HTML neutralisé), ce qui est tu (fait sur le fil de l'interface quand les
+/// résultats d'un fichier ouvert arrivent), diagnostics. TENET_BENCH_OUT : ce que rend chaque
+/// étape, pour comparer avant et après.
+///
+///   TENET_BENCH_TEMPLATES=/chemin/projet cargo test --profile fast -p tenet-app template_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn template_bench() {
+    let Some(root) = std::env::var_os("TENET_BENCH_TEMPLATES").map(PathBuf::from) else { return };
+    let root = root.canonicalize().unwrap();
+    let rounds: usize = std::env::var("TENET_BENCH_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let instr = Instructions::open();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.is_file()).collect();
+    files.sort();
+    let mut lines = Vec::new();
+    for path in files {
+        let Some(syntax) = crate::pagetpl::syntax_for(&root, &path) else { continue };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let markers = tenet_core::htmltpl::markers(&text, &syntax);
+        println!("--- {name} ({} Ko, {} marqueurs)", text.len() / 1024, markers.len());
+        report("htmltpl::markers", measure(rounds, &instr, &mut || {
+            std::hint::black_box(tenet_core::htmltpl::markers(&text, &syntax));
+        }));
+        report("htmltpl::analyze", measure(rounds, &instr, &mut || {
+            std::hint::black_box(tenet_core::htmltpl::analyze(&text, &syntax));
+        }));
+        report("pagetpl::quiet (fil de l'interface)", measure(rounds, &instr, &mut || {
+            std::hint::black_box(crate::pagetpl::quiet(&path, &text));
+        }));
+        report("pagetpl::diagnostics", measure(rounds, &instr, &mut || {
+            std::hint::black_box(crate::pagetpl::diagnostics(&text, &syntax));
+        }));
+        let a = tenet_core::htmltpl::analyze(&text, &syntax);
+        lines.push(format!("{name}\t{:?}\t{:?}", a.markers, a.problems));
+        lines.push(format!("{name}\t{}", a.masked));
+        lines.push(format!("{name}\t{:?}", crate::pagetpl::quiet(&path, &text)));
+        lines.push(format!("{name}\t{:?}", crate::pagetpl::diagnostics(&text, &syntax)));
+    }
+    if let Some(out) = std::env::var_os("TENET_BENCH_OUT") {
+        std::fs::write(&out, lines.join("\n")).unwrap();
+    }
+}
