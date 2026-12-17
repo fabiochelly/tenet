@@ -263,6 +263,13 @@ fn bench_base() -> f64 {
 /// les compteurs du processeur — la mesure stable sur une machine chargée. Un compteur par type
 /// de cœur (processeurs hybrides : `cpu_core` et `cpu_atom`), additionnés ; 0 si le noyau les
 /// refuse (`perf_event_paranoid`).
+/// [`thread_instructions`] en nombre à virgule (les bancs y ajoutent une retenue d'une image
+/// à l'autre).
+#[cfg(test)]
+pub(crate) fn thread_instr() -> f64 {
+    thread_instructions() as f64
+}
+
 #[cfg(test)]
 pub(crate) fn thread_instructions() -> u64 {
     thread_local! {

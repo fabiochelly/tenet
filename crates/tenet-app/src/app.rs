@@ -1079,14 +1079,70 @@ fn check_disk(t: DiskTab) -> Option<DiskFound> {
     }
 }
 
+/// Une valeur dont chaque accès en écriture est compté : qui la lit peut garder un résultat
+/// tant que le compte n'a pas bougé (les lectures, par `Deref`, ne comptent pas).
+#[derive(Default)]
+pub(crate) struct Watched<T> {
+    value: T,
+    generation: u64,
+}
+
+impl<T> Watched<T> {
+    /// Le nombre d'accès en écriture depuis la création.
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl<T> std::ops::Deref for Watched<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for Watched<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.generation += 1;
+        &mut self.value
+    }
+}
+
+/// Ce dont dépendent les diagnostics de l'onglet actif (voir `App::active_diagnostics`).
+struct ActiveDiagsKey {
+    tab: usize,
+    path: Option<PathBuf>,
+    /// Les erreurs de syntaxe : version du texte analysé, adresse et longueur de la liste ;
+    /// aucune, la même clé quelle que soit la version (la frappe d'un texte sans erreur garde
+    /// la liste).
+    syntax: (u64, usize, usize),
+    tools: u64,
+    triage: u64,
+    /// Gardées (comparées par adresse : tant qu'elles vivent, d'autres règles ne peuvent pas
+    /// prendre leur place en mémoire).
+    rules: Arc<crate::diagfilter::Rules>,
+    /// Pendant la frappe : la ligne du curseur (ses diagnostics attendent une pause).
+    typing: Option<usize>,
+}
+
+impl ActiveDiagsKey {
+    /// La même clé, le chemin mis à part (comparé sans être copié).
+    fn same(&self, o: &Self) -> bool {
+        self.tab == o.tab && self.syntax == o.syntax && self.tools == o.tools && self.triage == o.triage && Arc::ptr_eq(&self.rules, &o.rules) && self.typing == o.typing
+    }
+}
+
 #[derive(Default)]
 struct Tree {
-    expanded: HashSet<PathBuf>,
+    expanded: Watched<HashSet<PathBuf>>,
     /// Partagés : l'explorateur les parcourt à chaque image sans les copier.
-    children: HashMap<PathBuf, Arc<Vec<(PathBuf, bool)>>>,
+    children: Watched<HashMap<PathBuf, Arc<Vec<(PathBuf, bool)>>>>,
     /// Dossiers que l'explorateur peut encore lire pendant cette image : « Relire les
     /// dossiers » avec des dizaines de dossiers dépliés se fait sur quelques images.
     reads_left: usize,
+    /// Le nombre de lignes montrées sous chaque dossier déplié (voir `rows_below`), et l'état
+    /// pour lequel il vaut (dossiers dépliés, entrées lues, dossiers exclus cachés).
+    rows_below: ((u64, u64, u64, bool), HashMap<PathBuf, Option<usize>>),
 }
 
 impl Tree {
@@ -1113,6 +1169,44 @@ impl Tree {
                 Arc::new(list)
             })
             .clone()
+    }
+
+    /// Le nombre de lignes que l'explorateur montre sous `dir` déplié (à la profondeur
+    /// `depth`) : ses entrées et, dessous, celles de ses dossiers dépliés, sans les dossiers
+    /// `hidden`. None si un dossier n'est pas encore lu. Gardé tant que `state` (générations
+    /// des dossiers dépliés, des entrées lues, des exclusions) ne change pas : un dossier
+    /// déplié tout entier hors de la vue est sauté d'un bloc, sans parcourir ses lignes.
+    fn rows_below(&mut self, dir: &Path, depth: usize, hidden: &[PathBuf], state: (u64, u64, u64, bool)) -> Option<usize> {
+        // Comme `tree_rows` : au-delà de cette profondeur, rien n'est montré.
+        const MAX_DEPTH: usize = 200;
+        if self.rows_below.0 != state {
+            self.rows_below = (state, HashMap::new());
+        }
+        if let Some(n) = self.rows_below.1.get(dir) {
+            return *n;
+        }
+        let n = if depth > MAX_DEPTH {
+            Some(0)
+        } else {
+            match self.children.get(dir).cloned() {
+                None => None,
+                Some(entries) => {
+                    let mut n = Some(0usize);
+                    for (path, is_dir) in entries.iter() {
+                        if hidden.contains(path) {
+                            continue;
+                        }
+                        n = n.map(|n| n + 1);
+                        if *is_dir && self.expanded.contains(path) {
+                            n = n.zip(self.rows_below(path, depth + 1, hidden, state)).map(|(a, b)| a + b);
+                        }
+                    }
+                    n
+                }
+            }
+        };
+        self.rows_below.1.insert(dir.to_path_buf(), n);
+        n
     }
 
     /// Les lignes de l'arbre sous `dir`, dans l'ordre de l'affichage (dossiers dépliés
@@ -1225,7 +1319,7 @@ pub struct App {
     bookmarks: Vec<(PathBuf, usize, String)>,
     numbered: Vec<(u8, PathBuf, usize, String)>,
     /// Dossiers exclus du projet (chemins absolus).
-    excluded: Vec<PathBuf>,
+    excluded: Watched<Vec<PathBuf>>,
     /// Explorateur : dossiers exclus (de la recherche et du Ctrl-clic) masqués.
     hide_excluded: bool,
     indexer: Indexer,
@@ -1243,7 +1337,7 @@ pub struct App {
     /// affichés sur les constats : (fichier, ligne, code) → verdict.
     triage: crate::aitriage::Store,
     triage_job: Option<crate::aitriage::Pending>,
-    triage_shown: HashMap<(PathBuf, usize, String), crate::aitriage::Verdict>,
+    triage_shown: Watched<HashMap<(PathBuf, usize, String), crate::aitriage::Verdict>>,
     /// Déploiements (une liste pour tous les projets), leur fenêtre, et les transferts.
     deploys: crate::deploy::Config,
     deploy_win: crate::deployview::DeployWindow,
@@ -1272,6 +1366,9 @@ pub struct App {
     tree_reveal: Option<PathBuf>,
     /// Icône de chaque projet (résolue une fois : choisie, détectée, ou aucune).
     project_icons: HashMap<PathBuf, Option<PathBuf>>,
+    /// Les icônes des projets récents cherchées sur un autre fil (une vingtaine d'accès au
+    /// disque par projet) ; arrivées, elles passent dans `project_icons`.
+    icon_lookup: Option<Arc<Mutex<Option<Vec<(PathBuf, Option<PathBuf>)>>>>>,
     /// Le dialogue de fichier ouvert choisit l'icône du projet.
     dialog_for_icon: bool,
     /// L'icône posée sur la fenêtre (pour ne la changer qu'au besoin).
@@ -1327,7 +1424,18 @@ pub struct App {
     /// La dernière infobulle de variable ou de constante (voir `quick`).
     quick_cache: Option<(quick::QuickKey, Option<crate::docpop::Quick>)>,
     /// Diagnostics des outils, par fichier puis par outil.
-    tool_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
+    tool_diags: Watched<HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>>,
+    /// Les diagnostics de l'onglet actif, filtrés et triés, et ce dont ils dépendent : la
+    /// barre d'état, la zone d'édition et le panneau des problèmes les lisent à chaque image
+    /// (des milliers de copies et un tri par lecture), refaits seulement quand l'un change.
+    active_diags: std::cell::RefCell<Option<(ActiveDiagsKey, Arc<Vec<Diagnostic>>)>>,
+    /// Les fichiers de l'explorateur en rouge ou non (une erreur de syntaxe d'un analyseur),
+    /// relevés pour les lignes affichées, oubliés quand les diagnostics changent ; et ceux des
+    /// onglets ouverts (erreurs de syntaxe du texte), refaits à chaque image (quelques onglets).
+    tree_broken: (u64, HashMap<PathBuf, bool>),
+    tree_broken_tabs: Vec<PathBuf>,
+    /// L'ordre du panneau des problèmes (gravité, puis position) pour la liste ci-dessus.
+    problems_order: Option<(Arc<Vec<Diagnostic>>, Arc<Vec<usize>>)>,
     /// Les règles d'affichage des diagnostics (réglages et `.tenet/inspections.json`), refaites
     /// quand l'un d'eux change (None : à refaire).
     diag_rules: Option<Arc<crate::diagfilter::Rules>>,
@@ -1349,6 +1457,9 @@ pub struct App {
     projects_opened: u64,
     side_view: SideView,
     git_status: GitSlot,
+    /// Le pied de page : des fichiers modifiés dans la lecture de git `read` (voir
+    /// `footer_groups`).
+    git_dirty: (Option<u64>, bool),
     /// Dernier `git status` lancé, HEAD vu, et états par chemin absolu (explorateur).
     git_checked: Instant,
     git_head: String,
@@ -1475,7 +1586,7 @@ impl App {
             nav_moving: false,
             bookmarks: Vec::new(),
             numbered: Vec::new(),
-            excluded: Vec::new(),
+            excluded: Watched::default(),
             hide_excluded: false,
             sql_db: None,
             db_ui: None,
@@ -1495,7 +1606,7 @@ impl App {
             advisories: Default::default(),
             triage: Default::default(),
             triage_job: None,
-            triage_shown: HashMap::new(),
+            triage_shown: Watched::default(),
             deploys: crate::deploy::Config::load(),
             deploy_win: Default::default(),
             about: Default::default(),
@@ -1511,6 +1622,7 @@ impl App {
             side_active: false,
             tree_reveal: None,
             project_icons: HashMap::new(),
+            icon_lookup: None,
             dialog_for_icon: false,
             window_icon: None,
             tree_flash: None,
@@ -1533,7 +1645,11 @@ impl App {
             hover_pending: (false, false),
             hover_fallback: Vec::new(),
             quick_cache: None,
-            tool_diags: HashMap::new(),
+            tool_diags: Watched::default(),
+            active_diags: Default::default(),
+            problems_order: None,
+            tree_broken: (u64::MAX, HashMap::new()),
+            tree_broken_tabs: Vec::new(),
             diag_rules: None,
             raw_diags: HashMap::new(),
             disk_scopes: HashMap::new(),
@@ -1551,6 +1667,7 @@ impl App {
                 _ => SideView::Project,
             },
             git_status: Arc::new(Mutex::new(None)),
+            git_dirty: (None, false),
             git_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             git_head: String::new(),
             git_marks: (u64::MAX, Default::default()),
@@ -2029,7 +2146,7 @@ impl App {
     /// problème, puis chaque étape, marquée, dans l'ordre du chemin.
     fn show_trace(&mut self) {
         let Some((path, line)) = self.editor().and_then(|t| Some((t.doc.path.clone()?, t.doc.line_of(t.doc.primary().head)))) else { return };
-        let Some(d) = self.active_diagnostics().into_iter().filter(|d| !d.related.is_empty() && d.line <= line && line <= d.end_line.max(d.line)).max_by_key(|d| d.severity) else { return };
+        let Some(d) = self.active_diagnostics().iter().cloned().filter(|d| !d.related.is_empty() && d.line <= line && line <= d.end_line.max(d.line)).max_by_key(|d| d.severity) else { return };
         let mark = |l: usize, c: usize, el: usize, ec: usize| if el == l && ec > c { vec![(l, c..ec)] } else { Vec::new() };
         let mut locs = vec![crate::multibuffer::Loc { path: path.clone(), lines: d.line..d.end_line.max(d.line) + 1, marks: mark(d.line, d.col, d.end_line, d.end_col) }];
         for r in &d.related {
@@ -2044,7 +2161,7 @@ impl App {
     fn show_intentions(&mut self, at: Option<egui::Pos2>) {
         // L'inspection signalée sous le curseur : la plus grave qui a un code.
         let line = self.editor().map(|t| t.doc.line_of(t.doc.primary().head));
-        let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line)) && !d.breaks_syntax()).collect();
+        let mut here: Vec<Diagnostic> = self.active_diagnostics().iter().cloned().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line)) && !d.breaks_syntax()).collect();
         here.sort_by_key(|d| std::cmp::Reverse(d.severity));
         let code = here.iter().find_map(|d| crate::suppress::code_of(d).map(str::to_string));
         // Le problème le plus grave de la ligne, pour « Corriger avec l'IA ».
@@ -2296,18 +2413,16 @@ impl App {
         self.clear_tabs();
         self.active = 0;
         self.closed.clear();
-        self.tree = Tree::default();
+        // L'ancien projet (arbre, diagnostics, index, inspections) est libéré sur un autre fil,
+        // comme ses onglets : des centaines de milliers d'allocations sur un gros projet.
+        crate::sheet::app::drop_later((std::mem::take(&mut self.tree), std::mem::take(&mut *self.tool_diags), std::mem::take(&mut self.raw_diags), std::mem::take(&mut self.inspector), std::mem::take(&mut self.indexer), std::mem::take(&mut self.disk_scopes)));
         self.tree.expanded.insert(root.clone());
-        self.tool_diags.clear();
-        self.raw_diags.clear();
         self.diag_rules = None;
-        self.inspector = Default::default();
         self.magod = Default::default();
         self.runtime_seen.clear();
         self.find = FindBar::default();
         self.root = root.clone();
         self.state.touch_project(&root);
-        self.indexer = Indexer::default();
         let excluded: Vec<PathBuf> = self.state.sessions.get(&root).map(|s| s.excluded.clone()).unwrap_or_default();
         self.indexer.start(Some(ctx), &root, &self.settings, &excluded, true);
         self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
@@ -2568,7 +2683,7 @@ impl App {
             breakpoints: self.breakpoints.clone(),
             watches: self.debugger.watches.clone(),
             debug_exceptions: self.debugger.exceptions.clone(),
-            excluded: self.excluded.clone(),
+            excluded: self.excluded.to_vec(),
             hide_excluded: self.hide_excluded,
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
             php: match self.indexer.current() {
@@ -2686,7 +2801,7 @@ impl App {
         self.debugger.watches = sess.watches;
         self.debugger.exceptions = sess.debug_exceptions;
         self.hide_excluded = sess.hide_excluded;
-        self.excluded = sess.excluded.into_iter().filter(|d| d.starts_with(&self.root) && d.is_dir()).collect();
+        *self.excluded = sess.excluded.into_iter().filter(|d| d.starts_with(&self.root) && d.is_dir()).collect();
         self.sql_db = sess.sql_db.map(|(c, d)| crate::sqlcheck::SqlDb::open(ctx, &c, &d));
         for d in sess.expanded {
             if d.starts_with(&self.root) && d.is_dir() {
@@ -4165,10 +4280,40 @@ impl App {
         (self.active, self.tabs.len(), version, head, std::mem::discriminant(&self.overlay), self.message.clone())
     }
 
-    fn active_diagnostics(&self) -> Vec<Diagnostic> {
+    /// Les diagnostics de l'onglet actif, filtrés et triés : refaits seulement quand le texte,
+    /// les résultats des analyseurs, les règles d'affichage ou les verdicts changent (sinon la
+    /// liste de l'appel précédent, partagée).
+    fn active_diagnostics(&self) -> Arc<Vec<Diagnostic>> {
         let Some(Tab::Editor(t)) = self.tabs.get(self.active) else {
-            return Vec::new();
+            return Arc::default();
         };
+        // Sans règles prêtes, celles par défaut sont refaites à chaque appel : pas de cache.
+        let Some(rules) = &self.diag_rules else {
+            return Arc::new(self.compute_active_diagnostics(t));
+        };
+        let key = ActiveDiagsKey {
+            tab: self.active,
+            path: None,
+            syntax: if t.syntax.1.is_empty() { (0, 0, 0) } else { (t.syntax.0, t.syntax.1.as_ptr() as usize, t.syntax.1.len()) },
+            tools: self.tool_diags.generation(),
+            triage: self.triage_shown.generation(),
+            rules: rules.clone(),
+            typing: t.edited_at.is_some_and(|at| at.elapsed() < TYPING_GRACE).then(|| t.doc.line_of(t.doc.primary().head)),
+        };
+        let mut cache = self.active_diags.borrow_mut();
+        // Le chemin n'est copié que pour garder la clé : comparé ici à part.
+        if let Some((k, list)) = cache.as_ref()
+            && k.path == t.doc.path
+            && k.same(&key)
+        {
+            return list.clone();
+        }
+        let list = Arc::new(self.compute_active_diagnostics(t));
+        *cache = Some((ActiveDiagsKey { path: t.doc.path.clone(), ..key }, list.clone()));
+        list
+    }
+
+    fn compute_active_diagnostics(&self, t: &EditorTab) -> Vec<Diagnostic> {
         let mut out = t.syntax.1.clone();
         if let Some(p) = &t.doc.path
             && let Some(map) = self.tool_diags.get(p)
@@ -4195,7 +4340,7 @@ impl App {
 
     fn goto_problem(&mut self, forward: bool) {
         let rules = self.diag_rules();
-        let diags: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| rules.counts(d)).collect();
+        let diags: Vec<Diagnostic> = self.active_diagnostics().iter().cloned().filter(|d| rules.counts(d)).collect();
         let Some(t) = self.editor() else { return };
         if diags.is_empty() {
             return;
@@ -4434,8 +4579,10 @@ impl App {
             if let Some(n) = &names
                 && !Arc::ptr_eq(n, &t.view.symbols)
             {
-                t.view.symbols = n.clone();
-                t.view.index = index.clone();
+                // L'ancienne version de l'index : si l'onglet en tenait la dernière référence,
+                // sa libération (des centaines de milliers d'allocations) se fait sur un autre fil.
+                let old = (std::mem::replace(&mut t.view.symbols, n.clone()), std::mem::replace(&mut t.view.index, index.clone()));
+                crate::sheet::app::drop_later(old);
             }
             let v = t.doc.version();
             if v != t.seen_version {
@@ -6789,6 +6936,18 @@ impl App {
             _ => {}
         }
         self.tree.reads_left = 16;
+        if self.tree_broken.0 != self.tool_diags.generation() {
+            self.tree_broken = (self.tool_diags.generation(), HashMap::new());
+        }
+        self.tree_broken_tabs.clear();
+        for t in &self.tabs {
+            if let Tab::Editor(e) = t
+                && !e.syntax.1.is_empty()
+                && let Some(p) = &e.doc.path
+            {
+                self.tree_broken_tabs.push(p.clone());
+            }
+        }
         let area = egui::ScrollArea::vertical().id_salt("side-project").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             self.tree_rows(ui, &root, 0, active.as_deref(), &mut open);
@@ -7544,6 +7703,19 @@ impl App {
         }
     }
 
+    /// Un analyseur signale une erreur de syntaxe dans `path` (le fichier en rouge dans
+    /// l'explorateur) : relevé une fois par génération des diagnostics, au lieu de parcourir
+    /// ses diagnostics à chaque image.
+    fn tree_broken(&mut self, path: &Path) -> bool {
+        let Some(m) = self.tool_diags.get(path) else { return false };
+        if let Some(b) = self.tree_broken.1.get(path) {
+            return *b;
+        }
+        let b = m.values().flatten().any(crate::editor::Diagnostic::breaks_syntax);
+        self.tree_broken.1.insert(path.to_path_buf(), b);
+        b
+    }
+
     fn tree_rows(&mut self, ui: &mut Ui, dir: &Path, depth: usize, active: Option<&Path>, open: &mut Option<PathBuf>) {
         const ROW: f32 = 26.0;
         const INDENT: f32 = 16.0;
@@ -7577,7 +7749,19 @@ impl App {
                 }
                 ui.add_space(ROW + gap);
                 if expanded {
-                    self.tree_rows(ui, path, depth + 1, active, open);
+                    // Tout le dossier déplié hors de la vue (et rien à y montrer) : sa place
+                    // d'un bloc, sans parcourir ses lignes.
+                    let below = if self.tree_reveal.as_ref().is_some_and(|r| r.starts_with(path)) {
+                        None
+                    } else {
+                        let state = (self.tree.expanded.generation(), self.tree.children.generation(), self.excluded.generation(), self.hide_excluded);
+                        let hidden: &[PathBuf] = if self.hide_excluded { &self.excluded } else { &[] };
+                        self.tree.rows_below(path, depth + 1, hidden, state)
+                    };
+                    match below {
+                        Some(n) if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), n as f32 * (ROW + gap)))) => ui.add_space(n as f32 * (ROW + gap)),
+                        _ => self.tree_rows(ui, path, depth + 1, active, open),
+                    }
                 }
                 continue;
             }
@@ -7620,9 +7804,7 @@ impl App {
                 let x = rect.left() + 10.0 + depth as f32 * INDENT;
                 // Rouge seulement pour un fichier qui ne peut pas tourner du tout (syntaxe) : les
                 // erreurs supposées des analyseurs restent dans le code.
-                let errors = !is_dir
-                    && (self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(&path) && !e.syntax.1.is_empty()))
-                        || self.tool_diags.get(&path).is_some_and(|m| m.values().flatten().any(crate::editor::Diagnostic::breaks_syntax)));
+                let errors = !is_dir && (self.tree_broken_tabs.contains(&path) || self.tree_broken(&path));
                 if is_dir {
                     let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
                     icons::paint(painter, chevron, Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, h));
@@ -7698,7 +7880,7 @@ impl App {
                     *open = Some(path.clone());
                 }
             }
-            let resp = resp.on_hover_text(path.strip_prefix(&self.root).unwrap_or(&path).display().to_string());
+            let resp = widgets::tip(resp, || path.strip_prefix(&self.root).unwrap_or(&path).display().to_string());
             if resp.secondary_clicked() && !self.tree_sel.contains(&path) {
                 self.tree_sel = vec![path.clone()];
                 self.tree_anchor = Some(path.clone());
@@ -8331,16 +8513,6 @@ impl App {
                         Tab::Hex(h) => h.dirty(),
                         _ => false,
                     };
-                    // Nombre d'erreurs et d'avertissements (pour la bulle de l'onglet).
-                    let (n_err, n_warn) = match tab {
-                        Tab::Editor(t) => {
-                            let tools = t.doc.path.as_ref().and_then(|p| self.tool_diags.get(p));
-                            let count = |sev: Severity| tools.map_or(0, |m| m.values().flatten().filter(|d| d.severity == sev).count());
-                            (t.syntax.1.len() + count(Severity::Error), count(Severity::Warning))
-                        }
-                        _ => (0, 0),
-                    };
-                    let _ = n_warn;
                     let title = tab.title();
                     let remote_tab = matches!(tab, Tab::Editor(e) if e.doc.path.as_deref().is_some_and(|p| self.remote.links.contains_key(p)));
                     let icon = if remote_tab { Icon::Server } else { tab_icon(tab, &title) };
@@ -8464,8 +8636,13 @@ impl App {
                             item(ui, Cmd::CloseGroup, true);
                         }
                     });
-                    resp.on_hover_text(match tab {
+                    // La bulle, faite seulement au survol : chemin et nombre d'erreurs et
+                    // d'avertissements (des milliers de diagnostics comptés à chaque image).
+                    widgets::tip(resp, || match tab {
                         Tab::Editor(t) => {
+                            let tools = t.doc.path.as_ref().and_then(|p| self.tool_diags.get(p));
+                            let count = |sev: Severity| tools.map_or(0, |m| m.values().flatten().filter(|d| d.severity == sev).count());
+                            let (n_err, n_warn) = (t.syntax.1.len() + count(Severity::Error), count(Severity::Warning));
                             let path = match t.doc.path.as_deref() {
                                 Some(p) => match self.remote.label_of(p) {
                                     Some(l) => tr!("Fichier distant : {}", l),
@@ -8828,14 +9005,21 @@ impl App {
     }
 
     fn problems_ui(&mut self, ui: &mut Ui) {
-        let mut diags = self.active_diagnostics();
-        // Par importance : erreurs, avertissements, infos ; puis dans l'ordre du fichier.
-        diags.sort_by_key(|d| (std::cmp::Reverse(d.severity), d.line, d.col));
+        let all = self.active_diagnostics();
+        // Par importance : erreurs, avertissements, infos ; puis dans l'ordre du fichier. L'ordre
+        // est gardé tant que la liste est la même.
+        if !self.problems_order.as_ref().is_some_and(|(l, _)| Arc::ptr_eq(l, &all)) {
+            let mut order: Vec<usize> = (0..all.len()).collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse(all[i].severity), all[i].line, all[i].col));
+            self.problems_order = Some((all.clone(), Arc::new(order)));
+        }
+        let order = self.problems_order.as_ref().map(|(_, o)| o.clone()).unwrap_or_default();
+        let diags = order.len();
         let mut level_pick: Option<inspectlevel::LevelPick> = None;
         let mut goto = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("PROBLÈMES").size(11.5).color(theme::MUTED).strong());
-            ui.label(RichText::new(tr!("{} dans ce fichier — F2 / Maj-F2 pour les parcourir", diags.len())).size(12.0).color(theme::FAINT));
+            ui.label(RichText::new(tr!("{} dans ce fichier — F2 / Maj-F2 pour les parcourir", diags)).size(12.0).color(theme::FAINT));
             // Les problèmes de tous les fichiers : dans le panneau de gauche.
             let all = ui.add(egui::Label::new(RichText::new(t("Tout le projet →")).size(12.0).color(theme::ACCENT_TEXT)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Les problèmes de tous les fichiers du projet, dans le panneau de gauche"));
             if all.clicked() {
@@ -8851,8 +9035,8 @@ impl App {
             }
         });
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 22.0, diags.len(), |ui, range| {
-            for d in &diags[range] {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 22.0, diags, |ui, range| {
+            for d in order[range].iter().map(|&i| &all[i]) {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), theme::RAISE);
@@ -10223,6 +10407,31 @@ impl App {
                     (paths, self.state.recent_projects.len())
                 };
                 let filtered: Vec<usize> = (0..paths.len()).filter(|&i| typed_path || q.is_empty() || search::fuzzy_score(&paths[i].to_string_lossy(), &q).is_some()).collect();
+                // Les icônes des projets récents : cherchées sur un autre fil, montrées dès
+                // qu'elles arrivent.
+                let arrived = self.icon_lookup.as_ref().and_then(|slot| slot.lock().unwrap().take());
+                if let Some(found) = arrived {
+                    self.icon_lookup = None;
+                    self.project_icons.extend(found);
+                }
+                if self.icon_lookup.is_none() {
+                    let missing: Vec<(PathBuf, Option<String>)> = paths[..recent].iter().filter(|p| !self.project_icons.contains_key(*p)).map(|p| (p.clone(), self.state.project_icons.get(p).cloned())).collect();
+                    if !missing.is_empty() {
+                        let slot: Arc<Mutex<Option<Vec<(PathBuf, Option<PathBuf>)>>>> = Default::default();
+                        let (out, ctx) = (slot.clone(), ctx.clone());
+                        let spawned = std::thread::Builder::new().name("icones-projets".into()).spawn(move || {
+                            let found = missing.into_iter().map(|(p, choice)| {
+                                let icon = crate::projicon::resolve(choice.as_ref(), &p);
+                                (p, icon)
+                            });
+                            *out.lock().unwrap() = Some(found.collect());
+                            ctx.request_repaint();
+                        });
+                        if spawned.is_ok() {
+                            self.icon_lookup = Some(slot);
+                        }
+                    }
+                }
                 let rows: Vec<PickRow> = filtered
                     .iter()
                     .map(|&i| {
@@ -10232,9 +10441,9 @@ impl App {
                             detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
                             badge: Some(if i < recent { ("●", theme::ACCENT_TEXT) } else { ("○", theme::FAINT) }),
                             right: if *p == root { "ouvert".into() } else { String::new() },
-                            // Les projets récents seulement : chercher l'icône d'un dossier coûte
-                            // une vingtaine d'accès au disque (une fois par session).
-                            image: (i < recent).then(|| self.project_icons.entry(p.clone()).or_insert_with(|| crate::projicon::resolve(self.state.project_icons.get(p), p)).clone()).flatten(),
+                            // Les projets récents seulement (leurs icônes cherchées plus haut, sur un
+                            // autre fil : une vingtaine d'accès au disque par dossier).
+                            image: (i < recent).then(|| self.project_icons.get(p).cloned().flatten()).flatten(),
                             ..Default::default()
                         }
                     })
@@ -10474,7 +10683,7 @@ impl App {
             Action::Intention(it, version) => {
                 if it.title == crate::aitriage::ASK && it.edits.is_empty() {
                     let line = self.editor().map(|t| t.doc.line_of(t.doc.primary().head));
-                    let mut here: Vec<Diagnostic> = self.active_diagnostics().into_iter().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line))).collect();
+                    let mut here: Vec<Diagnostic> = self.active_diagnostics().iter().cloned().filter(|d| line.is_some_and(|l| d.line <= l && l <= d.end_line.max(d.line))).collect();
                     here.sort_by_key(|d| std::cmp::Reverse(d.severity));
                     if let Some((l, code, problem)) = self.triage_target(&here) {
                         self.triage_start(ctx, l, code, problem);
@@ -12342,18 +12551,21 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
     }
 }
 
-/// L'icône d'un onglet (barre et menu des onglets).
 /// Libère un onglet fermé sur un fil à part : la dernière référence à un gros document (arbre
 /// syntaxique, historique, caches de l'affichage) ne coûte rien au fil de l'interface. Les
-/// éditeurs seulement : les autres onglets sont petits, ou libèrent déjà leurs données en fond
-/// (tableaux).
+/// éditeurs et les vues de git (les deux versions d'un gros fichier comparé, un long journal) ;
+/// les autres onglets sont petits, ou libèrent déjà leurs données en fond (tableaux).
 fn drop_later(tab: Tab) {
     match tab {
         Tab::Editor(e) => crate::sheet::app::drop_later(e),
+        Tab::Diff(d) => crate::sheet::app::drop_later(d),
+        Tab::Log(l) => crate::sheet::app::drop_later(l),
+        Tab::Merge(m) => crate::sheet::app::drop_later(m),
         other => drop(other),
     }
 }
 
+/// L'icône d'un onglet (barre et menu des onglets).
 fn tab_icon(tab: &Tab, title: &str) -> Icon {
     match tab {
         Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(title),
@@ -12490,7 +12702,7 @@ mod runtime_tests {
         std::fs::write(&log, &line).unwrap();
         let mut h = Harness::new(&dir, Some(&a));
         h.open(&a);
-        let runtime = |h: &mut Harness| h.app.active_diagnostics().into_iter().filter(|d| d.source == crate::runtime::SOURCE).collect::<Vec<_>>();
+        let runtime = |h: &mut Harness| h.app.active_diagnostics().iter().cloned().filter(|d| d.source == crate::runtime::SOURCE).collect::<Vec<_>>();
         let mut found = Vec::new();
         for _ in 0..40 {
             h.settle(Duration::from_millis(200));

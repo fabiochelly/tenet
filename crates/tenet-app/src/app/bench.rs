@@ -7,7 +7,11 @@
 //! Lancement (en release : les temps du débogage ne veulent rien dire) :
 //!   cargo test --release -p tenet-app bench_ -- --ignored --nocapture --test-threads=1
 //! Variables : TENET_BENCH_ONLY=nom[,nom] (scénarios à jouer), TENET_BENCH_BUDGET=ms (défaut 16),
-//! TENET_BENCH_OUT=fichier (le rapport, en plus de la sortie).
+//! TENET_BENCH_OUT=fichier (le rapport, en plus de la sortie), TENET_BENCH_CPU=1 (par action :
+//! processeur et instructions), TENET_BENCH_STEPS=instr (par étape : millions d'instructions),
+//! TENET_BENCH_BT=fichier (au repos : la pile de chaque demande d'image, voir `Harness::idle`).
+//! Les instructions exécutées par le fil de l'interface (compteurs du processeur) sont la mesure
+//! stable d'une machine chargée : le temps de processeur y varie du simple au double.
 //! Le corpus extrême partagé avec tenet-core (scénarios `extreme_*`, voir bench/extreme.rs) :
 //! TENET_EXTREME_HEAVY=1 pour l'échelle lourde.
 //!
@@ -196,6 +200,10 @@ pub(super) struct Harness {
     /// Le temps (heure, processeur) d'un appel direct à l'application (ouvrir, commande),
     /// compté dans l'image qui suit : dans la vraie application, il se fait dans une image.
     carry: (f64, f64),
+    /// Les instructions de cet appel direct.
+    carry_instr: f64,
+    /// Le délai avant l'image suivante demandé par la dernière (Duration::MAX : aucune).
+    next_delay: Duration,
     sampler: Option<Sampler>,
 }
 
@@ -213,7 +221,7 @@ impl Harness {
         load();
         let early = Early::start(root, open, &state, &settings);
         let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
-        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0), sampler: Sampler::start() };
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0), carry_instr: 0.0, next_delay: Duration::MAX, sampler: Sampler::start() };
         h.settle(Duration::from_secs(20));
         h
     }
@@ -245,7 +253,7 @@ impl Harness {
         };
         let t = Instant::now();
         let cpu = crate::prof::thread_cpu_ms();
-        let instr = crate::prof::thread_instructions();
+        let instr = crate::prof::thread_instr();
         let delay = run_delay_ms();
         let app = &mut self.app;
         let frame = &mut self.frame;
@@ -255,12 +263,94 @@ impl Harness {
         let (carry_ms, carry_cpu) = std::mem::take(&mut self.carry);
         let ms = t.elapsed().as_secs_f64() * 1000.0 + carry_ms;
         self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu + carry_cpu);
-        self.report.instr.push((crate::prof::thread_instructions() - instr) as f64 / 1e6);
+        self.report.instr.push((crate::prof::thread_instr() - instr + std::mem::take(&mut self.carry_instr)) / 1e6);
         self.report.frames.push((self.action.clone(), ms));
         self.report.run_delay.push(run_delay_ms() - delay);
         self.report.steps.push(std::mem::take(&mut *crate::prof::LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner())));
         let again = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        self.next_delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
         (ms, again)
+    }
+
+    /// Au repos pendant `d`, comme la vraie boucle d'événements : une image seulement quand
+    /// l'application en demande une (fin de l'image : délai demandé ; un autre fil :
+    /// `request_repaint`). Renvoie le nombre d'images ; les demandes de réveil sont comptées par
+    /// appelant (la première fonction de tenet dans la pile), notées dans le rapport.
+    pub fn idle(&mut self, d: Duration) -> usize {
+        use std::sync::{Arc, Condvar, Mutex};
+        let wake: Arc<(Mutex<Option<Instant>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+        let callers: Arc<Mutex<std::collections::HashMap<String, usize>>> = Default::default();
+        let w = wake.clone();
+        self.ctx.set_request_repaint_callback(move |info| {
+            let at = Instant::now() + info.delay;
+            let mut g = w.0.lock().unwrap();
+            if g.is_none_or(|t| at < t) {
+                *g = Some(at);
+            }
+            w.1.notify_all();
+        });
+        let c = callers.clone();
+        let t0 = Instant::now();
+        self.ctx.set_repaint_observer(move |info| {
+            // Seulement les demandes immédiates ou proches (une minuterie d'une minute ne réveille
+            // pas l'écran au repos) ; la pile, lue seulement dans ce banc.
+            if info.delay > Duration::from_secs(2) {
+                return;
+            }
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            if let Ok(f) = std::env::var("TENET_BENCH_BT") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                    let _ = writeln!(f, "=== {:?} à {} ms\n{bt}", info.delay, t0.elapsed().as_millis());
+                }
+            }
+            let who = bt.lines().map(str::trim).filter(|l| l.contains("tenet::") && !l.contains("bench::") && !l.contains("as eframe::epi::App>::ui")).find(|l| !l.contains("request_repaint")).map(|l| l.trim_start_matches(|c: char| c.is_ascii_digit() || c == ':' || c == ' ').to_string()).unwrap_or_else(|| "egui".into());
+            let key = format!("{who} ({})", if info.delay.is_zero() { "aussitôt".to_string() } else { format!("{} ms", info.delay.as_millis()) });
+            *c.lock().unwrap().entry(key).or_default() += 1;
+        });
+        let end = Instant::now() + d;
+        let mut frames = 0;
+        loop {
+            let at = {
+                let mut g = wake.0.lock().unwrap();
+                let from_frame = Instant::now().checked_add(self.next_delay);
+                let at = match (*g, from_frame) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (a, b) => a.or(b).unwrap_or(end),
+                };
+                let at = at.min(end);
+                // On attend l'échéance ou une demande plus proche d'un autre fil.
+                loop {
+                    let now = Instant::now();
+                    let target = g.map_or(at, |t| t.min(at));
+                    if now >= target {
+                        break;
+                    }
+                    g = wake.1.wait_timeout(g, target - now).unwrap().0;
+                }
+                *g = None;
+                at
+            };
+            if Instant::now() >= end && at >= end {
+                break;
+            }
+            // Au plus une image par période d'écran.
+            std::thread::sleep(Duration::from_millis(4));
+            self.frame(Vec::new());
+            frames += 1;
+            if Instant::now() >= end {
+                break;
+            }
+        }
+        self.ctx.set_request_repaint_callback(|_| {});
+        self.ctx.set_repaint_observer(|_| {});
+        let mut v: Vec<(String, usize)> = callers.lock().unwrap().drain().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        self.report.notes.push(format!("au repos « {} » : {frames} images en {:.0} s", self.action, d.as_secs_f64()));
+        for (who, n) in v.into_iter().take(12) {
+            self.report.notes.push(format!("   réveil × {n} : {who}"));
+        }
+        frames
     }
 
     /// Des images jusqu'au calme (plus d'image demandée, travaux de fond finis), au plus
@@ -341,17 +431,19 @@ impl Harness {
     /// Une commande, comme depuis la palette.
     pub fn cmd(&mut self, cmd: Cmd) {
         let ctx = self.ctx.clone();
-        let (t, cpu) = (Instant::now(), crate::prof::thread_cpu_ms());
+        let (t, cpu, instr) = (Instant::now(), crate::prof::thread_cpu_ms(), crate::prof::thread_instr());
         self.app.run(&ctx, cmd);
         self.carry = (t.elapsed().as_secs_f64() * 1000.0, crate::prof::thread_cpu_ms() - cpu);
+        self.carry_instr = crate::prof::thread_instr() - instr;
         self.frame(Vec::new());
     }
 
     pub fn open(&mut self, path: &Path) {
         let ctx = self.ctx.clone();
-        let (t, cpu) = (Instant::now(), crate::prof::thread_cpu_ms());
+        let (t, cpu, instr) = (Instant::now(), crate::prof::thread_cpu_ms(), crate::prof::thread_instr());
         self.app.open(&ctx, path, None);
         self.carry = (t.elapsed().as_secs_f64() * 1000.0, crate::prof::thread_cpu_ms() - cpu);
+        self.carry_instr = crate::prof::thread_instr() - instr;
         self.frame(Vec::new());
     }
 
@@ -736,6 +828,9 @@ fn bench_app() {
             let rd = r.run_delay.clone();
             out.push_str(&format!("   file d'attente de l'ordonnanceur : {:.0} ms en tout · p95 {:.2} ms · p99 {:.2} ms · pire {:.1} ms\n", rd.iter().sum::<f64>(), Report::pct(rd.clone(), 0.95), Report::pct(rd.clone(), 0.99), Report::pct(rd, 1.0)));
             out.push_str(&format!("   attente : {:.0} ms en tout ({:.0} % de l'heure) · p95 {:.2} ms · p99 {:.2} ms · pire {:.1} ms · images au-delà de 16 ms : {}\n", total, 100.0 * total / wall.max(1e-9), Report::pct(wait.clone(), 0.95), Report::pct(wait.clone(), 0.99), Report::pct(wait, 1.0), r.frames.iter().filter(|f| f.1 > 16.0).count()));
+            if r.instr.iter().any(|&i| i > 0.0) {
+                out.push_str(&format!("   instructions : médiane {:.2} M · p95 {:.2} M · total {:.0} M\n", Report::pct(r.instr.clone(), 0.5), Report::pct(r.instr.clone(), 0.95), r.instr.iter().sum::<f64>()));
+            }
             if std::env::var_os("TENET_BENCH_CPU").is_some() {
                 for a in actions {
                     let v: Vec<f64> = r.frames.iter().zip(&r.cpu).filter(|(f, _)| f.0 == a).map(|(_, c)| *c).collect();
@@ -767,7 +862,9 @@ fn bench_app() {
                 let mut lines = Vec::new();
                 for l in labels {
                     let v: Vec<f64> = frames.iter().map(|s| s.iter().filter(|x| x.0 == l).map(|x| x.1).sum::<u64>() as f64 / 1000.0).collect();
-                    if Report::pct(v.clone(), 1.0) >= 0.3 {
+                    // En instructions (millions), le seuil est plus bas : les petites étapes comptent.
+                    let floor = if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "instr") { 0.03 } else { 0.3 };
+                    if Report::pct(v.clone(), 1.0) >= floor {
                         lines.push(format!("{l} {:.2}/{:.2}/{:.1}", Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0)));
                     }
                 }

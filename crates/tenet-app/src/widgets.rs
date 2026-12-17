@@ -31,6 +31,21 @@ pub fn ease(ctx: &Context, id: Id, on: bool) -> f32 {
 }
 
 /// Le cadre des menus : fond relevé, bordure fine, rayon 8, marge 6, ombre douce.
+/// Comme `Response::on_hover_text`, le texte fait seulement quand la bulle s'affiche : une
+/// liste qui pose une bulle sur chaque ligne ne formate plus des chemins à chaque image. Avec
+/// un lecteur d'écran (le widget a un nœud d'accessibilité), le texte sert aussi de description :
+/// fait tout de suite, comme avant.
+pub fn tip(resp: Response, text: impl FnOnce() -> String) -> Response {
+    if resp.ctx.has_accesskit_node(resp.id) {
+        return resp.on_hover_text(text());
+    }
+    resp.on_hover_ui(|ui| {
+        // Comme on_hover_text : la bulle ne rétrécit pas (egui #5167).
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text()));
+    })
+}
+
 pub fn menu_frame() -> egui::Frame {
     egui::Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(8).inner_margin(6).shadow(egui::Shadow {
         offset: [0, 10],

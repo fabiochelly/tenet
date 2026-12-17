@@ -908,7 +908,7 @@ mod tests {
         let mut names: Vec<String> = Vec::new();
         for _ in 0..40 {
             h.settle(Duration::from_millis(250));
-            names = h.app.active_diagnostics().into_iter().filter(|d| d.fades()).map(|d| d.message).collect();
+            names = h.app.active_diagnostics().iter().cloned().filter(|d| d.fades()).map(|d| d.message).collect();
             if !names.is_empty() {
                 break;
             }
@@ -917,7 +917,7 @@ mod tests {
         assert!(names[0].contains("orphan") && names[0].ends_with("[PhpUnused]"), "{names:?}");
         // Le commentaire tapé au-dessus de la méthode, sur sa ligne (rien ne se décale) : elle
         // n'est plus grisée, sans attendre l'analyse.
-        let faded = |h: &mut Harness| h.app.active_diagnostics().into_iter().filter(|d| d.fades()).count();
+        let faded = |h: &mut Harness| h.app.active_diagnostics().iter().filter(|d| d.fades()).count();
         {
             let t = h.app.editor().unwrap();
             let p = t.doc.line_start(6);
