@@ -80,7 +80,7 @@ pub struct Document {
     local_marks: Option<(u64, crate::locals::LocalMarks)>,
     /// Ce que l'analyse des variables locales garde d'une version à la suivante (voir
     /// `locals::analyze_reusing`).
-    local_reuse: crate::locals::Reuse,
+    local_reuse: std::sync::Arc<std::sync::Mutex<crate::locals::Reuse>>,
     version: u64,
     /// Versions dues à une analyse reprise d'un autre fil, le texte restant le même (voir
     /// `text_version`).
@@ -1274,7 +1274,17 @@ impl Document {
         let n = self.len_lines();
         let view = self.rope.line_to_byte(line.saturating_sub(40).min(n))..self.rope.line_to_byte((line + 40).min(n));
         let syntax = self.syntax.as_mut()?;
-        syntax.set_shown(shown, &self.rope, view, after)
+        let left = syntax.set_shown(shown, &self.rope, view, after);
+        // Rangé : ce que gardent les analyses d'une version à l'autre tient l'arbre complet en
+        // vie (et une copie du texte) ; oublié, il sera refait à la première analyse.
+        // (Une analyse en cours sur un autre fil le tient : ce sera à une image suivante.)
+        if !shown && self.windowed() {
+            self.outline_reuse = None;
+            if let Ok(mut reuse) = self.local_reuse.try_lock() {
+                *reuse = Default::default();
+            }
+        }
+        left
     }
 
     /// Gros fichier (voir `window`) : la structure, les erreurs et les fins de blocs viennent
@@ -1507,7 +1517,8 @@ impl Document {
             let marks = match self.tree() {
                 Some(tree) => {
                     let src = self.rope.to_string();
-                    let m = crate::locals::analyze_reusing(self.language, &tree, src.as_bytes(), &mut self.local_reuse);
+                    let mut reuse = self.local_reuse.lock().unwrap_or_else(|e| e.into_inner());
+                    let m = crate::locals::analyze_reusing(self.language, &tree, src.as_bytes(), &mut reuse);
                     marks_in_chars(&self.rope, m)
                 }
                 None => Default::default(),
@@ -1520,7 +1531,7 @@ impl Document {
     /// Le texte et l'arbre de cette version, à analyser sur un autre fil (copie bon marché :
     /// la corde et l'arbre sont partagés).
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { rope: self.rope.clone(), tree: self.tree(), language: self.language, version: self.version }
+        Snapshot { rope: self.rope.clone(), tree: self.tree(), language: self.language, version: self.version, local_reuse: self.local_reuse.clone() }
     }
 
     /// La classe qui contient une ligne (la plus interne), ou "".
@@ -3299,6 +3310,9 @@ pub struct Snapshot {
     pub tree: Option<tree_sitter::Tree>,
     pub language: Language,
     pub version: u64,
+    /// Ce que l'analyse des variables locales du document garde d'une version à la suivante
+    /// (voir `locals::analyze_reusing`), partagé avec lui.
+    local_reuse: std::sync::Arc<std::sync::Mutex<crate::locals::Reuse>>,
 }
 
 /// Les marques de `locals` (en octets) en caractères de `rope`.
@@ -3312,11 +3326,15 @@ fn marks_in_chars(rope: &Rope, mut m: crate::locals::LocalMarks) -> crate::local
 }
 
 impl Snapshot {
-    /// Comme `Document::local_marks` (positions en caractères).
+    /// Comme `Document::local_marks` (positions en caractères), en reprenant les marques des
+    /// portées que les modifications n'ont pas touchées (le même travail que le document : une
+    /// frappe dans un fichier de 10 Mo ne refait que sa méthode, au lieu d'un relevé de tout
+    /// l'arbre, 620 ms et 240 Mo).
     pub fn local_marks(&self) -> crate::locals::LocalMarks {
         let Some(tree) = &self.tree else { return Default::default() };
         let src = self.rope.to_string();
-        marks_in_chars(&self.rope, crate::locals::analyze(self.language, tree.root_node(), src.as_bytes()))
+        let mut reuse = self.local_reuse.lock().unwrap_or_else(|e| e.into_inner());
+        marks_in_chars(&self.rope, crate::locals::analyze_reusing(self.language, tree, src.as_bytes(), &mut reuse))
     }
 
     /// Comme `Document::signatures`.

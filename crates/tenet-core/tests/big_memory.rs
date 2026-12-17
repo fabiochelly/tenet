@@ -153,3 +153,61 @@ fn big_files_memory() {
         t.elapsed().as_secs_f64()
     );
 }
+
+/// Remet à zéro le pic de mémoire résidente du processus (VmHWM).
+fn reset_peak() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+/// Ce que coûte en mémoire chaque analyse du fichier entier faite sur l'arbre complet de
+/// l'onglet affiché (pic au-dessus de la mémoire résidente d'avant, en Mo), et le temps.
+///
+///   TENET_BIG_FILE=/chemin/gros.php cargo test --profile fast -p tenet-core --test big_memory \
+///     big_analyses_memory -- --ignored --nocapture
+#[test]
+#[ignore]
+fn big_analyses_memory() {
+    // SAFETY : aucune allocation de Tree-sitter n'existe encore dans ce processus.
+    unsafe {
+        tree_sitter::set_allocator(Some(tree_sitter::Allocator { malloc: ts_malloc, calloc: ts_calloc, realloc: ts_realloc, free: ts_free }));
+    }
+    let Ok(path) = std::env::var("TENET_BIG_FILE") else { return };
+    let mut docs = vec![Document::open(std::path::Path::new(&path)).unwrap()];
+    settle(&mut docs);
+    let doc = &mut docs[0];
+    // SAFETY: rend à l'OS les pages libres de mimalloc.
+    unsafe { mi_collect(true) };
+    println!("document : {} ; arbres {:.0} Mo ; résident {:.0} Mo", if doc.windowed() { "en fenêtre" } else { "arbre complet" }, mb(LIVE.load(Ordering::Relaxed)), status_mb("VmRSS:"));
+    let step = |label: &str, f: &mut dyn FnMut() -> usize| {
+        // SAFETY: comme plus haut.
+        unsafe { mi_collect(true) };
+        let before = status_mb("VmRSS:");
+        reset_peak();
+        let t = Instant::now();
+        let n = f();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!("{label:<28} pic +{:>5.0} Mo · {ms:>7.1} ms · {n}", status_mb("VmHWM:") - before);
+    };
+    let snap = doc.snapshot();
+    step("local_marks (froid)", &mut || snap.local_marks().unused.len());
+    drop(snap);
+    // Une frappe au milieu : seule sa portée est refaite.
+    let line = doc.len_lines() / 2;
+    let p = doc.line_start(line);
+    doc.apply(vec![(p..p, "$x = 1;\n".into())], tenet_core::history::Kind::Other);
+    settle(&mut docs);
+    let doc = &mut docs[0];
+    let snap = doc.snapshot();
+    step("local_marks (après frappe)", &mut || snap.local_marks().unused.len());
+    step("signatures", &mut || snap.signatures().len());
+    step("sql_strings", &mut || snap.sql_strings().len());
+    step("outline", &mut || doc.outline_sync().len());
+    step("syntax_errors", &mut || doc.syntax_errors().len());
+    let tree = doc.tree().unwrap();
+    let text = doc.rope.to_string();
+    step("Flat::new", &mut || tenet_core::flat::Flat::new(tree.root_node()).len());
+    step("phpcheck::declarations_flat", &mut || {
+        let flat = tenet_core::flat::Flat::new(tree.root_node());
+        tenet_core::phpcheck::declarations_flat(&flat, text.as_bytes()).classes.len()
+    });
+}
