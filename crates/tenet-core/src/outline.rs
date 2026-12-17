@@ -194,7 +194,7 @@ pub(crate) fn outline_keyed(config: &crate::syntax::LangConfig, language: Langua
     let mut items = match simple_patterns(language) {
         Some(patterns) => {
             let mut empty = std::collections::HashSet::new();
-            let items = outline_walk(tree, patterns, rope, reuse.as_ref().map(|r| &r.empty), &mut empty);
+            let items = outline_walk(tree, patterns, declaration_words(language), rope, reuse.as_ref().map(|r| &r.empty), &mut empty);
             *reuse = Some(Reuse { _tree: tree.clone(), empty });
             items
         }
@@ -209,10 +209,50 @@ fn key_of(node: Node) -> DeclKey {
     (node.start_byte(), node.kind_id())
 }
 
+/// Les mots dont chaque déclaration cherchée par `simple_patterns` contient au moins un, en
+/// minuscules (`function`, `class`… ; PHP les accepte en majuscules) : un sous-arbre dont le
+/// texte n'en contient aucun n'a pas de déclaration. None : pas de tel mot (une méthode
+/// JavaScript n'a pas de mot-clé).
+fn declaration_words(lang: Language) -> Option<&'static [&'static str]> {
+    match lang {
+        Language::Php => Some(&["function", "class", "interface", "trait", "enum"]),
+        Language::Python => Some(&["def", "class"]),
+        _ => None,
+    }
+}
+
+/// Les octets où commence un de `words` dans `range` du texte (sans tenir compte de la casse),
+/// triés : un sous-arbre en contient un si l'une de ces places tombe dans son étendue.
+fn word_starts(rope: &Rope, range: std::ops::Range<usize>, words: &[&str]) -> Vec<usize> {
+    let range = range.start.min(rope.len_bytes())..range.end.min(rope.len_bytes());
+    let mut lower = Vec::with_capacity(range.len());
+    for chunk in rope.byte_slice(range.clone()).chunks() {
+        lower.extend(chunk.bytes().map(|b| b.to_ascii_lowercase()));
+    }
+    let mut at: Vec<usize> = words.iter().flat_map(|w| memchr::memmem::find_iter(&lower, w.as_bytes()).map(|i| range.start + i).collect::<Vec<_>>()).collect();
+    at.sort_unstable();
+    at
+}
+
+/// Une des places `starts` (triées) dans `range` ?
+fn mentions(starts: &[usize], range: std::ops::Range<usize>) -> bool {
+    starts.get(starts.partition_point(|&s| s < range.start)).is_some_and(|&s| s < range.end)
+}
+
+/// Taille (octets) au-delà de laquelle un parcours repris (`skip`) ne lit pas le texte d'un
+/// sous-arbre : la racine et les classes changent à chaque frappe, le corps d'une méthode
+/// rarement plus de quelques Ko.
+const SCAN_MAX_BYTES: usize = 64 * 1024;
+
 /// La structure par un parcours de l'arbre (équivalent de la requête pour `patterns`).
 /// `skip` : sous-arbres connus pour ne rien contenir (voir `Reuse`) ; `empty` reçoit ceux de
-/// ce parcours.
-fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, skip: Option<&std::collections::HashSet<usize>>, empty: &mut std::collections::HashSet<usize>) -> Vec<(OutlineItem, DeclKey)> {
+/// ce parcours. `words` (voir `declaration_words`) : au premier parcours, un sous-arbre dont le
+/// texte n'en contient aucun n'est pas parcouru (le corps de la plupart des méthodes : le premier parcours d'un
+/// fichier en devient plusieurs fois plus court).
+fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], words: Option<&[&str]>, rope: &Rope, skip: Option<&std::collections::HashSet<usize>>, empty: &mut std::collections::HashSet<usize>) -> Vec<(OutlineItem, DeclKey)> {
+    // Au premier parcours, les places des mots dans tout le texte ; les suivants reprennent ses
+    // sous-arbres vides (`skip`) et ne lisent que le texte des sous-arbres changés, assez petits.
+    let starts = words.filter(|_| skip.is_none()).map(|w| word_starts(rope, tree.root_node().byte_range(), w));
     let mut items = Vec::new();
     let mut cursor = tree.walk();
     let mut ancestors: Vec<Node> = Vec::new();
@@ -247,8 +287,16 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], rope: &Rope, s
             };
             items.push((item(node, name, kind, &ancestors, rope, Some(top)), key_of(node)));
         }
-        if skip.is_some_and(|s| s.contains(&node.id())) {
-            empty.insert(node.id());
+        let unmentioned = || match (&starts, words) {
+            (Some(s), _) => node.child_count() > 0 && !mentions(s, node.byte_range()),
+            (None, Some(w)) => node.descendant_count() >= REUSE_MIN_NODES && node.byte_range().len() <= SCAN_MAX_BYTES && word_starts(rope, node.byte_range(), w).is_empty(),
+            (None, None) => false,
+        };
+        let reused = skip.is_some_and(|s| s.contains(&node.id()));
+        if reused || unmentioned() {
+            if reused || node.descendant_count() >= REUSE_MIN_NODES {
+                empty.insert(node.id());
+            }
         } else if cursor.goto_first_child() {
             ancestors.push(node);
             found_before.push(items.len());
@@ -322,7 +370,7 @@ mod tests {
             v.dedup_by(|a, b| a.0.line == b.0.line && a.0.name == b.0.name);
             v.into_iter().map(|(i, k)| (i.kind, i.name, i.line, i.top_line, i.end_line, i.depth, k)).collect::<Vec<_>>()
         };
-        let fast = key(outline_walk(tree, simple_patterns(lang).unwrap(), &rope, None, &mut Default::default()));
+        let fast = key(outline_walk(tree, simple_patterns(lang).unwrap(), declaration_words(lang), &rope, None, &mut Default::default()));
         let slow = key(outline_query(query, tree, &rope));
         assert_eq!(fast, slow, "{lang:?}");
         fast.len()
@@ -332,6 +380,16 @@ mod tests {
     fn walk_matches_query() {
         assert_eq!(same(Language::Php, "<?php\nclass A { function f() {} }\n"), 2);
         same(Language::Php, "<?php\n/** doc */\nclass A extends B {\n  // c\n  public function f() { function g() {} $x = new class { function h() {} }; }\n}\ninterface I { function i(); }\ntrait T {}\nenum E {}\nfunction top() {}\n");
+        // Déclarations au fond de longs corps (sous-arbres parcourus parce que leur texte nomme
+        // une déclaration), mots-clés en majuscules, corps sans déclaration (non parcourus).
+        let body: String = (0..40).map(|i| format!("    $x{i} = foo($a, [1, 2, 3], 'b' . $c->d({i}));\n")).collect();
+        let php = format!("<?php\nclass A {{\n  // c\n  public function f() {{\n{body}    if ($x) {{\n{body}      FUNCTION inner() {{ return 1; }}\n      Class Late {{ Public Function m() {{}} }}\n    }}\n  }}\n  /** d */\n  function g() {{\n{body}  }}\n  function h() {{ $f = function () {{ return 2; }}; }}\n}}\nINTERFACE I {{ function i(); }}\n");
+        assert_eq!(same(Language::Php, &php), 9);
+        for broken in ["<?php\nclass A {\n  public foo() {}\n  public static bar($x) { return 1; }\n  private fonction baz() {}\n}\n", "<?php\nclass A {\n  public function () {}\n  function\n}\n", "<?php\nA { function f() {} }\nfoo() { $x = 1; }\n"] {
+            let bodies: String = (0..20).map(|i| format!("  public m{i}() {{\n{body}  }}\n")).collect();
+            same(Language::Php, broken);
+            same(Language::Php, &format!("<?php\nclass B {{\n{bodies}}}\n{}", &broken[6..]));
+        }
         same(Language::Python, "class A:\n    @dec\n    def f(self):\n        def g():\n            pass\n\ndef top():\n    pass\n");
         same(Language::JavaScript, "class A { m() {} }\nfunction f() { function g() {} }\nfunction* gen() {}\n");
         same(Language::TypeScript, "interface I { x: number }\nclass A { m(): void {} }\nfunction f(): void {}\n");
@@ -435,5 +493,52 @@ mod deep_tests {
             .join()
             .unwrap();
         assert_eq!(n, N + 1);
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    /// La structure reprise d'un parcours à l'autre (sous-arbres vides gardés, texte lu) est
+    /// celle d'un parcours complet du même arbre, modification après modification (l'arbre
+    /// d'une analyse reprise peut différer d'une analyse neuve dans un texte cassé : on compare
+    /// sur le même). `TENET_OUTLINE_FILE=a.php cargo test -p tenet-core incremental_walk_real --
+    /// --ignored`.
+    #[test]
+    #[ignore]
+    fn incremental_walk_real() {
+        let Ok(path) = std::env::var("TENET_OUTLINE_FILE") else { return };
+        let src = std::fs::read_to_string(&path).unwrap();
+        let lang = Language::from_path(std::path::Path::new(&path));
+        let Some(patterns) = simple_patterns(lang) else { return };
+        let mut d = crate::Document::new(&src, lang);
+        let key = |v: Vec<OutlineItem>| v.into_iter().map(|i| (i.kind, i.name, i.line, i.top_line, i.end_line, i.depth)).collect::<Vec<_>>();
+        let inserts = ["x", "\n", "}", "{", "function f() {}\n", "/** c */\n", "class K { function m() {} }\n", "  ", "'", "/*", "*/", "FUNCTION z() {", "\"", "$f = function () { return 1; };", "def g():\n    pass\n"];
+        // Pseudo-hasard reproductible.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        d.outline();
+        for step in 0..300 {
+            let len = d.rope.len_chars();
+            let at = next(len + 1);
+            if next(3) == 0 && len > 0 {
+                let end = (at + 1 + next(40)).min(len);
+                d.apply(vec![(at.min(end)..end, String::new())], crate::history::Kind::Other);
+            } else {
+                d.apply(vec![(at..at, inserts[next(inserts.len())].to_string())], crate::history::Kind::Other);
+            }
+            let got = key(d.outline().to_vec());
+            let tree = d.tree().unwrap();
+            let mut whole = outline_walk(&tree, patterns, None, &d.rope, None, &mut Default::default());
+            whole.sort_by_key(|i| i.0.line);
+            whole.dedup_by(|a, b| a.0.line == b.0.line && a.0.name == b.0.name);
+            assert_eq!(got, key(whole.into_iter().map(|x| x.0).collect()), "étape {step}");
+        }
     }
 }
