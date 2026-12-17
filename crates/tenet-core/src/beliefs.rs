@@ -81,6 +81,9 @@ pub struct Norms {
     guard_methods: HashSet<String>,
     /// (classe, attribut) → (points d'entrée contrôlés, total).
     classes: HashMap<(String, String), (u32, u32)>,
+    /// Le nom seul (après `::` ou `->`) des appelés qui ont une norme de résultat active (sauf
+    /// `db::row`) : un appel d'un autre nom n'a pas à être identifié.
+    ret_names: HashSet<String>,
     /// Norme active → un cas du projet qui la suit (fichier, ligne depuis 0).
     examples: HashMap<String, (PathBuf, u32)>,
     /// L'empreinte des normes actives : quand elle change, tout le projet est revérifié.
@@ -162,6 +165,7 @@ impl Norms {
         keys.hash(&mut h);
         sql_norm(n.sql).hash(&mut h);
         n.print = h.finish();
+        n.ret_names = n.returns.iter().filter(|(k, v)| *k != "db::row" && n.return_norm(v)).map(|(k, _)| k.rsplit([':', '>']).next().unwrap_or(k).to_string()).collect();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for m in [&n.returns, &n.pairs] {
             let mut v: Vec<(&String, &(u32, u32))> = m.iter().collect();
@@ -242,6 +246,21 @@ impl<'a> Want<'a> {
             Want::All => true,
             Want::Deviations { norms, .. } => callee != "db::row" && norms.returns.get(callee).is_some_and(|v| norms.return_norm(v)),
         }
+    }
+
+    /// L'appel `n` peut-il être celui d'un appelé pour lequel [`Self::ret`] répond oui ? Son nom
+    /// seul, tel que [`callee`] l'écrit, comparé avant de chercher l'appelé entier.
+    fn may_ret(self, n: Node, src: &[u8]) -> bool {
+        let Want::Deviations { norms, .. } = self else { return true };
+        if norms.ret_names.is_empty() {
+            return false;
+        }
+        let name = match kind(n) {
+            "function_call_expression" => field(n, "function").filter(|f| matches!(kind(*f), "name" | "qualified_name")).map(|f| short(text(f, src))),
+            "scoped_call_expression" | "member_call_expression" => field(n, "name").map(|m| text(m, src).to_lowercase()),
+            _ => None,
+        };
+        name.is_some_and(|m| norms.ret_names.contains(&m))
     }
 
     /// Une ouverture `opener` sans sa fermeture peut faire un constat.
@@ -434,7 +453,8 @@ fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, 
     for (i, a) in nodes.iter().enumerate() {
         // Lecture directe du résultat : `f()['a']`, `f()->m()`.
         if is_call_kind(kinds[i]) {
-            if let Some(k) = learned_callee(flat, *a, src)
+            if want.may_ret(*a, src)
+                && let Some(k) = learned_callee(flat, *a, src)
                 && want.ret(&k)
                 && let Some((d, safe)) = deref(flat, *a, src)
             {
@@ -446,7 +466,7 @@ fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, 
             continue;
         }
         let (Some(left), Some(right)) = (field(a, "left"), field(a, "right")) else { continue };
-        if kind(left) != "variable_name" || !is_call(right) {
+        if kind(left) != "variable_name" || !is_call(right) || !want.may_ret(right, src) {
             continue;
         }
         let Some(k) = learned_callee(flat, right, src).filter(|k| want.ret(k)) else { continue };
