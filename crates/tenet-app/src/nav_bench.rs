@@ -161,6 +161,64 @@ fn nav_bench() {
     let index = Arc::new(crate::project::build(&root, &settings));
     println!("index : {} fichiers, {} symboles en {:.0} ms", index.files.len(), index.symbols.len(), t.elapsed().as_secs_f64() * 1000.0);
 
+    if on("remplacer") {
+        // « Tout remplacer » sur des milliers de fichiers (une copie des fichiers PHP et JS du
+        // projet, refaite à chaque passe) : un fil (comme avant) puis plusieurs.
+        let mut rels: Vec<&PathBuf> = index.files.keys().collect();
+        rels.sort();
+        let copy = std::env::temp_dir().join(format!("tenet-nav-bench-replace-{}", std::process::id()));
+        let q = crate::search::Query { text: "function".into(), ..Default::default() };
+        let re = q.build().unwrap();
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&copy);
+            rels.iter()
+                .map(|r| {
+                    let to = copy.join(r);
+                    let _ = std::fs::create_dir_all(to.parent().unwrap());
+                    let _ = std::fs::copy(root.join(r), &to);
+                    to
+                })
+                .collect::<Vec<PathBuf>>()
+        };
+        for (label, parallel) in [("un fil", false), ("plusieurs fils", true)] {
+            let (mut mi, mut cpu, mut wall, mut prints) = (Vec::new(), Vec::new(), Vec::new(), std::collections::BTreeSet::new());
+            let mut n = 0;
+            for _ in 0..rounds {
+                let paths = fresh();
+                n = paths.len();
+                let (i0, c0, t0) = (instr.now(), cpu_ms(), Instant::now());
+                let got: Vec<Result<usize, ()>> = if parallel { crate::search::replace_on_disk(&paths, &re, &q, "fn") } else { paths
+                        .iter()
+                        .map(|path| {
+                            // La boucle d'avant, fichier par fichier sur ce fil.
+                            let text = std::fs::read_to_string(path).map_err(|_| ())?;
+                            let n = re.find_iter(&text).count();
+                            if n == 0 {
+                                return Ok(0);
+                            }
+                            let new = re.replace_all(&text, |c: &regex::Captures| q.expand(c, "fn")).into_owned();
+                            let tmp = path.with_extension("tenet-tmp");
+                            let perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
+                            let ok = std::fs::write(&tmp, new).is_ok() && perms.is_none_or(|p| std::fs::set_permissions(&tmp, p).is_ok()) && std::fs::rename(&tmp, path).is_ok();
+                            if ok { Ok(n) } else { Err(()) }
+                        })
+                        .collect() };
+                wall.push(t0.elapsed().as_secs_f64() * 1000.0);
+                std::thread::sleep(Duration::from_millis(20));
+                mi.push(instr.now() - i0);
+                cpu.push(cpu_ms() - c0);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                got.hash(&mut h);
+                for p in &paths {
+                    std::fs::read(p).ok().hash(&mut h);
+                }
+                prints.insert(h.finish());
+            }
+            println!("{:>9.1} M instr. {:>8.1} ms proc. {:>8.1} ms  remplacer « function » dans {n} fichiers ({label})  [{} empreinte(s) {:x?}]", median(mi), median(cpu), median(wall), prints.len(), prints.first());
+        }
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
     if on("familles") {
         let paths: Vec<&PathBuf> = index.files.keys().collect();
         measure(&format!("Language::from_path de {} chemins", paths.len()), rounds, &instr, &mut || paths.iter().filter(|p| Family::of(tenet_core::Language::from_path(p)) == Some(Family::Php)).count() as u64);

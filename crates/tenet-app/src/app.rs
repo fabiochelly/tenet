@@ -4337,6 +4337,9 @@ impl App {
         let mut texts: Vec<(PathBuf, String)> = Vec::new();
         let root = self.root.clone();
         let rel = |p: &Path| p.strip_prefix(&root).unwrap_or(p).to_path_buf();
+        // Les onglets ouverts d'abord (dans l'éditeur, annulables) ; les autres fichiers ensuite,
+        // sur le disque, sur plusieurs fils ([`search::replace_on_disk`]).
+        let mut on_disk: Vec<PathBuf> = Vec::new();
         for path in paths {
             let open_tab = self.tabs.iter_mut().find_map(|t| match t {
                 Tab::Editor(e) if e.doc.path.as_deref() == Some(&path) => Some(e),
@@ -4366,28 +4369,20 @@ impl App {
                 }
                 continue;
             }
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let n = re.find_iter(&text).count();
-                    if n > 0 {
-                        let new = re.replace_all(&text, |c: &regex::Captures| q.expand(c, &with)).into_owned();
-                        let tmp = path.with_extension("tenet-tmp");
-                        let perms = std::fs::metadata(&path).map(|m| m.permissions()).ok();
-                        let ok = std::fs::write(&tmp, new).is_ok() && perms.is_none_or(|p| std::fs::set_permissions(&tmp, p).is_ok()) && std::fs::rename(&tmp, &path).is_ok();
-                        if ok {
-                            count += n;
-                            files += 1;
-                            self.indexer.update_file(&self.root, &path);
-                        } else {
-                            let _ = std::fs::remove_file(&tmp);
-                            errors.push(path.display().to_string());
-                        }
-                        results.insert(rel(&path), ok);
-                    }
+            on_disk.push(path);
+        }
+        for (path, done) in on_disk.iter().zip(search::replace_on_disk(&on_disk, &re, &q, &with)) {
+            match done {
+                Ok(0) => {}
+                Ok(n) => {
+                    count += n;
+                    files += 1;
+                    self.indexer.update_file(&self.root, path);
+                    results.insert(rel(path), true);
                 }
-                Err(_) => {
+                Err(()) => {
                     errors.push(path.display().to_string());
-                    results.insert(rel(&path), false);
+                    results.insert(rel(path), false);
                 }
             }
         }
