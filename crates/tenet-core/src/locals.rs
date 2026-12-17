@@ -253,49 +253,199 @@ fn js_scope(flat: &Flat, scope: usize, src: &[u8], marks: &mut LocalMarks) {
     }
 }
 
-/// Instructions qui suivent une sortie dans le même bloc.
-fn unreachable(flat: &Flat, src: &[u8], lang: Language, out: &mut Vec<Range<usize>>) {
-    let blocks: &[&str] = match lang {
+/// Les blocs d'instructions où chercher du code après une sortie.
+fn blocks(lang: Language) -> &'static [&'static str] {
+    match lang {
         Language::Php => &["compound_statement", "case_statement", "default_statement"],
         _ => &["statement_block", "switch_case", "switch_default"],
-    };
-    each(flat, blocks, &mut |block| {
-        let mut dead_from: Option<usize> = None;
-        let mut end = 0;
-        for st in flat.children(block) {
-            let (sn, kind) = (flat.node(st), flat.kind_at(st));
-            if dead_from.is_some() {
-                if !matches!(kind, "comment" | "function_definition" | "function_declaration" | "class_declaration") {
-                    end = sn.end_byte();
-                }
-                continue;
+    }
+}
+
+/// Instructions qui suivent une sortie dans le même bloc.
+fn unreachable(flat: &Flat, src: &[u8], lang: Language, out: &mut Vec<Range<usize>>) {
+    each(flat, blocks(lang), &mut |block| dead_code(flat_statements(flat, block), src, out));
+}
+
+/// Une instruction d'un bloc : le nœud, sa sorte et, pour une expression, son premier enfant
+/// nommé et la sorte de celui-ci.
+type Statement<'t> = (Node<'t>, &'t str, Option<(Node<'t>, &'t str)>);
+
+/// Les instructions du bloc de rang `block`, lues dans le relevé.
+fn flat_statements<'a, 't>(flat: &'a Flat<'t>, block: usize) -> impl Iterator<Item = Statement<'t>> + 'a {
+    flat.children(block).map(|i| {
+        let kind = flat.kind_at(i);
+        let first = if kind == "expression_statement" { flat.children(i).next().map(|e| (flat.node(e), flat.kind_at(e))) } else { None };
+        (flat.node(i), kind, first)
+    })
+}
+
+/// Les instructions d'un bloc qui suivent une sortie (de la première morte, commentaires
+/// sautés, à la fin de la dernière).
+fn dead_code<'t>(statements: impl Iterator<Item = Statement<'t>>, src: &[u8], out: &mut Vec<Range<usize>>) {
+    let mut dead_from: Option<usize> = None;
+    let mut first = None;
+    let mut end = 0;
+    for (st, kind, expr) in statements {
+        if let Some(from) = dead_from {
+            if first.is_none() && st.start_byte() >= from && kind != "comment" {
+                first = Some(st.start_byte());
             }
-            let exits = match kind {
-                "return_statement" | "break_statement" | "continue_statement" | "throw_statement" => true,
-                "expression_statement" => flat.children(st).next().is_some_and(|e| match flat.kind_at(e) {
-                    "throw_expression" | "exit_statement" => true,
-                    "function_call_expression" => field(flat.node(e), "function").is_some_and(|f| matches!(text(f, src), "exit" | "die")),
-                    _ => false,
-                }),
-                "exit_statement" => true,
+            if !matches!(kind, "comment" | "function_definition" | "function_declaration" | "class_declaration") {
+                end = st.end_byte();
+            }
+            continue;
+        }
+        let exits = match kind {
+            "return_statement" | "break_statement" | "continue_statement" | "throw_statement" => true,
+            "expression_statement" => expr.is_some_and(|(e, kind)| match kind {
+                "throw_expression" | "exit_statement" => true,
+                "function_call_expression" => field(e, "function").is_some_and(|f| matches!(text(f, src), "exit" | "die")),
                 _ => false,
-            };
-            if exits {
-                dead_from = Some(sn.end_byte());
+            }),
+            "exit_statement" => true,
+            _ => false,
+        };
+        if exits {
+            dead_from = Some(st.end_byte());
+        }
+    }
+    // Depuis le début de la première instruction morte.
+    if let Some(f) = first
+        && end > 0
+        && f < end
+    {
+        out.push(f..end);
+    }
+}
+
+/// Ce qu'une analyse garde pour la suivante : les marques de chaque grand nœud de l'arbre
+/// (relatives à son début), l'arbre lui-même et son texte. Une frappe ne change qu'un chemin
+/// de l'arbre : Tree-sitter reprend tels quels les sous-arbres d'à côté (les autres méthodes,
+/// les autres instructions), dont les marques se relisent ici décalées au lieu de tout
+/// reparcourir (des milliers de nœuds : 8 M d'instructions par frappe sur 500 lignes de PHP).
+#[derive(Default)]
+pub struct Reuse {
+    lang: Option<Language>,
+    /// L'arbre de l'analyse précédente, gardé en vie : ses sous-arbres (les clés de `units`)
+    /// ne peuvent être ni libérés ni modifiés, ni leur adresse reprise par un autre.
+    _tree: Option<tree_sitter::Tree>,
+    src: Vec<u8>,
+    units: HashMap<usize, Unit>,
+}
+
+/// Les marques d'un grand nœud, relatives à son début.
+#[derive(Clone)]
+struct Unit {
+    start: usize,
+    len: usize,
+    kind: u16,
+    marks: LocalMarks,
+}
+
+/// Un nœud d'au moins tant d'octets garde ses marques pour l'analyse suivante.
+const UNIT_BYTES: usize = 128;
+
+/// Le sous-arbre de Tree-sitter derrière `n` (l'adresse de ses données) : Tree-sitter le
+/// partage entre l'arbre précédent et le suivant quand une modification ne le touche pas.
+/// `Node::id` ne suffit pas : c'est la place du sous-arbre chez son parent, qui change dès que
+/// le parent est recopié (tout le chemin de la modification).
+fn subtree_key(n: Node) -> usize {
+    // SAFETY: `Node::id` est l'adresse d'un `Subtree` de l'arbre (vivant tant que `n` l'est),
+    // une valeur de 8 octets : un pointeur vers les données du sous-arbre (ou, pour une petite
+    // feuille, les données elles-mêmes : jamais demandé ici, `n` a des enfants). Seule la
+    // valeur est lue, pour servir de clé ; une clé retrouvée est encore vérifiée (sorte,
+    // longueur et texte identiques).
+    unsafe { std::ptr::read_unaligned(n.id() as *const usize) }
+}
+
+/// Comme [`analyze`], en reprenant de `reuse` les marques des grands nœuds que la modification
+/// n'a pas touchés (même sous-arbre de Tree-sitter, même sorte, même texte), puis en y gardant
+/// celles de cet arbre-ci pour la fois suivante. Même résultat qu'`analyze` : les marques d'un
+/// nœud ne dépendent que de lui et de ses descendants (une portée, un bloc et ce qu'ils
+/// contiennent).
+pub fn analyze_reusing(lang: Language, tree: &tree_sitter::Tree, src: &[u8], reuse: &mut Reuse) -> LocalMarks {
+    let mut marks = LocalMarks::default();
+    let scopes = match lang {
+        Language::Php => PHP_SCOPES,
+        Language::JavaScript | Language::TypeScript | Language::Tsx => JS_SCOPES,
+        _ => {
+            *reuse = Reuse::default();
+            return marks;
+        }
+    };
+    if reuse.lang != Some(lang) {
+        reuse.units.clear();
+    }
+    let blocks = blocks(lang);
+    enum Step<'t> {
+        Enter(Node<'t>),
+        /// Fin d'un grand nœud : les marques ajoutées depuis ces longueurs sont les siennes.
+        Leave(Node<'t>, usize, [usize; 3]),
+    }
+    let mut units: HashMap<usize, Unit> = HashMap::new();
+    let mut cursor = tree.walk();
+    let mut block_cursor = tree.walk();
+    let mut stack = vec![Step::Enter(tree.root_node())];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(n) => {
+                let range = n.byte_range();
+                let unit = range.len() >= UNIT_BYTES && n.child_count() > 0;
+                let key = if unit { subtree_key(n) } else { 0 };
+                if unit
+                    && let Some(u) = reuse.units.get(&key)
+                    && u.kind == n.kind_id()
+                    && u.len == range.len()
+                    && reuse.src.get(u.start..u.start + u.len) == src.get(range.clone())
+                {
+                    let at = range.start;
+                    marks.unused.extend(u.marks.unused.iter().map(|r| r.start + at..r.end + at));
+                    marks.reassigned.extend(u.marks.reassigned.iter().map(|r| r.start + at..r.end + at));
+                    marks.unreachable.extend(u.marks.unreachable.iter().map(|r| r.start + at..r.end + at));
+                    units.insert(key, Unit { start: at, ..u.clone() });
+                    continue;
+                }
+                if unit {
+                    stack.push(Step::Leave(n, key, [marks.unused.len(), marks.reassigned.len(), marks.unreachable.len()]));
+                }
+                let kind = flat::kind(n);
+                if scopes.contains(&kind) {
+                    // Une portée à refaire : relevée une fois, ses variables, ses portées
+                    // imbriquées et ses blocs se lisent dans le relevé, sans redescendre dans
+                    // l'arbre (ses grands nœuds ne gardent rien : la portée sera refaite entière
+                    // si elle change encore).
+                    let flat = Flat::new(n);
+                    each(&flat, scopes, &mut |scope| match lang {
+                        Language::Php => php_scope(&flat, scope, src, &mut marks),
+                        _ => js_scope(&flat, scope, src, &mut marks),
+                    });
+                    each(&flat, blocks, &mut |block| dead_code(flat_statements(&flat, block), src, &mut marks.unreachable));
+                    continue;
+                }
+                if blocks.contains(&kind) {
+                    let statements = n.named_children(&mut block_cursor).map(|st| {
+                        let kind = flat::kind(st);
+                        (st, kind, if kind == "expression_statement" { st.named_child(0).map(|e| (e, flat::kind(e))) } else { None })
+                    });
+                    dead_code(statements, src, &mut marks.unreachable);
+                }
+                let from = stack.len();
+                stack.extend(n.named_children(&mut cursor).map(Step::Enter));
+                stack[from..].reverse();
+            }
+            Step::Leave(n, key, at) => {
+                let start = n.start_byte();
+                let rel = |v: &[Range<usize>]| v.iter().map(|r| r.start - start..r.end - start).collect();
+                let marks = LocalMarks { unused: rel(&marks.unused[at[0]..]), reassigned: rel(&marks.reassigned[at[1]..]), unreachable: rel(&marks.unreachable[at[2]..]) };
+                units.insert(key, Unit { start, len: n.end_byte() - start, kind: n.kind_id(), marks });
             }
         }
-        if let Some(from) = dead_from
-            && end > 0
-        {
-            // Depuis le début de la première instruction morte.
-            let first = flat.children(block).map(|s| (flat.node(s), flat.kind_at(s))).find(|(s, kind)| s.start_byte() >= from && *kind != "comment").map(|(s, _)| s.start_byte());
-            if let Some(f) = first
-                && f < end
-            {
-                out.push(f..end);
-            }
-        }
-    });
+    }
+    marks.unused.sort_by_key(|r| r.start);
+    marks.reassigned.sort_by_key(|r| r.start);
+    marks.unreachable.sort_by_key(|r| r.start);
+    *reuse = Reuse { lang: Some(lang), _tree: Some(tree.clone()), src: src.to_vec(), units };
+    marks
 }
 
 #[cfg(test)]
@@ -322,6 +472,37 @@ mod tests {
         // compact() : rien n'est signalé.
         let (unused, _, _) = marks(Language::Php, "<?php\nfunction g() { $a = 1; return compact('a'); }\n");
         assert!(unused.is_empty());
+    }
+
+    /// Après chaque modification, les marques reprises de l'analyse précédente sont celles
+    /// d'une analyse complète : frappe dans une méthode, accolade qui déplace tout, sortie
+    /// ajoutée, retour en arrière.
+    #[test]
+    fn reusing_same_as_full() {
+        use tree_sitter::{InputEdit, Point};
+        let cases = [
+            (Language::Php, "<?php\nclass A {\n    function f($a, $b) {\n        $x = 1;\n        $x = $a;\n        return $x;\n        echo 'mort';\n    }\n    function g() {\n        $u = 2;\n        $h = function () use ($u) { $w = 1; return $u; };\n        foreach ([1, 2] as $k => $v) { echo $v; }\n        if (true) { exit; $z = 3; }\n        return $h;\n    }\n}\nif ($q) { return; $dead = 1; }\n"),
+            (Language::JavaScript, "function f(p) {\n  let n = 0;\n  const unused = 3;\n  n += p;\n  return n;\n  n = 4;\n}\nfunction g() {\n  let a = 1;\n  const h = () => { let b = a; return 2; };\n  return h;\n}\n"),
+        ];
+        let point = |s: &str, b: usize| Point { row: s[..b].matches('\n').count(), column: b - s[..b].rfind('\n').map_or(0, |i| i + 1) };
+        for (lang, text) in cases {
+            let mut src = text.to_string();
+            let mut p = tree_sitter::Parser::new();
+            p.set_language(&crate::syntax::ts_language(lang).unwrap()).unwrap();
+            let mut tree = p.parse(&src, None).unwrap();
+            let mut reuse = Reuse::default();
+            let edits: [(usize, usize, &str); 7] = [(40, 40, "$y = 2; "), (60, 60, "z"), (20, 20, "}"), (20, 21, ""), (src.len() - 20, src.len() - 20, " return; "), (55, 63, ""), (10, 10, "\n\n")];
+            for (k, &(a, b, ins)) in edits.iter().enumerate() {
+                assert_eq!(analyze_reusing(lang, &tree, src.as_bytes(), &mut reuse), analyze(lang, tree.root_node(), src.as_bytes()), "{lang:?}, étape {k}");
+                let (a, b) = (a.min(src.len()), b.min(src.len()));
+                let (sp, op) = (point(&src, a), point(&src, b));
+                src.replace_range(a..b, ins);
+                let end = a + ins.len();
+                tree.edit(&InputEdit { start_byte: a, old_end_byte: b, new_end_byte: end, start_position: sp, old_end_position: op, new_end_position: point(&src, end) });
+                tree = p.parse(&src, Some(&tree)).unwrap();
+            }
+            assert_eq!(analyze_reusing(lang, &tree, src.as_bytes(), &mut reuse), analyze(lang, tree.root_node(), src.as_bytes()), "{lang:?}, fin");
+        }
     }
 
     #[test]
@@ -359,4 +540,5 @@ mod real_files {
         }
     }
 }
+
 

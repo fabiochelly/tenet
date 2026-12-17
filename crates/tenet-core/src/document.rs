@@ -78,6 +78,9 @@ pub struct Document {
     history: History,
     syntax: Option<Syntax>,
     local_marks: Option<(u64, crate::locals::LocalMarks)>,
+    /// Ce que l'analyse des variables locales garde d'une version à la suivante (voir
+    /// `locals::analyze_reusing`).
+    local_reuse: crate::locals::Reuse,
     version: u64,
     /// Versions dues à une analyse reprise d'un autre fil, le texte restant le même (voir
     /// `text_version`).
@@ -334,6 +337,7 @@ impl Document {
             history: History::default(),
             syntax,
             local_marks: None,
+            local_reuse: Default::default(),
             version: 0,
             saved_version: 0,
             outline: None,
@@ -1408,7 +1412,16 @@ impl Document {
     /// Variables inutilisées, réaffectées, code inatteignable (en caractères), par version.
     pub fn local_marks(&mut self) -> &crate::locals::LocalMarks {
         if self.local_marks.as_ref().is_none_or(|(v, _)| *v != self.version) {
-            let marks = self.snapshot().local_marks();
+            // Les sous-arbres que la frappe n'a pas touchés (les autres méthodes) gardent leurs
+            // marques de la version précédente : seule la portée modifiée est refaite.
+            let marks = match self.tree() {
+                Some(tree) => {
+                    let src = self.rope.to_string();
+                    let m = crate::locals::analyze_reusing(self.language, &tree, src.as_bytes(), &mut self.local_reuse);
+                    marks_in_chars(&self.rope, m)
+                }
+                None => Default::default(),
+            };
             self.local_marks = Some((self.version, marks));
         }
         &self.local_marks.as_ref().unwrap().1
@@ -3164,18 +3177,22 @@ pub struct Snapshot {
     pub version: u64,
 }
 
+/// Les marques de `locals` (en octets) en caractères de `rope`.
+fn marks_in_chars(rope: &Rope, mut m: crate::locals::LocalMarks) -> crate::locals::LocalMarks {
+    for list in [&mut m.unused, &mut m.reassigned, &mut m.unreachable] {
+        for r in list.iter_mut() {
+            *r = rope.byte_to_char(r.start)..rope.byte_to_char(r.end);
+        }
+    }
+    m
+}
+
 impl Snapshot {
     /// Comme `Document::local_marks` (positions en caractères).
     pub fn local_marks(&self) -> crate::locals::LocalMarks {
         let Some(tree) = &self.tree else { return Default::default() };
         let src = self.rope.to_string();
-        let mut m = crate::locals::analyze(self.language, tree.root_node(), src.as_bytes());
-        for list in [&mut m.unused, &mut m.reassigned, &mut m.unreachable] {
-            for r in list.iter_mut() {
-                *r = self.rope.byte_to_char(r.start)..self.rope.byte_to_char(r.end);
-            }
-        }
-        m
+        marks_in_chars(&self.rope, crate::locals::analyze(self.language, tree.root_node(), src.as_bytes()))
     }
 
     /// Comme `Document::signatures`.
