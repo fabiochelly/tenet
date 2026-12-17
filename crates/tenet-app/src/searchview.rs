@@ -329,34 +329,31 @@ pub struct View {
     preview_galleys: Galleys,
 }
 
-/// Des lignes de code mises en page, chacune avec l'empreinte de ce qui l'a faite (texte,
+/// Des lignes de code mises en page, retrouvées par l'empreinte de ce qui les fait (texte,
 /// couleurs, occurrences, colonne de départ, largeur) : faire la mise en page de chaque ligne
 /// visible à chaque image (couleurs, occurrences, puis le cache de textes d'egui, qui hache
 /// toute la mise en page) coûtait 3 ms pour la liste et autant pour l'aperçu à chaque cran de
-/// molette ou flèche.
+/// molette ou flèche. Par empreinte plutôt que par rang : les résultats qui arrivent pendant la
+/// recherche décalent les rangs sans changer les lignes, et l'aperçu d'un fichier déjà vu se
+/// retrouve.
 #[derive(Default)]
 pub(crate) struct Galleys {
-    /// Pour quels résultats (adresse et nombre) : d'autres résultats, tout est oublié.
-    items: (usize, usize),
-    map: HashMap<usize, (u64, Arc<egui::Galley>)>,
+    map: HashMap<u64, Arc<egui::Galley>>,
 }
 
 impl Galleys {
-    /// La ligne `k`, refaite par `make` si son empreinte `key` a changé.
-    pub(crate) fn get(&mut self, items: &[Hit], k: usize, key: u64, make: impl FnOnce() -> Arc<egui::Galley>) -> Arc<egui::Galley> {
-        let at = (items.as_ptr() as usize, items.len());
-        if self.items != at || self.map.len() > 2000 {
-            self.items = at;
+    /// La ligne d'empreinte `key`, faite par `make` si elle n'est pas déjà là.
+    pub(crate) fn get(&mut self, key: u64, make: impl FnOnce() -> Arc<egui::Galley>) -> Arc<egui::Galley> {
+        if let Some(g) = self.map.get(&key) {
+            return g.clone();
+        }
+        // Au plus un millier de lignes gardées (quelques Mo) : au-delà, tout est oublié.
+        if self.map.len() >= 1000 {
             self.map.clear();
         }
-        match self.map.get(&k) {
-            Some((kk, g)) if *kk == key => g.clone(),
-            _ => {
-                let g = make();
-                self.map.insert(k, (key, g.clone()));
-                g
-            }
-        }
+        let g = make();
+        self.map.insert(key, g.clone());
+        g
     }
 }
 
@@ -963,7 +960,7 @@ fn show_inner(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut
                         from = col0.saturating_sub(16);
                     }
                     let key = line_key(line, spans, &ranges, &hit.repl, from, mark, cut, avail, ui.ctx().pixels_per_point());
-                    let g = view.list_galleys.get(items, h, key, || {
+                    let g = view.list_galleys.get(key, || {
                         let mut job = code_job(line, spans, &ranges, &hit.repl, from, mark, cut, avail);
                         job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                         layout_code(&pt, job)
@@ -1089,7 +1086,7 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
         let (text, spans) = file.line(l).unwrap_or(("", &[]));
         let width = code.max.x - x0 - 8.0;
         let key = line_key(text, spans, &ranges, repl, from, mark, from > common, width, ui.ctx().pixels_per_point());
-        let g = preview_galleys.get(items, l, key, || {
+        let g = preview_galleys.get(key, || {
             let mut job = code_job(text, spans, &ranges, repl, from, mark, from > common, width);
             job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             layout_code(&pt, job)

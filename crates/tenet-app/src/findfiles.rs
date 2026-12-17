@@ -551,7 +551,7 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
             let fits = (avail / 7.5) as usize;
             let (from, cut) = if col0 > indent + fits * 2 / 3 { (col0.saturating_sub(16), true) } else { (indent, false) };
             let key = line_key(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut, avail, ui.ctx().pixels_per_point());
-            let g = st.list_galleys.get(&st.rows, i, key, || {
+            let g = st.list_galleys.get(key, || {
                 let mut job = code_job(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut, avail);
                 job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                 layout_code(ui.painter(), job)
@@ -606,7 +606,7 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
         let mark = if replace { Mark::Replace("") } else { Mark::Find };
         let width = rect.width() - 70.0;
         let key = line_key(text, spans, ranges, repl, common, mark, false, width, ui.ctx().pixels_per_point());
-        let g = galleys.get(&st.rows, l, key, || {
+        let g = galleys.get(key, || {
             let mut job = code_job(text, spans, ranges, repl, common, mark, false, width);
             job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             layout_code(&pt, job)
