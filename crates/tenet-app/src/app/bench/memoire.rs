@@ -48,6 +48,35 @@ fn threads() -> String {
     v.iter().map(|(n, k)| format!("{n} ×{k}")).collect::<Vec<_>>().join(", ")
 }
 
+/// La mémoire résidente par sorte de projection (/proc/self/smaps) : fichiers, tas de glibc,
+/// piles, projections anonymes rangées par taille réservée (les zones de mimalloc sont grandes).
+fn smaps() -> String {
+    let text = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+    let mut by: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+    let mut kind = String::new();
+    for l in text.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.first().is_some_and(|a| a.contains('-') && a.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
+            let (a, b) = f[0].split_once('-').unwrap_or(("0", "0"));
+            let size = usize::from_str_radix(b, 16).unwrap_or(0).saturating_sub(usize::from_str_radix(a, 16).unwrap_or(0));
+            kind = match f.get(5) {
+                Some(n) if n.starts_with('/') => "fichiers".into(),
+                Some(n) => (*n).to_string(),
+                None if size >= 64 << 20 => "anonyme ≥ 64 Mo".into(),
+                None if size >= 8 << 20 => "anonyme 8 à 64 Mo".into(),
+                None if size >= 1 << 20 => "anonyme 1 à 8 Mo".into(),
+                None => "anonyme < 1 Mo".into(),
+            };
+            by.entry(kind.clone()).or_default().1 += 1;
+        } else if let Some(v) = l.strip_prefix("Rss:") {
+            by.entry(kind.clone()).or_default().0 += v.trim().trim_end_matches("kB").trim().parse::<f64>().unwrap_or(0.0) / 1024.0;
+        }
+    }
+    let mut v: Vec<(String, (f64, usize))> = by.into_iter().filter(|x| x.1.0 >= 0.5).collect();
+    v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    v.iter().map(|(k, (mb, n))| format!("{k} {mb:.0} Mo ({n})")).collect::<Vec<_>>().join(", ")
+}
+
 /// Une ligne de relevé.
 fn snap(label: &str) -> String {
     let (mut commit, mut z) = (0usize, 0usize);
@@ -323,6 +352,7 @@ fn bench_memoire() {
     }
     lines.push(snap("au repos"));
     lines.push(format!("fils : {}", threads()));
+    lines.push(format!("résident par projection : {}", smaps()));
     // SAFETY: rend au système la mémoire libre gardée par les deux allocateurs.
     unsafe {
         mi_collect(true);
@@ -338,7 +368,7 @@ fn bench_memoire() {
     lines.push(format!("fils : {}", threads()));
     std::thread::sleep(Duration::from_secs(4));
     lines.push(snap("tout libéré, 4 s après"));
-    profile(&mut lines, "tout libéré");
+    profile(&mut lines, "tout libéré, 4 s après");
     println!("\n== mémoire\n{}", lines.join("\n"));
     if let Ok(f) = std::env::var("TENET_BENCH_OUT") {
         let _ = std::fs::write(f, lines.join("\n"));
