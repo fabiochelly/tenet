@@ -122,8 +122,16 @@ use std::path::PathBuf;
 
 /// mimalloc : au lancement, la lecture et l'assemblage de l'index (des centaines de milliers de
 /// petites allocations, sur plusieurs fils) vont ~25 % plus vite qu'avec glibc.
+#[cfg(not(test))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Essais : le même mimalloc, qui compte les octets vivants pour le relevé de la mémoire.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: memcount::Counting = memcount::Counting;
+#[cfg(test)]
+mod memcount;
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
