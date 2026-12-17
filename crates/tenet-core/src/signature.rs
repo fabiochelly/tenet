@@ -930,12 +930,15 @@ fn is_literal(lang: Language, n: Node) -> bool {
 /// Les appels dont les arguments commencent dans la plage d'octets donnée.
 pub fn calls_in<S: Src + ?Sized>(lang: Language, root: Node, src: &S, range: Range<usize>) -> Vec<CallArgs> {
     let mut out = Vec::new();
+    // Le champ cherché par son numéro : par son nom, Tree-sitter compare le nom à tous ceux de
+    // la grammaire, pour chaque nœud parcouru.
+    let arguments = root.language().field_id_for_name("arguments");
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if n.end_byte() < range.start || n.start_byte() > range.end {
             continue;
         }
-        let args_field = if lang == Language::Php && n.kind() == "object_creation_expression" { None } else { n.child_by_field_name("arguments") };
+        let args_field = if lang == Language::Php && n.kind() == "object_creation_expression" { None } else { arguments.and_then(|f| n.child_by_field_id(f.get())) };
         let args = args_field.or_else(|| {
             if n.kind() != "object_creation_expression" {
                 return None;
@@ -945,7 +948,6 @@ pub fn calls_in<S: Src + ?Sized>(lang: Language, root: Node, src: &S, range: Ran
         });
         if let Some(args) = args
             && args.start_byte() >= range.start
-            && let Some((name, receiver)) = callee(lang, n, src)
         {
             let mut list = Vec::new();
             let mut c = args.walk();
@@ -963,7 +965,11 @@ pub fn calls_in<S: Src + ?Sized>(lang: Language, root: Node, src: &S, range: Ran
                 }
                 list.push((a.start_byte(), value.is_some_and(|v| is_literal(lang, v))));
             }
-            if list.iter().any(|a| a.1) {
+            // L'appelé (texte lu, classe englobante remontée) seulement pour un appel qui a
+            // une valeur littérale : la plupart n'en ont pas.
+            if list.iter().any(|a| a.1)
+                && let Some((name, receiver)) = callee(lang, n, src)
+            {
                 out.push(CallArgs { name, receiver, args: list });
             }
         }
