@@ -77,6 +77,7 @@ mod usagesearch;
 #[cfg(test)]
 mod nav_bench;
 mod searchview;
+mod codelayout;
 mod settings;
 mod settings_help;
 mod smart;
