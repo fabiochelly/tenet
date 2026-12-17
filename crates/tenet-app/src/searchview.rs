@@ -323,6 +323,58 @@ pub struct View {
     /// Après « Tout remplacer » : réussite par fichier (chemin relatif), et la longueur du
     /// texte inséré (les occurrences se décalent d'autant).
     applied: Option<(HashMap<PathBuf, bool>, usize)>,
+    /// Lignes mises en page, gardées d'une image à l'autre tant que ce qui les fait n'a pas
+    /// changé ([`Galleys`]) : celles de la liste (par résultat) et celles de l'aperçu (par ligne).
+    list_galleys: Galleys,
+    preview_galleys: Galleys,
+}
+
+/// Des lignes de code mises en page, chacune avec l'empreinte de ce qui l'a faite (texte,
+/// couleurs, occurrences, colonne de départ, largeur) : faire la mise en page de chaque ligne
+/// visible à chaque image (couleurs, occurrences, puis le cache de textes d'egui, qui hache
+/// toute la mise en page) coûtait 3 ms pour la liste et autant pour l'aperçu à chaque cran de
+/// molette ou flèche.
+#[derive(Default)]
+struct Galleys {
+    /// Pour quels résultats (adresse et nombre) : d'autres résultats, tout est oublié.
+    items: (usize, usize),
+    map: HashMap<usize, (u64, Arc<egui::Galley>)>,
+}
+
+impl Galleys {
+    /// La ligne `k`, refaite par `make` si son empreinte `key` a changé.
+    fn get(&mut self, items: &[Hit], k: usize, key: u64, make: impl FnOnce() -> Arc<egui::Galley>) -> Arc<egui::Galley> {
+        let at = (items.as_ptr() as usize, items.len());
+        if self.items != at || self.map.len() > 2000 {
+            self.items = at;
+            self.map.clear();
+        }
+        match self.map.get(&k) {
+            Some((kk, g)) if *kk == key => g.clone(),
+            _ => {
+                let g = make();
+                self.map.insert(k, (key, g.clone()));
+                g
+            }
+        }
+    }
+}
+
+/// L'empreinte de ce qui fait la mise en page d'une ligne de code.
+#[allow(clippy::too_many_arguments)]
+fn line_key(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], repl: &[String], from: usize, mark: Mark, cut: bool, width: f32, ppp: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (line, spans, ranges, repl, from, cut, width.to_bits()).hash(&mut h);
+    match mark {
+        Mark::Find => 0u8.hash(&mut h),
+        Mark::Replace(w) => (1u8, w).hash(&mut h),
+        Mark::Done => 2u8.hash(&mut h),
+    }
+    // Les couleurs du thème (sombre, clair) et le zoom changent aussi la mise en page.
+    theme::code_text().hash(&mut h);
+    ppp.to_bits().hash(&mut h);
+    h.finish()
 }
 
 impl View {
@@ -819,7 +871,7 @@ fn show_inner(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut
                         (_, Some(w)) => Mark::Replace(w),
                         _ => Mark::Find,
                     };
-                    let (line, spans): (&str, &[(usize, usize, Highlight)]) = match view.file(ui.ctx(), root, &hit.path, hit.line).and_then(|f| f.line(hit.line)) {
+                    let (line, spans): (&str, &[(usize, usize, Highlight)]) = match view.files.get(ui.ctx(), root, &hit.path, hit.line).and_then(|f| f.line(hit.line)) {
                         Some(l) => l,
                         None => (&hit.text, &[]),
                     };
@@ -833,9 +885,12 @@ fn show_inner(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut
                     if cut {
                         from = col0.saturating_sub(16);
                     }
-                    let mut job = code_job(line, spans, &ranges, &hit.repl, from, mark, cut, avail);
-                    job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                    let g = pt.layout_job(job);
+                    let key = line_key(line, spans, &ranges, &hit.repl, from, mark, cut, avail, ui.ctx().pixels_per_point());
+                    let g = view.list_galleys.get(items, h, key, || {
+                        let mut job = code_job(line, spans, &ranges, &hit.repl, from, mark, cut, avail);
+                        job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        pt.layout_job(job)
+                    });
                     pt.with_clip_rect(r).galley(pos2(x, cy - g.size().y / 2.0), g, theme::code_text());
                     if resp.double_clicked() {
                         open_hit = Some(h);
@@ -912,6 +967,7 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
     let applied = view.applied.clone();
     let applied = applied.as_ref();
     let applied_here = applied.and_then(|(m, _)| m.get(&path).copied());
+    let preview_galleys = &mut view.preview_galleys;
     let Some(file) = view.files.get(ui.ctx(), root, &path, sel_line) else {
         let msg = if view.files.is_loading(&path) { crate::i18n::t("Chargement…") } else { crate::i18n::t("Aperçu indisponible") };
         pt.text(code.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::FAINT);
@@ -954,9 +1010,13 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
             _ => Mark::Find,
         };
         let (text, spans) = file.line(l).unwrap_or(("", &[]));
-        let mut job = code_job(text, spans, &ranges, repl, from, mark, from > common, code.max.x - x0 - 8.0);
-        job.wrap = egui::text::TextWrapping { max_width: code.max.x - x0 - 8.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let g = pt.layout_job(job);
+        let width = code.max.x - x0 - 8.0;
+        let key = line_key(text, spans, &ranges, repl, from, mark, from > common, width, ui.ctx().pixels_per_point());
+        let g = preview_galleys.get(items, l, key, || {
+            let mut job = code_job(text, spans, &ranges, repl, from, mark, from > common, width);
+            job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            pt.layout_job(job)
+        });
         pt.galley(pos2(x0, row.center().y - g.size().y / 2.0), g, theme::code_text());
         if resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|p| row.contains(p)) {
             open = Some(l);
