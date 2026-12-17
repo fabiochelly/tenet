@@ -541,3 +541,115 @@ fn analysis_bench() {
     });
     report(&format!("Rules::shown, une image du plus chargé ({} diagnostics), pour 1000 images", biggest.len()), (ms, mi));
 }
+
+/// Le coût de l'analyse de code sur de gros fichiers PHP, un par un, étape par étape : de quoi
+/// voir ce qui ne croît pas comme la taille du fichier. Chaque fichier est lu comme l'index le
+/// lit (UTF-8 avec remplacement), indexé seul, puis vérifié comme le fichier affiché (ses
+/// déclarations lues dans son texte). Médiane de TENET_BENCH_ROUNDS passes (3 par défaut), en
+/// instructions du fil ; TENET_BENCH_OUT : les constats et les faits de chaque fichier.
+///
+///   TENET_BENCH_FILES=a.php:b.php cargo test --profile fast -p tenet-app bigfile_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bigfile_bench() {
+    use tenet_core::{Language, apiknow, beliefs, flat::Flat, phpcheck, phpflow, phplogic, phpsec};
+    let Some(files) = std::env::var_os("TENET_BENCH_FILES") else { return };
+    let rounds: usize = std::env::var("TENET_BENCH_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let only: Option<String> = std::env::var("TENET_BENCH_ONLY").ok();
+    let want = |what: &str| only.as_deref().is_none_or(|o| o.split(',').any(|w| what.starts_with(w)));
+    let instr = Instructions::open();
+    let mut lines = Vec::new();
+    for path in std::env::split_paths(&files) {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let src = text.as_bytes();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        println!("--- {name} ({} Ko, {} lignes)", text.len() / 1024, text.lines().count());
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tenet_core::syntax::php_language()).unwrap();
+        let tree = parser.parse(&text, None).unwrap();
+        let flat = Flat::new(tree.root_node());
+        println!("          {} nœuds nommés", flat.len());
+        let step = |what: &str, f: &mut dyn FnMut()| {
+            if want(what) {
+                report(what, measure(rounds, &instr, f));
+            }
+        };
+        step("analyse (Tree-sitter)", &mut || {
+            std::hint::black_box(parser.parse(&text, None));
+        });
+        step("relevé des nœuds", &mut || {
+            std::hint::black_box(Flat::new(tree.root_node()));
+        });
+        step("index_text", &mut || {
+            std::hint::black_box(tenet_core::index::index_text(Language::Php, &text));
+        });
+        step("  phpcheck::declarations", &mut || {
+            std::hint::black_box(phpcheck::declarations_flat(&flat, src));
+        });
+        step("  phptypes::extract", &mut || {
+            std::hint::black_box(tenet_core::phptypes::extract_flat(&flat, src));
+        });
+        step("  beliefs::facts", &mut || {
+            std::hint::black_box(beliefs::facts_flat(&flat, src));
+        });
+        step("  signatures", &mut || {
+            std::hint::black_box(tenet_core::signature::signatures_flat_rets(Language::Php, &flat, src));
+        });
+        step("  types déclarés", &mut || {
+            std::hint::black_box(tenet_core::hierarchy::type_decls_flat_with(&flat, src, None));
+        });
+        step("  références", &mut || {
+            std::hint::black_box(tenet_core::index::references(&text));
+        });
+        let fi = tenet_core::index::index_text(Language::Php, &text);
+        let rel = PathBuf::from(&name);
+        let mut index = ProjectIndex::default();
+        index.files.insert(rel.clone(), Arc::new(fi.clone()));
+        if want("rebuild") {
+            let t = Instant::now();
+            index.rebuild();
+            println!("{:>9.1} ms (écoulé)  rebuild", ms(t));
+        } else {
+            index.rebuild();
+        }
+        step("Norms::build", &mut || {
+            std::hint::black_box(beliefs::Norms::build(index.files.iter().map(|(p, f)| (p.as_path(), &f.beliefs))));
+        });
+        let decls = fi.php.clone();
+        crate::inspect::with_live_view(&index, &rel, &decls, |look| {
+            let mut found = Vec::new();
+            step("phpcheck::check (fichier affiché)", &mut || {
+                found = phpcheck::check_flat(&flat, src, look);
+            });
+            step("phpcheck::check (balayage)", &mut || {
+                crate::inspect::with_view(&index, |look| std::hint::black_box(phpcheck::check_flat(&flat, src, look)));
+            });
+            let mut each = |what: &str, f: &dyn Fn(&mut Vec<phpcheck::Finding>)| {
+                step(what, &mut || {
+                    let mut out = Vec::new();
+                    f(&mut out);
+                    std::hint::black_box(out);
+                })
+            };
+            each("  phpflow", &|o| phpflow::check_flat(&flat, src, true, o));
+            each("  phplogic", &|o| phplogic::check_flat(&flat, src, o));
+            each("  apiknow", &|o| apiknow::check_flat(&flat, src, o));
+            each("  beliefs::check", &|o| beliefs::check_flat(&flat, src, look.norms().unwrap(), o));
+            each("  phpsec", &|o| phpsec::check_flat(&flat, src, o));
+            step("diagnostics", &mut || {
+                std::hint::black_box(crate::inspect::diagnostics_for_bench(&found, &text));
+            });
+            println!("          {} constats", found.len());
+            lines.push(format!("{name}\tfaits\t{:?}", beliefs::facts_flat(&flat, src)));
+            for f in &found {
+                lines.push(format!("{name}\t{:?}\t{:?}\t{}\t{:?}\t{:?}", f.range, f.level, f.code, f.args, f.notes));
+            }
+            lines.push(format!("{name}\tindex\t{:x}", index_digest(&index)));
+        });
+    }
+    if let Some(out) = std::env::var_os("TENET_BENCH_OUT") {
+        std::fs::write(&out, lines.join("\n")).unwrap();
+        println!("          {} lignes écrites", lines.len());
+    }
+}

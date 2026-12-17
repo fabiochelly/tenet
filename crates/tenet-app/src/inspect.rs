@@ -23,18 +23,38 @@ pub const SOURCE: &str = "tenet";
 struct View<'a> {
     index: Option<&'a ProjectIndex>,
     skip: Option<&'a Path>,
-    live: Option<&'a Decls>,
+    /// Les déclarations du texte en cours d'édition, rangées par clé ([`key`]) une fois pour
+    /// toutes, dans leur ordre : les chercher une à une à chaque nom demandé (une clé refaite
+    /// pour chaque déclaration) coûtait le carré de leur nombre, des secondes pour un fichier
+    /// qui déclare des milliers de fonctions.
+    live_functions: HashMap<String, Vec<&'a FnInfo>>,
+    live_classes: HashMap<String, Vec<&'a ClassInfo>>,
+}
+
+impl<'a> View<'a> {
+    fn new(index: Option<&'a ProjectIndex>, skip: Option<&'a Path>, live: Option<&'a Decls>) -> Self {
+        let (mut live_functions, mut live_classes): (HashMap<String, Vec<&FnInfo>>, HashMap<String, Vec<&ClassInfo>>) = Default::default();
+        for d in live {
+            for f in &d.functions {
+                live_functions.entry(key(&f.name)).or_default().push(f);
+            }
+            for c in &d.classes {
+                live_classes.entry(key(&c.name)).or_default().push(c);
+            }
+        }
+        View { index, skip, live_functions, live_classes }
+    }
 }
 
 impl Lookup for View<'_> {
     fn functions(&self, k: &str) -> Vec<&FnInfo> {
         let mut v = self.index.map(|i| i.php_functions(k, self.skip)).unwrap_or_default();
-        v.extend(self.live.into_iter().flat_map(|d| d.functions.iter().filter(|f| key(&f.name) == k)));
+        v.extend(self.live_functions.get(k).into_iter().flatten().copied());
         v
     }
     fn classes(&self, k: &str) -> Vec<&ClassInfo> {
         let mut v = self.index.map(|i| i.php_classes(k, self.skip)).unwrap_or_default();
-        v.extend(self.live.into_iter().flat_map(|d| d.classes.iter().filter(|c| key(&c.name) == k)));
+        v.extend(self.live_classes.get(k).into_iter().flatten().copied());
         v
     }
     fn in_vendor(&self, k: &str) -> bool {
@@ -236,7 +256,7 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
         }
     };
     let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
-    let view = View { index: Some(ix), skip: None, live: None };
+    let view = View::new(Some(ix), None, None);
     let mut by: HashMap<usize, (Vec<Finding>, phpcheck::Asked)> = phpcheck::check_all_asked(&abs, &view).into_iter().map(|(i, f, a)| (i, (f, a))).collect();
     let mut checked: Vec<(PathBuf, Vec<Diagnostic>)> = Vec::with_capacity(abs.len());
     // Gardés pour le prochain balayage et le prochain lancement.
@@ -659,7 +679,7 @@ impl Inspector {
                         &read
                     }
                 };
-                let view = View { index: index.as_deref(), skip: Some(&rel), live: Some(live) };
+                let view = View::new(index.as_deref(), Some(&rel), Some(live));
                 let found = phpcheck::check_flat(&flat, text.as_bytes(), &view);
                 let d = diagnostics(&found, &text, &root, &path);
                 let _ = tx.send(Msg::File(path, version, d));
@@ -691,13 +711,26 @@ pub(crate) fn resweep_for_bench(before: &ProjectIndex, after: &ProjectIndex, roo
 /// L'index vu par les inspections, sans fichier en cours d'édition (banc d'essai).
 #[cfg(test)]
 pub(crate) fn with_view<R>(ix: &ProjectIndex, f: impl FnOnce(&dyn Lookup) -> R) -> R {
-    f(&View { index: Some(ix), skip: None, live: None })
+    f(&View::new(Some(ix), None, None))
+}
+
+/// L'index vu par les inspections du fichier affiché `rel`, ses déclarations lues dans son texte
+/// (`live`) plutôt que dans l'index (banc d'essai).
+#[cfg(test)]
+pub(crate) fn with_live_view<R>(ix: &ProjectIndex, rel: &Path, live: &Decls, f: impl FnOnce(&dyn Lookup) -> R) -> R {
+    f(&View::new(Some(ix), Some(rel), Some(live)))
+}
+
+/// Les diagnostics d'une liste de constats (banc d'essai).
+#[cfg(test)]
+pub(crate) fn diagnostics_for_bench(found: &[Finding], text: &str) -> Vec<Diagnostic> {
+    diagnostics(found, text, Path::new(""), Path::new(""))
 }
 
 /// Les inspections de fichiers du disque, avec l'index du projet (audit sans fenêtre).
 #[cfg(test)]
 pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf, Vec<Diagnostic>)> {
-    let view = View { index: Some(ix), skip: None, live: None };
+    let view = View::new(Some(ix), None, None);
     let mut by: HashMap<usize, Vec<Finding>> = phpcheck::check_all(files, &view).into_iter().collect();
     files.iter().enumerate().map(|(i, p)| (p.clone(), diagnostics(&by.remove(&i).unwrap_or_default(), &std::fs::read_to_string(p).unwrap_or_default(), Path::new(""), p))).collect()
 }
