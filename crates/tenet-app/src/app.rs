@@ -1136,6 +1136,65 @@ impl ActiveDiagsKey {
     }
 }
 
+/// Les commentaires `@noinspection` des fichiers non ouverts, lus sur un fil à part : Mago
+/// résident (ou un autre analyseur) envoie les résultats de centaines de fichiers au lancement ;
+/// chacun était relu sur le disque par l'interface pour filtrer ses diagnostics.
+#[derive(Default)]
+struct ScopeReader {
+    tx: Option<std::sync::mpsc::Sender<PathBuf>>,
+    rx: Option<std::sync::mpsc::Receiver<Vec<(PathBuf, Option<crate::inspect::DiskScopes>)>>>,
+    /// Demandés, pas encore lus : leurs diagnostics attendent.
+    pending: HashSet<PathBuf>,
+}
+
+impl ScopeReader {
+    /// Demande la lecture de `path` (une fois tant qu'elle n'est pas rendue).
+    fn request(&mut self, ctx: Option<&egui::Context>, path: &Path) {
+        if !self.pending.insert(path.to_path_buf()) {
+            return;
+        }
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+            let (out, back) = std::sync::mpsc::channel();
+            let ctx = ctx.cloned();
+            let spawned = std::thread::Builder::new().name("tenet-noinspection".into()).spawn(move || {
+                // Par lots : tout ce qui est arrivé pendant la lecture précédente, une seule
+                // image demandée par lot.
+                while let Ok(first) = rx.recv() {
+                    let batch: Vec<(PathBuf, Option<crate::inspect::DiskScopes>)> = std::iter::once(first).chain(rx.try_iter()).map(|p| {
+                        let read = crate::inspect::disk_scopes_of(&p);
+                        (p, read)
+                    }).collect();
+                    if out.send(batch).is_err() {
+                        break;
+                    }
+                    if let Some(c) = &ctx {
+                        c.request_repaint();
+                    }
+                }
+            });
+            if spawned.is_err() {
+                self.pending.remove(path);
+                return;
+            }
+            self.tx = Some(tx);
+            self.rx = Some(back);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(path.to_path_buf());
+        }
+    }
+
+    /// Les lectures finies.
+    fn take(&mut self) -> Vec<(PathBuf, Option<crate::inspect::DiskScopes>)> {
+        let done: Vec<_> = self.rx.as_ref().map(|rx| rx.try_iter().flatten().collect()).unwrap_or_default();
+        for (p, _) in &done {
+            self.pending.remove(p);
+        }
+        done
+    }
+}
+
 #[derive(Default)]
 struct Tree {
     expanded: Watched<HashSet<PathBuf>>,
@@ -1457,6 +1516,10 @@ pub struct App {
     /// Commentaires `@noinspection` des fichiers non ouverts, par (date, taille) : un balayage
     /// du projet (inspections, Mago) ne relit pas chaque fichier sur le fil de l'interface.
     disk_scopes: HashMap<PathBuf, crate::inspect::DiskScopes>,
+    /// Ceux qui manquent à `disk_scopes`, lus sur un autre fil.
+    scope_reader: ScopeReader,
+    /// Le contexte, pour qu'un fil réveille l'interface (lecture des commentaires finie).
+    repaint_ctx: Option<egui::Context>,
     tool_errors: BTreeMap<&'static str, String>,
     /// Durée de la dernière analyse de chaque outil, en ms.
     tool_ms: BTreeMap<&'static str, u64>,
@@ -1672,6 +1735,8 @@ impl App {
             diag_rules: None,
             raw_diags: HashMap::new(),
             disk_scopes: HashMap::new(),
+            scope_reader: ScopeReader::default(),
+            repaint_ctx: Some(ctx.clone()),
             tool_errors: BTreeMap::new(),
             tool_ms: BTreeMap::new(),
             dialog: None,
@@ -2440,6 +2505,8 @@ impl App {
         // comme ses onglets : des centaines de milliers d'allocations sur un gros projet.
         crate::sheet::app::drop_later((std::mem::take(&mut self.tree), std::mem::take(&mut *self.tool_diags), std::mem::take(&mut self.raw_diags), std::mem::take(&mut self.inspector), std::mem::take(&mut self.indexer), std::mem::take(&mut self.disk_scopes)));
         self.tree.expanded.insert(root.clone());
+        // Les lectures en cours de l'ancien projet : abandonnées (son fil s'arrête).
+        self.scope_reader = ScopeReader::default();
         self.diag_rules = None;
         self.magod = Default::default();
         self.runtime_seen.clear();
@@ -4571,11 +4638,16 @@ impl App {
     // ------------------------------------------------------------------ arrière-plan
 
     fn background(&mut self, ctx: &egui::Context) {
+        let mut prof = crate::prof::Frame::new();
         self.poll_dialog(ctx);
+        self.poll_scopes();
+        crate::prof::mark(&mut prof, "fond: noinspection");
         self.poll_magod(ctx);
+        crate::prof::mark(&mut prof, "fond: mago");
         self.poll_runtime(ctx);
         self.poll_advisories(ctx);
         self.poll_triage();
+        crate::prof::mark(&mut prof, "fond: exécution+avis");
         for r in self.linter.poll(ctx, &self.root, &self.settings) {
             // Un Mago par fichier lancé avant le Mago résident : son résultat arrive trop tard.
             if r.source == crate::magod::SOURCE && self.magod.ready {
@@ -4592,6 +4664,7 @@ impl App {
                 }
             }
         }
+        crate::prof::mark(&mut prof, "fond: analyseurs");
         let index = self.indexer.current();
         let names = index.as_ref().map(|i| i.names.clone());
         let now = Instant::now();
@@ -4655,6 +4728,7 @@ impl App {
                 lint.push((p.clone(), t.doc.language, t.doc.rope.to_string()));
             }
         }
+        crate::prof::mark(&mut prof, "fond: onglets");
         if let Some(text) = live_settings {
             self.apply_settings_text(ctx, &text);
         }
@@ -4668,6 +4742,10 @@ impl App {
             // Un commentaire @noinspection ajouté ou retiré.
             self.refilter(&p, None);
             self.linter.request(ctx, &root, &p, lang, &text, Trigger::Edit, settings);
+        }
+        crate::prof::mark(&mut prof, "fond: analyses lancées");
+        if let Some(p) = prof {
+            p.finish("  fond");
         }
     }
 
@@ -6465,20 +6543,56 @@ impl App {
                 let stamp = std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
                 match (stamp, self.disk_scopes.get(path)) {
                     (Some(st), Some((k, sc))) if *k == st => sc.clone(),
-                    _ => {
+                    // Banc : TENET_BENCH_SYNC_SCOPES=1 les lit ici, comme avant, pour comparer.
+                    #[cfg(test)]
+                    (Some(st), _) if std::env::var_os("TENET_BENCH_SYNC_SCOPES").is_some() => {
                         let sc = Arc::new(std::fs::read_to_string(path).map(|t| crate::suppress::scopes(&t, Language::from_path(path))).unwrap_or_default());
-                        if let Some(st) = stamp {
-                            self.disk_scopes.insert(path.to_path_buf(), (st, sc.clone()));
-                        }
+                        self.disk_scopes.insert(path.to_path_buf(), (st, sc.clone()));
                         sc
                     }
+                    // Pas encore lus (ou le fichier a changé) : lus sur un autre fil ; les
+                    // résultats de ce fichier attendent (voir `poll_scopes`).
+                    (Some(_), _) => {
+                        let ctx = self.repaint_ctx.clone();
+                        self.scope_reader.request(ctx.as_ref(), path);
+                        return;
+                    }
+                    // Illisible : sans commentaires, comme avant.
+                    (None, _) => Default::default(),
                 }
             }
         };
+        self.filter_with_scopes(path, sources, &scopes);
+    }
+
+    /// Les commentaires des fichiers lus sur l'autre fil : gardés, et leurs résultats filtrés.
+    fn poll_scopes(&mut self) {
+        for (path, read) in self.scope_reader.take() {
+            match read {
+                Some(sc) => {
+                    self.disk_scopes.insert(path.clone(), sc);
+                    self.refilter(&path, None);
+                }
+                // Disparu ou illisible entre-temps : sans commentaires.
+                None => {
+                    let sources: Vec<&'static str> = self.raw_diags.get(&path).map(|r| r.keys().copied().collect()).unwrap_or_default();
+                    let open = self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path())));
+                    if open {
+                        self.refilter(&path, None);
+                    } else {
+                        self.filter_with_scopes(&path, sources, &Default::default());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Filtre les résultats bruts de `sources` pour `path` avec ces commentaires et les règles.
+    fn filter_with_scopes(&mut self, path: &Path, sources: Vec<&'static str>, scopes: &crate::suppress::Scopes) {
         let rules = self.diag_rules();
         for source in sources {
             let list = self.raw_diags.get(path).and_then(|m| m.get(source)).cloned().unwrap_or_default();
-            let kept = rules.classify(crate::suppress::filter_with(&scopes, list, &self.settings.disabled_inspections));
+            let kept = rules.classify(crate::suppress::filter_with(scopes, list, &self.settings.disabled_inspections));
             let entry = self.tool_diags.entry(path.to_path_buf()).or_default();
             if kept.is_empty() {
                 entry.remove(source);

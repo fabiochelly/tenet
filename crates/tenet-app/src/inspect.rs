@@ -275,15 +275,15 @@ pub type DiskScopes = ((std::time::SystemTime, u64), Arc<crate::suppress::Scopes
 /// Les commentaires `@noinspection` des fichiers qui ont des résultats, lus ici plutôt que par
 /// l'interface (des dizaines de fichiers à relire au premier balayage).
 fn disk_scopes(all: &[(PathBuf, Vec<Diagnostic>)]) -> HashMap<PathBuf, DiskScopes> {
-    all.iter()
-        .filter(|(_, d)| !d.is_empty())
-        .filter_map(|(p, _)| {
-            let m = std::fs::metadata(p).ok()?;
-            let stamp = (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len());
-            let text = std::fs::read_to_string(p).ok()?;
-            Some((p.clone(), (stamp, Arc::new(crate::suppress::scopes(&text, tenet_core::Language::from_path(p))))))
-        })
-        .collect()
+    all.iter().filter(|(_, d)| !d.is_empty()).filter_map(|(p, _)| Some((p.clone(), disk_scopes_of(p)?))).collect()
+}
+
+/// Les commentaires `@noinspection` du fichier `p` sur le disque, avec sa date et sa taille.
+pub fn disk_scopes_of(p: &Path) -> Option<DiskScopes> {
+    let m = std::fs::metadata(p).ok()?;
+    let stamp = (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len());
+    let text = std::fs::read_to_string(p).ok()?;
+    Some((stamp, Arc::new(crate::suppress::scopes(&text, tenet_core::Language::from_path(p)))))
 }
 
 /// L'index avec lequel le projet a été balayé (référence faible : son adresse ne peut pas
