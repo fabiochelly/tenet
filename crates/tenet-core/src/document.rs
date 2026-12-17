@@ -401,6 +401,11 @@ impl Document {
         if why == Simplified::LongLines {
             doc.language = lang;
         }
+        // L'arbre ne sert qu'aux couleurs des morceaux affichés : au-delà du seuil d'ouverture
+        // en fenêtre, jamais d'arbre complet (des centaines de Mo pour un minifié).
+        if let Some(s) = &mut doc.syntax {
+            s.window_only();
+        }
         doc.path = Some(path.to_path_buf());
         doc.simplified = Some(why);
         doc
@@ -456,6 +461,11 @@ impl Document {
             self.outline = parsed.outline.map(|(_, items)| (self.version + 1, items));
         } else {
             self.syntax = Syntax::for_editor(self.language, &self.rope);
+        }
+        if self.simplified.is_some()
+            && let Some(s) = &mut self.syntax
+        {
+            s.window_only();
         }
         let clean = !self.is_dirty();
         self.version += 1;
@@ -1240,6 +1250,31 @@ impl Document {
                 s.set_view(a..b.max(a));
             }
         }
+    }
+
+    /// L'onglet du document est-il affiché ? À dire à chaque image pour chaque onglet : un
+    /// fichier de plus de `window::PARK_BYTES` caché depuis `window::PARK_AFTER` est rangé en
+    /// fenêtre (son arbre complet, 45 Mo par Mo de PHP, est libéré) ; affiché de nouveau, son
+    /// arbre complet se refait sur un autre fil (`poll_syntax`, que `syntax_pending` demande).
+    /// Rend le temps qui reste avant de ranger un document caché, s'il doit l'être (l'image qui
+    /// le fera est à demander).
+    pub fn set_shown(&mut self, shown: bool) -> Option<std::time::Duration> {
+        self.set_shown_after(shown, crate::window::PARK_AFTER)
+    }
+
+    /// [`Self::set_shown`], rangé après `after` (bancs d'essai et tests : tout de suite).
+    pub fn set_shown_after(&mut self, shown: bool, after: std::time::Duration) -> Option<std::time::Duration> {
+        // Mode simplifié : l'arbre ne sert qu'aux couleurs des morceaux affichés.
+        if self.simplified.is_some() {
+            return None;
+        }
+        // La fenêtre d'un document rangé : autour du curseur (l'éditeur la déplacera vers la
+        // vue quand il sera de nouveau affiché).
+        let line = self.rope.char_to_line(self.sels.get(self.primary).map_or(0, |s| s.head).min(self.rope.len_chars()));
+        let n = self.len_lines();
+        let view = self.rope.line_to_byte(line.saturating_sub(40).min(n))..self.rope.line_to_byte((line + 40).min(n));
+        let syntax = self.syntax.as_mut()?;
+        syntax.set_shown(shown, &self.rope, view, after)
     }
 
     /// Gros fichier (voir `window`) : la structure, les erreurs et les fins de blocs viennent

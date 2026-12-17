@@ -393,6 +393,102 @@ fn below_the_threshold_the_whole_tree() {
     assert_eq!(doc.tree().unwrap().root_node().end_byte(), doc.rope.len_bytes());
 }
 
+/// Seuils de ce fil pour les fichiers rangés ou ouverts en fenêtre sous `WINDOW_BYTES` : arbre
+/// complet jusqu'à 8 Mo, fenêtre à l'ouverture au-delà de `open`, rangé au-delà de 512 Ko.
+fn park_thresholds(open: usize) {
+    TEST_WINDOW_BYTES.with(|c| c.set(Some(8 << 20)));
+    TEST_FULL_OPEN_BYTES.with(|c| c.set(Some(open)));
+    TEST_PARK_BYTES.with(|c| c.set(Some(512 << 10)));
+}
+
+/// Tous les nœuds de l'arbre (début, fin, sorte).
+fn all_nodes(tree: &Tree) -> Vec<(usize, usize, u16)> {
+    nodes_in(tree, &(0..usize::MAX))
+}
+
+fn outline_key(v: &[OutlineItem]) -> Vec<(crate::outline::ItemKind, String, usize, usize, usize, usize)> {
+    v.iter().map(|i| (i.kind, i.name.clone(), i.line, i.top_line, i.end_line, i.depth)).collect()
+}
+
+/// Un texte de quelques Mo avec quelques erreurs de syntaxe, loin les unes des autres.
+fn php_with_errors(bytes: usize) -> String {
+    let mut text = php_file(bytes);
+    for frac in [0.2, 0.6, 0.9] {
+        let at = text[(text.len() as f64 * frac) as usize..].find("        $g = fn").unwrap() + (text.len() as f64 * frac) as usize;
+        text.insert_str(at, "        $broken = (1 + ;\n");
+    }
+    text
+}
+
+/// Entre le seuil d'ouverture en fenêtre et `WINDOW_BYTES` : la fenêtre donne les couleurs à
+/// l'ouverture, puis l'arbre complet arrive d'un autre fil, modifications faites entre-temps
+/// comprises, exactement celui de l'analyse complète, avec sa structure et ses erreurs.
+#[test]
+fn shown_file_gets_its_whole_tree() {
+    park_thresholds(1 << 20);
+    let mut doc = Document::new(&php_with_errors(2 << 20), Language::Php);
+    assert!(doc.windowed());
+    let line = doc.len_lines() / 2;
+    let at = doc.line_start(line);
+    doc.apply(vec![(at..at, "function typed_meanwhile() { return 1; }\n".into())], Kind::Other);
+    settle(&mut doc);
+    assert!(!doc.windowed());
+    let full = full_tree(Language::Php, &doc.rope);
+    assert!(all_nodes(&doc.tree().unwrap()) == all_nodes(&full), "arbre complet différent");
+    let config = crate::syntax::config(Language::Php).unwrap();
+    assert_eq!(outline_key(doc.outline_sync()), outline_key(&crate::outline::outline_parts(config, Language::Php, &full, &doc.rope, &mut None)));
+    assert_eq!(doc.syntax_errors(), full_errors(&doc.rope, &full));
+    assert!(doc.syntax_errors().len() >= 3);
+}
+
+/// Un onglet caché est rangé en fenêtre : sa structure, ses erreurs et ses déclarations sont
+/// celles de l'arbre complet (tirées de lui, sans parcours du fichier), sa fenêtre est celle de
+/// l'analyse complète, les fins des blocs qui la débordent aussi ; modifié pendant ce temps, puis
+/// affiché de nouveau, il retrouve l'arbre complet du texte modifié.
+#[test]
+fn hidden_file_is_parked_then_restored() {
+    park_thresholds(4 << 20);
+    let mut doc = Document::new(&php_with_errors(2 << 20), Language::Php);
+    assert!(!doc.windowed());
+    let outline = outline_key(doc.outline_sync());
+    let errors = doc.syntax_errors();
+    let decls = crate::phpcheck::declarations(doc.tree().unwrap().root_node(), doc.rope.to_string().as_bytes());
+    let line = doc.len_lines() * 2 / 3;
+    doc.set_cursor(doc.line_start(line), false);
+    // Un onglet caché depuis peu n'est pas rangé.
+    assert!(doc.set_shown_after(false, std::time::Duration::from_secs(60)).is_some());
+    assert!(!doc.windowed());
+    assert_eq!(doc.set_shown_after(false, std::time::Duration::ZERO), None);
+    settle(&mut doc);
+    assert!(doc.windowed());
+    let full = full_tree(Language::Php, &doc.rope);
+    let body = check_window(&doc, &full);
+    assert!(body.start <= doc.rope.line_to_byte(line) && doc.rope.line_to_byte(line) < body.end, "{body:?}");
+    assert_eq!(outline_key(doc.outline()), outline);
+    assert_eq!(doc.syntax_errors(), errors);
+    assert_eq!(doc.php_decls(), Some(&decls));
+    let (l0, l1) = (doc.rope.byte_to_line(body.start), doc.rope.byte_to_line(body.end));
+    for l in l0..l1 {
+        assert_eq!(doc.fold_range(l), crate::fold::fold_end(&full, l).map(|e| (l, e)), "repli ligne {l}");
+    }
+    // La vue part ailleurs : les points de reprise tirés de l'arbre complet suffisent.
+    doc.set_view_lines(100..150);
+    settle(&mut doc);
+    check_window(&doc, &full);
+    // Modifié caché (remplacer dans le projet…), puis affiché.
+    let at = doc.line_start(120);
+    doc.apply(vec![(at..at, "function while_hidden() {}\n".into())], Kind::Other);
+    settle(&mut doc);
+    let full = full_tree(Language::Php, &doc.rope);
+    check_window(&doc, &full);
+    assert_eq!(doc.syntax_errors(), full_errors(&doc.rope, &full));
+    assert_eq!(doc.set_shown_after(true, std::time::Duration::ZERO), None);
+    settle(&mut doc);
+    assert!(!doc.windowed());
+    assert!(all_nodes(&doc.tree().unwrap()) == all_nodes(&full), "arbre complet différent");
+    assert_eq!(doc.syntax_errors(), full_errors(&doc.rope, &full));
+}
+
 #[test]
 fn shifting_ranges_and_restarts() {
     let e = |start: usize, old_end: usize, new_end: usize| InputEdit {

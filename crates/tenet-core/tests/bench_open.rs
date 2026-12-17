@@ -23,7 +23,16 @@ fn bench_open() {
     time("Document::open (1re, requêtes compilées)", 1, || Document::open(&path).unwrap());
     let mut doc = time("Document::open", 5, || Document::open(&path).unwrap());
     eprintln!("  ({} lignes)", doc.len_lines());
-    let text = std::fs::read_to_string(&path).unwrap();
+    // Un fichier de plus de 5 Mo s'ouvre en fenêtre ; son arbre complet arrive d'un autre fil.
+    time("arbre complet (autre fil)", 1, || {
+        while doc.syntax_pending() {
+            doc.poll_syntax();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+    eprintln!("  ({})", if doc.windowed() { "fenêtre" } else { "arbre complet" });
+    // Le texte décodé (un fichier en Latin-1, comme tcpdf.php, n'est pas de l'UTF-8).
+    let text = doc.rope.to_string();
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&tenet_core::syntax::ts_language(doc.language).unwrap()).unwrap();
     time("analyse seule (texte contigu)", 5, || parser.parse(&text, None).is_some());
@@ -42,12 +51,14 @@ fn bench_open() {
     time("fold_range x60", 5, || (1000..1060).filter(|&l| doc.fold_range(l).is_some()).count());
     let lines: Vec<String> = time("lines collect (git)", 5, || doc.rope.lines().map(|l| l.to_string().trim_end_matches('\n').to_string()).collect());
     let mut base = lines.clone();
-    base[100] = "changé".into();
-    base.insert(2000, "ajout".into());
+    // Un fichier de données a parfois moins de cent lignes (cid0jp.php : 17).
+    let n = base.len();
+    base[100.min(n - 1)] = "changé".into();
+    base.insert(2000.min(n), "ajout".into());
     time("diff::line_changes", 5, || tenet_core::diff::line_changes(&base, &lines).len());
     let re = regex::Regex::new(r"\$this\b").unwrap();
     // Après une frappe : ce qui est recalculé par version.
-    let p = doc.line_start(2000);
+    let p = doc.line_start(2000.min(doc.len_lines() - 1));
     time("frappe (apply + reparse)", 1, || doc.apply(vec![(p..p, " ".into())], tenet_core::history::Kind::Other));
     time("outline après frappe", 1, || doc.outline().len());
     time("local_marks après frappe", 1, || doc.local_marks().unused.len());

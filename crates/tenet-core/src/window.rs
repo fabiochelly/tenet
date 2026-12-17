@@ -1,11 +1,21 @@
 //! Gros fichiers : l'arbre syntaxique d'une fenêtre seulement.
 //!
 //! Un arbre Tree-sitter complet coûte environ 45 octets par octet de source (PHP : 450 à 540 Mo
-//! pour un fichier de 10 Mo, surtout des nœuds cachés à un seul enfant de la grammaire). Au-delà
-//! de [`WINDOW_BYTES`], la syntaxe ne garde que l'arbre d'une fenêtre autour de ce que montre
+//! pour un fichier de 10 Mo, surtout des nœuds cachés à un seul enfant de la grammaire). La
+//! syntaxe d'un éditeur ne garde alors que l'arbre d'une fenêtre autour de ce que montre
 //! l'éditeur : quelques centaines de Ko, analysés avec `Parser::set_included_ranges`, si bien que
 //! les nœuds gardent leurs positions dans le fichier et que tout ce qui lit l'arbre (couleurs,
-//! appariement, sélection étendue, actions…) marche tel quel dans la fenêtre.
+//! appariement, sélection étendue, actions…) marche tel quel dans la fenêtre. C'est le cas :
+//!
+//! - au-delà de [`WINDOW_BYTES`], toujours ;
+//! - d'un fichier de plus de [`PARK_BYTES`] dont l'onglet est caché depuis un moment (rangé :
+//!   voir `Syntax::set_shown`) ; affiché de nouveau, son arbre complet se refait sur un autre fil
+//!   pendant que la fenêtre sert ;
+//! - à l'ouverture d'un fichier de plus de [`FULL_OPEN_BYTES`] : la fenêtre donne les couleurs
+//!   tout de suite, l'arbre complet suit de la même façon.
+//!
+//! En deçà de [`WINDOW_BYTES`], l'onglet affiché a donc toujours, à terme, l'arbre complet et
+//! toutes les analyses du fichier entier ; seuls les onglets cachés n'en gardent qu'une fenêtre.
 //!
 //! **Reprendre l'analyse au milieu d'un fichier.** Une fenêtre qui commence au milieu d'une
 //! classe n'est pas du PHP valable : ni `<?php`, ni `class X {`. Elle commence donc à un
@@ -34,11 +44,30 @@ use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 use crate::Language;
 use crate::outline::{DeclKey, OutlineItem};
 
-/// Au-delà (octets), la syntaxe n'analyse qu'une fenêtre. 5 Mo, c'est un arbre complet
-/// d'environ 225 Mo (45 à 49 octets par octet), accepté pour garder jusque-là toutes les
-/// analyses qui lisent l'arbre entier ; au-dessus, l'arbre complet dépasse de loin la mémoire du
-/// reste de l'application, quand la fenêtre (voir [`MARGIN`]) reste vers 15 à 40 Mo.
-pub const WINDOW_BYTES: usize = 5 << 20;
+/// Au-delà (octets), la syntaxe n'analyse qu'une fenêtre. 10 Mo, c'est un arbre complet
+/// d'environ 450 Mo (45 à 51 octets par octet de PHP ; 4 octets pour les stubs, faits de
+/// commentaires), accepté pour l'onglet affiché seulement (voir [`PARK_BYTES`]) afin d'y garder
+/// toutes les analyses qui lisent l'arbre entier ; au-dessus, l'arbre complet dépasse de loin la
+/// mémoire du reste de l'application, quand la fenêtre (voir [`MARGIN`]) reste vers 15 à 40 Mo.
+pub const WINDOW_BYTES: usize = 10 << 20;
+
+/// Au-delà (octets), un fichier caché depuis [`PARK_AFTER`] est rangé en fenêtre : son arbre
+/// complet (45 Mo pour 1 Mo de PHP) est libéré, et refait sur un autre fil quand il revient à
+/// l'écran. Dix fichiers d'1 Mo ouverts gardaient 510 Mo d'arbres.
+pub const PARK_BYTES: usize = 1 << 20;
+
+/// Le temps qu'un onglet reste caché avant d'être rangé : un aller-retour rapide entre deux
+/// onglets ne refait pas l'arbre complet (une seconde de calcul pour 10 Mo).
+pub const PARK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Texte (octets) des arbres complets gardés ensemble au-delà de [`PARK_BYTES`] (environ 600 Mo
+/// d'arbres) : au-delà, un onglet caché est rangé sans attendre [`PARK_AFTER`].
+pub const FULL_BUDGET: usize = 12 << 20;
+
+/// Au-delà (octets), un fichier s'ouvre en fenêtre, et son arbre complet s'analyse ensuite sur
+/// un autre fil : la fenêtre donne les couleurs du premier écran en quelques dizaines de ms,
+/// quand l'analyse de 10 Mo prend une seconde.
+pub const FULL_OPEN_BYTES: usize = 5 << 20;
 
 #[cfg(test)]
 thread_local! {
@@ -54,6 +83,31 @@ pub(crate) fn window_bytes() -> usize {
         return v;
     }
     WINDOW_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests : d'autres seuils [`PARK_BYTES`] et [`FULL_OPEN_BYTES`] pour ce fil.
+    pub(crate) static TEST_PARK_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_FULL_OPEN_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Le seuil [`PARK_BYTES`] (en test, celui du fil).
+pub(crate) fn park_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(v) = TEST_PARK_BYTES.with(|c| c.get()) {
+        return v;
+    }
+    PARK_BYTES
+}
+
+/// Le seuil [`FULL_OPEN_BYTES`] (en test, celui du fil), jamais au-delà de [`window_bytes`].
+pub(crate) fn full_open_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(v) = TEST_FULL_OPEN_BYTES.with(|c| c.get()) {
+        return v.min(window_bytes());
+    }
+    FULL_OPEN_BYTES.min(window_bytes())
 }
 
 /// Taille visée d'un morceau d'analyse (et donc l'écart entre deux points de reprise) :
@@ -756,6 +810,63 @@ pub(crate) fn scan(lang: Language, rope: &Rope, prev: Option<(&Whole, usize)>) -
     assemble(chunks)
 }
 
+/// Le parcours du fichier tiré de son arbre complet (un texte qu'on range : voir
+/// `Syntax::set_shown`), sans rien réanalyser : la structure, les erreurs de syntaxe et les
+/// déclarations PHP de l'analyse complète, telles quelles ; les fins vraies des nœuds ouverts à
+/// chaque point de reprise ; et des points de reprise environ tous les [`CHUNK`] octets, parmi
+/// les coupes possibles le moins imbriqué de chaque tranche (ceux que le parcours par morceaux
+/// aurait cherchés en analysant tout le fichier une seconde fois).
+///
+/// Ses morceaux ne gardent que leurs bornes : ils ne sont jamais repris par un parcours suivant
+/// (tout le texte compte pour `seen`), qui refera, après une modification, ce qui la suit.
+pub(crate) fn whole_from_tree(lang: Language, tree: &Tree, rope: &Rope) -> Whole {
+    let Some(config) = crate::syntax::config(lang) else { return Whole::default() };
+    let len = rope.len_bytes();
+    let origin = Restart::origin();
+    let found = cut_points(tree, rope, &origin, 0, len);
+    let closers = closers_at(tree, &found);
+    // Par tranche de CHUNK octets, les coupes de la première moitié, les moins imbriquées
+    // d'abord ; la première qui se referme proprement est gardée.
+    let mut restarts = vec![origin];
+    let mut i = 0;
+    while i < found.len() {
+        let slice = found[i] / CHUNK;
+        let mut j = i;
+        while j < found.len() && found[j] / CHUNK == slice {
+            j += 1;
+        }
+        if slice > 0 {
+            let mut cands: Vec<usize> = (i..j).filter(|&k| found[k] % CHUNK < CHUNK / 2).collect();
+            cands.sort_by_key(|&k| (closers[k].0.len(), found[k]));
+            for &k in cands.iter().take(CUT_TRIES) {
+                let (cl, cut) = &closers[k];
+                if let Some(r) = restart_at(tree, rope, &[0..len], found[k], *cut, cl.clone(), true) {
+                    restarts.push(r);
+                    break;
+                }
+            }
+        }
+        i = j;
+    }
+    let mut closes = std::collections::HashMap::new();
+    for r in restarts.iter().skip(1) {
+        for n in open_at(tree, r.at) {
+            if !ends_missing(n) {
+                closes.insert((n.start_byte(), n.kind_id()), n.end_position());
+            }
+        }
+    }
+    let mut chunks = Vec::with_capacity(restarts.len());
+    for (k, from) in restarts.iter().enumerate() {
+        let next = restarts.get(k + 1).cloned().unwrap_or_else(|| Restart::end(len));
+        chunks.push(ChunkOut { from: from.clone(), next, seen: usize::MAX, items: Vec::new(), errors: Vec::new(), closes: Vec::new(), php: None });
+    }
+    let outline = crate::outline::outline_parts(config, lang, tree, rope, &mut None);
+    let errors = crate::fold::syntax_errors(tree, ERRORS);
+    let php = (lang == Language::Php).then(|| crate::phpcheck::declarations(tree.root_node(), rope.to_string().as_bytes()));
+    Whole { chunks, outline, errors, closes, php }
+}
+
 /// Réunit les morceaux : structure aux fins corrigées, erreurs, déclarations fusionnées.
 fn assemble(chunks: Vec<ChunkOut>) -> Whole {
     let closes: std::collections::HashMap<DeclKey, Point> = chunks.iter().flat_map(|c| c.closes.iter().map(|x| (x.key, x.end))).collect();
@@ -903,8 +1014,9 @@ impl Window {
         tidy(&mut self.known);
     }
 
-    /// Reprend le parcours fini (true : nouveau), et en lance un si le texte a changé depuis.
-    pub fn poll_scan(&mut self, lang: Language, rope: &Rope) -> bool {
+    /// Reprend le parcours fini (true : nouveau), et en lance un si le texte a changé depuis
+    /// (`launch` : pas quand l'arbre complet est en route, qui dira tout cela mieux).
+    pub fn poll_scan(&mut self, lang: Language, rope: &Rope, launch: bool) -> bool {
         let mut adopted = false;
         if let Some(job) = &self.scan {
             let Some(whole) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
@@ -934,7 +1046,7 @@ impl Window {
             self.dirty = job.dirty;
             adopted = true;
         }
-        if self.scan.is_none() && (self.whole.is_none() || self.dirty.is_some()) {
+        if launch && self.scan.is_none() && (self.whole.is_none() || self.dirty.is_some()) {
             let slot: ScanSlot = Default::default();
             let (out, rope, prev, dirty) = (slot.clone(), rope.clone(), self.whole.clone(), self.dirty.unwrap_or(0));
             std::thread::spawn(move || {

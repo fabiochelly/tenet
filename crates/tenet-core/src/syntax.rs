@@ -618,6 +618,30 @@ fn parse_lang(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tre
     parse_ranges(lang, parser, rope, old, &[])
 }
 
+/// L'analyse du texte entier, arrêtée dès que `cancel` est levé (None alors).
+fn parse_cancellable(lang: Language, parser: &mut Parser, rope: &Rope, cancel: &std::sync::atomic::AtomicBool) -> Option<Tree> {
+    if lang == Language::Yaml && yaml_too_deep(rope) {
+        return None;
+    }
+    parser.set_included_ranges(&[]).ok()?;
+    let bash = lang == Language::Bash;
+    let len = rope.len_bytes();
+    let mut read = |byte: usize, _: Point| -> std::borrow::Cow<'_, [u8]> {
+        if byte >= len {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        let (chunk, start, _, _) = rope.chunk_at_byte(byte);
+        let bytes = &chunk.as_bytes()[byte - start..];
+        if bash { patch_high_planes(bytes) } else { patch_reserved_keys(bytes) }
+    };
+    let mut stop = |_: &tree_sitter::ParseState| if cancel.load(std::sync::atomic::Ordering::Relaxed) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) };
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut stop);
+    let tree = parser.parse_with_options(&mut read, None, Some(options));
+    // Arrêtée, l'analyse reprendrait là au prochain appel : l'analyseur est remis à zéro.
+    parser.reset();
+    tree
+}
+
 /// L'analyse des seules plages `ranges` du texte (vide : tout le texte) ; les nœuds gardent
 /// leurs positions dans le texte entier (voir `window`).
 pub(crate) fn parse_ranges(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tree>, ranges: &[Range<usize>]) -> Option<Tree> {
@@ -716,14 +740,38 @@ fn patch_reserved_keys(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 pub const ASYNC_REPARSE_BYTES: usize = 512 * 1024;
 
 /// Ce que rend une analyse faite sur un autre fil : l'arbre et, pour une fenêtre (voir
-/// `window`), ses plages et les points de reprise connus (ceux trouvés en chemin compris).
-type Parsed = (Option<Tree>, Option<(crate::window::Span, Vec<crate::window::Restart>)>);
+/// `window`), ses plages, les points de reprise connus (ceux trouvés en chemin compris) et,
+/// pour un texte qu'on range, le parcours du fichier tiré de son arbre complet.
+type Parsed = (Option<Tree>, Option<(crate::window::Span, Vec<crate::window::Restart>, Option<crate::window::Whole>)>);
 
 /// Une analyse en cours sur un autre fil, et les modifications faites depuis son départ (à
 /// reporter sur l'arbre qu'elle rendra).
 struct Reparse {
     slot: std::sync::Arc<std::sync::Mutex<Option<Parsed>>>,
     edits: Vec<InputEdit>,
+    /// La fenêtre d'un texte qu'on range : elle rendra aussi le parcours du fichier.
+    seeded: bool,
+}
+
+/// L'arbre complet d'un texte tenu en fenêtre (rangé, ou juste ouvert ; voir `window`), analysé
+/// sur un autre fil, et les modifications faites depuis son départ. Abandonné, l'analyse
+/// s'arrête (`cancel`).
+struct FullJob {
+    slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>>,
+    edits: Vec<InputEdit>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Texte (octets) des éditeurs qui gardent leur arbre complet (ou l'analysent) au-delà de
+/// `window::PARK_BYTES` : au-delà de `window::FULL_BUDGET`, un onglet caché est rangé sans
+/// attendre `window::PARK_AFTER` (passer d'un fichier de 10 Mo à un autre ne garde pas 1,2 Go
+/// d'arbres pendant ce temps).
+static FULL_TEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for FullJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub struct Syntax {
@@ -742,12 +790,33 @@ pub struct Syntax {
     /// Plus de MAX_TRACKED_EDITS modifications : l'arbre n'est plus tenu à jour, la prochaine
     /// analyse repart de zéro.
     untracked: bool,
-    /// Gros texte (au-delà de `window::WINDOW_BYTES`) : l'arbre ne couvre qu'une fenêtre autour
-    /// de la vue (voir `window`). None : l'arbre couvre tout le texte.
+    /// Gros texte (au-delà de `window::WINDOW_BYTES`, ou rangé : voir `window`) : l'arbre ne
+    /// couvre qu'une fenêtre autour de la vue. None : l'arbre couvre tout le texte.
     window: Option<Box<crate::window::Window>>,
     /// Syntaxe d'un éditeur (voir [`Self::for_editor`]) : passe à la fenêtre quand le texte
-    /// dépasse `window::WINDOW_BYTES`.
+    /// dépasse `window::WINDOW_BYTES`, ou quand son onglet reste caché.
     windowable: bool,
+    /// L'onglet est affiché (voir [`Self::set_shown`]) : un texte tenu en fenêtre qui tiendrait
+    /// entier retrouve son arbre complet.
+    shown: bool,
+    /// Caché depuis.
+    hidden_since: Option<std::time::Instant>,
+    /// L'arbre complet en cours d'analyse sur un autre fil (voir `FullJob`).
+    full: Option<FullJob>,
+    /// Un texte qu'on range (voir `set_shown`) : son arbre complet, à jour, dont la fenêtre
+    /// tirera le parcours du fichier et ses points de reprise sans rien réanalyser.
+    park_seed: Option<Tree>,
+    /// Jamais d'arbre complet pour un texte tenu en fenêtre (mode simplifié, ou analyse
+    /// complète impossible).
+    window_only: bool,
+    /// Sa part de `FULL_TEXT`.
+    counted: usize,
+}
+
+impl Drop for Syntax {
+    fn drop(&mut self) {
+        FULL_TEXT.fetch_sub(self.counted, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Au-delà, les modifications d'une même analyse ne sont plus reportées sur l'arbre : chacune
@@ -784,8 +853,9 @@ impl Syntax {
     fn build(lang: Language, rope: &Rope, windowable: bool) -> Option<Self> {
         let mut parser = Parser::new();
         parser.set_language(&grammar(lang)?).ok()?;
-        // Gros texte : la fenêtre du début seulement (la vue la déplacera), jamais l'arbre entier.
-        let big = windowable && rope.len_bytes() > crate::window::window_bytes();
+        // Gros texte : la fenêtre du début seulement (la vue la déplacera) ; l'arbre entier, s'il
+        // tient, suivra sur un autre fil (voir `poll`).
+        let big = windowable && rope.len_bytes() > crate::window::full_open_bytes();
         let mut window = big.then(|| Box::new(crate::window::Window::new(rope.len_bytes())));
         let mut parse = |parser: &mut Parser| match &mut window {
             Some(w) => {
@@ -804,7 +874,27 @@ impl Syntax {
                 (compiling.join().ok().flatten(), tree)
             }),
         };
-        let syntax = Self { parser, tree, config: config?, language: lang, job: None, stale: false, slow: false, edits: 0, untracked: false, window, windowable };
+        let syntax = Self {
+            parser,
+            tree,
+            config: config?,
+            language: lang,
+            job: None,
+            stale: false,
+            slow: false,
+            edits: 0,
+            untracked: false,
+            window,
+            windowable,
+            shown: true,
+            hidden_since: None,
+            full: None,
+            park_seed: None,
+            window_only: false,
+            counted: 0,
+        };
+        let mut syntax = syntax;
+        syntax.recount(rope.len_bytes());
         if big {
             // Un gros fichier s'ouvre sur un autre fil (voir `Document::open`) : ses premières
             // lignes y sont colorées une fois, ce qui compile les langages injectés qu'elles
@@ -824,6 +914,12 @@ impl Syntax {
         if let Some(w) = &mut self.window {
             w.edit(edit);
         }
+        if let Some(f) = &mut self.full
+            && f.edits.len() <= MAX_TRACKED_EDITS
+        {
+            f.edits.push(*edit);
+        }
+        self.park_seed = None;
         self.edits += 1;
         if self.edits > MAX_TRACKED_EDITS {
             self.untracked = true;
@@ -874,8 +970,23 @@ impl Syntax {
     /// d'un gros fichier est arrivé), et relance une analyse si le texte a changé depuis, ou une
     /// fenêtre si la vue s'approche d'un bord de la fenêtre actuelle. `rope` : le texte actuel.
     pub fn poll(&mut self, rope: &Rope) -> bool {
+        let adopted = self.poll_jobs(rope);
+        self.recount(rope.len_bytes());
+        adopted
+    }
+
+    /// [`Self::poll`], sans tenir le compte des arbres complets.
+    fn poll_jobs(&mut self, rope: &Rope) -> bool {
         let language = self.language;
-        let mut adopted = self.window.as_mut().is_some_and(|w| w.poll_scan(language, rope));
+        let mut adopted = self.adopt_full();
+        let full = self.wants_full();
+        if full && self.full.is_none() {
+            self.start_full(rope);
+        }
+        // L'arbre complet en route, ou un texte qu'on range dont l'arbre complet donnera le
+        // parcours du fichier : pas de parcours par morceaux.
+        let seeding = self.park_seed.is_some() || self.job.as_ref().is_some_and(|j| j.seeded);
+        adopted |= self.window.as_mut().is_some_and(|w| w.poll_scan(language, rope, !full && !seeding));
         if let Some(job) = &self.job {
             let Some((tree, win)) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return adopted };
             let job = self.job.take().unwrap();
@@ -894,7 +1005,7 @@ impl Syntax {
                 }
                 adopted = true;
             }
-            if let (Some(w), Some((mut span, mut known))) = (&mut self.window, win) {
+            if let (Some(w), Some((mut span, mut known, whole))) = (&mut self.window, win) {
                 let mut broken = false;
                 for e in &job.edits {
                     let (s, _, b) = span.shifted(e);
@@ -904,6 +1015,12 @@ impl Syntax {
                 w.span = span;
                 w.lost |= broken;
                 w.adopt_known(known);
+                // Un texte rangé : le parcours du fichier tiré de son arbre complet, à refaire
+                // depuis la première modification faite pendant ce temps.
+                if let Some(whole) = whole {
+                    w.whole = Some(std::sync::Arc::new(whole));
+                    w.dirty = job.edits.iter().map(|e| e.start_byte).min();
+                }
                 if !job.edits.is_empty() {
                     self.stale = true;
                 }
@@ -913,6 +1030,8 @@ impl Syntax {
             return adopted;
         }
         let Some(lang) = grammar(self.language) else { return adopted };
+        let seed = self.park_seed.take();
+        let seeded = seed.is_some();
         let window = self.window.as_mut().filter(|w| !w.covers_view());
         if !self.stale && window.is_none() {
             return adopted;
@@ -927,11 +1046,18 @@ impl Syntax {
                 let (mut known, want) = (w.known.clone(), w.want.clone());
                 self.stale = false;
                 std::thread::spawn(move || {
+                    // Un texte qu'on range : son arbre complet donne d'un coup le parcours du
+                    // fichier et ses points de reprise, puis il est libéré (ici, sur ce fil).
+                    let whole = seed.map(|full| {
+                        let whole = crate::window::whole_from_tree(language, &full, &rope);
+                        known.extend(whole.restarts());
+                        whole
+                    });
                     let mut parser = Parser::new();
                     let parsed = parser.set_language(&lang).ok().map(|_| {
                         let span = crate::window::window_span(language, &mut parser, &rope, &mut known, &want);
                         let tree = parse_ranges(language, &mut parser, &rope, None, &span.ranges());
-                        (tree, Some((span, known)))
+                        (tree, Some((span, known, whole)))
                     });
                     *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed.unwrap_or((None, None)));
                 });
@@ -947,7 +1073,7 @@ impl Syntax {
                 });
             }
         }
-        self.job = Some(Reparse { slot, edits: Vec::new() });
+        self.job = Some(Reparse { slot, edits: Vec::new(), seeded });
         adopted
     }
 
@@ -961,7 +1087,120 @@ impl Syntax {
 
     /// Une analyse est en cours sur un autre fil (ou à lancer) : à redemander bientôt.
     pub fn pending(&self) -> bool {
-        self.job.is_some() || self.stale || self.window.as_ref().is_some_and(|w| w.scanning() || !w.covers_view())
+        self.job.is_some() || self.stale || self.full.is_some() || self.wants_full() || self.window.as_ref().is_some_and(|w| w.scanning() || !w.covers_view())
+    }
+
+    /// Met à jour la part de ce texte dans `FULL_TEXT` (`len` : sa longueur).
+    fn recount(&mut self, len: usize) {
+        let full = self.windowable && (self.full.is_some() || (self.window.is_none() && self.tree.is_some()));
+        let now = if full && len > crate::window::park_bytes() { len } else { 0 };
+        if now != self.counted {
+            FULL_TEXT.fetch_add(now, std::sync::atomic::Ordering::Relaxed);
+            FULL_TEXT.fetch_sub(self.counted, std::sync::atomic::Ordering::Relaxed);
+            self.counted = now;
+        }
+    }
+
+    /// Tenu en fenêtre alors que le texte tiendrait entier, et affiché : l'arbre complet est à
+    /// analyser (voir `start_full`).
+    fn wants_full(&self) -> bool {
+        self.shown && !self.window_only && self.window.as_ref().is_some_and(|w| w.len <= crate::window::window_bytes())
+    }
+
+    /// Lance l'analyse du texte entier sur un autre fil ; la fenêtre sert en attendant.
+    fn start_full(&mut self, rope: &Rope) {
+        let Some(lang) = grammar(self.language) else {
+            self.window_only = true;
+            return;
+        };
+        let slot: std::sync::Arc<std::sync::Mutex<Option<Option<Tree>>>> = Default::default();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (out, stop, rope, language) = (slot.clone(), cancel.clone(), rope.clone(), self.language);
+        std::thread::spawn(move || {
+            let mut parser = Parser::new();
+            let tree = parser.set_language(&lang).ok().and_then(|_| parse_cancellable(language, &mut parser, &rope, &stop));
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tree);
+        });
+        self.full = Some(FullJob { slot, edits: Vec::new(), cancel });
+    }
+
+    /// Reprend l'arbre complet analysé sur un autre fil (true : il remplace la fenêtre). Les
+    /// modifications faites pendant l'analyse y sont reportées puis réanalysées ; trop
+    /// nombreuses, l'analyse est refaite.
+    fn adopt_full(&mut self) -> bool {
+        let Some(job) = &self.full else { return false };
+        let Some(tree) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
+        let job = self.full.take().unwrap();
+        let Some(mut tree) = tree else {
+            // Analyse impossible (YAML trop imbriqué…) : la fenêtre reste.
+            self.window_only = !job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+            return false;
+        };
+        if job.edits.len() > MAX_TRACKED_EDITS || !self.wants_full() {
+            drop_elsewhere(Some(tree));
+            return false;
+        }
+        for e in &job.edits {
+            tree.edit(e);
+        }
+        // Une fenêtre en cours d'analyse n'a plus d'objet ; l'arbre de la fenêtre et le parcours
+        // du fichier (des dizaines de milliers d'éléments) sont libérés ailleurs.
+        self.job = None;
+        drop_elsewhere(self.tree.replace(tree));
+        if let Some(w) = self.window.take() {
+            std::thread::spawn(move || drop(w));
+        }
+        self.edits = job.edits.len();
+        self.untracked = false;
+        self.stale = !job.edits.is_empty();
+        true
+    }
+
+    /// L'onglet est-il affiché ? Un texte de plus de `window::PARK_BYTES` caché depuis `after`
+    /// est rangé en fenêtre autour de `view` (octets) : son arbre complet est libéré (sur un
+    /// autre fil, une fois la fenêtre analysée). Affiché, un texte rangé retrouve son arbre
+    /// complet (voir `poll`, que `pending` demande). Rend le temps qui reste avant de ranger un
+    /// texte caché, s'il doit l'être.
+    pub fn set_shown(&mut self, shown: bool, rope: &Rope, view: Range<usize>, after: std::time::Duration) -> Option<std::time::Duration> {
+        let left = self.show(shown, rope, view, after);
+        self.recount(rope.len_bytes());
+        left
+    }
+
+    fn show(&mut self, shown: bool, rope: &Rope, view: Range<usize>, after: std::time::Duration) -> Option<std::time::Duration> {
+        self.shown = shown;
+        if shown {
+            self.hidden_since = None;
+            return None;
+        }
+        // Caché : l'arbre complet qui s'analysait n'a plus d'objet.
+        self.full = None;
+        let len = rope.len_bytes();
+        if !self.windowable || self.window_only || self.window.is_some() || len <= crate::window::park_bytes() || len > crate::window::window_bytes() {
+            return None;
+        }
+        let since = *self.hidden_since.get_or_insert_with(std::time::Instant::now);
+        let left = after.saturating_sub(since.elapsed());
+        let crowded = FULL_TEXT.load(std::sync::atomic::Ordering::Relaxed) > crate::window::FULL_BUDGET;
+        if !left.is_zero() && !crowded {
+            return Some(left);
+        }
+        // La fenêtre se fait sur un autre fil (`poll`) ; l'arbre complet sert jusque-là, et la
+        // fenêtre en tire tout ce que le parcours du fichier aurait appris, s'il est à jour.
+        let mut w = crate::window::Window::new(len);
+        w.lost = true;
+        w.want = view;
+        self.window = Some(Box::new(w));
+        self.park_seed = (!self.stale && !self.untracked && self.job.is_none()).then(|| self.tree.clone()).flatten();
+        self.stale = false;
+        None
+    }
+
+    /// Jamais d'arbre complet si le texte est tenu en fenêtre (mode simplifié : seules les
+    /// couleurs des morceaux affichés servent).
+    pub fn window_only(&mut self) {
+        self.window_only = true;
+        self.full = None;
     }
 
     /// Gros texte : le texte (octets) que couvre l'arbre de la fenêtre. None : l'arbre couvre
