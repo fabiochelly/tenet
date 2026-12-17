@@ -2072,10 +2072,8 @@ impl App {
                     self.reload_settings(ctx);
                 }
                 if path == crate::diagfilter::project_file(&self.root) {
-                    self.diag_rules = None;
-                    // Les gabarits déclarés ont pu changer : revérifiés.
-                    self.tpl_checked.clear();
-                    self.refilter_all();
+                    // Les gabarits déclarés ont pu changer : revérifiés, et leurs marqueurs relus.
+                    self.inspections_file_changed();
                 }
                 if crate::keymap::path().as_deref() == Some(path.as_path()) {
                     self.reload_keymap(true);
@@ -5147,6 +5145,80 @@ impl App {
 
     /// Sous-menu « Git » du clic droit de l'explorateur : seules les actions qui ont un sens
     /// pour l'état git du fichier (ou du dossier) sont proposées.
+    /// Sous-menu « Contrôles du fichier » (clic droit sur un fichier ou son onglet) : tous,
+    /// tous sauf sur les marqueurs d'un modèle, ou aucun (la coloration reste). Écrit dans
+    /// `.tenet/inspections.json` (voir `pagetpl::set_checks`).
+    fn checks_menu(&self, ui: &mut Ui, path: &Path) -> Option<crate::pagetpl::Checks> {
+        use crate::pagetpl::Checks;
+        if !path.starts_with(&self.root) || Language::from_path(path) == Language::Plain {
+            return None;
+        }
+        let mut pick = None;
+        let resp = widgets::Item::new(t("Contrôles du fichier")).icon(Some(Icon::Problems)).submenu().show(ui);
+        egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+            widgets::width(ui, 380.0);
+            let now = crate::pagetpl::checks_of(&self.root, path);
+            // Les marqueurs : ceux déjà déclarés, sinon ceux que le texte semble utiliser.
+            let markers = match &now {
+                Checks::Markers(s) => Some((s.clone(), s.clone())),
+                _ => {
+                    let open = self.tabs.iter().find_map(|t| match t {
+                        Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some(e.doc.rope.to_string()),
+                        _ => None,
+                    });
+                    open.or_else(|| std::fs::read_to_string(path).ok()).and_then(|text| crate::pagetpl::guess_syntax(&text))
+                }
+            };
+            let mut item = |ui: &mut Ui, label: String, c: Checks| {
+                let on = std::mem::discriminant(&now) == std::mem::discriminant(&c);
+                if widgets::Item::new(&label).checked(Some(on)).show(ui).clicked() {
+                    if !on {
+                        pick = Some(c);
+                    }
+                    ui.close();
+                }
+            };
+            item(ui, t("Tous les contrôles").to_string(), Checks::All);
+            if let Some((syntax, label)) = markers {
+                item(ui, tr!("Tous, sauf sur les marqueurs {} (modèle)", label), Checks::Markers(syntax));
+            }
+            item(ui, t("Aucun contrôle (la coloration reste)").to_string(), Checks::Off);
+        });
+        pick
+    }
+
+    /// Applique un choix de `checks_menu`.
+    fn set_file_checks(&mut self, path: &Path, checks: &crate::pagetpl::Checks) {
+        match crate::pagetpl::set_checks(&self.root, path, checks) {
+            Ok(()) => {
+                self.inspections_file_changed();
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.message = Some((
+                    match checks {
+                        crate::pagetpl::Checks::All => tr!("{} : tous les contrôles", name),
+                        crate::pagetpl::Checks::Markers(_) => tr!("{} : contrôles tus sur les marqueurs du modèle", name),
+                        crate::pagetpl::Checks::Off => tr!("{} : aucun contrôle", name),
+                    },
+                    false,
+                ));
+            }
+            Err(e) => self.message = Some((e, true)),
+        }
+    }
+
+    /// `.tenet/inspections.json` a changé : règles d'affichage, gabarits et marqueurs relus.
+    fn inspections_file_changed(&mut self) {
+        self.diag_rules = None;
+        self.tpl_checked.clear();
+        self.disk_scopes.clear();
+        for t in &mut self.tabs {
+            if let Tab::Editor(e) = t {
+                e.scopes.1 = None;
+            }
+        }
+        self.refilter_all();
+    }
+
     fn git_menu(&self, ui: &mut Ui, path: &Path, is_dir: bool) -> Option<GitOp> {
         let (top, codes) = {
             let st = self.git_status.lock().unwrap();
@@ -6526,7 +6598,7 @@ impl App {
                 let v = e.doc.version();
                 if e.scopes.0 != v || e.scopes.1.is_none() {
                     let t = std::time::Instant::now();
-                    e.scopes = (v, Some(Arc::new(crate::suppress::scopes(&e.doc.rope.to_string(), e.doc.language))));
+                    e.scopes = (v, Some(Arc::new(crate::suppress::scopes_of_file(path, &e.doc.rope.to_string(), e.doc.language))));
                     if crate::prof::enabled() {
                         crate::prof::log(&format!("noinspection : {} en {:.2} ms", path.display(), t.elapsed().as_secs_f64() * 1000.0));
                     }
@@ -6546,7 +6618,7 @@ impl App {
                     // Banc : TENET_BENCH_SYNC_SCOPES=1 les lit ici, comme avant, pour comparer.
                     #[cfg(test)]
                     (Some(st), _) if std::env::var_os("TENET_BENCH_SYNC_SCOPES").is_some() => {
-                        let sc = Arc::new(std::fs::read_to_string(path).map(|t| crate::suppress::scopes(&t, Language::from_path(path))).unwrap_or_default());
+                        let sc = Arc::new(std::fs::read_to_string(path).map(|t| crate::suppress::scopes_of_file(path, &t, Language::from_path(path))).unwrap_or_default());
                         self.disk_scopes.insert(path.to_path_buf(), (st, sc.clone()));
                         sc
                     }
@@ -8093,6 +8165,7 @@ impl App {
                 let mut pick = None;
                 let mut hex_pick = false;
                 let mut deploy_op = None;
+                let mut checks_pick = None;
                 resp.context_menu(|ui| {
                     widgets::width(ui, 300.0);
                     if sheet && widgets::Item::new(t("Ouvrir comme texte")).icon(Some(Icon::File)).show(ui).clicked() {
@@ -8105,6 +8178,7 @@ impl App {
                     }
                     git_op = self.git_menu(ui, &path, false);
                     deploy_op = self.deploy_menu(ui, &path, false);
+                    checks_pick = self.checks_menu(ui, &path);
                     ui.separator();
                     if targets.len() == 1 && tenet_core::refactor::supported(Language::from_path(&path)) && widgets::Item::new(t("Suppression sûre…")).icon(Some(Icon::Trash)).show(ui).clicked() {
                         safe_delete = true;
@@ -8123,6 +8197,9 @@ impl App {
                 }
                 if hex_pick {
                     self.open_hex(&path);
+                }
+                if let Some(c) = checks_pick {
+                    self.set_file_checks(&path, &c);
                 }
                 match pick {
                     Some(true) => {
@@ -8637,6 +8714,7 @@ impl App {
         let mut close = None;
         let mut focus_tab = None;
         let mut menu_cmd: Option<(usize, Cmd)> = None;
+        let mut checks_pick: Option<(PathBuf, crate::pagetpl::Checks)> = None;
         let mut drag_start = None;
         let bar = ui.max_rect();
         let style = TabStyle::parse(self.tab_style_preview.as_deref().unwrap_or(&self.settings.tab_style));
@@ -8792,6 +8870,14 @@ impl App {
                             item(ui, Cmd::NextGroup, true);
                             item(ui, Cmd::CloseGroup, true);
                         }
+                        if let Tab::Editor(e) = tab
+                            && let Some(p) = e.doc.path.as_deref()
+                        {
+                            ui.separator();
+                            if let Some(c) = self.checks_menu(ui, p) {
+                                checks_pick = Some((p.to_path_buf(), c));
+                            }
+                        }
                     });
                     // La bulle, faite seulement au survol : chemin et nombre d'erreurs et
                     // d'avertissements (des milliers de diagnostics comptés à chaque image).
@@ -8938,6 +9024,9 @@ impl App {
         }
         if let Some(i) = focus_tab {
             self.bar_focus(pane, i);
+        }
+        if let Some((p, c)) = checks_pick {
+            self.set_file_checks(&p, &c);
         }
         if let Some((i, cmd)) = menu_cmd {
             self.bar_focus(pane, i);

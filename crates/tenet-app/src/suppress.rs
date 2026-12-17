@@ -24,8 +24,18 @@ pub fn code_of(d: &Diagnostic) -> Option<&str> {
 }
 
 /// Les portées des commentaires d'un texte (voir `scopes`), calculées une fois pour filtrer
-/// les résultats de plusieurs analyseurs.
-pub type Scopes = Vec<(usize, usize, Vec<String>)>;
+/// les résultats de plusieurs analyseurs : lignes (incluses), colonnes, et codes. Avec des
+/// colonnes (les marqueurs d'un fichier modèle, voir [`crate::pagetpl::quiet`]), la portée
+/// fait taire aussi les erreurs de syntaxe : un marqueur n'est pas du code à corriger.
+pub type Scopes = Vec<(usize, usize, Option<(usize, usize)>, Vec<String>)>;
+
+/// Les portées d'un fichier : ses commentaires, et ce que son projet déclare dans
+/// `.tenet/inspections.json` (marqueurs d'un modèle, contrôles coupés).
+pub fn scopes_of_file(path: &std::path::Path, text: &str, lang: Language) -> Scopes {
+    let mut out = scopes(text, lang);
+    out.extend(crate::pagetpl::quiet(path, text));
+    out
+}
 
 /// Lignes (incluses) et codes que fait taire chaque commentaire `noinspection`.
 pub fn scopes(text: &str, lang: Language) -> Scopes {
@@ -62,7 +72,7 @@ pub fn scopes(text: &str, lang: Language) -> Scopes {
             t.is_empty() || t.starts_with("<?php") || t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*') || t.starts_with("declare(")
         });
         if header {
-            out.push((0, lines.len(), codes));
+            out.push((0, lines.len(), None, codes));
             i = end + 1;
             continue;
         }
@@ -78,7 +88,7 @@ pub fn scopes(text: &str, lang: Language) -> Scopes {
         }
         if s < lines.len() {
             let end = if lang == Language::Python { element_end_python(&lines, s) } else { element_end(&lines, &mut marks, s) };
-            out.push((start, end, codes));
+            out.push((start, end, None, codes));
         }
         i = end + 1;
     }
@@ -199,6 +209,17 @@ pub fn filter_with(scopes: &Scopes, list: Vec<Diagnostic>, disabled: &[String]) 
     }
     list.into_iter()
         .filter(|d| {
+            // Un marqueur de modèle (ou un fichier sans contrôles) : rien n'y est signalé.
+            let cover = |a: usize, b: usize, (c0, c1): (usize, usize)| {
+                if a != b {
+                    return a <= d.line && d.line <= b;
+                }
+                let end = if d.end_line > d.line { usize::MAX } else { d.end_col.max(d.col + 1) };
+                d.line == a && d.col < c1 && end > c0
+            };
+            if scopes.iter().any(|(a, b, cols, _)| cols.is_some_and(|c| cover(*a, *b, c))) {
+                return false;
+            }
             // La syntaxe se corrige, elle ne se fait pas taire.
             if d.breaks_syntax() {
                 return true;
@@ -208,7 +229,7 @@ pub fn filter_with(scopes: &Scopes, list: Vec<Diagnostic>, disabled: &[String]) 
             if code.as_ref().is_some_and(|c| disabled.iter().any(|x| x.eq_ignore_ascii_case(c))) {
                 return false;
             }
-            !scopes.iter().any(|(a, b, codes)| *a <= d.line && d.line <= *b && codes.iter().any(hit))
+            !scopes.iter().any(|(a, b, cols, codes)| cols.is_none() && *a <= d.line && d.line <= *b && codes.iter().any(hit))
         })
         .collect()
 }

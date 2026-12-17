@@ -283,7 +283,7 @@ pub fn disk_scopes_of(p: &Path) -> Option<DiskScopes> {
     let m = std::fs::metadata(p).ok()?;
     let stamp = (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len());
     let text = std::fs::read_to_string(p).ok()?;
-    Some((stamp, Arc::new(crate::suppress::scopes(&text, tenet_core::Language::from_path(p)))))
+    Some((stamp, Arc::new(crate::suppress::scopes_of_file(p, &text, tenet_core::Language::from_path(p)))))
 }
 
 /// L'index avec lequel le projet a été balayé (référence faible : son adresse ne peut pas

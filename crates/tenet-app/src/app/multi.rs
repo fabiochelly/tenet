@@ -410,6 +410,12 @@ mod tests {
         let mut h = Harness::new(&dir, None);
         h.settle(Duration::from_secs(5));
         h.cmd(Cmd::MultibufferChanges);
+        // Les fichiers sont lus sur un autre fil : l'onglet s'ouvre à leur arrivée.
+        let start = std::time::Instant::now();
+        while !matches!(h.app.tabs.get(h.app.active), Some(Tab::Multi(_))) && start.elapsed() < Duration::from_secs(10) {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let Some(Tab::Multi(m)) = h.app.tabs.get(h.app.active) else { panic!("pas de multibuffer : {:?}", h.app.message) };
         let c = h.app.settings.multibuffer_context_lines;
         assert_eq!(m.buf.excerpts.iter().map(|e| e.lines.clone()).collect::<Vec<_>>(), vec![20 - c..21 + c, 50 - c..51 + c]);

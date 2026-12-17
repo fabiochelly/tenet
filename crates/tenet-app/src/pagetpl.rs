@@ -10,6 +10,18 @@
 //! `syntax` : `braces` (`{cle}`, `{bloc}…{/bloc}`), `mustache`, `jinja` (Twig…), ou une
 //! expression régulière des marqueurs (voir [`tenet_core::htmltpl::Syntax`]). Le validateur HTML
 //! lit ces fichiers marqueurs neutralisés ; leurs blocs sont vérifiés pendant la frappe.
+//!
+//! Un modèle d'un autre langage (un PHP qui sert à générer du PHP…) se déclare de même : ce
+//! que signalent les analyseurs sur ses marqueurs est tu, le reste du fichier reste vérifié.
+//!
+//! ```json
+//! "templates": [{ "files": "layout/*_tpl.php", "syntax": "__[A-Z_]+__" }]
+//! ```
+//!
+//! `"checks": false` coupe tous les contrôles des fichiers de la règle (la coloration reste) ;
+//! `"syntax": "none"` déclare un fichier sans marqueurs (tous ses contrôles, malgré une règle
+//! plus large qui suit). La première règle qui vaut pour un fichier l'emporte. Le clic droit
+//! sur un fichier écrit ces règles (voir [`set_checks`]).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -30,6 +42,20 @@ struct Rule {
     files: String,
     #[serde(default)]
     syntax: String,
+    #[serde(default = "yes")]
+    checks: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Une règle lue : ses fichiers, la syntaxe de leurs marqueurs (aucune : contrôles coupés
+/// seulement), et si les contrôles y restent.
+struct Parsed {
+    files: regex::Regex,
+    syntax: Option<Arc<Syntax>>,
+    checks: bool,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -38,7 +64,7 @@ struct File {
     templates: Vec<Rule>,
 }
 
-type Rules = Arc<Vec<(regex::Regex, Arc<Syntax>)>>;
+type Rules = Arc<Vec<Parsed>>;
 
 /// Les règles d'un projet, relues quand `.tenet/inspections.json` change.
 fn rules(root: &Path) -> Rules {
@@ -52,7 +78,19 @@ fn rules(root: &Path) -> Rules {
         return r.clone();
     }
     let parsed: File = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let list: Vec<(regex::Regex, Arc<Syntax>)> = parsed.templates.iter().filter_map(|r| Some((glob(&r.files)?, Arc::new(Syntax::parse(&r.syntax)?)))).collect();
+    let list: Vec<Parsed> = parsed
+        .templates
+        .iter()
+        .filter_map(|r| {
+            if r.syntax.trim().eq_ignore_ascii_case("none") {
+                return Some(Parsed { files: glob(&r.files)?, syntax: None, checks: r.checks });
+            }
+            let syntax = Syntax::parse(&r.syntax).map(Arc::new);
+            // Une syntaxe illisible ne compte que si la règle coupe les contrôles.
+            (syntax.is_some() || !r.checks).then_some(())?;
+            Some(Parsed { files: glob(&r.files)?, syntax: if r.syntax.trim().is_empty() && !r.checks { None } else { syntax }, checks: r.checks })
+        })
+        .collect();
     let r: Rules = Arc::new(list);
     cache.insert(root.to_path_buf(), (stamp, r.clone()));
     r
@@ -87,7 +125,115 @@ fn glob(g: &str) -> Option<regex::Regex> {
 /// La syntaxe des marqueurs de `path` s'il est déclaré comme gabarit.
 pub fn syntax_for(root: &Path, path: &Path) -> Option<Arc<Syntax>> {
     let rel = path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
-    rules(root).iter().find(|(re, _)| re.is_match(&rel)).map(|(_, s)| s.clone())
+    rules(root).iter().find(|r| r.files.is_match(&rel)).and_then(|r| r.syntax.clone())
+}
+
+/// Les contrôles d'un fichier, tels que le clic droit les propose.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Checks {
+    /// Tous (aucune règle, ou une règle sans marqueurs).
+    All,
+    /// Tous, sauf ce qui tombe sur les marqueurs de cette syntaxe.
+    Markers(String),
+    /// Aucun : la coloration seule.
+    Off,
+}
+
+/// Les contrôles de `path` (la première règle qui vaut pour lui).
+pub fn checks_of(root: &Path, path: &Path) -> Checks {
+    let Ok(rel) = path.strip_prefix(root) else { return Checks::All };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let file: File = std::fs::read_to_string(crate::diagfilter::project_file(root)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    match file.templates.iter().find(|r| glob(&r.files).is_some_and(|g| g.is_match(&rel))) {
+        Some(r) if !r.checks => Checks::Off,
+        Some(r) if !r.syntax.trim().eq_ignore_ascii_case("none") && Syntax::parse(&r.syntax).is_some() => Checks::Markers(if r.syntax.trim().is_empty() { "braces".into() } else { r.syntax.clone() }),
+        _ => Checks::All,
+    }
+}
+
+/// La syntaxe des marqueurs que `text` semble utiliser, et comment la nommer dans le menu.
+pub fn guess_syntax(text: &str) -> Option<(String, String)> {
+    static UPPER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"__[A-Z][A-Z0-9_]*__").unwrap());
+    static BRACES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{[A-Za-z_][A-Za-z0-9_.]*\}").unwrap());
+    // Les constantes magiques de PHP ne sont pas des marqueurs.
+    let magic = ["__LINE__", "__FILE__", "__DIR__", "__FUNCTION__", "__CLASS__", "__TRAIT__", "__METHOD__", "__NAMESPACE__", "__PROPERTY__", "__COMPILER_HALT_OFFSET__"];
+    if UPPER.find_iter(text).any(|m| !magic.contains(&m.as_str())) {
+        return Some((r"__[A-Z][A-Z0-9_]*__".into(), "__NOM__".into()));
+    }
+    if text.contains("{{") && text.contains("}}") {
+        return Some(("mustache".into(), "{{…}}".into()));
+    }
+    if text.contains("{%") {
+        return Some(("jinja".into(), "{% … %}".into()));
+    }
+    BRACES.is_match(text).then(|| ("braces".into(), "{nom}".into()))
+}
+
+/// Écrit dans `.tenet/inspections.json` les contrôles de `path` : une règle pour ce fichier
+/// seul, en tête de la liste (elle l'emporte sur les motifs plus larges) ; les autres clés et
+/// règles restent.
+pub fn set_checks(root: &Path, path: &Path, checks: &Checks) -> Result<(), String> {
+    let rel = path.strip_prefix(root).map_err(|_| tr!("Hors du projet : {}", path.display()))?.to_string_lossy().replace('\\', "/");
+    let file = crate::diagfilter::project_file(root);
+    let mut doc: serde_json::Value = match std::fs::read_to_string(&file) {
+        Ok(t) if !t.trim().is_empty() => serde_json::from_str(&t).map_err(|e| tr!("{} illisible : {}", file.display(), e))?,
+        _ => serde_json::json!({}),
+    };
+    let obj = doc.as_object_mut().ok_or_else(|| tr!("{} : un objet JSON est attendu", file.display()))?;
+    let list = obj.entry("templates").or_insert_with(|| serde_json::json!([]));
+    let arr = list.as_array_mut().ok_or_else(|| tr!("{} : « templates » doit être une liste", file.display()))?;
+    arr.retain(|r| r.get("files").and_then(|f| f.as_str()) != Some(rel.as_str()));
+    // Une règle plus large vaut-elle encore pour lui ?
+    let wider = arr.iter().filter_map(|r| r.get("files")?.as_str()).any(|f| glob(f).is_some_and(|g| g.is_match(&rel)));
+    let rule = match checks {
+        Checks::All if wider => Some(serde_json::json!({ "files": rel, "syntax": "none" })),
+        Checks::All => None,
+        Checks::Markers(s) => Some(serde_json::json!({ "files": rel, "syntax": s })),
+        Checks::Off => Some(serde_json::json!({ "files": rel, "checks": false })),
+    };
+    if let Some(r) = rule {
+        arr.insert(0, r);
+    }
+    if arr.is_empty() {
+        obj.remove("templates");
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
+    std::fs::write(&file, text).map_err(|e| tr!("{} : {}", file.display(), e))
+}
+
+/// Ce qui est tu dans `path` (voir [`crate::suppress::Scopes`]) : tout le fichier si une règle
+/// y coupe les contrôles ; sinon, pour un modèle qui n'est pas du HTML, chacun de ses marqueurs.
+/// Le projet est le dossier parent le plus proche qui a un `.tenet/inspections.json`.
+pub fn quiet(path: &Path, text: &str) -> crate::suppress::Scopes {
+    let Some(root) = path.ancestors().skip(1).find(|a| crate::diagfilter::project_file(a).is_file()) else {
+        return Vec::new();
+    };
+    let Ok(rel) = path.strip_prefix(root) else { return Vec::new() };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let rules = rules(root);
+    let Some(rule) = rules.iter().find(|r| r.files.is_match(&rel)) else { return Vec::new() };
+    let all = || vec!["all".to_string()];
+    if !rule.checks {
+        return vec![(0, usize::MAX, Some((0, usize::MAX)), all())];
+    }
+    // Les gabarits HTML ont leurs propres vérifications (blocs, validateur sur le texte
+    // neutralisé) : leurs marqueurs n'ont rien à taire.
+    if matches!(tenet_core::Language::from_path(path), tenet_core::Language::Html) {
+        return Vec::new();
+    }
+    let Some(syntax) = rule.syntax.clone() else { return Vec::new() };
+    htmltpl::markers(text, &syntax)
+        .iter()
+        .map(|m| {
+            let (line, col) = line_col(text, m.range.start);
+            let (end_line, end_col) = line_col(text, m.range.end);
+            // Sur plusieurs lignes : chacune entière.
+            if end_line == line { (line, line, Some((col, end_col)), all()) } else { (line, end_line, Some((0, usize::MAX)), all()) }
+        })
+        .collect()
 }
 
 /// (ligne, colonne en caractères) d'un octet.
@@ -179,6 +325,74 @@ mod tests {
         assert!(!m("layout/*.htm", "layout/x/a.htm"));
         assert!(m("*.tpl", "deep/dir/a.tpl"));
         assert!(!m("*.tpl", "a.tpl.php"));
+    }
+
+    /// Un modèle PHP : ce qui tombe sur un marqueur est tu (même une erreur de syntaxe), le
+    /// reste du fichier reste vérifié ; une règle `"checks": false` tait tout le fichier.
+    #[test]
+    fn markers_of_a_php_template_are_quiet() {
+        let dir = std::env::temp_dir().join(format!("tenet-tplphp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".tenet")).unwrap();
+        std::fs::create_dir_all(dir.join("layout")).unwrap();
+        std::fs::write(
+            dir.join(".tenet/inspections.json"),
+            r#"{ "templates": [{ "files": "layout/*_tpl.php", "syntax": "__[A-Z_]+__" }, { "files": "gen/*.php", "checks": false }] }"#,
+        )
+        .unwrap();
+        let text = "<?php\nclass customtable__ID__ extends form {\n    function f() { return g(__ID__) + $x; }\n}\n";
+        let path = dir.join("layout/customtable_tpl.php");
+        let diag = |line: usize, col: usize, end_col: usize, message: &str, severity: Severity| Diagnostic { line, col, end_line: line, end_col, severity, message: message.into(), source: "Mago", related: Vec::new() };
+        let list = vec![
+            diag(2, 28, 34, "Constante `__ID__` non définie [non-existent-constant]", Severity::Error),
+            diag(2, 38, 40, "Variable `$x` non définie [undefined-variable]", Severity::Warning),
+            diag(1, 17, 23, "Erreur de syntaxe [syntax]", Severity::Error),
+            diag(3, 0, 1, "Erreur de syntaxe [syntax]", Severity::Error),
+        ];
+        let scopes = crate::suppress::scopes_of_file(&path, text, tenet_core::Language::Php);
+        let kept: Vec<String> = crate::suppress::filter_with(&scopes, list.clone(), &[]).into_iter().map(|d| d.message).collect();
+        assert_eq!(kept, vec!["Variable `$x` non définie [undefined-variable]".to_string(), "Erreur de syntaxe [syntax]".to_string()]);
+        // Hors de la règle : tout reste.
+        let other = crate::suppress::scopes_of_file(&dir.join("classes/a.php"), text, tenet_core::Language::Php);
+        assert_eq!(crate::suppress::filter_with(&other, list.clone(), &[]).len(), 4);
+        // Contrôles coupés : rien, syntaxe comprise.
+        let off = crate::suppress::scopes_of_file(&dir.join("gen/a.php"), text, tenet_core::Language::Php);
+        assert!(crate::suppress::filter_with(&off, list, &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Le clic droit écrit une règle pour le fichier seul, en tête, sans toucher aux autres ;
+    /// « tous les contrôles » sous un motif plus large écrit une exception.
+    #[test]
+    fn checks_written_for_one_file() {
+        let dir = std::env::temp_dir().join(format!("tenet-checks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".tenet")).unwrap();
+        std::fs::write(dir.join(".tenet/inspections.json"), r#"{ "diagnostics_level": "all", "templates": [{ "files": "layout/**/*.htm", "syntax": "braces" }] }"#).unwrap();
+        let tpl = dir.join("layout/a_tpl.php");
+        assert_eq!(checks_of(&dir, &tpl), Checks::All);
+        set_checks(&dir, &tpl, &Checks::Markers("__[A-Z]+__".into())).unwrap();
+        assert_eq!(checks_of(&dir, &tpl), Checks::Markers("__[A-Z]+__".into()));
+        set_checks(&dir, &tpl, &Checks::Off).unwrap();
+        assert_eq!(checks_of(&dir, &tpl), Checks::Off);
+        set_checks(&dir, &tpl, &Checks::All).unwrap();
+        assert_eq!(checks_of(&dir, &tpl), Checks::All);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".tenet/inspections.json")).unwrap()).unwrap();
+        assert_eq!(v["diagnostics_level"], "all");
+        assert_eq!(v["templates"].as_array().unwrap().len(), 1);
+        // Sous un motif qui coupe tout : une exception pour ce fichier.
+        std::fs::write(dir.join(".tenet/inspections.json"), r#"{ "templates": [{ "files": "layout/*.php", "checks": false }] }"#).unwrap();
+        assert_eq!(checks_of(&dir, &tpl), Checks::Off);
+        set_checks(&dir, &tpl, &Checks::All).unwrap();
+        assert_eq!(checks_of(&dir, &tpl), Checks::All);
+        assert_eq!(checks_of(&dir, &dir.join("layout/b.php")), Checks::Off);
+        assert!(quiet(&tpl, "<?php\n").is_empty());
+        assert_eq!(quiet(&dir.join("layout/b.php"), "<?php\n").len(), 1);
+        // Les marqueurs devinés.
+        assert_eq!(guess_syntax("class t__ID__ {}").map(|g| g.1), Some("__NOM__".into()));
+        assert_eq!(guess_syntax("echo __DIR__;"), None);
+        assert_eq!(guess_syntax("<p>{{ name }}</p>").map(|g| g.0), Some("mustache".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
