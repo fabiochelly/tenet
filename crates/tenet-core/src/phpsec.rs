@@ -53,7 +53,9 @@ fn args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
 
 /// Les mots d'un texte de code : identifiants coupés aux `_`, aux majuscules (camelCase) et à
 /// tout ce qui n'est pas une lettre ou un chiffre, en minuscules ; plus chaque paire de mots
-/// voisins collés (« api » + « key » → « apikey »).
+/// voisins collés (« api » + « key » → « apikey »). La définition de [`has_word`], qui les lit
+/// sans les fabriquer.
+#[cfg(test)]
 fn words(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -80,8 +82,55 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
+/// Un des mots de `s` ([`words`] : chaque mot, et chaque paire de mots voisins collés) est-il
+/// dans `list` (en minuscules) ? Les mots sont lus en place, comparés sans la casse, au lieu
+/// d'être recopiés un à un dans une liste : ce test est fait pour chaque élément de tableau,
+/// affectation, propriété ou constante, et les fichiers de données (tableaux de milliers de
+/// clés) le payaient d'autant d'allocations.
 fn has_word(s: &str, list: &[&str]) -> bool {
-    words(s).iter().any(|w| list.contains(&w.as_str()))
+    let b = s.as_bytes();
+    let alone = |w: &[u8]| list.iter().any(|x| x.as_bytes().eq_ignore_ascii_case(w));
+    let joined = |a: &[u8], w: &[u8]| {
+        list.iter().any(|x| {
+            let x = x.as_bytes();
+            x.len() == a.len() + w.len() && x[..a.len()].eq_ignore_ascii_case(a) && x[a.len()..].eq_ignore_ascii_case(w)
+        })
+    };
+    // Le mot qui précède (ses bornes), pour la paire qu'il forme avec le suivant.
+    let mut prev: Option<(usize, usize)> = None;
+    let mut found = |from: usize, to: usize| {
+        let w = &b[from..to];
+        let hit = alone(w) || prev.is_some_and(|(f, t)| joined(&b[f..t], w));
+        prev = Some((from, to));
+        hit
+    };
+    // Les coupures de `words`, octet par octet : un caractère non ASCII n'est fait que d'octets
+    // qui ne sont ni lettres ni chiffres, et coupe comme lui.
+    let mut start: Option<usize> = None;
+    let mut prev_lower = false;
+    for (i, &c) in b.iter().enumerate() {
+        if c.is_ascii_alphanumeric() {
+            match start {
+                Some(from) if c.is_ascii_uppercase() && prev_lower => {
+                    if found(from, i) {
+                        return true;
+                    }
+                    start = Some(i);
+                }
+                Some(_) => {}
+                None => start = Some(i),
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        } else {
+            if let Some(from) = start.take()
+                && found(from, i)
+            {
+                return true;
+            }
+            prev_lower = false;
+        }
+    }
+    start.is_some_and(|from| found(from, b.len()))
 }
 
 /// Ce qui dit qu'une valeur est un hash, un jeton ou une signature (comparaison).
@@ -101,7 +150,7 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
-    flat.walk(0, |_, n, k| {
+    flat.walk(0, |i, n, k| {
         match k {
             "binary_expression" => loose_hash(n, src, out),
             "function_call_expression" => match called(n, src).as_deref() {
@@ -153,10 +202,10 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
                 }
             }
             "array_element_initializer" => {
-                let mut c = n.walk();
-                let kids: Vec<Node> = n.named_children(&mut c).collect();
-                if let [k, v] = kids[..] {
-                    secret(text(k, src), v, src, out);
+                // Ses enfants nommés, lus dans le relevé.
+                let mut kids = flat.children(i);
+                if let (Some(k), Some(v), None) = (kids.next(), kids.next(), kids.next()) {
+                    secret(text(flat.node(k), src), flat.node(v), src, out);
                 }
             }
             _ => {}
@@ -408,6 +457,22 @@ mod tests {
 
     fn hits(code: &str, which: &str) -> Vec<String> {
         run(code).into_iter().filter(|(c, _)| *c == which).map(|(_, t)| t).collect()
+    }
+
+    /// Les mots lus en place disent la même chose que leur liste.
+    #[test]
+    fn has_word_reads_words_in_place() {
+        let lists: [&[&str]; 4] = [super::SECRET_NAMES, super::HASH_WORDS, super::PASSWORD_WORDS, &["ab", "abc", "a1", "x"]];
+        let samples = [
+            "", "x", "apiKey", "API_KEY", "api_key", "$apiKey", "clientSecret", "userPassword", "PASSWORD", "passwordField", "$cfg['db_pwd']", "sha256Hash", "md5", "a1B2c3", "Ab", "AbC", "ABc",
+            "abcDef", "abc_def", "_abc_", "aBc", "ab12Cd", "été_mdp", "motDePasse", "mot_de_passe", "x_x", "XX", "ab__c", "a-b c", "\"secret_key\"", "AccessKey", "auth-token", "Authtoken",
+            "privateKEY", "123", "12ab", "ab12", "nonce", "csrfToken", "é", "aé", "éa", "ApiKeyId", "my api key",
+        ];
+        for list in lists {
+            for s in samples {
+                assert_eq!(super::has_word(s, list), super::words(s).iter().any(|w| list.contains(&w.as_str())), "{s:?} {list:?}");
+            }
+        }
     }
 
     #[test]
