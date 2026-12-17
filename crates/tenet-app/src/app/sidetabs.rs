@@ -83,7 +83,16 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll_docker_hint(&ctx);
         let explorer = matches!(self.side_view, SideView::Project | SideView::Remote);
-        let dirty = self.git_status.lock().unwrap().as_ref().is_some_and(|g| g.files.iter().any(|(c, _)| c.trim() != "??"));
+        // Des fichiers modifiés (pas seulement nouveaux) : relevé une fois par lecture de git,
+        // pas à chaque image (des dizaines de milliers de fichiers non suivis à parcourir).
+        let dirty = {
+            let st = self.git_status.lock().unwrap();
+            let read = st.as_ref().map(|g| g.read);
+            if self.git_dirty.0 != read {
+                self.git_dirty = (read, st.as_ref().is_some_and(|g| g.files.iter().any(|(c, _)| c.trim() != "??")));
+            }
+            self.git_dirty.1
+        };
         let code = !self.db_mode;
         let docker_on = code && matches!(self.tabs.get(self.active), Some(Tab::Docker(_)));
         let running = self.docker_hint.as_ref().is_some_and(|h| h.running);
@@ -163,7 +172,6 @@ impl App {
             ui.painter().circle_filled(p, 3.4, bg);
             ui.painter().circle_filled(p, 2.4, theme::SUCCESS);
         }
-        let model = crate::agent::model(&self.settings.agent_model).and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned()));
         let status = match (state, running) {
             (_, true) => t("l'agent travaille…"),
             (ModelState::Loading, _) => t("chargement du modèle…"),
@@ -192,7 +200,9 @@ impl App {
                 }
             }
             widgets::sep(ui);
-            let name = model.clone().unwrap_or_else(|| t("aucun modèle installé").to_string());
+            // Le modèle installé, cherché seulement menu ouvert (une lecture de dossier).
+            let model = crate::agent::model(&self.settings.agent_model).and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned()));
+            let name = model.unwrap_or_else(|| t("aucun modèle installé").to_string());
             ui.label(RichText::new(format!("{name} · {status}")).size(11.5).color(theme::MUTED));
             ui.add_space(2.0);
             let can = state == ModelState::Ready && !running;

@@ -1457,6 +1457,9 @@ pub struct App {
     projects_opened: u64,
     side_view: SideView,
     git_status: GitSlot,
+    /// Le pied de page : des fichiers modifiés dans la lecture de git `read` (voir
+    /// `footer_groups`).
+    git_dirty: (Option<u64>, bool),
     /// Dernier `git status` lancé, HEAD vu, et états par chemin absolu (explorateur).
     git_checked: Instant,
     git_head: String,
@@ -1664,6 +1667,7 @@ impl App {
                 _ => SideView::Project,
             },
             git_status: Arc::new(Mutex::new(None)),
+            git_dirty: (None, false),
             git_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             git_head: String::new(),
             git_marks: (u64::MAX, Default::default()),
