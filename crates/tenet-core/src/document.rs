@@ -166,6 +166,57 @@ pub fn simplified_reason(text: &str) -> Option<Simplified> {
     if text.len() < 4096 {
         return None;
     }
+    let b = text.as_bytes();
+    // L'imbrication d'abord : même sur une ligne, l'analyse y serait trop lente. Les signes
+    // ouvrants et fermants sont trouvés par recherche vectorisée (memchr) puis pris dans
+    // l'ordre : un octet après l'autre, un fichier de 8 Mo coûtait 19 ms à l'ouverture.
+    let mut opens = memchr::memchr3_iter(b'{', b'[', b'(', b);
+    let mut closes = memchr::memchr3_iter(b'}', b']', b')', b);
+    let (mut open, mut close) = (opens.next(), closes.next());
+    let mut depth = 0usize;
+    loop {
+        match (open, close) {
+            (Some(o), Some(c)) if o < c => {}
+            (Some(_), None) => {}
+            (_, Some(_)) => {
+                depth = depth.saturating_sub(1);
+                close = closes.next();
+                continue;
+            }
+            (None, None) => break,
+        }
+        depth += 1;
+        if depth > SIMPLIFIED_DEPTH {
+            return Some(Simplified::DeepNesting);
+        }
+        open = opens.next();
+    }
+    // Les lignes comptées d'un seul passage vectorisé ; une ligne de plus de LONG octets (saut
+    // de ligne compris) cherchée par bonds : du début d'une ligne, le dernier saut de ligne des
+    // LONG octets qui suivent ; aucun, la ligne est trop longue.
+    const LONG: usize = 10_000;
+    let lines = memchr::memchr_iter(b'\n', b).count() + 1;
+    let mut start = 0;
+    let long_line = loop {
+        let window = &b[start..(start + LONG).min(b.len())];
+        match memchr::memrchr(b'\n', window) {
+            Some(k) => start += k + 1,
+            // La fin du texte, sans saut de ligne : trop longue au-delà de LONG octets.
+            None => break b.len() - start > LONG,
+        }
+    };
+    (text.len() / lines > 300 || long_line).then_some(Simplified::LongLines)
+}
+
+/// [`simplified_reason`] octet par octet : la référence des tests.
+#[cfg(test)]
+fn simplified_reason_bytewise(text: &str) -> Option<Simplified> {
+    if text.len() > SIMPLIFIED_BYTES {
+        return Some(Simplified::Huge);
+    }
+    if text.len() < 4096 {
+        return None;
+    }
     let (mut lines, mut line_len, mut longest) = (1usize, 0usize, 0usize);
     let (mut depth, mut deepest) = (0usize, 0usize);
     for &b in text.as_bytes() {
@@ -185,7 +236,6 @@ pub fn simplified_reason(text: &str) -> Option<Simplified> {
         }
     }
     longest = longest.max(line_len);
-    // L'imbrication d'abord : même sur une ligne, l'analyse y serait trop lente.
     if deepest > SIMPLIFIED_DEPTH {
         return Some(Simplified::DeepNesting);
     }
@@ -1026,11 +1076,34 @@ impl Document {
 
     /// Toutes les occurrences d'une expression régulière, en positions (caractères).
     pub fn find_all(&self, re: &regex::Regex, limit: usize) -> Vec<Range<usize>> {
-        let text = self.rope.to_string();
+        // Le texte d'un seul tenant (l'expression ne cherche pas à cheval sur les morceaux de la
+        // corde), copié dans une mémoire gardée d'une recherche à l'autre : une copie neuve de
+        // plusieurs Mo coûtait surtout ses défauts de page (2 ms pour 8 Mo, à chaque lettre de
+        // la recherche).
+        thread_local! {
+            static FLAT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        }
+        FLAT.with(|flat| {
+            let mut text = flat.borrow_mut();
+            text.clear();
+            text.reserve(self.rope.len_bytes());
+            for chunk in self.rope.chunks() {
+                text.push_str(chunk);
+            }
+            let out = Self::find_in(&text, re, limit);
+            // Un petit texte ensuite : la grande mémoire n'est pas gardée pour rien.
+            if text.capacity() > 4 * text.len().max(1 << 20) {
+                *text = String::new();
+            }
+            out
+        })
+    }
+
+    fn find_in(text: &str, re: &regex::Regex, limit: usize) -> Vec<Range<usize>> {
         let mut out = Vec::new();
         let mut last_byte = 0;
         let mut last_char = 0;
-        for m in re.find_iter(&text) {
+        for m in re.find_iter(text) {
             if m.start() == m.end() {
                 continue;
             }
@@ -3160,6 +3233,50 @@ pub fn reload_edit(rope: &Rope, text: &str) -> Option<(Range<usize>, String)> {
 
 #[cfg(test)]
 mod tests {
+    /// Le mode simplifié, cherché par recherche vectorisée : le même qu'octet par octet
+    /// (imbrications profondes, fermants en trop, lignes longues, fichiers ordinaires).
+    #[test]
+    fn simplified_reason_matches_bytewise() {
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let alphabet = b"{[()]}\nab ";
+        let mut cases: Vec<String> = Vec::new();
+        for _ in 0..300 {
+            let len = 4096 + rnd(30_000) as usize;
+            // Des proportions variées d'ouvrants, de fermants et de sauts de ligne.
+            let bias = rnd(5);
+            let s: String = (0..len)
+                .map(|_| {
+                    let k = rnd(alphabet.len() as u64 + bias * 3) as usize;
+                    if k >= alphabet.len() { if bias % 2 == 0 { '{' } else { 'x' } } else { alphabet[k] as char }
+                })
+                .collect();
+            cases.push(s);
+        }
+        cases.push("[".repeat(600) + &"]".repeat(600));
+        cases.push("]".repeat(5000) + &"[".repeat(501));
+        cases.push(format!("{}\n{}", "x".repeat(10_001), "y".repeat(5000)));
+        // Aux bords de la ligne trop longue (10 000 octets saut de ligne compris).
+        for n in [9_998, 9_999, 10_000, 10_001, 10_002] {
+            let line = "x".repeat(n);
+            cases.push(format!("ab\n{line}\ncd\n{}", "e\n".repeat(3000)));
+            cases.push(format!("{}{line}", "e\n".repeat(3000)));
+            cases.push(format!("{}{line}\n", "e\n".repeat(3000)));
+            cases.push(format!("{line}\n{}", "e\n".repeat(3000)));
+        }
+        cases.push("<?php\nfunction f() { return [1, (2)]; }\n".repeat(200));
+        for c in &cases {
+            assert_eq!(super::simplified_reason(c), super::simplified_reason_bytewise(c), "{}", &c[..40]);
+        }
+        assert!(cases.iter().any(|c| super::simplified_reason(c) == Some(super::Simplified::DeepNesting)));
+        assert!(cases.iter().any(|c| super::simplified_reason(c).is_none()));
+    }
+
     /// Texte et longueur d'une ligne : les mêmes lus dans un morceau de la corde ou caractère
     /// par caractère (lignes à cheval sur deux morceaux, longues, `\r\n`, `\r` seul, accents).
     #[test]
