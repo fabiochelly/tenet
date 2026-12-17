@@ -12551,18 +12551,21 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
     }
 }
 
-/// L'icône d'un onglet (barre et menu des onglets).
 /// Libère un onglet fermé sur un fil à part : la dernière référence à un gros document (arbre
 /// syntaxique, historique, caches de l'affichage) ne coûte rien au fil de l'interface. Les
-/// éditeurs seulement : les autres onglets sont petits, ou libèrent déjà leurs données en fond
-/// (tableaux).
+/// éditeurs et les vues de git (les deux versions d'un gros fichier comparé, un long journal) ;
+/// les autres onglets sont petits, ou libèrent déjà leurs données en fond (tableaux).
 fn drop_later(tab: Tab) {
     match tab {
         Tab::Editor(e) => crate::sheet::app::drop_later(e),
+        Tab::Diff(d) => crate::sheet::app::drop_later(d),
+        Tab::Log(l) => crate::sheet::app::drop_later(l),
+        Tab::Merge(m) => crate::sheet::app::drop_later(m),
         other => drop(other),
     }
 }
 
+/// L'icône d'un onglet (barre et menu des onglets).
 fn tab_icon(tab: &Tab, title: &str) -> Icon {
     match tab {
         Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(title),
