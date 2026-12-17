@@ -718,8 +718,12 @@ fn sql(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], params: &[String
 /// Un appel qui contrôle des droits, d'après son nom : `authorized`, `have_rights`, `role`,
 /// `csrf`, `check_access`, `can_edit`, `is_admin`, `verify_token`…
 fn guard_name(name: &str) -> bool {
+    const WORDS: [&str; 21] = ["auth", "right", "role", "perm", "csrf", "access", "allow", "grant", "admin", "godmode", "login", "token", "verify", "deny", "forbid", "guard", "acl", "privilege", "hash", "signature", "hmac"];
     let n = name.rsplit([':', '>']).next().unwrap_or(name);
-    ["auth", "right", "role", "perm", "csrf", "access", "allow", "grant", "admin", "godmode", "login", "token", "verify", "deny", "forbid", "guard", "acl", "privilege", "hash", "signature", "hmac"].iter().any(|w| n.contains(w))
+    // Un mot de la liste contenu dans le nom (`str::contains` de chacun) : cherché en un passage,
+    // seulement aux octets par lesquels commence un des mots.
+    let b = n.as_bytes();
+    (0..b.len()).any(|i| matches!(b[i], b'a' | b'r' | b'p' | b'c' | b'g' | b'l' | b't' | b'v' | b'd' | b'f' | b'h' | b's') && WORDS.iter().any(|w| b[i..].starts_with(w.as_bytes())))
         || n.starts_with("can_")
         || n.starts_with("check")
 }
@@ -970,6 +974,19 @@ pub fn check_flat(flat: &Flat, src: &[u8], norms: &Norms, out: &mut Vec<Finding>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les noms de contrôle : les mêmes que la recherche de chaque mot par `str::contains`.
+    #[test]
+    fn guard_names_as_by_contains() {
+        let words = ["auth", "right", "role", "perm", "csrf", "access", "allow", "grant", "admin", "godmode", "login", "token", "verify", "deny", "forbid", "guard", "acl", "privilege", "hash", "signature", "hmac"];
+        let slow = |name: &str| {
+            let n = name.rsplit([':', '>']).next().unwrap_or(name);
+            words.iter().any(|w| n.contains(w)) || n.starts_with("can_") || n.starts_with("check")
+        };
+        for name in ["", "a", "authorized", "have_rights", "users::is_admin", "x->can_edit", "checkout", "save", "deny", "hmac_ok", "denial", "aaclx", "é_acl", "créer", "self->r", "tok", "token", "ver", "p", "permissions", "s::m", "acc", "access"] {
+            assert_eq!(guard_name(name), slow(name), "{name}");
+        }
+    }
 
     fn tree(src: &str) -> tree_sitter::Tree {
         let mut p = tree_sitter::Parser::new();
