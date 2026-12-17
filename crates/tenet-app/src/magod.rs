@@ -208,10 +208,9 @@ impl Daemon {
             self.failed = true;
             return;
         };
-        let mut cmd = crate::platform::command(bin);
+        let mut cmd = crate::platform::tied_command(bin);
         cmd.arg(root).args(["--ignore", &crate::lint::MAGO_IGNORED.join(",")]).args(project_args(root));
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        crate::platform::tie_to_parent(&mut cmd);
         let Ok(mut child) = cmd.spawn() else {
             self.failed = true;
             return;

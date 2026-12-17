@@ -519,9 +519,8 @@ fn follow_docker(root: &Path, shared: &Arc<Mutex<Shared>>, stop: &Arc<AtomicBool
 
 /// `docker logs -f` d'un conteneur : ses deux sorties (PHP écrit sur celle d'erreur).
 fn follow_container(name: &str, shared: &Arc<Mutex<Shared>>, stop: &Arc<AtomicBool>, ctx: &egui::Context, mapper: &Arc<Mapper>) {
-    let mut cmd = crate::platform::command("docker");
+    let mut cmd = crate::platform::tied_command("docker");
     cmd.args(["logs", "-f", "--timestamps", "--since", "24h", name]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    crate::platform::tie_to_parent(&mut cmd);
     let Ok(mut child) = cmd.spawn() else { return };
     let mut readers = Vec::new();
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {

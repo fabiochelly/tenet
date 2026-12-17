@@ -678,13 +678,12 @@ fn stop_child(child: &mut Child) {
 }
 
 fn docker_cmd(args: &[String], cwd: Option<&Path>) -> std::process::Command {
-    let mut cmd = crate::platform::command("docker");
+    let mut cmd = crate::platform::tied_command("docker");
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(d) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(d);
     }
     own_group(&mut cmd);
-    crate::platform::tie_to_parent(&mut cmd);
     cmd
 }
 

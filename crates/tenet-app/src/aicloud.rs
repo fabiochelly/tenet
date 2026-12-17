@@ -299,7 +299,7 @@ fn spawn_claude(model: &str) -> Result<Proc, String> {
     // Un dossier vide à part : aucun CLAUDE.md ni réglage de projet.
     let dir = std::env::temp_dir().join("tenet-claude-complete");
     let _ = std::fs::create_dir_all(&dir);
-    let mut cmd = crate::platform::command("claude");
+    let mut cmd = crate::platform::tied_command("claude");
     // Pas de --bare : il interdit la connexion par l'abonnement.
     cmd.args(["-p", "--model", model, "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--effort", "low"])
         .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--system-prompt", SYSTEM])
@@ -309,7 +309,6 @@ fn spawn_claude(model: &str) -> Result<Proc, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::platform::tie_to_parent(&mut cmd);
     let mut child =
         cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { t("Claude : programme « claude » introuvable (Claude Code)").to_string() } else { format!("claude : {e}") })?;
     crate::platform::adopt(&child);

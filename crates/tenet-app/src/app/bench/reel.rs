@@ -267,6 +267,95 @@ fn switch(h: &mut Harness, root: &Path, other: &Path) {
     }
 }
 
+/// Le lancement comme chez l'utilisateur : la session du projet (six onglets, dossiers
+/// dépliés) restaurée, le Mago résident lancé s'il est trouvé (tenet-mago dans le PATH), puis
+/// les premières ouvertures des fenêtres (projets, arbre des dossiers, messages du pied de page,
+/// menu principal) et le repos. TENET_BENCH_STEPS=cpu|faults|instr : par étape ; les fautes de
+/// page du fil de l'interface après le lancement d'un enfant se voient en « faults ».
+fn startup(root: &Path) -> Report {
+    let files = files_to_open(root);
+    let session = crate::settings::ProjectSession {
+        files: files.iter().map(|p| crate::settings::FileSession { path: p.clone(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }).collect(),
+        active: files.first().cloned(),
+        expanded: ["assets", "classes", "layout"].iter().map(|d| root.join(d)).collect(),
+        php: true,
+        ..Default::default()
+    };
+    let mut state = crate::settings::State::default();
+    state.recent_projects = vec![root.to_path_buf()];
+    if let Ok(v) = std::env::var("TENET_BENCH_RECENT") {
+        state.recent_projects.extend(v.split(',').map(PathBuf::from).filter(|p| p.is_dir()));
+    }
+    state.sessions.insert(root.to_path_buf(), session);
+    let mut report = Report { name: "reel_demarrage".into(), ..Default::default() };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut h = super::Harness::with_state(root, None, state);
+        let tabs = h.app.tabs.len();
+        h.report.notes.push(format!("onglets restaurés : {tabs}"));
+        h.act("premier repos");
+        h.idle(Duration::from_secs(4));
+        for k in 0..2 {
+            h.act(if k == 0 { "projets (premier)" } else { "projets" });
+            h.cmd(Cmd::OpenProject);
+            pump(&mut h, Duration::from_millis(300));
+            h.key(Key::Escape, Modifiers::NONE);
+            h.settle(Duration::from_secs(3));
+        }
+        for k in 0..2 {
+            h.act(if k == 0 { "dossiers (premier)" } else { "dossiers" });
+            h.cmd(Cmd::OpenProject);
+            h.key(Key::O, Modifiers::COMMAND);
+            pump(&mut h, Duration::from_millis(500));
+            h.app.overlay = crate::app::Overlay::None;
+            h.settle(Duration::from_secs(3));
+        }
+        for k in 0..2 {
+            h.act(if k == 0 { "messages (premier)" } else { "messages" });
+            h.app.message_open = true;
+            pump(&mut h, Duration::from_millis(300));
+            h.key(Key::Escape, Modifiers::NONE);
+            h.settle(Duration::from_secs(3));
+        }
+        for k in 0..2 {
+            h.act(if k == 0 { "menu (premier)" } else { "menu" });
+            h.click(pos2(24.0, 23.0));
+            pump(&mut h, Duration::from_millis(300));
+            h.key(Key::Escape, Modifiers::NONE);
+            h.settle(Duration::from_secs(3));
+        }
+        // Un programme lancé par Tenet (Mago résident, llama-server, Claude pour un message de
+        // commit, docker logs…), lié à Tenet : le lancement, puis 60 images au repos ; le fil de
+        // l'interface paie en fautes de page ce que le lancement a protégé en écriture.
+        h.act("lancer un enfant");
+        for _ in 0..5 {
+            let (cpu, faults) = (crate::prof::thread_cpu_ms(), crate::prof::thread_faults());
+            let mut child = crate::platform::tied_command("true").spawn().expect("true");
+            let spawn_ms = crate::prof::thread_cpu_ms() - cpu;
+            for _ in 0..60 {
+                h.frame(Vec::new());
+            }
+            let _ = child.wait();
+            h.report.notes.push(format!("enfant lancé : {spawn_ms:.2} ms de processeur pour le lancement, {:.1} ms et {} fautes de page avec les 60 images suivantes", crate::prof::thread_cpu_ms() - cpu, crate::prof::thread_faults() - faults));
+        }
+        h.act("repos final");
+        h.idle(Duration::from_secs(std::env::var("TENET_BENCH_IDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(8)));
+        std::mem::take(&mut h.report)
+    }));
+    match result {
+        Ok(r) => {
+            report.frames = r.frames;
+            report.cpu = r.cpu;
+            report.instr = r.instr;
+            report.unsettled = r.unsettled;
+            report.notes = r.notes;
+            report.steps = r.steps;
+            report.run_delay = r.run_delay;
+        }
+        Err(e) => report.panic = Some(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "panique".into())),
+    }
+    report
+}
+
 pub(super) fn scenarios() -> Vec<Scenario> {
     vec![
     Scenario {
@@ -285,6 +374,15 @@ pub(super) fn scenarios() -> Vec<Scenario> {
                 return Report { name: "reel_projet (TENET_BENCH_PROJECT absent)".into(), ..Default::default() };
             };
             play("reel_projet", &root.clone(), None, move |h| real_project(h, &root))
+        },
+    },
+    Scenario {
+        name: "reel_demarrage",
+        run: |c| {
+            let Some(root) = copy_project(c) else {
+                return Report { name: "reel_demarrage (TENET_BENCH_PROJECT absent)".into(), ..Default::default() };
+            };
+            startup(&root)
         },
     },
     Scenario {

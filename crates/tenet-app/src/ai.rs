@@ -193,7 +193,8 @@ impl Ai {
             return;
         }
         let port = self.addr.rsplit(':').next().unwrap_or("8012").to_string();
-        let mut cmd = crate::platform::command("llama-server");
+        // Le serveur s'arrête avec tenet, même après un plantage.
+        let mut cmd = crate::platform::tied_command("llama-server");
         cmd.args(["-m", &self.model.to_string_lossy(), "--host", "127.0.0.1", "--port", &port])
             // Tout sur le GPU ; l'attention « flash » n'existe pas partout en Vulkan (sinon
             // elle repasse sur le processeur, plus lente). Lot logique large : le préfixe
@@ -218,8 +219,6 @@ impl Ai {
             }
         }
         trace(&format!("lancement de llama-server ({}, port {port})", self.model.display()));
-        // Le serveur s'arrête avec tenet, même après un plantage.
-        crate::platform::tie_to_parent(&mut cmd);
         match cmd.spawn() {
             Ok(child) => {
                 crate::platform::adopt(&child);
@@ -494,14 +493,13 @@ pub fn spawn_server(model: &std::path::Path, ctx_size: usize) -> Result<(Child, 
 /// `spawn_server` avec des options en plus (`--jinja` pour les appels d'outils de l'agent).
 pub fn spawn_server_with(model: &std::path::Path, ctx_size: usize, extra: &[&str]) -> Result<(Child, SocketAddr), String> {
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
-    let mut cmd = crate::platform::command("llama-server");
+    let mut cmd = crate::platform::tied_command("llama-server");
     cmd.args(["-m", &model.to_string_lossy(), "--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["-ngl", "99", "-fa", "off", "-c", &ctx_size.to_string(), "--no-webui"])
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::platform::tie_to_parent(&mut cmd);
     let child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             crate::tools::want("llama", crate::i18n::t("Messages de commit écrits par l'IA locale"));

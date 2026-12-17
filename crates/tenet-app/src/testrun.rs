@@ -962,13 +962,13 @@ fn execute(ctx: egui::Context, run: Arc<Mutex<Run>>) {
     let mut cmd = match &plan.shell {
         Some(sh) => {
             let line = format!("{sh} {}", plan.args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
-            let mut c = crate::platform::command("sh");
+            let mut c = crate::platform::tied_command("sh");
             c.arg("-c").arg(&line);
             run.lock().unwrap().command_line = line;
             c
         }
         None => {
-            let mut c = crate::platform::command(&plan.program);
+            let mut c = crate::platform::tied_command(&plan.program);
             c.args(&plan.args);
             run.lock().unwrap().command_line = std::iter::once(rel(&plan.cwd, Path::new(&plan.program))).chain(plan.args.iter().map(|a| quote(a))).collect::<Vec<_>>().join(" ");
             c
@@ -981,7 +981,6 @@ fn execute(ctx: egui::Context, run: Arc<Mutex<Run>>) {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    crate::platform::tie_to_parent(&mut cmd);
     {
         let mut r = run.lock().unwrap();
         r.framework = Some(plan.framework);

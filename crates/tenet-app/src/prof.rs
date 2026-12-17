@@ -304,7 +304,7 @@ pub(crate) fn thread_instructions() -> u64 {
 
 /// Banc d'essai : les défauts de page (mineurs et majeurs) du fil courant.
 #[cfg(test)]
-fn thread_faults() -> u64 {
+pub(crate) fn thread_faults() -> u64 {
     // SAFETY: rusage est une structure C d'entiers, valide remplie de zéros ; getrusage écrit
     // dans `u`, sur la pile.
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };

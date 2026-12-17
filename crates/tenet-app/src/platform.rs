@@ -143,9 +143,78 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     cmd
 }
 
+/// Comme [`command`], pour un enfant qui s'arrête avec Tenet (voir [`tie_to_parent`]), mais
+/// lancé sans `fork` sous Linux : `setpriv --pdeathsig KILL -- programme …` pose le même signal
+/// à la mort du parent, puis devient le programme (même processus, même pid).
+///
+/// Un `pre_exec` (ce que fait `tie_to_parent`) oblige la bibliothèque standard à lancer par
+/// `fork` au lieu de `posix_spawn` : le noyau recopie alors les tables de pages de tout Tenet
+/// (des centaines de Mo d'index et d'arbres) et protège chacune de ses pages en écriture ;
+/// chaque page réécrite ensuite par Tenet coûte une faute. Mesuré sur un processus de 300 Mo :
+/// 7 ms de processeur pour le lancement, puis 70 à 90 ms de fautes en réécrivant sa mémoire
+/// (1 Go : 23 ms et 200 ms) ; sans `pre_exec`, 0,1 ms et rien ensuite.
+///
+/// Les arguments, l'environnement, le dossier et les entrées-sorties se règlent ensuite comme
+/// d'habitude (ils passent par `setpriv` à l'enfant). Sans `setpriv` capable de `--pdeathsig`
+/// (util-linux 2.33 et plus), ou pour un programme qui n'est pas un fichier au chemin absolu
+/// (introuvable : l'erreur de lancement doit rester la même), c'est `tie_to_parent`.
+pub fn tied_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = command(program);
+    #[cfg(target_os = "linux")]
+    {
+        let prog = std::path::Path::new(cmd.get_program());
+        // Banc : TENET_BENCH_FORK=1 lance comme avant (par `fork`), pour comparer.
+        #[cfg(test)]
+        let fork = std::env::var_os("TENET_BENCH_FORK").is_some();
+        #[cfg(not(test))]
+        let fork = false;
+        if !fork
+            && prog.is_absolute()
+            && prog.is_file()
+            && let Some(setpriv) = setpriv()
+        {
+            let mut wrapped = std::process::Command::new(setpriv);
+            wrapped.args(["--pdeathsig", "KILL", "--"]).arg(prog);
+            // `command` ne pose que le PATH de l'enfant.
+            for (k, v) in cmd.get_envs() {
+                match v {
+                    Some(v) => wrapped.env(k, v),
+                    None => wrapped.env_remove(k),
+                };
+            }
+            return wrapped;
+        }
+        tie_to_parent(&mut cmd);
+    }
+    cmd
+}
+
+/// `setpriv` s'il sait poser le signal à la mort du parent (essayé une fois : `setpriv
+/// --pdeathsig KILL -- setpriv --version`, lancé sans `fork`).
+#[cfg(target_os = "linux")]
+pub fn setpriv() -> Option<&'static std::path::Path> {
+    static SETPRIV: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    SETPRIV
+        .get_or_init(|| {
+            let p = ["/usr/bin/setpriv", "/bin/setpriv", "/usr/sbin/setpriv", "/sbin/setpriv"].into_iter().map(PathBuf::from).find(|p| is_executable(p))?;
+            let ok = std::process::Command::new(&p)
+                .args(["--pdeathsig", "KILL", "--"])
+                .arg(&p)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            ok.then_some(p)
+        })
+        .as_deref()
+}
+
 /// L'enfant s'arrête avec Tenet, même après un plantage de Tenet : signal à la mort du parent
 /// sous Linux. (Windows : voir [`adopt`] ; macOS n'a pas d'équivalent, l'enfant est arrêté
-/// à la fermeture normale.)
+/// à la fermeture normale.) Lance par `fork` (voir [`tied_command`], à préférer).
 pub fn tie_to_parent(cmd: &mut std::process::Command) {
     #[cfg(target_os = "linux")]
     {
@@ -391,5 +460,45 @@ pub fn background_thread() {
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tied_tests {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    /// Un enfant de `tied_command` : ses entrées-sorties et son dossier comme demandés, et
+    /// arrêté quand le fil qui l'a lancé s'arrête (comme avec `pre_exec`).
+    #[test]
+    fn tied_child_keeps_stdio_and_dies_with_its_thread() {
+        let mut cmd = super::tied_command("cat");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).current_dir("/");
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"bonjour").unwrap();
+        assert_eq!(child.wait_with_output().unwrap().stdout, b"bonjour");
+        let mut cmd = super::tied_command("pwd");
+        cmd.current_dir("/usr").stdout(Stdio::piped());
+        assert_eq!(cmd.output().unwrap().stdout, b"/usr\n");
+        // Un programme introuvable : l'erreur de lancement d'avant.
+        let e = super::tied_command("tenet-programme-introuvable").spawn().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        let pid = std::thread::spawn(|| {
+            let child = super::tied_command("sleep").arg("30").stdin(Stdio::null()).spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            child.id()
+        })
+        .join()
+        .unwrap();
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // Tué : il n'est plus qu'un zombie (pas attendu) ou a disparu.
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| s.split_whitespace().nth(2) == Some("Z"))
+        });
+        assert!(gone, "l'enfant a survécu à son fil");
+        // SAFETY: attend le zombie de l'enfant lancé ici.
+        unsafe {
+            libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
+        }
     }
 }

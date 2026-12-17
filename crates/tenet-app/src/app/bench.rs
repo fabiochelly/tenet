@@ -210,13 +210,17 @@ pub(super) struct Harness {
 impl Harness {
     /// L'application ouverte sur `root` (et `open`), comme au lancement.
     pub fn new(root: &Path, open: Option<&Path>) -> Self {
+        Self::with_state(root, open, crate::settings::State::default())
+    }
+
+    /// Comme `new`, avec cet état (une session à restaurer : ses onglets rouverts au lancement).
+    pub fn with_state(root: &Path, open: Option<&Path>, state: crate::settings::State) -> Self {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx, None, None);
         // TENET_BENCH_SETTINGS=fichier : des réglages (ceux de l'utilisateur, sans ses clés).
         let base = std::env::var_os("TENET_BENCH_SETTINGS").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<crate::settings::Settings>(&t).ok()).unwrap_or_default();
         let settings = crate::settings::Settings { ai_completion: false, ..base };
         theme::apply_style(&ctx, settings.ui_font_size, settings.code_font_size);
-        let state = crate::settings::State::default();
         noise(&ctx);
         load();
         let early = Early::start(root, open, &state, &settings);

@@ -190,6 +190,10 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     macopen::install();
     fonts::prefetch();
+    // `setpriv` essayé tout de suite, à part : le premier enfant lié à Tenet (Mago résident,
+    // llama-server) ne l'attend pas sur le fil de l'interface.
+    #[cfg(target_os = "linux")]
+    let _ = std::thread::Builder::new().name("setpriv".into()).spawn(|| platform::setpriv());
     // tenet [dossier | fichier] : un fichier ouvre son dossier comme projet. (macOS ajoute
     // « -psn_… » quand le Finder lance l'application : ignoré.)
     let arg = std::env::args().nth(1).filter(|a| !a.starts_with("-psn_")).map(PathBuf::from);
