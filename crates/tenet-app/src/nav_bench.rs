@@ -397,6 +397,16 @@ fn nav_bench() {
                 scored.hash(&mut h);
                 h.finish()
             });
+            // La requête préparée une fois, comme dans Ctrl-N : même empreinte.
+            measure(&format!("Ctrl-N (requête préparée) : {} symboles pour « {q} »", index.symbols.len()), rounds, &instr, &mut || {
+                let sq = crate::search::SymbolQuery::new(q);
+                let mut scored: Vec<(i64, usize)> = index.symbols.iter().enumerate().filter_map(|(i, s)| sq.score(&s.name).map(|sc| (sc, i))).collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                scored.truncate(200);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                scored.hash(&mut h);
+                h.finish()
+            });
         }
     }
     let _ = Path::new("");

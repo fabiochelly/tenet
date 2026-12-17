@@ -10423,9 +10423,10 @@ impl App {
                         // (`Path::eq`, `starts_with`) avec les 20 fichiers récents, pour des
                         // milliers de symboles retenus par une lettre, coûtait plus que les noter.
                         let mut last: Option<(&Path, Option<i64>)> = None;
+                        let sq = search::SymbolQuery::new(&q);
                         for i in candidates {
                             let s = &index.symbols[i];
-                            let Some(sc) = search::symbol_score(&s.name, &q) else { continue };
+                            let Some(sc) = sq.score(&s.name) else { continue };
                             matches.push(i as u32);
                             // None : dossier exclu ; sinon le bonus des fichiers ouverts récemment
                             // (d'abord, à pertinence voisine).
