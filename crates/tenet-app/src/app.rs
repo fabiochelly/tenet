@@ -888,11 +888,12 @@ enum Overlay {
     },
     /// Ctrl-N : symboles du projet. `cache` : la requête classée, les 200 meilleurs (rangs dans
     /// `ProjectIndex::symbols`), tous ceux qui y répondent (avant les dossiers exclus) et la
-    /// version de l'index (son adresse) dont ces rangs viennent.
+    /// version de l'index (son adresse) dont ces rangs viennent, et combien y répondent hors des
+    /// dossiers exclus (le compte montré au pied).
     Symbols {
         query: String,
         selected: usize,
-        cache: (String, Vec<usize>, Vec<u32>, usize),
+        cache: (String, Vec<usize>, Vec<u32>, usize, usize),
     },
     /// Ctrl-G : méthodes et fonctions du fichier.
     Members {
@@ -3950,7 +3951,7 @@ impl App {
             Cmd::CompareFolders => self.compare_folders(ctx, None),
             Cmd::GotoSymbol => {
                 let query = self.selection_text().unwrap_or_default();
-                self.overlay = Overlay::Symbols { query, selected: 0, cache: (String::from("\u{1}"), Vec::new(), Vec::new(), 0) };
+                self.overlay = Overlay::Symbols { query, selected: 0, cache: (String::from("\u{1}"), Vec::new(), Vec::new(), 0, 0) };
             }
             Cmd::GotoMember => {
                 if let Some(t) = self.editor() {
@@ -10055,7 +10056,18 @@ impl App {
                     let (fr, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
                     let pt = ui.painter();
                     pt.hline(fr.x_range(), pt.round_to_pixel_center(fr.min.y + 0.5), Stroke::new(1.0, theme::BORDER));
-                    pt.text(pos2(fr.min.x + 16.0, fr.center().y), egui::Align2::LEFT_CENTER, footer, FontId::proportional(11.5), theme::FAINT);
+                    // Un compte en tête entre \u{2} et \u{3} (« 12 / 4 310 symboles ») : en vert.
+                    let font = FontId::proportional(11.5);
+                    let mut job = egui::text::LayoutJob::default();
+                    match footer.strip_prefix('\u{2}').and_then(|r| r.split_once('\u{3}')) {
+                        Some((hit, rest)) => {
+                            job.append(hit, 0.0, egui::text::TextFormat::simple(widgets::semibold(11.5), theme::SUCCESS));
+                            job.append(rest, 0.0, egui::text::TextFormat::simple(font, theme::FAINT));
+                        }
+                        None => job.append(footer, 0.0, egui::text::TextFormat::simple(font, theme::FAINT)),
+                    }
+                    let g = pt.layout_job(job);
+                    pt.galley(pos2(fr.min.x + 16.0, fr.center().y - g.size().y / 2.0), g, theme::FAINT);
                 }
             });
         });
@@ -10740,12 +10752,13 @@ impl App {
                     // Les 200 meilleurs seulement sont triés : score décroissant, puis rang dans
                     // l'index (l'ordre du tri stable de toute la liste).
                     let order = |a: &(i64, usize), b: &(i64, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+                    let found = scored.len();
                     if scored.len() > 200 {
                         scored.select_nth_unstable_by(199, order);
                         scored.truncate(200);
                     }
                     scored.sort_unstable_by(order);
-                    *cache = (query.clone(), scored.into_iter().map(|(_, i)| i).collect(), matches, version);
+                    *cache = (query.clone(), scored.into_iter().map(|(_, i)| i).collect(), matches, version, found);
                     if let Some(t) = started {
                         crate::prof::log(&format!("Ctrl-N « {q} » : {} symboles, {:.2} ms", index.symbols.len(), t.elapsed().as_secs_f64() * 1000.0));
                     }
@@ -10767,7 +10780,11 @@ impl App {
                     }
                 };
                 crate::prof::mark(&mut prof, "sélecteur : classement");
-                let footer = tr!("{} symboles dans {} fichiers", index.symbols.len(), index.files.len());
+                let footer = if query.trim().is_empty() {
+                    tr!("{} symboles dans {} fichiers", index.symbols.len(), index.files.len())
+                } else {
+                    format!("\u{2}{}\u{3}{}", cache.4, tr!(" / {} symboles", index.symbols.len()))
+                };
                 if let Some((i, _)) = Self::picker_lazy(ctx, t("Symboles du projet"), t("Classe, méthode, fonction, constante…"), query, cache.1.len(), &row, selected, &footer, 820.0, None, None) {
                     let s = &index.symbols[cache.1[i]];
                     action = Some(Action::Open(root.join(&s.path), Some(s.line), Some(s.name.clone())));
