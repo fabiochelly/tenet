@@ -533,6 +533,20 @@ pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: 
     job
 }
 
+/// Deux caractères voisins que la police de code peut dessiner ensemble (ligatures et
+/// variantes selon le contexte de Cascadia Code, Fira Code… : `=>`, `!=`, `2*3`, `A:B`,
+/// `0x1F`, `#_`). Deux sections ainsi bordées ne se fusionnent pas : egui les façonne à part,
+/// sans ligature entre elles, et la ligne doit rester dessinée de même.
+fn may_join(a: u8, b: u8) -> bool {
+    let sign = |c: u8| c.is_ascii_punctuation();
+    let digit = |c: u8| c.is_ascii_digit();
+    (sign(a) || digit(a)) && (sign(b) || digit(b))
+        || (a == b':' && b.is_ascii_uppercase())
+        || (b == b':' && a.is_ascii_uppercase())
+        || (digit(a) && b.is_ascii_alphabetic())
+        || (a.is_ascii_alphabetic() && digit(b))
+}
+
 /// Met en page une ligne de code ([`code_job`]) comme `pt.layout_job`, mais en un seul passage
 /// du façonnage (harfrust) par suite de sections qui ne diffèrent que par la couleur, puis en
 /// recolorant chaque glyphe : egui façonne chaque section à part, et c'est ce passage, pas les
@@ -554,7 +568,13 @@ pub(crate) fn layout_code(pt: &egui::Painter, job: LayoutJob) -> Arc<egui::Galle
     let contiguous = job.sections.first().is_some_and(|s| s.byte_range.start.0 == 0)
         && job.sections.windows(2).all(|w| w[0].byte_range.end == w[1].byte_range.start)
         && job.sections.last().is_some_and(|s| s.byte_range.end.0 == job.text.len());
-    let mergeable = |k: usize| k > 0 && plain(&job.sections[k - 1], text_of(&job.sections[k - 1])) && plain(&job.sections[k], text_of(&job.sections[k])) && same(&job.sections[k - 1].format, &job.sections[k].format);
+    let mergeable = |k: usize| {
+        k > 0
+            && plain(&job.sections[k - 1], text_of(&job.sections[k - 1]))
+            && plain(&job.sections[k], text_of(&job.sections[k]))
+            && same(&job.sections[k - 1].format, &job.sections[k].format)
+            && text_of(&job.sections[k - 1]).bytes().last().zip(text_of(&job.sections[k]).bytes().next()).is_none_or(|(a, b)| !may_join(a, b))
+    };
     if !contiguous || job.text.contains('\n') || !(1..job.sections.len()).any(mergeable) {
         return pt.layout_job(job);
     }
@@ -1136,6 +1156,67 @@ fn view_offset_fix(offset: &mut f32, centered: f32, clamped_first: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les ligatures de la police de code (Cascadia Code…) : chaque paire de caractères, et
+    /// chaque suite de trois caractères dont au moins deux signes ou chiffres, coupée entre
+    /// deux couleurs, dessinée comme avant (≈ 15 s, d'où `#[ignore]`).
+    #[test]
+    #[ignore]
+    fn ligatures_across_colours() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None, None);
+        theme::apply_style(&ctx, 15.0, 14.0);
+        let printable: Vec<char> = (b' '..=b'~').map(char::from).collect();
+        let mut cases: Vec<(String, usize)> = Vec::new();
+        for &a in &printable {
+            for &b in &printable {
+                for ctx_s in [("x", "x"), ("1", "2"), (" ", " ")] {
+                    let t = format!("{}{a}{b}{}", ctx_s.0, ctx_s.1);
+                    cases.push((t, 2));
+                }
+            }
+        }
+        for &a in &printable {
+            for &b in &printable {
+                for &c in &printable {
+                    if [a, b, c].iter().filter(|c| c.is_ascii_punctuation() || c.is_ascii_digit() || **c == ':').count() < 2 {
+                        continue;
+                    }
+                    let t = format!("x{a}{b}{c}x");
+                    cases.push((t.clone(), 2));
+                    cases.push((t, 3));
+                }
+            }
+        }
+        let mut differ = Vec::new();
+        let font = egui::FontId::monospace(14.0);
+        let _ = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            let pt = ctx.layer_painter(egui::LayerId::background());
+            for (t, cut) in &cases {
+                let mut job = LayoutJob::default();
+                job.append(&t[..*cut], 0.0, egui::TextFormat { font_id: font.clone(), color: egui::Color32::RED, ..Default::default() });
+                job.append(&t[*cut..], 0.0, egui::TextFormat { font_id: font.clone(), color: egui::Color32::GREEN, ..Default::default() });
+                let a = pt.layout_job(job.clone());
+                let b = layout_code(&pt, job);
+                let g = |x: &egui::Galley| x.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| (g.chr, g.pos, g.uv_rect.min, g.uv_rect.size))).collect::<Vec<_>>();
+                if g(&a) != g(&b) {
+                    differ.push(format!("{:?}|{:?}", &t[..*cut], &t[*cut..]));
+                }
+            }
+        });
+        let class = |c: char| if c.is_ascii_alphabetic() || c == '_' { 'a' } else if c.is_ascii_digit() { '9' } else if c == ' ' { ' ' } else { '!' };
+        let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+        for d in &differ {
+            let (l, r) = d.split_once('|').unwrap();
+            let l: String = serde_json::from_str(l).unwrap();
+            let r: String = serde_json::from_str(r).unwrap();
+            let (x, y) = (l.chars().last().unwrap(), r.chars().next().unwrap());
+            *kinds.entry(format!("{}{}", class(x), class(y))).or_default() += 1;
+            if class(x) != '!' || class(y) != '!' { eprintln!("hors signes : {l:?}|{r:?}"); }
+        }
+        eprintln!("{} cas, {} différents : {kinds:?}", cases.len(), differ.len());
+        assert!(differ.is_empty());
+    }
 
     /// Une ligne de code mise en page en un passage de façonnage et recolorée : les mêmes
     /// glyphes, aux mêmes places, des mêmes couleurs (sommets du maillage identiques) que la mise
