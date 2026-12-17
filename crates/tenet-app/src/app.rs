@@ -2409,18 +2409,16 @@ impl App {
         self.clear_tabs();
         self.active = 0;
         self.closed.clear();
-        self.tree = Tree::default();
+        // L'ancien projet (arbre, diagnostics, index, inspections) est libéré sur un autre fil,
+        // comme ses onglets : des centaines de milliers d'allocations sur un gros projet.
+        crate::sheet::app::drop_later((std::mem::take(&mut self.tree), std::mem::take(&mut *self.tool_diags), std::mem::take(&mut self.raw_diags), std::mem::take(&mut self.inspector), std::mem::take(&mut self.indexer), std::mem::take(&mut self.disk_scopes)));
         self.tree.expanded.insert(root.clone());
-        self.tool_diags.clear();
-        self.raw_diags.clear();
         self.diag_rules = None;
-        self.inspector = Default::default();
         self.magod = Default::default();
         self.runtime_seen.clear();
         self.find = FindBar::default();
         self.root = root.clone();
         self.state.touch_project(&root);
-        self.indexer = Indexer::default();
         let excluded: Vec<PathBuf> = self.state.sessions.get(&root).map(|s| s.excluded.clone()).unwrap_or_default();
         self.indexer.start(Some(ctx), &root, &self.settings, &excluded, true);
         self.lsp = crate::lsp::Lsp::new(&root, &self.settings.lsp);
@@ -4577,8 +4575,10 @@ impl App {
             if let Some(n) = &names
                 && !Arc::ptr_eq(n, &t.view.symbols)
             {
-                t.view.symbols = n.clone();
-                t.view.index = index.clone();
+                // L'ancienne version de l'index : si l'onglet en tenait la dernière référence,
+                // sa libération (des centaines de milliers d'allocations) se fait sur un autre fil.
+                let old = (std::mem::replace(&mut t.view.symbols, n.clone()), std::mem::replace(&mut t.view.index, index.clone()));
+                crate::sheet::app::drop_later(old);
             }
             let v = t.doc.version();
             if v != t.seen_version {

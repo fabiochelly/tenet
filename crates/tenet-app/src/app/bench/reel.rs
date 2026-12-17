@@ -242,6 +242,31 @@ fn quiet(h: &mut Harness, root: &Path) {
     }
 }
 
+/// Changer de projet et revenir, deux fois : l'image du changement libère l'ancien projet
+/// (onglets, diagnostics, index, arbre) et restaure la session du nouveau (ses onglets).
+fn switch(h: &mut Harness, root: &Path, other: &Path) {
+    for d in ["assets", "classes", "layout"] {
+        h.app.tree.expanded.insert(root.join(d));
+    }
+    h.app.show_tree = true;
+    h.act("ouvrir les onglets");
+    for f in files_to_open(root) {
+        h.open(&f);
+        h.settle(Duration::from_secs(15));
+    }
+    h.settle(Duration::from_secs(20));
+    fake_diags(h);
+    for _ in 0..2 {
+        for (label, to) in [("vers l'autre projet", other), ("retour au projet", root)] {
+            h.act(label);
+            h.app.pending_project = Some(to.to_path_buf());
+            h.frame(Vec::new());
+            h.act(&format!("{label} (suite)"));
+            h.settle(Duration::from_secs(20));
+        }
+    }
+}
+
 pub(super) fn scenarios() -> Vec<Scenario> {
     vec![
     Scenario {
@@ -260,6 +285,16 @@ pub(super) fn scenarios() -> Vec<Scenario> {
                 return Report { name: "reel_projet (TENET_BENCH_PROJECT absent)".into(), ..Default::default() };
             };
             play("reel_projet", &root.clone(), None, move |h| real_project(h, &root))
+        },
+    },
+    Scenario {
+        name: "reel_bascule",
+        run: |c| {
+            let Some(root) = copy_project(c) else {
+                return Report { name: "reel_bascule (TENET_BENCH_PROJECT absent)".into(), ..Default::default() };
+            };
+            let other = c.root.clone();
+            play("reel_bascule", &root.clone(), None, move |h| switch(h, &root, &other))
         },
     },
     ]
