@@ -118,6 +118,8 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
     let mut php = crate::phpcheck::Decls::default();
     let mut phpt = crate::phptypes::FileTypes::default();
     let mut beliefs = crate::beliefs::Facts::default();
+    // PHP : les signatures, faites avant les types qui les reprennent.
+    let mut php_sigs = None;
     if let Some(flat) = &flat
         && let Some(tree) = syntax.tree()
     {
@@ -129,9 +131,12 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         lap(&mut clock, 2);
         php = crate::phpcheck::declarations_flat(flat, text.as_bytes());
         lap(&mut clock, 6);
-        phpt = crate::phptypes::extract_flat(flat, text.as_bytes());
+        let (sigs, at) = crate::signature::signatures_flat_at(lang, flat, text.as_bytes());
+        lap(&mut clock, 3);
+        phpt = crate::phptypes::extract_flat_with(flat, text.as_bytes(), Some((&sigs, &at)));
         beliefs = crate::beliefs::facts_flat(flat, text.as_bytes());
         lap(&mut clock, 7);
+        php_sigs = Some((sigs, at));
         for d in &defines {
             symbols.push(Symbol { name: d.name.clone(), kind: SymbolKind::Constant, line: d.line, container: None });
         }
@@ -139,9 +144,13 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         lap(&mut clock, 8);
     }
     // PHP : le type de retour de chaque signature resservi à la hiérarchie des types.
-    let (sigs, rets) = match &flat {
-        Some(flat) => crate::signature::signatures_flat_rets(lang, flat, text.as_bytes()),
-        None => (crate::signature::signatures(&syntax, &rope, lang), Default::default()),
+    let (sigs, rets) = match (&flat, php_sigs) {
+        (Some(_), Some((sigs, at))) => {
+            let rets = at.iter().map(|(b, i)| (*b, sigs[*i].ret.clone())).collect();
+            (sigs, rets)
+        }
+        (Some(flat), None) => crate::signature::signatures_flat_rets(lang, flat, text.as_bytes()),
+        (None, _) => (crate::signature::signatures(&syntax, &rope, lang), Default::default()),
     };
     lap(&mut clock, 3);
     let types = match (syntax.tree(), &flat) {

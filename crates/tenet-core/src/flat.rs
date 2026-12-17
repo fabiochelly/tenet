@@ -431,6 +431,10 @@ class Again { function i() { $this->z = 1; } }
         assert_eq!(format!("{:?}", crate::signature::signatures_flat(lang, &flat, b)), format!("{:?}", crate::signature::signatures_in(lang, tree.root_node(), b)));
         let types = crate::phptypes::extract_flat(&flat, b);
         assert_eq!(format!("{types:?}"), format!("{:?}", crate::phptypes::extract(tree.root_node(), b)));
+        // Les signatures de l'index reprises par les types : même résultat.
+        let (sigs, at) = crate::signature::signatures_flat_at(lang, &flat, b);
+        assert_eq!(format!("{:?}", crate::phptypes::extract_flat_with(&flat, b, Some((&sigs, &at)))), format!("{types:?}"));
+        assert_eq!(format!("{sigs:?}"), format!("{:?}", crate::signature::signatures_in(lang, tree.root_node(), b)));
         assert!(types.classes.len() >= 6 && types.functions.len() == 1 && types.globals.len() == 2);
     }
 }

@@ -513,6 +513,9 @@ struct Extractor<'a> {
     /// Les nœuds du fichier déjà relevés (index) : les corps de méthodes s'y reparcourent sans
     /// redescendre l'arbre.
     flat: Option<&'a Flat<'a>>,
+    /// Les signatures du fichier déjà faites par l'index, et le rang de chacune par octet de
+    /// début de sa déclaration : reprises plutôt que refaites (le commentaire de doc relu).
+    known: Option<(&'a [crate::signature::Signature], &'a std::collections::HashMap<usize, usize>)>,
 }
 
 /// Ce que fait le parcours d'un nœud du fichier, une fois le nœud lu.
@@ -527,7 +530,7 @@ enum Step<'a> {
 
 /// Ce que déclare un fichier PHP (arbre déjà analysé).
 pub fn extract(root: Node, src: &[u8]) -> FileTypes {
-    let mut x = Extractor { src, ns: String::new(), uses: Vec::new(), out: FileTypes::default(), flat: None };
+    let mut x = Extractor { src, ns: String::new(), uses: Vec::new(), out: FileTypes::default(), flat: None, known: None };
     x.walk(root);
     x.out.namespace = x.ns.clone();
     x.out.uses = x.uses.clone();
@@ -537,7 +540,13 @@ pub fn extract(root: Node, src: &[u8]) -> FileTypes {
 /// [`extract`] sur les nœuds déjà relevés du fichier (l'index les relève une fois pour toutes
 /// ses passes) : même résultat, mêmes parcours dans le même ordre, lus dans le relevé.
 pub fn extract_flat<'a>(flat: &'a Flat<'a>, src: &'a [u8]) -> FileTypes {
-    let mut x = Extractor { src, ns: String::new(), uses: Vec::new(), out: FileTypes::default(), flat: Some(flat) };
+    extract_flat_with(flat, src, None)
+}
+
+/// [`extract_flat`], les signatures déjà faites pour le fichier ([`crate::signature::signatures_flat_at`])
+/// reprises plutôt que refaites : même résultat.
+pub fn extract_flat_with<'a>(flat: &'a Flat<'a>, src: &'a [u8], known: Option<(&'a [crate::signature::Signature], &'a std::collections::HashMap<usize, usize>)>) -> FileTypes {
+    let mut x = Extractor { src, ns: String::new(), uses: Vec::new(), out: FileTypes::default(), flat: Some(flat), known };
     // Le parcours de `walk`, sur les rangs du relevé : une pile, les enfants dans l'ordre.
     let mut stack = vec![0];
     while let Some(i) = stack.pop() {
@@ -559,6 +568,19 @@ pub fn extract_flat<'a>(flat: &'a Flat<'a>, src: &'a [u8]) -> FileTypes {
 impl<'a> Extractor<'a> {
     fn t(&self, n: Node) -> &'a str {
         text(n, self.src)
+    }
+
+    /// La signature de la déclaration `n` : celle déjà faite par l'index s'il y en a une pour ce
+    /// nœud, sinon refaite. `container` : avec la classe qui la contient (`from_node`), ou sans
+    /// (`without_container`) ; elles ne diffèrent que par `container`, que les types ne lisent
+    /// pas.
+    fn signature(&self, n: Node, container: bool) -> Option<crate::signature::Signature> {
+        if let Some((sigs, at)) = self.known
+            && let Some(&i) = at.get(&n.start_byte())
+        {
+            return Some(sigs[i].clone());
+        }
+        if container { crate::signature::from_node(crate::Language::Php, n, self.src) } else { crate::signature::without_container(crate::Language::Php, n, self.src) }
     }
 
     fn walk(&mut self, root: Node<'a>) {
@@ -596,7 +618,7 @@ impl<'a> Extractor<'a> {
                     return Step::Skip;
                 }
                 "function_definition" => {
-                    if let Some(sig) = crate::signature::from_node(crate::Language::Php, n, self.src) {
+                    if let Some(sig) = self.signature(n, true) {
                         let ret = if sig.ret.is_empty() { self.infer_return(n, None) } else { resolve_type(&sig.ret, &self.ns, &self.uses) };
                         let params = self.resolve_params(sig.params);
                         let fqn = if self.ns.is_empty() { sig.name.clone() } else { format!("{}\\{}", self.ns, sig.name) };
@@ -864,7 +886,7 @@ impl<'a> Extractor<'a> {
     /// signature).
     fn method(&self, c: &mut Class, m: Node<'a>) -> Vec<Param> {
         // La classe qui la contient, c'est `c` : la signature n'a pas à la chercher.
-        let Some(sig) = crate::signature::without_container(crate::Language::Php, m, self.src) else { return Vec::new() };
+        let Some(sig) = self.signature(m, false) else { return Vec::new() };
         let mut x = Member::new(&sig.name, MemberKind::Method);
         x.vis = vis_of(m, self.src);
         x.is_static = has_child(m, "static_modifier");

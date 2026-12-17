@@ -235,34 +235,49 @@ pub fn quiet(path: &Path, text: &str) -> crate::suppress::Scopes {
         return Vec::new();
     }
     let Some(syntax) = rule.syntax.clone() else { return Vec::new() };
+    let lines = Lines::new(text);
     htmltpl::markers(text, &syntax)
         .iter()
         .map(|m| {
-            let (line, col) = line_col(text, m.range.start);
-            let (end_line, end_col) = line_col(text, m.range.end);
+            let (line, col) = lines.line_col(m.range.start);
+            let (end_line, end_col) = lines.line_col(m.range.end);
             // Sur plusieurs lignes : chacune entière.
             if end_line == line { (line, line, Some((col, end_col)), all()) } else { (line, end_line, Some((0, usize::MAX)), all()) }
         })
         .collect()
 }
 
-/// (ligne, colonne en caractères) d'un octet.
-fn line_col(text: &str, at: usize) -> (usize, usize) {
-    let at = at.min(text.len());
-    let before = &text[..at];
-    let line = before.matches('\n').count();
-    let start = before.rfind('\n').map_or(0, |i| i + 1);
-    (line, text[start..at].chars().count())
+/// Les débuts de ligne d'un texte, relevés une fois : la ligne et la colonne de chaque
+/// marqueur s'y lisent par dichotomie. Les recompter depuis le début du texte pour chacun
+/// coûtait le carré de la taille d'un gros gabarit (17 s sur le fil de l'interface pour
+/// 800 Ko et 44 000 marqueurs).
+struct Lines<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
 }
 
-fn related(text: &str, r: &Range<usize>, label: String) -> Related {
-    let (line, col) = line_col(text, r.start);
-    let (end_line, end_col) = line_col(text, r.end);
-    Related { path: None, line, col, end_line, end_col, label }
+impl<'a> Lines<'a> {
+    fn new(text: &'a str) -> Self {
+        Lines { text, starts: std::iter::once(0).chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|i| i + 1)).collect() }
+    }
+
+    /// (ligne, colonne en caractères) d'un octet.
+    fn line_col(&self, at: usize) -> (usize, usize) {
+        let at = at.min(self.text.len());
+        let line = self.starts.partition_point(|&s| s <= at) - 1;
+        (line, self.text[self.starts[line]..at].chars().count())
+    }
+
+    fn related(&self, r: &Range<usize>, label: String) -> Related {
+        let (line, col) = self.line_col(r.start);
+        let (end_line, end_col) = self.line_col(r.end);
+        Related { path: None, line, col, end_line, end_col, label }
+    }
 }
 
 /// Les fautes du gabarit `text`, en diagnostics.
 pub fn diagnostics(text: &str, syntax: &Syntax) -> Vec<Diagnostic> {
+    let lines = Lines::new(text);
     htmltpl::analyze(text, syntax)
         .problems
         .into_iter()
@@ -286,9 +301,9 @@ pub fn diagnostics(text: &str, syntax: &Syntax) -> Vec<Diagnostic> {
                     (Severity::Warning, message, tr!("Début du bloc `{}`", block))
                 }
             };
-            let (line, col) = line_col(text, p.range.start);
-            let (end_line, end_col) = line_col(text, p.range.end);
-            let related = p.related.as_ref().filter(|_| !label.is_empty()).map(|r| vec![related(text, r, label.clone())]).unwrap_or_default();
+            let (line, col) = lines.line_col(p.range.start);
+            let (end_line, end_col) = lines.line_col(p.range.end);
+            let related = p.related.as_ref().filter(|_| !label.is_empty()).map(|r| vec![lines.related(r, label.clone())]).unwrap_or_default();
             Diagnostic { line, col, end_line, end_col, severity, message: format!("{message} [{}]", p.code), source: SOURCE, related }
         })
         .collect()

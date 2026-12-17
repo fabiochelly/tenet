@@ -10,6 +10,7 @@
 //!   lui ou en laisse une ouverte (selon les données, le bloc disparaît ou se répète, et la page
 //!   sort cassée).
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// La syntaxe des marqueurs d'un moteur de gabarits.
@@ -113,25 +114,32 @@ fn braces(text: &str) -> Vec<Marker> {
         }
     }
     let mut kinds: Vec<Kind> = tokens.iter().map(|t| if t.1 { Kind::Stray(t.2.to_string()) } else { Kind::Value }).collect();
+    // Les fermetures de chaque nom, dans l'ordre : la plus proche après un `{nom}` s'y trouve
+    // par dichotomie, au lieu de relire tous les jetons qui suivent pour chaque valeur (le
+    // carré de leur nombre dans un gabarit fait de valeurs).
+    let mut closes: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (j, t) in tokens.iter().enumerate().filter(|(_, t)| t.1) {
+        closes.entry(t.2).or_default().push(j);
+    }
     // Un `{nom}` ouvre un bloc s'il a un `{/nom}` plus loin dans la même portée : le plus proche.
     // Les fermetures qui restent sont laissées telles quelles par le moteur.
-    fn pair(tokens: &[(Range<usize>, bool, &str)], kinds: &mut [Kind], from: usize, to: usize) {
+    fn pair(tokens: &[(Range<usize>, bool, &str)], closes: &HashMap<&str, Vec<usize>>, kinds: &mut [Kind], from: usize, to: usize) {
         let mut k = from;
         while k < to {
             let (_, close, name) = tokens[k];
             if !close
-                && let Some(j) = (k + 1..to).find(|&j| tokens[j].1 && tokens[j].2 == name)
+                && let Some(j) = closes.get(name).and_then(|c| c.get(c.partition_point(|&j| j <= k))).copied().filter(|&j| j < to)
             {
                 kinds[k] = Kind::Open(name.to_string());
                 kinds[j] = Kind::Close(name.to_string());
-                pair(tokens, kinds, k + 1, j);
+                pair(tokens, closes, kinds, k + 1, j);
                 k = j + 1;
                 continue;
             }
             k += 1;
         }
     }
-    pair(&tokens, &mut kinds, 0, tokens.len());
+    pair(&tokens, &closes, &mut kinds, 0, tokens.len());
     tokens.into_iter().zip(kinds).map(|(t, kind)| Marker { range: t.0, kind }).collect()
 }
 
@@ -400,7 +408,8 @@ fn blocks(text: &str, markers: &[Marker]) -> Vec<Problem> {
             Kind::Stray(n) => {
                 // Un `{nom}` plus tôt, devenu une valeur parce qu'un autre bloc s'est fermé
                 // entre les deux : des blocs croisés.
-                let earlier = markers.iter().rev().find(|x| x.range.end <= m.range.start && x.kind == Kind::Value && text[x.range.clone()] == format!("{{{n}}}")).map(|x| x.range.clone());
+                let open = format!("{{{n}}}");
+                let earlier = markers.iter().rev().find(|x| x.range.end <= m.range.start && x.kind == Kind::Value && text[x.range.clone()] == open).map(|x| x.range.clone());
                 out.push(Problem { range: m.range.clone(), code: if earlier.is_some() { "template-crossed-close" } else { "template-stray-close" }, args: vec![text[m.range.clone()].to_string(), n.clone()], related: earlier });
             }
             Kind::Close(n) => {

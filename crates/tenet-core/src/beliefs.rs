@@ -415,6 +415,10 @@ fn guarded_read<'t>(flat: &Flat<'t>, mut n: Node<'t>, src: &[u8]) -> bool {
 /// mention n'en est pas une, Some(vrai) si elle est protégée.
 fn deref<'t>(flat: &Flat<'t>, mention: Node<'t>, src: &[u8]) -> Option<(Node<'t>, bool)> {
     let p = flat.parent(mention)?;
+    // La sorte du parent d'abord : la plupart des mentions ne sont pas lues ainsi.
+    if !matches!(kind(p), "subscript_expression" | "member_access_expression" | "member_call_expression" | "nullsafe_member_access_expression" | "nullsafe_member_call_expression") {
+        return None;
+    }
     let first = p.named_child(0).is_some_and(|o| o.id() == mention.id()) || field(p, "object").is_some_and(|o| o.id() == mention.id());
     if !first {
         return None;
@@ -450,13 +454,16 @@ fn learned_callee(flat: &Flat, n: Node, src: &[u8]) -> Option<String> {
 }
 
 fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, out: &mut Vec<Obs>) {
+    // L'appelé (son nom entier, fabriqué) n'est cherché qu'une fois sûr qu'une observation sera
+    // notée : la plupart des appels ne sont ni lus comme tableau ou objet, ni rangés dans une
+    // variable relue ensuite.
     for (i, a) in nodes.iter().enumerate() {
         // Lecture directe du résultat : `f()['a']`, `f()->m()`.
         if is_call_kind(kinds[i]) {
             if want.may_ret(*a, src)
+                && let Some((d, safe)) = deref(flat, *a, src)
                 && let Some(k) = learned_callee(flat, *a, src)
                 && want.ret(&k)
-                && let Some((d, safe)) = deref(flat, *a, src)
             {
                 out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
             }
@@ -469,23 +476,32 @@ fn returns(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, 
         if kind(left) != "variable_name" || !is_call(right) || !want.may_ret(right, src) {
             continue;
         }
-        let Some(k) = learned_callee(flat, right, src).filter(|k| want.ret(k)) else { continue };
+        let callee = || learned_callee(flat, right, src).filter(|k| want.ret(k));
         // L'affectation dans une condition (`if ($x = f())`, `if (!$x = f())`) : vérifiée.
         if flat.parent(a).is_some_and(|p| kind(p) != "expression_statement") {
-            if want.all() && checks(flat, *a, src) {
+            if want.all()
+                && checks(flat, *a, src)
+                && let Some(k) = callee()
+            {
                 out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
             }
             continue;
         }
         let var = text(left, src);
-        let Some((next, _)) = nodes[i + 1..].iter().zip(&kinds[i + 1..]).find(|(n, k)| **k == "variable_name" && n.start_byte() >= a.end_byte() && text(**n, src) == var) else { continue };
+        let end = a.end_byte();
+        let Some((next, _)) = nodes[i + 1..].iter().zip(&kinds[i + 1..]).find(|(n, k)| **k == "variable_name" && n.start_byte() >= end && text(**n, src) == var) else { continue };
         // Réaffectée avant toute lecture : rien à dire.
         if flat.parent(next).is_some_and(|p| kind(p) == "assignment_expression" && field(p, "left").is_some_and(|l| l.id() == next.id())) {
             continue;
         }
         if let Some((d, safe)) = deref(flat, *next, src) {
-            out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
-        } else if want.all() && checks(flat, *next, src) {
+            if let Some(k) = callee() {
+                out.push(Obs::Ret { callee: k, checked: safe, at: d.byte_range() });
+            }
+        } else if want.all()
+            && checks(flat, *next, src)
+            && let Some(k) = callee()
+        {
             out.push(Obs::Ret { callee: k, checked: true, at: right.byte_range() });
         }
     }
@@ -526,12 +542,32 @@ fn closers(name: &str) -> Option<Vec<String>> {
     None
 }
 
+/// Le nom de l'appel `n` peut-il être une ouverture de [`PAIRS`] ou une de leurs fermetures ?
+/// Le nom que lui donnent [`callee`] et [`call_name`] finit par le texte de son nom (fonction
+/// ou méthode) mis en minuscules, et une ouverture comme une fermeture y contiennent un des
+/// mots ci-dessous : sans aucun d'eux (casse ignorée), l'appel n'a pas à être identifié. Un nom
+/// non ASCII (dont les minuscules peuvent donner des lettres ASCII) l'est toujours.
+fn may_pair(n: Node, src: &[u8]) -> bool {
+    const WORDS: [&str; 15] = ["begin", "start", "open", "lock", "acquire", "connect", "commit", "rollback", "end", "stop", "finish", "clean", "flush", "close", "release"];
+    let name = match kind(n) {
+        "function_call_expression" => field(n, "function"),
+        _ => field(n, "name"),
+    };
+    let Some(name) = name else { return false };
+    let t = text(name, src);
+    if !t.is_ascii() {
+        return true;
+    }
+    let b = t.as_bytes();
+    WORDS.iter().any(|w| b.windows(w.len()).any(|x| x.eq_ignore_ascii_case(w.as_bytes())))
+}
+
 fn pairs(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], want: Want, out: &mut Vec<Obs>) {
     if let Want::Deviations { pairs: false, .. } = want {
         return;
     }
     let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
-    let names: Vec<(Node, String)> = nodes.iter().zip(kinds).filter(|(_, k)| is_call_kind(k)).filter_map(|(n, _)| Some((*n, callee(flat, *n, src).or_else(|| call_name(*n, src))?))).collect();
+    let names: Vec<(Node, String)> = nodes.iter().zip(kinds).filter(|(n, k)| is_call_kind(k) && may_pair(**n, src)).filter_map(|(n, _)| Some((*n, callee(flat, *n, src).or_else(|| call_name(*n, src))?))).collect();
     let mut seen = HashSet::new();
     for (n, name) in &names {
         let Some(ends) = closers(name) else { continue };
@@ -557,9 +593,15 @@ fn pairs(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], want:
 // ---------------------------------------------------------------- SQL
 
 fn looks_sql(s: &str) -> bool {
-    let u = s.trim_start_matches(['"', '\'', ' ', '(']).to_ascii_uppercase();
-    let starts = ["SELECT ", "UPDATE ", "INSERT ", "DELETE ", "REPLACE "].iter().any(|k| u.starts_with(k));
-    starts && [" FROM ", " SET ", " INTO ", " WHERE ", " VALUES"].iter().any(|k| u.contains(k))
+    let t = s.trim_start_matches(['"', '\'', ' ', '(']);
+    // Le début comparé sans la casse avant de mettre le texte en majuscules : la plupart des
+    // chaînes et concaténations n'ont rien d'une requête.
+    let starts = ["SELECT ", "UPDATE ", "INSERT ", "DELETE ", "REPLACE "].iter().any(|k| t.as_bytes().get(..k.len()).is_some_and(|b| b.eq_ignore_ascii_case(k.as_bytes())));
+    if !starts {
+        return false;
+    }
+    let u = t.to_ascii_uppercase();
+    [" FROM ", " SET ", " INTO ", " WHERE ", " VALUES"].iter().any(|k| u.contains(k))
 }
 
 /// Une valeur sûre dans du SQL : cast numérique, fonction d'échappement ou de conversion,
@@ -636,7 +678,7 @@ fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], kinds: &[&s
     let norm = |t: &str| t.chars().filter(|c| !matches!(c, '\'' | '"' | '{' | '}' | ' ')).collect::<String>();
     let target = norm(name);
     let mut names = vec![target.clone()];
-    for (a, _) in nodes.iter().zip(kinds).filter(|(a, k)| a.end_byte() <= before && **k == "assignment_expression") {
+    for (a, _) in nodes.iter().zip(kinds).filter(|(a, k)| **k == "assignment_expression" && a.end_byte() <= before) {
         if let (Some(l), Some(r)) = (field(a, "left"), field(a, "right"))
             && kind(l) == "variable_name"
             && norm(text(r, src)) == target
@@ -644,7 +686,7 @@ fn validated(flat: &Flat, name: &str, before: usize, nodes: &[Node], kinds: &[&s
             names.push(text(l, src).to_string());
         }
     }
-    nodes.iter().zip(kinds).filter(|(m, k)| m.end_byte() <= before && matches!(**k, "variable_name" | "subscript_expression") && names.contains(&norm(text(**m, src)))).any(|(m, _)| {
+    nodes.iter().zip(kinds).filter(|(m, k)| matches!(**k, "variable_name" | "subscript_expression") && m.end_byte() <= before && names.contains(&norm(text(**m, src)))).any(|(m, _)| {
         if flat.parent(m).is_some_and(|p| kind(p) == "subscript_expression" && p.named_child(1).is_some_and(|i| i.id() == m.id())) {
             return true;
         }
@@ -694,7 +736,7 @@ fn sql(flat: &Flat, nodes: &[Node], kinds: &[&str], src: &[u8], params: &[String
                     .iter()
                     .zip(kinds)
                     .rev()
-                    .filter(|(a, k)| a.end_byte() <= n.start_byte() && **k == "assignment_expression")
+                    .filter(|(a, k)| **k == "assignment_expression" && a.end_byte() <= n.start_byte())
                     .find(|(a, _)| field(a, "left").is_some_and(|l| text(l, src) == name))
                     .and_then(|(a, _)| field(a, "right"))
             } else {
@@ -746,6 +788,29 @@ fn guard_name(name: &str) -> bool {
     (0..b.len()).any(|i| matches!(b[i], b'a' | b'r' | b'p' | b'c' | b'g' | b'l' | b't' | b'v' | b'd' | b'f' | b'h' | b's') && WORDS.iter().any(|w| b[i..].starts_with(w.as_bytes())))
         || n.starts_with("can_")
         || n.starts_with("check")
+}
+
+/// [`guard_name`] de `s` en minuscules, sans le recopier quand il est court et ASCII (pour
+/// l'ASCII, les minuscules de Unicode sont celles de l'ASCII).
+fn guard_name_of(s: &str) -> bool {
+    let mut buf = [0u8; 64];
+    if s.is_ascii() && s.len() <= buf.len() {
+        let b = &mut buf[..s.len()];
+        b.copy_from_slice(s.as_bytes());
+        b.make_ascii_lowercase();
+        guard_name(std::str::from_utf8(b).unwrap_or(""))
+    } else {
+        guard_name(&s.to_lowercase())
+    }
+}
+
+/// [`call_name`] sans les minuscules (le dernier segment du nom, tel qu'écrit).
+fn call_name_raw<'a>(n: Node, src: &'a [u8]) -> Option<&'a str> {
+    let f = match kind(n) {
+        "function_call_expression" => field(n, "function")?,
+        _ => field(n, "name")?,
+    };
+    Some(text(f, src).trim().trim_start_matches('\\').rsplit('\\').next().unwrap_or(""))
 }
 
 /// Les attributs d'une méthode (`#[ajax, public_access]` → ["ajax", "public_access"]).
@@ -811,8 +876,8 @@ fn entry(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], want:
     // `hash_equals()`), la session, ou une condition sur un jeton (`$token`, `$signature`).
     let direct = || {
         nodes.iter().zip(kinds).any(|(n, k)| {
-            (is_call_kind(k) && call_name(*n, src).is_some_and(|c| guard_name(&c)))
-                || (*k == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name(&text(*n, src).to_lowercase()) && in_condition(flat, *n, src))))
+            (is_call_kind(k) && call_name_raw(*n, src).is_some_and(guard_name_of))
+                || (*k == "variable_name" && (text(*n, src) == "$_SESSION" || (guard_name_of(text(*n, src)) && in_condition(flat, *n, src))))
         })
     };
     let own = field(f, "name").map(|n| text(n, src).to_lowercase()).unwrap_or_default();
