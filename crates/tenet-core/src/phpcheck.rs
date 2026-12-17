@@ -539,8 +539,8 @@ fn args_of<'s>(args: Node, src: &'s [u8]) -> Option<(usize, Vec<(&'s str, Range<
             None => pos += 1,
         }
     }
-    // `f(...)` : syntaxe d'appelable de première classe.
-    if text(args, src).split_whitespace().collect::<String>() == "(...)" {
+    // `f(...)` : syntaxe d'appelable de première classe (le texte sans ses blancs).
+    if text(args, src).chars().filter(|c| !c.is_whitespace()).eq("(...)".chars()) {
         return None;
     }
     Some((pos, named))
@@ -566,9 +566,16 @@ fn norm_name(s: &str) -> String {
 /// `f($debut, $fin)`). Les noms disent ce qu'est une valeur ; les deux qui se répondent ne
 /// laissent guère de doute.
 fn check_swap(cx: &mut Ctx, args: Node, label: &str, params: &[String], decl: Option<Note>) {
+    // Il faut deux paramètres et deux arguments pour un croisement.
+    if params.len() < 2 {
+        return;
+    }
     let src = cx.src;
     let mut c = args.walk();
     let list: Vec<Node> = args.named_children(&mut c).filter(|a| a.kind() == "argument").take_while(|a| a.child_by_field_name("name").is_none()).collect();
+    if list.len() < 2 {
+        return;
+    }
     let names: Vec<Option<String>> = list.iter().map(|a| arg_name(*a, src)).collect();
     let ps: Vec<String> = params.iter().map(|p| norm_name(p)).collect();
     for i in 0..names.len().min(ps.len()) {
@@ -658,8 +665,7 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
                     cx.push_notes(f.byte_range(), Level::Info, "deprecated", vec![format!("{name}()")], decl.into_iter().collect());
                 }
             } else if let Some((min, max, params)) = natives().functions.get(&k) {
-                let (min, max, params) = (*min, *max, params.clone());
-                check_arity(cx, n, f, &format!("{name}()"), min, max, &params, true, None);
+                check_arity(cx, n, f, &format!("{name}()"), *min, *max, params, true, None);
             } else if native_function(&k) || CONSTRUCTS.contains(&k.as_str()) || cx.namespaced {
             } else if !cx.guarded("function_exists", &k) {
                 cx.push(f.byte_range(), Level::Error, "unknown-function", vec![format!("{name}()")]);
