@@ -816,7 +816,10 @@ pub fn facts_flat(flat: &Flat, src: &[u8]) -> Facts {
     let mut returns: HashMap<String, (u32, u32)> = HashMap::new();
     let mut pairs: HashMap<String, (u32, u32)> = HashMap::new();
     let mut examples: HashMap<String, u32> = HashMap::new();
-    let line = |at: &Range<usize>| src[..at.start.min(src.len())].iter().filter(|b| **b == b'\n').count() as u32;
+    // La ligne d'une position : les retours à la ligne relevés une fois (les compter depuis le
+    // début du texte à chaque exemple relisait tout le fichier des centaines de fois).
+    let newlines: Vec<usize> = memchr::memchr_iter(b'\n', src).collect();
+    let line = |at: &Range<usize>| newlines.partition_point(|&i| i < at.start.min(src.len())) as u32;
     let mut example = |key: String, at: &Range<usize>| {
         examples.entry(key).or_insert_with(|| line(at));
     };
