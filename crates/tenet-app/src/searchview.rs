@@ -537,7 +537,7 @@ pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: 
 /// du façonnage par suite de sections qui ne diffèrent que par la couleur
 /// ([`crate::codelayout::layout`]) : mêmes glyphes aux mêmes places, mêmes couleurs.
 pub(crate) fn layout_code(pt: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
-    crate::codelayout::layout(job, &mut |j| pt.layout_job(j))
+    crate::codelayout::layout(pt.ctx(), job, &mut |j| pt.layout_job(j))
 }
 
 /// `s` sans ses `n` premiers caractères ; vite pour du texte ASCII (lignes minifiées de

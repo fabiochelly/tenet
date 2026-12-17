@@ -355,6 +355,9 @@ pub fn install(ctx: &egui::Context, code_family: Option<&str>, ui_family: Option
         definitions.families.insert(family, list);
     }
     ctx.set_fonts(definitions);
+    // Lignes de code façonnées en un passage (voir `codelayout`) : seulement dans une famille
+    // vérifiée.
+    crate::codelayout::set_enabled(ctx, code.map(|face| face.family.as_str()));
 }
 
 #[allow(dead_code)]

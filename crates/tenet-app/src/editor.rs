@@ -1012,7 +1012,7 @@ pub(crate) fn layout_line(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usi
 }
 
 pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)], extras: &LineExtras) -> LaidLine {
-    layout_line_with(m, text, spans, extras, |job| crate::codelayout::layout(job, &mut |j| ui.fonts_mut(|f| f.layout_job(j))))
+    layout_line_with(m, text, spans, extras, |job| crate::codelayout::layout(ui.ctx(), job, &mut |j| ui.fonts_mut(|f| f.layout_job(j))))
 }
 
 /// Comme [`layout_line_ex`], la mise en page confiée à `lay` (le cache des lignes de la vue).
@@ -1242,7 +1242,7 @@ impl LineGalleys {
         }
         // Façonnée en un passage par suite de sections qui ne diffèrent que par la couleur
         // (une ligne de PHP a une section par mot coloré), puis recolorée : même dessin.
-        let galley = crate::codelayout::layout(job, &mut |j| ui.fonts_mut(|f| f.layout_job(j)));
+        let galley = crate::codelayout::layout(ui.ctx(), job, &mut |j| ui.fonts_mut(|f| f.layout_job(j)));
         self.map.insert(key, (self.frame, galley.clone()));
         galley
     }
@@ -5291,7 +5291,7 @@ mod one_pass_tests {
                                     lead: wrap.as_ref().map_or(0.0, |w| w.1),
                                 };
                                 let a = layout_line_with(&m, t, sp, &extras, |job| ui.fonts_mut(|f| f.layout_job(job)));
-                                let b = layout_line_with(&m, t, sp, &extras, |job| crate::codelayout::layout(job, &mut |j| ui.fonts_mut(|f| f.layout_job(j))));
+                                let b = layout_line_with(&m, t, sp, &extras, |job| crate::codelayout::layout(ui.ctx(), job, &mut |j| ui.fonts_mut(|f| f.layout_job(j))));
                                 let (a, b) = (&a.galley, &b.galley);
                                 if b.job.sections.len() < a.job.sections.len() {
                                     merged += 1;
