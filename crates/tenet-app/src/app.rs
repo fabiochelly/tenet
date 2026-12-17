@@ -10417,16 +10417,27 @@ impl App {
                     let mut scored: Vec<(i64, usize)> = Vec::new();
                     if !q.is_empty() {
                         // Le score d'abord : il écarte presque tous les symboles avant les
-                        // comparaisons de chemins (dossiers exclus, fichiers récents).
+                        // comparaisons de chemins (dossiers exclus, fichiers récents). Celles-ci
+                        // ne se refont pas pour chaque symbole d'un même fichier (ils se
+                        // suivent dans l'index) : comparer des chemins composant par composant
+                        // (`Path::eq`, `starts_with`) avec les 20 fichiers récents, pour des
+                        // milliers de symboles retenus par une lettre, coûtait plus que les noter.
+                        let mut last: Option<(&Path, Option<i64>)> = None;
                         for i in candidates {
                             let s = &index.symbols[i];
                             let Some(sc) = search::symbol_score(&s.name, &q) else { continue };
                             matches.push(i as u32);
-                            if excluded_rel.iter().any(|d| s.path.starts_with(d)) {
-                                continue;
-                            }
-                            // Les fichiers ouverts récemment d'abord, à pertinence voisine.
-                            let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
+                            // None : dossier exclu ; sinon le bonus des fichiers ouverts récemment
+                            // (d'abord, à pertinence voisine).
+                            let bonus = match last {
+                                Some((p, b)) if p.as_os_str() == s.path.as_os_str() => b,
+                                _ => {
+                                    let b = (!excluded_rel.iter().any(|d| s.path.starts_with(d))).then(|| recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64));
+                                    last = Some((s.path.as_path(), b));
+                                    b
+                                }
+                            };
+                            let Some(recent) = bonus else { continue };
                             scored.push((sc + recent, i));
                         }
                     }
