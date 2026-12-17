@@ -43,9 +43,20 @@ fn prelude() -> Prelude {
 }
 
 fn send(v: Value) {
+    send_raw(&v.to_string());
+}
+
+fn send_raw(line: &str) {
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{v}");
+    let _ = writeln!(out, "{line}");
     let _ = out.flush();
+}
+
+/// Un constat converti, prêt à envoyer : son fichier, sa position (ligne, colonne) pour le tri, son texte JSON.
+struct Ready {
+    file: FileId,
+    at: (Option<u64>, Option<u64>),
+    json: Box<str>,
 }
 
 enum Msg {
@@ -216,10 +227,12 @@ fn main() {
     let mut service = orchestrator.get_incremental_analysis_service(db.read_only(), metadata, symbol_references);
 
     // Les constats sont rangés par Mago en groupes partagés (par fichier, analyse ou structure) : un groupe
-    // inchangé garde le même pointeur, seuls les groupes neufs sont convertis.
-    let mut groups: HashMap<(Option<FileId>, bool), (usize, Vec<(FileId, Value)>)> = HashMap::new();
-    // Constats déjà envoyés, par fichier : seuls les changements repartent.
-    let mut sent: HashMap<FileId, (PathBuf, Vec<Value>)> = HashMap::new();
+    // inchangé garde le même pointeur, seuls les groupes neufs sont convertis. Chaque constat est gardé
+    // déjà écrit en JSON (une chaîne, pas un arbre `Value` : bien plus petit pour des dizaines de milliers).
+    let mut groups: HashMap<(Option<FileId>, bool), (usize, Vec<Ready>)> = HashMap::new();
+    // Constats déjà envoyés, par fichier : seuls les changements repartent. Seule leur empreinte est
+    // gardée (xxh3 sur 128 bits du texte envoyé), avec le chemin pour annoncer un fichier supprimé.
+    let mut sent: HashMap<FileId, (PathBuf, u128)> = HashMap::new();
     let mut report = |db: &mago_database::ReadDatabase, service: &mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService| {
         let mut touched: HashSet<FileId> = HashSet::new();
         let mut alive: HashSet<(Option<FileId>, bool)> = HashSet::new();
@@ -230,39 +243,42 @@ fn main() {
             if groups.get(&key).is_some_and(|(p, _)| *p == ptr) {
                 continue;
             }
-            let list: Vec<(FileId, Value)> = issues
+            let list: Vec<Ready> = issues
                 .iter()
                 .filter(|i| !matches!(i.level, Level::Note | Level::Help) && !i.code.as_deref().is_some_and(|c| ignored.contains(c)))
                 .filter_map(|i| issue_json(db, i))
+                .map(|(file, v)| Ready { file, at: (v["line"].as_u64(), v["col"].as_u64()), json: v.to_string().into_boxed_str() })
                 .collect();
             if let Some((_, old)) = groups.get(&key) {
-                touched.extend(old.iter().map(|(f, _)| *f));
+                touched.extend(old.iter().map(|r| r.file));
             }
-            touched.extend(list.iter().map(|(f, _)| *f));
+            touched.extend(list.iter().map(|r| r.file));
             groups.insert(key, (ptr, list));
         }
         groups.retain(|k, (_, old)| {
             let keep = alive.contains(k);
             if !keep {
-                touched.extend(old.iter().map(|(f, _)| *f));
+                touched.extend(old.iter().map(|r| r.file));
             }
             keep
         });
         if touched.is_empty() {
             return;
         }
-        let mut now: HashMap<FileId, Vec<Value>> = HashMap::new();
+        let mut now: HashMap<FileId, Vec<&Ready>> = HashMap::new();
         for (_, list) in groups.values() {
-            for (f, v) in list {
-                if touched.contains(f) {
-                    now.entry(*f).or_default().push(v.clone());
+            for r in list {
+                if touched.contains(&r.file) {
+                    now.entry(r.file).or_default().push(r);
                 }
             }
         }
         for id in touched {
             let mut new = now.remove(&id).unwrap_or_default();
-            new.sort_by_key(|v| (v["line"].as_u64(), v["col"].as_u64()));
-            if sent.get(&id).map_or(new.is_empty(), |(_, old)| *old == new) {
+            new.sort_by_key(|r| r.at);
+            let issues = new.iter().map(|r| &*r.json).collect::<Vec<_>>().join(",");
+            let print = xxhash_rust::xxh3::xxh3_128(issues.as_bytes());
+            if sent.get(&id).map_or(new.is_empty(), |(_, old)| *old == print) {
                 continue;
             }
             // Un fichier supprimé n'est plus dans la base : son chemin vient des envois précédents.
@@ -272,11 +288,12 @@ fn main() {
                 Err(_) => sent.get(&id).map(|(p, _)| p.clone()),
             };
             let Some(path) = path else { continue };
-            send(json!({"path": path, "issues": new}));
+            // Mêmes octets que `json!({"path": …, "issues": […]})` (serde_json garde l'ordre des clés).
+            send_raw(&format!("{{\"path\":{},\"issues\":[{issues}]}}", Value::from(path.to_string_lossy())));
             if new.is_empty() {
                 sent.remove(&id);
             } else {
-                sent.insert(id, (path, new));
+                sent.insert(id, (path, print));
             }
         }
     };

@@ -6790,6 +6790,7 @@ dependencies = [
  "mago-prelude",
  "mago-reporting",
  "serde_json",
+ "xxhash-rust",
  "zstd 0.13.6",
 ]
 
