@@ -342,8 +342,14 @@ mod tests {
         let idx = h.app.active;
         assert!(matches!(h.app.tabs.get(idx), Some(Tab::Search(_))));
         h.cmd(Cmd::OpenMultibuffer);
-        h.settle(Duration::from_secs(5));
-        let Some(Tab::Multi(m)) = h.app.tabs.get(h.app.active) else { panic!("pas de multibuffer") };
+        // Les fichiers sont lus sur un autre fil : l'onglet s'ouvre à leur arrivée.
+        let start = std::time::Instant::now();
+        while !matches!(h.app.tabs.get(h.app.active), Some(Tab::Multi(_))) && start.elapsed() < Duration::from_secs(10) {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.settle(Duration::from_secs(2));
+        let Some(Tab::Multi(m)) = h.app.tabs.get(h.app.active) else { panic!("pas de multibuffer : {:?}", h.app.message) };
         // Deux fichiers, deux extraits chacun (lignes 10 et 40, loin l'une de l'autre).
         assert_eq!(m.buf.excerpts.len(), 4, "{:?}", m.buf.excerpts.iter().map(|e| (e.path.clone(), e.lines.clone())).collect::<Vec<_>>());
         let ctxl = h.app.settings.multibuffer_context_lines;
