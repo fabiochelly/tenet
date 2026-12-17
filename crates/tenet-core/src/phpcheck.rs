@@ -324,13 +324,26 @@ struct Ctx<'a> {
     namespaced: bool,
     /// Texte du fichier en minuscules : gardes `function_exists`, `method_exists`, `class_exists`.
     lower: String,
+    /// Le texte contient-il `function_exists`, `class_exists`, `method_exists` ? Cherché une fois
+    /// par fichier plutôt qu'à chaque nom vérifié (tout le texte relu à chaque fois).
+    guards: [bool; 3],
     out: Vec<Finding>,
 }
 
+const GUARDS: [&str; 3] = ["function_exists", "class_exists", "method_exists"];
+
 impl<'a> Ctx<'a> {
     fn guarded(&self, what: &str, name: &str) -> bool {
+        let has = |w: &str| memchr::memmem::find(self.lower.as_bytes(), w.as_bytes()).is_some();
+        let present = match GUARDS.iter().position(|g| *g == what) {
+            Some(i) => self.guards[i],
+            None => has(what),
+        };
+        if !present {
+            return false;
+        }
         let n = name.to_ascii_lowercase();
-        self.lower.contains(what) && (self.lower.contains(&format!("'{n}'")) || self.lower.contains(&format!("\"{n}\"")))
+        has(&format!("'{n}'")) || has(&format!("\"{n}\""))
     }
 
     fn class_exists(&self, k: &str) -> bool {
@@ -906,7 +919,9 @@ pub fn check_flat(flat: &Flat, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         root.named_children(&mut c).any(|n| kind(n) == "namespace_definition")
     };
     // Les nœuds relevés une fois, reparcourus par chaque famille d'inspections.
-    let mut cx = Ctx { look, flat, src, imported, namespaced, lower: file_text.to_ascii_lowercase(), out: Vec::new() };
+    let lower = file_text.to_ascii_lowercase();
+    let guards = GUARDS.map(|g| memchr::memmem::find(lower.as_bytes(), g.as_bytes()).is_some());
+    let mut cx = Ctx { look, flat, src, imported, namespaced, lower, guards, out: Vec::new() };
     flat.walk(0, |_, n, k| {
         if n.is_error() || n.is_missing() {
             return false;

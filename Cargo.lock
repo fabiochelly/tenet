@@ -6661,6 +6661,7 @@ dependencies = [
  "ignore",
  "imara-diff",
  "md-5 0.10.6",
+ "memchr",
  "mimalloc",
  "miniz_oxide 0.8.9",
  "rayon",

@@ -18,7 +18,7 @@ use tree_sitter::{Language, Node};
 /// déjà demandé.
 struct Names {
     lang: &'static Language,
-    kinds: Vec<Option<&'static str>>,
+    kinds: std::rc::Rc<[Option<&'static str>]>,
     fields: Vec<(&'static str, u16)>,
 }
 
@@ -74,6 +74,11 @@ pub fn kind<'t>(n: impl AnyNode<'t>) -> &'t str {
     with_names(n, |l| l.kinds.get(id).copied().flatten()).unwrap_or_else(|| n.kind())
 }
 
+/// La table des sortes du langage de `n`, par numéro (lue une fois pour tout un relevé).
+fn kind_table(n: Node) -> std::rc::Rc<[Option<&'static str>]> {
+    with_names(n, |l| l.kinds.clone())
+}
+
 /// L'enfant du champ `name`, exactement `Node::child_by_field_name`, le numéro du champ cherché
 /// une fois par langage.
 pub fn field<'t>(n: impl AnyNode<'t>, name: &'static str) -> Option<Node<'t>> {
@@ -112,11 +117,16 @@ impl<'t> Flat<'t> {
         let mut nodes = Vec::new();
         let mut parent = Vec::new();
         let mut cursor = root.walk();
+        let mut kinds: Vec<&'t str> = Vec::new();
+        let table = kind_table(root);
         let mut stack: Vec<(Node<'t>, u32)> = vec![(root, NONE)];
         while let Some((n, p)) = stack.pop() {
             let i = nodes.len() as u32;
             nodes.push(n);
             parent.push(p);
+            // La sorte, lue quand le nœud est en mémoire proche (la relire ensuite va chercher le
+            // sous-arbre de Tree-sitter, éparpillé), exactement `kind`.
+            kinds.push(table.get(n.kind_id() as usize).copied().flatten().unwrap_or_else(|| n.kind()));
             let from = stack.len();
             stack.extend(n.named_children(&mut cursor).map(|c| (c, i)));
             stack[from..].reverse();
@@ -128,7 +138,6 @@ impl<'t> Flat<'t> {
             let p = parent[i] as usize;
             end[p] = end[p].max(end[i]);
         }
-        let kinds = nodes.iter().map(|&n| kind(n)).collect();
         Flat { nodes, end, parent, kinds }
     }
 

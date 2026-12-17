@@ -264,22 +264,27 @@ fn word_count(lower: &str, word: &str) -> usize {
     let hb = lower.as_bytes();
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
     let w = word.to_ascii_lowercase();
-    lower
-        .match_indices(&w)
-        .filter(|(i, _)| {
-            let before = *i == 0 || !is_id(hb[i - 1]);
-            let after = i + w.len() >= hb.len() || !is_id(hb[i + w.len()]);
-            before && after
-        })
-        .count()
+    let whole = |i: usize| {
+        let before = i == 0 || !is_id(hb[i - 1]);
+        let after = i + w.len() >= hb.len() || !is_id(hb[i + w.len()]);
+        before && after
+    };
+    if w.is_empty() {
+        return lower.match_indices("").filter(|(i, _)| whole(*i)).count();
+    }
+    // Les mêmes occurrences que `str::match_indices` (sans chevauchement, de gauche à droite),
+    // cherchées plus vite : une classe de 200 membres privés relit 200 fois son texte.
+    memchr::memmem::find_iter(hb, w.as_bytes()).filter(|&i| whole(i)).count()
 }
 
 fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
     let Some(body) = field(class, "body") else { return };
     let all = text(class, src);
+    let has = |w: &str| memchr::memmem::find(all.as_bytes(), w.as_bytes()).is_some();
     // Appels et accès dynamiques : `$this->$m()`, `[$this, $m]`, `call_user_func`… on ne sait pas.
-    let dynamic_calls = all.contains("->$") || all.contains("->{") || all.contains("::$$") || all.contains("call_user_func") || all.contains("__call");
-    let dynamic_props = all.contains("->$") || all.contains("->{") || ["get_object_vars", "__get", "__set", "(array)", "serialize", "var_export", "json_encode", "property_exists", "Reflection", "__sleep", "__serialize", "foreach ($this"].iter().any(|w| all.contains(w));
+    // Cherchés dans le texte de la classe seulement s'il y a un membre privé à juger.
+    let mut dynamic_calls = None;
+    let mut dynamic_props = None;
     let mut lower = None;
     let mut c = body.walk();
     for m in body.named_children(&mut c) {
@@ -289,7 +294,7 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
             continue;
         }
         match kind(m) {
-            "method_declaration" if !dynamic_calls => {
+            "method_declaration" if !*dynamic_calls.get_or_insert_with(|| has("->$") || has("->{") || has("::$$") || has("call_user_func") || has("__call")) => {
                 let Some(name) = field(m, "name") else { continue };
                 let n = text(name, src);
                 if n.starts_with("__") {
@@ -299,7 +304,7 @@ fn unused_private(class: Node, src: &[u8], out: &mut Vec<Finding>) {
                     out.push(Finding { range: name.byte_range(), level: Level::Info, code: "unused-private", args: vec![format!("{n}()")], notes: Vec::new() });
                 }
             }
-            "property_declaration" if !dynamic_props => {
+            "property_declaration" if !*dynamic_props.get_or_insert_with(|| has("->$") || has("->{") || ["get_object_vars", "__get", "__set", "(array)", "serialize", "var_export", "json_encode", "property_exists", "Reflection", "__sleep", "__serialize", "foreach ($this"].iter().any(|w| has(w))) => {
                 let mut ec = m.walk();
                 for el in m.named_children(&mut ec).filter(|e| kind(e) == "property_element") {
                     let Some(v) = el.named_child(0).filter(|v| kind(v) == "variable_name") else { continue };
