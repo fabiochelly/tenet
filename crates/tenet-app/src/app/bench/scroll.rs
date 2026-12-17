@@ -178,12 +178,17 @@ fn run_real(c: &corpus::Corpus) -> Report {
         // jamais montrés), ouverts l'un après l'autre jusqu'au calme. Les images comptées sont
         // celles du nouvel onglet, analyse en arrière-plan comprise. Seulement demandé
         // (TENET_BENCH_GESTES=onglet) : les autres gestes gardent leurs mesures.
+        // TENET_BENCH_ONGLETS : les fichiers à ouvrir, à la place.
         if gestes.iter().any(|g| g == "onglet") {
             let ext = file.extension().map(|e| e.to_os_string());
             let mut others: Vec<std::path::PathBuf> = std::fs::read_dir(file.parent().unwrap_or(&root))
                 .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file() && *p != file && p.extension().map(|e| e.to_os_string()) == ext).collect())
                 .unwrap_or_default();
             others.sort();
+            // TENET_BENCH_ONGLETS=chemin,chemin… (relatifs au projet) : ces fichiers-là.
+            if let Ok(list) = std::env::var("TENET_BENCH_ONGLETS") {
+                others = list.split(',').map(|p| root.join(p)).filter(|p| p.is_file()).collect();
+            }
             for other in others.iter().take(4 * reps) {
                 h.act("onglet");
                 h.open(other);

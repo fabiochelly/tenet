@@ -1012,7 +1012,7 @@ pub(crate) fn layout_line(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usi
 }
 
 pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)], extras: &LineExtras) -> LaidLine {
-    layout_line_with(m, text, spans, extras, |job| ui.fonts_mut(|f| f.layout_job(job)))
+    layout_line_with(m, text, spans, extras, |job| crate::codelayout::layout(ui.ctx(), job, &mut |j| ui.fonts_mut(|f| f.layout_job(j))))
 }
 
 /// Comme [`layout_line_ex`], la mise en page confiée à `lay` (le cache des lignes de la vue).
@@ -1240,7 +1240,9 @@ impl LineGalleys {
             e.0 = self.frame;
             return e.1.clone();
         }
-        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        // Façonnée en un passage par suite de sections qui ne diffèrent que par la couleur
+        // (une ligne de PHP a une section par mot coloré), puis recolorée : même dessin.
+        let galley = crate::codelayout::layout(ui.ctx(), job, &mut |j| ui.fonts_mut(|f| f.layout_job(j)));
         self.map.insert(key, (self.frame, galley.clone()));
         galley
     }
@@ -5206,6 +5208,128 @@ mod galley_tests {
         frame(&mut cache, None);
         let c = frame(&mut cache, Some("$a = 1;")).unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+}
+
+#[cfg(test)]
+mod one_pass_tests {
+    use super::*;
+    use tenet_core::Language;
+
+    /// Une ligne de l'éditeur façonnée en un passage et recolorée ([`crate::codelayout`]) : les
+    /// mêmes glyphes, aux mêmes places, des mêmes couleurs (sommets et indices du maillage
+    /// identiques), la même taille et les mêmes positions des curseurs que la mise en page
+    /// section par section d'egui. Sur de vrais fichiers (PHP, JavaScript, Rust), avec
+    /// indications en ligne, atténuations, proposition de l'IA, retour à la ligne (avec retrait,
+    /// et fenêtre commençant sur une rangée suivante), lignes très longues fenêtrées,
+    /// tabulations et caractères non ASCII, dans la police de code réelle, à deux échelles.
+    #[test]
+    fn editor_line_in_one_pass_draws_the_same() {
+        let php = "<?php\nclass Invoice extends Base {\n    public function get_balance(int $id, string $kind = 'invoice'): float {\n        $total = $this->load($id)->sum(fn($l) => $l->price * 1.2); // somme TTC\n        if ($total !== null && $kind != \"x\") { return tools::fmtnum($total, 2); }\n        /* bloc */ $a = [1, 2, 3]; $s = \"Été : {$total} €\"; $u = 0x1F + 2*3;\n\t\treturn $a ?? $b?->c ?: 0; // 👍 fin\n    }\n}\n";
+        let js = "const f = async (a, b) => { const r = await fetch(`/api/${a}?q=${b}`); return r.ok ? r.json() : null; }; // fin\nlet x = a >= b && c <= d || e === f;\n";
+        let rust: String = include_str!("editor.rs").lines().take(600).collect::<Vec<_>>().join("\n");
+        let stubs: String = include_str!("../../tenet-core/src/phpstubs.php").lines().take(400).collect::<Vec<_>>().join("\n");
+        let search: String = include_str!("searchview.rs").lines().skip(400).take(200).collect::<Vec<_>>().join("\n");
+        // Une ligne très longue (fichier minifié) : seule sa fenêtre est mise en page.
+        let long: String = std::iter::repeat_n("$a[1]=f($b,\"x\")+0x2F;if($c!==null){g(A::B);}", 60).collect();
+        let long_php = format!("<?php\n{long}\n");
+        let (mut compared, mut merged, mut merged_wrapped, mut merged_long) = (0, 0, 0, 0);
+        for ppp in [1.0, 2.142857] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx, None, None);
+            crate::theme::apply_style(&ctx, 15.0, 14.0);
+            ctx.set_pixels_per_point(ppp);
+            for (text, lang) in [(php, Language::Php), (js, Language::JavaScript), (rust.as_str(), Language::Rust), (stubs.as_str(), Language::Php), (search.as_str(), Language::Rust), (long_php.as_str(), Language::Php)] {
+                let doc = Document::new(text, lang);
+                let lines: Vec<&str> = text.split('\n').collect();
+                let spans = doc.highlight_lines(0..lines.len());
+                for _ in 0..2 {
+                    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let m = Metrics::new(ui, 14.0, 1.5);
+                        for (l, line) in lines.iter().enumerate() {
+                            let n = line.chars().count();
+                            let sp = &spans[l][..];
+                            // Indications avant chaque argument d'un appel.
+                            let inlays: Vec<(usize, String)> = line.char_indices().filter(|(_, c)| *c == '(').enumerate().map(|(k, (b, _))| (line[..b].chars().count() + 1, format!("p{k}:"))).take(4).collect();
+                            let fade: Vec<(usize, usize)> = if n > 10 { vec![(2, 7), (n / 2, n - 1)] } else { Vec::new() };
+                            let ghost_parts = [("Fn(x) => ".to_string(), Color32::from_gray(120)), ("$y".to_string(), Color32::from_rgb(200, 100, 50))];
+                            let mut cases: Vec<(String, Vec<(usize, usize, Highlight)>, Vec<(usize, String)>, Vec<(usize, usize)>, Option<usize>, Option<(tenet_core::wrap::Breaks, f32)>)> = Vec::new();
+                            if n > LONG_LINE {
+                                // Fenêtres sans retour à la ligne, puis coupée (sur une rangée suivante).
+                                for cols in [0..80, 517..640, n - 50..n] {
+                                    let w = line_window(n, &tenet_core::wrap::Breaks { starts: Vec::new(), indent: 0 }, cols, 0..1).unwrap();
+                                    let t: String = line.chars().skip(w.c0).take(w.c1 - w.c0).collect();
+                                    cases.push((t, clip_spans(sp, &w), Vec::new(), Vec::new(), None, None));
+                                }
+                                let breaks = tenet_core::wrap::breaks(line, 97);
+                                for rows in [0..20, 9..30] {
+                                    let w = line_window(n, &breaks, 0..0, rows).unwrap();
+                                    let t: String = line.chars().skip(w.c0).take(w.c1 - w.c0).collect();
+                                    let starts: Vec<usize> = breaks.starts.iter().filter(|&&b| b > w.c0 && b < w.c1).map(|&b| b - w.c0).collect();
+                                    let lead = if w.k0 > 0 { breaks.indent as f32 * m.char_w } else { 0.0 };
+                                    cases.push((t, clip_spans(sp, &w), Vec::new(), Vec::new(), None, Some((tenet_core::wrap::Breaks { starts, indent: breaks.indent }, lead))));
+                                }
+                            } else {
+                                cases.push((line.to_string(), sp.to_vec(), Vec::new(), Vec::new(), None, None));
+                                cases.push((line.to_string(), sp.to_vec(), inlays.clone(), fade.clone(), None, None));
+                                cases.push((line.to_string(), sp.to_vec(), Vec::new(), Vec::new(), Some(n / 3), None));
+                                for width in [24, 41, 70] {
+                                    let b = tenet_core::wrap::breaks(line, width);
+                                    if !b.starts.is_empty() {
+                                        cases.push((line.to_string(), sp.to_vec(), Vec::new(), fade.clone(), None, Some((b, 0.0))));
+                                        let b = tenet_core::wrap::breaks(line, width);
+                                        cases.push((line.to_string(), sp.to_vec(), inlays.clone(), Vec::new(), None, Some((b, 3.0 * m.char_w))));
+                                    }
+                                }
+                            }
+                            for (t, sp, inlays, fade, ghost, wrap) in &cases {
+                                let extras = LineExtras {
+                                    inlays,
+                                    fade,
+                                    ghost: ghost.map(|g| (g, &ghost_parts[..])),
+                                    wrap: wrap.as_ref().map(|(b, _)| (b.starts.as_slice(), b.indent, m.line_h)),
+                                    lead: wrap.as_ref().map_or(0.0, |w| w.1),
+                                };
+                                let a = layout_line_with(&m, t, sp, &extras, |job| ui.fonts_mut(|f| f.layout_job(job)));
+                                let b = layout_line_with(&m, t, sp, &extras, |job| crate::codelayout::layout(ui.ctx(), job, &mut |j| ui.fonts_mut(|f| f.layout_job(j))));
+                                let (a, b) = (&a.galley, &b.galley);
+                                if b.job.sections.len() < a.job.sections.len() {
+                                    merged += 1;
+                                    merged_wrapped += usize::from(wrap.is_some() && a.rows.len() > 1);
+                                    merged_long += usize::from(n > LONG_LINE);
+                                }
+                                assert_eq!((a.elided, a.rect, a.mesh_bounds, a.rows.len(), a.num_vertices, a.num_indices), (b.elided, b.rect, b.mesh_bounds, b.rows.len(), b.num_vertices, b.num_indices), "{t:?}");
+                                for (ra, rb) in a.rows.iter().zip(&b.rows) {
+                                    assert_eq!((ra.pos, ra.size, ra.ends_with_newline), (rb.pos, rb.size, rb.ends_with_newline), "{t:?}");
+                                    let ga: Vec<_> = ra.glyphs.iter().map(|g| (g.chr, g.pos, g.advance_width, g.line_height, g.uv_rect.offset, g.uv_rect.size, g.uv_rect.min, g.uv_rect.max, g.first_vertex)).collect();
+                                    let gb: Vec<_> = rb.glyphs.iter().map(|g| (g.chr, g.pos, g.advance_width, g.line_height, g.uv_rect.offset, g.uv_rect.size, g.uv_rect.min, g.uv_rect.max, g.first_vertex)).collect();
+                                    assert_eq!(ga, gb, "{t:?}");
+                                    assert_eq!(ra.visuals.mesh.indices, rb.visuals.mesh.indices, "{t:?}");
+                                    assert_eq!(ra.visuals.mesh.vertices, rb.visuals.mesh.vertices, "{t:?} ({ppp})");
+                                    assert_eq!(ra.visuals.mesh.texture_id, rb.visuals.mesh.texture_id);
+                                    assert_eq!((ra.visuals.glyph_index_start, &ra.visuals.glyph_vertex_range), (rb.visuals.glyph_index_start, &rb.visuals.glyph_vertex_range));
+                                }
+                                // Curseur → position, et clic → curseur (`pos_at`).
+                                let chars = a.job.text.chars().count();
+                                for d in (0..=chars).step_by(3) {
+                                    assert_eq!(a.pos_from_cursor(CCursor::new(d)), b.pos_from_cursor(CCursor::new(d)), "{t:?}");
+                                }
+                                for x in (0..(a.rect.width() as i32 + 20)).step_by(7) {
+                                    for y in [1.0, a.rect.height() / 2.0, a.rect.height() - 1.0] {
+                                        let p = egui::vec2(x as f32, y);
+                                        assert_eq!(a.cursor_from_pos(p), b.cursor_from_pos(p), "{t:?}");
+                                    }
+                                }
+                                compared += 1;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+        eprintln!("{compared} lignes comparées, {merged} fusionnées dont {merged_wrapped} coupées et {merged_long} fenêtrées");
+        assert!(merged > compared / 2 && merged_wrapped > 100 && merged_long >= 10, "{merged} / {compared}");
     }
 }
 
