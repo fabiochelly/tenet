@@ -662,12 +662,19 @@ pub fn signatures_flat(lang: Language, flat: &crate::flat::Flat, src: &[u8]) -> 
 /// [`signatures_flat`], et le type de retour de chaque déclaration trouvée, par octet de début
 /// de son nœud : ce que la hiérarchie des types en garde, sans refaire la signature.
 pub fn signatures_flat_rets(lang: Language, flat: &crate::flat::Flat, src: &[u8]) -> (Vec<Signature>, std::collections::HashMap<usize, String>) {
-    let mut out = Vec::new();
-    let mut rets = std::collections::HashMap::new();
+    let (sigs, at) = signatures_flat_at(lang, flat, src);
+    let rets = at.iter().map(|(b, i)| (*b, sigs[*i].ret.clone())).collect();
+    (sigs, rets)
+}
+
+/// [`signatures_flat`], et le rang dans la liste rendue de la signature de chaque déclaration,
+/// par octet de début de son nœud : les types PHP et la hiérarchie la reprennent sans refaire
+/// la signature (commentaire de doc compris).
+pub fn signatures_flat_at(lang: Language, flat: &crate::flat::Flat, src: &[u8]) -> (Vec<Signature>, std::collections::HashMap<usize, usize>) {
+    let mut out: Vec<(usize, Signature)> = Vec::new();
     flat.walk(0, |i, n, k| {
         if let Some(s) = from_node(lang, n, src) {
-            rets.insert(n.start_byte(), s.ret.clone());
-            out.push(s);
+            out.push((n.start_byte(), s));
         }
         !(matches!(k, "compound_statement" | "statement_block" | "block")
             && flat.parent_of(i).is_some_and(|p| {
@@ -684,8 +691,18 @@ pub fn signatures_flat_rets(lang: Language, flat: &crate::flat::Flat, src: &[u8]
                 )
             }))
     });
-    out.sort_by_key(|s| s.line);
-    (out, rets)
+    // Le tri par ligne, stable, comme avant.
+    out.sort_by_key(|(_, s)| s.line);
+    let mut at = std::collections::HashMap::new();
+    let sigs = out
+        .into_iter()
+        .enumerate()
+        .map(|(i, (b, s))| {
+            at.insert(b, i);
+            s
+        })
+        .collect();
+    (sigs, at)
 }
 
 // ---------------------------------------------------------------- appel sous le curseur

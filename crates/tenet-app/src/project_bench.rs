@@ -546,7 +546,9 @@ fn analysis_bench() {
 /// voir ce qui ne croît pas comme la taille du fichier. Chaque fichier est lu comme l'index le
 /// lit (UTF-8 avec remplacement), indexé seul, puis vérifié comme le fichier affiché (ses
 /// déclarations lues dans son texte). Médiane de TENET_BENCH_ROUNDS passes (3 par défaut), en
-/// instructions du fil ; TENET_BENCH_OUT : les constats et les faits de chaque fichier.
+/// instructions du fil ; TENET_BENCH_OUT : les constats et les faits de chaque fichier. Un
+/// dossier de la liste : ses fichiers PHP (3 Mo au plus, comme l'index). TENET_BENCH_ONLY :
+/// les étapes à mesurer (début de leur nom, séparés par des virgules).
 ///
 ///   TENET_BENCH_FILES=a.php:b.php cargo test --profile fast -p tenet-app bigfile_bench -- --ignored --nocapture
 #[test]
@@ -559,7 +561,29 @@ fn bigfile_bench() {
     let want = |what: &str| only.as_deref().is_none_or(|o| o.split(',').any(|w| what.starts_with(w)));
     let instr = Instructions::open();
     let mut lines = Vec::new();
-    for path in std::env::split_paths(&files) {
+    // Un dossier : ses fichiers PHP, sous-dossiers compris, dans l'ordre des chemins.
+    let mut paths = Vec::new();
+    for p in std::env::split_paths(&files) {
+        if p.is_dir() {
+            let mut found = Vec::new();
+            let mut todo = vec![p];
+            while let Some(d) = todo.pop() {
+                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    let q = e.path();
+                    if q.is_dir() {
+                        todo.push(q);
+                    } else if q.extension().is_some_and(|x| x == "php") && e.metadata().is_ok_and(|m| m.len() <= 3 << 20) {
+                        found.push(q);
+                    }
+                }
+            }
+            found.sort();
+            paths.extend(found);
+        } else {
+            paths.push(p);
+        }
+    }
+    for path in paths {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let src = text.as_bytes();
