@@ -1040,6 +1040,61 @@ impl Document {
         self.folds.retain(|&(a, b)| !lines.iter().any(|&l| l > a && l <= b));
     }
 
+    /// Une région repliée compte comme un tout : la fin de sa ligne d'ouverture (juste avant le
+    /// résumé « …} ») vaut, en fin de sélection, la fin de la région. Renvoie cette fin, si `pos`
+    /// est la fin d'une ligne repliée.
+    fn fold_end_at(&self, pos: usize) -> Option<usize> {
+        if self.folds.is_empty() {
+            return None;
+        }
+        let line = self.line_of(pos);
+        let &(_, b) = self.folds.iter().find(|&&(a, _)| a == line)?;
+        (pos == self.line_end(line)).then(|| self.line_end(b))
+    }
+
+    /// La plage d'une sélection, une région repliée comprise en entier quand la sélection
+    /// s'arrête au bout de sa ligne d'ouverture : ce qu'on voit sélectionné (la ligne jusqu'au
+    /// résumé) est ce qui est copié, supprimé ou remplacé, comme si le bloc était déplié.
+    pub fn sel_range(&self, s: &Selection) -> Range<usize> {
+        let r = s.range();
+        match (r.start < r.end).then(|| self.fold_end_at(r.end)).flatten() {
+            Some(end) => r.start..end,
+            None => r,
+        }
+    }
+
+    /// Avant une modification : les sélections qui s'arrêtent au bout d'une ligne repliée
+    /// s'étendent à toute la région (voir [`Self::sel_range`]).
+    fn absorb_folds(&mut self) {
+        if self.folds.is_empty() {
+            return;
+        }
+        for i in 0..self.sels.len() {
+            let s = self.sels[i];
+            let r = self.sel_range(&s);
+            if r != s.range() {
+                if s.head == s.end() {
+                    self.sels[i].head = r.end;
+                } else {
+                    self.sels[i].anchor = r.end;
+                }
+            }
+        }
+    }
+
+    /// Les lignes `lines` étendues aux régions repliées qu'elles ouvrent ou qui les contiennent :
+    /// une ligne repliée emporte son bloc (copie, suppression, déplacement de lignes…).
+    fn with_folds(&self, lines: Range<usize>) -> Range<usize> {
+        let (mut a, mut b) = (lines.start, lines.end);
+        for &(fa, fb) in &self.folds {
+            if fa < b && fb >= a {
+                a = a.min(fa);
+                b = b.max(fb + 1);
+            }
+        }
+        a..b.min(self.len_lines())
+    }
+
     /// Texte résumé d'une région repliée : « … » suivi de la ligne de fermeture si c'est
     /// une fermeture (« } », « ]); »…).
     pub fn fold_placeholder(&self, end: usize) -> String {
@@ -1737,6 +1792,7 @@ impl Document {
     /// Saisie d'un texte à chaque sélection. Un retour à la ligne reprend l'indentation, et
     /// l'augmente après une ligne qui ouvre un bloc ; entre deux accolades, il ouvre le bloc.
     pub fn type_text(&mut self, text: &str) {
+        self.absorb_folds();
         if text.is_empty() {
             return;
         }
@@ -1928,6 +1984,7 @@ impl Document {
     }
 
     pub fn backspace(&mut self, word: bool) {
+        self.absorb_folds();
         let mut edits = Vec::new();
         for s in &self.sels {
             if !s.is_empty() {
@@ -1976,6 +2033,7 @@ impl Document {
     }
 
     pub fn delete(&mut self, word: bool) {
+        self.absorb_folds();
         let len = self.rope.len_chars();
         let mut edits = Vec::new();
         for s in &self.sels {
@@ -2205,7 +2263,7 @@ impl Document {
     }
 
     fn selected_text(&self, s: Selection) -> String {
-        self.rope.slice(s.range()).into()
+        self.rope.slice(self.sel_range(&s)).into()
     }
 
     /// F4 / Alt-J : sélectionne le mot sous le curseur, puis ajoute l'occurrence suivante.
@@ -2274,9 +2332,10 @@ impl Document {
             let first = self.line_of(s.start());
             let (end_line, end_col) = self.line_col(s.end());
             let last = if !s.is_empty() && end_col == 0 && end_line > first { end_line - 1 } else { end_line };
+            let lines = self.with_folds(first..last + 1);
             match blocks.last_mut() {
-                Some(b) if first <= b.end => b.end = b.end.max(last + 1),
-                _ => blocks.push(first..last + 1),
+                Some(b) if lines.start <= b.end => b.end = b.end.max(lines.end),
+                _ => blocks.push(lines),
             }
         }
         blocks
@@ -2290,7 +2349,7 @@ impl Document {
     /// Ctrl-D : duplique la ligne (ou la sélection).
     pub fn duplicate(&mut self) {
         if self.sels.iter().all(|s| !s.is_empty()) {
-            let edits = self.sels.iter().map(|s| (s.end()..s.end(), self.selected_text(*s))).collect();
+            let edits = self.sels.iter().map(|s| (self.sel_range(s).end..self.sel_range(s).end, self.selected_text(*s))).collect();
             self.apply(edits, Kind::Other);
             return;
         }
@@ -2834,10 +2893,18 @@ impl Document {
         }
     }
 
-    /// Alt-Maj-↑ / Alt-Maj-↓ : déplace les lignes des sélections.
+    /// Alt-Maj-↑ / Alt-Maj-↓ : déplace les lignes des sélections. Une région repliée se déplace
+    /// en entier, et se saute d'un coup : elle compte comme une seule ligne, et reste repliée.
     pub fn move_lines(&mut self, down: bool) {
         let blocks = self.line_blocks();
         if blocks.iter().any(|b| if down { b.end >= self.len_lines() } else { b.start == 0 }) {
+            return;
+        }
+        // La « ligne » voisine échangée avec chaque bloc : une région repliée entière.
+        let others: Vec<Range<usize>> = blocks.iter().map(|b| if down { self.with_folds(b.end..b.end + 1) } else { self.with_folds(b.start - 1..b.start) }).collect();
+        // Des blocs dont les voisins se chevauchent : pas de déplacement (comme deux blocs collés
+        // qui avancent ensemble, ils sont déjà fusionnés par line_blocks).
+        if others.iter().zip(blocks.iter().skip(1)).any(|(o, b)| down && o.end > b.start) || others.iter().skip(1).zip(blocks.iter()).any(|(o, b)| !down && o.start < b.end) {
             return;
         }
         let sels_before: Vec<(usize, usize, usize, usize)> = self
@@ -2849,28 +2916,43 @@ impl Document {
                 (al, ac, hl, hc)
             })
             .collect();
+        // Les replis, et de combien de lignes chacun se déplace.
+        let mut moved_folds: Vec<(usize, usize, isize)> = Vec::new();
+        for &(fa, fb) in &self.folds {
+            let mut d = 0isize;
+            for (b, o) in blocks.iter().zip(&others) {
+                if b.contains(&fa) {
+                    d = if down { o.len() as isize } else { -(o.len() as isize) };
+                } else if o.contains(&fa) {
+                    d = if down { -(b.len() as isize) } else { b.len() as isize };
+                }
+            }
+            moved_folds.push((fa, fb, d));
+        }
         let mut edits = Vec::new();
-        for b in &blocks {
-            let swap = if down { b.start..b.end + 1 } else { b.start - 1..b.end };
+        for (b, o) in blocks.iter().zip(&others) {
+            let swap = if down { b.start..o.end } else { o.start..b.end };
             let r = self.line_start(swap.start)..self.line_end(swap.end - 1);
             let mut lines: Vec<String> = (swap.start..swap.end).map(|l| self.line_text(l).into_owned()).collect();
             let eol = if self.rope.slice(r.clone()).to_string().contains("\r\n") { "\r\n" } else { "\n" };
             if down {
-                let last = lines.pop().unwrap();
-                lines.insert(0, last);
+                lines.rotate_right(o.len());
             } else {
-                let first = lines.remove(0);
-                lines.push(first);
+                lines.rotate_left(o.len());
             }
             edits.push((r, lines.join(eol)));
         }
         self.apply(edits, Kind::Other);
-        let delta: isize = if down { 1 } else { -1 };
+        // Les replis suivent leurs lignes (la modification les a dépliés).
+        self.folds = moved_folds.into_iter().map(|(a, b, d)| ((a as isize + d) as usize, (b as isize + d) as usize)).filter(|&(a, b)| a < b && b < self.len_lines()).collect();
+        self.folds.sort_unstable();
+        // Chaque sélection suit son bloc.
         self.sels = sels_before
             .into_iter()
             .map(|(al, ac, hl, hc)| {
-                let a = self.pos((al as isize + delta) as usize, ac);
-                let h = self.pos((hl as isize + delta) as usize, hc);
+                let d = blocks.iter().zip(&others).find(|(b, _)| b.contains(&hl)).map_or(0, |(_, o)| if down { o.len() as isize } else { -(o.len() as isize) });
+                let a = self.pos((al as isize + d) as usize, ac);
+                let h = self.pos((hl as isize + d) as usize, hc);
                 Selection::new(a, h)
             })
             .collect();
@@ -2920,7 +3002,10 @@ impl Document {
                 }
             }
         }
+        // Mêmes lignes, autrement préfixées : les replis restent.
+        let folds = self.folds.clone();
         self.apply(edits, Kind::Other);
+        self.folds = folds;
     }
 
     /// Tab / Maj-Tab sur une sélection de plusieurs lignes : indente ou désindente.
@@ -2956,7 +3041,9 @@ impl Document {
             }
         }
         let before: Vec<Selection> = self.sels.clone();
+        let folds = self.folds.clone();
         self.apply(edits, Kind::Other);
+        self.folds = folds;
         if !outdent {
             // L'ancre en début de ligne ne doit pas glisser après l'indentation ajoutée.
             for (s, b) in self.sels.iter_mut().zip(before) {
@@ -2996,6 +3083,7 @@ impl Document {
     }
 
     pub fn cut(&mut self) -> String {
+        self.absorb_folds();
         let (text, whole_lines) = self.copy();
         if whole_lines {
             self.delete_lines();
@@ -3009,6 +3097,7 @@ impl Document {
     /// Collage : autant de lignes que de curseurs → une ligne par curseur ; une ligne entière
     /// copiée sans sélection → insérée au-dessus de la ligne du curseur.
     pub fn paste(&mut self, text: &str) {
+        self.absorb_folds();
         let text = text.replace("\r\n", "\n");
         let pieces: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
         let edits: Vec<(Range<usize>, String)> = if self.sels.len() > 1 && pieces.len() == self.sels.len() {
@@ -3644,6 +3733,95 @@ mod tests {
         d.type_text("x");
         d.undo();
         assert_eq!(d.rope.to_string(), "ab c\nd");
+    }
+
+    /// Un bloc replié se manipule comme s'il était déplié et sélectionné avec sa ligne :
+    /// supprimer, copier, dupliquer, déplacer la ligne emporte le bloc ; une ligne voisine le
+    /// saute d'un coup ; il reste replié.
+    #[test]
+    fn folded_block_moves_and_deletes_as_a_whole() {
+        let src = "<?php\n$a = 1;\nfunction f() {\n    return 1;\n}\n$b = 2;\n";
+        let fold = |d: &mut Document| {
+            assert!(d.fold_line(2));
+            assert_eq!(d.folds, vec![(2, 4)]);
+        };
+        let text = |d: &Document| d.rope.to_string();
+
+        // Ctrl-Y sur la ligne repliée : le bloc part avec elle.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(2) + 3, false);
+        d.delete_lines();
+        assert_eq!(text(&d), "<?php\n$a = 1;\n$b = 2;\n");
+
+        // Copier sans sélection : la ligne et son bloc.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(2), false);
+        assert_eq!(d.copy(), ("function f() {\n    return 1;\n}\n".to_string(), true));
+
+        // La ligne sélectionnée jusqu'au bout (devant le résumé), puis Suppr : le bloc aussi.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(2), false);
+        d.move_sels(Move::End, true);
+        assert_eq!(d.copy().0, "function f() {\n    return 1;\n}");
+        d.delete(false);
+        assert_eq!(text(&d), "<?php\n$a = 1;\n\n$b = 2;\n");
+
+        // Une sélection qui s'arrête avant la fin de la ligne ne prend pas le bloc.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(2), false);
+        d.set_cursor(d.line_start(2) + 8, true);
+        assert_eq!(d.copy().0, "function");
+
+        // Ctrl-D : le bloc est dupliqué, l'original reste replié.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(2), false);
+        d.duplicate();
+        assert_eq!(text(&d), "<?php\n$a = 1;\nfunction f() {\n    return 1;\n}\nfunction f() {\n    return 1;\n}\n$b = 2;\n");
+        assert_eq!(d.folds, vec![(2, 4)]);
+
+        // Alt-Maj-↓ sur la ligne du dessus : elle saute tout le bloc, qui reste replié.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(1), false);
+        d.move_lines(true);
+        assert_eq!(text(&d), "<?php\nfunction f() {\n    return 1;\n}\n$a = 1;\n$b = 2;\n");
+        assert_eq!(d.folds, vec![(1, 3)]);
+        assert_eq!(d.line_of(d.primary().head), 4);
+
+        // Alt-Maj-↓ sur le bloc replié : il descend en entier, toujours replié, le curseur avec.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(2) + 4, false);
+        d.move_lines(true);
+        assert_eq!(text(&d), "<?php\n$a = 1;\n$b = 2;\nfunction f() {\n    return 1;\n}\n");
+        assert_eq!(d.folds, vec![(3, 5)]);
+        assert_eq!(d.line_col(d.primary().head), (3, 4));
+        // Et remonte.
+        d.move_lines(false);
+        d.move_lines(false);
+        assert_eq!(text(&d), "<?php\nfunction f() {\n    return 1;\n}\n$a = 1;\n$b = 2;\n");
+        assert_eq!(d.folds, vec![(1, 3)]);
+
+        // Alt-Maj-↑ sur la ligne du dessous : elle remonte au-dessus du bloc entier.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(5), false);
+        d.move_lines(false);
+        assert_eq!(text(&d), "<?php\n$a = 1;\n$b = 2;\nfunction f() {\n    return 1;\n}\n");
+        assert_eq!(d.folds, vec![(3, 5)]);
+
+        // Commenter la ligne repliée : tout le bloc, qui reste replié.
+        let mut d = doc(src);
+        fold(&mut d);
+        d.set_cursor(d.line_start(2), false);
+        d.toggle_comment();
+        assert_eq!(text(&d), "<?php\n$a = 1;\n// function f() {\n//     return 1;\n// }\n$b = 2;\n");
+        assert_eq!(d.folds, vec![(2, 4)]);
     }
 
     #[test]

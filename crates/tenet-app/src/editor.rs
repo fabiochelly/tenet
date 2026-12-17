@@ -3314,7 +3314,13 @@ impl EditorView {
                 let g = ui.fonts_mut(|f| f.layout_no_wrap(label, m.font.clone(), theme::MUTED));
                 let x = tail_x + m.char_w;
                 let r = Rect::from_min_size(pos2(x, tail_y + 3.0), vec2(g.size().x + m.char_w, m.line_h - 6.0));
-                text_painter.rect_filled(r, CornerRadius::same(4), theme::RAISE_2);
+                // Sélectionné avec sa ligne : le bloc caché l'est aussi (voir Document::sel_range).
+                let (e0, e1) = (doc.line_end(line), doc.line_end(end));
+                let selected = doc.sels.iter().any(|s| !s.is_empty() && {
+                    let sr = doc.sel_range(s);
+                    sr.start <= e0 && sr.end >= e1
+                });
+                text_painter.rect_filled(r, CornerRadius::same(4), if selected { theme::selection() } else { theme::RAISE_2 });
                 text_painter.galley(pos2(r.left() + m.char_w * 0.5, tail_y + (m.line_h - g.size().y) / 2.0), g, theme::MUTED);
                 if response.clicked() && pointer.is_some_and(|p| r.contains(p)) {
                     placeholder_click = Some(line);
