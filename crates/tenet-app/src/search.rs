@@ -452,6 +452,46 @@ pub fn grep_query(ctx: &egui::Context, root: &Path, q: &Query, replace: Option<&
     })
 }
 
+/// Remplace dans ces fichiers du disque chaque occurrence de `re` (texte de remplacement `with`,
+/// $1… développés selon `q`), sur plusieurs fils : des milliers de fichiers lus, remplacés et
+/// réécrits un à un figeaient l'interface. Pour chaque fichier, dans l'ordre : le nombre
+/// d'occurrences remplacées (0 : aucune, fichier intact), ou une erreur (illisible, pas réécrit).
+/// L'écriture passe par un fichier temporaire renommé, droits gardés.
+pub fn replace_on_disk(paths: &[PathBuf], re: &regex::Regex, q: &Query, with: &str) -> Vec<Result<usize, ()>> {
+    let one = |path: &PathBuf| -> Result<usize, ()> {
+        let text = std::fs::read_to_string(path).map_err(|_| ())?;
+        let n = re.find_iter(&text).count();
+        if n == 0 {
+            return Ok(0);
+        }
+        let new = re.replace_all(&text, |c: &regex::Captures| q.expand(c, with)).into_owned();
+        let tmp = path.with_extension("tenet-tmp");
+        let perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
+        let ok = std::fs::write(&tmp, new).is_ok() && perms.is_none_or(|p| std::fs::set_permissions(&tmp, p).is_ok()) && std::fs::rename(&tmp, path).is_ok();
+        if ok {
+            Ok(n)
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            Err(())
+        }
+    };
+    let out: Vec<Mutex<Option<Result<usize, ()>>>> = paths.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(paths.len());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(p) = paths.get(i) else { break };
+                    *out[i].lock().unwrap() = Some(one(p));
+                }
+            });
+        }
+    });
+    out.into_iter().map(|m| m.into_inner().unwrap().unwrap_or(Err(()))).collect()
+}
+
 /// L'ordre des chemins (relatifs, normalisés) : celui de `Path::cmp`, composant par composant,
 /// mais en comparant les octets (le séparateur avant tout autre caractère) : des dizaines de
 /// milliers de résultats se trient bien plus vite.
@@ -876,6 +916,38 @@ mod tests {
         let listed = list_files(&ctx, root, &settings, std::slice::from_ref(&src));
         wait(&listed);
         assert!(!listed.shared.lock().unwrap().items.iter().any(|f| f.starts_with("src")));
+    }
+
+    /// Remplacer sur le disque, sur plusieurs fils : chaque fichier comme `replace_all` le
+    /// ferait, les résultats dans l'ordre des chemins, les erreurs à leur place.
+    #[test]
+    fn replace_on_disk_in_order() {
+        let root = std::env::temp_dir().join(format!("tenet-replace-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..300 {
+            let p = root.join(format!("f{i}.txt"));
+            let text = if i % 3 == 0 { "rien ici\n".to_string() } else { "needle1 x needle22\n".repeat(i % 7 + 1) };
+            std::fs::write(&p, text).unwrap();
+            paths.push(p);
+        }
+        paths.insert(17, root.join("absent.txt"));
+        let q = Query { text: r"needle(\d+)".into(), regex: true, ..Default::default() };
+        let re = q.build().unwrap();
+        let before: Vec<Option<String>> = paths.iter().map(|p| std::fs::read_to_string(p).ok()).collect();
+        let got = replace_on_disk(&paths, &re, &q, "<$1>");
+        for (k, (p, r)) in paths.iter().zip(&got).enumerate() {
+            match &before[k] {
+                None => assert_eq!(*r, Err(()), "{}", p.display()),
+                Some(t) => {
+                    assert_eq!(*r, Ok(re.find_iter(t).count()));
+                    let want = re.replace_all(t, |c: &regex::Captures| q.expand(c, "<$1>")).into_owned();
+                    assert_eq!(std::fs::read_to_string(p).unwrap(), want);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Temps sur un vrai projet : `TENET_BENCH=~/Work/crmchelly cargo test -- --ignored --nocapture bench`

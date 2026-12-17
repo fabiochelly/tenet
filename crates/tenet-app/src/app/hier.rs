@@ -125,7 +125,7 @@ fn call_target(h: &Hierarchy, key: &CallKey) -> Option<crate::usagesearch::Targe
 fn callers(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch::RefCache, root: &Path, key: &CallKey) -> Vec<NodeData> {
     let Some(target) = call_target(&index.hierarchy, key) else { return Vec::new() };
     let name = target.name().to_string();
-    let files = crate::usagesearch::candidates(index, root, target.family, &[&name], &HashMap::new());
+    let files = crate::usagesearch::candidates(index, cache, root, target.family, &[&name], &HashMap::new());
     let found: Mutex<Vec<NodeData>> = Mutex::new(Vec::new());
     crate::usagesearch::for_each_parsed(index, cache, root, &files, &std::sync::atomic::AtomicBool::new(false), &|rel, p| {
         // (rang de la fonction appelante) → (ligne du premier appel, nombre)

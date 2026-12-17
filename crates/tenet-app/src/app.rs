@@ -897,6 +897,8 @@ enum Overlay {
         query: String,
         selected: usize,
         items: Vec<(ItemKind, String, usize, usize)>,
+        /// La requête filtrée et les rangs retenus : refiltrés seulement quand elle change.
+        shown: (String, Vec<usize>),
     },
     /// Ctrl-Maj-F / Ctrl-Maj-R : texte à chercher (et à remplacer) dans le projet.
     /// Rechercher / remplacer dans les fichiers.
@@ -3825,7 +3827,7 @@ impl App {
                     let cursor_line = t.doc.line_of(t.doc.primary().head);
                     let items: Vec<(ItemKind, String, usize, usize)> = t.doc.outline_sync().iter().map(|i| (i.kind, i.name.clone(), i.line, i.depth)).collect();
                     let selected = items.iter().rposition(|i| i.2 <= cursor_line).unwrap_or(0);
-                    self.overlay = Overlay::Members { query: String::new(), selected, items };
+                    self.overlay = Overlay::Members { query: String::new(), selected, items, shown: (String::from("\u{1}"), Vec::new()) };
                 }
             }
             Cmd::GotoLine => self.overlay = Overlay::GotoLine { query: String::new() },
@@ -4480,6 +4482,9 @@ impl App {
         let mut texts: Vec<(PathBuf, String)> = Vec::new();
         let root = self.root.clone();
         let rel = |p: &Path| p.strip_prefix(&root).unwrap_or(p).to_path_buf();
+        // Les onglets ouverts d'abord (dans l'éditeur, annulables) ; les autres fichiers ensuite,
+        // sur le disque, sur plusieurs fils ([`search::replace_on_disk`]).
+        let mut on_disk: Vec<PathBuf> = Vec::new();
         for path in paths {
             let open_tab = self.tabs.iter_mut().find_map(|t| match t {
                 Tab::Editor(e) if e.doc.path.as_deref() == Some(&path) => Some(e),
@@ -4509,28 +4514,20 @@ impl App {
                 }
                 continue;
             }
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let n = re.find_iter(&text).count();
-                    if n > 0 {
-                        let new = re.replace_all(&text, |c: &regex::Captures| q.expand(c, &with)).into_owned();
-                        let tmp = path.with_extension("tenet-tmp");
-                        let perms = std::fs::metadata(&path).map(|m| m.permissions()).ok();
-                        let ok = std::fs::write(&tmp, new).is_ok() && perms.is_none_or(|p| std::fs::set_permissions(&tmp, p).is_ok()) && std::fs::rename(&tmp, &path).is_ok();
-                        if ok {
-                            count += n;
-                            files += 1;
-                            self.indexer.update_file(&self.root, &path);
-                        } else {
-                            let _ = std::fs::remove_file(&tmp);
-                            errors.push(path.display().to_string());
-                        }
-                        results.insert(rel(&path), ok);
-                    }
+            on_disk.push(path);
+        }
+        for (path, done) in on_disk.iter().zip(search::replace_on_disk(&on_disk, &re, &q, &with)) {
+            match done {
+                Ok(0) => {}
+                Ok(n) => {
+                    count += n;
+                    files += 1;
+                    self.indexer.update_file(&self.root, path);
+                    results.insert(rel(path), true);
                 }
-                Err(_) => {
+                Err(()) => {
                     errors.push(path.display().to_string());
-                    results.insert(rel(&path), false);
+                    results.insert(rel(path), false);
                 }
             }
         }
@@ -9715,24 +9712,24 @@ impl App {
                     .iter()
                     .filter(|p| query.is_empty() || search::fuzzy_score(&p.strip_prefix(&root).unwrap_or(p).to_string_lossy(), query).is_some())
                     .collect();
-                let rows: Vec<PickRow> = shown
-                    .iter()
-                    .map(|p| {
-                        let rel = p.strip_prefix(&root).unwrap_or(p);
-                        let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let dir = rel.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                        let icon = icons::file_icon(&name);
-                        PickRow {
-                            main: name,
-                            detail: dir,
-                            icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })),
-                            main_color: self.git_marks.1.get(*p).copied(),
-                            file_meta: crate::filemeta::meta(p).map(|(size, at)| (crate::filemeta::size(size), crate::filemeta::date(at))),
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-                if let Some((i, _)) = Self::picker(ctx, t("Fichiers récents"), t("Fichier…"), query, &rows, selected, "", 640.0) {
+                // Seules les lignes visibles sont faites (avec leur taille et leur date).
+                let git_marks = &self.git_marks.1;
+                let row = |k: usize| {
+                    let p = shown[k];
+                    let rel = p.strip_prefix(&root).unwrap_or(p);
+                    let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let dir = rel.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                    let icon = icons::file_icon(&name);
+                    PickRow {
+                        main: name,
+                        detail: dir,
+                        icon: Some((icon, if icon.colored() { Color32::WHITE } else { theme::ACCENT_TEXT })),
+                        main_color: git_marks.get(p).copied(),
+                        file_meta: crate::filemeta::meta(p).map(|(size, at)| (crate::filemeta::size(size), crate::filemeta::date(at))),
+                        ..Default::default()
+                    }
+                };
+                if let Some((i, _)) = Self::picker_lazy(ctx, t("Fichiers récents"), t("Fichier…"), query, shown.len(), &row, selected, "", 640.0, None, None) {
                     action = Some(Action::Open(shown[i].clone(), None, None));
                 }
             }
@@ -10283,20 +10280,23 @@ impl App {
                     action = Some(Action::Open(root.join(&s.path), Some(s.line), Some(s.name.clone())));
                 }
             }
-            Overlay::Members { query, selected, items } => {
+            Overlay::Members { query, selected, items, shown } => {
                 let q = query.trim().to_string();
-                let filtered: Vec<usize> = items.iter().enumerate().filter(|(_, it)| q.is_empty() || search::fuzzy_score(&it.1, &q).is_some()).map(|(i, _)| i).collect();
-                let rows: Vec<PickRow> = filtered
-                    .iter()
-                    .map(|&i| {
-                        let (kind, name, line, depth) = &items[i];
-                        let icon = match kind {
-                            ItemKind::Class => Icon::IjClass,
-                            ItemKind::Method => Icon::IjMethod,
-                            ItemKind::Function => Icon::IjFunction,
-                            ItemKind::Selector => Icon::IjCss,
-                            ItemKind::AtRule => Icon::IjModule,
-                        };
+                // Filtrée une fois par requête, et seules les lignes visibles faites (13) : un
+                // fichier de milliers de méthodes refaisait toute la liste à chaque image.
+                if shown.0 != q {
+                    *shown = (q.clone(), items.iter().enumerate().filter(|(_, it)| q.is_empty() || search::fuzzy_score(&it.1, &q).is_some()).map(|(i, _)| i).collect());
+                }
+                let filtered = &shown.1;
+                let row = |k: usize| {
+                    let (kind, name, line, depth) = &items[filtered[k]];
+                    let icon = match kind {
+                        ItemKind::Class => Icon::IjClass,
+                        ItemKind::Method => Icon::IjMethod,
+                        ItemKind::Function => Icon::IjFunction,
+                        ItemKind::Selector => Icon::IjCss,
+                        ItemKind::AtRule => Icon::IjModule,
+                    };
                         PickRow {
                             main: name.clone(),
                             detail: String::new(),
@@ -10305,9 +10305,8 @@ impl App {
                             indent: if q.is_empty() { *depth } else { 0 },
                             ..Default::default()
                         }
-                    })
-                    .collect();
-                if let Some((i, _)) = Self::picker(ctx, t("Structure du fichier"), t("Méthode, fonction, classe…"), query, &rows, selected, "", 560.0) {
+                    };
+                if let Some((i, _)) = Self::picker_lazy(ctx, t("Structure du fichier"), t("Méthode, fonction, classe…"), query, filtered.len(), &row, selected, "", 560.0, None, None) {
                     let (_, name, line, _) = &items[filtered[i]];
                     action = Some(Action::GotoName(*line, name.clone()));
                 }
@@ -10328,63 +10327,109 @@ impl App {
                     action = Some(Action::Guide(guides[order[i]].clone()));
                 }
             }
-            Overlay::Palette { query, selected, .. } => {
+            Overlay::Palette { query, selected, goto } => {
                 // `>` en tête : les commandes seulement (comme Sublime et VS Code).
                 let only_commands = query.trim_start().starts_with('>');
                 let q = match gotoany::parse(query) {
                     gotoany::Parsed::Palette(q) => q,
                     gotoany::Parsed::Goto { .. } => query.trim().to_string(),
                 };
-                // Commandes, puis onglets ouverts et projets récents.
-                let mut all: Vec<(PickRow, Action)> = commands::ENTRIES
-                    .iter()
-                    .map(|e| {
-                        let row =
-                            PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.keys(), group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() };
-                        (row, Action::Run(e.cmd))
-                    })
-                    .collect();
-                let n_cmds = all.len();
-                for (i, t) in self.tabs.iter().enumerate().filter(|_| !only_commands) {
-                    let title = t.title();
-                    let icon = match t {
-                        Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
-                        Tab::Search(_) => Icon::IjFind,
-                        Tab::Diff(_) => Icon::IjVcsDiff,
-                        Tab::Log(_) => Icon::IjCommit,
-                        Tab::Merge(_) => Icon::IjVcsMerge,
-                        Tab::Folder(_) => Icon::IjFolder,
-                        Tab::Media(_) | Tab::Hex(_) | Tab::Docker(_) | Tab::Multi(_) => tab_icon(t, &title),
-                    };
-                    all.push((PickRow { main: title, icon: Some((icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }, Action::Tab(i)));
-                }
-                for p in self.state.recent_projects.iter().filter(|_| !only_commands) {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let detail = p.parent().map(short_home).unwrap_or_default();
-                    all.push((PickRow { main: name, detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), tint: Some(findui::REPLACE_TINT), ..Default::default() }, Action::Project(p.clone(), false)));
-                }
-                let mut scored: Vec<(i32, usize)> = if q.is_empty() {
-                    (0..all.len()).map(|i| (0, i)).collect()
+                // Commandes, puis onglets ouverts et projets récents : (titre, icône) des onglets,
+                // (nom, dossier) des projets ; les lignes des commandes sont faites à la demande.
+                let n_cmds = commands::ENTRIES.len();
+                let tabs: Vec<(String, Icon)> = if only_commands {
+                    Vec::new()
                 } else {
-                    all.iter()
-                        .enumerate()
-                        .filter_map(|(i, (r, _))| {
-                            let kw = if i < n_cmds { commands::keywords(commands::ENTRIES[i].cmd) } else { "" };
-                            widgets::fuzzy(&q, &r.main)
-                                .map(|(s, _)| (s, i))
-                                // Le libellé français reste trouvable dans toutes les langues.
-                                .or_else(|| (i < n_cmds).then(|| widgets::fuzzy(&q, commands::ENTRIES[i].fr)).flatten().map(|(s, _)| (s - 5, i)))
-                                .or_else(|| widgets::fuzzy(&q, kw).map(|(s, _)| (s - 10, i)))
-                                .or_else(|| widgets::fuzzy(&q, r.group).map(|(s, _)| (s - 20, i)))
+                    self.tabs
+                        .iter()
+                        .map(|t| {
+                            let title = t.title();
+                            let icon = match t {
+                                Tab::Editor(_) | Tab::Sheet(_) => icons::file_icon(&title),
+                                Tab::Search(_) => Icon::IjFind,
+                                Tab::Diff(_) => Icon::IjVcsDiff,
+                                Tab::Log(_) => Icon::IjCommit,
+                                Tab::Merge(_) => Icon::IjVcsMerge,
+                                Tab::Folder(_) => Icon::IjFolder,
+                                Tab::Media(_) | Tab::Hex(_) | Tab::Docker(_) | Tab::Multi(_) => tab_icon(t, &title),
+                            };
+                            (title, icon)
                         })
                         .collect()
                 };
-                scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-                let order: Vec<usize> = scored.into_iter().map(|(_, i)| i).collect();
-                let mut slots: Vec<Option<(PickRow, Action)>> = all.into_iter().map(Some).collect();
-                let (rows, actions): (Vec<PickRow>, Vec<Action>) = order.iter().filter_map(|&i| slots[i].take()).unzip();
-                if let Some((i, _)) = Self::picker(ctx, "", t("Une commande, un onglet, un projet…"), query, &rows, selected, gotoany::help(), 680.0) {
-                    action = actions.into_iter().nth(i);
+                let projects: &[PathBuf] = if only_commands { &[] } else { &self.state.recent_projects };
+                let project_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // Le classement, refait seulement quand la requête ou les lignes changent : noter
+                // les centaines de commandes (quatre recherches floues chacune, qui allouent) et
+                // faire toutes leurs lignes coûtait des ms à chaque image.
+                let key = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (&q, crate::i18n::lang() as u8, &tabs.iter().map(|t| &t.0).collect::<Vec<_>>(), projects).hash(&mut h);
+                    h.finish()
+                };
+                if goto.palette.0 != Some(key) {
+                    let main = |i: usize| -> std::borrow::Cow<str> {
+                        if i < n_cmds {
+                            commands::ENTRIES[i].label().into()
+                        } else if i < n_cmds + tabs.len() {
+                            tabs[i - n_cmds].0.as_str().into()
+                        } else {
+                            project_name(&projects[i - n_cmds - tabs.len()]).into()
+                        }
+                    };
+                    let group = |i: usize| -> &str {
+                        if i < n_cmds {
+                            commands::group(commands::ENTRIES[i].cmd)
+                        } else if i < n_cmds + tabs.len() {
+                            crate::i18n::t("Onglet")
+                        } else {
+                            t("Projet")
+                        }
+                    };
+                    let all = n_cmds + tabs.len() + projects.len();
+                    let mut scored: Vec<(i32, usize)> = if q.is_empty() {
+                        (0..all).map(|i| (0, i)).collect()
+                    } else {
+                        (0..all)
+                            .filter_map(|i| {
+                                let kw = if i < n_cmds { commands::keywords(commands::ENTRIES[i].cmd) } else { "" };
+                                widgets::fuzzy(&q, &main(i))
+                                    .map(|(s, _)| (s, i))
+                                    // Le libellé français reste trouvable dans toutes les langues.
+                                    .or_else(|| (i < n_cmds).then(|| widgets::fuzzy(&q, commands::ENTRIES[i].fr)).flatten().map(|(s, _)| (s - 5, i)))
+                                    .or_else(|| widgets::fuzzy(&q, kw).map(|(s, _)| (s - 10, i)))
+                                    .or_else(|| widgets::fuzzy(&q, group(i)).map(|(s, _)| (s - 20, i)))
+                            })
+                            .collect()
+                    };
+                    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                    goto.palette = (Some(key), scored.into_iter().map(|(_, i)| i).collect());
+                }
+                let order = &goto.palette.1;
+                let row = |k: usize| {
+                    let i = order[k];
+                    if i < n_cmds {
+                        let e = &commands::ENTRIES[i];
+                        PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.keys(), group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() }
+                    } else if i < n_cmds + tabs.len() {
+                        let (title, icon) = &tabs[i - n_cmds];
+                        PickRow { main: title.clone(), icon: Some((*icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }
+                    } else {
+                        let p = &projects[i - n_cmds - tabs.len()];
+                        let detail = p.parent().map(short_home).unwrap_or_default();
+                        PickRow { main: project_name(p), detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), tint: Some(findui::REPLACE_TINT), ..Default::default() }
+                    }
+                };
+                if let Some((k, _)) = Self::picker_lazy(ctx, "", t("Une commande, un onglet, un projet…"), query, order.len(), &row, selected, gotoany::help(), 680.0, None, None) {
+                    let i = order[k];
+                    action = Some(if i < n_cmds {
+                        Action::Run(commands::ENTRIES[i].cmd)
+                    } else if i < n_cmds + tabs.len() {
+                        Action::Tab(i - n_cmds)
+                    } else {
+                        Action::Project(projects[i - n_cmds - tabs.len()].clone(), false)
+                    });
                 }
             }
             Overlay::Projects { query, job, selected, anchor } => {

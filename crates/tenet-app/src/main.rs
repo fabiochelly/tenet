@@ -74,6 +74,8 @@ mod scripts;
 mod zipedit;
 mod search;
 mod usagesearch;
+#[cfg(test)]
+mod nav_bench;
 mod searchview;
 mod settings;
 mod settings_help;
