@@ -4,7 +4,7 @@
 //! phrase, pour qui veut le détail.
 
 use crate::i18n::{fill, t};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::sync::OnceLock;
 
 /// Les règles : motif du message anglais de PHPStan, phrase (les `{}` reçoivent les groupes
@@ -66,9 +66,22 @@ fn rules() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-fn compiled() -> &'static Vec<Regex> {
-    static R: OnceLock<Vec<Regex>> = OnceLock::new();
-    R.get_or_init(|| rules().iter().map(|(p, _)| Regex::new(p).expect("motif PHPStan")).collect())
+fn compiled() -> &'static Compiled {
+    static R: OnceLock<Compiled> = OnceLock::new();
+    R.get_or_init(|| Compiled::new(&rules(), "motif PHPStan"))
+}
+
+/// Les motifs d'une liste de règles, compilés une fois : un ensemble, qui dit en un passage sur
+/// le message lesquels y correspondent, et chacun à part, pour en lire les groupes.
+struct Compiled {
+    set: RegexSet,
+    each: Vec<Regex>,
+}
+
+impl Compiled {
+    fn new(rules: &[(&'static str, &'static str)], what: &str) -> Self {
+        Compiled { set: RegexSet::new(rules.iter().map(|(p, _)| p)).expect(what), each: rules.iter().map(|(p, _)| Regex::new(p).expect(what)).collect() }
+    }
 }
 
 /// Un type trop long (array{…} détaillé) est abrégé ; vrai/faux dans la langue.
@@ -85,18 +98,17 @@ fn arg(s: &str) -> String {
 
 /// La phrase claire pour un message de PHPStan, ou `None` s'il n'a pas de règle.
 pub fn humanize(message: &str) -> Option<String> {
-    rewrite(&rules(), compiled(), message)
+    rewrite(rules, compiled(), message)
 }
 
-fn rewrite(rules: &[(&'static str, &'static str)], res: &[Regex], message: &str) -> Option<String> {
+/// Le message réécrit par la première règle dont le motif y correspond. Les règles (leurs
+/// phrases traduites) ne sont refaites que pour un message qui en a une.
+fn rewrite(rules: fn() -> Vec<(&'static str, &'static str)>, res: &Compiled, message: &str) -> Option<String> {
     let message = message.trim();
-    for (re, (_, template)) in res.iter().zip(rules.iter()) {
-        if let Some(c) = re.captures(message) {
-            let caps: Vec<String> = c.iter().skip(1).map(|m| arg(m.map_or("", |m| m.as_str()))).collect();
-            return Some(numbered(template, &caps));
-        }
-    }
-    None
+    let i = res.set.matches(message).into_iter().next()?;
+    let c = res.each[i].captures(message)?;
+    let caps: Vec<String> = c.iter().skip(1).map(|m| arg(m.map_or("", |m| m.as_str()))).collect();
+    Some(numbered(rules()[i].1, &caps))
 }
 
 // ---------------------------------------------------------------- Mago (PHP)
@@ -166,9 +178,9 @@ fn mago_rules() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-fn mago_compiled() -> &'static Vec<Regex> {
-    static R: OnceLock<Vec<Regex>> = OnceLock::new();
-    R.get_or_init(|| mago_rules().iter().map(|(p, _)| Regex::new(p).expect("motif Mago")).collect())
+fn mago_compiled() -> &'static Compiled {
+    static R: OnceLock<Compiled> = OnceLock::new();
+    R.get_or_init(|| Compiled::new(&mago_rules(), "motif Mago"))
 }
 
 /// Ce que tenet fait d'un constat de Mago.
@@ -265,7 +277,7 @@ pub fn mago(code: &str, message: &str) -> MagoVerdict {
     if code == "invalid-operand" && regex_logical().is_match(message) {
         return MagoVerdict::Drop;
     }
-    MagoVerdict::Keep { clear: rewrite(&mago_rules(), mago_compiled(), message), info: MAGO_INFO.contains(&code) }
+    MagoVerdict::Keep { clear: rewrite(mago_rules, mago_compiled(), message), info: MAGO_INFO.contains(&code) }
 }
 
 fn regex_logical() -> &'static Regex {
@@ -310,14 +322,14 @@ fn ty_rules() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-fn ty_compiled() -> &'static Vec<Regex> {
-    static R: OnceLock<Vec<Regex>> = OnceLock::new();
-    R.get_or_init(|| ty_rules().iter().map(|(p, _)| Regex::new(p).expect("motif ty")).collect())
+fn ty_compiled() -> &'static Compiled {
+    static R: OnceLock<Compiled> = OnceLock::new();
+    R.get_or_init(|| Compiled::new(&ty_rules(), "motif ty"))
 }
 
 /// La phrase claire pour un message de ty, ou `None`.
 pub fn humanize_ty(message: &str) -> Option<String> {
-    rewrite(&ty_rules(), ty_compiled(), message)
+    rewrite(ty_rules, ty_compiled(), message)
 }
 
 /// Codes de ty qui plantent sûrement à l'exécution : des erreurs. Le reste (types déduits,
@@ -430,10 +442,11 @@ mod tests {
         assert_eq!(humanize("Function foo invoked with 3 parameters, 1-2 required.").unwrap(), "`foo()` appelée avec 3 argument(s), 1-2 attendu(s)");
         assert!(humanize("Something PHPStan says that we do not know.").is_none());
         // Tous les motifs se compilent.
-        assert_eq!(compiled().len(), rules().len());
-        assert_eq!(mago_compiled().len(), mago_rules().len());
-        assert_eq!(ty_compiled().len(), ty_rules().len());
+        assert_eq!(compiled().each.len(), rules().len());
+        assert_eq!(mago_compiled().each.len(), mago_rules().len());
+        assert_eq!(ty_compiled().each.len(), ty_rules().len());
     }
+
 
     #[test]
     fn rewrites_mago_ty_and_ruff() {
