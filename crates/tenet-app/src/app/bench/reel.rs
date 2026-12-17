@@ -288,8 +288,26 @@ fn startup(root: &Path) -> Report {
     }
     state.sessions.insert(root.to_path_buf(), session);
     let mut report = Report { name: "reel_demarrage".into(), ..Default::default() };
+    // TENET_BENCH_GLYPHS=1 : l'inventaire des glyphes rastérisés (famille, taille en pixels),
+    // action par action, relevé par un rastériseur prioritaire qui ne fait que noter.
+    type Seen = std::sync::Arc<std::sync::Mutex<(String, std::collections::BTreeMap<(String, String), std::collections::BTreeSet<String>>)>>;
+    let seen: Seen = Default::default();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut h = super::Harness::with_state(root, None, state);
+        let ctx_seen = seen.clone();
+        let mut h = super::Harness::with_state_and(root, None, state, move |ctx| {
+            if std::env::var_os("TENET_BENCH_GLYPHS").is_some() {
+                let s = ctx_seen.clone();
+                ctx.add_glyph_rasterizer(
+                    egui::epaint::text::GlyphRasterizer::new("banc::inventaire", move |r| {
+                        let mut g = s.lock().unwrap();
+                        let key = (super::ACTION.lock().unwrap_or_else(|e| e.into_inner()).clone(), format!("{:?} {:.1}px", r.family, r.font_size_px));
+                        g.1.entry(key).or_default().insert(r.cluster.to_string());
+                        None
+                    })
+                    .with_priority(egui::epaint::text::FontPriority::Highest),
+                );
+            }
+        });
         let tabs = h.app.tabs.len();
         h.report.notes.push(format!("onglets restaurés : {tabs}"));
         h.act("premier repos");
@@ -323,6 +341,24 @@ fn startup(root: &Path) -> Report {
             h.key(Key::Escape, Modifiers::NONE);
             h.settle(Duration::from_secs(3));
         }
+        for k in 0..2 {
+            h.act(if k == 0 { "palette (première)" } else { "palette" });
+            h.cmd(Cmd::Palette);
+            pump(&mut h, Duration::from_millis(300));
+            h.key(Key::Escape, Modifiers::NONE);
+            h.settle(Duration::from_secs(3));
+        }
+        for k in 0..2 {
+            // Le menu du clic droit dans l'explorateur, sur la première ligne.
+            h.act(if k == 0 { "menu de l'explorateur (premier)" } else { "menu de l'explorateur" });
+            let p = pos2(80.0, 110.0);
+            h.move_to(p);
+            h.frame(vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+            h.frame(vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+            pump(&mut h, Duration::from_millis(300));
+            h.key(Key::Escape, Modifiers::NONE);
+            h.settle(Duration::from_secs(3));
+        }
         // Un programme lancé par Tenet (Mago résident, llama-server, Claude pour un message de
         // commit, docker logs…), lié à Tenet : le lancement, puis 60 images au repos ; le fil de
         // l'interface paie en fautes de page ce que le lancement a protégé en écriture.
@@ -339,7 +375,11 @@ fn startup(root: &Path) -> Report {
         }
         h.act("repos final");
         h.idle(Duration::from_secs(std::env::var("TENET_BENCH_IDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(8)));
-        std::mem::take(&mut h.report)
+        let mut r = std::mem::take(&mut h.report);
+        for ((action, font), clusters) in &seen.lock().unwrap().1 {
+            r.notes.push(format!("glyphes [{action}] {font} : {} ({})", clusters.len(), clusters.iter().map(String::as_str).collect::<String>()));
+        }
+        r
     }));
     match result {
         Ok(r) => {

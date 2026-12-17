@@ -184,6 +184,9 @@ fn noise(ctx: &egui::Context) {
     }
 }
 
+/// L'action en cours, lisible d'un autre fil (rastériseur de l'inventaire des glyphes).
+pub(super) static ACTION: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// L'application pilotée image par image.
 pub(super) struct Harness {
     pub ctx: egui::Context,
@@ -215,7 +218,13 @@ impl Harness {
 
     /// Comme `new`, avec cet état (une session à restaurer : ses onglets rouverts au lancement).
     pub fn with_state(root: &Path, open: Option<&Path>, state: crate::settings::State) -> Self {
+        Self::with_state_and(root, open, state, |_| {})
+    }
+
+    /// Comme `with_state`, `prepare` appelé sur le contexte avant l'application.
+    pub fn with_state_and(root: &Path, open: Option<&Path>, state: crate::settings::State, prepare: impl FnOnce(&egui::Context)) -> Self {
         let ctx = egui::Context::default();
+        prepare(&ctx);
         crate::fonts::install(&ctx, None, None);
         // TENET_BENCH_SETTINGS=fichier : des réglages (ceux de l'utilisateur, sans ses clés).
         let base = std::env::var_os("TENET_BENCH_SETTINGS").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<crate::settings::Settings>(&t).ok()).unwrap_or_default();
@@ -253,6 +262,10 @@ impl Harness {
             predicted_dt: self.pace.map_or(1.0 / 60.0, |p| p.0 as f32),
             focused: true,
             events,
+            // Comme un vrai processeur graphique (16 384 : glow et wgpu sur Intel, AMD) : l'atlas
+            // des glyphes a sa largeur réelle (2 048 par défaut : il déborderait, et egui le
+            // viderait, bien plus tôt que dans l'application).
+            max_texture_side: Some(16384),
             ..Default::default()
         };
         let t = Instant::now();
@@ -392,6 +405,7 @@ impl Harness {
             eprintln!("[banc] {label}");
         }
         self.action = label.to_string();
+        *ACTION.lock().unwrap_or_else(|e| e.into_inner()) = label.to_string();
     }
 
     pub fn key(&mut self, key: Key, modifiers: Modifiers) {
@@ -869,10 +883,18 @@ fn bench_app() {
                     // En instructions (millions), le seuil est plus bas : les petites étapes comptent.
                     let floor = if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "instr") { 0.03 } else { 0.3 };
                     if Report::pct(v.clone(), 1.0) >= floor {
-                        lines.push(format!("{l} {:.2}/{:.2}/{:.1}", Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0)));
+                        let total: f64 = v.iter().sum();
+                        lines.push(format!("{l} {:.2}/{:.2}/{:.1} Σ{total:.1}", Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0)));
                     }
                 }
-                out.push_str(&format!("     [{a}] {} images · étapes (médiane/p95/pire ms) : {}\n", frames.len(), lines.join(", ")));
+                out.push_str(&format!("     [{a}] {} images · étapes (médiane/p95/pire ms, Σ total) : {}\n", frames.len(), lines.join(", ")));
+            }
+        }
+        // TENET_BENCH_FRAMES=action : chaque image de cette action, ses étapes au-delà de 1.
+        if let Ok(a) = std::env::var("TENET_BENCH_FRAMES") {
+            for (k, ((f, s), i)) in r.frames.iter().zip(&r.steps).zip(&r.instr).enumerate().filter(|(_, ((f, _), _))| f.0 == a) {
+                let big: Vec<String> = s.iter().filter(|x| x.1 >= 1000).map(|(l, v)| format!("{l} {:.1}", *v as f64 / 1000.0)).collect();
+                out.push_str(&format!("     image {k} ({}) : {:.1} ms, {i:.1} M · {}\n", f.0, f.1, big.join(", ")));
             }
         }
         if let Some(m) = memory::report(before) {
