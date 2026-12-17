@@ -42,6 +42,9 @@ pub(super) struct Report {
     /// Temps de processeur du fil de l'interface pour chaque image (ms) : sur une machine
     /// chargée, l'heure s'allonge (fil préempté), pas ce chiffre.
     pub cpu: Vec<f64>,
+    /// Millions d'instructions exécutées par le fil de l'interface pour chaque image : stable
+    /// quelle que soit la charge de la machine (0 sans accès aux compteurs du processeur).
+    pub instr: Vec<f64>,
     pub panic: Option<String>,
     /// Actions qui ne se sont pas calmées (l'app demande des images sans fin).
     pub unsettled: Vec<String>,
@@ -242,6 +245,7 @@ impl Harness {
         };
         let t = Instant::now();
         let cpu = crate::prof::thread_cpu_ms();
+        let instr = crate::prof::thread_instructions();
         let delay = run_delay_ms();
         let app = &mut self.app;
         let frame = &mut self.frame;
@@ -251,6 +255,7 @@ impl Harness {
         let (carry_ms, carry_cpu) = std::mem::take(&mut self.carry);
         let ms = t.elapsed().as_secs_f64() * 1000.0 + carry_ms;
         self.report.cpu.push(crate::prof::thread_cpu_ms() - cpu + carry_cpu);
+        self.report.instr.push((crate::prof::thread_instructions() - instr) as f64 / 1e6);
         self.report.frames.push((self.action.clone(), ms));
         self.report.run_delay.push(run_delay_ms() - delay);
         self.report.steps.push(std::mem::take(&mut *crate::prof::LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner())));
@@ -390,6 +395,7 @@ pub(super) fn play(name: &str, root: &Path, open: Option<&Path>, f: impl FnOnce(
         Ok(r) => {
             report.frames = r.frames;
             report.cpu = r.cpu;
+            report.instr = r.instr;
             report.unsettled = r.unsettled;
             report.notes = r.notes;
             report.steps = r.steps;
@@ -734,7 +740,8 @@ fn bench_app() {
                 for a in actions {
                     let v: Vec<f64> = r.frames.iter().zip(&r.cpu).filter(|(f, _)| f.0 == a).map(|(_, c)| *c).collect();
                     let rd: Vec<f64> = r.frames.iter().zip(&r.run_delay).filter(|(f, _)| f.0 == a).map(|(_, d)| *d).collect();
-                    out.push_str(&format!("     {a} : {} images · médiane {:.2} · p95 {:.2} · pire {:.2} ms · file d'attente {:.0} ms, p95 {:.2} ms\n", v.len(), Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0), rd.iter().sum::<f64>(), Report::pct(rd, 0.95)));
+                    let mi: Vec<f64> = r.frames.iter().zip(&r.instr).filter(|(f, _)| f.0 == a).map(|(_, i)| *i).collect();
+                    out.push_str(&format!("     {a} : {} images · médiane {:.2} · p95 {:.2} · pire {:.2} ms · file d'attente {:.0} ms, p95 {:.2} ms · instructions : médiane {:.2} M, moyenne {:.2} M\n", v.len(), Report::pct(v.clone(), 0.5), Report::pct(v.clone(), 0.95), Report::pct(v, 1.0), rd.iter().sum::<f64>(), Report::pct(rd, 0.95), Report::pct(mi.clone(), 0.5), mi.iter().sum::<f64>() / mi.len().max(1) as f64));
                 }
             }
         }

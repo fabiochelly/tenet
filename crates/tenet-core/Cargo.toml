@@ -10,6 +10,8 @@ tenet-sql = { path = "../tenet-sql" }
 ignore = "0.4.35"
 imara-diff = "0.2.0"
 md-5 = "0.10"
+# Recherche d'octets vectorisée (déjà là, via regex).
+memchr = "2"
 serde_json = "1.0.157"
 serde = { version = "1.0.229", features = ["derive"] }
 # Cache de l'index sur disque (déjà dans le graphe, via Mago).

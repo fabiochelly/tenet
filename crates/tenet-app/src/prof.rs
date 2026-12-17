@@ -158,7 +158,13 @@ pub struct Frame {
 
 impl Frame {
     pub fn new() -> Option<Self> {
-        enabled().then(|| {
+        // Banc d'essai (TENET_BENCH_STEPS) : les sous-mesures (l'éditeur…) s'ajoutent aux étapes
+        // de l'image.
+        #[cfg(test)]
+        let on = enabled() || std::env::var_os("TENET_BENCH_STEPS").is_some();
+        #[cfg(not(test))]
+        let on = enabled();
+        on.then(|| {
             let now = Instant::now();
             Self { start: now, cpu: thread_cpu_ms(), last: now, steps: Vec::new(), #[cfg(test)] cpu_steps: (Vec::new(), bench_base()), watched: false }
         })
@@ -183,8 +189,9 @@ impl Frame {
         self.last = now;
         #[cfg(test)]
         {
-            // TENET_BENCH_STEPS=faults : les défauts de page du fil (en « µs » : un par unité).
-            let cpu = if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "faults") { thread_faults() as f64 / 1000.0 } else { thread_cpu_ms() };
+            // TENET_BENCH_STEPS=faults : les défauts de page du fil (en « µs » : un par unité) ;
+            // =instr : les milliers d'instructions exécutées (en « µs »).
+            let cpu = bench_base();
             self.cpu_steps.0.push((label, ((cpu - self.cpu_steps.1) * 1000.0).round() as u64));
             self.cpu_steps.1 = cpu;
         }
@@ -201,8 +208,10 @@ impl Frame {
         if self.watched {
             // TENET_BENCH_STEPS=cpu (ou faults) : le temps de processeur (les défauts de page)
             // plutôt que l'heure.
-            let cpu = std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "cpu" || v == "faults");
-            *LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner()) = if cpu { self.cpu_steps.0.clone() } else { self.steps.clone() };
+            let cpu = std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "cpu" || v == "faults" || v == "instr");
+            let mut steps = if cpu { self.cpu_steps.0.clone() } else { self.steps.clone() };
+            steps.extend(std::mem::take(&mut *SUB_STEPS.lock().unwrap_or_else(|e| e.into_inner())));
+            *LAST_STEPS.lock().unwrap_or_else(|e| e.into_inner()) = steps;
         }
         let total = self.start.elapsed().as_micros() as u64;
         // Les toutes premières images (création de la fenêtre, polices) ne disent rien.
@@ -219,6 +228,11 @@ impl Frame {
     }
 
     pub fn finish(self, what: &str) {
+        #[cfg(test)]
+        if !self.watched && std::env::var_os("TENET_BENCH_STEPS").is_some() {
+            let cpu = std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "cpu" || v == "faults" || v == "instr");
+            SUB_STEPS.lock().unwrap_or_else(|e| e.into_inner()).extend(if cpu { self.cpu_steps.0.iter().copied() } else { self.steps.iter().copied() }.collect::<Vec<_>>());
+        }
         let total = self.start.elapsed().as_micros() as u64;
         if threshold().is_some_and(|t| total >= t) {
             let detail: Vec<String> = self.steps.iter().filter(|s| s.1 >= 100).map(|(l, us)| format!("{l} {:.1}", *us as f64 / 1000.0)).collect();
@@ -231,10 +245,54 @@ impl Frame {
 #[cfg(test)]
 pub(crate) static LAST_STEPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
+/// Les étapes des sous-mesures de l'image en cours (banc d'essai), ajoutées à `LAST_STEPS`.
+#[cfg(test)]
+static SUB_STEPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
 /// Banc d'essai : le point de départ des mesures par étape (processeur ou défauts de page).
 #[cfg(test)]
 fn bench_base() -> f64 {
-    if std::env::var("TENET_BENCH_STEPS").is_ok_and(|v| v == "faults") { thread_faults() as f64 / 1000.0 } else { thread_cpu_ms() }
+    match std::env::var("TENET_BENCH_STEPS").as_deref() {
+        Ok("faults") => thread_faults() as f64 / 1000.0,
+        Ok("instr") => thread_instructions() as f64 / 1e6,
+        _ => thread_cpu_ms(),
+    }
+}
+
+/// Banc d'essai : les instructions exécutées par le fil courant (espace utilisateur), d'après
+/// les compteurs du processeur — la mesure stable sur une machine chargée. Un compteur par type
+/// de cœur (processeurs hybrides : `cpu_core` et `cpu_atom`), additionnés ; 0 si le noyau les
+/// refuse (`perf_event_paranoid`).
+#[cfg(test)]
+pub(crate) fn thread_instructions() -> u64 {
+    thread_local! {
+        static FDS: Vec<i32> = {
+            let pmus: Vec<u64> = ["cpu", "cpu_core", "cpu_atom"].iter().filter_map(|d| std::fs::read_to_string(format!("/sys/bus/event_source/devices/{d}/type")).ok()?.trim().parse().ok()).collect();
+            pmus.into_iter()
+                .filter_map(|pmu| {
+                    // perf_event_attr : type PERF_TYPE_HARDWARE (0), taille, config (type du cœur
+                    // << 32 | PERF_COUNT_HW_INSTRUCTIONS), drapeaux exclude_kernel et exclude_hv.
+                    let mut attr = [0u8; 128];
+                    attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
+                    attr[8..16].copy_from_slice(&((pmu << 32) | 1).to_ne_bytes());
+                    attr[40..48].copy_from_slice(&((1u64 << 5) | (1u64 << 6)).to_ne_bytes());
+                    // SAFETY: `attr` vit le temps de l'appel ; le noyau ne fait que le lire.
+                    let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0u64) } as i32;
+                    (fd >= 0).then_some(fd)
+                })
+                .collect()
+        };
+    }
+    FDS.with(|fds| {
+        fds.iter()
+            .map(|fd| {
+                let mut v = 0u64;
+                // SAFETY: lit 8 octets dans `v`, sur la pile.
+                unsafe { libc::read(*fd, &mut v as *mut u64 as *mut libc::c_void, 8) };
+                v
+            })
+            .sum()
+    })
 }
 
 /// Banc d'essai : les défauts de page (mineurs et majeurs) du fil courant.
