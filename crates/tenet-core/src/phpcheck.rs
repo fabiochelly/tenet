@@ -922,8 +922,8 @@ pub fn check_flat(flat: &Flat, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
     let lower = file_text.to_ascii_lowercase();
     let guards = GUARDS.map(|g| memchr::memmem::find(lower.as_bytes(), g.as_bytes()).is_some());
     let mut cx = Ctx { look, flat, src, imported, namespaced, lower, guards, out: Vec::new() };
-    flat.walk(0, |_, n, k| {
-        if n.is_error() || n.is_missing() {
+    flat.walk(0, |i, n, k| {
+        if flat.broken(i) {
             return false;
         }
         visit(&mut cx, n, k);

@@ -10,38 +10,83 @@
 //! (la chaîne du nom remesurée et revérifiée à chaque appel ; le nom du champ cherché parmi tous
 //! ceux du langage), appelés des dizaines de fois par nœud.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
 
 use tree_sitter::{Language, Node};
 
-/// Ce qu'on retient d'un langage : le nom de chaque sorte de nœud, et le numéro de chaque champ
-/// déjà demandé.
-struct Names {
+/// Ce qu'on retient d'un langage : le nom de chaque sorte de nœud, par numéro, et le numéro de
+/// chaque champ. Une table par langage pour tout le programme (un ou deux langages), jamais
+/// libérée : chaque fil y lit sans verrou, et un fil lancé pour une seule vérification n'en
+/// refait pas une.
+struct Table {
+    /// Le langage, gardé en vie : son adresse identifie la table.
     lang: &'static Language,
-    kinds: std::rc::Rc<[Option<&'static str>]>,
-    fields: Vec<(&'static str, u16)>,
+    kinds: Box<[Option<&'static str>]>,
+    fields: Box<[(&'static str, u16)]>,
 }
+
+static TABLES: Mutex<Vec<&'static Table>> = Mutex::new(Vec::new());
 
 thread_local! {
-    static NAMES: RefCell<Vec<Names>> = const { RefCell::new(Vec::new()) };
+    /// La dernière table servie sur ce fil : presque toujours la bonne, sans verrou.
+    static LAST: Cell<Option<&'static Table>> = const { Cell::new(None) };
+    /// Les numéros des champs déjà demandés sur ce fil, rangés selon l'adresse de leur nom (des
+    /// littéraux) : (adresse de la table, adresse et longueur du nom, numéro). Une case par nom
+    /// le plus souvent ; deux noms qui tombent sur la même case se la reprennent.
+    static FIELD_IDS: RefCell<[(usize, usize, usize, u16); 64]> = const { RefCell::new([(0, 0, 0, 0); 64]) };
 }
 
-/// Les noms du langage de `n` (gardés pour toujours : un ou deux langages par programme).
-fn with_names<R>(n: Node, f: impl FnOnce(&mut Names) -> R) -> R {
-    NAMES.with(|c| {
-        let mut all = c.borrow_mut();
-        let lang = n.language();
-        let at = match all.iter().position(|x| *x.lang == *lang) {
-            Some(i) => i,
-            None => {
-                let lang: &'static Language = Box::leak(Box::new((*lang).clone()));
-                let kinds = (0..lang.node_kind_count()).map(|i| lang.node_kind_for_id(i as u16)).collect();
-                all.push(Names { lang, kinds, fields: Vec::new() });
-                all.len() - 1
-            }
-        };
-        f(&mut all[at])
+/// La table du langage de `n`.
+#[inline]
+fn table(n: Node) -> &'static Table {
+    let lang = n.language();
+    match LAST.get() {
+        Some(t) if *t.lang == *lang => t,
+        _ => table_of(&lang),
+    }
+}
+
+/// La table de `lang`, faite la première fois qu'on la demande dans le programme.
+#[cold]
+#[inline(never)]
+fn table_of(lang: &Language) -> &'static Table {
+    let mut all = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = match all.iter().find(|t| *t.lang == *lang) {
+        Some(t) => *t,
+        None => {
+            let lang: &'static Language = Box::leak(Box::new(lang.clone()));
+            let kinds = (0..lang.node_kind_count()).map(|i| lang.node_kind_for_id(i as u16)).collect();
+            let fields = (1..=lang.field_count() as u16).filter_map(|i| Some((lang.field_name_for_id(i)?, i))).collect();
+            let t: &'static Table = Box::leak(Box::new(Table { lang, kinds, fields }));
+            all.push(t);
+            t
+        }
+    };
+    LAST.set(Some(t));
+    t
+}
+
+/// Le numéro du champ `name` dans la table `t` (0 : pas de tel champ) : lu dans la case du nom,
+/// cherché parmi les champs du langage la première fois.
+#[inline]
+fn field_id(t: &'static Table, name: &'static str) -> u16 {
+    let key = (t as *const Table as usize, name.as_ptr() as usize, name.len());
+    let slot = ((key.1 >> 1) ^ key.2) % 64;
+    FIELD_IDS.with(|c| {
+        let mut ids = c.borrow_mut();
+        let e = &mut ids[slot];
+        if (e.0, e.1, e.2) != key {
+            *e = (key.0, key.1, key.2, field_id_of(t, name));
+        }
+        e.3
     })
+}
+
+#[cold]
+#[inline(never)]
+fn field_id_of(t: &'static Table, name: &str) -> u16 {
+    t.fields.iter().find(|(f, _)| *f == name).map_or(0, |(_, id)| *id)
 }
 
 /// Un nœud, ou une référence à un nœud (les tranches de nœuds se parcourent par référence).
@@ -70,28 +115,20 @@ impl<'t> AnyNode<'t> for &&Node<'t> {
 /// La sorte d'un nœud, exactement `Node::kind`, lue dans la table de son langage.
 pub fn kind<'t>(n: impl AnyNode<'t>) -> &'t str {
     let n = n.node();
-    let id = n.kind_id() as usize;
-    with_names(n, |l| l.kinds.get(id).copied().flatten()).unwrap_or_else(|| n.kind())
-}
-
-/// La table des sortes du langage de `n`, par numéro (lue une fois pour tout un relevé).
-fn kind_table(n: Node) -> std::rc::Rc<[Option<&'static str>]> {
-    with_names(n, |l| l.kinds.clone())
+    table(n).kinds.get(n.kind_id() as usize).copied().flatten().unwrap_or_else(|| n.kind())
 }
 
 /// L'enfant du champ `name`, exactement `Node::child_by_field_name`, le numéro du champ cherché
-/// une fois par langage.
+/// une fois par fil et par langage.
 pub fn field<'t>(n: impl AnyNode<'t>, name: &'static str) -> Option<Node<'t>> {
     let n = n.node();
-    let id = with_names(n, |l| match l.fields.iter().find(|(k, _)| std::ptr::eq(*k, name) || *k == name) {
-        Some((_, id)) => *id,
-        None => {
-            let id = l.lang.field_id_for_name(name).map_or(0, |x| x.get());
-            l.fields.push((name, id));
-            id
-        }
-    });
+    let id = field_id(table(n), name);
     if id == 0 { None } else { n.child_by_field_id(id) }
+}
+
+/// L'octet où commence un nœud, borné à `u32::MAX` (l'ordre est gardé).
+fn byte(n: Node) -> u32 {
+    u32::try_from(n.start_byte()).unwrap_or(u32::MAX)
 }
 
 /// Pas de parent dans le relevé : la racine.
@@ -101,6 +138,8 @@ pub struct Flat<'t> {
     /// Les nœuds nommés en ordre préfixe : un nœud, puis ses enfants nommés (`named_children`)
     /// dans l'ordre, chacun suivi de ses descendants.
     nodes: Vec<Node<'t>>,
+    /// Pour chaque nœud, l'octet où il commence (la recherche d'un nœud par sa position).
+    starts: Vec<u32>,
     /// Pour chaque nœud, le rang qui suit son dernier descendant.
     end: Vec<u32>,
     /// Pour chaque nœud, le rang de son parent.
@@ -108,6 +147,9 @@ pub struct Flat<'t> {
     /// Pour chaque nœud, sa sorte : lue une fois, quand le nœud est en mémoire proche (la relire
     /// ensuite va chercher le sous-arbre de Tree-sitter, éparpillé).
     kinds: Vec<&'t str>,
+    /// Pour chaque nœud, s'il est une erreur ou un nœud manquant (`is_error`, `is_missing`), lu
+    /// aussi pendant le relevé.
+    broken: Vec<bool>,
 }
 
 impl<'t> Flat<'t> {
@@ -116,17 +158,23 @@ impl<'t> Flat<'t> {
     pub fn new(root: Node<'t>) -> Self {
         let mut nodes = Vec::new();
         let mut parent = Vec::new();
+        let mut starts = Vec::new();
+        let mut broken = Vec::new();
         let mut cursor = root.walk();
         let mut kinds: Vec<&'t str> = Vec::new();
-        let table = kind_table(root);
+        let table = &table(root).kinds;
         let mut stack: Vec<(Node<'t>, u32)> = vec![(root, NONE)];
         while let Some((n, p)) = stack.pop() {
             let i = nodes.len() as u32;
             nodes.push(n);
             parent.push(p);
+            starts.push(byte(n));
             // La sorte, lue quand le nœud est en mémoire proche (la relire ensuite va chercher le
             // sous-arbre de Tree-sitter, éparpillé), exactement `kind`.
-            kinds.push(table.get(n.kind_id() as usize).copied().flatten().unwrap_or_else(|| n.kind()));
+            let id = n.kind_id();
+            kinds.push(table.get(id as usize).copied().flatten().unwrap_or_else(|| n.kind()));
+            // `is_error` : la sorte `ERROR` (numéro réservé), sans relire le nœud.
+            broken.push(id == u16::MAX || n.is_missing());
             let from = stack.len();
             stack.extend(n.named_children(&mut cursor).map(|c| (c, i)));
             stack[from..].reverse();
@@ -138,7 +186,12 @@ impl<'t> Flat<'t> {
             let p = parent[i] as usize;
             end[p] = end[p].max(end[i]);
         }
-        Flat { nodes, end, parent, kinds }
+        Flat { nodes, starts, end, parent, kinds, broken }
+    }
+
+    /// Si le nœud de rang `i` est une erreur ou un nœud manquant (`is_error() || is_missing()`).
+    pub fn broken(&self, i: usize) -> bool {
+        self.broken[i]
     }
 
     /// Le nombre de nœuds relevés.
@@ -224,9 +277,9 @@ impl<'t> Flat<'t> {
     /// suivent par octet de début croissant : une recherche dichotomique, puis les quelques
     /// nœuds qui commencent au même octet (imbriqués).
     pub fn index(&self, n: Node<'t>) -> Option<usize> {
-        let start = n.start_byte();
-        let from = self.nodes.partition_point(|x| x.start_byte() < start);
-        self.nodes[from..].iter().take_while(|x| x.start_byte() == start).position(|x| x.id() == n.id()).map(|k| from + k)
+        let start = byte(n);
+        let from = self.starts.partition_point(|&x| x < start);
+        (from..self.starts.len()).take_while(|&k| self.starts[k] == start).find(|&k| self.nodes[k].id() == n.id())
     }
 
     /// Le parent d'un nœud, comme `Node::parent`, sans redescendre depuis la racine quand le
