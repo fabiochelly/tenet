@@ -9645,6 +9645,7 @@ impl App {
     fn picker_lazy(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, n: usize, make_row: &dyn Fn(usize) -> PickRow, selected: &mut usize, footer: &str, width: f32, anchor: Option<egui::Pos2>, browse: Option<&str>) -> Option<(usize, bool)> {
         const ROW: f32 = 34.0;
         const SHOWN: usize = 13;
+        let mut prof = crate::prof::Frame::new();
         let (up, down, enter, shift_enter, pgup, pgdn) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
@@ -9760,6 +9761,7 @@ impl App {
                 }
                 keep_focus(&edit);
                 changed = edit.changed();
+                crate::prof::mark(&mut prof, "sélecteur : champ");
                 pt.hline(row.x_range(), pt.round_to_pixel_center(row.max.y - 0.5), Stroke::new(1.0, theme::BORDER));
                 widgets::gradient_rule(&pt, Rect::from_min_size(pos2(row.min.x, row.max.y - 1.5), vec2(row.width(), 1.5)), findui::FIND_TINT, findui::MASK_TINT);
                 Frame::new().inner_margin(6).show(ui, |ui| {
@@ -9867,6 +9869,7 @@ impl App {
                         }
                     }
                 });
+                crate::prof::mark(&mut prof, "sélecteur : lignes");
                 if !footer.is_empty() {
                     let (fr, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
                     let pt = ui.painter();
@@ -9875,6 +9878,10 @@ impl App {
                 }
             });
         });
+        crate::prof::mark(&mut prof, "sélecteur : pied");
+        if let Some(p) = prof {
+            p.finish("  sélecteur");
+        }
         if changed {
             *selected = 0;
         }
@@ -9923,6 +9930,7 @@ impl App {
             }
         }
         let mut action: Option<Action> = None;
+        let mut prof = crate::prof::Frame::new();
         let index = self.indexer.current();
         let root = self.root.clone();
         let mono = FontId::monospace(theme::code_size((self.settings.code_font_size - 1.5).max(10.0)));
@@ -9990,6 +9998,7 @@ impl App {
                         ..Default::default()
                     }
                 };
+                crate::prof::mark(&mut prof, "sélecteur : classement");
                 let footer = err.unwrap_or(if done { format!("{total} fichiers") } else { format!("{total} fichiers…") });
                 let title = if *compare { t("Comparer le fichier actif avec…") } else { "" };
                 if let Some((i, _)) = Self::picker_lazy(ctx, title, t("Fichier…"), query, cache.2.len(), &row, selected, &footer, 760.0, None, None) {
@@ -10522,16 +10531,28 @@ impl App {
                     let mut scored: Vec<(i64, usize)> = Vec::new();
                     if !q.is_empty() {
                         // Le score d'abord : il écarte presque tous les symboles avant les
-                        // comparaisons de chemins (dossiers exclus, fichiers récents).
+                        // comparaisons de chemins (dossiers exclus, fichiers récents). Celles-ci
+                        // ne se refont pas pour chaque symbole d'un même fichier (ils se
+                        // suivent dans l'index) : comparer des chemins composant par composant
+                        // (`Path::eq`, `starts_with`) avec les 20 fichiers récents, pour des
+                        // milliers de symboles retenus par une lettre, coûtait plus que les noter.
+                        let mut last: Option<(&Path, Option<i64>)> = None;
+                        let sq = search::SymbolQuery::new(&q);
                         for i in candidates {
                             let s = &index.symbols[i];
-                            let Some(sc) = search::symbol_score(&s.name, &q) else { continue };
+                            let Some(sc) = sq.score(&s.name) else { continue };
                             matches.push(i as u32);
-                            if excluded_rel.iter().any(|d| s.path.starts_with(d)) {
-                                continue;
-                            }
-                            // Les fichiers ouverts récemment d'abord, à pertinence voisine.
-                            let recent = recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64);
+                            // None : dossier exclu ; sinon le bonus des fichiers ouverts récemment
+                            // (d'abord, à pertinence voisine).
+                            let bonus = match last {
+                                Some((p, b)) if p.as_os_str() == s.path.as_os_str() => b,
+                                _ => {
+                                    let b = (!excluded_rel.iter().any(|d| s.path.starts_with(d))).then(|| recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64));
+                                    last = Some((s.path.as_path(), b));
+                                    b
+                                }
+                            };
+                            let Some(recent) = bonus else { continue };
                             scored.push((sc + recent, i));
                         }
                     }
@@ -10564,6 +10585,7 @@ impl App {
                         ..Default::default()
                     }
                 };
+                crate::prof::mark(&mut prof, "sélecteur : classement");
                 let footer = tr!("{} symboles dans {} fichiers", index.symbols.len(), index.files.len());
                 if let Some((i, _)) = Self::picker_lazy(ctx, t("Symboles du projet"), t("Classe, méthode, fonction, constante…"), query, cache.1.len(), &row, selected, &footer, 820.0, None, None) {
                     let s = &index.symbols[cache.1[i]];
@@ -10696,6 +10718,7 @@ impl App {
                     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                     goto.palette = (Some(key), scored.into_iter().map(|(_, i)| i).collect());
                 }
+                crate::prof::mark(&mut prof, "sélecteur : classement");
                 let order = &goto.palette.1;
                 let row = |k: usize| {
                     let i = order[k];
@@ -10829,6 +10852,7 @@ impl App {
                         }
                     })
                     .collect();
+                crate::prof::mark(&mut prof, "sélecteur : classement");
                 if tab && typed_path && let Some(&i) = filtered.get(*selected) {
                     *query = format!("{}/", paths[i].display());
                     *selected = 0;
@@ -10957,6 +10981,9 @@ impl App {
                     action = Some(Action::Goto(line, col));
                 }
             }
+        }
+        if let Some(p) = prof {
+            p.finish("  fenêtre");
         }
         let Some(action) = action else { return };
         let closed = std::mem::replace(&mut self.overlay, Overlay::None);

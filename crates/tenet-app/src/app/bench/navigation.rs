@@ -918,6 +918,182 @@ fn real_project_search(h: &mut Harness) {
     h.key(Key::Escape, Modifiers::NONE);
 }
 
+/// Le premier « motif » du fichier : (ligne, colonne) du nom qui le suit (0, 0 sinon).
+fn first_after(path: &Path, motif: &str) -> (usize, usize) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines().enumerate().find_map(|(l, line)| line.find(motif).map(|c| (l, line[..c + motif.len()].chars().count()))).unwrap_or((0, 0))
+}
+
+/// Taper `s` lettre par lettre, une toutes les 120 ms (des images entre les deux).
+fn type_slowly(h: &mut Harness, s: &str) {
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 {
+            pump(h, Duration::from_millis(120));
+        }
+        h.text(&c.to_string());
+    }
+    pump(h, Duration::from_millis(300));
+}
+
+/// La navigation dans un vrai projet (TENET_BENCH_PROJECT, copié dans le dossier du banc), à
+/// l'échelle d'un écran dense (TENET_BENCH_PPP, 2,14 par défaut) : Ctrl-Maj-N, Ctrl-N, la
+/// palette et son « aller à », la recherche dans les fichiers et l'ouverture d'un résultat, les
+/// usages (Alt-F7) d'une méthode et leur multibuffer, aller à la déclaration, la liste des
+/// projets (TENET_BENCH_RECENT : de vrais projets récents, lus seulement). Le fichier ouvert :
+/// TENET_BENCH_NAV_FILE (relatif au projet, classes/invoice.php par défaut).
+fn real_navigation(h: &mut Harness, root: &Path) {
+    let ppp: f32 = std::env::var("TENET_BENCH_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(2.142857);
+    h.ctx.set_pixels_per_point(ppp);
+    wait_index(h);
+    let file = root.join(std::env::var("TENET_BENCH_NAV_FILE").unwrap_or_else(|_| "classes/invoice.php".into()));
+    h.act("ouvrir le fichier");
+    h.open(&file);
+    h.settle(Duration::from_secs(15));
+    h.settle(Duration::from_secs(15));
+
+    // Deux tours : le premier, polices et caches froids ; le second, comme dans une session
+    // qui dure.
+    for round in 0..2 {
+        let sfx = if round == 0 { "" } else { " (2)" };
+        nav_round(h, &file, sfx);
+    }
+}
+
+fn nav_round(h: &mut Harness, file: &Path, sfx: &str) {
+    let file = file.to_path_buf();
+    h.act(&format!("fichiers : ouvrir{sfx}"));
+    h.cmd(Cmd::GotoFile);
+    pump(h, Duration::from_millis(400));
+    h.act(&format!("fichiers : taper{sfx}"));
+    type_slowly(h, "invoice");
+    h.act(&format!("fichiers : flèches{sfx}"));
+    for _ in 0..10 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+
+    h.act(&format!("symboles : ouvrir{sfx}"));
+    h.cmd(Cmd::GotoSymbol);
+    pump(h, Duration::from_millis(400));
+    h.act(&format!("symboles : taper{sfx}"));
+    type_slowly(h, "get_bal");
+    h.act(&format!("symboles : flèches{sfx}"));
+    for _ in 0..10 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    h.act(&format!("symboles : choisir{sfx}"));
+    h.key(Key::Enter, Modifiers::NONE);
+    h.settle(Duration::from_secs(10));
+    check(h, active_path(h).is_some(), "symbole ouvert");
+
+    h.act(&format!("palette : ouvrir{sfx}"));
+    h.cmd(Cmd::Palette);
+    pump(h, Duration::from_millis(400));
+    h.act(&format!("palette : taper{sfx}"));
+    type_slowly(h, "split");
+    h.act(&format!("palette : flèches{sfx}"));
+    for _ in 0..10 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    h.act(&format!("palette : effacer{sfx}"));
+    for _ in 0..5 {
+        h.key(Key::Backspace, Modifiers::NONE);
+        pump(h, Duration::from_millis(60));
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+
+    h.act(&format!("aller à : taper{sfx}"));
+    h.cmd(Cmd::Palette);
+    type_slowly(h, "client@get");
+    h.act(&format!("aller à : flèches (aperçu){sfx}"));
+    for _ in 0..8 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        pump(h, Duration::from_millis(60));
+    }
+    h.key(Key::Escape, Modifiers::NONE);
+    h.settle(Duration::from_secs(5));
+
+    h.open(&file);
+    h.settle(Duration::from_secs(5));
+    h.act(&format!("recherche : ouvrir{sfx}"));
+    h.cmd(Cmd::FindInProject);
+    if let Some(f) = find_files(h) {
+        f.q.text.clear();
+    }
+    pump(h, Duration::from_millis(300));
+    h.act(&format!("recherche : taper{sfx}"));
+    type_slowly(h, "get_balance");
+    latency(h);
+    h.settle(Duration::from_secs(10));
+    h.act(&format!("recherche : flèches (aperçu){sfx}"));
+    for _ in 0..10 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        pump(h, Duration::from_millis(60));
+    }
+    h.act(&format!("recherche : ouvrir le résultat{sfx}"));
+    h.key(Key::Enter, Modifiers::NONE);
+    h.settle(Duration::from_secs(10));
+    let closed = find_files(h).is_none();
+    check(h, closed, "résultat ouvert");
+
+    // Usages d'une méthode de la classe, puis leur multibuffer.
+    let (l, c) = first_after(&file, "tools::");
+    h.act(&format!("usages : lancer{sfx}"));
+    open_at(h, &file, l, c + 1);
+    h.settle(Duration::from_secs(5));
+    let t = Instant::now();
+    h.cmd(Cmd::FindUsages);
+    tab_latency(h, t, "usages");
+    h.act(&format!("usages : parcourir{sfx}"));
+    let p = h.editor_point();
+    h.move_to(p);
+    h.wheel(-10);
+    for _ in 0..15 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    h.act(&format!("usages : multibuffer{sfx}"));
+    h.cmd(Cmd::OpenMultibuffer);
+    pump(h, Duration::from_millis(600));
+    h.settle(Duration::from_secs(10));
+    h.act(&format!("multibuffer : molette{sfx}"));
+    h.move_to(p);
+    h.wheel(-30);
+    h.wheel(10);
+    h.act(&format!("usages : ouvrir{sfx}"));
+    for _ in 0..h.app.tabs.len() {
+        if matches!(h.app.tabs.get(h.app.active), Some(Tab::Search(_))) {
+            break;
+        }
+        h.cmd(Cmd::NextTab);
+    }
+    h.key(Key::Enter, Modifiers::NONE);
+    h.settle(Duration::from_secs(10));
+
+    // Aller à la déclaration d'une méthode appelée par $this->.
+    let (l, c) = first_after(&file, "$this->");
+    h.act(&format!("déclaration{sfx}"));
+    open_at(h, &file, l, c + 1);
+    h.settle(Duration::from_secs(5));
+    h.cmd(Cmd::GotoDeclaration);
+    h.settle(Duration::from_secs(10));
+
+    if let Ok(v) = std::env::var("TENET_BENCH_RECENT") {
+        h.app.state.recent_projects = v.split(',').map(PathBuf::from).filter(|p| p.is_dir()).collect();
+    }
+    for k in 0..2 {
+        h.act(&format!("{}{sfx}", if k == 0 { "projets : ouvrir (premier)" } else { "projets : ouvrir" }));
+        h.cmd(Cmd::OpenProject);
+        pump(h, Duration::from_millis(800));
+        h.act(&format!("projets : taper{sfx}"));
+        type_slowly(h, "te");
+        h.keys(Key::ArrowDown, Modifiers::NONE, 3);
+        h.key(Key::Escape, Modifiers::NONE);
+        h.settle(Duration::from_secs(3));
+    }
+}
+
 pub(super) fn scenarios() -> Vec<Scenario> {
     fn s(name: &'static str, run: fn(&Corpus) -> Report) -> Scenario {
         Scenario { name, run }
@@ -949,6 +1125,10 @@ pub(super) fn scenarios() -> Vec<Scenario> {
         s("nav_recherche_reelle", |_| match std::env::var_os("TENET_BENCH_PROJECT") {
             Some(dir) => play("nav_recherche_reelle", Path::new(&dir), None, real_project_search),
             None => Report { name: "nav_recherche_reelle (TENET_BENCH_PROJECT absent)".into(), ..Default::default() },
+        }),
+        s("nav_reel", |c| match super::reel::copy_project(c) {
+            Some(dir) => play("nav_reel", &dir, None, |h| real_navigation(h, &dir)),
+            None => Report { name: "nav_reel (TENET_BENCH_PROJECT absent)".into(), ..Default::default() },
         }),
         s("nav_projet_disparu", |c| {
             let dir = small_project(c);

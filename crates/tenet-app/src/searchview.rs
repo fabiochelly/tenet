@@ -329,40 +329,37 @@ pub struct View {
     preview_galleys: Galleys,
 }
 
-/// Des lignes de code mises en page, chacune avec l'empreinte de ce qui l'a faite (texte,
+/// Des lignes de code mises en page, retrouvées par l'empreinte de ce qui les fait (texte,
 /// couleurs, occurrences, colonne de départ, largeur) : faire la mise en page de chaque ligne
 /// visible à chaque image (couleurs, occurrences, puis le cache de textes d'egui, qui hache
 /// toute la mise en page) coûtait 3 ms pour la liste et autant pour l'aperçu à chaque cran de
-/// molette ou flèche.
+/// molette ou flèche. Par empreinte plutôt que par rang : les résultats qui arrivent pendant la
+/// recherche décalent les rangs sans changer les lignes, et l'aperçu d'un fichier déjà vu se
+/// retrouve.
 #[derive(Default)]
-struct Galleys {
-    /// Pour quels résultats (adresse et nombre) : d'autres résultats, tout est oublié.
-    items: (usize, usize),
-    map: HashMap<usize, (u64, Arc<egui::Galley>)>,
+pub(crate) struct Galleys {
+    map: HashMap<u64, Arc<egui::Galley>>,
 }
 
 impl Galleys {
-    /// La ligne `k`, refaite par `make` si son empreinte `key` a changé.
-    fn get(&mut self, items: &[Hit], k: usize, key: u64, make: impl FnOnce() -> Arc<egui::Galley>) -> Arc<egui::Galley> {
-        let at = (items.as_ptr() as usize, items.len());
-        if self.items != at || self.map.len() > 2000 {
-            self.items = at;
+    /// La ligne d'empreinte `key`, faite par `make` si elle n'est pas déjà là.
+    pub(crate) fn get(&mut self, key: u64, make: impl FnOnce() -> Arc<egui::Galley>) -> Arc<egui::Galley> {
+        if let Some(g) = self.map.get(&key) {
+            return g.clone();
+        }
+        // Au plus un millier de lignes gardées (quelques Mo) : au-delà, tout est oublié.
+        if self.map.len() >= 1000 {
             self.map.clear();
         }
-        match self.map.get(&k) {
-            Some((kk, g)) if *kk == key => g.clone(),
-            _ => {
-                let g = make();
-                self.map.insert(k, (key, g.clone()));
-                g
-            }
-        }
+        let g = make();
+        self.map.insert(key, g.clone());
+        g
     }
 }
 
 /// L'empreinte de ce qui fait la mise en page d'une ligne de code.
 #[allow(clippy::too_many_arguments)]
-fn line_key(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], repl: &[String], from: usize, mark: Mark, cut: bool, width: f32, ppp: f32) -> u64 {
+pub(crate) fn line_key(line: &str, spans: &[(usize, usize, Highlight)], ranges: &[(usize, usize)], repl: &[String], from: usize, mark: Mark, cut: bool, width: f32, ppp: f32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (line, spans, ranges, repl, from, cut, width.to_bits()).hash(&mut h);
@@ -534,6 +531,83 @@ pub(crate) fn code_job(line: &str, spans: &[(usize, usize, Highlight)], ranges: 
         i = j;
     }
     job
+}
+
+/// Met en page une ligne de code ([`code_job`]) comme `pt.layout_job`, mais en un seul passage
+/// du façonnage (harfrust) par suite de sections qui ne diffèrent que par la couleur, puis en
+/// recolorant chaque glyphe : egui façonne chaque section à part, et c'est ce passage, pas les
+/// glyphes, qui coûte (≈ 100 000 instructions par section ; une ligne de PHP en a une
+/// dizaine, une par mot coloré). Mêmes glyphes aux mêmes places, mêmes couleurs.
+///
+/// Seules se fusionnent des sections de texte ASCII imprimable (un glyphe par caractère, de
+/// gauche à droite), sans fond, soulignement ni barré, à la même police et au même
+/// espacement ; une mise en page dont les glyphes ne correspondent pas un à un aux
+/// caractères est refaite comme avant.
+pub(crate) fn layout_code(pt: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
+    let plain = |s: &egui::text::LayoutSection, text: &str| {
+        let f = &s.format;
+        f.background == Color32::TRANSPARENT && f.underline == Stroke::NONE && f.strikethrough == Stroke::NONE && f.extra_letter_spacing == 0.0 && s.leading_space == 0.0 && text.bytes().all(|b| (0x20..0x7f).contains(&b))
+    };
+    let same = |a: &TextFormat, b: &TextFormat| TextFormat { color: a.color, ..b.clone() } == *a;
+    let text_of = |s: &egui::text::LayoutSection| &job.text[s.byte_range.start.0..s.byte_range.end.0];
+    // Les sections se suivent et couvrent tout le texte (`LayoutJob::append`).
+    let contiguous = job.sections.first().is_some_and(|s| s.byte_range.start.0 == 0)
+        && job.sections.windows(2).all(|w| w[0].byte_range.end == w[1].byte_range.start)
+        && job.sections.last().is_some_and(|s| s.byte_range.end.0 == job.text.len());
+    let mergeable = |k: usize| k > 0 && plain(&job.sections[k - 1], text_of(&job.sections[k - 1])) && plain(&job.sections[k], text_of(&job.sections[k])) && same(&job.sections[k - 1].format, &job.sections[k].format);
+    if !contiguous || job.text.contains('\n') || !(1..job.sections.len()).any(mergeable) {
+        return pt.layout_job(job);
+    }
+    // La couleur de chaque caractère, et les sections fusionnées.
+    let mut colors: Vec<Color32> = Vec::with_capacity(job.text.len());
+    let mut merged = LayoutJob { text: job.text.clone(), sections: Vec::with_capacity(job.sections.len()), ..job.clone() };
+    for (k, s) in job.sections.iter().enumerate() {
+        colors.extend(std::iter::repeat_n(s.format.color, text_of(s).chars().count()));
+        match merged.sections.last_mut() {
+            Some(last) if mergeable(k) => last.byte_range.end = s.byte_range.end,
+            _ => merged.sections.push(s.clone()),
+        }
+    }
+    let wrap = merged.wrap.clone();
+    let g = pt.layout_job(merged.clone());
+    // Un glyphe par caractère, dans l'ordre ; coupée (…), le dernier glyphe est le caractère de
+    // débordement.
+    let glyphs: usize = g.rows.iter().map(|r| r.glyphs.len()).sum();
+    let overflow = job.wrap.overflow_character;
+    let ok = if g.elided { glyphs <= colors.len() + 1 && g.rows.last().and_then(|r| r.glyphs.last()).map(|gl| Some(gl.chr)) == Some(overflow) } else { glyphs == colors.len() };
+    if !ok {
+        return pt.layout_job(job);
+    }
+    // Sa couleur, chez egui : celle du dernier caractère gardé, ou, si la place du « … » a
+    // fait retirer des caractères, celle du premier retiré. Seulement s'ils diffèrent : la
+    // ligne coupée sans caractère de débordement dit combien la rangée en avait.
+    let kept = glyphs.saturating_sub(1);
+    let mut overflow_color = colors[kept.saturating_sub(1).min(colors.len() - 1)];
+    if g.elided && kept < colors.len() && colors[kept] != overflow_color {
+        merged.wrap = egui::text::TextWrapping { overflow_character: None, ..wrap };
+        let row: usize = pt.layout_job(merged).rows.iter().map(|r| r.glyphs.len()).sum();
+        if row > kept {
+            overflow_color = colors[kept];
+        }
+    }
+    let mut g = (*g).clone();
+    let mut k = 0;
+    for placed in &mut g.rows {
+        let row = Arc::make_mut(&mut placed.row);
+        let mesh = &mut row.visuals.mesh;
+        for glyph in &row.glyphs {
+            let color = if g.elided && k == kept { overflow_color } else { colors[k] };
+            k += 1;
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            let v = glyph.first_vertex as usize;
+            for vert in mesh.vertices.iter_mut().skip(v).take(4) {
+                vert.color = color;
+            }
+        }
+    }
+    Arc::new(g)
 }
 
 /// `s` sans ses `n` premiers caractères ; vite pour du texte ASCII (lignes minifiées de
@@ -886,10 +960,10 @@ fn show_inner(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut
                         from = col0.saturating_sub(16);
                     }
                     let key = line_key(line, spans, &ranges, &hit.repl, from, mark, cut, avail, ui.ctx().pixels_per_point());
-                    let g = view.list_galleys.get(items, h, key, || {
+                    let g = view.list_galleys.get(key, || {
                         let mut job = code_job(line, spans, &ranges, &hit.repl, from, mark, cut, avail);
                         job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                        pt.layout_job(job)
+                        layout_code(&pt, job)
                     });
                     pt.with_clip_rect(r).galley(pos2(x, cy - g.size().y / 2.0), g, theme::code_text());
                     if resp.double_clicked() {
@@ -1012,10 +1086,10 @@ fn preview(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut Vi
         let (text, spans) = file.line(l).unwrap_or(("", &[]));
         let width = code.max.x - x0 - 8.0;
         let key = line_key(text, spans, &ranges, repl, from, mark, from > common, width, ui.ctx().pixels_per_point());
-        let g = preview_galleys.get(items, l, key, || {
+        let g = preview_galleys.get(key, || {
             let mut job = code_job(text, spans, &ranges, repl, from, mark, from > common, width);
             job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-            pt.layout_job(job)
+            layout_code(&pt, job)
         });
         pt.galley(pos2(x0, row.center().y - g.size().y / 2.0), g, theme::code_text());
         if resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|p| row.contains(p)) {
@@ -1062,6 +1136,66 @@ fn view_offset_fix(offset: &mut f32, centered: f32, clamped_first: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une ligne de code mise en page en un passage de façonnage et recolorée : les mêmes
+    /// glyphes, aux mêmes places, des mêmes couleurs (sommets du maillage identiques) que la mise
+    /// en page section par section ; occurrences, remplacement, coupure à gauche, débordement (…),
+    /// caractères non ASCII, à deux échelles.
+    #[test]
+    fn code_layout_in_one_pass_draws_the_same() {
+        let php = "<?php\nclass Invoice extends Base {\n    public function get_balance(int $id, string $kind = 'invoice'): float {\n        $total = $this->load($id)->sum(fn($l) => $l->price * 1.2); // somme TTC\n        if ($total !== null && $kind != \"x\") { return tools::fmtnum($total, 2); }\n        /* bloc */ $a = [1, 2, 3]; $s = \"Été : {$total} €\";\n\t\treturn $a ?? $b?->c ?: 0;\n    }\n}\n";
+        let js = "const f = async (a, b) => { const r = await fetch(`/api/${a}?q=${b}`); return r.ok ? r.json() : null; }; // fin\nlet x = a >= b && c <= d || e === f;\n";
+        for ppp in [1.0, 2.142857] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx, None, None);
+            theme::apply_style(&ctx, 15.0, 14.0);
+            ctx.set_pixels_per_point(ppp);
+            let mut compared = 0;
+            // Et de vrais fichiers : celui-ci (Rust), les signatures PHP de tenet-core.
+            let rust: String = include_str!("searchview.rs").lines().take(400).collect::<Vec<_>>().join("\n");
+            let stubs: String = include_str!("../../tenet-core/src/phpstubs.php").lines().take(300).collect::<Vec<_>>().join("\n");
+            for (text, lang) in [(php, Language::Php), (js, Language::JavaScript), (rust.as_str(), Language::Rust), (stubs.as_str(), Language::Php)] {
+                let doc = Document::new(text, lang);
+                let lines: Vec<&str> = text.split('\n').collect();
+                let spans = doc.highlight_lines(0..lines.len());
+                for _ in 0..2 {
+                    let _ = ctx.run_pass(egui::RawInput::default(), |ctx| {
+                        let pt = ctx.layer_painter(egui::LayerId::background());
+                        for (l, line) in lines.iter().enumerate() {
+                            let n = line.chars().count();
+                            let some = if n > 12 { vec![(4, 9), (n - 6, n - 2)] } else { Vec::new() };
+                            let repl: Vec<String> = some.iter().map(|_| "neuf".to_string()).collect();
+                            for (ranges, repl, mark, from, cut, width) in [
+                                (Vec::new(), Vec::new(), Mark::Find, 0, false, 2000.0),
+                                (some.clone(), Vec::new(), Mark::Find, 0, false, 2000.0),
+                                (some.clone(), repl.clone(), Mark::Replace("neuf"), 0, false, 2000.0),
+                                (some.clone(), Vec::new(), Mark::Done, 2, true, 2000.0),
+                                (Vec::new(), Vec::new(), Mark::Find, 0, false, 180.0),
+                                (some.clone(), Vec::new(), Mark::Find, 3, true, 120.0),
+                                (Vec::new(), Vec::new(), Mark::Find, 0, false, 97.0 + (l % 13) as f32 * 11.3),
+                            ] {
+                                let mut job = code_job(line, &spans[l], &ranges, &repl, from, mark, cut, width);
+                                job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                                let a = pt.layout_job(job.clone());
+                                let b = layout_code(&pt, job);
+                                assert_eq!((a.elided, a.rect, a.rows.len()), (b.elided, b.rect, b.rows.len()), "{line:?}");
+                                for (ra, rb) in a.rows.iter().zip(&b.rows) {
+                                    assert_eq!(ra.pos, rb.pos);
+                                    let ga: Vec<_> = ra.glyphs.iter().map(|g| (g.chr, g.pos, g.uv_rect.offset, g.uv_rect.size, g.uv_rect.min, g.first_vertex)).collect();
+                                    let gb: Vec<_> = rb.glyphs.iter().map(|g| (g.chr, g.pos, g.uv_rect.offset, g.uv_rect.size, g.uv_rect.min, g.first_vertex)).collect();
+                                    assert_eq!(ga, gb, "{line:?}");
+                                    assert_eq!(ra.visuals.mesh.indices, rb.visuals.mesh.indices, "{line:?}");
+                                    assert_eq!(ra.visuals.mesh.vertices, rb.visuals.mesh.vertices, "{line:?} ({ppp})");
+                                }
+                                compared += 1;
+                            }
+                        }
+                    });
+                }
+            }
+            assert!(compared > 50);
+        }
+    }
 
     #[test]
     fn job_marks_matches_and_replacement() {

@@ -13,7 +13,7 @@ use crate::findui::{self, Glyph};
 use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
 use crate::search::{self, Hit, Job, Query};
-use crate::searchview::{FileCache, Files, Mark, code_job};
+use crate::searchview::{FileCache, Files, Galleys, Mark, code_job, layout_code, line_key};
 use crate::settings::Settings;
 use crate::theme;
 use crate::widgets;
@@ -49,6 +49,10 @@ pub struct FindFiles {
     help: Option<bool>,
     focus: bool,
     files: Files,
+    /// Lignes de code mises en page, gardées d'une image à l'autre tant que ce qui les fait ne
+    /// change pas : celles de la liste (par résultat) et celles de l'aperçu (par ligne).
+    list_galleys: Galleys,
+    preview_galleys: Galleys,
 }
 
 /// La liste mise à plat : (en-tête de fichier ?, indice du résultat), le haut de chaque ligne,
@@ -135,6 +139,8 @@ impl FindFiles {
             help: None,
             focus: true,
             files: Files::default(),
+            list_galleys: Galleys::default(),
+            preview_galleys: Galleys::default(),
         }
     }
 
@@ -544,9 +550,12 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
             let col0 = hit.ranges.first().map_or(0, |r| r.0);
             let fits = (avail / 7.5) as usize;
             let (from, cut) = if col0 > indent + fits * 2 / 3 { (col0.saturating_sub(16), true) } else { (indent, false) };
-            let mut job = code_job(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut, avail);
-            job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-            let g = ui.painter().layout_job(job);
+            let key = line_key(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut, avail, ui.ctx().pixels_per_point());
+            let g = st.list_galleys.get(key, || {
+                let mut job = code_job(&hit.text, &spans, &hit.ranges, &hit.repl, from, mark, cut, avail);
+                job.wrap = egui::text::TextWrapping { max_width: avail, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                layout_code(ui.painter(), job)
+            });
             ui.painter().with_clip_rect(r).galley(pos2(r.left() + 66.0, r.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
             if resp.clicked() {
                 st.selected = i;
@@ -571,6 +580,7 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
     let first_same = sel - st.rows[..sel].iter().rev().take_while(|h| h.path == hit.path).count();
     let last_same = sel + st.rows[sel..].iter().take_while(|h| h.path == hit.path).count();
     let same: Vec<&Hit> = st.rows[first_same..last_same].iter().collect();
+    let galleys = &mut st.preview_galleys;
     let Some(file) = st.files.get(ui.ctx(), root, &hit.path, hit.line) else { return };
     let line_h = 19.0;
     let n = ((rect.height() - 34.0) / line_h).floor().max(1.0) as usize;
@@ -594,9 +604,13 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
         let ranges: &[(usize, usize)] = h.map_or(&[], |h| h.ranges.as_slice());
         let repl: &[String] = h.map_or(&[], |h| h.repl.as_slice());
         let mark = if replace { Mark::Replace("") } else { Mark::Find };
-        let mut job = code_job(text, spans, ranges, repl, common, mark, false, rect.width() - 70.0);
-        job.wrap = egui::text::TextWrapping { max_width: rect.width() - 70.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let g = pt.layout_job(job);
+        let width = rect.width() - 70.0;
+        let key = line_key(text, spans, ranges, repl, common, mark, false, width, ui.ctx().pixels_per_point());
+        let g = galleys.get(key, || {
+            let mut job = code_job(text, spans, ranges, repl, common, mark, false, width);
+            job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            layout_code(&pt, job)
+        });
         pt.galley(pos2(rect.left() + 58.0, row.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
     }
 }

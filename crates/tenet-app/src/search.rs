@@ -620,6 +620,47 @@ fn fuzzy_score_unicode(path: &str, query: &str) -> Option<i64> {
 
 /// [`fuzzy_score`] sur de l'ASCII, comparaisons sans casse octet par octet : même résultat.
 fn fuzzy_score_ascii(path: &[u8], query: &[u8]) -> Option<i64> {
+    let mut lower = [0u8; 64];
+    let mut n = 0;
+    for b in query.iter().filter(|&&b| !(b as char).is_whitespace()) {
+        if n == lower.len() {
+            return fuzzy_score_ascii_slow(path, query);
+        }
+        lower[n] = b.to_ascii_lowercase();
+        n += 1;
+    }
+    fuzzy_score_lowered(path, &lower[..n])
+}
+
+/// [`fuzzy_score_ascii`] d'une requête déjà en minuscules et sans blancs (64 octets au plus) :
+/// les lettres sont d'abord cherchées (memchr, majuscule ou minuscule), le début du nom après
+/// le dernier `/` seulement si toutes sont là ; même résultat.
+fn fuzzy_score_lowered(path: &[u8], lower: &[u8]) -> Option<i64> {
+    let mut found = [0usize; 64];
+    let mut from = 0;
+    for (k, &q) in lower.iter().enumerate() {
+        let at = if q.is_ascii_lowercase() { memchr::memchr2(q, q.to_ascii_uppercase(), &path[from..]) } else { memchr::memchr(q, &path[from..]) }? + from;
+        found[k] = at;
+        from = at + 1;
+    }
+    let name_start = path.iter().rposition(|&b| b == b'/' || b == b'\\').map_or(0, |i| i + 1);
+    let mut score: i64 = 0;
+    let mut prev: Option<usize> = None;
+    for &at in &found[..lower.len()] {
+        score += if at >= name_start { 10 } else { 2 };
+        if prev == Some(at.wrapping_sub(1)) {
+            score += 8;
+        }
+        if at == name_start || at > 0 && matches!(path[at - 1], b'/' | b'\\' | b'_' | b'-' | b'.') {
+            score += 6;
+        }
+        prev = Some(at);
+    }
+    Some(score * 10 - path.len() as i64)
+}
+
+/// [`fuzzy_score_ascii`] d'une requête de plus de 64 lettres.
+fn fuzzy_score_ascii_slow(path: &[u8], query: &[u8]) -> Option<i64> {
     let name_start = path.iter().rposition(|&b| b == b'/' || b == b'\\').map_or(0, |i| i + 1);
     let mut score: i64 = 0;
     let mut from = 0;
@@ -727,6 +768,54 @@ fn camel_match_ascii(name: &[u8], query: &[u8]) -> bool {
 
 /// Rang d'un symbole pour « Aller au symbole » : nom exact, préfixe, débuts de mots
 /// (CamelHumps), puis lettres dans l'ordre ; les noms courts d'abord à score égal.
+/// [`symbol_score`] d'une requête préparée une fois (sans blancs autour, en minuscules) pour
+/// les dizaines de milliers de symboles du projet (Ctrl-N) : même note.
+pub struct SymbolQuery<'a> {
+    q: &'a str,
+    /// La requête ASCII en minuscules, sans blancs (64 lettres au plus).
+    lower: Option<([u8; 64], usize)>,
+}
+
+impl<'a> SymbolQuery<'a> {
+    pub fn new(query: &'a str) -> Self {
+        let q = query.trim();
+        let mut lower = [0u8; 64];
+        let mut n = 0;
+        let mut fits = q.is_ascii();
+        for b in q.bytes().filter(|&b| !(b as char).is_whitespace()) {
+            if n == lower.len() {
+                fits = false;
+                break;
+            }
+            lower[n] = b.to_ascii_lowercase();
+            n += 1;
+        }
+        Self { q, lower: fits.then_some((lower, n)) }
+    }
+
+    pub fn score(&self, name: &str) -> Option<i64> {
+        let q = self.q;
+        let Some((lower, n)) = &self.lower else { return symbol_score(name, q) };
+        if q.is_empty() {
+            return Some(0);
+        }
+        if !name.is_ascii() {
+            return symbol_score(name, q);
+        }
+        let base = fuzzy_score_lowered(name.as_bytes(), &lower[..*n])?;
+        let bonus = if name.eq_ignore_ascii_case(q) {
+            10_000
+        } else if name.len() >= q.len() && name.as_bytes()[..q.len()].eq_ignore_ascii_case(q.as_bytes()) {
+            5_000
+        } else if camel_match(name, q) {
+            3_000
+        } else {
+            0
+        };
+        Some(base + bonus - name.len() as i64 * 4)
+    }
+}
+
 pub fn symbol_score(name: &str, query: &str) -> Option<i64> {
     let q = query.trim();
     if q.is_empty() {
@@ -758,6 +847,24 @@ mod tests {
             for q in queries {
                 assert_eq!(fuzzy_score(p, q), fuzzy_score_unicode(p, q), "{p} / {q}");
                 assert_eq!(symbol_score(p, q).is_some(), fuzzy_score_unicode(p, q.trim()).is_some() || q.trim().is_empty(), "{p} / {q}");
+            }
+        }
+    }
+
+    /// La requête préparée note comme `symbol_score`, et `fuzzy_score` sur de l'ASCII comme sa
+    /// version Unicode : noms et requêtes variés (casse, blancs, chiffres, `_`, `/`, non-ASCII,
+    /// plus de 64 lettres).
+    #[test]
+    fn prepared_symbol_query_scores_the_same() {
+        let names = ["getPhpCache", "get_balance", "GET", "g", "", "load_clients", "Été", "x1y2", "a/b_c-d.e", "__construct", "HTMLParser", "parse_HTML_2", "zz"];
+        let long = "abcdefghij".repeat(7);
+        let queries = ["g", "G", "get", "gpc", "GPC", " get ", "g p", "load_cl", "é", "1", "_", "/", "zzqq", "", "  ", "x1", "html", "b_c", long.as_str()];
+        for n in names.iter().copied().chain([long.as_str()]) {
+            for q in queries {
+                assert_eq!(SymbolQuery::new(q).score(n), symbol_score(n, q), "{n} / {q}");
+                if !q.is_empty() {
+                    assert_eq!(fuzzy_score(n, q), fuzzy_score_unicode(n, q), "{n} / {q}");
+                }
             }
         }
     }

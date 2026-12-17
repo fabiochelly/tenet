@@ -237,11 +237,14 @@ impl MultiBuffer {
         b
     }
 
-    /// Les fichiers des extraits, chacun une fois, dans l'ordre.
+    /// Les fichiers des extraits, chacun une fois, dans l'ordre. Appelé deux fois par image :
+    /// chercher chaque chemin dans la liste déjà faite (des centaines de fichiers pour les
+    /// usages d'une méthode courante) coûtait ~2 M d'instructions par appel.
     pub fn paths(&self) -> Vec<PathBuf> {
+        let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::with_capacity(self.excerpts.len());
         let mut out: Vec<PathBuf> = Vec::new();
         for e in &self.excerpts {
-            if out.last() != Some(&e.path) && !out.contains(&e.path) {
+            if seen.insert(e.path.as_path()) {
                 out.push(e.path.clone());
             }
         }
@@ -484,7 +487,9 @@ impl MultiTab {
     /// L'onglet : bandeau, puis les extraits (seuls ceux à l'écran sont dessinés).
     pub fn show(&mut self, ui: &mut Ui, root: &Path, m: &Metrics, opts: &ViewOptions, diags: &dyn Fn(&Path) -> Vec<Diagnostic>, tabs: &mut dyn Sources) -> Vec<Action> {
         let mut actions = Vec::new();
+        let mut prof = crate::prof::Frame::new();
         self.sync(tabs);
+        crate::prof::mark(&mut prof, "multibuffer : suivi des fichiers");
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let painter = ui.painter_at(full);
@@ -630,6 +635,7 @@ impl MultiTab {
 
                 // ---- le code : la vue de l'éditeur sur le petit document de l'extrait.
                 // Les hauteurs (`tops`) sont relatives au contenu défilé : `origin` les place à l'écran.
+                crate::prof::mark(&mut prof, "multibuffer : en-têtes");
                 let code = Rect::from_min_max(pos2(head.min.x, head.max.y), pos2(head.max.x, origin.y + tops[i + 1] - GAP));
                 let ex = &mut me.buf.excerpts[i];
                 let path = ex.path.clone();
@@ -640,6 +646,7 @@ impl MultiTab {
                     ex.view.set_highlights(ex.doc.version(), spans.into_iter().enumerate().collect());
                     ex.hl = key;
                 }
+                crate::prof::mark(&mut prof, "multibuffer : coloration");
                 let lines = ex.lines.clone();
                 let shown: Vec<Diagnostic> = diags(&path)
                     .into_iter()
@@ -704,10 +711,12 @@ impl MultiTab {
                     inline_values: &[],
                     ..*opts
                 };
+                crate::prof::mark(&mut prof, "multibuffer : problèmes et git");
                 pt_frame(ui, code);
                 let before = ex.doc.primary().head;
                 let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(code.shrink2(vec2(1.0, 3.0))).id_salt(("mb-code", ex.id)));
                 ex.view.show(&mut cui, &mut ex.doc, m, &o);
+                crate::prof::mark(&mut prof, "multibuffer : éditeur");
                 if ex.view.has_focus() && ex.doc.primary().head != before {
                     let c = ex.view.caret_screen;
                     ui.scroll_to_rect(Rect::from_min_max(c - vec2(0.0, m.line_h * 2.0), c + vec2(1.0, m.line_h)), None);
@@ -729,11 +738,15 @@ impl MultiTab {
                 ex.view.lsp_wanted = None;
                 ex.view.smart_wanted = None;
                 me.buf.project(i, &mut src);
+                crate::prof::mark(&mut prof, "multibuffer : projection");
             }
         });
         if let Some((i, up)) = expand {
             let n = self.expand_lines;
             self.buf.expand(i, up, n, &mut WithOwn { tabs, own: &mut self.own });
+        }
+        if let Some(p) = prof {
+            p.finish("  multibuffer");
         }
         actions
     }
