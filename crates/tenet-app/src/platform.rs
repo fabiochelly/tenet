@@ -440,6 +440,18 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Après un gros travail sur le groupe de fils commun (rayon : balayage des inspections) : chacun
+/// de ses fils rend au système les pages libres de son tas. mimalloc ne les rend qu'à la
+/// prochaine allocation du fil, et un fil de rayon se tait jusqu'au travail suivant (banc
+/// bench_memoire : une quinzaine de Mo gardés par seize fils au repos). Sans attendre les fils.
+pub fn release_pool_memory() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: mimalloc rend les pages libres du tas du fil appelant ; aucun bloc vivant ne bouge.
+    rayon::spawn_broadcast(|_| unsafe { mi_collect(true) });
+}
+
 /// Le fil appelant passe en priorité basse (index, recherche, usages) : il ne prend plus le
 /// processeur au fil de l'interface quand les cœurs sont tous occupés. Linux : `nice` 10 pour ce
 /// seul fil ; macOS : qualité de service « utility » (et les cœurs économes) ; Windows : mode

@@ -149,6 +149,20 @@ pub fn encoded<T: Serialize>(value: &T) -> Vec<u8> {
     bincode::serde::encode_to_vec(value, config()).unwrap_or_default()
 }
 
+/// L'analyse telle qu'un lancement suivant la relira du cache : chaque vecteur et chaque chaîne
+/// dans un bloc à sa taille. Une analyse fraîche garde la marge de croissance de ses vecteurs et
+/// de ses chaînes (`shrink_to_fit` n'y suffirait pas : mimalloc garde le bloc tant que la
+/// nouvelle taille en dépasse la moitié) : 28 Mo au lieu de 15 pour les 523 fichiers de code
+/// d'un projet PHP de taille moyenne. Encodée puis décodée comme le cache, donc identique à ce
+/// qu'il rendrait ; telle quelle si l'encodage échouait.
+pub fn compact(f: FileIndex) -> FileIndex {
+    let Ok(bytes) = bincode::serde::encode_to_vec(&f, config()) else { return f };
+    match bincode::serde::decode_from_slice::<FileIndex, _>(&bytes, config()) {
+        Ok((g, _)) => g,
+        Err(_) => f,
+    }
+}
+
 /// Entrées par bloc : le décodage se partage entre les cœurs.
 const CHUNK: usize = 64;
 

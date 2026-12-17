@@ -734,6 +734,20 @@ impl App {
         use tenet_core::usages::{MemberFilter, Want};
         let Some(index) = self.indexer.current() else { return };
         let ptr = Arc::as_ptr(&index) as usize;
+        // Un seul calcul à la fois, celui de l'onglet actif : les calculs encore en cours des
+        // autres onglets s'arrêtent (repris, plus vite grâce aux références déjà gardées, quand
+        // l'onglet revient au premier plan ; un résultat arrivé est gardé). Ouvrir dix onglets
+        // d'affilée en lançait dix, chacun sur tous les cœurs, qui analysaient en même temps
+        // les mêmes gros fichiers : des centaines de Mo d'arbres de syntaxe à la fois.
+        let active = self.active;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if let Tab::Editor(e) = tab
+                && i != active
+                && e.nav.counts_job.as_ref().is_some_and(|(_, slot, _)| slot.lock().unwrap().is_none())
+            {
+                e.nav.counts_job = None;
+            }
+        }
         let (root, cache) = (self.root.clone(), self.ref_cache.clone());
         let skip = self.excluded_rel();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };

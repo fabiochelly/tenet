@@ -19,7 +19,7 @@ use crate::search::Hit;
 /// Références par fichier (chemin relatif), valables pour une version de l'index ; et les mots
 /// de chaque fichier déjà lu ([`Words`]), tant qu'il n'a pas changé.
 #[derive(Clone, Default)]
-pub struct RefCache(Arc<Mutex<Refs>>, Arc<std::sync::RwLock<HashMap<PathBuf, (std::sync::Weak<FileIndex>, Arc<Words>)>>>);
+pub struct RefCache(pub(crate) Arc<Mutex<Refs>>, Arc<std::sync::RwLock<HashMap<PathBuf, (std::sync::Weak<FileIndex>, Arc<Words>)>>>);
 
 use tenet_core::index::FileIndex;
 
@@ -125,7 +125,7 @@ fn word_hash(w: &[u8], php: bool) -> u64 {
 }
 
 #[derive(Default)]
-struct Refs {
+pub(crate) struct Refs {
     /// La version de l'index (référence faible : son adresse ne peut pas resservir), et
     /// l'analyse de chaque fichier à cette version (partagée avec l'index).
     index: std::sync::Weak<ProjectIndex>,

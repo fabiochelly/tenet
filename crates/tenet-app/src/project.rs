@@ -671,7 +671,8 @@ fn index_file(path: &Path) -> Option<(Stamp, FileIndex)> {
     let stamp = Stamp::of(&meta)?;
     let bytes = std::fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    Some((stamp, index_text(Language::from_path(path), &text)))
+    // Rangée comme la relirait le cache : sans la marge des vecteurs et des chaînes.
+    Some((stamp, index_cache::compact(index_text(Language::from_path(path), &text))))
 }
 
 fn list_code_files(root: &Path, settings: &Settings) -> Vec<PathBuf> {

@@ -622,6 +622,7 @@ impl Inspector {
                 .spawn(move || {
                     let started = Instant::now();
                     let (all, checked, reused) = sweep(&ix, &root, &results, only.as_ref(), first);
+                    crate::platform::release_pool_memory();
                     if crate::prof::enabled() {
                         crate::prof::log(&format!("inspections : {checked} fichiers vérifiés, {reused} repris ({}) en {:.0} ms", if only.is_some() { "modifiés" } else { "tout le projet" }, started.elapsed().as_secs_f64() * 1000.0));
                     }

@@ -122,25 +122,47 @@ use std::path::PathBuf;
 
 /// mimalloc : au lancement, la lecture et l'assemblage de l'index (des centaines de milliers de
 /// petites allocations, sur plusieurs fils) vont ~25 % plus vite qu'avec glibc.
+#[cfg(not(test))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Essais : le même mimalloc, qui compte les octets vivants pour le relevé de la mémoire.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: memcount::Counting = memcount::Counting;
+#[cfg(test)]
+mod memcount;
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    fn getenv(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
 }
 
 /// mi_option_arena_eager_commit (4 dans mimalloc v3, la version de libmimalloc-sys par défaut) à 0 : sans engagement d'avance de ses
 /// zones, mimalloc garde la mémoire résidente de glibc (sinon 75 Mo de plus). Réglé avant
 /// toute allocation (la première zone est réservée avant `main`), comme le ferait la variable
 /// MIMALLOC_ARENA_EAGER_COMMIT=0.
+///
+/// mi_option_purge_delay (15) à 10 ms au lieu de 1 s : une page libérée est rendue au système
+/// 10 ms après (comme mimalloc v2), et non une seconde plus tard ; or le délai ne s'écoule qu'à
+/// la prochaine allocation du fil ou de la zone, et un fil qui se tait (fils de rayon après
+/// l'index ou les inspections, interface au repos) gardait tout ce qui attendait encore. Banc
+/// bench_memoire sur crmchelly, au repos après trois tours d'usage : mémoire résidente 485 →
+/// 384 Mo pour 209 Mo vivants.
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(link_section = ".init_array")]
 static MIMALLOC_OPTIONS: extern "C" fn() = {
     extern "C" fn set() {
-        // SAFETY: réglage entier de mimalloc, sans allocation.
-        unsafe { mi_option_set(4, 0) };
+        // SAFETY: réglages entiers de mimalloc et lecture de l'environnement, sans allocation.
+        unsafe {
+            mi_option_set(4, 0);
+            // La variable MIMALLOC_PURGE_DELAY garde le dernier mot (comparaisons).
+            if getenv(c"MIMALLOC_PURGE_DELAY".as_ptr()).is_null() {
+                mi_option_set(15, 10);
+            }
+        }
     }
     set
 };

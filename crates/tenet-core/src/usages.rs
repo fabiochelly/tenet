@@ -118,6 +118,21 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
         }
     }
     out.sites.sort_by_key(|s| s.start);
+    // Gardées par la recherche d'usages tant que le fichier ne change pas : sans la marge de
+    // croissance du vecteur (un tiers de la place en moyenne).
+    out.sites = exact(out.sites);
+    out.callables = exact(out.callables);
+    out
+}
+
+/// Le vecteur dans un bloc à sa taille. `shrink_to_fit` n'y suffit pas : mimalloc garde le
+/// même bloc tant que la nouvelle taille en dépasse la moitié.
+fn exact<T>(v: Vec<T>) -> Vec<T> {
+    if v.capacity() == v.len() {
+        return v;
+    }
+    let mut out = Vec::with_capacity(v.len());
+    out.extend(v);
     out
 }
 
