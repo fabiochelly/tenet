@@ -1501,6 +1501,9 @@ pub struct App {
     /// barre d'état, la zone d'édition et le panneau des problèmes les lisent à chaque image
     /// (des milliers de copies et un tri par lecture), refaits seulement quand l'un change.
     active_diags: std::cell::RefCell<Option<(ActiveDiagsKey, Arc<Vec<Diagnostic>>)>>,
+    /// La part des analyseurs de ces diagnostics (sans les erreurs de syntaxe), gardée tant
+    /// qu'ils ne changent pas : la clé, erreurs de syntaxe à part.
+    active_tool_diags: std::cell::RefCell<Option<(ActiveDiagsKey, Arc<Vec<Diagnostic>>)>>,
     /// Les fichiers de l'explorateur en rouge ou non (une erreur de syntaxe d'un analyseur),
     /// relevés pour les lignes affichées, oubliés quand les diagnostics changent ; et ceux des
     /// onglets ouverts (erreurs de syntaxe du texte), refaits à chaque image (quelques onglets).
@@ -1729,6 +1732,7 @@ impl App {
             quick_cache: None,
             tool_diags: Watched::default(),
             active_diags: Default::default(),
+            active_tool_diags: Default::default(),
             problems_order: None,
             tree_broken: (u64::MAX, HashMap::new()),
             tree_broken_tabs: Vec::new(),
@@ -1988,6 +1992,24 @@ impl App {
 
     /// Les analyses faites en fond (open_document) rejoignent leurs onglets.
     fn adopt_parsed(&mut self, ctx: &egui::Context) {
+        // Les onglets affichés (un par groupe d'éditeurs) gardent l'arbre complet de leur
+        // fichier ; un gros fichier caché depuis un moment est rangé en fenêtre (voir
+        // tenet_core::window), et l'image qui le fera est demandée.
+        let shown: Vec<usize> = match &self.split {
+            Some(sp) => sp.panes.iter().map(|p| p.active).collect(),
+            None => vec![self.active],
+        };
+        let mut park_in: Option<Duration> = None;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if let Tab::Editor(e) = t
+                && let Some(left) = e.doc.set_shown(shown.contains(&i))
+            {
+                park_in = Some(park_in.map_or(left, |p| p.min(left)));
+            }
+        }
+        if let Some(left) = park_in {
+            ctx.request_repaint_after(left + Duration::from_millis(50));
+        }
         // Gros fichiers modifiés : l'analyse incrémentale faite sur un autre fil.
         let mut pending = false;
         for t in &mut self.tabs {
@@ -3041,13 +3063,31 @@ impl App {
 
     // ------------------------------------------------------------------ commandes
 
-    /// Les signatures du fichier de l'onglet, recalculées quand il change.
+    /// Les signatures du fichier de l'onglet, recalculées quand il change. Au-delà de
+    /// SYNC_SIGS_BYTES, sur un autre fil : les précédentes servent en attendant (un nouvel appel
+    /// sous le curseur ou un survol dans un fichier de 10 Mo coûtaient 35 à 45 ms d'image).
     fn tab_sigs(t: &mut EditorTab) -> std::sync::Arc<Vec<tenet_core::signature::Signature>> {
         let v = t.doc.version();
-        if t.sigs.0 != v {
-            t.sigs = (v, std::sync::Arc::new(t.doc.signatures()));
-            t.sigs_at = Instant::now();
+        if t.sigs.0 == v {
+            return t.sigs.1.clone();
         }
+        if t.doc.rope.len_bytes() > SYNC_SIGS_BYTES && !t.doc.awaits_syntax() {
+            let done = t.sigs_job.as_ref().and_then(|(jv, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|s| (*jv, s)));
+            if let Some((jv, sigs)) = done {
+                t.sigs = (jv, Arc::new(sigs));
+                t.sigs_at = Instant::now();
+                t.sigs_job = None;
+            }
+            if t.sigs.0 != v && t.sigs_job.is_none() {
+                let slot: SigsSlot = Default::default();
+                let (out, snap) = (slot.clone(), t.doc.snapshot());
+                std::thread::spawn(move || *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.signatures()));
+                t.sigs_job = Some((v, slot));
+            }
+            return t.sigs.1.clone();
+        }
+        t.sigs = (v, std::sync::Arc::new(t.doc.signatures()));
+        t.sigs_at = Instant::now();
         t.sigs.1.clone()
     }
 
@@ -4382,7 +4422,7 @@ impl App {
         };
         // Sans règles prêtes, celles par défaut sont refaites à chaque appel : pas de cache.
         let Some(rules) = &self.diag_rules else {
-            return Arc::new(self.compute_active_diagnostics(t));
+            return Arc::new(self.compute_active_diagnostics(t, true));
         };
         let key = ActiveDiagsKey {
             tab: self.active,
@@ -4401,13 +4441,58 @@ impl App {
         {
             return list.clone();
         }
-        let list = Arc::new(self.compute_active_diagnostics(t));
+        // Les erreurs de syntaxe changent à chaque frappe d'une ligne inachevée : seule leur
+        // part est refaite, celle des analyseurs (des milliers de constats dans un gros fichier,
+        // 6 ms d'image à refiltrer et trier) est reprise telle quelle.
+        let tools_key = ActiveDiagsKey { syntax: (0, 0, 0), path: None, rules: key.rules.clone(), ..key };
+        let mut tools_cache = self.active_tool_diags.borrow_mut();
+        let tools = match tools_cache.as_ref() {
+            Some((k, list)) if k.path == t.doc.path && k.same(&tools_key) => list.clone(),
+            _ => {
+                let list = Arc::new(self.compute_active_diagnostics(t, false));
+                *tools_cache = Some((ActiveDiagsKey { path: t.doc.path.clone(), ..tools_key }, list.clone()));
+                list
+            }
+        };
+        let list = if t.syntax.1.is_empty() { tools } else { Arc::new(self.with_syntax_diagnostics(t, &tools)) };
         *cache = Some((ActiveDiagsKey { path: t.doc.path.clone(), ..key }, list.clone()));
         list
     }
 
-    fn compute_active_diagnostics(&self, t: &EditorTab) -> Vec<Diagnostic> {
-        let mut out = t.syntax.1.clone();
+    /// Les diagnostics de l'onglet : ceux des analyseurs (`tools`, voir
+    /// `compute_active_diagnostics`) et ses erreurs de syntaxe, passées par les mêmes étapes et
+    /// fondues dans l'ordre. Les règles d'affichage ne rapprochent que des constats à code
+    /// (familles, accords, doublons) : les erreurs de syntaxe, sans code, n'y touchent pas et
+    /// n'y sont pas touchées ; le tri stable les met, à position égale, devant ceux des
+    /// analyseurs, comme quand elles étaient triées avec eux.
+    fn with_syntax_diagnostics(&self, t: &EditorTab, tools: &[Diagnostic]) -> Vec<Diagnostic> {
+        let mut syn = t.syntax.1.clone();
+        if t.edited_at.is_some_and(|at| at.elapsed() < TYPING_GRACE) {
+            let here = t.doc.line_of(t.doc.primary().head);
+            syn.retain(|d| !(d.line <= here && here <= d.end_line.max(d.line)));
+        }
+        let rules = self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)));
+        let mut syn = rules.shown(syn);
+        syn.sort_by_key(|d| (d.line, d.col));
+        if let Some(p) = &t.doc.path {
+            self.triage_notes(p, &mut syn);
+        }
+        let mut out = Vec::with_capacity(syn.len() + tools.len());
+        let mut rest = tools.iter().peekable();
+        for d in syn {
+            while let Some(x) = rest.next_if(|x| (x.line, x.col) < (d.line, d.col)) {
+                out.push(x.clone());
+            }
+            out.push(d);
+        }
+        out.extend(rest.cloned());
+        out
+    }
+
+    /// Les diagnostics de l'onglet, filtrés, triés et annotés ; sans ses erreurs de syntaxe si
+    /// `syntax` est faux (voir `with_syntax_diagnostics`).
+    fn compute_active_diagnostics(&self, t: &EditorTab, syntax: bool) -> Vec<Diagnostic> {
+        let mut out = if syntax { t.syntax.1.clone() } else { Vec::new() };
         if let Some(p) = &t.doc.path
             && let Some(map) = self.tool_diags.get(p)
         {
@@ -6308,7 +6393,9 @@ impl App {
         let generation = self.sql_db.as_ref().map_or(0, |d| d.generation());
         let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return };
         let Some(path) = t.doc.path.clone() else { return };
-        if !matches!(t.doc.language, Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) {
+        // Mode simplifié (fichier de données : une police en PHP de 1,5 Mo sur 17 lignes) : ni
+        // analyse ni SQL ; la recherche des chaînes y parcourait tout l'arbre (150 à 230 ms).
+        if !matches!(t.doc.language, Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) || t.doc.simplified.is_some() {
             return;
         }
         let version = t.doc.version();
@@ -6576,8 +6663,13 @@ impl App {
             if let Some(raw) = self.raw_diags.get_mut(&path) {
                 raw.remove(source);
             }
-            // Plus rien à filtrer : l'affichage se vide aussi.
-            if let Some(m) = self.tool_diags.get_mut(&path) {
+            // Plus rien à filtrer : l'affichage se vide aussi. Rien à retirer : la liste reste
+            // la même, sans écriture (la vérification SQL d'un fichier sans requête en rend une
+            // vide à chaque frappe ; les diagnostics de l'onglet, 11 000 dans un fichier PHP de
+            // 10 Mo, étaient refaits à chaque image : 6 ms).
+            if self.tool_diags.get(&path).is_some_and(|m| m.contains_key(source))
+                && let Some(m) = self.tool_diags.get_mut(&path)
+            {
                 m.remove(source);
             }
             return;
@@ -6598,7 +6690,7 @@ impl App {
                 let v = e.doc.version();
                 if e.scopes.0 != v || e.scopes.1.is_none() {
                     let t = std::time::Instant::now();
-                    e.scopes = (v, Some(Arc::new(crate::suppress::scopes_of_file(path, &e.doc.rope.to_string(), e.doc.language))));
+                    e.scopes = (v, Some(Arc::new(crate::suppress::scopes_of_rope(path, &e.doc.rope, e.doc.language))));
                     if crate::prof::enabled() {
                         crate::prof::log(&format!("noinspection : {} en {:.2} ms", path.display(), t.elapsed().as_secs_f64() * 1000.0));
                     }
@@ -11395,6 +11487,9 @@ const ASYNC_PARSE_BYTES: u64 = 48 * 1024;
 const PARSE_WAIT: Duration = Duration::from_millis(8);
 /// L'analyse d'un gros fichier, faite sur un autre fil.
 type ParseSlot = Arc<Mutex<Option<Document>>>;
+/// Au-delà (octets), les signatures demandées par l'aide aux paramètres ou la documentation
+/// se calculent sur un autre fil (4 ms par Mo de PHP).
+const SYNC_SIGS_BYTES: usize = 1 << 20;
 /// Les signatures d'un gros fichier, calculées sur un autre fil.
 type SigsSlot = Arc<Mutex<Option<Vec<tenet_core::signature::Signature>>>>;
 

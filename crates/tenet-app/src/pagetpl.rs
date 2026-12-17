@@ -207,6 +207,16 @@ pub fn set_checks(root: &Path, path: &Path, checks: &Checks) -> Result<(), Strin
 /// Ce qui est tu dans `path` (voir [`crate::suppress::Scopes`]) : tout le fichier si une règle
 /// y coupe les contrôles ; sinon, pour un modèle qui n'est pas du HTML, chacun de ses marqueurs.
 /// Le projet est le dossier parent le plus proche qui a un `.tenet/inspections.json`.
+/// Le projet du fichier déclare-t-il une règle qui le couvre (voir [`quiet`]) ?
+pub fn has_rule(path: &Path) -> bool {
+    let Some(root) = path.ancestors().skip(1).find(|a| crate::diagfilter::project_file(a).is_file()) else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(root) else { return false };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    rules(root).iter().any(|r| r.files.is_match(&rel))
+}
+
 pub fn quiet(path: &Path, text: &str) -> crate::suppress::Scopes {
     let Some(root) = path.ancestors().skip(1).find(|a| crate::diagfilter::project_file(a).is_file()) else {
         return Vec::new();

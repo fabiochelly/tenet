@@ -37,6 +37,66 @@ pub fn scopes_of_file(path: &std::path::Path, text: &str, lang: Language) -> Sco
     out
 }
 
+/// [`scopes_of_file`] d'un texte ouvert : sans « noinspection » dans la corde ni règle de
+/// modèle pour le fichier, aucune portée, sans copier le texte (10 Mo copiés à chaque
+/// nouvelle liste de diagnostics du fichier : 10 ms d'image pendant la frappe).
+pub fn scopes_of_rope(path: &std::path::Path, rope: &tenet_core::Rope, lang: Language) -> Scopes {
+    if !mentions(rope, b"noinspection") && !crate::pagetpl::has_rule(path) {
+        return Vec::new();
+    }
+    scopes_of_file(path, &rope.to_string(), lang)
+}
+
+/// La corde contient-elle `word`, à cheval sur des morceaux compris ?
+fn mentions(rope: &tenet_core::Rope, word: &[u8]) -> bool {
+    let finder = memchr::memmem::Finder::new(word);
+    let keep = word.len() - 1;
+    // Les derniers octets vus (moins d'un mot), pour un mot coupé entre deux morceaux.
+    let mut tail: Vec<u8> = Vec::new();
+    for chunk in rope.chunks() {
+        let bytes = chunk.as_bytes();
+        if !tail.is_empty() {
+            let mut joint = tail.clone();
+            joint.extend_from_slice(&bytes[..bytes.len().min(keep)]);
+            if finder.find(&joint).is_some() {
+                return true;
+            }
+        }
+        if finder.find(bytes).is_some() {
+            return true;
+        }
+        if bytes.len() >= keep {
+            tail.clear();
+            tail.extend_from_slice(&bytes[bytes.len() - keep..]);
+        } else {
+            tail.extend_from_slice(bytes);
+            let excess = tail.len().saturating_sub(keep);
+            tail.drain(..excess);
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod rope_tests {
+    /// Le mot trouvé partout dans la corde, même coupé entre deux morceaux ; absent, non.
+    #[test]
+    fn mentions_across_chunks() {
+        let mut text = String::new();
+        for k in 0..3000 {
+            text.push_str(&"x".repeat(k % 37));
+            text.push_str(" code();\n");
+        }
+        let rope = tenet_core::Rope::from_str(&text);
+        assert!(!super::mentions(&rope, b"noinspection"));
+        for at in (0..text.len()).step_by(997) {
+            let mut t = text.clone();
+            t.insert_str(at, "noinspection");
+            assert!(super::mentions(&tenet_core::Rope::from_str(&t), b"noinspection"), "{at}");
+        }
+    }
+}
+
 /// Lignes (incluses) et codes que fait taire chaque commentaire `noinspection`.
 pub fn scopes(text: &str, lang: Language) -> Scopes {
     static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:@|\b)noinspection\s+([A-Za-z0-9_.,:\- ]+)").unwrap());

@@ -827,6 +827,56 @@ mod tests {
     use crate::commands::Cmd;
     use std::time::Duration;
 
+    /// Diagnostics de l'onglet actif : la part des analyseurs gardée à part puis fondue avec
+    /// les erreurs de syntaxe donne exactement la liste refaite en entier (familles qui se
+    /// recoupent, doublons, même position qu'une erreur de syntaxe, ligne en cours de frappe).
+    #[test]
+    fn active_diagnostics_merge_syntax_errors() {
+        use crate::editor::{Diagnostic, Severity};
+        let dir = std::env::temp_dir().join(format!("tenet-active-diags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.php");
+        std::fs::write(&file, "<?php
+foo();
+function f( {
+    echo 1;
+}
+$x = ;
+bar();
+").unwrap();
+        let mut h = Harness::new(&dir, Some(&file));
+        h.open(&file);
+        h.settle(Duration::from_secs(5));
+        let d = |line: usize, col: usize, end_col: usize, severity: Severity, message: &str, source: &'static str| Diagnostic { line, col, end_line: line, end_col, severity, message: message.into(), source, related: Vec::new() };
+        let tools: Vec<(&'static str, Vec<Diagnostic>)> = vec![
+            ("Mago", vec![d(1, 0, 3, Severity::Error, "Fonction inconnue foo [non-existent-function]", "Mago"), d(5, 0, 2, Severity::Weak, "Type [invalid-argument]", "Mago")]),
+            ("PHPStan", vec![d(1, 0, 0, Severity::Error, "Function foo not found. [function.notFound]", "PHPStan"), d(6, 0, 0, Severity::Error, "Function bar not found. [function.notFound]", "PHPStan"), d(5, 0, 0, Severity::Weak, "Type [argument.type]", "PHPStan")]),
+            ("tenet", vec![d(2, 0, 8, Severity::Warning, "Code jamais atteint [unreachable]", "tenet"), d(5, 5, 6, Severity::Weak, "Au même endroit [x]", "tenet")]),
+        ];
+        for (source, list) in tools {
+            h.app.raw_diags.entry(file.clone()).or_default().insert(source, list.clone());
+            h.app.tool_diags.entry(file.clone()).or_default().insert(source, list);
+        }
+        let _ = h.app.diag_rules();
+        for typing in [false, true] {
+            if typing {
+                let t = h.app.editor().unwrap();
+                let p = t.doc.pos(5, 5);
+                t.doc.set_cursor(p, false);
+                t.edited_at = Some(std::time::Instant::now());
+            }
+            h.frame(Vec::new());
+            let got = h.app.active_diagnostics();
+            let Some(super::Tab::Editor(t)) = h.app.tabs.get(h.app.active) else { panic!("pas d'éditeur") };
+            assert!(!t.syntax.1.is_empty(), "pas d'erreur de syntaxe");
+            let want = h.app.compute_active_diagnostics(t, true);
+            assert!(want.len() >= 5);
+            assert_eq!(format!("{:?}", *got), format!("{want:?}"), "frappe : {typing}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Les marques d'héritage suivent leurs déclarations quand des lignes s'insèrent ; des
     /// noms changés les font recalculer.
     #[test]
