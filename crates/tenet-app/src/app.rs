@@ -1366,6 +1366,9 @@ pub struct App {
     tree_reveal: Option<PathBuf>,
     /// Icône de chaque projet (résolue une fois : choisie, détectée, ou aucune).
     project_icons: HashMap<PathBuf, Option<PathBuf>>,
+    /// Les icônes des projets récents cherchées sur un autre fil (une vingtaine d'accès au
+    /// disque par projet) ; arrivées, elles passent dans `project_icons`.
+    icon_lookup: Option<Arc<Mutex<Option<Vec<(PathBuf, Option<PathBuf>)>>>>>,
     /// Le dialogue de fichier ouvert choisit l'icône du projet.
     dialog_for_icon: bool,
     /// L'icône posée sur la fenêtre (pour ne la changer qu'au besoin).
@@ -1616,6 +1619,7 @@ impl App {
             side_active: false,
             tree_reveal: None,
             project_icons: HashMap::new(),
+            icon_lookup: None,
             dialog_for_icon: false,
             window_icon: None,
             tree_flash: None,
@@ -10399,6 +10403,31 @@ impl App {
                     (paths, self.state.recent_projects.len())
                 };
                 let filtered: Vec<usize> = (0..paths.len()).filter(|&i| typed_path || q.is_empty() || search::fuzzy_score(&paths[i].to_string_lossy(), &q).is_some()).collect();
+                // Les icônes des projets récents : cherchées sur un autre fil, montrées dès
+                // qu'elles arrivent.
+                let arrived = self.icon_lookup.as_ref().and_then(|slot| slot.lock().unwrap().take());
+                if let Some(found) = arrived {
+                    self.icon_lookup = None;
+                    self.project_icons.extend(found);
+                }
+                if self.icon_lookup.is_none() {
+                    let missing: Vec<(PathBuf, Option<String>)> = paths[..recent].iter().filter(|p| !self.project_icons.contains_key(*p)).map(|p| (p.clone(), self.state.project_icons.get(p).cloned())).collect();
+                    if !missing.is_empty() {
+                        let slot: Arc<Mutex<Option<Vec<(PathBuf, Option<PathBuf>)>>>> = Default::default();
+                        let (out, ctx) = (slot.clone(), ctx.clone());
+                        let spawned = std::thread::Builder::new().name("icones-projets".into()).spawn(move || {
+                            let found = missing.into_iter().map(|(p, choice)| {
+                                let icon = crate::projicon::resolve(choice.as_ref(), &p);
+                                (p, icon)
+                            });
+                            *out.lock().unwrap() = Some(found.collect());
+                            ctx.request_repaint();
+                        });
+                        if spawned.is_ok() {
+                            self.icon_lookup = Some(slot);
+                        }
+                    }
+                }
                 let rows: Vec<PickRow> = filtered
                     .iter()
                     .map(|&i| {
@@ -10408,9 +10437,9 @@ impl App {
                             detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
                             badge: Some(if i < recent { ("●", theme::ACCENT_TEXT) } else { ("○", theme::FAINT) }),
                             right: if *p == root { "ouvert".into() } else { String::new() },
-                            // Les projets récents seulement : chercher l'icône d'un dossier coûte
-                            // une vingtaine d'accès au disque (une fois par session).
-                            image: (i < recent).then(|| self.project_icons.entry(p.clone()).or_insert_with(|| crate::projicon::resolve(self.state.project_icons.get(p), p)).clone()).flatten(),
+                            // Les projets récents seulement (leurs icônes cherchées plus haut, sur un
+                            // autre fil : une vingtaine d'accès au disque par dossier).
+                            image: (i < recent).then(|| self.project_icons.get(p).cloned().flatten()).flatten(),
                             ..Default::default()
                         }
                     })

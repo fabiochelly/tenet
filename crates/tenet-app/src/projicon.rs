@@ -103,20 +103,67 @@ fn rasterize(path: &Path, px: u32) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
-type Cache = Arc<Mutex<HashMap<(PathBuf, u32, i64), Option<TextureHandle>>>>;
+/// Une icône : en cours de rastérisation (sur un autre fil), ou faite (None : illisible).
+#[derive(Clone)]
+enum Slot {
+    Pending,
+    Ready(Option<TextureHandle>),
+}
+
+/// Les icônes rastérisées, par (fichier, pixels, date) ; et la date de chaque fichier, relue
+/// au plus toutes les deux secondes (une icône dessinée à chaque image ne coûte plus un appel
+/// au système de fichiers par image).
+#[derive(Default)]
+struct Icons {
+    slots: HashMap<(PathBuf, u32, i64), Slot>,
+    dates: HashMap<PathBuf, (std::time::Instant, i64)>,
+}
+
+type Cache = Arc<Mutex<Icons>>;
+
+/// Le délai entre deux lectures de la date d'une icône.
+const DATE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn mtime(path: &Path) -> i64 {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Dessine l'icône dans `rect` ; false si elle ne se lit pas (dessiner autre chose à la place).
+/// Dessine l'icône dans `rect` ; false si elle ne se lit pas (dessiner autre chose à la
+/// place). La lecture et la rastérisation (une dizaine de millisecondes pour un SVG) se font
+/// sur un autre fil : en attendant, rien n'est dessiné à sa place (true), l'image suivante la
+/// montre.
 pub fn paint(ctx: &Context, painter: &egui::Painter, path: &Path, rect: Rect) -> bool {
     let px = (rect.width().max(rect.height()) * ctx.pixels_per_point()).ceil() as u32;
     let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Cache>(Id::unique("project-icons")).clone());
-    let key = (path.to_path_buf(), px, mtime(path));
     let tex = {
         let mut c = cache.lock().unwrap();
-        c.entry(key).or_insert_with(|| rasterize(path, px).map(|img| ctx.load_texture(format!("project-icon-{}-{px}", path.display()), img, TextureOptions::LINEAR))).clone()
+        let date = match c.dates.get(path) {
+            Some((at, date)) if at.elapsed() < DATE_EVERY => *date,
+            _ => {
+                let date = mtime(path);
+                c.dates.insert(path.to_path_buf(), (std::time::Instant::now(), date));
+                date
+            }
+        };
+        let key = (path.to_path_buf(), px, date);
+        match c.slots.get(&key) {
+            Some(Slot::Ready(t)) => t.clone(),
+            Some(Slot::Pending) => return true,
+            None => {
+                c.slots.insert(key.clone(), Slot::Pending);
+                let (ctx2, cache2, owned) = (ctx.clone(), cache.clone(), path.to_path_buf());
+                let spawned = std::thread::Builder::new().name("icone-projet".into()).spawn(move || {
+                    let tex = rasterize(&owned, px).map(|img| ctx2.load_texture(format!("project-icon-{}-{px}", owned.display()), img, TextureOptions::LINEAR));
+                    cache2.lock().unwrap().slots.insert(key, Slot::Ready(tex));
+                    ctx2.request_repaint();
+                });
+                if spawned.is_err() {
+                    c.slots.remove(&(path.to_path_buf(), px, date));
+                    return false;
+                }
+                return true;
+            }
+        }
     };
     let Some(tex) = tex else { return false };
     let [w, h] = tex.resolution();
