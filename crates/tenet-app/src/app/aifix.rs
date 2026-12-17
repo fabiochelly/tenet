@@ -90,7 +90,7 @@ impl App {
                 // Les failles déjà trouvées par les inspections de tenet, sûres, en tête.
                 let mut tenet: Vec<aiask::Finding> = self
                     .active_diagnostics()
-                    .into_iter()
+                    .iter()
                     .filter(|d| d.line >= region.start && d.line < region.end)
                     .filter(|d| crate::suppress::code_of(d).is_some_and(|c| matches!(c, "sql-injection" | "xss" | "command-injection" | "path-injection" | "code-injection")))
                     .map(|d| aiask::Finding { line: d.line, level: 2, problem: crate::diagview::parts(&d.message).text.to_string(), fix: String::new(), tenet: true })

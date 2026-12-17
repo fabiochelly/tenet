@@ -775,7 +775,7 @@ mod tests {
         let mut names: Vec<String> = Vec::new();
         for _ in 0..40 {
             h.settle(Duration::from_millis(250));
-            names = h.app.active_diagnostics().into_iter().filter(|d| d.fades()).map(|d| d.message).collect();
+            names = h.app.active_diagnostics().iter().cloned().filter(|d| d.fades()).map(|d| d.message).collect();
             if !names.is_empty() {
                 break;
             }
