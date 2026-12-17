@@ -98,11 +98,11 @@ pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Fin
         if row_may_fail {
             db_row(flat, &nodes, &kinds, src, out);
         }
-        taint(flat.node(scope), &nodes, &kinds, src, out);
+        taint(flat, flat.node(scope), &nodes, &kinds, src, out);
     }
     flat.walk(0, |_, n, k| {
         match k {
-            "compound_statement" | "case_statement" | "default_statement" | "colon_block" | "program" => unreachable(n, src, out),
+            "compound_statement" | "case_statement" | "default_statement" | "colon_block" | "program" => unreachable(flat, n, src, out),
             "class_declaration" | "enum_declaration" => unused_private(n, src, out),
             "binary_expression" => loose_numeric(n, src, out),
             _ => {}
@@ -226,9 +226,10 @@ fn terminates(n: Node, src: &[u8]) -> bool {
     }
 }
 
-fn unreachable(block: Node, src: &[u8], out: &mut Vec<Finding>) {
-    let mut c = block.walk();
-    let stmts: Vec<Node> = block.named_children(&mut c).filter(|s| !matches!(kind(s), "comment" | "empty_statement")).collect();
+fn unreachable(flat: &Flat, block: Node, src: &[u8], out: &mut Vec<Finding>) {
+    // Les enfants nommés du bloc, lus dans le relevé.
+    let Some(b) = flat.index(block) else { return };
+    let stmts: Vec<Node> = flat.children(b).filter(|&i| !matches!(flat.kind_at(i), "comment" | "empty_statement")).map(|i| flat.node(i)).collect();
     let skip = usize::from(matches!(kind(block), "case_statement" | "default_statement")); // la valeur du case
     for (i, s) in stmts.iter().enumerate().skip(skip) {
         if !terminates(*s, src) {
@@ -396,9 +397,14 @@ fn entry_params(f: Node, src: &[u8]) -> Vec<String> {
 }
 
 /// `n` (dans la condition `top`) n'est que testé pour sa présence : `isset(…)`, `empty(…)`,
-/// `array_key_exists(…)`, `… ?? …`.
-fn presence_only(n: Node, top: Node, src: &[u8]) -> bool {
-    let mut up = n.parent();
+/// `array_key_exists(…)`, `… ?? …`. `flat` : le relevé des nœuds, où lire les parents s'il y
+/// en a un (sinon, dans l'arbre).
+fn presence_only<'t>(flat: Option<&Flat<'t>>, n: Node<'t>, top: Node<'t>, src: &[u8]) -> bool {
+    let parent = |x: Node<'t>| match flat {
+        Some(f) => f.parent(x),
+        None => x.parent(),
+    };
+    let mut up = parent(n);
     while let Some(p) = up {
         let head = text(p, src).trim_start().to_ascii_lowercase();
         if kind(p).contains("isset") || kind(p).contains("empty") || (kind(p) == "function_call_expression" && (head.starts_with("isset") || head.starts_with("empty") || head.starts_with("array_key_exists"))) || (kind(p) == "binary_expression" && op(p, src) == "??") {
@@ -407,7 +413,7 @@ fn presence_only(n: Node, top: Node, src: &[u8]) -> bool {
         if p.id() == top.id() || is_function(p) {
             break;
         }
-        up = p.parent();
+        up = parent(p);
     }
     false
 }
@@ -552,7 +558,7 @@ impl Taint<'_> {
         let mut stack = vec![c];
         while let Some(x) = stack.pop() {
             if let Some((v, k)) = keyed(x, src)
-                && !presence_only(x, c, src)
+                && !presence_only(None, x, c, src)
             {
                 out.push(format!("{v}\0{k}"));
             }
@@ -596,6 +602,18 @@ fn condition_of(n: Node) -> Option<Node> {
 /// Les variables sous `n`, dans l'ordre du texte. Sans récursion (une condition peut être
 /// imbriquée sur des milliers de niveaux).
 fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
+    vars_in_flat(None, n, src, out)
+}
+
+/// [`vars_in`], dans le relevé des nœuds s'il y en a un et que `n` y est (ses descendants y
+/// sont à la suite, dans l'ordre du texte).
+fn vars_in_flat<'s>(flat: Option<&Flat>, n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
+    if let Some(f) = flat
+        && let Some(i) = f.index(n)
+    {
+        out.extend((i..f.end(i)).filter(|&j| f.kind_at(j) == "variable_name").map(|j| text(f.node(j), src)));
+        return;
+    }
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         if kind(n) == "variable_name" {
@@ -607,7 +625,7 @@ fn vars_in<'s>(n: Node, src: &'s [u8], out: &mut Vec<&'s str>) {
     }
 }
 
-fn taint(scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
+fn taint(flat: &Flat, scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
     let mut t = Taint { src, vars: HashMap::new(), params: entry_params(scope, src), clean: HashSet::new(), alias: HashMap::new() };
     // Rien à suivre dans une portée qui ne lit pas la requête.
     if t.params.is_empty() && !nodes.iter().zip(kinds).any(|(n, k)| *k == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
@@ -629,7 +647,7 @@ fn taint(scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<
         // Une variable testée (if, preg_match, in_array, is_numeric…) est considérée vérifiée.
         if let Some(c) = condition_of(n).or_else(|| validates(n, src).then_some(n)) {
             let mut vs = Vec::new();
-            vars_in(c, src, &mut vs);
+            vars_in_flat(Some(flat), c, src, &mut vs);
             for v in vs {
                 t.vars.remove(v);
                 // Une copie d'une clé d'entrée (`$t = $args['t']`) vérifiée : la clé l'est aussi.
@@ -638,16 +656,25 @@ fn taint(scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<
                 }
             }
             // Une clé d'une entrée testée (`is_numeric($args['id'])`, `in_array($_GET['t'], …)`) :
-            // cette clé seule ; `isset` et `empty` ne disent que sa présence.
-            let mut stack = vec![c];
-            while let Some(x) = stack.pop() {
+            // cette clé seule ; `isset` et `empty` ne disent que sa présence. Les nœuds de la
+            // condition dans le relevé (l'ordre n'importe pas : un ensemble).
+            let mut clean = |x: Node| {
                 if let Some((v, k)) = keyed(x, src).filter(|(v, _)| entry(v, &t))
-                    && !presence_only(x, c, src)
+                    && !presence_only(Some(flat), x, c, src)
                 {
                     t.clean.insert((v.to_string(), k.to_string()));
                 }
-                let mut cc = x.walk();
-                stack.extend(x.named_children(&mut cc));
+            };
+            match flat.index(c) {
+                Some(i) => flat.subtree(i).iter().for_each(|x| clean(*x)),
+                None => {
+                    let mut stack = vec![c];
+                    while let Some(x) = stack.pop() {
+                        clean(x);
+                        let mut cc = x.walk();
+                        stack.extend(x.named_children(&mut cc));
+                    }
+                }
             }
             continue;
         }
