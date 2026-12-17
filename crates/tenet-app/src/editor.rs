@@ -1012,6 +1012,11 @@ pub(crate) fn layout_line(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usi
 }
 
 pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)], extras: &LineExtras) -> LaidLine {
+    layout_line_with(m, text, spans, extras, |job| ui.fonts_mut(|f| f.layout_job(job)))
+}
+
+/// Comme [`layout_line_ex`], la mise en page confiée à `lay` (le cache des lignes de la vue).
+fn layout_line_with(m: &Metrics, text: &str, spans: &[(usize, usize, Highlight)], extras: &LineExtras, lay: impl FnOnce(LayoutJob) -> Arc<Galley>) -> LaidLine {
     let mut ghost_ranges: Vec<(usize, usize, Color32)> = Vec::new();
     let wrap = extras.wrap.filter(|w| !w.0.is_empty());
     let mut rows: Vec<(usize, usize)> = Vec::new();
@@ -1177,8 +1182,68 @@ pub(crate) fn layout_line_ex(ui: &Ui, m: &Metrics, text: &str, spans: &[(usize, 
             format: TextFormat { font_id: m.font.clone(), ..Default::default() },
         });
     }
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let galley = lay(job);
     LaidLine { galley, map, inlays: inlay_ranges, emoji, rows }
+}
+
+/// Les mises en page des lignes des éditeurs, gardées d'une image à l'autre (une réserve pour
+/// toutes les vues). Celles d'egui ne vivent qu'une image : une ligne qui revient à l'écran
+/// (défilement en arrière, Page précédente) était remise en page, et la mise en forme d'une
+/// ligne colorée coûte cher (plus d'un million d'instructions pour une ligne de 60 caractères en
+/// cinq couleurs : chaque couleur est mise en forme à part). Les mêmes galeries qu'egui (même
+/// travail, même clé) : le rendu ne change pas.
+#[derive(Default)]
+pub(crate) struct LineGalleys {
+    /// Clé de la mise en page → (dernière image où elle a servi, galerie).
+    map: HashMap<u64, (u32, Arc<Galley>)>,
+    frame: u32,
+    /// Une galerie qu'egui garde tant qu'on la redemande à chaque image : une autre à sa place
+    /// dit que ses mises en page ont été jetées (atlas des glyphes vidé ou refait, polices ou
+    /// échelle changées), et les nôtres, qui pointent dans l'atlas, avec.
+    sentinel: Option<Arc<Galley>>,
+}
+
+impl LineGalleys {
+    /// Au plus tant de lignes gardées (quelques Mo ; une quinzaine d'écrans).
+    const CAP: usize = 600;
+
+    /// La réserve commune (l'interface n'a qu'un fil).
+    fn with<R>(f: impl FnOnce(&mut LineGalleys) -> R) -> R {
+        thread_local! {
+            static GALLEYS: std::cell::RefCell<LineGalleys> = std::cell::RefCell::new(LineGalleys::default());
+        }
+        GALLEYS.with(|g| f(&mut g.borrow_mut()))
+    }
+
+    /// Début d'une image de la vue.
+    fn begin(&mut self, ui: &Ui, font: &FontId) {
+        self.frame = self.frame.wrapping_add(1);
+        let sentinel = ui.fonts_mut(|f| f.layout_no_wrap("Tenet {}".into(), font.clone(), Color32::WHITE));
+        if !self.sentinel.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sentinel)) {
+            self.map.clear();
+        }
+        self.sentinel = Some(sentinel);
+        if self.map.len() > Self::CAP {
+            // Les plus anciennes s'en vont : il en reste la moitié.
+            let mut ages: Vec<u32> = self.map.values().map(|e| self.frame.wrapping_sub(e.0)).collect();
+            let keep = Self::CAP / 2;
+            let (_, &mut limit, _) = ages.select_nth_unstable(keep);
+            let frame = self.frame;
+            self.map.retain(|_, e| frame.wrapping_sub(e.0) < limit);
+        }
+    }
+
+    /// La galerie de `job`, gardée ou mise en page par egui.
+    fn layout(&mut self, ui: &Ui, job: LayoutJob) -> Arc<Galley> {
+        let key = egui::epaint::util::hash((&job, ui.ctx().pixels_per_point().to_bits()));
+        if let Some(e) = self.map.get_mut(&key) {
+            e.0 = self.frame;
+            return e.1.clone();
+        }
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        self.map.insert(key, (self.frame, galley.clone()));
+        galley
+    }
 }
 
 /// Longueur (octets) du prochain « mot » d'une proposition : espaces de tête (saut de ligne
@@ -2768,6 +2833,7 @@ impl EditorView {
         let mut spark_at: Option<Pos2> = None;
         // Les pastilles de couleur de cette image (celles de la précédente ont servi au clic).
         self.color_hits.clear();
+        LineGalleys::with(|g| g.begin(ui, &m.font));
         for (i, &line) in lines.iter().enumerate() {
             let y = rect.top() + line_vrows[i] as f32 * m.line_h - self.scroll.y + ghost_shift(line);
             // Ligne coupée (retour à la ligne) : ses rangées, et le bas de la dernière.
@@ -2836,7 +2902,7 @@ impl EditorView {
                 }
                 _ => ((nrows > 1).then_some((breaks.starts.as_slice(), breaks.indent, m.line_h)), 0.0),
             };
-            let laid = layout_line_ex(ui, m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here, wrap, lead });
+            let laid = layout_line_with(m, &text, spans, &LineExtras { inlays, fade: &fade, ghost: ghost_here, wrap, lead }, |job| LineGalleys::with(|g| g.layout(ui, job)));
             if !wrapping {
                 // Largeur d'une ligne fenêtrée : estimée d'après son nombre de caractères.
                 let w = if win.is_some() { line_len as f32 * m.char_w } else { laid.galley.size().x };
@@ -3373,7 +3439,7 @@ impl EditorView {
                 painter.circle_filled(dot_c, dot_r, crate::widgets::alpha(BREAKPOINT, 0.35));
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             } else {
-                let num = ui.fonts_mut(|f| f.layout_no_wrap((line + 1 + self.line_offset).to_string(), m.font.clone(), color));
+                let num = LineGalleys::with(|g| g.layout(ui, LayoutJob::simple((line + 1 + self.line_offset).to_string(), m.font.clone(), color, f32::INFINITY)));
                 let num_x = rect.left() + gl.num_right - num.size().x;
                 painter.galley(pos2(num_x, y + (m.line_h - num.size().y) / 2.0), num, color);
             }
@@ -5101,6 +5167,43 @@ fn active_block_slow(doc: &Document, line: usize) -> Option<(usize, usize, usize
     let level = open / tab;
     let end = (line + 1..(line + SCAN).min(doc.len_lines())).find(|&l| indent(l).is_some_and(|v| v <= open)).unwrap_or(doc.len_lines());
     Some((level, start, end))
+}
+
+#[cfg(test)]
+mod galley_tests {
+    use super::*;
+
+    /// Les lignes gardées d'une image à l'autre servent tant que l'atlas des glyphes et les
+    /// polices restent ; des polices changées les font refaire.
+    #[test]
+    fn line_galleys_survive_frames_until_fonts_change() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None, None);
+        let mut cache = LineGalleys::default();
+        let font = FontId::monospace(14.0);
+        let job = |t: &str| LayoutJob::simple(t.to_string(), FontId::monospace(14.0), Color32::WHITE, f32::INFINITY);
+        let mut frame = |cache: &mut LineGalleys, text: Option<&str>| {
+            let mut out = None;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                cache.begin(ui, &font);
+                out = text.map(|t| cache.layout(ui, job(t)));
+            });
+            out
+        };
+        let a = frame(&mut cache, Some("$a = 1;")).unwrap();
+        // Une image sans cette ligne : egui l'a oubliée, pas la vue.
+        frame(&mut cache, None);
+        frame(&mut cache, None);
+        let b = frame(&mut cache, Some("$a = 1;")).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        // D'autres polices (la famille à chasse fixe sans sa dernière police de secours) : refaite.
+        let mut defs = ctx.fonts(|f| f.definitions().clone());
+        defs.families.get_mut(&FontFamily::Monospace).unwrap().pop();
+        ctx.set_fonts(defs);
+        frame(&mut cache, None);
+        let c = frame(&mut cache, Some("$a = 1;")).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
 }
 
 #[cfg(test)]
