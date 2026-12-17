@@ -513,6 +513,26 @@ fn container_of<S: Src + ?Sized>(node: Node, src: &S) -> String {
 
 /// La signature d'une déclaration (fonction, méthode, signature d'interface…), s'il en est une.
 pub fn from_node(lang: Language, node: Node, src: &[u8]) -> Option<Signature> {
+    from_node_in(lang, node, src, true)
+}
+
+/// Le type de retour de la déclaration `node` (`from_node(…).ret`, vide sans signature), sans
+/// chercher la classe qui la contient (des remontées dans l'arbre qui ne changent pas le type).
+pub fn ret_of(lang: Language, node: Node, src: &[u8]) -> String {
+    from_node_in(lang, node, src, false).map(|s| s.ret).unwrap_or_default()
+}
+
+/// [`from_node`] sans la classe qui contient la déclaration (`container` vide, et ce qui en
+/// dépend : la sorte, les paramètres en Python), pour qui n'en a pas besoin : les remontées
+/// dans l'arbre qui la trouvent coûtent cher.
+pub fn without_container(lang: Language, node: Node, src: &[u8]) -> Option<Signature> {
+    from_node_in(lang, node, src, false)
+}
+
+/// [`from_node`] ; `container` : chercher la classe qui contient la déclaration (sinon,
+/// `container` reste vide, et ce qui en dépend aussi : la sorte, les paramètres en Python).
+fn from_node_in(lang: Language, node: Node, src: &[u8], container: bool) -> Option<Signature> {
+    let container_of = |node: Node, src: &[u8]| if container { container_of(node, src) } else { String::new() };
     let mut sig = Signature { line: node.start_position().row, ..Default::default() };
     match (lang, node.kind()) {
         (Language::Php, "function_definition" | "method_declaration") => {
@@ -636,9 +656,17 @@ pub fn signatures_in(lang: Language, root: Node, src: &[u8]) -> Vec<Signature> {
 /// pour toutes ses passes) : le même parcours, le parent d'un bloc lu dans le relevé plutôt que
 /// redescendu depuis la racine.
 pub fn signatures_flat(lang: Language, flat: &crate::flat::Flat, src: &[u8]) -> Vec<Signature> {
+    signatures_flat_rets(lang, flat, src).0
+}
+
+/// [`signatures_flat`], et le type de retour de chaque déclaration trouvée, par octet de début
+/// de son nœud : ce que la hiérarchie des types en garde, sans refaire la signature.
+pub fn signatures_flat_rets(lang: Language, flat: &crate::flat::Flat, src: &[u8]) -> (Vec<Signature>, std::collections::HashMap<usize, String>) {
     let mut out = Vec::new();
+    let mut rets = std::collections::HashMap::new();
     flat.walk(0, |i, n, k| {
         if let Some(s) = from_node(lang, n, src) {
+            rets.insert(n.start_byte(), s.ret.clone());
             out.push(s);
         }
         !(matches!(k, "compound_statement" | "statement_block" | "block")
@@ -657,7 +685,7 @@ pub fn signatures_flat(lang: Language, flat: &crate::flat::Flat, src: &[u8]) -> 
             }))
     });
     out.sort_by_key(|s| s.line);
-    out
+    (out, rets)
 }
 
 // ---------------------------------------------------------------- appel sous le curseur

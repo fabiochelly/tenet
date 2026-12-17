@@ -64,8 +64,8 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
-    flat.walk(0, |_, n, k| {
-        if n.is_error() || n.is_missing() {
+    flat.walk(0, |i, n, k| {
+        if flat.broken(i) {
             return false;
         }
         match k {

@@ -91,8 +91,9 @@ pub fn check(text: &str) -> Vec<Diagnostic> {
         }
     }
     // Les écouteurs `message` de la fenêtre (pas ceux d'un worker, qui ne parle qu'à sa page).
+    // Les deux formes d'écouteur contiennent le mot `message` : sans lui, rien à chercher.
     let worker = text.contains("importScripts(") || text.contains("self.postMessage(") || text.contains("self.addEventListener(");
-    if !worker {
+    if !worker && text.contains("message") {
         for m in LISTENER.find_iter(text) {
             // Le corps de l'écouteur : du premier `{` à l'accolade qui le ferme ; un écouteur
             // passé par son nom n'est pas lu.

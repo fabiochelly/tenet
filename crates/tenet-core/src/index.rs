@@ -138,13 +138,14 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         collect_consts(tree.root_node(), text.as_bytes(), &mut symbols);
         lap(&mut clock, 8);
     }
-    let sigs = match &flat {
-        Some(flat) => crate::signature::signatures_flat(lang, flat, text.as_bytes()),
-        None => crate::signature::signatures(&syntax, &rope, lang),
+    // PHP : le type de retour de chaque signature resservi à la hiérarchie des types.
+    let (sigs, rets) = match &flat {
+        Some(flat) => crate::signature::signatures_flat_rets(lang, flat, text.as_bytes()),
+        None => (crate::signature::signatures(&syntax, &rope, lang), Default::default()),
     };
     lap(&mut clock, 3);
     let types = match (syntax.tree(), &flat) {
-        (_, Some(flat)) => crate::hierarchy::type_decls_flat(flat, text.as_bytes()),
+        (_, Some(flat)) => crate::hierarchy::type_decls_flat_with(flat, text.as_bytes(), Some(&rets)),
         (Some(tree), None) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
         _ => Vec::new(),
     };
@@ -198,7 +199,16 @@ fn php_outline(flat: &crate::flat::Flat, text: &str) -> Vec<(ItemKind, String, u
 pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
     let b = text.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
-    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // Les noms comptés, sous une clé en minuscules faite dans un tampon (une allocation par nom
+    // distinct, pas par occurrence) ; le résultat est trié, l'ordre de la table n'y paraît pas.
+    let mut counts: std::collections::HashMap<String, u32, std::hash::BuildHasherDefault<WordHasher>> = Default::default();
+    let mut key = String::new();
+    let mut count = |key: &str| match counts.get_mut(key) {
+        Some(n) => *n += 1,
+        None => {
+            counts.insert(key.to_string(), 1);
+        }
+    };
     let mut i = 0;
     while i < b.len() {
         if !ident(b[i]) || b[i].is_ascii_digit() || (i > 0 && (ident(b[i - 1]) || b[i - 1] == b'$')) {
@@ -226,20 +236,52 @@ pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
         let call = n < b.len() && b[n] == b'(';
         let member = before.ends_with(b"->") || before.ends_with(b"::") || (before.ends_with(b".") && !before.ends_with(b".."));
         let new = before.len() >= 3 && before.ends_with(b"new") && (before.len() == 3 || !ident(before[before.len() - 4]));
-        let decl = ["function", "def", "fn", "fun"].iter().any(|k| before.ends_with(k.as_bytes()) && (before.len() == k.len() || !ident(before[before.len() - k.len() - 1])));
-        if (call || member || new) && !decl {
-            *counts.entry(word.to_ascii_lowercase()).or_default() += 1;
+        let decl = || ["function", "def", "fn", "fun"].iter().any(|k| before.ends_with(k.as_bytes()) && (before.len() == k.len() || !ident(before[before.len() - k.len() - 1])));
+        if (call || member || new) && !decl() {
+            key.clear();
+            key.push_str(word);
+            key.make_ascii_lowercase();
+            count(&key);
         }
         let quote = |c: u8| c == b'\'' || c == b'"' || c == b'`';
         if i + 1 < b.len() && b[i] == b'@' && ident(b[i + 1]) {
-            *counts.entry(format!("{}@", word.to_ascii_lowercase())).or_default() += 1;
+            key.clear();
+            key.push_str(word);
+            key.make_ascii_lowercase();
+            key.push('@');
+            count(&key);
         } else if start > 0 && quote(b[start - 1]) && i < b.len() && b[i] == b[start - 1] {
-            *counts.entry(format!("'{}'", word.to_ascii_lowercase())).or_default() += 1;
+            key.clear();
+            key.push('\'');
+            key.push_str(word);
+            key.make_ascii_lowercase();
+            key.push('\'');
+            count(&key);
         }
     }
     let mut v: Vec<(Box<str>, u32)> = counts.into_iter().map(|(k, n)| (k.into_boxed_str(), n)).collect();
     v.sort();
     v
+}
+
+/// Le hachage des noms de [`references`] : FNV-1a, sans la protection contre les collisions
+/// voulues de celui par défaut (des noms tirés du fichier, comptés puis triés), bien plus court
+/// pour des mots de quelques lettres.
+#[derive(Default)]
+struct WordHasher(u64);
+
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
 }
 
 fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {

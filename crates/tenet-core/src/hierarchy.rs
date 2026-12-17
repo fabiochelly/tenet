@@ -156,7 +156,7 @@ pub fn type_decls(lang: Language, root: Node, src: &[u8]) -> Vec<TypeDecl> {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         let decl = match (lang, n.kind()) {
-            (Language::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration") => php_type(n, src),
+            (Language::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration") => php_type(n, src, None),
             (Language::Python, "class_definition") => py_type(n, src),
             (Language::JavaScript | Language::TypeScript | Language::Tsx, "class_declaration" | "abstract_class_declaration" | "interface_declaration" | "class") => js_type(lang, n, src),
             _ => None,
@@ -174,10 +174,16 @@ pub fn type_decls(lang: Language, root: Node, src: &[u8]) -> Vec<TypeDecl> {
 /// [`type_decls`] d'un fichier PHP dont les nœuds sont déjà relevés (l'index les relève une fois
 /// pour toutes ses passes) : le même parcours, dans le même ordre, sans redescendre l'arbre.
 pub fn type_decls_flat(flat: &crate::flat::Flat, src: &[u8]) -> Vec<TypeDecl> {
+    type_decls_flat_with(flat, src, None)
+}
+
+/// [`type_decls_flat`] ; `rets` : le type de retour des déclarations dont la signature est déjà
+/// faite, par octet de début (voir `signature::signatures_flat_rets`), repris tel quel.
+pub fn type_decls_flat_with(flat: &crate::flat::Flat, src: &[u8], rets: Option<&HashMap<usize, String>>) -> Vec<TypeDecl> {
     let mut out = Vec::new();
     flat.walk(0, |_, n, k| {
         if matches!(k, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration")
-            && let Some(d) = php_type(n, src)
+            && let Some(d) = php_type(n, src, rets)
         {
             out.push(d);
         }
@@ -188,12 +194,16 @@ pub fn type_decls_flat(flat: &crate::flat::Flat, src: &[u8]) -> Vec<TypeDecl> {
     out
 }
 
-fn method_of(lang: Language, m: Node, name: Node, src: &[u8], is_abstract: bool, is_static: bool) -> MethodDecl {
-    let ret = crate::signature::from_node(lang, m, src).map(|s| s.ret).unwrap_or_default();
+/// `rets` : les types de retour déjà connus (voir [`type_decls_flat_with`]).
+fn method_of(lang: Language, m: Node, name: Node, src: &[u8], is_abstract: bool, is_static: bool, rets: Option<&HashMap<usize, String>>) -> MethodDecl {
+    let ret = match rets.and_then(|r| r.get(&m.start_byte())) {
+        Some(r) => r.clone(),
+        None => crate::signature::ret_of(lang, m, src),
+    };
     MethodDecl { name: text(name, src).to_string(), line: name.start_position().row, is_abstract, is_static, ret }
 }
 
-fn php_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
+fn php_type(n: Node, src: &[u8], rets: Option<&HashMap<usize, String>>) -> Option<TypeDecl> {
     let kind = match n.kind() {
         "interface_declaration" => TypeKind::Interface,
         "trait_declaration" => TypeKind::Trait,
@@ -236,7 +246,7 @@ fn php_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
             "method_declaration" => {
                 let Some(nm) = m.child_by_field_name("name") else { continue };
                 let is_abstract = kind == TypeKind::Interface || has_child(m, "abstract_modifier");
-                d.methods.push(method_of(Language::Php, m, nm, src, is_abstract, has_child(m, "static_modifier")));
+                d.methods.push(method_of(Language::Php, m, nm, src, is_abstract, has_child(m, "static_modifier"), rets));
                 // Propriétés promues du constructeur.
                 if text(nm, src).eq_ignore_ascii_case("__construct")
                     && let Some(ps) = m.child_by_field_name("parameters")
@@ -349,7 +359,7 @@ fn py_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
         let Some(nm) = def.child_by_field_name("name") else { continue };
         let is_abstract = decorators.contains("abstractmethod") || (d.kind == TypeKind::Interface);
         let is_static = decorators.contains("staticmethod") || decorators.contains("classmethod");
-        d.methods.push(method_of(Language::Python, def, nm, src, is_abstract, is_static));
+        d.methods.push(method_of(Language::Python, def, nm, src, is_abstract, is_static, None));
         // self.x = Foo(…) / self.x: Foo = … dans __init__.
         if text(nm, src) == "__init__"
             && let Some(b) = def.child_by_field_name("body")
@@ -420,7 +430,7 @@ fn js_type(lang: Language, n: Node, src: &[u8]) -> Option<TypeDecl> {
             "method_definition" | "method_signature" | "abstract_method_signature" => {
                 let Some(nm) = m.child_by_field_name("name") else { continue };
                 let is_abstract = m.kind() != "method_definition";
-                d.methods.push(method_of(lang, m, nm, src, is_abstract, has_child(m, "static")));
+                d.methods.push(method_of(lang, m, nm, src, is_abstract, has_child(m, "static"), None));
             }
             "public_field_definition" | "property_signature" | "field_definition" => {
                 let nm = m.child_by_field_name("name").or_else(|| m.child_by_field_name("property"));
