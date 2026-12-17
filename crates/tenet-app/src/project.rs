@@ -29,8 +29,10 @@
 //!    enregistrement.
 //! 3. **Du texte d'un fichier et des déclarations du projet** (inspections) : une vérification
 //!    de `tenet_core::phpcheck::check`, appelée par le balayage de `inspect::Inspector`, en
-//!    parallèle (rayon) ; ses résultats sont gardés sur disque par fichier, valables tant que le
-//!    fichier et la forme des déclarations PHP du projet (`decls_print`) ne changent pas.
+//!    parallèle (rayon) ; ses résultats sont gardés par fichier (en mémoire et sur disque),
+//!    valables tant que le fichier et les déclarations des noms qu'il a demandés à l'index ne
+//!    changent pas (`inspect::Deps`) : tout ce qu'une vérification lit du projet passe par
+//!    `phpcheck::Lookup`.
 //!
 //! Mesures : `TENET_BENCH_ROOT=<projet> cargo test --profile fast -p tenet-app index_bench --
 //! --ignored --nocapture` (voir `project_bench.rs`).
@@ -252,6 +254,18 @@ impl ProjectIndex {
     /// Fonctions PHP du projet de ce nom, sauf celles du fichier `skip` (relatif).
     pub fn php_functions(&self, key: &str, skip: Option<&Path>) -> Vec<&tenet_core::phpcheck::FnInfo> {
         self.php_fns.get(key).into_iter().flatten().filter(|(p, _)| Some(p.as_path()) != skip).filter_map(|(p, i)| self.files.get(p)?.php.functions.get(*i as usize)).collect()
+    }
+
+    /// Les fonctions PHP de cette clé avec le fichier (relatif) qui déclare chacune, dans l'ordre
+    /// de [`Self::php_functions`].
+    pub fn php_function_decls(&self, key: &str) -> impl Iterator<Item = (&PathBuf, &tenet_core::phpcheck::FnInfo)> {
+        self.php_fns.get(key).into_iter().flatten().filter_map(|(p, i)| Some((p, self.files.get(p)?.php.functions.get(*i as usize)?)))
+    }
+
+    /// Les classes PHP de cette clé avec le fichier (relatif) qui déclare chacune, dans l'ordre
+    /// de [`Self::php_classes`].
+    pub fn php_class_decls(&self, key: &str) -> impl Iterator<Item = (&PathBuf, &tenet_core::phpcheck::ClassInfo)> {
+        self.php_classes.get(key).into_iter().flatten().filter_map(|(p, i)| Some((p, self.files.get(p)?.php.classes.get(*i as usize)?)))
     }
 
     /// Le fichier (relatif à la racine) qui déclare cette classe, rendue par [`Self::php_classes`].

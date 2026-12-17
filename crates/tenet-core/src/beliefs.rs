@@ -85,6 +85,9 @@ pub struct Norms {
     examples: HashMap<String, (PathBuf, u32)>,
     /// L'empreinte des normes actives : quand elle change, tout le projet est revérifié.
     pub print: u64,
+    /// L'empreinte de tout le reste (comptes, exemples) : ce que citent les constats `learned-*`,
+    /// à revérifier quand elle change.
+    pub detail: u64,
 }
 
 fn ratio(ok: u32, bad: u32) -> f64 {
@@ -159,6 +162,23 @@ impl Norms {
         keys.hash(&mut h);
         sql_norm(n.sql).hash(&mut h);
         n.print = h.finish();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for m in [&n.returns, &n.pairs] {
+            let mut v: Vec<(&String, &(u32, u32))> = m.iter().collect();
+            v.sort_unstable();
+            v.hash(&mut h);
+        }
+        n.sql.hash(&mut h);
+        let mut g: Vec<&String> = n.guard_methods.iter().collect();
+        g.sort_unstable();
+        g.hash(&mut h);
+        let mut c: Vec<_> = n.classes.iter().collect();
+        c.sort_unstable();
+        c.hash(&mut h);
+        let mut e: Vec<_> = n.examples.iter().collect();
+        e.sort_unstable();
+        e.hash(&mut h);
+        n.detail = h.finish();
         n
     }
 

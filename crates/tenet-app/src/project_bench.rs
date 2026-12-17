@@ -142,6 +142,29 @@ fn index_bench() {
         save_cache(&cache, &index);
         println!("{:>9.1} ms  enregistrement : cache réécrit (en différé, hors interface)", ms(t));
     }
+
+    // ---- une déclaration changée (une méthode ajoutée à une classe) : avant, tout le projet était
+    // revérifié ; maintenant, les fichiers qui demandent cette classe.
+    let classes: Vec<(PathBuf, String)> = index.files.iter().filter(|(p, _)| p.extension().is_some_and(|e| e == "php")).flat_map(|(p, f)| f.php.classes.iter().map(move |c| (p.clone(), c.name.clone()))).collect();
+    let most = classes.iter().max_by_key(|(p, c)| (index.ref_count(c), std::cmp::Reverse(p.clone()))).cloned();
+    let biggest = classes.iter().max_by_key(|(p, c)| (std::fs::metadata(root.join(p)).map_or(0, |m| m.len()), c.clone())).cloned();
+    let (checked, reused, t) = crate::inspect::resweep_for_bench(&index, &index, &root, cpu_ms);
+    println!("          (processeur {t:.0} ms) rien de changé, tout le projet revu : {checked} fichiers revérifiés, {reused} repris");
+    for (what, picked) in [("la classe la plus citée", most), ("la classe du plus gros fichier", biggest)] {
+        let Some((rel, class)) = picked else { continue };
+        let mut next = ProjectIndex { files: index.files.clone(), stamps: index.stamps.clone(), vendor: index.vendor.clone(), ..Default::default() };
+        let mut f = (*index.files[&rel]).clone();
+        if let Some(c) = f.php.classes.iter_mut().find(|c| c.name == class) {
+            c.methods.push(tenet_core::phpcheck::MethodInfo { f: tenet_core::phpcheck::FnInfo { name: "ajoutee_par_le_banc".into(), ..Default::default() }, ..Default::default() });
+        }
+        next.files.insert(rel.clone(), Arc::new(f));
+        if let Some(s) = next.stamps.get_mut(&rel) {
+            s.nanos = s.nanos.wrapping_add(1);
+        }
+        next.rebuild();
+        let (checked, reused, t) = crate::inspect::resweep_for_bench(&index, &next, &root, cpu_ms);
+        println!("          (processeur {t:.0} ms) méthode ajoutée à {class} ({what}, {}) : {checked} fichiers revérifiés, {reused} repris", rel.display());
+    }
     std::fs::remove_dir_all(&tmp).ok();
 }
 

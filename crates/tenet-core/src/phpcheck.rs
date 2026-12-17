@@ -955,6 +955,84 @@ pub fn check_all<P: AsRef<std::path::Path> + Sync>(files: &[P], look: &dyn Looku
         .collect()
 }
 
+/// Les noms qu'une vérification a demandés à l'index (clés de [`key`]), triés : le résultat d'un
+/// fichier ne dépend du reste du projet que par les déclarations de ces noms (et par les
+/// conventions apprises et composer.lock). Une déclaration changée ailleurs ne fait revérifier
+/// que les fichiers qui l'ont demandée.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    pub functions: Vec<String>,
+    pub classes: Vec<String>,
+}
+
+/// L'index, en notant chaque nom demandé.
+struct Recorder<'a> {
+    look: &'a dyn Lookup,
+    functions: std::sync::Mutex<HashSet<String>>,
+    classes: std::sync::Mutex<HashSet<String>>,
+}
+
+impl Recorder<'_> {
+    fn note(set: &std::sync::Mutex<HashSet<String>>, k: &str) {
+        let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.contains(k) {
+            set.insert(k.to_string());
+        }
+    }
+
+    fn asked(self) -> Asked {
+        let sorted = |m: std::sync::Mutex<HashSet<String>>| {
+            let mut v: Vec<String> = m.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect();
+            v.sort_unstable();
+            v
+        };
+        Asked { functions: sorted(self.functions), classes: sorted(self.classes) }
+    }
+}
+
+impl Lookup for Recorder<'_> {
+    fn functions(&self, k: &str) -> Vec<&FnInfo> {
+        Self::note(&self.functions, k);
+        self.look.functions(k)
+    }
+    fn classes(&self, k: &str) -> Vec<&ClassInfo> {
+        Self::note(&self.classes, k);
+        self.look.classes(k)
+    }
+    fn in_vendor(&self, k: &str) -> bool {
+        self.look.in_vendor(k)
+    }
+    fn norms(&self) -> Option<&crate::beliefs::Norms> {
+        self.look.norms()
+    }
+    fn class_file(&self, c: &ClassInfo) -> Option<std::path::PathBuf> {
+        self.look.class_file(c)
+    }
+    fn function_file(&self, f: &FnInfo) -> Option<std::path::PathBuf> {
+        self.look.function_file(f)
+    }
+}
+
+/// [`check_all`], avec pour chaque fichier les noms demandés à l'index ([`Asked`]).
+pub fn check_all_asked<P: AsRef<std::path::Path> + Sync>(files: &[P], look: &dyn Lookup) -> Vec<(usize, Vec<Finding>, Asked)> {
+    files
+        .par_iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let text = std::fs::read_to_string(p.as_ref()).ok()?;
+            if text.len() > 3 << 20 {
+                return None;
+            }
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&crate::syntax::php_language()).ok()?;
+            let tree = parser.parse(&text, None)?;
+            let rec = Recorder { look, functions: Default::default(), classes: Default::default() };
+            let found = check(tree.root_node(), text.as_bytes(), &rec);
+            Some((i, found, rec.asked()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
