@@ -522,6 +522,13 @@ pub fn ret_of(lang: Language, node: Node, src: &[u8]) -> String {
     from_node_in(lang, node, src, false).map(|s| s.ret).unwrap_or_default()
 }
 
+/// [`from_node`] sans la classe qui contient la déclaration (`container` vide, et ce qui en
+/// dépend : la sorte, les paramètres en Python), pour qui n'en a pas besoin : les remontées
+/// dans l'arbre qui la trouvent coûtent cher.
+pub fn without_container(lang: Language, node: Node, src: &[u8]) -> Option<Signature> {
+    from_node_in(lang, node, src, false)
+}
+
 /// [`from_node`] ; `container` : chercher la classe qui contient la déclaration (sinon,
 /// `container` reste vide, et ce qui en dépend aussi : la sorte, les paramètres en Python).
 fn from_node_in(lang: Language, node: Node, src: &[u8], container: bool) -> Option<Signature> {

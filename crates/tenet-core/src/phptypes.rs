@@ -747,6 +747,8 @@ impl<'a> Extractor<'a> {
         let Some(body) = field(n, "body") else { return Some(c) };
         let mut cur = body.walk();
         let members: Vec<Node> = body.named_children(&mut cur).collect();
+        // Les paramètres (types résolus) de chaque méthode, dans l'ordre : relus par `assigned_props`.
+        let mut params: Vec<Vec<Param>> = Vec::new();
         for m in &members {
             match node_kind(m) {
                 "use_declaration" => c.traits.extend(names_in(*m, self.src).iter().map(|x| resolve_name(x, &self.ns, &self.uses))),
@@ -775,14 +777,15 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 "property_declaration" => self.property(&mut c, *m),
-                "method_declaration" => self.method(&mut c, *m),
+                "method_declaration" => params.push(self.method(&mut c, *m)),
                 _ => {}
             }
         }
         // Propriétés affectées sans être déclarées, et type des propriétés non typées.
+        let mut params = params.into_iter();
         for m in &members {
             if node_kind(m) == "method_declaration" {
-                self.assigned_props(&mut c, *m);
+                self.assigned_props(&mut c, *m, params.next().unwrap_or_default());
             }
         }
         Some(c)
@@ -857,8 +860,11 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    fn method(&self, c: &mut Class, m: Node<'a>) {
-        let Some(sig) = crate::signature::from_node(crate::Language::Php, m, self.src) else { return };
+    /// La méthode `m`, ajoutée aux membres de `c` ; ses paramètres, types résolus (aucun sans
+    /// signature).
+    fn method(&self, c: &mut Class, m: Node<'a>) -> Vec<Param> {
+        // La classe qui la contient, c'est `c` : la signature n'a pas à la chercher.
+        let Some(sig) = crate::signature::without_container(crate::Language::Php, m, self.src) else { return Vec::new() };
         let mut x = Member::new(&sig.name, MemberKind::Method);
         x.vis = vis_of(m, self.src);
         x.is_static = has_child(m, "static_modifier");
@@ -892,7 +898,9 @@ impl<'a> Extractor<'a> {
                 c.members.push(prop);
             }
         }
+        let params = x.params.clone();
         c.members.push(x);
+        params
     }
 
     /// Type de retour d'une fonction sans déclaration : tous ses `return` donnent `$this`
@@ -931,11 +939,10 @@ impl<'a> Extractor<'a> {
     }
 
     /// `$this->x = new X` ou `$this->x = $param` dans les méthodes : le type des propriétés
-    /// non typées, et les propriétés affectées sans être déclarées.
-    fn assigned_props(&self, c: &mut Class, m: Node<'a>) {
+    /// non typées, et les propriétés affectées sans être déclarées. `params` : ceux de la méthode,
+    /// types résolus (code ou phpdoc), tels que [`Self::method`] les a lus.
+    fn assigned_props(&self, c: &mut Class, m: Node<'a>, params: Vec<Param>) {
         let Some(body) = field(m, "body") else { return };
-        // Types des paramètres de la méthode (code ou phpdoc).
-        let params: Vec<Param> = crate::signature::from_node(crate::Language::Php, m, self.src).map(|s| self.resolve_params(s.params)).unwrap_or_default();
         self.walk_from(body, |n, k| {
             if matches!(k, "anonymous_function" | "arrow_function" | "class_declaration") {
                 return false;
