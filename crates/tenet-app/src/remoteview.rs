@@ -505,6 +505,9 @@ impl Remote {
                         item(ui, t("Comparer avec le fichier local"), Icon::Compare, "", RowAct::Compare);
                     }
                     item(ui, t("Copier le chemin"), Icon::Copy, "", RowAct::CopyPath);
+                    if *depth > 0 {
+                        item(ui, t("Copier le chemin relatif"), Icon::Copy, "", RowAct::CopyRelPath);
+                    }
                     item(ui, t("Rafraîchir"), Icon::RotateCw, "", RowAct::Refresh);
                     if *depth > 0 {
                         widgets::sep(ui);
@@ -583,6 +586,12 @@ impl Remote {
                 RowAct::CopyPath => {
                     ctx.copy_text(path.clone());
                     out.push(Action::Message(tr!("Copié : {}", path), false));
+                }
+                RowAct::CopyRelPath => {
+                    // Depuis le dossier racine du déploiement sur le serveur.
+                    let rel = path.strip_prefix(root_dir.as_str()).unwrap_or(&path).trim_start_matches('/').to_string();
+                    ctx.copy_text(rel.clone());
+                    out.push(Action::Message(tr!("Copié : {}", rel), false));
                 }
                 RowAct::Refresh => {
                     let dir = if is_dir { path } else { remote::parent(&path) };
@@ -784,6 +793,7 @@ enum RowAct {
     Download,
     Compare,
     CopyPath,
+    CopyRelPath,
     Refresh,
 }
 

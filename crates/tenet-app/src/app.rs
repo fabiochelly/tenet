@@ -544,6 +544,9 @@ impl ChangeTree {
             let abs = top.join(&path);
             resp.context_menu(|ui| {
                 upload_item(app, ui, abs_files.clone(), ev);
+                if let Some(c) = copy_path_items(ui, &abs, &app.root) {
+                    ev.copied = Some(c);
+                }
                 if !abs_files.is_empty() && widgets::Item::new(t("Sélectionner ses fichiers")).icon(Some(Icon::Check)).show(ui).clicked() {
                     ev.select = Some((abs_files.clone(), SelectHow::Only));
                     ui.close();
@@ -601,6 +604,9 @@ impl ChangeTree {
                 if ui.button(t("Ouvrir")).clicked() {
                     ev.open = Some(path.clone());
                     ui.close();
+                }
+                if let Some(c) = copy_path_items(ui, &path, &app.root) {
+                    ev.copied = Some(c);
                 }
                 if untracked && ui.button(t("Ajouter au .gitignore")).clicked() {
                     ev.ignore = Some((path.clone(), false));
@@ -678,6 +684,8 @@ struct ChangeEvents {
     select: Option<(Vec<PathBuf>, SelectHow)>,
     /// Fichiers à envoyer sur le serveur (chemins absolus).
     upload: Option<Vec<PathBuf>>,
+    /// Chemin copié depuis un menu (pour le message).
+    copied: Option<String>,
 }
 
 /// Comment un clic modifie la sélection de la vue « Modifications ».
@@ -703,6 +711,26 @@ impl SelectHow {
 
 /// L'entrée « envoyer sur le serveur » d'un menu de la vue « Modifications » : `files` (absolus,
 /// les supprimés écartés), si le projet a un déploiement.
+/// « Copier le chemin » (complet) et « Copier le chemin relatif » (depuis la racine du projet)
+/// d'un menu contextuel : le texte copié, pour le message.
+fn copy_path_items(ui: &mut Ui, path: &Path, root: &Path) -> Option<String> {
+    let mut out = None;
+    if widgets::Item::new(t("Copier le chemin")).icon(Some(Icon::Copy)).show(ui).clicked() {
+        out = Some(path.display().to_string());
+    }
+    if let Ok(rel) = path.strip_prefix(root)
+        && !rel.as_os_str().is_empty()
+        && widgets::Item::new(t("Copier le chemin relatif")).icon(Some(Icon::Copy)).show(ui).clicked()
+    {
+        out = Some(rel.display().to_string());
+    }
+    if let Some(s) = &out {
+        ui.ctx().copy_text(s.clone());
+        ui.close();
+    }
+    out
+}
+
 fn upload_item(app: &App, ui: &mut Ui, files: Vec<PathBuf>, ev: &mut ChangeEvents) {
     if app.deploys.of_project(&app.root).is_empty() {
         return;
@@ -7633,6 +7661,9 @@ impl App {
         if let Some(p) = ev.merge {
             self.open_merge(&p);
         }
+        if let Some(c) = ev.copied.take() {
+            self.message = Some((tr!("Copié : {}", c), false));
+        }
         if let Some((p, dir)) = ev.ignore {
             self.add_to_gitignore(ctx, &p, dir);
         }
@@ -8307,6 +8338,7 @@ impl App {
             let targets = if self.tree_sel.len() > 1 && self.tree_sel.contains(&path) { self.tree_sel.clone() } else { vec![path.clone()] };
             let mut delete = false;
             let mut git_op = None;
+            let mut copied = None;
             if is_dir {
                 let mut toggle = false;
                 let mut compare = false;
@@ -8323,6 +8355,7 @@ impl App {
                         compare = true;
                         ui.close();
                     }
+                    copied = copy_path_items(ui, &path, &self.root);
                     git_op = self.git_menu(ui, &path, true);
                     deploy_op = self.deploy_menu(ui, &path, true);
                     ui.separator();
@@ -8365,6 +8398,7 @@ impl App {
                         hex_pick = true;
                         ui.close();
                     }
+                    copied = copy_path_items(ui, &path, &self.root);
                     git_op = self.git_menu(ui, &path, false);
                     deploy_op = self.deploy_menu(ui, &path, false);
                     checks_pick = self.checks_menu(ui, &path);
@@ -8398,6 +8432,9 @@ impl App {
                     Some(false) => *open = Some(path.clone()),
                     None => {}
                 }
+            }
+            if let Some(c) = copied {
+                self.message = Some((tr!("Copié : {}", c), false));
             }
             if let Some(op) = git_op {
                 // Ajout, annulation, retrait du suivi : sur toute la sélection.

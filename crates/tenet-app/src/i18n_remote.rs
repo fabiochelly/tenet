@@ -13,6 +13,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("Connexion à {}…", "Connecting to {}…", "Conectando a {}…"),
     ("Connexion impossible : {}", "Cannot connect: {}", "No se puede conectar: {}"),
     ("Copier le chemin", "Copy path", "Copiar la ruta"),
+    ("Copier le chemin relatif", "Copy relative path", "Copiar la ruta relativa"),
     ("Créé : {}", "Created: {}", "Creado: {}"),
     ("Créer", "Create", "Crear"),
     ("déconnecté", "disconnected", "desconectado"),

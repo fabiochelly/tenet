@@ -136,10 +136,19 @@ pub fn enclosing_fold_start_with(tree: &Tree, line: usize, end_of: EndOf) -> Opt
 /// Erreurs de syntaxe : nœuds ERROR et éléments manquants. Plages en octets.
 pub fn syntax_errors(tree: &Tree, limit: usize) -> Vec<(std::ops::Range<usize>, String)> {
     let mut out = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
+    // Bash : la grammaire ne connaît pas toutes les formes de `${…}` (calcul dans une
+    // sous-chaîne `${f:i++%10:1}`, parenthèses dans `${X:+ (texte)}`) et y voit des erreurs
+    // que bash accepte. Dans une chaîne entre guillemets ou un `${…}`, rien d'autre ne peut être
+    // faux : ces erreurs-là sont écartées (un guillemet ou une accolade non fermés restent
+    // signalés plus haut dans l'arbre).
+    let bash = tree.language().name() == Some("bash");
+    let mut stack = vec![(tree.root_node(), false)];
+    while let Some((node, quiet)) = stack.pop() {
         if out.len() >= limit {
             break;
+        }
+        if quiet && node.is_error() {
+            continue;
         }
         if node.is_missing() {
             out.push((node.start_byte()..node.end_byte(), format!("Syntaxe : « {} » manquant", node.kind())));
@@ -150,9 +159,10 @@ pub fn syntax_errors(tree: &Tree, limit: usize) -> Vec<(std::ops::Range<usize>, 
             continue;
         }
         if node.has_error() {
+            let quiet = quiet || (bash && matches!(node.kind(), "expansion" | "string"));
             let mut cursor = node.walk();
             let children: Vec<Node> = node.children(&mut cursor).collect();
-            stack.extend(children.into_iter().rev());
+            stack.extend(children.into_iter().rev().map(|c| (c, quiet)));
         }
     }
     out.sort_by_key(|(r, _)| r.start);
@@ -172,5 +182,26 @@ mod deep_tests {
             let _ = super::fold_end(&tree, 10);
             let _ = super::fold_end(&tree, 19_999);
         }).unwrap().join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bash_tests {
+    fn errors(text: &str) -> usize {
+        let rope = crate::Rope::from_str(text);
+        let syntax = crate::syntax::Syntax::new(crate::Language::from_path(std::path::Path::new("x.sh")), &rope).unwrap();
+        super::syntax_errors(syntax.tree().unwrap(), 200).len()
+    }
+
+    /// Formes de `${…}` valides pour bash, que la grammaire ne connaît pas : pas d'erreur.
+    #[test]
+    fn bash_expansions_the_grammar_does_not_know() {
+        assert_eq!(errors("printf '%s' \"${f:i++%10:1}\"\n"), 0);
+        assert_eq!(errors("printf '%s\\n' \"${DETAIL:+  ($DETAIL)}\"\n"), 0);
+        assert_eq!(errors("echo \"ok ${PREV:+ (retour : $0 --rollback $PREV)}\"\n"), 0);
+        // Les vraies erreurs restent.
+        assert!(errors("if true; then\n  echo a\n") > 0);
+        assert!(errors("echo \"pas fermé\n") > 0);
+        assert!(errors("case x in\n") > 0);
     }
 }
