@@ -12735,7 +12735,13 @@ mod param_tests {
         at_body(&mut h);
         h.key(egui::Key::Enter, egui::Modifiers::NONE);
         h.text("brand_new(");
-        h.settle(Duration::from_secs(5));
+        // Les signatures d'il y a moins de 300 ms servent : l'image qui les refait est demandée
+        // pour plus tard, ce que `settle` n'attend pas (sous charge, il conclut avant).
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while popup(&mut h).is_none() && std::time::Instant::now() < until {
+            h.settle(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(popup(&mut h).as_deref(), Some("brand_new"));
         let _ = std::fs::remove_dir_all(&dir);
     }
