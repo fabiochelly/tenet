@@ -4046,6 +4046,8 @@ impl App {
                     && let Some(path) = t.doc.path.clone()
                 {
                     let (lang, text) = (t.doc.language, t.doc.rope.to_string());
+                    // Demandé : tout est relancé, même sur un texte déjà analysé.
+                    self.linter.forget(&path);
                     self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
                 self.magod.text(&path, &text);
                 }

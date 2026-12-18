@@ -110,13 +110,23 @@ pub struct Linter {
     pub running: HashMap<(PathBuf, &'static str), Instant>,
     /// Une analyse demandée pendant qu'une autre tournait sur le même fichier : relancée après.
     pending: HashMap<(PathBuf, &'static str), Option<String>>,
+    /// ruff : empreinte du dernier texte analysé par fichier. Le même texte n'est pas réanalysé
+    /// (l'enregistrement qui suit une pause dans la frappe : ruff vient de le lire).
+    sent: HashMap<PathBuf, u64>,
 }
 
 impl Default for Linter {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx, running: HashMap::new(), pending: HashMap::new() }
+        Self { tx, rx, running: HashMap::new(), pending: HashMap::new(), sent: HashMap::new() }
     }
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,8 +174,17 @@ impl Linter {
                 self.pending.insert(key, reads_text(tool).then(|| text.to_string()));
                 continue;
             }
+            // ruff ne dépend que du texte (et de la configuration) : déjà analysé, rien à refaire.
+            if tool == "ruff" && self.sent.get(path) == Some(&text_hash(text)) {
+                continue;
+            }
             self.spawn(ctx, root, path, tool, reads_text(tool).then(|| text.to_string()), settings);
         }
+    }
+
+    /// Oublie les textes déjà analysés de ce fichier : la prochaine demande relance tout (F9).
+    pub fn forget(&mut self, path: &Path) {
+        self.sent.remove(path);
     }
 
     fn spawn(&mut self, ctx: &egui::Context, root: &Path, path: &Path, tool: &'static str, text: Option<String>, settings: &Settings) {
@@ -181,6 +200,11 @@ impl Linter {
             return;
         };
         self.running.insert((path.to_path_buf(), tool), Instant::now());
+        if tool == "ruff"
+            && let Some(t) = &text
+        {
+            self.sent.insert(path.to_path_buf(), text_hash(t));
+        }
         let (tx, ctx, root, path) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), path.to_path_buf());
         let memory = settings.phpstan_memory.clone();
         std::thread::spawn(move || {
@@ -201,14 +225,24 @@ impl Linter {
         for r in &results {
             crate::prof::startup(&format!("analyse {} : résultat ({} ms)", r.source, r.ms));
         }
-        for r in &results {
+        let mut fresh = Vec::with_capacity(results.len());
+        for r in results {
             let key = (r.path.clone(), r.source);
             self.running.remove(&key);
+            if r.error.is_some() && r.source == "ruff" {
+                self.sent.remove(&r.path);
+            }
             if let Some(text) = self.pending.remove(&key) {
                 self.spawn(ctx, root, &r.path, r.source, text, settings);
+                // Le résultat d'un texte déjà dépassé : celui de la relance le remplace bientôt
+                // (pas de soulignements décalés entre les deux).
+                if r.error.is_none() {
+                    continue;
+                }
             }
+            fresh.push(r);
         }
-        results
+        fresh
     }
 }
 
@@ -395,11 +429,7 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
     Ok(match tool {
         "phpstan" => parse_phpstan(&value),
         "ruff" => parse_ruff(&value),
-        "ty" => {
-            let mut list = parse_ty(&value);
-            py_filter(&mut list, path, root, text);
-            list
-        }
+        "ty" => finish_ty(&value, path, root, text),
         "mago" => parse_mago(&value, text.unwrap_or("")),
         "html-validate" => {
             let mut list = parse_html_validate(&value);
@@ -526,6 +556,13 @@ fn parse_mago(v: &Value, text: &str) -> Vec<Diagnostic> {
     out
 }
 
+/// Les constats de ty (format « gitlab »), filtrés.
+fn finish_ty(value: &Value, path: &Path, root: &Path, text: Option<&str>) -> Vec<Diagnostic> {
+    let mut list = parse_ty(value);
+    py_filter(&mut list, path, root, text);
+    list
+}
+
 /// ty (Astral) : format « gitlab », lignes et colonnes à partir de 1.
 fn parse_ty(v: &Value) -> Vec<Diagnostic> {
     let pos = |o: Option<&Value>| {
@@ -536,6 +573,9 @@ fn parse_ty(v: &Value) -> Vec<Diagnostic> {
     v.as_array()
         .into_iter()
         .flatten()
+        // Les avertissements sur la configuration (règle inconnue dans pyproject.toml) visent ce
+        // fichier-là, pas le script.
+        .filter(|d| d.pointer("/location/path").and_then(Value::as_str).is_none_or(|p| p.ends_with(".py") || p.ends_with(".pyi")))
         .map(|d| {
             let p = d.pointer("/location/positions");
             let (line, col) = pos(p.and_then(|p| p.get("begin")));
@@ -653,4 +693,89 @@ fn parse_pyright(v: &Value) -> Vec<Diagnostic> {
             Diagnostic { line, col, end_line, end_col, severity, message, source: "basedpyright", related: Vec::new() }
         })
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Un faux ruff : lit le texte, attend `delay` secondes, ne trouve rien.
+    fn fake_ruff(dir: &Path, delay: &str) -> Settings {
+        std::fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("ruff");
+        std::fs::write(&exe, format!("#!/bin/sh\ncat > /dev/null\nsleep {delay}\necho '[]'\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = Settings::default();
+        s.linters = vec!["ruff".into()];
+        s.tools.insert("ruff".into(), exe.to_string_lossy().into_owned());
+        s
+    }
+
+    fn wait(l: &mut Linter, ctx: &egui::Context, root: &Path, s: &Settings) -> Vec<LintResult> {
+        let mut out = Vec::new();
+        let start = Instant::now();
+        while (!l.running.is_empty() || out.is_empty()) && start.elapsed() < Duration::from_secs(10) {
+            out.extend(l.poll(ctx, root, s));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        out
+    }
+
+    #[test]
+    fn ty_config_warnings_stay_off_the_script() {
+        let v = serde_json::json!([
+            { "check_name": "renamed-rule", "description": "renamed-rule: `unresolved-import` was renamed", "severity": "minor", "location": { "path": "pyproject.toml", "positions": { "begin": { "line": 2, "column": 1 }, "end": { "line": 2, "column": 5 } } } },
+            { "check_name": "unresolved-reference", "description": "unresolved-reference: Name `x` used when not defined", "severity": "major", "location": { "path": "a.py", "positions": { "begin": { "line": 1, "column": 1 }, "end": { "line": 1, "column": 2 } } } },
+        ]);
+        let list = parse_ty(&v);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].message.contains("unresolved-reference"));
+    }
+
+    #[test]
+    fn ruff_is_not_rerun_on_the_same_text() {
+        let dir = std::env::temp_dir().join(format!("tenet-lint-same-{}", std::process::id()));
+        let s = fake_ruff(&dir, "0");
+        let (ctx, mut l, file) = (egui::Context::default(), Linter::default(), dir.join("a.py"));
+        l.request(&ctx, &dir, &file, Language::Python, "x = 1\n", Trigger::Edit, &s);
+        assert_eq!(wait(&mut l, &ctx, &dir, &s).len(), 1);
+        // L'enregistrement du texte que la frappe vient de faire analyser : rien à relancer.
+        l.request(&ctx, &dir, &file, Language::Python, "x = 1\n", Trigger::Save, &s);
+        assert!(l.running.is_empty());
+        // Un autre texte : relancé.
+        l.request(&ctx, &dir, &file, Language::Python, "x = 2\n", Trigger::Edit, &s);
+        assert_eq!(l.running.len(), 1);
+        assert_eq!(wait(&mut l, &ctx, &dir, &s).len(), 1);
+        // Analyse demandée (F9) : relancée même sur le même texte.
+        l.forget(&file);
+        l.request(&ctx, &dir, &file, Language::Python, "x = 2\n", Trigger::Save, &s);
+        assert_eq!(l.running.len(), 1);
+        wait(&mut l, &ctx, &dir, &s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_outdated_result_is_dropped_for_the_rerun() {
+        let dir = std::env::temp_dir().join(format!("tenet-lint-stale-{}", std::process::id()));
+        let s = fake_ruff(&dir, "0.3");
+        let (ctx, mut l, file) = (egui::Context::default(), Linter::default(), dir.join("a.py"));
+        l.request(&ctx, &dir, &file, Language::Python, "x = 1\n", Trigger::Edit, &s);
+        // Pendant l'analyse : deux frappes, une seule relance (le dernier texte).
+        l.request(&ctx, &dir, &file, Language::Python, "x = 12\n", Trigger::Edit, &s);
+        l.request(&ctx, &dir, &file, Language::Python, "x = 123\n", Trigger::Edit, &s);
+        assert_eq!(l.running.len(), 1);
+        let mut results = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) && results.is_empty() {
+            results.extend(l.poll(&ctx, &dir, &s));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Le premier résultat (texte dépassé) n'est pas rendu : seul celui de la relance arrive.
+        assert!(l.running.is_empty());
+        assert_eq!(results.len(), 1);
+        assert_eq!(l.sent.get(&file), Some(&text_hash("x = 123\n")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
