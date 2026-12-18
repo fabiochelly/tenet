@@ -138,7 +138,7 @@ fn file_refs_bytes() {
     let sites: usize = all.iter().map(|r| r.sites.len()).sum();
     let cap: usize = all.iter().map(|r| r.sites.capacity()).sum();
     let callables: usize = all.iter().map(|r| r.callables.len()).sum();
-    let names: std::collections::HashSet<&str> = all.iter().flat_map(|r| r.sites.iter().map(|s| &*s.name)).collect();
+    let names: std::collections::HashSet<&str> = all.iter().flat_map(|r| r.sites.iter().map(|s| r.name(s.name))).collect();
     let classes = all.iter().flat_map(|r| r.sites.iter()).filter(|s| matches!(s.target, RefTarget::Member(Some(_)))).count();
     println!("file_refs : {spent:.0} ms en tout (hors analyse)");
     println!(

@@ -131,7 +131,7 @@ fn callers(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
         // (rang de la fonction appelante) → (ligne du premier appel, nombre)
         let mut by: BTreeMap<Option<u32>, (usize, usize)> = BTreeMap::new();
         for s in &p.refs.sites {
-            if !matches!(s.kind, UsageKind::Call) || target.matches(s).is_none() {
+            if !matches!(s.kind, UsageKind::Call) || target.matches(&p.refs, s).is_none() {
                 continue;
             }
             let e = by.entry(s.caller).or_insert((s.line as usize, 0));
@@ -142,13 +142,13 @@ fn callers(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
             let times = if n > 1 { format!("  ×{n}") } else { String::new() };
             match caller.and_then(|c| p.refs.callables.get(c as usize)) {
                 Some(c) => out.push(NodeData {
-                    label: callable_label(c.class.as_deref(), &c.name),
+                    label: callable_label(c.class.map(|k| p.refs.name(k)), p.refs.name(c.name)),
                     detail: format!("{}:{}{times}", rel.display(), line + 1),
                     icon: if c.class.is_some() { Icon::IjMethod } else { Icon::IjFunction },
                     path: root.join(rel),
                     line,
                     name: name.clone(),
-                    expand: Expand::Callers(CallKey { rel: rel.to_path_buf(), class: c.class.as_deref().map(str::to_string), name: c.name.to_string() }),
+                    expand: Expand::Callers(CallKey { rel: rel.to_path_buf(), class: c.class.map(|k| p.refs.name(k).to_string()), name: p.refs.name(c.name).to_string() }),
                 }),
                 // Code au niveau du fichier (script).
                 None => out.push(NodeData {
@@ -172,13 +172,15 @@ fn callers(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
 fn callees(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch::RefCache, root: &Path, key: &CallKey) -> Vec<NodeData> {
     let Some(family) = Family::of(Language::from_path(&key.rel)) else { return Vec::new() };
     let Some(p) = cache.get(index, root, &key.rel, None) else { return Vec::new() };
-    let Some(me) = p.refs.callables.iter().position(|c| c.class.as_deref() == key.class.as_deref() && family.same(&c.name, &key.name)) else { return Vec::new() };
+    let Some(me) = p.refs.callables.iter().position(|c| c.class.map(|k| p.refs.name(k)) == key.class.as_deref() && family.same(p.refs.name(c.name), &key.name)) else { return Vec::new() };
     let h = &index.hierarchy;
     let mut out: Vec<NodeData> = Vec::new();
     for s in p.refs.sites.iter().filter(|s| s.caller == Some(me as u32) && matches!(s.kind, UsageKind::Call | UsageKind::New)) {
-        let node = match (&s.target, s.kind) {
+        let s_name = p.refs.name(s.name);
+        let node = match (s.target, s.kind) {
             (RefTarget::Member(Some(c)), _) => {
-                let decl = h.find_one(family, c, Some(&key.rel)).and_then(|id| h.resolve_method(id, &s.name));
+                let c = p.refs.name(c);
+                let decl = h.find_one(family, c, Some(&key.rel)).and_then(|id| h.resolve_method(id, s_name));
                 match decl {
                     Some(m) => {
                         let t = &h.types[m.type_id];
@@ -193,11 +195,11 @@ fn callees(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
                             expand: Expand::Callees(CallKey { rel: t.path.to_path_buf(), class: Some(t.decl.name.clone()), name: d.name.clone() }),
                         }
                     }
-                    None => NodeData { label: callable_label(Some(c), &s.name), detail: t("hors du projet").into(), icon: Icon::IjMethod, path: root.join(&key.rel), line: s.line as usize, name: s.name.to_string(), expand: Expand::None },
+                    None => NodeData { label: callable_label(Some(c), s_name), detail: t("hors du projet").into(), icon: Icon::IjMethod, path: root.join(&key.rel), line: s.line as usize, name: s_name.to_string(), expand: Expand::None },
                 }
             }
-            (RefTarget::Member(None), _) => NodeData { label: format!("?->{}()", s.name), detail: t("receveur inconnu").into(), icon: Icon::IjMethod, path: root.join(&key.rel), line: s.line as usize, name: s.name.to_string(), expand: Expand::None },
-            (RefTarget::Function, _) => match index.lookup(&s.name).into_iter().find(|x| x.kind == tenet_core::index::SymbolKind::Function) {
+            (RefTarget::Member(None), _) => NodeData { label: format!("?->{s_name}()"), detail: t("receveur inconnu").into(), icon: Icon::IjMethod, path: root.join(&key.rel), line: s.line as usize, name: s_name.to_string(), expand: Expand::None },
+            (RefTarget::Function, _) => match index.lookup(s_name).into_iter().find(|x| x.kind == tenet_core::index::SymbolKind::Function) {
                 Some(f) => NodeData {
                     label: callable_label(None, &f.name),
                     detail: format!("{}:{}", f.path.display(), f.line + 1),
@@ -209,7 +211,7 @@ fn callees(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
                 },
                 None => continue,
             },
-            (RefTarget::Class, UsageKind::New) => match h.find_one(family, &s.name, None) {
+            (RefTarget::Class, UsageKind::New) => match h.find_one(family, s_name, None) {
                 Some(id) => {
                     let mut n = type_node(root, h, id, Expand::None);
                     n.label = format!("new {}", n.label);
