@@ -562,13 +562,13 @@ impl Hierarchy {
         // Ordre stable (fichier, ligne) : les résultats ne dépendent pas de l'ordre des fichiers.
         h.types.sort_by(|a, b| a.path.cmp(&b.path).then(a.decl.line.cmp(&b.decl.line)));
         for (i, t) in h.types.iter().enumerate() {
-            h.by_key.entry((t.family, key(t.family, &t.decl.name))).or_default().push(i);
+            h.by_key.entry((t.family, key(t.family, &t.decl.name))).or_insert_with(|| Vec::with_capacity(1)).push(i);
             for (s, rel) in &t.decl.supers {
                 let k = key(t.family, s);
                 if k.is_empty() || k == key(t.family, &t.decl.name) {
                     continue;
                 }
-                h.subs.entry((t.family, k)).or_default().push((i, *rel));
+                h.subs.entry((t.family, k)).or_insert_with(|| Vec::with_capacity(1)).push((i, *rel));
             }
         }
         h

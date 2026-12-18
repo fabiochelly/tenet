@@ -62,6 +62,12 @@ pub struct SymbolRef {
 /// Nom → (fichier, rang de la déclaration dans le fichier), triés par fichier puis par rang.
 type Table = HashMap<String, Vec<(Arc<Path>, u32)>>;
 
+/// La liste d'un nouveau nom d'une table, à la place d'une entrée : la plupart des noms n'en
+/// ont qu'une, et un vecteur en réserve quatre à son premier ajout.
+fn one<T>() -> Vec<T> {
+    Vec::with_capacity(1)
+}
+
 /// Noms du projet pour la complétion, avec leur ordre sans tenir compte de la casse : les noms
 /// qui commencent par un préfixe se trouvent par dichotomie, sans parcourir ni copier la liste.
 #[derive(Default, Debug)]
@@ -165,7 +171,7 @@ impl ProjectIndex {
                 let mut sig_names: HashMap<String, Vec<(Arc<Path>, u32)>> = HashMap::new();
                 for (_, f, path) in sorted {
                     for (i, s) in f.sigs.iter().enumerate() {
-                        sig_names.entry(s.name.to_ascii_lowercase()).or_default().push((path.clone(), i as u32));
+                        sig_names.entry(s.name.to_ascii_lowercase()).or_insert_with(one).push((path.clone(), i as u32));
                     }
                 }
                 sig_names
@@ -174,10 +180,10 @@ impl ProjectIndex {
                 let (mut fns, mut classes): (Table, Table) = Default::default();
                 for (_, f, path) in sorted {
                     for (i, x) in f.php.functions.iter().enumerate() {
-                        fns.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
+                        fns.entry(tenet_core::phpcheck::key(&x.name)).or_insert_with(one).push((path.clone(), i as u32));
                     }
                     for (i, x) in f.php.classes.iter().enumerate() {
-                        classes.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
+                        classes.entry(tenet_core::phpcheck::key(&x.name)).or_insert_with(one).push((path.clone(), i as u32));
                     }
                 }
                 (fns, classes)
@@ -187,10 +193,10 @@ impl ProjectIndex {
                 // La variable globale gardée est la première affectée, dans l'ordre des chemins.
                 for (_, f, path) in sorted {
                     for (i, c) in f.phpt.classes.iter().enumerate() {
-                        tc.entry(tenet_core::phptypes::key(&c.fqn)).or_default().push((path.clone(), i as u32));
+                        tc.entry(tenet_core::phptypes::key(&c.fqn)).or_insert_with(one).push((path.clone(), i as u32));
                     }
                     for (i, x) in f.phpt.functions.iter().enumerate() {
-                        tf.entry(tenet_core::phptypes::key(&x.fqn)).or_default().push((path.clone(), i as u32));
+                        tf.entry(tenet_core::phptypes::key(&x.fqn)).or_insert_with(one).push((path.clone(), i as u32));
                     }
                     for (name, class) in &f.phpt.globals {
                         tg.entry(name.clone()).or_insert_with(|| class.clone());
