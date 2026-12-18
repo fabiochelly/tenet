@@ -236,6 +236,12 @@ impl Harness {
         // TENET_BENCH_SETTINGS=fichier : des réglages (ceux de l'utilisateur, sans ses clés).
         let base = std::env::var_os("TENET_BENCH_SETTINGS").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<crate::settings::Settings>(&t).ok()).unwrap_or_default();
         let settings = crate::settings::Settings { ai_completion: false, ..base };
+        // Comme eframe avant de créer l'application : l'échelle de l'écran est connue du
+        // contexte (le style en dépend : pas de hinting des polices au-delà de 1,5).
+        ctx.input_mut(|i| {
+            i.raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(screen().2), ..Default::default() });
+            i.pixels_per_point = screen().2;
+        });
         theme::apply_style(&ctx, settings.ui_font_size, settings.code_font_size);
         noise(&ctx);
         load();
