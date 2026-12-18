@@ -460,6 +460,15 @@ pub fn release_pool_memory() {
     rayon::spawn_broadcast(|_| unsafe { mi_collect(true) });
 }
 
+/// Réveille l'interface pour un résultat arrivé d'un autre fil et lu avant d'être dessiné dans
+/// l'image (début de l'image, ou avant le dessin de ce qu'il change) : une seule image.
+/// `request_repaint` en vaut deux (egui repeint une seconde fois « pour laisser les choses se
+/// stabiliser »), la seconde identique à la première ; une demande avec délai n'en vaut qu'une.
+/// Un résultat lu après le dessin (fin de l'image) garde `request_repaint`.
+pub fn wake_once(ctx: &egui::Context) {
+    ctx.request_repaint_after(std::time::Duration::from_millis(1));
+}
+
 /// Le fil appelant passe en priorité basse (index, recherche, usages) : il ne prend plus le
 /// processeur au fil de l'interface quand les cœurs sont tous occupés. Linux : `nice` 10 pour ce
 /// seul fil ; macOS : qualité de service « utility » (et les cœurs économes) ; Windows : mode
