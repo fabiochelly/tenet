@@ -481,7 +481,9 @@ impl<'a> Infer<'a> {
             }
         }
         // Fermeture : `function () use ($x)` et les fonctions fléchées voient la portée parente.
-        if self.funcs().contains(&scope.kind()) && scope.parent().is_some() {
+        // `Node::parent` (une descente depuis la racine) en dernier : la plupart des portées
+        // (fonctions, méthodes) ne voient pas la portée parente.
+        if self.funcs().contains(&scope.kind()) {
             let captures = match scope.kind() {
                 "arrow_function" => self.lang == Language::Php || !self.t(scope).is_empty(),
                 "anonymous_function" | "anonymous_function_creation_expression" => {
@@ -491,7 +493,7 @@ impl<'a> Infer<'a> {
                 "function_expression" | "function" | "lambda" => true,
                 _ => false,
             };
-            if captures {
+            if captures && scope.parent().is_some() {
                 return None;
             }
         }

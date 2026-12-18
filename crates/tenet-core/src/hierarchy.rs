@@ -157,20 +157,43 @@ pub fn element_type(ty: &str) -> Option<String> {
 
 /// Les types déclarés dans un fichier.
 pub fn type_decls(lang: Language, root: Node, src: &[u8]) -> Vec<TypeDecl> {
+    type_decls_with(lang, root, src, None)
+}
+
+/// [`type_decls`] ; `rets` : le type de retour des déclarations dont la signature est déjà faite,
+/// par octet de début (voir `signature::signatures_in_rets`), repris tel quel.
+///
+/// Python : un sous-arbre dont le texte ne contient pas le mot `class` n'est pas parcouru (le
+/// mot-clé ouvre toute déclaration de classe, dans son étendue) : le corps de la plupart des
+/// fonctions, des milliers de nœuds par fichier. Le parcours garde le même ordre.
+pub fn type_decls_with(lang: Language, root: Node, src: &[u8], rets: Option<&HashMap<usize, String>>) -> Vec<TypeDecl> {
     let mut out = Vec::new();
+    // Python : les places du mot `class`, triées.
+    let starts: Option<Vec<usize>> = (lang == Language::Python).then(|| {
+        let r = root.byte_range();
+        let r = r.start.min(src.len())..r.end.min(src.len());
+        memchr::memmem::find_iter(&src[r.clone()], b"class").map(|i| r.start + i).collect()
+    });
+    let mentions = |n: Node| match &starts {
+        Some(s) => {
+            let r = n.byte_range();
+            s.get(s.partition_point(|&x| x < r.start)).is_some_and(|&x| x < r.end)
+        }
+        None => true,
+    };
     let mut stack = vec![root];
+    let mut c = root.walk();
     while let Some(n) = stack.pop() {
         let decl = match (lang, n.kind()) {
-            (Language::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration") => php_type(n, src, None),
-            (Language::Python, "class_definition") => py_type(n, src),
+            (Language::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration") => php_type(n, src, rets),
+            (Language::Python, "class_definition") => py_type(n, src, rets),
             (Language::JavaScript | Language::TypeScript | Language::Tsx, "class_declaration" | "abstract_class_declaration" | "interface_declaration" | "class") => js_type(lang, n, src),
             _ => None,
         };
         if let Some(d) = decl {
             out.push(d);
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c).filter(|ch| !matches!(ch.kind(), "comment" | "string" | "encapsed_string")));
+        stack.extend(n.named_children(&mut c).filter(|ch| !matches!(ch.kind(), "comment" | "string" | "encapsed_string") && mentions(*ch)));
     }
     out.sort_by_key(|d| d.line);
     out
@@ -317,7 +340,7 @@ pub fn doc_var(comment: &str) -> Option<(String, Option<String>)> {
     Some((first.to_string(), name))
 }
 
-fn py_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
+fn py_type(n: Node, src: &[u8], rets: Option<&HashMap<usize, String>>) -> Option<TypeDecl> {
     let name = n.child_by_field_name("name")?;
     let mut d = TypeDecl { name: text(name, src).to_string(), line: name.start_position().row, ..Default::default() };
     if let Some(sup) = n.child_by_field_name("superclasses") {
@@ -364,7 +387,7 @@ fn py_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
         let Some(nm) = def.child_by_field_name("name") else { continue };
         let is_abstract = decorators.contains("abstractmethod") || (d.kind == TypeKind::Interface);
         let is_static = decorators.contains("staticmethod") || decorators.contains("classmethod");
-        d.methods.push(method_of(Language::Python, def, nm, src, is_abstract, is_static, None));
+        d.methods.push(method_of(Language::Python, def, nm, src, is_abstract, is_static, rets));
         // self.x = Foo(…) / self.x: Foo = … dans __init__.
         if text(nm, src) == "__init__"
             && let Some(b) = def.child_by_field_name("body")
@@ -541,6 +564,27 @@ pub struct Hierarchy {
     by_key: Arc<HashMap<(Family, String), Vec<usize>>>,
     /// Clé d'un parent → ses enfants directs, avec le lien.
     subs: Arc<HashMap<(Family, String), Vec<(usize, Rel)>>>,
+    /// Les noms des propriétés typées de tous les types, relevés à la première demande.
+    prop_names: NameSet,
+    /// Les clés des méthodes dont le type de retour est connu, de même.
+    ret_names: NameSet,
+}
+
+/// Des noms tirés des types (voir [`Hierarchy::has_prop_name`], [`Hierarchy::has_ret_name`]),
+/// relevés à la première demande : sans effet sur l'égalité.
+#[derive(Default)]
+struct NameSet(std::sync::OnceLock<rustc_hash::FxHashSet<Box<str>>>);
+
+impl PartialEq for NameSet {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for NameSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NameSet")
+    }
 }
 
 /// Les tables de noms de la hiérarchie : clé d'un type → ses rangs, clé d'un parent → ses
@@ -598,7 +642,7 @@ impl Hierarchy {
         // Ordre stable (fichier, ligne) : les résultats ne dépendent pas de l'ordre des fichiers.
         types.sort_by(|a, b| a.path.cmp(&b.path).then(a.decl.line.cmp(&b.decl.line)));
         let (by_key, subs) = maps(&types);
-        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs) }
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: NameSet::default(), ret_names: NameSet::default() }
     }
 
     /// Une nouvelle hiérarchie : celle-ci avec les types de ces fichiers remplacés (une liste
@@ -632,10 +676,10 @@ impl Hierarchy {
         }
         types.extend_from_slice(&self.types[at..]);
         if same_shape {
-            return Hierarchy { types, by_key: self.by_key.clone(), subs: self.subs.clone() };
+            return Hierarchy { types, by_key: self.by_key.clone(), subs: self.subs.clone(), prop_names: NameSet::default(), ret_names: NameSet::default() };
         }
         let (by_key, subs) = maps(&types);
-        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs) }
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: NameSet::default(), ret_names: NameSet::default() }
     }
 
     /// Les types de ce nom.
@@ -710,17 +754,84 @@ impl Hierarchy {
         out
     }
 
+    /// Un type du projet a-t-il une propriété de ce nom dont le type est connu ? Sinon,
+    /// inutile de la chercher dans les ancêtres de chaque type d'un nom (des centaines de
+    /// parcours pour une propriété Python posée hors de `__init__`, presque toujours).
+    pub fn has_prop_name(&self, name: &str) -> bool {
+        let names = self.prop_names.0.get_or_init(|| self.types.iter().flat_map(|t| t.decl.props.iter()).filter(|(_, ty)| !ty.is_empty()).map(|(n, _)| n.as_str().into()).collect());
+        names.contains(name.trim_start_matches('$'))
+    }
+
+    /// Un type du projet a-t-il une méthode de ce nom dont le type de retour est connu ? Sinon,
+    /// aucune méthode de ce nom n'a de retour à donner, quel que soit le type qui la reçoit
+    /// (Python sans annotations : presque toutes).
+    pub fn has_ret_name(&self, family: Family, name: &str) -> bool {
+        let names = self.ret_names.0.get_or_init(|| self.types.iter().flat_map(|t| t.decl.methods.iter().filter(|m| !m.ret.is_empty()).map(|m| key(t.family, &m.name).into())).collect());
+        names.contains(key(family, name).as_str())
+    }
+
     /// Tous les ancêtres, les plus proches d'abord.
     pub fn ancestors(&self, id: usize) -> Vec<usize> {
-        self.walk(id, |i| self.supers(i).into_iter().map(|x| x.0).collect())
+        self.walk(id, |i, out| {
+            let t = &self.types[i];
+            for (s, _) in &t.decl.supers {
+                out.push(self.find(t.family, s));
+            }
+        })
     }
 
     /// Tous les descendants, les plus proches d'abord.
     pub fn descendants(&self, id: usize) -> Vec<usize> {
-        self.walk(id, |i| self.subs(i).into_iter().map(|x| x.0).collect())
+        self.walk(id, |i, out| {
+            let t = &self.types[i];
+            if let Some(l) = self.subs.get(&(t.family, key(t.family, &t.decl.name))) {
+                out.push(l);
+            }
+        })
     }
 
-    fn walk(&self, id: usize, next: impl Fn(usize) -> Vec<usize>) -> Vec<usize> {
+    /// Le parcours en largeur de `ancestors` et `descendants` : les voisins de chaque type sont
+    /// les listes que `groups` donne (parents, enfants : par nom, partagées par tous les types
+    /// de ce nom), sans le type lui-même ni les doublons ; un type paraît à sa première place,
+    /// 5001 au plus.
+    ///
+    /// Les mêmes réponses que la file de tous les voisins, dédoublonnée à la sortie (la manière
+    /// d'avant, gardée par les essais), sans ses répétitions : un type n'y entre qu'une fois, et
+    /// une liste déjà versée ne l'est plus (tous ses types y sont déjà entrés, sauf celui qui
+    /// l'a versée, déjà vu). Des centaines de classes Python du même nom (`Model`, `Meta`,
+    /// `TestCase` dans Django) versaient chacune les centaines d'autres à chaque pas : un
+    /// dixième de seconde par appel, à chaque type demandé par l'inférence.
+    fn walk<'s, T: Walked + 's>(&'s self, id: usize, groups: impl Fn(usize, &mut Vec<&'s [T]>)) -> Vec<usize> {
+        let mut seen: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+        seen.insert(id);
+        let mut poured: rustc_hash::FxHashSet<*const T> = rustc_hash::FxHashSet::default();
+        let mut out = Vec::new();
+        let mut todo: VecDeque<usize> = VecDeque::new();
+        let mut lists = Vec::new();
+        let mut expand = |i: usize, todo: &mut VecDeque<usize>, seen: &mut rustc_hash::FxHashSet<usize>| {
+            lists.clear();
+            groups(i, &mut lists);
+            for l in lists.iter() {
+                if l.is_empty() || !poured.insert(l.as_ptr()) {
+                    continue;
+                }
+                todo.extend(l.iter().map(|x| x.id()).filter(|&x| seen.insert(x)));
+            }
+        };
+        expand(id, &mut todo, &mut seen);
+        while let Some(i) = todo.pop_front() {
+            if out.len() > 5000 {
+                break;
+            }
+            out.push(i);
+            expand(i, &mut todo, &mut seen);
+        }
+        out
+    }
+
+    /// Le parcours d'avant (essais) : la file de tous les voisins, dédoublonnée à la sortie.
+    #[cfg(test)]
+    fn walk_naive(&self, id: usize, next: impl Fn(usize) -> Vec<usize>) -> Vec<usize> {
         let mut seen: HashSet<usize> = HashSet::from([id]);
         let mut out = Vec::new();
         let mut todo: VecDeque<usize> = next(id).into();
@@ -750,7 +861,44 @@ impl Hierarchy {
     }
 
     /// Les méthodes parentes de `name` dans `id` : sur chaque branche, la plus proche.
+    ///
+    /// Comme `walk`, un type n'entre qu'une fois dans la file, et une liste de parents déjà
+    /// versée ne l'est plus : les mêmes réponses que la file de tous les parents, dédoublonnée
+    /// à la sortie (`super_methods_naive`, essais).
     pub fn super_methods(&self, id: usize, name: &str) -> Vec<MethodTarget> {
+        let mut out = Vec::new();
+        let mut queued: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+        queued.insert(id);
+        let mut poured: rustc_hash::FxHashSet<*const usize> = rustc_hash::FxHashSet::default();
+        let mut todo: VecDeque<usize> = VecDeque::new();
+        let mut expand = |i: usize, todo: &mut VecDeque<usize>| {
+            let t = &self.types[i];
+            for (s, _) in &t.decl.supers {
+                let l = self.find(t.family, s);
+                if !l.is_empty() && poured.insert(l.as_ptr()) {
+                    todo.extend(l.iter().copied().filter(|&x| queued.insert(x)));
+                }
+            }
+        };
+        expand(id, &mut todo);
+        // Les types sortis de la file, `id` compris.
+        let mut seen = 1;
+        while let Some(i) = todo.pop_front() {
+            seen += 1;
+            if seen > 5000 {
+                break;
+            }
+            match self.target(i, name) {
+                Some(m) => out.push(m),
+                None => expand(i, &mut todo),
+            }
+        }
+        out
+    }
+
+    /// `super_methods` d'avant (essais).
+    #[cfg(test)]
+    fn super_methods_naive(&self, id: usize, name: &str) -> Vec<MethodTarget> {
         let mut out = Vec::new();
         let mut seen: HashSet<usize> = HashSet::from([id]);
         let mut todo: VecDeque<usize> = self.supers(id).into_iter().map(|x| x.0).collect();
@@ -818,6 +966,23 @@ impl Hierarchy {
     }
 }
 
+/// Un élément des listes de voisins de `Hierarchy::walk` : un type, avec son lien ou non.
+trait Walked {
+    fn id(&self) -> usize;
+}
+
+impl Walked for usize {
+    fn id(&self) -> usize {
+        *self
+    }
+}
+
+impl Walked for (usize, Rel) {
+    fn id(&self) -> usize {
+        self.0
+    }
+}
+
 /// Ce que l'inférence de types demande au projet, vu depuis la hiérarchie et les signatures
 /// des fonctions (`fn_ret`).
 pub struct ProjectTypes<'a> {
@@ -828,10 +993,20 @@ pub struct ProjectTypes<'a> {
 
 impl crate::typeinfer::Types for ProjectTypes<'_> {
     fn method_ret(&self, class: &str, method: &str) -> Option<String> {
+        // Aucune méthode de ce nom n'a de type de retour : aucune réponse, sans parcourir les
+        // ancêtres de chaque type du nom (202 classes Migration dans Django : des millisecondes
+        // par demande).
+        if !self.h.has_ret_name(self.family, method) {
+            return None;
+        }
         self.h.find(self.family, class).iter().find_map(|&id| self.h.resolve_method(id, method).map(|m| self.h.method_decl(m).ret.clone()).filter(|r| !r.is_empty()))
     }
 
     fn prop_type(&self, class: &str, prop: &str) -> Option<String> {
+        // Aucun type n'en a de ce nom : aucune réponse, sans parcourir les ancêtres.
+        if !self.h.has_prop_name(prop) {
+            return None;
+        }
         self.h.find(self.family, class).iter().find_map(|&id| {
             std::iter::once(id).chain(self.h.ancestors(id)).find_map(|t| self.h.types[t].prop(prop).filter(|p| !p.is_empty()).map(str::to_string))
         })
@@ -964,6 +1139,187 @@ final class Ring extends Circle { function area(): float { return 2.0; } }
         let js = decls(Language::JavaScript, "class A extends B { m() {} static s() {} }\n");
         assert_eq!(js[0].supers, vec![("B".to_string(), Rel::Extends)]);
         assert!(js[0].methods[1].is_static);
+    }
+
+    /// Des classes Python du même nom par dizaines (`Model`, `Meta(Parent.Meta)` qui se nomme
+    /// lui-même pour parent, `TestCase`), des cycles, plusieurs parents : ancêtres et
+    /// descendants de chaque type, les mêmes, dans le même ordre, que par la file d'avant.
+    #[test]
+    fn walk_same_as_naive() {
+        let mut files: Vec<(PathBuf, Vec<TypeDecl>)> = Vec::new();
+        for i in 0..40 {
+            let mut src = String::from("from django.db import models\nfrom django.test import TestCase\n");
+            src.push_str("class Model(models.Model):\n    class Meta:\n        abstract = True\n");
+            src.push_str(&format!("class Author{}(Model, mod.Mixin{}):\n    class Meta(Model.Meta):\n        pass\n    def save(self):\n        pass\n", i % 7, i % 3));
+            src.push_str(&format!("class TestCase(TestCase):\n    pass\nclass Tests{i}(TestCase, Author{}):\n    def test(self):\n        pass\n", i % 5));
+            src.push_str(&format!("class Mixin{}(Tests{}):\n    pass\nclass Loop{i}(Loop{}):\n    pass\n", i % 3, (i + 1) % 40, (i + 1) % 40));
+            files.push((PathBuf::from(format!("m{i}.py")), decls(Language::Python, &src)));
+        }
+        let h = Hierarchy::build(files.iter().map(|(p, d)| (p.as_path(), Family::Python, d.as_slice())));
+        assert!(h.types.len() > 200);
+        let mut long = 0;
+        for id in 0..h.types.len() {
+            let up = h.ancestors(id);
+            assert_eq!(up, h.walk_naive(id, |i| h.supers(i).into_iter().map(|x| x.0).collect()), "ancêtres de {id}");
+            assert_eq!(h.descendants(id), h.walk_naive(id, |i| h.subs(i).into_iter().map(|x| x.0).collect()), "descendants de {id}");
+            for m in ["test", "save", "absent"] {
+                assert_eq!(h.super_methods(id, m), h.super_methods_naive(id, m), "{m} de {id}");
+            }
+            long = long.max(up.len());
+        }
+        assert!(long > 100, "{long}");
+    }
+
+    /// Banc : ancêtres et descendants de chaque type d'un dossier, comparés à la file d'avant.
+    ///
+    ///   TENET_DIR=<dossier> cargo test --profile fast -p tenet-core --lib walk_same_on_project -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn walk_same_on_project() {
+        use rayon::prelude::*;
+        let Some(dir) = std::env::var_os("TENET_DIR") else { return };
+        let mut files = Vec::new();
+        let mut stack = vec![PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if Family::of(Language::from_path(&p)).is_some() {
+                    files.push(p);
+                }
+            }
+        }
+        let decls: Vec<(PathBuf, Family, Vec<TypeDecl>)> = files
+            .par_iter()
+            .filter_map(|p| {
+                let src = std::fs::read_to_string(p).ok().filter(|s| s.len() <= 3 << 20)?;
+                let lang = Language::from_path(p);
+                Some((p.clone(), Family::of(lang)?, decls(lang, &src)))
+            })
+            .collect();
+        let h = Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        let n: usize = (0..h.types.len())
+            .into_par_iter()
+            .map(|id| {
+                let up = h.ancestors(id);
+                assert_eq!(up, h.walk_naive(id, |i| h.supers(i).into_iter().map(|x| x.0).collect()), "ancêtres de {id}");
+                let down = h.descendants(id);
+                assert_eq!(down, h.walk_naive(id, |i| h.subs(i).into_iter().map(|x| x.0).collect()), "descendants de {id}");
+                for m in h.types[id].decl.methods.iter().map(|m| m.name.as_str()).chain(["absent"]) {
+                    assert_eq!(h.super_methods(id, m), h.super_methods_naive(id, m), "{m} de {id}");
+                }
+                up.len() + down.len()
+            })
+            .sum();
+        eprintln!("{} types, {n} ancêtres et descendants : les mêmes", h.types.len());
+    }
+
+    /// `type_decls` d'avant : tout l'arbre parcouru, le type de retour de chaque méthode
+    /// refait.
+    fn type_decls_naive(lang: Language, root: Node, src: &[u8]) -> Vec<TypeDecl> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let decl = match (lang, n.kind()) {
+                (Language::Python, "class_definition") => py_type(n, src, None),
+                _ => None,
+            };
+            if let Some(d) = decl {
+                out.push(d);
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c).filter(|ch| !matches!(ch.kind(), "comment" | "string" | "encapsed_string")));
+        }
+        out.sort_by_key(|d| d.line);
+        out
+    }
+
+    /// Python : les classes trouvées sans parcourir les sous-arbres sans le mot `class`, les
+    /// types de retour repris des signatures, sont celles d'avant : classes imbriquées dans des
+    /// fonctions, décorées, deux sur une ligne, le mot dans une chaîne, un commentaire, un nom,
+    /// fichiers coupés.
+    #[test]
+    fn python_type_decls_same_as_naive() {
+        let py = "# class Commentee:\n@dataclass\nclass A(B, metaclass=M):\n    x: Foo = None\n    s = 'class S: pass'\n    @abstractmethod\n    def run(self) -> Bar:\n        \"\"\"Run.\n\n        Returns:\n            Baz: un baz.\n        \"\"\"\n        class Local(A):\n            def l(self) -> 'Local':\n                pass\n        return Local\n    def __init__(self):\n        self.repo = Repo()\n        self.classe = 1\ndef f():\n    def g():\n        class Deep(Protocol):\n            def d(self): ...\n    subclass = 1\nclass X: pass\nif x: \n    class Y(X): pass\nclass\n";
+        let mut cases: Vec<String> = vec![py.to_string()];
+        cases.extend((1..py.len()).step_by(3).filter(|&c| py.is_char_boundary(c)).map(|c| py[..c].to_string()));
+        for src in &cases {
+            let rope = ropey::Rope::from_str(src);
+            let s = crate::syntax::Syntax::new(Language::Python, &rope).unwrap();
+            let root = s.tree().unwrap().root_node();
+            let want = format!("{:?}", type_decls_naive(Language::Python, root, src.as_bytes()));
+            assert_eq!(format!("{:?}", type_decls(Language::Python, root, src.as_bytes())), want, "{src}");
+            let (_, rets) = crate::signature::signatures_in_rets(Language::Python, root, src.as_bytes());
+            assert_eq!(format!("{:?}", type_decls_with(Language::Python, root, src.as_bytes(), Some(&rets))), want, "{src}");
+        }
+        assert_eq!(decls(Language::Python, py).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["A", "Local", "Deep", "X", "Y"]);
+    }
+
+    /// Le type d'une propriété : le même qu'en parcourant les ancêtres de chaque type du nom,
+    /// que le nom soit celui d'une propriété typée du projet ou non (PHP avec ou sans `$`,
+    /// propriété sans type avant une autre du même nom).
+    #[test]
+    fn prop_type_same_as_naive() {
+        use crate::typeinfer::Types;
+        let py = decls(Language::Python, "class Base:\n    repo: Repo = None\n    def __init__(self):\n        self.items = Items()\n        self.n = 1\nclass Child(Base):\n    other: 'Other'\nclass Child(Unknown):\n    pass\n");
+        let php = decls(Language::Php, "<?php\nclass P { /** @var Repo */ protected $repo; private Clock $clock; }\nclass Q extends P { public $plain; }\n");
+        let (a, b) = (PathBuf::from("a.py"), PathBuf::from("b.php"));
+        let h = Hierarchy::build([(a.as_path(), Family::Python, py.as_slice()), (b.as_path(), Family::Php, php.as_slice())]);
+        let none = |_: &str| None;
+        for family in [Family::Python, Family::Php] {
+            let t = ProjectTypes { h: &h, family, fn_ret: &none };
+            for class in ["Base", "Child", "P", "Q", "Missing"] {
+                for prop in ["repo", "$repo", "items", "n", "other", "clock", "$clock", "plain", "$plain", "absent", ""] {
+                    let naive = h.find(family, class).iter().find_map(|&id| std::iter::once(id).chain(h.ancestors(id)).find_map(|x| h.types[x].prop(prop).filter(|p| !p.is_empty()).map(str::to_string)));
+                    assert_eq!(t.prop_type(class, prop), naive, "{family:?} {class} {prop}");
+                }
+            }
+        }
+        assert_eq!(ProjectTypes { h: &h, family: Family::Python, fn_ret: &none }.prop_type("Child", "items"), Some("Items".into()));
+        assert!(!h.has_prop_name("absent") && h.has_prop_name("repo"));
+    }
+
+    /// Le retour d'une méthode : le même qu'en résolvant la méthode sur chaque type du nom, que
+    /// le nom soit celui d'une méthode au retour connu ou non (casse PHP, méthode sans type de
+    /// retour d'un côté, avec de l'autre, héritée).
+    #[test]
+    fn method_ret_same_as_naive() {
+        use crate::typeinfer::Types;
+        let py = decls(Language::Python, "class Base:\n    def run(self) -> Repo:\n        pass\n    def go(self):\n        pass\nclass Child(Base):\n    def go(self) -> 'Child':\n        pass\nclass Child(Other):\n    def run(self):\n        pass\n");
+        let php = decls(Language::Php, "<?php\nclass P { function Find(): Repo {} function plain() {} /** @return Clock */ function clock() {} }\nclass Q extends P { function find() {} }\n");
+        let (a, b) = (PathBuf::from("a.py"), PathBuf::from("b.php"));
+        let h = Hierarchy::build([(a.as_path(), Family::Python, py.as_slice()), (b.as_path(), Family::Php, php.as_slice())]);
+        let none = |_: &str| None;
+        for family in [Family::Python, Family::Php] {
+            let t = ProjectTypes { h: &h, family, fn_ret: &none };
+            for class in ["Base", "Child", "P", "Q", "Missing"] {
+                for m in ["run", "go", "Run", "find", "FIND", "Find", "plain", "clock", "absent", "", "ns\\Find"] {
+                    let naive = h.find(family, class).iter().find_map(|&id| h.resolve_method(id, m).map(|x| h.method_decl(x).ret.clone()).filter(|r| !r.is_empty()));
+                    assert_eq!(t.method_ret(class, m), naive, "{family:?} {class} {m}");
+                }
+            }
+        }
+        assert_eq!(ProjectTypes { h: &h, family: Family::Php, fn_ret: &none }.method_ret("Q", "clock"), Some("Clock".into()));
+    }
+
+    /// Plus de 5001 ancêtres : le parcours s'arrête au même endroit.
+    #[test]
+    fn walk_cap_same_as_naive() {
+        let mut src = String::new();
+        for i in 0..5100 {
+            src.push_str(&format!("class C{i}(C{}, Shared):\n    pass\nclass Shared(C{}):\n    pass\n", i + 1, (i * 7) % 5100));
+        }
+        let d = decls(Language::Python, &src);
+        let p = PathBuf::from("big.py");
+        let h = Hierarchy::build([(p.as_path(), Family::Python, d.as_slice())]);
+        for id in [0, 1, 2, 5000, h.types.len() - 1] {
+            let up = h.ancestors(id);
+            assert_eq!(up, h.walk_naive(id, |i| h.supers(i).into_iter().map(|x| x.0).collect()));
+            assert_eq!(h.descendants(id), h.walk_naive(id, |i| h.subs(i).into_iter().map(|x| x.0).collect()));
+            assert_eq!(h.super_methods(id, "absent"), h.super_methods_naive(id, "absent"));
+        }
+        assert_eq!(h.ancestors(0).len(), 5001);
     }
 
     #[test]

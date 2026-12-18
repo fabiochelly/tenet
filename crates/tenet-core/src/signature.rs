@@ -499,40 +499,64 @@ fn py_params(params: Node, src: &[u8], skip_self: bool) -> Vec<Param> {
     out
 }
 
+/// Les sortes de nœuds dont un membre prend le nom pour classe (voir [`container_of`]).
+fn is_container(kind: &str) -> bool {
+    matches!(kind, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" | "class_definition" | "class" | "abstract_class_declaration")
+}
+
 /// Nom de la classe (ou interface) qui contient un nœud.
 fn container_of<S: Src + ?Sized>(node: Node, src: &S) -> String {
     let mut up = node.parent();
     while let Some(p) = up {
-        if matches!(p.kind(), "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration" | "class_definition" | "class" | "abstract_class_declaration") {
-            return p.child_by_field_name("name").map(|n| txt(n, src).into_owned()).unwrap_or_default();
+        if is_container(p.kind()) {
+            return container_name(p, src);
         }
         up = p.parent();
     }
     String::new()
 }
 
+/// Le nom d'une classe trouvée par [`container_of`].
+fn container_name<S: Src + ?Sized>(class: Node, src: &S) -> String {
+    class.child_by_field_name("name").map(|n| txt(n, src).into_owned()).unwrap_or_default()
+}
+
+/// La classe qui contient une déclaration : à chercher en remontant l'arbre, déjà connue (le
+/// plus proche ancêtre de `is_container`, None sans tel ancêtre), ou sans intérêt.
+#[derive(Clone, Copy)]
+enum Container<'t> {
+    Find,
+    Known(Option<Node<'t>>),
+    Skip,
+}
+
 /// La signature d'une déclaration (fonction, méthode, signature d'interface…), s'il en est une.
 pub fn from_node(lang: Language, node: Node, src: &[u8]) -> Option<Signature> {
-    from_node_in(lang, node, src, true)
+    from_node_in(lang, node, src, Container::Find)
 }
 
 /// Le type de retour de la déclaration `node` (`from_node(…).ret`, vide sans signature), sans
 /// chercher la classe qui la contient (des remontées dans l'arbre qui ne changent pas le type).
 pub fn ret_of(lang: Language, node: Node, src: &[u8]) -> String {
-    from_node_in(lang, node, src, false).map(|s| s.ret).unwrap_or_default()
+    from_node_in(lang, node, src, Container::Skip).map(|s| s.ret).unwrap_or_default()
 }
 
 /// [`from_node`] sans la classe qui contient la déclaration (`container` vide, et ce qui en
 /// dépend : la sorte, les paramètres en Python), pour qui n'en a pas besoin : les remontées
 /// dans l'arbre qui la trouvent coûtent cher.
 pub fn without_container(lang: Language, node: Node, src: &[u8]) -> Option<Signature> {
-    from_node_in(lang, node, src, false)
+    from_node_in(lang, node, src, Container::Skip)
 }
 
-/// [`from_node`] ; `container` : chercher la classe qui contient la déclaration (sinon,
-/// `container` reste vide, et ce qui en dépend aussi : la sorte, les paramètres en Python).
-fn from_node_in(lang: Language, node: Node, src: &[u8], container: bool) -> Option<Signature> {
-    let container_of = |node: Node, src: &[u8]| if container { container_of(node, src) } else { String::new() };
+/// [`from_node`] ; `container` : la classe qui contient la déclaration, à chercher ou déjà
+/// connue (`Skip` : `container` reste vide, et ce qui en dépend aussi : la sorte, les
+/// paramètres en Python).
+fn from_node_in(lang: Language, node: Node, src: &[u8], container: Container) -> Option<Signature> {
+    let container_of = |node: Node, src: &[u8]| match container {
+        Container::Find => container_of(node, src),
+        Container::Known(class) => class.map(|c| container_name(c, src)).unwrap_or_default(),
+        Container::Skip => String::new(),
+    };
     let mut sig = Signature { line: node.start_position().row, ..Default::default() };
     match (lang, node.kind()) {
         (Language::Php, "function_definition" | "method_declaration") => {
@@ -619,15 +643,35 @@ pub fn signatures(syntax: &Syntax, rope: &Rope, lang: Language) -> Vec<Signature
 }
 
 pub fn signatures_in(lang: Language, root: Node, src: &[u8]) -> Vec<Signature> {
+    signatures_walk(lang, root, src, None)
+}
+
+/// [`signatures_in`], et le type de retour de chaque déclaration trouvée, par octet de début de
+/// son nœud : ce que la hiérarchie des types en garde, sans refaire la signature (voir
+/// `hierarchy::type_decls_with`).
+pub fn signatures_in_rets(lang: Language, root: Node, src: &[u8]) -> (Vec<Signature>, std::collections::HashMap<usize, String>) {
+    let mut rets = std::collections::HashMap::new();
+    let sigs = signatures_walk(lang, root, src, Some(&mut rets));
+    (sigs, rets)
+}
+
+/// Le parcours de [`signatures_in`]. Le parent de chaque nœud et la classe qui le contient (le
+/// plus proche ancêtre de `is_container`) viennent du parcours : `Node::parent` redescend depuis
+/// la racine de l'arbre, deux fois au moins par méthode.
+fn signatures_walk(lang: Language, root: Node, src: &[u8], mut rets: Option<&mut std::collections::HashMap<usize, String>>) -> Vec<Signature> {
     let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if let Some(s) = from_node(lang, n, src) {
+    let mut stack: Vec<(Node, Option<Node>, Option<Node>)> = vec![(root, None, None)];
+    let mut c = root.walk();
+    while let Some((n, parent, class)) = stack.pop() {
+        if let Some(s) = from_node_in(lang, n, src, Container::Known(class)) {
+            if let Some(r) = rets.as_deref_mut() {
+                r.insert(n.start_byte(), s.ret.clone());
+            }
             out.push(s);
         }
         // Pas de descente dans les corps de fonctions : seules les déclarations comptent.
         if matches!(n.kind(), "compound_statement" | "statement_block" | "block")
-            && n.parent().is_some_and(|p| {
+            && parent.is_some_and(|p| {
                 matches!(
                     p.kind(),
                     "function_definition"
@@ -643,9 +687,9 @@ pub fn signatures_in(lang: Language, root: Node, src: &[u8]) -> Vec<Signature> {
         {
             continue;
         }
-        let mut c = n.walk();
+        let class = if is_container(n.kind()) { Some(n) } else { class };
         for ch in n.named_children(&mut c) {
-            stack.push(ch);
+            stack.push((ch, Some(n), class));
         }
     }
     out.sort_by_key(|s| s.line);
@@ -1237,6 +1281,61 @@ mod tests {
         assert_eq!(calls[0].name, "str_replace");
         assert_eq!(calls[0].args.iter().map(|a| a.1).collect::<Vec<_>>(), [true, false, true]);
         assert_eq!(&src[calls[0].args[2].0..calls[0].args[2].0 + 3], "'c'");
+    }
+
+    /// Le parcours d'avant : la classe de chaque déclaration cherchée en remontant l'arbre, le
+    /// parent de chaque bloc par `Node::parent`.
+    fn signatures_naive(lang: Language, root: Node, src: &[u8]) -> Vec<Signature> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            if let Some(s) = from_node(lang, n, src) {
+                out.push(s);
+            }
+            if matches!(n.kind(), "compound_statement" | "statement_block" | "block")
+                && n.parent().is_some_and(|p| matches!(p.kind(), "function_definition" | "method_declaration" | "function_declaration" | "method_definition" | "arrow_function" | "function_expression" | "anonymous_function" | "generator_function_declaration"))
+            {
+                continue;
+            }
+            let mut c = n.walk();
+            for ch in n.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        out.sort_by_key(|s| s.line);
+        out
+    }
+
+    /// Les signatures, et les types de retour par octet de début, les mêmes que par le parcours
+    /// d'avant : classes imbriquées, fonctions dans des fonctions, décorateurs, fichiers coupés.
+    #[test]
+    fn signatures_same_as_naive() {
+        let py = "import x\n@dec\nclass A(B):\n    \"\"\"Doc.\"\"\"\n    def m(self, a: int = 1, *args) -> Foo:\n        \"\"\"Fait m.\n\n        Returns:\n            Bar: le bar.\n        \"\"\"\n        def inner(y):\n            class Local:\n                def l(self): pass\n        return 1\n    class Inner:\n        @staticmethod\n        def s(cls, b) -> 'A':\n            pass\n    if True:\n        def cond(self): pass\ndef free(a, /, b, *, c):\n    return a\nclass E:\n    pass\n";
+        let php = "<?php\nclass K extends P {\n  /** @return Foo */\n  function a() { $f = function () {}; }\n  function b(): int { return 1; }\n}\ninterface I { function i(); }\nfunction free() { class Late { function l() {} } }\n";
+        let ts = "class A { m(): number { return 1; } }\ninterface I { f(a: string): void; p: number; }\nfunction g() { class L { h() {} } }\nconst k = (a) => a;\n";
+        for (lang, src) in [(Language::Python, py), (Language::Php, php), (Language::TypeScript, ts)] {
+            let mut cases: Vec<String> = vec![src.to_string()];
+            cases.extend((1..src.len()).step_by(5).filter(|&c| src.is_char_boundary(c)).map(|c| src[..c].to_string()));
+            for src in &cases {
+                let t = parse(lang, src);
+                let want = signatures_naive(lang, t.root_node(), src.as_bytes());
+                assert_eq!(format!("{:?}", signatures_in(lang, t.root_node(), src.as_bytes())), format!("{want:?}"), "{src}");
+                let (sigs, rets) = signatures_in_rets(lang, t.root_node(), src.as_bytes());
+                assert_eq!(format!("{sigs:?}"), format!("{want:?}"));
+                // Le retour de chaque déclaration, tel que la hiérarchie le calcule sans signature.
+                let mut stack = vec![t.root_node()];
+                while let Some(n) = stack.pop() {
+                    if let Some(r) = rets.get(&n.start_byte())
+                        && from_node(lang, n, src.as_bytes()).is_some()
+                    {
+                        assert_eq!(*r, ret_of(lang, n, src.as_bytes()));
+                    }
+                    let mut c = n.walk();
+                    stack.extend(n.named_children(&mut c));
+                }
+            }
+            assert!(!signatures_in(lang, parse(lang, src).root_node(), src.as_bytes()).is_empty());
+        }
     }
 
     #[test]
