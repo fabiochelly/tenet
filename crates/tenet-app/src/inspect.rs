@@ -231,14 +231,18 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
     let key = tenet_core::index_cache::Key::current();
     let mut prints = Prints::new(ix);
     let mut reused: Vec<(PathBuf, Vec<Diagnostic>)> = Vec::new();
-    let (rels, gone): (Vec<&PathBuf>, Vec<PathBuf>) = match only {
-        Some((changed, gone)) => (changed.iter().collect(), gone.clone()),
+    // `dropped` : des résultats connus n'ont pas été repris (fichiers disparus, environnement
+    // changé) ; avec les fichiers vérifiés, ce qui oblige à réécrire les résultats sur disque.
+    let (rels, gone, dropped): (Vec<&PathBuf>, Vec<PathBuf>, bool) = match only {
+        Some((changed, gone)) => (changed.iter().collect(), gone.clone(), false),
         None => {
             let mut r = results.lock().unwrap();
             let mut known = std::mem::take(&mut r.files);
+            let mut dropped = false;
             if first {
                 known = disk_file(root).and_then(|f| tenet_core::index_cache::load_tagged::<Saved>(&f, DISK_MAGIC, &key, false)).filter(|(tag, _)| *tag == env).map(|(_, e)| e).unwrap_or_default();
             } else if r.env != env {
+                dropped = !known.is_empty();
                 known.clear();
             }
             r.env = env;
@@ -252,7 +256,9 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
                     _ => todo.push(p),
                 }
             }
-            (todo, Vec::new())
+            // Ceux qui restent ne sont plus dans le projet (ou plus en PHP).
+            dropped |= !known.is_empty();
+            (todo, Vec::new(), dropped)
         }
     };
     let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
@@ -273,7 +279,8 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
     for g in &gone {
         r.files.remove(g);
     }
-    if (!rels.is_empty() || !gone.is_empty() || only.is_none())
+    // Au lancement, tout repris tel quel du disque : rien à réécrire.
+    if (!rels.is_empty() || !gone.is_empty() || dropped)
         && let Some(f) = disk_file(root)
     {
         let _ = tenet_core::index_cache::save_tagged(&f, DISK_MAGIC, &key, r.env, r.files.iter().map(|(p, (s, d))| (p.as_path(), *s, d)));
