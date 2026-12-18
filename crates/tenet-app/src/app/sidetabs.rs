@@ -232,7 +232,14 @@ fn foot_group(ui: &mut Ui, items: &[Foot]) -> Option<usize> {
         let h = widgets::ease(&ctx, resp.id, resp.hovered());
         let alpha = if f.on { 1.0 } else { IDLE + (HOVER - IDLE) * h };
         let ir = Rect::from_center_size(c.center(), vec2(14.0, 14.0));
-        icons::paint(ui.painter(), f.icon, ir, f.color.gamma_multiply(alpha));
+        // Active : un fond teinté de sa couleur, et l'icône plus vive (elle restait terne).
+        let color = if f.on {
+            ui.painter().rect_filled(c.shrink2(vec2(1.0, 3.0)), 5.0, theme::mix(bg, f.color, 0.28));
+            theme::mix(f.color, Color32::WHITE, 0.25)
+        } else {
+            f.color.gamma_multiply(alpha)
+        };
+        icons::paint(ui.painter(), f.icon, ir, color);
         if let Some(d) = f.dot {
             let p = pos2(c.right() - 6.0, c.top() + 4.0);
             ui.painter().circle_filled(p, 3.4, bg);

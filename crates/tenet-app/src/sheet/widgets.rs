@@ -148,11 +148,6 @@ impl<'a> Item<'a> {
         self.checked = on;
         self
     }
-    pub fn submenu(mut self) -> Self {
-        self.submenu = true;
-        self
-    }
-
     /// A row 30 tall, padding 7 × 10, radius 5: label left, shortcut (or ✓ / ›) right.
     /// The hover fill eases in (90 ms).
     pub fn show(self, ui: &mut Ui, p: &Palette) -> Response {
@@ -216,54 +211,6 @@ pub fn width(ui: &mut Ui, w: f32) {
     ui.set_min_width(w);
     ui.set_max_width(w);
     ui.spacing_mut().item_spacing.y = 0.0;
-}
-
-/// A label with a joined group of buttons at its right (`Row: [Go to… | Card]`):
-/// returns the index of the button clicked. Icons as the menu items' (14 px in the buttons).
-pub fn row_buttons(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, buttons: &[(Option<Icon>, &str, bool)]) -> Option<usize> {
-    let w = ui.available_width().max(ui.min_size().x);
-    let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-    let y = r.center().y;
-    let mut lx = r.min.x + 10.0;
-    if let Some(i) = icon {
-        icons::paint(ui.painter(), i, Rect::from_min_size(pos2(lx, y - 8.0), vec2(16.0, 16.0)), p.txt_mut);
-        lx += 26.0;
-    }
-    ui.painter().text(pos2(lx, y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), p.txt_hi);
-    let font = FontId::proportional(12.5);
-    let widths: Vec<f32> = buttons.iter().map(|(i, t, _)| (ui.painter().layout_no_wrap(t.to_string(), font.clone(), p.txt_hi).size().x + 20.0 + if i.is_some() { 20.0 } else { 0.0 }).round()).collect();
-    let total: f32 = widths.iter().sum();
-    let group = Rect::from_min_size(pos2(snap(ui.ctx(), r.max.x - 4.0 - total), y - 12.0), vec2(total, 24.0));
-    let mut x = group.min.x;
-    let mut hit = None;
-    for (k, ((i, t, enabled), bw)) in buttons.iter().zip(&widths).enumerate() {
-        let br = Rect::from_min_size(pos2(x, group.min.y), vec2(*bw, 24.0));
-        let resp = ui.interact(br, ui.scope_id().with(("rowbtn", label, k)), if *enabled { Sense::click() } else { Sense::hover() });
-        let hot = *enabled && resp.hovered();
-        let e = ease(ui.ctx(), resp.id, hot);
-        if e > 0.0 {
-            let cr = CornerRadius { nw: if k == 0 { 6 } else { 0 }, sw: if k == 0 { 6 } else { 0 }, ne: if k + 1 == buttons.len() { 6 } else { 0 }, se: if k + 1 == buttons.len() { 6 } else { 0 } };
-            ui.painter().rect_filled(br, cr, p.surf_2.gamma_multiply(e));
-        }
-        let mut tx = br.min.x + 10.0;
-        if let Some(i) = i {
-            icons::paint(ui.painter(), *i, Rect::from_min_size(pos2(tx, y - 7.0), vec2(14.0, 14.0)), if !*enabled { p.txt_faint } else { blend(p.txt_hi, p.txt_mut, e) });
-            tx += 14.0 + 6.0;
-        }
-        ui.painter().text(pos2(tx, y), Align2::LEFT_CENTER, t, font.clone(), if *enabled { p.txt_hi } else { p.txt_faint });
-        if k > 0 {
-            ui.painter().vline(ui.painter().round_to_pixel_center(x), br.y_range(), Stroke::new(1.0, p.brd));
-        }
-        if resp.clicked() {
-            hit = Some(k);
-        }
-        if *enabled {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        x += bw;
-    }
-    ui.painter().rect_stroke(group, 6.0, Stroke::new(1.0, p.brd), StrokeKind::Inside);
-    hit
 }
 
 /// The menus' frame (`theme::menu_frame` at the default metrics).

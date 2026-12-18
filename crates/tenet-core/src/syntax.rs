@@ -416,6 +416,15 @@ pub fn warm(lang: Language) {
     config(lang);
 }
 
+/// Compile d'avance les expressions qui reconnaissent une requête SQL ou du HTML au début
+/// d'une chaîne (une dizaine de ms chacune, insensibles à la casse en Unicode), sur un autre
+/// fil au démarrage : la première coloration d'un fichier qui a des chaînes les compilait, et
+/// la première ouverture d'un fichier PHP figeait l'image d'une vingtaine de ms.
+pub fn warm_strings() {
+    let _ = sql_start();
+    crate::inject::warm();
+}
+
 type ConfigCell = &'static OnceLock<Option<&'static LangConfig>>;
 
 fn config_cell(lang: Language) -> ConfigCell {

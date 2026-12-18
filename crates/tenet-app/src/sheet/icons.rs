@@ -22,20 +22,12 @@ pub fn funnel(p: &Painter, r: Rect, filled: bool, c: Color32) {
     paint(p, if filled { Icon::FunnelFilled } else { Icon::Funnel }, r, c);
 }
 
-pub fn sliders(p: &Painter, r: Rect, c: Color32) {
-    paint(p, Icon::Sliders, r, c);
-}
-
 pub fn calendar(p: &Painter, r: Rect, _w: f32, c: Color32) {
     paint(p, Icon::Calendar, r, c);
 }
 
 pub fn cross(p: &Painter, r: Rect, _w: f32, c: Color32) {
     paint(p, Icon::Cross, r, c);
-}
-
-pub fn hamburger(p: &Painter, r: Rect, c: Color32) {
-    paint(p, Icon::Hamburger, r, c);
 }
 
 pub fn fx(p: &Painter, r: Rect, _w: f32, c: Color32) {

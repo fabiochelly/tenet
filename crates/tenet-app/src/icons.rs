@@ -38,7 +38,7 @@ icons! {
     Copy = "copy", Cross = "cross", Cut = "cut", Edit = "edit", Eye = "eye", File = "file", FolderX = "folder-x", FileText = "file-text",
     FilePlus = "file-plus", Files = "files", Find = "find", Folder = "folder", FolderOpen = "folder-open", Fold = "fold",
     Unfold = "unfold", GitBranch = "git-branch", Push = "push", Pull = "pull", Stash = "stash", Goto = "goto", GotoLine = "goto-line", Hamburger = "hamburger",
-    Help = "help", History = "history", Info = "info", Keyboard = "keyboard", Magnifier = "magnifier",
+    Help = "help", History = "history", Info = "info", Keyboard = "keyboard", Magnifier = "magnifier", Message = "message", SevError = "sev-error", SevWarning = "sev-warning", SevInfo = "sev-info",
     MenuCheck = "menu-check", Open = "open", Paste = "paste", Plus = "plus", Problems = "problems", Quit = "quit",
     Redo = "redo", Regex = "regex", Rows = "rows", Save = "save", Settings = "settings", Sidebar = "sidebar",
     Sparkle = "sparkle", Tag = "tag", Trash = "trash", Undo = "undo", Warning = "warning", Columns = "columns",

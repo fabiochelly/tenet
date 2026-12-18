@@ -53,6 +53,12 @@ pub struct Span {
 /// Où trouver le document d'un fichier : l'onglet ouvert, sinon un document en arrière-plan.
 pub trait Sources {
     fn doc(&mut self, path: &Path) -> Option<&mut Document>;
+
+    /// Change quand les documents trouvés par `doc` peuvent être d'autres (onglets ouverts ou
+    /// fermés) ; leurs modifications, elles, se voient à `edits_generation`.
+    fn stamp(&self) -> u64 {
+        0
+    }
 }
 
 /// Regroupe les endroits par fichier (dans l'ordre de leur première apparition, lignes triées),
@@ -220,6 +226,9 @@ pub struct MultiBuffer {
     /// Les fichiers modifiés depuis le multibuffer (Ctrl-S les enregistre).
     pub touched: BTreeSet<PathBuf>,
     next_id: u64,
+    /// (modifications de tous les documents, sources) au dernier suivi des fichiers (voir
+    /// `follow`).
+    followed: Option<(u64, u64)>,
 }
 
 impl MultiBuffer {
@@ -303,7 +312,16 @@ impl MultiBuffer {
 
     /// Les fichiers changés hors du multibuffer : extraits recalés sur la modification, puis
     /// relus là où leur texte a changé.
+    ///
+    /// Rien à faire quand aucun document n'a changé depuis le dernier suivi, ni les sources :
+    /// chercher chaque fichier dans les onglets coûtait, à chaque image où le multibuffer est
+    /// affiché, 0,9 à 1,8 million d'instructions (68 fichiers, une quinzaine d'onglets).
     fn follow(&mut self, src: &mut dyn Sources) {
+        let key = (tenet_core::document::edits_generation(), src.stamp());
+        if self.followed == Some(key) {
+            return;
+        }
+        self.followed = Some(key);
         let mut changed = false;
         for path in self.paths() {
             let Some(doc) = src.doc(&path) else { continue };
@@ -425,6 +443,10 @@ impl Sources for WithOwn<'_> {
             self.own.insert(path.to_path_buf(), doc);
         }
         self.own.get_mut(path)
+    }
+
+    fn stamp(&self) -> u64 {
+        self.tabs.stamp().wrapping_mul(1_000_003).wrapping_add(self.own.len() as u64)
     }
 }
 

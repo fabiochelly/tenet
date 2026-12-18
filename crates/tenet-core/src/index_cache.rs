@@ -19,7 +19,7 @@ use crate::index::FileIndex;
 
 /// Version du format. À augmenter quand `FileIndex` (ou ce qu'il contient) change de forme ou
 /// de sens ; l'identité du programme couvre déjà les recompilations.
-pub const SCHEMA: u32 = 7;
+pub const SCHEMA: u32 = 9;
 
 const MAGIC: &[u8; 8] = b"TENETIDX";
 
@@ -165,19 +165,26 @@ pub fn save_tagged<'a, T: Serialize + 'a>(file: &Path, magic: &[u8; 8], key: &Ke
     let (secs, nanos) = since_epoch(SystemTime::now());
     let header = Header { schema: key.schema, build: key.build.clone(), saved: secs as i128 * 1_000_000_000 + nanos as i128 };
     let list: Vec<(&str, Stamp, &T)> = entries.into_iter().filter_map(|(p, s, f)| Some((p.to_str()?, s, f))).collect();
-    let mut out = magic.to_vec();
-    out.extend(bincode::serde::encode_to_vec((&header, tag), config()).map_err(to_io)?);
-    for chunk in list.chunks(CHUNK) {
-        let bytes = bincode::serde::encode_to_vec(chunk, config()).map_err(to_io)?;
-        out.extend((bytes.len() as u32).to_le_bytes());
-        out.extend(bytes);
-    }
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Écrit bloc par bloc au fil de l'encodage : le fichier entier (des dizaines de Mo pour un
+    // gros projet, et le double le temps que le vecteur grandisse) n'est jamais tenu en mémoire.
     let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, &out)?;
-    std::fs::rename(&tmp, file).inspect_err(|_| {
+    let written = (|| {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::with_capacity(1 << 16, std::fs::File::create(&tmp)?);
+        out.write_all(magic)?;
+        out.write_all(&bincode::serde::encode_to_vec((&header, tag), config()).map_err(to_io)?)?;
+        for chunk in list.chunks(CHUNK) {
+            let bytes = bincode::serde::encode_to_vec(chunk, config()).map_err(to_io)?;
+            out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            out.write_all(&bytes)?;
+        }
+        out.into_inner().map_err(|e| e.into_error())?;
+        Ok(())
+    })();
+    written.and_then(|()| std::fs::rename(&tmp, file)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }

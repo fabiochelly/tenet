@@ -64,7 +64,15 @@ impl App {
                 crate::ai::trace(&format!("avis de sécurité : {} paquets, {} avis touchent les versions installées{}", rep.packages, rep.hits.len(), if rep.cached { " (cache du jour)" } else { "" }));
                 let n = rep.hits.iter().map(|h| &h.package).collect::<HashSet<_>>().len();
                 if !rep.hits.is_empty() {
-                    self.message = Some((tr!("Failles connues : {} avis touchent {} paquets installés (voir composer.json et le panneau Problèmes)", rep.hits.len(), n), true));
+                    // Trouvé en arrière-plan au lancement : seulement dans l'historique des
+                    // messages, en alerte (les constats sont dans composer.json et le panneau
+                    // Problèmes) ; dans le pied, seulement pour une vérification demandée.
+                    let msg = tr!("Failles connues : {} avis touchent {} paquets installés (voir composer.json et le panneau Problèmes)", rep.hits.len(), n);
+                    if rep.forced {
+                        self.message = Some((msg, true));
+                    } else {
+                        self.note(msg, true);
+                    }
                 } else if rep.forced {
                     self.message = Some((tr!("Aucune faille connue dans les {} paquets installés", rep.packages), false));
                 }

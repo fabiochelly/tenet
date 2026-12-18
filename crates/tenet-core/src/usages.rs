@@ -6,6 +6,9 @@
 //! Sert à « rechercher les usages » (groupés par genre, filtrés par le type du receveur), aux
 //! compteurs d'usages et à la hiérarchie des appels.
 
+use std::borrow::Cow;
+
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
@@ -28,18 +31,31 @@ pub enum UsageKind {
     Declaration,
 }
 
+/// Un nom des références d'un fichier (nom d'un site, classe d'un receveur, fonction) : son
+/// rang dans [`FileRefs::names`], où chaque nom n'est écrit qu'une fois.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NameId(u32);
+
+impl NameId {
+    /// Le rang du nom, dans l'ordre de [`FileRefs::names`].
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Ce que la référence désigne.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefTarget {
     /// Méthode, propriété ou constante de classe ; la classe du receveur si on la connaît.
-    Member(Option<Box<str>>),
+    Member(Option<NameId>),
     Class,
     Function,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefSite {
-    pub name: Box<str>,
+    /// Le nom (voir [`FileRefs::name`]).
+    pub name: NameId,
     pub kind: UsageKind,
     pub target: RefTarget,
     /// Octet de début et de fin dans le fichier.
@@ -54,15 +70,62 @@ pub struct RefSite {
 /// Une fonction ou méthode du fichier : (classe, nom, ligne du nom).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Callable {
-    pub class: Option<Box<str>>,
-    pub name: Box<str>,
+    pub class: Option<NameId>,
+    pub name: NameId,
     pub line: u32,
 }
 
+/// Les références d'un fichier. Les noms (des sites, des classes des receveurs, des fonctions)
+/// sont écrits une fois chacun, bout à bout : un gros projet a des centaines de milliers de
+/// sites pour quelques dizaines de milliers de noms, et chaque site ne garde qu'un rang.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FileRefs {
     pub sites: Vec<RefSite>,
     pub callables: Vec<Callable>,
+    /// Les noms bout à bout, et la fin de chacun.
+    text: Box<str>,
+    ends: Box<[u32]>,
+}
+
+impl FileRefs {
+    pub fn name(&self, id: NameId) -> &str {
+        let i = id.0 as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.text[start..self.ends[i] as usize]
+    }
+
+    /// Les noms, dans l'ordre de leur rang.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        (0..self.ends.len()).map(|i| self.name(NameId(i as u32)))
+    }
+}
+
+/// Les noms d'un fichier en cours de relevé : chacun reçoit un rang à sa première rencontre.
+#[derive(Default)]
+struct Names {
+    text: String,
+    ends: Vec<u32>,
+    ids: FxHashMap<Box<str>, NameId>,
+}
+
+impl Names {
+    fn id(&mut self, s: &str) -> NameId {
+        if let Some(&id) = self.ids.get(s) {
+            return id;
+        }
+        let id = NameId(self.ends.len() as u32);
+        self.text.push_str(s);
+        self.ends.push(self.text.len() as u32);
+        self.ids.insert(s.into(), id);
+        id
+    }
+}
+
+/// Ce que [`classify`] trouve : la classe d'un receveur est lue dans le texte ou inférée.
+enum Found<'c> {
+    Member(Option<Cow<'c, str>>),
+    Class,
+    Function,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -85,36 +148,45 @@ const CALLABLES: &[&str] = &["method_declaration", "function_definition", "metho
 pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> FileRefs {
     let inf = Infer::new(lang, src, types);
     let mut out = FileRefs::default();
-    // (nœud, classe englobante, fonction englobante)
-    let mut stack: Vec<(Node, Option<Box<str>>, Option<u32>)> = vec![(root, None, None)];
-    while let Some((n, class, caller)) = stack.pop() {
+    let mut names = Names::default();
+    // (nœud, son parent, classe englobante, fonction englobante). Le parent vient du parcours :
+    // `Node::parent` redescend depuis la racine de l'arbre, à chaque feuille du fichier.
+    let mut stack: Vec<(Node, Option<Node>, Option<&str>, Option<u32>)> = vec![(root, None, None, None)];
+    while let Some((n, parent, class, caller)) = stack.pop() {
         let (mut class, mut caller) = (class, caller);
         if CLASSES.contains(&n.kind())
             && let Some(nm) = n.child_by_field_name("name")
         {
-            class = Some(text(nm, src).into());
+            class = Some(text(nm, src));
         }
         if CALLABLES.contains(&n.kind())
             && let Some(nm) = n.child_by_field_name("name")
         {
-            out.callables.push(Callable { class: class.clone(), name: text(nm, src).into(), line: nm.start_position().row as u32 });
+            out.callables.push(Callable { class: class.map(|c| names.id(c)), name: names.id(text(nm, src)), line: nm.start_position().row as u32 });
             caller = Some(out.callables.len() as u32 - 1);
         }
         if n.kind() == "comment" {
             continue;
         }
         if n.child_count() == 0 || matches!(n.kind(), "variable_name" | "qualified_name") {
-            if let Some((kind, target, at)) = classify(lang, &inf, n, src, class.as_deref()) {
+            if let Some(parent) = parent
+                && let Some((kind, found, at)) = classify(lang, &inf, n, parent, src, class)
+            {
                 let name = text(at, src);
                 let name = if lang == Language::Php { name.trim_start_matches('$') } else { name };
-                out.sites.push(RefSite { name: short_name(name).into(), kind, target, start: at.start_byte() as u32, end: at.end_byte() as u32, line: at.start_position().row as u32, caller });
+                let target = match found {
+                    Found::Member(c) => RefTarget::Member(c.map(|c| names.id(&c))),
+                    Found::Class => RefTarget::Class,
+                    Found::Function => RefTarget::Function,
+                };
+                out.sites.push(RefSite { name: names.id(short_name(name)), kind, target, start: at.start_byte() as u32, end: at.end_byte() as u32, line: at.start_position().row as u32, caller });
             }
             continue;
         }
         let mut c = n.walk();
         let children: Vec<Node> = n.children(&mut c).collect();
         for ch in children.into_iter().rev() {
-            stack.push((ch, class.clone(), caller));
+            stack.push((ch, Some(n), class, caller));
         }
     }
     out.sites.sort_by_key(|s| s.start);
@@ -122,6 +194,8 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
     // croissance du vecteur (un tiers de la place en moyenne).
     out.sites = exact(out.sites);
     out.callables = exact(out.callables);
+    out.text = names.text.into_boxed_str();
+    out.ends = names.ends.into_boxed_slice();
     out
 }
 
@@ -137,10 +211,9 @@ fn exact<T>(v: Vec<T>) -> Vec<T> {
 }
 
 /// Le genre de référence d'un nœud feuille (ou d'un nom qualifié, d'une variable PHP).
-fn classify<'t>(lang: Language, inf: &Infer, n: Node<'t>, src: &[u8], class: Option<&str>) -> Option<(UsageKind, RefTarget, Node<'t>)> {
-    use RefTarget as T;
+fn classify<'t, 'c>(lang: Language, inf: &Infer, n: Node<'t>, parent: Node<'t>, src: &[u8], class: Option<&'c str>) -> Option<(UsageKind, Found<'c>, Node<'t>)> {
+    use Found as T;
     use UsageKind as K;
-    let parent = n.parent()?;
     let member = |obj: Option<Node>| T::Member(obj.and_then(|o| inf.class_of(o)).map(Into::into));
     match lang {
         Language::Php => {
@@ -353,18 +426,19 @@ impl MemberFilter {
 }
 
 /// Le site correspond-il à ce que l'on cherche ? Les déclarations n'en sont pas.
-pub fn site_matches(site: &RefSite, want: &Want, family: Family, filter: Option<&MemberFilter>) -> Option<Match> {
+pub fn site_matches(refs: &FileRefs, site: &RefSite, want: &Want, family: Family, filter: Option<&MemberFilter>) -> Option<Match> {
     if site.kind == UsageKind::Declaration {
         return None;
     }
-    match (want, &site.target) {
-        (Want::Member { name, .. }, RefTarget::Member(recv)) if family.same(name, &site.name) => match filter {
-            Some(f) => f.check(recv.as_deref()),
+    let site_name = refs.name(site.name);
+    match (want, site.target) {
+        (Want::Member { name, .. }, RefTarget::Member(recv)) if family.same(name, site_name) => match filter {
+            Some(f) => f.check(recv.map(|c| refs.name(c))),
             None => Some(Match::Yes),
         },
-        (Want::Class { name }, RefTarget::Class) if family.same(short_name(name), &site.name) => Some(Match::Yes),
-        (Want::Class { name } | Want::Function { name }, _) if site.kind == UsageKind::Import && family.same(short_name(name), &site.name) => Some(Match::Yes),
-        (Want::Function { name }, RefTarget::Function) if family.same(short_name(name), &site.name) => Some(Match::Yes),
+        (Want::Class { name }, RefTarget::Class) if family.same(short_name(name), site_name) => Some(Match::Yes),
+        (Want::Class { name } | Want::Function { name }, _) if site.kind == UsageKind::Import && family.same(short_name(name), site_name) => Some(Match::Yes),
+        (Want::Function { name }, RefTarget::Function) if family.same(short_name(name), site_name) => Some(Match::Yes),
         _ => None,
     }
 }
@@ -411,7 +485,7 @@ class Child extends Base implements Thing {
     #[test]
     fn classifies_sites() {
         let (_, refs) = setup();
-        let kinds = |name: &str| refs.sites.iter().filter(|s| &*s.name == name).map(|s| (s.kind, s.line)).collect::<Vec<_>>();
+        let kinds = |name: &str| refs.sites.iter().filter(|s| refs.name(s.name) == name).map(|s| (s.kind, s.line)).collect::<Vec<_>>();
         assert_eq!(kinds("save"), vec![(UsageKind::Declaration, 2), (UsageKind::Declaration, 5), (UsageKind::Call, 5), (UsageKind::Call, 8), (UsageKind::Call, 9), (UsageKind::Call, 11), (UsageKind::Call, 16)]);
         assert_eq!(kinds("Child"), vec![(UsageKind::Declaration, 3), (UsageKind::New, 10), (UsageKind::TypeRef, 14)]);
         assert_eq!(kinds("Base"), vec![(UsageKind::Declaration, 2), (UsageKind::Extends, 3), (UsageKind::TypeRef, 6), (UsageKind::StaticRef, 15)]);
@@ -419,9 +493,9 @@ class Child extends Base implements Thing {
         assert_eq!(kinds("Repo"), vec![(UsageKind::Import, 1), (UsageKind::TypeRef, 4)]);
         assert_eq!(kinds("helper"), vec![(UsageKind::Call, 15)]);
         // La fonction qui contient l'appel.
-        let s = refs.sites.iter().find(|s| &*s.name == "find").unwrap();
+        let s = refs.sites.iter().find(|s| refs.name(s.name) == "find").unwrap();
         let c = &refs.callables[s.caller.unwrap() as usize];
-        assert_eq!((c.class.as_deref(), &*c.name), (Some("Child"), "save"));
+        assert_eq!((c.class.map(|c| refs.name(c)), refs.name(c.name)), (Some("Child"), "save"));
     }
 
     #[test]
@@ -434,11 +508,82 @@ class Child extends Base implements Thing {
         let hits = |d: MethodTarget| {
             let want = Want::Member { name: "save".into(), decl: Some(d), class: None };
             let f = MemberFilter::new(&h, Family::Php, "save", Some(d), None);
-            refs.sites.iter().filter_map(|s| site_matches(s, &want, Family::Php, Some(&f)).map(|m| (s.line, m))).collect::<Vec<_>>()
+            refs.sites.iter().filter_map(|s| site_matches(&refs, s, &want, Family::Php, Some(&f)).map(|m| (s.line, m))).collect::<Vec<_>>()
         };
         // Base::save : parent::save() et $b->save() ; $x inconnu : peut-être.
         assert_eq!(hits(base_save), vec![(5, Match::Yes), (8, Match::Yes), (9, Match::Maybe)]);
         // Child::save : les appels sur un Child.
         assert_eq!(hits(child_save), vec![(9, Match::Maybe), (11, Match::Yes), (16, Match::Yes)]);
+    }
+}
+
+/// Banc : les références de tous les fichiers d'un dossier, une ligne par fichier (chemin,
+/// nombre de sites, empreinte des sites et des fonctions), pour vérifier qu'un changement de
+/// l'inférence ou du relevé ne change rien. La hiérarchie est celle de tout le dossier.
+///
+///   TENET_DIR=<dossier> TENET_OUT=<fichier> [TENET_SKIP=chemin,…] cargo test --profile fast \
+///     -p tenet-core --lib refs_dump -- --ignored --nocapture
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn refs_dump() {
+        use std::hash::{Hash, Hasher};
+        let (Some(dir), Some(out)) = (std::env::var_os("TENET_DIR"), std::env::var_os("TENET_OUT")) else { return };
+        let skip: Vec<String> = std::env::var("TENET_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+        let mut files = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if matches!(Language::from_path(&p), Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) && !skip.iter().any(|s| p.ends_with(s)) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let parsed: Vec<(std::path::PathBuf, String, crate::syntax::Syntax)> = files
+            .into_iter()
+            .filter_map(|p| {
+                let src = std::fs::read_to_string(&p).ok().filter(|s| s.len() <= 1 << 20)?;
+                let s = crate::syntax::Syntax::new(Language::from_path(&p), &ropey::Rope::from_str(&src))?;
+                Some((p, src, s))
+            })
+            .collect();
+        let decls: Vec<(std::path::PathBuf, Family, Vec<crate::hierarchy::TypeDecl>)> = parsed.iter().filter_map(|(p, src, s)| Some((p.clone(), Family::of(Language::from_path(p))?, crate::hierarchy::type_decls(Language::from_path(p), s.tree()?.root_node(), src.as_bytes())))).collect();
+        let h = Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        let none = |_: &str| None;
+        let mut text = String::new();
+        let t = std::time::Instant::now();
+        for (p, src, s) in &parsed {
+            let Some(family) = Family::of(Language::from_path(p)) else { continue };
+            let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
+            let one = std::time::Instant::now();
+            let refs = file_refs(Language::from_path(p), s.tree().unwrap().root_node(), src.as_bytes(), &types);
+            if one.elapsed().as_millis() >= 300 {
+                eprintln!("lent : {} ({} Ko) {} ms", p.display(), src.len() >> 10, one.elapsed().as_millis());
+            }
+            let mut hh = std::collections::hash_map::DefaultHasher::new();
+            // Les sites et les fonctions en clair (noms et classes), indépendamment de leur forme
+            // en mémoire.
+            for s in &refs.sites {
+                let target = match s.target {
+                    RefTarget::Member(c) => format!("Member({:?})", c.map(|c| refs.name(c))),
+                    RefTarget::Class => "Class".into(),
+                    RefTarget::Function => "Function".into(),
+                };
+                (refs.name(s.name), s.kind, target, s.start, s.end, s.line, s.caller).hash(&mut hh);
+            }
+            for c in &refs.callables {
+                (c.class.map(|c| refs.name(c)), refs.name(c.name), c.line).hash(&mut hh);
+            }
+            text.push_str(&format!("{} {} {:016x}\n", p.display(), refs.sites.len(), hh.finish()));
+        }
+        eprintln!("{} fichiers en {} ms", parsed.len(), t.elapsed().as_millis());
+        std::fs::write(out, text).unwrap();
     }
 }

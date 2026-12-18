@@ -41,7 +41,7 @@ pub fn label(s: Severity) -> &'static str {
 /// La pastille : rond plein marqué d'une croix (erreur), triangle arrondi marqué d'un point
 /// d'exclamation (avertissement), rond marqué d'un « i » (information).
 pub fn badge(p: &Painter, c: Pos2, size: f32, sev: Severity) {
-    let color = sev.color();
+    let color = theme::mix(sev.color(), Color32::WHITE, 0.12);
     let ink = theme::mix(theme::BG, color, 0.12);
     let r = size / 2.0;
     match sev {
@@ -312,6 +312,21 @@ pub fn card(ui: &Ui, anchor: Pos2, list: &[&Diagnostic]) {
 }
 
 /// Les compteurs de la barre d'état : pastille et nombre, en sourdine à zéro. Renvoie la zone.
+/// L'icône d'une gravité : au trait fin, pâle, quand elle n'est pas active (rien à
+/// signaler, message passé) ; pleine et plus lumineuse quand elle l'est.
+pub fn sev_icon(p: &Painter, rect: Rect, sev: Severity, active: bool) {
+    if active {
+        badge(p, rect.center(), rect.width().min(rect.height()) - 1.0, sev);
+    } else {
+        let icon = match sev {
+            Severity::Error => crate::icons::Icon::SevError,
+            Severity::Warning => crate::icons::Icon::SevWarning,
+            _ => crate::icons::Icon::SevInfo,
+        };
+        crate::icons::paint(p, icon, rect, theme::mix(theme::MUTED, sev.color(), 0.45));
+    }
+}
+
 pub fn counters(ui: &mut Ui, errors: usize, warnings: usize) -> egui::Response {
     let font = widgets::medium(12.0);
     let ge = ui.fonts_mut(|f| f.layout_no_wrap(errors.to_string(), font.clone(), theme::TEXT));
@@ -327,20 +342,8 @@ pub fn counters(ui: &mut Ui, errors: usize, warnings: usize) -> egui::Response {
     for (n, g, sev) in [(errors, ge, Severity::Error), (warnings, gw, Severity::Warning)] {
         let quiet = n == 0;
         let c = pos2(x + 6.0, cy);
-        if quiet {
-            // À zéro : la forme seule, en contour discret.
-            let s = Stroke::new(1.2, theme::FAINT);
-            match sev {
-                Severity::Error => {
-                    p.circle_stroke(c, 5.4, s);
-                }
-                _ => {
-                    p.add(Shape::closed_line(vec![c + vec2(0.0, -5.6), c + vec2(6.0, 4.8), c + vec2(-6.0, 4.8)], s));
-                }
-            }
-        } else {
-            badge(p, c, 12.0, sev);
-        }
+        // À zéro : l'icône au trait, pâle ; sinon pleine.
+        sev_icon(p, Rect::from_center_size(c, vec2(13.0, 13.0)), sev, !quiet);
         x += 17.0;
         let w = g.size().x;
         p.galley(pos2(x, cy - g.size().y / 2.0), g, if quiet { theme::FAINT } else { theme::TEXT });

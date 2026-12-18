@@ -97,13 +97,10 @@ pub struct Palette {
     pub status_fg: Color32,
     pub stat_filt: Color32,
     pub stat_total: Color32,
-    pub idx_hover: Color32,
-    /// Rows of an odd record id (`--row-bg`, `bg` where the theme has none).
+    /// Rows of an odd record id: the editor's background.
     pub row_bg: Color32,
-    /// Rows of an even record id.
+    /// Rows of an even record id: the stripe, a slight lift of the editor's background.
     pub row_alt: Color32,
-    /// Unused by the grid since the accent hover (kept: the CSS still defines it).
-    pub row_hover: Color32,
     // Syntax colours of the raw text mode.
     pub sy_kw: Color32,
     pub sy_ctl: Color32,
@@ -125,18 +122,22 @@ pub struct Palette {
     pub sy_dbg: Color32,
 
     // ---- Derived (computed by `derived()`): the mixes app.css makes ----
-    /// Hovered row, opaque: 12 % accent into `row_bg` / `row_alt`.
+    /// Hovered row, opaque: 7 % accent into `row_bg` / `row_alt`.
     pub row_hover_bg: Color32,
     pub row_hover_alt: Color32,
-    /// The active cell's row, opaque: 16 % accent.
+    /// The active cell's row: the editor's text selection (`theme::selection`).
     pub row_cur_bg: Color32,
     pub row_cur_alt: Color32,
-    /// Selected cells, translucent (over the row colour): accent at .18.
+    /// Selected cells, opaque: the editor's selection.
     pub sel_fill: Color32,
-    /// Selected cells of a frozen column, opaque: 18 % accent into the row colour.
+    /// Selected cells of a frozen column, opaque: the editor's selection.
     pub sel_frz_bg: Color32,
     pub sel_frz_alt: Color32,
-    /// The active cell's 2 px inset frame, the fill handle: `prim`.
+    /// The row numbers' gutter, as the editor's: its background, its numbers, the active one's.
+    pub gutter_bg: Color32,
+    pub gutter_num: Color32,
+    pub gutter_num_hi: Color32,
+    /// The active cell's 2 px inset frame, the fill handle: the editor's selection outline.
     pub cursor: Color32,
     /// Fill-drag preview: accent .08, its 1 px frame accent .6.
     pub fill_preview: Color32,
@@ -185,16 +186,23 @@ pub struct Palette {
 
 impl Palette {
     /// The colours app.css mixes from the base ones.
-    fn derived(mut self) -> Self {
+    fn derived(mut self, selection: &str) -> Self {
         let a = self.accent;
-        self.row_hover_bg = mix(a, self.row_bg, 0.12);
-        self.row_hover_alt = mix(a, self.row_alt, 0.12);
-        self.row_cur_bg = mix(a, self.row_bg, 0.16);
-        self.row_cur_alt = mix(a, self.row_alt, 0.16);
-        self.sel_fill = alpha(a, 0.18);
-        self.sel_frz_bg = mix(a, self.row_bg, 0.18);
-        self.sel_frz_alt = mix(a, self.row_alt, 0.18);
-        self.cursor = self.prim;
+        // La sélection de texte de l'éditeur (`editor::SelStyle`) : son fond, opaque, pour la
+        // ligne courante et les cellules choisies ; son contour pour la cellule active.
+        let (sel, _, _) = crate::theme::selection_colors(selection);
+        self.row_hover_bg = mix(a, self.row_bg, 0.07);
+        self.row_hover_alt = mix(a, self.row_alt, 0.07);
+        self.row_cur_bg = sel;
+        self.row_cur_alt = sel;
+        self.sel_fill = sel;
+        self.sel_frz_bg = sel;
+        self.sel_frz_alt = sel;
+        // La gouttière : sur le fond de l'éditeur, des numéros plus lisibles que les siens.
+        self.gutter_bg = crate::theme::EDITOR_BG;
+        self.gutter_num = crate::theme::MUTED;
+        self.gutter_num_hi = crate::theme::TEXT;
+        self.cursor = crate::theme::selection_stroke(selection);
         self.fill_preview = alpha(a, 0.08);
         self.fill_preview_brd = alpha(a, 0.6);
         self.mark_fill = alpha(self.warn_rgb, 0.16);
@@ -247,9 +255,15 @@ impl Palette {
 }
 
 
-/// La palette de la grille.
+/// La palette de la grille, pour l'apparence de sélection en cours de l'éditeur (une par
+/// apparence, faites une fois : les cellules choisies ont le fond et le contour de la sélection
+/// de texte).
 pub fn palette() -> &'static Palette {
-    static P: LazyLock<Palette> = LazyLock::new(|| {
+    static P: LazyLock<Vec<Palette>> = LazyLock::new(|| crate::theme::SELECTION_STYLES.iter().map(|s| build(s)).collect());
+    &P[crate::theme::selection_style().min(P.len() - 1)]
+}
+
+fn build(selection: &str) -> Palette {
         use crate::theme as t;
         Palette {
             bg: t::EDITOR_BG, bg_deep: t::BG, surf: t::SOLID, surf_2: t::RAISE,
@@ -266,7 +280,7 @@ pub fn palette() -> &'static Palette {
             cyan_txt: h(0x7dcfff), pink_txt: h(0xff75b5), menu_bg_hover: t::RAISE_2,
             status_a: t::SOLID, status_b: t::SOLID, status_brd: t::BORDER,
             status_sep: t::BORDER_STRONG, status_fg: t::MUTED, stat_filt: h(0xff9e64), stat_total: h(0x9ece6a),
-            idx_hover: t::RAISE, row_alt: h(0x171920), row_hover: t::RAISE, sy_kw: h(0x9d7cd8),
+            row_alt: t::mix(t::EDITOR_BG, t::TEXT, 0.07), sy_kw: h(0x9d7cd8),
             sy_ctl: h(0xbb9af7), sy_str: h(0x9ece6a), sy_num: h(0xff9e64), sy_com: h(0x565f89),
             sy_fn: h(0x7aa2f7), sy_type: h(0x2ac3de), sy_var: h(0xe0af68), sy_prop: h(0x73daca),
             sy_re: h(0xb4f9f8), sy_tag: h(0xf7768e), sy_attr: h(0xbb9af7), sy_esc: h(0x89ddff),
@@ -276,9 +290,7 @@ pub fn palette() -> &'static Palette {
             gray_hi: h(0xa9b1d6), hi: h(0xc0caf5), row_bg: t::EDITOR_BG, addon_bg: t::FIELD,
             ..Default::default()
         }
-        .derived()
-    });
-    &P
+        .derived(selection)
 }
 
 
@@ -461,3 +473,29 @@ pub fn tooltip_frame(p: &Palette, m: &Metrics) -> egui::Frame {
         .shadow(shadow(4, 14, 0.35))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use crate::theme as t;
+
+    /// Les cellules choisies et la ligne courante ont le fond de la sélection de texte de
+    /// l'éditeur (son apparence en cours), la cellule active son contour ; la gouttière des
+    /// numéros lisibles ; la rayure se voit.
+    #[test]
+    fn the_grid_takes_the_editor_selection() {
+        for style in t::SELECTION_STYLES {
+            let p = super::build(style);
+            let (fill, _, _) = t::selection_colors(style);
+            assert_eq!((p.sel_fill, p.row_cur_bg, p.sel_frz_bg), (fill, fill, fill), "{style}");
+            assert_eq!(p.sel_fill.a(), 255, "opaque : {style}");
+            assert_eq!(p.cursor, t::selection_stroke(style));
+            assert_ne!(p.cursor, fill, "{style}");
+        }
+        // (La palette en cours suit l'apparence que l'éditeur pose à chaque image : les tests de
+        // l'application tournent en parallèle, elle n'est pas lue ici.)
+        let p = super::build("outline");
+        assert_eq!((p.gutter_num, p.gutter_num_hi), (t::MUTED, t::TEXT));
+        let gap = |a: egui::Color32, b: egui::Color32| (a.r() as i32 - b.r() as i32).abs() + (a.g() as i32 - b.g() as i32).abs() + (a.b() as i32 - b.b() as i32).abs();
+        assert!(gap(p.row_alt, p.row_bg) >= 30, "rayure trop pâle : {:?} / {:?}", p.row_alt, p.row_bg);
+    }
+}

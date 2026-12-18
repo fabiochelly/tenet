@@ -27,7 +27,7 @@ use std::sync::Arc;
 const LIST_MAX: usize = 2_000_000;
 
 pub fn commands() -> Vec<Command> {
-    vec![Command { name: "Find & replace", group: "Edit", keys: Some("Ctrl+F"), enabled: has_table, run: open }]
+    vec![Command { name: "Find & replace", group: "Edit", keys: None, enabled: has_table, run: open }]
 }
 
 /// Ctrl+F: the bar opens on its find field — seeded with the active cell's

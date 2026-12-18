@@ -115,7 +115,7 @@ fn wait<T>(job: &crate::search::Job<T>) {
 fn most_cited(index: &ProjectIndex, n: usize) -> Vec<(Option<String>, String, usize)> {
     let mut files_by_name: HashMap<&str, usize> = HashMap::new();
     for f in index.files.values() {
-        for (name, _) in &f.refs {
+        for (name, _) in f.refs.iter() {
             *files_by_name.entry(name).or_default() += 1;
         }
     }
@@ -302,6 +302,45 @@ fn nav_bench() {
             let n = decls().len();
             measure(&format!("compteurs d'usages à froid de {} ({n} déclarations)", rel.display()), rounds, &instr, &mut || {
                 let c = crate::usagesearch::count(index.clone(), RefCache::default(), root.clone(), decls(), &[], &AtomicBool::new(false));
+                let mut v: Vec<_> = c.into_iter().collect();
+                v.sort();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                v.hash(&mut h);
+                h.finish()
+            });
+            // Les références du seul fichier (ce qu'un enregistrement fait recalculer) : lecture,
+            // analyse, puis parcours de l'arbre seul.
+            let text = std::fs::read_to_string(root.join(&rel)).unwrap();
+            let lang = tenet_core::Language::from_path(&rel);
+            measure(&format!("références de {} (lecture + analyse + parcours)", rel.display()), rounds, &instr, &mut || {
+                crate::usagesearch::RefCache::default().get(&index, &root, &rel, None).map_or(0, |p| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{:?}", p.refs).hash(&mut h);
+                    h.finish()
+                })
+            });
+            measure(&format!("analyse seule de {}", rel.display()), rounds, &instr, &mut || {
+                let rope = tenet_core::Rope::from_str(&text);
+                tenet_core::syntax::Syntax::new(lang, &rope).and_then(|s| s.tree().map(|t| t.root_node().child_count() as u64)).unwrap_or(0)
+            });
+            {
+                let rope = tenet_core::Rope::from_str(&text);
+                let syntax = tenet_core::syntax::Syntax::new(lang, &rope).unwrap();
+                let tree = syntax.tree().unwrap();
+                let fns = |n: &str| index.function_ret(n);
+                let types = tenet_core::hierarchy::ProjectTypes { h: &index.hierarchy, family: Family::Php, fn_ret: &fns };
+                measure(&format!("parcours seul de {}", rel.display()), rounds, &instr, &mut || {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{:?}", tenet_core::usages::file_refs(lang, tree.root_node(), text.as_bytes(), &types)).hash(&mut h);
+                    h.finish()
+                });
+            }
+            // À chaud : les références de tous les fichiers déjà gardées (le recalcul après un
+            // enregistrement, à un fichier près).
+            let warm = RefCache::default();
+            let _ = crate::usagesearch::count(index.clone(), warm.clone(), root.clone(), decls(), &[], &AtomicBool::new(false));
+            measure(&format!("compteurs d'usages à chaud de {} ({n} déclarations)", rel.display()), rounds, &instr, &mut || {
+                let c = crate::usagesearch::count(index.clone(), warm.clone(), root.clone(), decls(), &[], &AtomicBool::new(false));
                 let mut v: Vec<_> = c.into_iter().collect();
                 v.sort();
                 let mut h = std::collections::hash_map::DefaultHasher::new();

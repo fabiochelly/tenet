@@ -1823,7 +1823,8 @@ impl EditorView {
         std::thread::spawn(move || {
             let marks = snap.local_marks();
             *out.lock().unwrap() = Some(marks);
-            ctx.request_repaint();
+            // Adoptées dans `show`, avant le dessin du texte : une image suffit.
+            crate::platform::wake_once(&ctx);
         });
         self.marks_job = Some((doc.version(), slot));
     }
@@ -5782,16 +5783,10 @@ struct SelStyle {
 
 impl SelStyle {
     fn of(name: &str) -> Self {
-        let tint = |c: Color32, fill: f32, stroke: f32, glow: bool| SelStyle { classic: false, fill: theme::mix(theme::EDITOR_BG, c, fill), stroke: crate::widgets::alpha(c, stroke), glow };
-        match name {
-            "soft" => tint(theme::rgb(0x7aa2f7), 0.20, 0.0, false),
-            "outline" => tint(theme::rgb(0x7aa2f7), 0.17, 0.65, false),
-            "glow" => tint(theme::rgb(0x7aa2f7), 0.19, 0.80, true),
-            "violet" => tint(theme::rgb(0xbb9af7), 0.18, 0.60, false),
-            "cyan" => tint(theme::rgb(0x7dcfff), 0.14, 0.55, false),
-            "graphite" => tint(theme::rgb(0xc0caf5), 0.11, 0.35, false),
-            _ => SelStyle { classic: true, fill: theme::selection(), stroke: Color32::TRANSPARENT, glow: false },
-        }
+        // Les couleurs sont dans `theme` : le tableur peint ses cellules choisies des mêmes.
+        let (fill, stroke, glow) = theme::selection_colors(name);
+        let classic = !theme::SELECTION_STYLES[1..].contains(&name);
+        SelStyle { classic, fill, stroke, glow }
     }
 }
 

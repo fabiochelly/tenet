@@ -69,6 +69,16 @@ fn class_of(c: char) -> CharClass {
     }
 }
 
+
+/// Les nouvelles versions de tous les documents du processus. Qui suit des dizaines de
+/// documents à chaque image (un multibuffer) sait sans les parcourir qu'aucun n'a changé.
+static EDITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Avance à chaque nouvelle version d'un document, quel qu'il soit.
+pub fn edits_generation() -> u64 {
+    EDITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Document {
     pub rope: Rope,
     pub sels: Vec<Selection>,
@@ -468,7 +478,7 @@ impl Document {
             s.window_only();
         }
         let clean = !self.is_dirty();
-        self.version += 1;
+        self.bump_version();
         if clean {
             self.mark_saved();
         }
@@ -568,6 +578,12 @@ impl Document {
     /// Modifié depuis l'enregistrement (ou l'ouverture) : une autre version, et un autre texte
     /// (annuler jusqu'au texte enregistré n'en laisse rien). La comparaison ne se fait qu'à
     /// longueur égale, une fois par version.
+    /// Une nouvelle version du texte (voir [`edits_generation`]).
+    fn bump_version(&mut self) {
+        self.version += 1;
+        EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn is_dirty(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         if self.version == self.saved_version {
@@ -1193,10 +1209,25 @@ impl Document {
         self.syntax.as_ref().map(|s| s.sql_strings(&self.rope)).unwrap_or_default()
     }
 
+    /// Un tableau texte (CSV, TSV) ouvert dans l'éditeur : son séparateur, pour colorer chaque
+    /// colonne de sa couleur (lu sur les premiers caractères de la première ligne).
+    pub fn table_delimiter(&self) -> Option<u8> {
+        if self.language != Language::Plain {
+            return None;
+        }
+        crate::simple::table_delimiter(self.path.as_deref()?, || self.line_slice(0, 0..4096))
+    }
+
     pub fn highlight_lines(&self, lines: Range<usize>) -> Vec<Vec<(usize, usize, Highlight)>> {
         let simple = |lines: Range<usize>| -> Vec<Vec<(usize, usize, Highlight)>> {
             let end = lines.end.min(self.len_lines());
-            (lines.start..end.max(lines.start)).map(|l| crate::simple::highlight_line(self.language, &self.line_text(l))).collect()
+            let delim = self.table_delimiter();
+            (lines.start..end.max(lines.start))
+                .map(|l| match delim {
+                    Some(d) => crate::simple::rainbow_line(&self.line_text(l), d),
+                    None => crate::simple::highlight_line(self.language, &self.line_text(l)),
+                })
+                .collect()
         };
         match &self.syntax {
             // Gros fichier : les lignes hors de la fenêtre (la vue vient d'y sauter, la nouvelle
@@ -1310,10 +1341,19 @@ impl Document {
         match &self.syntax {
             Some(s) if self.covered_lines().contains(&line) => s.highlight_cols(&self.rope, line, cols),
             // Hors de la fenêtre d'un gros fichier : le coloriage simple, comme sans analyse.
-            _ => {
-                let text = self.line_slice(line, cols.clone());
-                crate::simple::highlight_line(self.language, &text).into_iter().map(|(a, b, h)| (a + cols.start, b + cols.start, h)).collect()
-            }
+            _ => match self.table_delimiter() {
+                // Les colonnes se comptent depuis le début de la ligne : lue jusqu'à la fin de la
+                // partie visible, ses tranches coupées à elle.
+                Some(d) => crate::simple::rainbow_line(&self.line_slice(line, 0..cols.end), d)
+                    .into_iter()
+                    .filter(|&(_, b, _)| b > cols.start)
+                    .map(|(a, b, h)| (a.max(cols.start), b.min(cols.end), h))
+                    .collect(),
+                None => {
+                    let text = self.line_slice(line, cols.clone());
+                    crate::simple::highlight_line(self.language, &text).into_iter().map(|(a, b, h)| (a + cols.start, b + cols.start, h)).collect()
+                }
+            },
         }
     }
 
@@ -1378,7 +1418,7 @@ impl Document {
             self.outline_stamp += 1;
         }
         let clean = !self.is_dirty();
-        self.version += 1;
+        self.bump_version();
         self.syntax_bumps += 1;
         if clean {
             self.mark_saved();
@@ -1709,7 +1749,7 @@ impl Document {
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
         }
-        self.version += 1;
+        self.bump_version();
         if same_indents {
             // La suite continue si la version précédente en faisait partie.
             if self.same_indents.1 != self.version - 1 {
@@ -1769,7 +1809,7 @@ impl Document {
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
         }
-        self.version += 1;
+        self.bump_version();
         self.last_edit_us = started.elapsed().as_micros() as u64;
     }
 

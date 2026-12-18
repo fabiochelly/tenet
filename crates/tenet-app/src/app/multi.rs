@@ -15,6 +15,15 @@ impl Sources for TabDocs<'_> {
             _ => None,
         })
     }
+
+    /// Les éditeurs ouverts (l'adresse de chacun : un onglet fermé puis un autre ouvert en
+    /// changent).
+    fn stamp(&self) -> u64 {
+        self.0.iter().flat_map(|p| p.iter()).fold(0u64, |h, t| match t {
+            Tab::Editor(e) => h.wrapping_mul(31).wrapping_add(&**e as *const _ as usize as u64),
+            _ => h,
+        })
+    }
 }
 
 /// Au plus ce nombre de fichiers dans un multibuffer : chacun est ouvert et analysé.

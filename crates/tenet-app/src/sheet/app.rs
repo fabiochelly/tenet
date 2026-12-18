@@ -125,14 +125,12 @@ pub struct Toast {
     pub until: f64,
     /// Its own: the animations follow it while its time is pushed back (hovered).
     pub id: u64,
-    /// The edit it tells about, still undoable from it: (tab, table version).
-    pub undo: Option<(u64, u64)>,
 }
 
 impl Toast {
     pub fn new(text: String, until: f64) -> Toast {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Toast { text, until, id: N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), undo: None }
+        Toast { text, until, id: N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
     }
 }
 
@@ -165,7 +163,6 @@ pub struct Sheet {
     /// When the file was last looked at, and the cuts counted then (mapguard).
     disk_at: f64,
     cuts_seen: usize,
-    pub focus_search: bool,
     /// Tools open on the tab.
     pub tools: Vec<Box<dyn Tool>>,
     pending: Vec<Cmd>,
@@ -188,6 +185,9 @@ pub struct Sheet {
     pending_line: Option<usize>,
     /// Fermer l'onglet une fois enregistré (Tenet enregistre ce qu'on ferme, comme IntelliJ).
     close_when_saved: bool,
+    /// Passer en mode Texte (true) une fois enregistré, plutôt que fermer : Tenet le relève
+    /// avec `closable`.
+    pub mode_after_save: Option<bool>,
 }
 
 /// Les commandes de Tenet que l'onglet de données reprend à son compte.
@@ -199,6 +199,8 @@ pub enum Command {
     Redo,
     Find,
     GoTo,
+    /// Les raccourcis clavier de la grille (F1).
+    Shortcuts,
 }
 
 impl Drop for Sheet {
@@ -207,7 +209,6 @@ impl Drop for Sheet {
         if let Ok(mut o) = OPEN.lock() {
             o.retain(|x| x.0 != uid);
         }
-        tools::tail::forget(uid);
         tools::lookup::unpublish(uid);
         // Le fichier mappé et son index sont libérés hors du fil de l'interface.
         drop_later(self.tab.table.take());
@@ -245,7 +246,6 @@ impl Sheet {
             told: None,
             disk_at: 0.0,
             cuts_seen: 0,
-            focus_search: false,
             tools,
             pending: Vec::new(),
             pending_goto: None,
@@ -257,6 +257,7 @@ impl Sheet {
             big: text || crate::sheet::is_big(&path),
             pending_line: None,
             close_when_saved: false,
+            mode_after_save: None,
         };
         s.note_open();
         s
@@ -273,8 +274,9 @@ impl Sheet {
     /// Une commande de Tenet (menu, palette) sur l'onglet.
     pub fn command(&mut self, c: Command, ctx: &egui::Context) {
         match c {
-            Command::Save => self.save(None, false, ctx),
-            Command::SaveAs => self.save_as(ctx),
+            // Enregistrer ouvre le formulaire (nom, format, séparateur, encodage, BOM, lignes
+            // affichées) : « Enregistrer » y écrit le fichier à sa place quand rien ne change.
+            Command::Save | Command::SaveAs => self.save_as(ctx),
             Command::Undo => self.undo(false, ctx),
             Command::Redo => self.undo(true, ctx),
             Command::Find => {
@@ -283,6 +285,7 @@ impl Sheet {
                 }
             }
             Command::GoTo => self.dialog = Some(Dialog::GoTo(String::new())),
+            Command::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
         }
     }
 
@@ -315,7 +318,31 @@ impl Sheet {
             return false;
         }
         self.close_when_saved = false;
+        if self.dirty() {
+            self.mode_after_save = None;
+        }
         !self.dirty()
+    }
+
+    /// Passer à l'autre mode (Texte : l'éditeur de Tenet ; sinon le tableau) : `true` si c'est
+    /// possible tout de suite. Des modifications : elles s'enregistrent d'abord, comme à la
+    /// fermeture, et Tenet fait le passage une fois l'enregistrement réussi.
+    pub fn switch_mode(&mut self, to_text: bool, ctx: &egui::Context) -> bool {
+        if self.close(ctx) {
+            return true;
+        }
+        if self.close_when_saved {
+            self.mode_after_save = Some(to_text);
+        }
+        false
+    }
+
+    /// Le numéro (à partir de 0) de la ligne du fichier où est le curseur, à peu près : celle
+    /// de son enregistrement (la ligne des titres compte : c'est la ligne 0 ; une valeur sur
+    /// plusieurs lignes décale la suite).
+    pub fn cursor_line(&self) -> Option<usize> {
+        let c = self.tab.grid.cursor?;
+        (c.row < self.tab.shown()).then(|| self.tab.shown_id(c.row) as usize)
     }
 
     /// En quittant : les modifications écrites sur place, tout de suite (rien n'est perdu).
@@ -338,15 +365,20 @@ impl Sheet {
         self.tab.busy() || self.saving.is_some()
     }
 
+    /// Un message en bulle. Celui d'une modification (« 12 lignes modifiées ») n'en fait pas :
+    /// il va au pied de l'onglet, sans bouton (Ctrl-Z annule), et nomme ce qu'annulera Ctrl-Z.
     pub fn toast(&mut self, msg: impl Into<String>, ctx: &egui::Context) {
-        let mut t = Toast::new(msg.into(), ctx.input(|i| i.time) + 5.0);
+        let text = msg.into();
+        let time = ctx.input(|i| i.time);
         let now = self.version_now();
         if now.0 == self.seen.0 && now.1 != self.seen.1 && self.tab.table.as_ref().is_some_and(|t| t.can_undo()) {
-            t.undo = Some(now);
             // "Row 3 moved to 7 — not written yet…": what the edit did, for Undo's line.
-            let what = t.text.split(" — ").next().unwrap_or(&t.text).trim_end_matches('.').to_string();
+            let what = text.split(" — ").next().unwrap_or(&text).trim_end_matches('.').to_string();
             edit_what::note(now, what);
+            self.status = Some((text, time));
+            return;
         }
+        let t = Toast::new(text, time + 5.0);
         self.toasts.push(t);
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -431,8 +463,7 @@ impl Sheet {
         self.disk_at = now;
         self.cuts_seen = cuts;
         let t = &self.tab;
-        // A followed file cut short (a log rotated by truncation) is read again by the tail.
-        if t.st().is_some_and(|st| st.base.cut_short()) && tools::tail::state(t.uid).is_none() && !matches!(self.told, Some(None)) {
+        if t.st().is_some_and(|st| st.base.cut_short()) && !matches!(self.told, Some(None)) {
             self.told = Some(None);
             self.dialog = Some(Dialog::OnDisk(OnDisk::Cut));
             return;
@@ -441,7 +472,7 @@ impl Sheet {
             return;
         }
         let Some(path) = &t.path else { return };
-        if t.table.is_none() || t.busy() || tools::tail::state(t.uid).is_some() {
+        if t.table.is_none() || t.busy() {
             return;
         }
         let Some(want) = expected(&self.written, t) else { return };
@@ -870,15 +901,6 @@ impl Sheet {
         (self.tab.uid, self.tab.table.as_ref().map_or(0, |x| x.version()))
     }
 
-    /// A toast's Undo: only while that edit is still the last (else it would undo another).
-    pub fn undo_from_toast(&mut self, (uid, version): (u64, u64), ctx: &egui::Context) {
-        if self.tab.uid == uid && self.tab.table.as_ref().is_some_and(|x| x.version() == version && x.can_undo()) {
-            self.undo(false, ctx);
-        } else {
-            self.toast(t("Cette modification n'est plus la dernière : utilisez Ctrl+Z pour revenir jusqu'à elle."), ctx);
-        }
-    }
-
     pub fn undo(&mut self, redo: bool, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let tab = &mut self.tab;
@@ -917,26 +939,31 @@ impl Sheet {
         }
     }
 
-    /// Les raccourcis de l'onglet. Ceux de Tenet (onglets, palette, projet) passent avant ;
-    /// Tenet laisse à l'onglet de données l'annulation, la recherche, l'enregistrement.
+    /// Les raccourcis propres à l'onglet. Les communs (enregistrer, rechercher, aller à la
+    /// ligne) sont ceux de la carte des touches de Tenet, qui les fait suivre (`command`) ;
+    /// annuler et rétablir aussi, lus ici dans la carte (ce sont des touches d'édition).
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-        if sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
-            self.save_as(ctx);
-        } else if sc(Modifiers::COMMAND, Key::S) {
-            self.save(None, false, ctx);
-        }
         // In a text field, Ctrl+Z / Ctrl+Y are the field's own (its typing), not the table's.
         let in_field = ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
         if !in_field {
-            if sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || sc(Modifiers::COMMAND, Key::Y) {
-                self.undo(true, ctx);
-            } else if sc(Modifiers::COMMAND, Key::Z) {
-                self.undo(false, ctx);
+            let keymap = crate::keymap::current();
+            let mut hit = None;
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+                    match keymap.editor_command(*key, *modifiers) {
+                        Some(c @ (crate::commands::Cmd::Undo | crate::commands::Cmd::Redo)) if hit.is_none() => {
+                            hit = Some(c == crate::commands::Cmd::Redo);
+                            false
+                        }
+                        _ => true,
+                    }
+                })
+            });
+            if let Some(redo) = hit {
+                self.undo(redo, ctx);
             }
-        }
-        if sc(Modifiers::COMMAND, Key::G) {
-            self.dialog = Some(Dialog::GoTo(String::new()));
         }
         if sc(Modifiers::NONE, Key::F1) {
             self.dialog = Some(Dialog::Shortcuts);
@@ -1010,6 +1037,8 @@ impl Sheet {
     /// Une image de l'onglet, dans `ui` (la zone centrale de Tenet).
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // L'apparence de la sélection de l'éditeur a pu changer (réglages) : sa palette.
+        self.p = theme::palette();
         let m = self.m.clone();
         self.tab.poll(&ctx, &m);
         if let Some(n) = self.tab.note.take() {
@@ -1045,10 +1074,12 @@ impl Sheet {
             self.shortcuts(&ctx);
         }
 
+        // Le pied de l'onglet est dessiné par Tenet, dans sa propre barre d'état (une seule
+        // barre en bas) : `chrome::status_bar`.
+        crate::sheet::chrome::busy_line(self, ui);
         crate::sheet::chrome::top_band(self, ui);
         crate::sheet::chrome::filter_bar(self, ui);
         crate::sheet::tools::find::bar(self, ui);
-        crate::sheet::chrome::status_bar(self, ui);
         let mut actions = Vec::new();
         let p = self.p;
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -1250,7 +1281,7 @@ impl Sheet {
                     let how = match (*enc, *delim) {
                         (Some(Some(e)), _) => tr!("Relire le fichier en {} ?", e.label()),
                         (Some(None), _) => t("Relire le fichier avec son encodage détecté ?").into(),
-                        (_, Some(Some(0))) => t("Relire le fichier en texte brut ?").into(),
+                        (_, Some(Some(0))) => t("Relire le fichier en brut coloré ?").into(),
                         (_, Some(Some(b'\t'))) => t("Relire le fichier avec la tabulation comme séparateur ?").into(),
                         (_, Some(Some(d))) => tr!("Relire le fichier avec « {} » comme séparateur ?", d as char),
                         (_, Some(None)) => t("Relire le fichier avec son séparateur détecté ?").into(),
@@ -1331,7 +1362,7 @@ impl Sheet {
 /// Comment lire `path` : un tableau par son nom (CSV, TSV…), sinon du texte brut, comme un
 /// journal ou du code dont les virgules ne doivent pas couper les lignes en colonnes. Les
 /// fichiers .txt et .dat sont des tableaux aussi souvent que non : lus d'après leur contenu.
-/// Un `.z64` ou un `.gz` d'après ce qu'il contient (`data.csv.z64`, `dump.sql.gz`).
+/// Un `.gz` d'après ce qu'il contient (`data.csv.gz`, `dump.sql.gz`).
 fn open_options(path: &std::path::Path, text: bool) -> OpenOptions {
     if text {
         return OpenOptions { delim: Some(0), ..Default::default() };

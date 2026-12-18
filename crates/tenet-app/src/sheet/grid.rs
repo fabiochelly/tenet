@@ -77,19 +77,18 @@ pub struct GridState {
     off: f32,
     row_h: f32,
     body_h: f32,
+    /// Le bas de la zone de la grille à la dernière image (les tests : une seule barre en bas).
+    pub bottom: f32,
     pub xoff: f32,
     pub widths: Vec<f32>,
-    /// Columns hidden (the columns manager): skipped by the layout, the drawing, the keys and
+    /// Columns hidden (a title's menu): skipped by the layout, the drawing, the keys and
     /// the copy; a view setting, kept across filters. The status bar shows how many.
     pub hidden: std::collections::BTreeSet<usize>,
-    /// The columns manager while its popup is open.
-    pub manager: Option<colpanel::Manager>,
-    /// Scroll to the cursor's column next frame (the manager's names).
+    /// Scroll to the cursor's column next frame.
     pub reveal_col: bool,
-    /// Asked from the palette: this column's panel (opened once its title is drawn), the
-    /// columns manager, a series down the selection (Ctrl+D).
+    /// Asked from the palette: this column's panel (opened once its title is drawn), a series
+    /// down the selection (Ctrl+D).
     pub open_panel: Option<usize>,
-    pub open_manager: bool,
     pub want_fill_down: bool,
     /// The start row of a range to delete or select (Ctrl+B), by its id: it stays put while
     /// the cursor moves, finds and jumps, until "from the start row to here" uses it.
@@ -744,8 +743,6 @@ struct Look<'a> {
     range: Option<(std::ops::RangeInclusive<usize>, std::ops::RangeInclusive<usize>)>,
     multi: bool,
     fill_target: Option<series::Rect>,
-    /// The column in hand and its faint tint.
-    tint: Option<(usize, Color32)>,
     /// Number cells: the unit (€, $, %) dimmed.
     units: bool,
     font: FontId,
@@ -987,7 +984,6 @@ impl Look<'_> {
                 if marked { q.add(inner, clip, p.mark_fill); }
                 if selected { q.add(inner, clip, p.sel_fill); }
             }
-            if let Some((_, t)) = self.tint.filter(|t| t.0 == c) { q.add(inner, clip, t); }
             // A value that differs within its duplicate group.
             if differs { q.add(inner, clip, p.danger_subtle); }
             if self.fill_target.is_some_and(|t| (t.r0..=t.r1).contains(&pos) && (t.c0..=t.c1).contains(&c)) {
@@ -1490,6 +1486,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
     tab.grid.page = page;
     tab.grid.row_h = m.row_h;
     tab.grid.body_h = (full.max.y - sw - y).max(1.0);
+    tab.grid.bottom = full.max.y;
     let ppp = ctx.pixels_per_point();
     let ctrl = ui.input(|i| i.modifiers.command);
     if std::mem::take(&mut tab.grid.reveal_col) { tab.grid.reveal(rows, view_w); }
@@ -1816,7 +1813,6 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
             range,
             multi,
             fill_target: fill_target.map(|x| x.1),
-            tint: tabr.grid.focus_col.map(|c| (c, alpha(p.accent, 0.07))),
             units: true,
             font: mono(m),
             font_bold: mono_bold(m.font_grid),
@@ -1869,11 +1865,11 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
                     if pos.is_some() && hover_cell == Some(Cell { row: ps, col: c }) { hover_cut = cut; }
                 }
             }
-            // The cell under the pointer glows softly, fading in (not the cursor's: it has its frame).
+            // The cell under the pointer: a soft ring fading in (not the cursor's: it has its
+            // frame); no fill, only the row colours the background.
             if let Some(hc) = hover_cell.filter(|h| pos == Some(h.row) && glow > 0.0 && tabr.grid.cursor != Some(*h) && !multi_sel) {
                 if let Some((&(_, x, w), clip)) = vis_scroll.iter().find(|v| v.0 == hc.col).map(|v| (v, scroll_clip)).or_else(|| vis_frz.iter().find(|v| v.0 == hc.col).map(|v| (v, frz_clip))) {
                     let r = Rect::from_min_size(pos2(x, ry), vec2(w - 1.0, m.row_h - 1.0));
-                    q.add(r, clip, alpha(p.accent, 0.07 * glow));
                     let ring = alpha(p.accent, 0.30 * glow);
                     let t = 1.0;
                     for e in [Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + t)), Rect::from_min_max(pos2(r.min.x, r.max.y - t), r.max), Rect::from_min_max(pos2(r.min.x, r.min.y + t), pos2(r.min.x + t, r.max.y - t)), Rect::from_min_max(pos2(r.max.x - t, r.min.y + t), pos2(r.max.x, r.max.y - t))] {
@@ -1886,7 +1882,8 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
             let gr = Rect::from_min_size(pos2(body.min.x, ry), vec2(gw, m.row_h - 1.0));
             let selrow = pos.is_some() && lk.range.as_ref().is_some_and(|(r, cs)| r.contains(&ps) && *cs.start() == 0 && cs.end() + 1 == ncols);
             let start = tabr.grid.mark == Some(id);
-            q.add(gr, body, if selrow { alpha(p.prim, 0.25) } else if start { alpha(p.accent, 0.30) } else if pos.is_some() && hover_row == pos { p.idx_hover } else { p.surf_2 });
+            // The gutter as the editor's: its background, the start row (Ctrl+B) tinted.
+            q.add(gr, body, if start { alpha(p.accent, 0.30) } else { p.gutter_bg });
             // The start row (Ctrl+B): its number tinted and a line above it, across the row.
             if start { q.add(Rect::from_min_size(pos2(body.min.x, ry), vec2(body.width(), 2.0)), body, p.accent); }
             let irregular = base_row && st.base.odd.binary_search_by_key(&id, |&(r, _)| r).is_ok();
@@ -1908,7 +1905,8 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
                 }
                 None => {
                     // The number's galley is kept as the cells' (key: the column past the last).
-                    let num_c = if selrow || start { p.accent_2 } else { p.txt_dim };
+                    let hot = selrow || (pos.is_some() && (cur_row == pos || hover_row == pos));
+                    let num_c = if start { p.accent_2 } else if hot { p.gutter_num_hi } else { p.gutter_num };
                     let look = TextLook { color: num_c, font: 9, max_w: rec as u32, marks: base_row as u64 };
                     let e = cx.cells.map.entry((id, u32::MAX)).or_insert(CellG { src: 0, look, galley: None, cut: false, seen: 0, hl: 0 });
                     e.seen = cx.cells.frame;
@@ -2017,7 +2015,7 @@ pub fn show(ui: &mut Ui, tab: &mut Tab, p: &Palette, m: &Metrics) -> Vec<Action>
         pb.text(body.center_top() + vec2(0.0, 40.0), Align2::CENTER_CENTER, msg, FontId::proportional(14.0), p.txt_mut);
     }
     // Gutter rule, on every band.
-    painter.rect_filled(Rect::from_min_max(pos2(cells_x0 - m.gutter_rule_w, full.min.y), pos2(cells_x0, body.max.y)), 0.0, p.prim);
+    painter.rect_filled(Rect::from_min_max(pos2(cells_x0 - m.gutter_rule_w, full.min.y), pos2(cells_x0, body.max.y)), 0.0, p.brd);
 
     // ---- Over the rows: the ⋮ of the hovered row, the group tag, a mark's tooltip, the peek.
     row_button(ui, tab, &painter, body, hover_row, &row_y, p, m);
@@ -2549,37 +2547,25 @@ fn header(ui: &mut Ui, tab: &mut Tab, st: &State, painter: &egui::Painter, head:
     if let Some(s) = new_sort { actions.push(Action::Sort(s)); }
     if !panel_seen { tab.grid.panel = None; }
 
-    // The gutter's cell of the header: the columns manager.
+    // The gutter's cell of the header: the funnel that shows or hides the filter bar above
+    // the grid (filled while a search filters the rows).
     let gx = full.min.x;
     let gw = m.gutter_w - m.gutter_rule_w;
-    painter.rect_filled(Rect::from_min_max(pos2(gx, all.min.y), pos2(gx + gw, all.max.y)), 0.0, p.surf_2);
-    // The columns manager: show, hide, reorder the columns.
+    painter.rect_filled(Rect::from_min_max(pos2(gx, all.min.y), pos2(gx + gw, all.max.y)), 0.0, p.gutter_bg);
     let sr = Rect::from_min_max(pos2(gx, head.min.y), pos2(gx + gw, head.max.y));
-    let sresp = ui.interact(sr, ui.scope_id().with("g-columns"), Sense::click());
-    let pid = egui::Popup::default_response_id(&sresp);
-    if std::mem::take(&mut tab.grid.open_manager) { egui::Popup::open_id(&ctx, pid); }
-    let open = egui::Popup::is_id_open(&ctx, pid);
-    let hot = sresp.hovered() || open;
-    if hot { painter.rect_filled(Rect::from_center_size(sr.center(), vec2(28.0, 26.0)), 5.0, p.surf_3); }
-    icons::sliders(painter, Rect::from_center_size(pos2(gx + gw / 2.0, head.center().y), vec2(16.0, 16.0)), if hot { p.txt_hi } else { p.txt });
-    let nh = tab.grid.hidden.len();
-    if nh > 0 {
-        // Columns hidden: their count in a small prim badge by the icon.
-        let g = painter.layout_no_wrap(nh.to_string(), mono_bold(9.0), p.on_prim);
-        let br = Rect::from_min_size(pos2(sr.center().x + 6.0, sr.center().y - 13.0), vec2((g.size().x + 8.0).max(14.0), 14.0));
-        painter.rect_filled(br, 7.0, p.prim);
-        painter.galley(pos2(((br.center().x - g.size().x / 2.0) * 2.0).round() / 2.0, ((br.center().y - g.size().y / 2.0) * 2.0).round() / 2.0), g, p.on_prim);
+    let sresp = ui.interact(sr, ui.scope_id().with("g-filter"), Sense::click());
+    let on = tab.filter_open;
+    let hot = sresp.hovered();
+    if hot || on { painter.rect_filled(Rect::from_center_size(sr.center(), vec2(28.0, 26.0)), 5.0, if hot { p.surf_3 } else { p.surf_2 }); }
+    let filtering = !tab.filter.global.is_empty();
+    icons::funnel(painter, Rect::from_center_size(pos2(gx + gw / 2.0, head.center().y), vec2(16.0, 16.0)), filtering, if on || filtering { p.accent_2 } else if hot { p.txt_hi } else { p.txt });
+    if hot {
+        tip(&ctx, p, m, sr, if on { t("Masquer le filtre") } else { t("Filtrer les lignes") });
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
     }
-    if sresp.hovered() && !open {
-        tip(&ctx, p, m, sr, &if nh > 0 { tr!("Colonnes : afficher, masquer, réordonner — {} masquées", nh) } else { t("Colonnes : afficher, masquer, réordonner").to_string() });
+    if sresp.clicked() {
+        tab.filter_open = !on;
     }
-    let shown = egui::Popup::menu(&sresp)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .align(egui::RectAlign::BOTTOM_START)
-        .gap(4.0)
-        .frame(crate::sheet::theme::menu_frame(p, m))
-        .show(|ui| colpanel::manager(ui, tab, p, &ctx));
-    if shown.is_none() { tab.grid.manager = None; }
     painter.hline(full.min.x..=all.max.x, head.max.y - 0.5, Stroke::new(1.0, p.brd));
 }
 
@@ -2616,10 +2602,6 @@ fn header_col(ui: &mut Ui, tab: &mut Tab, st: &State, heads: &[String], painter:
     let hr = Rect::from_min_size(pos2(x, head.min.y), vec2(w, m.header_h));
     let hclip = ph.with_clip_rect(hr.intersect(clip));
     let hresp = ui.interact(hr.intersect(clip), ui.scope_id().with(("head", c)), Sense::click_and_drag());
-    if tab.grid.focus_col == Some(c) {
-        let top = head.max.y;
-        ph.rect_filled(Rect::from_min_max(hr.min, pos2(hr.max.x - 1.0, top - 1.0)), 0.0, alpha(p.accent, 0.07));
-    }
     let cy = hr.center().y - 0.5;
     let sort_pos = tab.sort.iter().position(|k| k.col == c);
     let title = heads.get(c).cloned().unwrap_or_default();

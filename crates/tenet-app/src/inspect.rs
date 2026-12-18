@@ -231,14 +231,18 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
     let key = tenet_core::index_cache::Key::current();
     let mut prints = Prints::new(ix);
     let mut reused: Vec<(PathBuf, Vec<Diagnostic>)> = Vec::new();
-    let (rels, gone): (Vec<&PathBuf>, Vec<PathBuf>) = match only {
-        Some((changed, gone)) => (changed.iter().collect(), gone.clone()),
+    // `dropped` : des résultats connus n'ont pas été repris (fichiers disparus, environnement
+    // changé) ; avec les fichiers vérifiés, ce qui oblige à réécrire les résultats sur disque.
+    let (rels, gone, dropped): (Vec<&PathBuf>, Vec<PathBuf>, bool) = match only {
+        Some((changed, gone)) => (changed.iter().collect(), gone.clone(), false),
         None => {
             let mut r = results.lock().unwrap();
             let mut known = std::mem::take(&mut r.files);
+            let mut dropped = false;
             if first {
                 known = disk_file(root).and_then(|f| tenet_core::index_cache::load_tagged::<Saved>(&f, DISK_MAGIC, &key, false)).filter(|(tag, _)| *tag == env).map(|(_, e)| e).unwrap_or_default();
             } else if r.env != env {
+                dropped = !known.is_empty();
                 known.clear();
             }
             r.env = env;
@@ -252,7 +256,9 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
                     _ => todo.push(p),
                 }
             }
-            (todo, Vec::new())
+            // Ceux qui restent ne sont plus dans le projet (ou plus en PHP).
+            dropped |= !known.is_empty();
+            (todo, Vec::new(), dropped)
         }
     };
     let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
@@ -273,7 +279,8 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
     for g in &gone {
         r.files.remove(g);
     }
-    if (!rels.is_empty() || !gone.is_empty() || only.is_none())
+    // Au lancement, tout repris tel quel du disque : rien à réécrire.
+    if (!rels.is_empty() || !gone.is_empty() || dropped)
         && let Some(f) = disk_file(root)
     {
         let _ = tenet_core::index_cache::save_tagged(&f, DISK_MAGIC, &key, r.env, r.files.iter().map(|(p, (s, d))| (p.as_path(), *s, d)));
@@ -421,7 +428,7 @@ struct Results {
 
 fn disk_file(root: &Path) -> Option<PathBuf> {
     // Les tests n'écrivent jamais dans le dossier d'état de l'utilisateur.
-    if cfg!(test) {
+    if !crate::platform::disk_caches() {
         return None;
     }
     let f = tenet_core::index_cache::file_for(&crate::platform::state_dir()?.join("tenet").join("index"), root);
@@ -585,6 +592,13 @@ impl Default for Inspector {
 pub type Update = (PathBuf, Vec<Diagnostic>, bool);
 
 impl Inspector {
+    /// Le projet a été balayé avec l'index courant, et aucun balayage n'est en cours (banc du
+    /// lancement).
+    #[cfg(test)]
+    pub(crate) fn project_done(&self) -> bool {
+        self.swept.is_some() && !self.sweep_running
+    }
+
     /// À chaque image : résultats arrivés, balayage du projet si l'index a changé, et
     /// vérification du fichier affiché (`active` : chemin, version, arbre, texte) quand il a
     /// changé depuis 150 ms. `scopes` reçoit les commentaires `@noinspection` des fichiers
@@ -615,6 +629,19 @@ impl Inspector {
             // Après un enregistrement qui ne change aucune déclaration : les fichiers modifiés
             // seulement (un balayage complet coûte des secondes de processeur).
             let only = self.swept.as_ref().and_then(|prev| changed_files(prev, &ix));
+            // Le fichier affiché vient d'être enregistré, seul changement (les déclarations des
+            // autres fichiers et la forme des siennes sont les mêmes) : sa vérification en direct,
+            // faite sur ce même texte avec ses déclarations en cours, vaut pour le nouvel index,
+            // et le balayage en redonne le résultat. Pas de seconde vérification du même texte.
+            if let (Some((changed, gone)), Some((path, version, doc)), Some(prev)) = (&only, active, &self.swept)
+                && gone.is_empty()
+                && !doc.is_dirty()
+                && changed.len() == 1
+                && root.join(&changed[0]) == path
+                && self.checked.get(path) == Some(&(version, prev.index.as_ptr() as usize))
+            {
+                self.checked.insert(path.to_path_buf(), (version, Arc::as_ptr(&ix) as usize));
+            }
             let first = self.swept.is_none();
             let (tx, ctx, root, results) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), self.results.clone());
             std::thread::Builder::new()
@@ -739,6 +766,56 @@ pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le fichier affiché enregistré, seul changement : le balayage le revérifie, la
+    /// vérification en direct (déjà faite sur ce texte) n'est pas relancée pour le nouvel index.
+    #[test]
+    fn own_save_not_checked_twice() {
+        let root = std::env::temp_dir().join(format!("tenet-inspect-own-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nfunction f() { return g() + nope(); }\n").unwrap();
+        std::fs::write(root.join("b.php"), "<?php\nfunction g() { return 1; }\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("a.php");
+        let settings = crate::settings::Settings::default();
+        let v1 = Arc::new(crate::project::build(&root, &settings));
+        let doc = tenet_core::Document::open(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut ins = Inspector::default();
+        let mut scopes = HashMap::new();
+        let key = |ix: &Arc<ProjectIndex>| (doc.version(), Arc::as_ptr(ix) as usize);
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut found = Vec::new();
+        while !(ins.project_done() && ins.checked.get(&path) == Some(&key(&v1))) && Instant::now() < until {
+            found.extend(ins.poll(&ctx, &root, Some(v1.clone()), Some((&path, doc.version(), &doc)), &mut scopes));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ins.checked.get(&path), Some(&key(&v1)));
+        let live = found.iter().rev().find(|u| u.0 == path && !u.2).map(|u| u.1.clone()).expect("vérification en direct");
+        assert!(live.iter().any(|d| d.message.contains("nope")), "{live:?}");
+        // a.php enregistré (même texte, nouvelle analyse), b.php inchangé.
+        let mut v2 = crate::project::build(&root, &settings);
+        for (p, f) in &v1.files {
+            if p != Path::new("a.php") {
+                v2.files.insert(p.clone(), f.clone());
+            }
+        }
+        let v2 = Arc::new(v2);
+        let mut found = ins.poll(&ctx, &root, Some(v2.clone()), Some((&path, doc.version(), &doc)), &mut scopes);
+        assert!(!ins.file_running, "pas de seconde vérification du même texte");
+        assert_eq!(ins.checked.get(&path), Some(&key(&v2)));
+        // Le balayage redonne le même résultat pour le fichier.
+        let until = Instant::now() + Duration::from_secs(20);
+        while !ins.project_done() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            found.extend(ins.poll(&ctx, &root, Some(v2.clone()), Some((&path, doc.version(), &doc)), &mut scopes));
+        }
+        let swept = found.iter().find(|u| u.0 == path && u.2).map(|u| u.1.clone()).expect("balayage");
+        assert_eq!(format!("{swept:?}"), format!("{live:?}"));
+        assert!(!ins.file_running);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Diagnostics gardés sur disque : relus à l'identique ; l'empreinte des déclarations
     /// ignore les numéros de ligne et suit une signature changée.

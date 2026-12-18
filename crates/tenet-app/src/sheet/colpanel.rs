@@ -639,151 +639,25 @@ pub fn title_menu(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: 
     if Item::new(t("Insérer une colonne après")).icon(Icon::InsertAfter).show(ui, p).clicked() { actions.push(Action::InsertColumn(col + 1)); ui.close(); }
     if Item::new(t("Ajuster la largeur")).show(ui, p).clicked() { actions.push(Action::FitWidth(col)); ui.close(); }
     sep(ui, p);
+    // Masquer : seulement depuis la colonne elle-même ; une reste toujours affichée.
+    let ncols = tab.st().map_or(0, |s| s.ncols);
+    let shown = (0..ncols).filter(|c| !tab.grid.hidden.contains(c)).count();
+    if Item::new(t("Masquer la colonne")).icon(Icon::EyeOff).enabled(shown > 1).show(ui, p).clicked() {
+        tab.grid.hidden.insert(col);
+        ui.close();
+    }
+    let hidden = tab.grid.hidden.len();
+    if hidden > 0 && Item::new(&tr!("Afficher les colonnes masquées ({})", hidden)).icon(Icon::Eye).show(ui, p).clicked() {
+        tab.grid.hidden.clear();
+        ui.close();
+    }
+    sep(ui, p);
     let on = tab.grid.frozen == col + 1;
     let label = if on { t("Libérer les colonnes") } else if col > 0 { t("Figer jusqu'à cette colonne") } else { t("Figer cette colonne") };
     if Item::new(label).icon(Icon::FreezeColumn).show(ui, p).clicked() { grid::freeze_to(tab, col); ui.close(); }
     if tab.grid.frozen > 0 && !on && Item::new(t("Libérer les colonnes")).icon(Icon::FreezeColumn).show(ui, p).clicked() { tab.grid.frozen = 0; ui.close(); }
     sep(ui, p);
     if Item::new(t("Supprimer la colonne")).icon(Icon::Trash).danger().show(ui, p).clicked() { actions.push(Action::DeleteColumns(vec![col])); ui.close(); }
-}
-
-/// The columns manager (the title row's ⫶ icon in the gutter): every column with a box to
-/// show or hide it (Shift: a range), a search, show all / hide all; a name clicked scrolls to
-/// its column; a row dragged by its grip moves the column (one undo step).
-#[derive(Default)]
-pub struct Manager {
-    query: String,
-    focus: bool,
-    /// The column of the last box ticked (Shift+click: the range from it).
-    last: Option<usize>,
-    /// The column being dragged.
-    drag: Option<usize>,
-}
-
-impl Manager {
-    pub fn new() -> Manager {
-        Manager { focus: true, ..Default::default() }
-    }
-}
-
-/// The manager's content, inside its popup.
-pub fn manager(ui: &mut Ui, tab: &mut Tab, p: &Palette, ctx: &egui::Context) {
-    width(ui, 300.0);
-    let Some(st) = tab.st().cloned() else { return };
-    let n = st.ncols;
-    let heads = st.headers();
-    let mut mg = tab.grid.manager.take().unwrap_or_else(Manager::new);
-    let shown = n - tab.grid.hidden.iter().filter(|&&c| c < n).count();
-    head(ui, p, &tr!("Colonnes · {} affichées sur {}", grid::fmt_int(shown), grid::fmt_int(n)));
-    // The search.
-    let w = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(vec2(w, 4.0 + 30.0 + 6.0), Sense::hover());
-    let field = Rect::from_min_max(pos2(row.min.x + 4.0, row.min.y + 4.0), pos2(row.max.x - 4.0, row.min.y + 34.0));
-    let fid = ui.scope_id().with("cm-search");
-    let focused = ctx.memory(|mem| mem.has_focus(fid));
-    if focused { ui.painter().rect_stroke(field, 7.0, Stroke::new(4.0, p.focus_ring), StrokeKind::Outside); }
-    ui.painter().rect(field, 6.0, p.bg_deep, Stroke::new(1.0, if focused { p.prim } else { p.brd }), StrokeKind::Inside);
-    let te = egui::TextEdit::singleline(&mut mg.query)
-        .id(fid)
-        .hint_text(egui::RichText::new(t("Rechercher des colonnes…")).font(FontId::proportional(13.0)).color(p.txt_sub))
-        .font(FontId::proportional(13.0))
-        .text_color(p.txt_hi)
-        .frame(egui::Frame::NONE);
-    let resp = crate::sheet::widgets::centered_edit(ui, field.shrink2(vec2(10.0, 1.0)), te);
-    if mg.focus { resp.request_focus(); mg.focus = false; }
-    let q = tenet_grid_engine::text::fold(mg.query.trim());
-    let matching: Vec<usize> = (0..n).filter(|&c| q.is_empty() || tenet_grid_engine::text::fold(&heads[c]).contains(&q) || c.to_string() == q).collect();
-    // Show all / hide all (of the columns matching; one always stays shown).
-    match crate::sheet::widgets::row_buttons(ui, p, None, if q.is_empty() { t("Toutes les colonnes") } else { t("Ces colonnes") }, &[(Some(Icon::Eye), t("Tout afficher"), true), (Some(Icon::EyeOff), t("Tout masquer"), true)]) {
-        Some(0) => { for c in &matching { tab.grid.hidden.remove(c); } }
-        Some(1) => {
-            for &c in &matching { tab.grid.hidden.insert(c); }
-            if tab.grid.hidden.len() >= n {
-                let keep = tab.grid.cursor.map_or(0, |k| k.col).min(n - 1);
-                tab.grid.hidden.remove(&keep);
-            }
-        }
-        _ => {}
-    }
-    sep(ui, p);
-    if matching.is_empty() {
-        let (r, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
-        ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, t("Aucune colonne ne correspond."), FontId::proportional(11.5), p.txt_dim);
-    }
-    let row_h = 28.0;
-    let font = FontId::proportional(13.0);
-    let small = FontId::new(10.0, egui::FontFamily::Name(crate::fonts::MONO_BOLD.into()));
-    let pointer = ui.input(|i| i.pointer.hover_pos());
-    let mut toggle: Option<(usize, bool, bool)> = None;
-    let mut goto: Option<usize> = None;
-    let mut drop_at: Option<(usize, bool)> = None;
-    egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show_rows(ui, row_h, matching.len(), |ui, range| {
-        for k in range {
-            let c = matching[k];
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
-            let pt = ui.painter();
-            let on = !tab.grid.hidden.contains(&c);
-            let dragging = mg.drag.is_some();
-            if (resp.hovered() && !dragging) || mg.drag == Some(c) { pt.rect_filled(r, 4.0, p.surf_2); }
-            // The grip: six dots, the row's handle for a drag.
-            let gx = r.min.x + 8.0;
-            for (dx, dy) in [(0.0, -4.0), (0.0, 0.0), (0.0, 4.0), (4.0, -4.0), (4.0, 0.0), (4.0, 4.0)] {
-                pt.circle_filled(pos2(gx + dx, r.center().y + dy), 1.1, if resp.hovered() { p.txt_mut } else { p.txt_faint });
-            }
-            let cb = Rect::from_min_size(pos2(r.min.x + 20.0, r.center().y - 8.0), vec2(16.0, 16.0));
-            let on_box = pointer.is_some_and(|q| q.x < cb.max.x + 4.0 && r.contains(q));
-            checkbox(pt, cb, on, resp.hovered() && on_box, p);
-            let ng = pt.layout_no_wrap(c.to_string(), small.clone(), p.txt_faint);
-            let nw = ng.size().x;
-            pt.galley(pos2(r.max.x - 8.0 - nw, (r.center().y - ng.size().y / 2.0).round()), ng, p.txt_faint);
-            let color = if on { p.txt_hi } else { p.txt_dim };
-            let mut job = egui::text::LayoutJob::simple_singleline(heads[c].clone(), font.clone(), color);
-            job.wrap = egui::text::TextWrapping { max_width: (r.max.x - 8.0 - nw - 10.0 - (cb.max.x + 8.0)).max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-            let g = pt.layout_job(job);
-            pt.galley(pos2(cb.max.x + 8.0, (r.center().y - g.size().y / 2.0).round()), g, color);
-            if resp.hovered() && !dragging { ctx.set_cursor_icon(if on_box { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Grab }); }
-            if resp.drag_started() { mg.drag = Some(c); }
-            if let (Some(from), Some(q)) = (mg.drag, pointer) {
-                if from != c && r.contains(q) {
-                    // Where it would land: a 2 px rule above or below this row.
-                    let before = q.y < r.center().y;
-                    let y = if before { r.min.y } else { r.max.y - 2.0 };
-                    pt.rect_filled(Rect::from_min_size(pos2(r.min.x + 4.0, y), vec2(r.width() - 8.0, 2.0)), 1.0, p.prim);
-                    drop_at = Some((c, before));
-                }
-            }
-            if resp.clicked() {
-                if on_box { toggle = Some((c, !on, ui.input(|i| i.modifiers.shift))); } else { goto = Some(c); }
-            }
-        }
-    });
-    if mg.drag.is_some() { ctx.set_cursor_icon(egui::CursorIcon::Grabbing); }
-    if let Some((c, show, shift)) = toggle {
-        let range = match (shift, mg.last) { (true, Some(a)) => a.min(c)..=a.max(c), _ => c..=c };
-        for k in range.filter(|k| matching.contains(k)) {
-            if show { tab.grid.hidden.remove(&k); } else { tab.grid.hidden.insert(k); }
-        }
-        // One column always stays shown.
-        if tab.grid.hidden.len() >= n { tab.grid.hidden.remove(&c); }
-        mg.last = Some(c);
-    }
-    if let Some(c) = goto {
-        tab.grid.hidden.remove(&c);
-        let row = tab.grid.cursor.map_or(tab.grid.top, |k| k.row);
-        tab.grid.select(grid::Cell { row, col: c }, false);
-        tab.grid.reveal_col = true;
-    }
-    if let Some(from) = mg.drag {
-        if !ui.input(|i| i.pointer.primary_down()) {
-            mg.drag = None;
-            if let Some((tc, before)) = drop_at {
-                let mut to = if before { tc } else { tc + 1 };
-                if to > from { to -= 1; }
-                grid::move_column(tab, from, to, ctx);
-            }
-        }
-    }
-    tab.grid.manager = Some(mg);
 }
 
 #[cfg(test)]

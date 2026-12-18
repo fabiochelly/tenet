@@ -48,6 +48,7 @@ mod gitadv;
 mod gotoany;
 mod multi;
 mod split;
+mod tablemode;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
@@ -75,6 +76,9 @@ struct EditorTab {
     sigs_job: Option<(u64, SigsSlot)>,
     /// (version, curseur) de la dernière recherche d'appel.
     param_key: (u64, usize),
+    /// Cette recherche s'est faite avec les signatures d'une version précédente (gros fichier,
+    /// voir `update_param_popup`) : refaite à l'arrivée des nouvelles.
+    param_stale: bool,
     /// IA : dernière version vue, demande programmée (échéance, version, curseur), demande
     /// en cours (numéro, curseur, version).
     ai_seen: u64,
@@ -203,6 +207,22 @@ impl Early {
         // Les serveurs de langage des onglets : lancés sur un fil (créer un processus prend 1 à
         // 2 ms), ils s'initialisent pendant que la fenêtre se crée.
         let langs: Vec<Language> = paths.iter().map(|p| Language::from_path(p)).collect();
+        // Les expressions de la coloration des chaînes (SQL, HTML : une vingtaine de ms à la
+        // première coloration d'un fichier, sur le fil de l'interface) et les requêtes des
+        // langages de la session, compilées pendant que la fenêtre se crée.
+        let mut warm: Vec<Language> = Vec::new();
+        for l in &langs {
+            if !warm.contains(l) {
+                warm.push(*l);
+            }
+        }
+        let _ = std::thread::Builder::new().name("tenet-warm".into()).spawn(move || {
+            crate::platform::background_thread();
+            tenet_core::syntax::warm_strings();
+            for l in warm {
+                tenet_core::syntax::warm(l);
+            }
+        });
         let (lsp_root, overrides) = (root.to_path_buf(), settings.lsp.clone());
         let lsp = std::thread::Builder::new()
             .name("tenet-lsp-start".into())
@@ -243,7 +263,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), edited_at: None, seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None), timeline: None }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), edited_at: None, seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), param_stale: false, ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None), timeline: None }
     }
 }
 
@@ -1315,6 +1335,14 @@ pub struct App {
     /// Les messages passés dans le pied de fenêtre (le plus récent à la fin) : un message est
     /// vite remplacé par le suivant, le panneau les garde tous. (heure, texte, erreur)
     message_log: std::collections::VecDeque<(String, String, bool)>,
+    /// Le travail de fond en cours (index, serveurs de langage, analyseurs) : la fin du
+    /// dernier vu, et leur liste. Gardé un instant entre deux travaux qui s'enchaînent : la
+    /// bulle des messages n'apparaît qu'une fois tout fini, sans clignoter.
+    busy_shown: Option<(Instant, Vec<String>)>,
+    /// Le lancement est fini (son travail de fond vu, puis terminé) : la bulle des messages
+    /// peut paraître. Avant, rien, même dans les premières images où rien n'a encore démarré.
+    launch_settled: bool,
+    launched_at: Instant,
     /// Le refus d'une refactorisation, en bulle près du curseur (voir `refactor::Refusal`).
     refusal: Option<refactor::Refusal>,
     tree: Tree,
@@ -1628,6 +1656,9 @@ impl App {
             message_open: false,
             message_hit: Rect::NOTHING,
             message_log: std::collections::VecDeque::new(),
+            busy_shown: None,
+            launch_settled: false,
+            launched_at: Instant::now(),
             refusal: None,
             tree: Tree::default(),
             show_tree: true,
@@ -3123,7 +3154,8 @@ impl App {
                 let (out, ctx, snap) = (slot.clone(), ctx.clone(), t.doc.snapshot());
                 std::thread::spawn(move || {
                     *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.signatures());
-                    ctx.request_repaint();
+                    // Lues en haut de la zone d'édition, avant son dessin : une image suffit.
+                    crate::platform::wake_once(&ctx);
                 });
                 t.sigs_job = Some((v, slot));
             }
@@ -3145,14 +3177,33 @@ impl App {
     /// curseur bougent. `force` (Ctrl-Maj-P) la rouvre après un Échap.
     /// Rend (curseur, parenthèse de l'appel) quand le serveur de langage est à interroger :
     /// un nouvel appel dans un langage sans documentation intégrée (Python).
-    fn update_param_popup(t: &mut EditorTab, root: &Path, index: Option<&crate::project::ProjectIndex>, enabled: bool, force: bool) -> Option<(usize, usize)> {
-        let key = (t.doc.version(), t.doc.primary().head);
-        if (key == t.param_key && !force) || !(enabled || force) {
+    ///
+    /// Les signatures d'un gros fichier (voir `tab_sigs_relaxed`) ne sont pas recalculées ici à
+    /// chaque frappe : un appel que l'aide ne connaît pas (méthode d'un autre fichier, fonction
+    /// pas encore écrite) parcourait tout le fichier à chaque lettre tapée entre ses
+    /// parenthèses (3,3 ms d'image sur 4 700 lignes de PHP). Celles d'il y a au plus 300 ms
+    /// servent, et la recherche est refaite à l'arrivée des nouvelles. Ctrl-Maj-P (`force`)
+    /// attend les signatures à jour.
+    fn update_param_popup(t: &mut EditorTab, ctx: &egui::Context, root: &Path, index: Option<&crate::project::ProjectIndex>, enabled: bool, force: bool) -> Option<(usize, usize)> {
+        if !(enabled || force) {
             return None;
         }
+        let key = (t.doc.version(), t.doc.primary().head);
+        let moved = key != t.param_key;
+        if !moved && !force {
+            if !t.param_stale {
+                return None;
+            }
+            // Les signatures attendues sont-elles arrivées ?
+            let _ = Self::tab_sigs_relaxed(t, ctx);
+            if t.sigs.0 != t.doc.version() {
+                return None;
+            }
+        }
         t.param_key = key;
+        t.param_stale = false;
         // La documentation de Ctrl-Q suit le curseur : elle se ferme s'il bouge.
-        if t.view.doc_popup.as_ref().is_some_and(|d| !d.hover) {
+        if (moved || force) && t.view.doc_popup.as_ref().is_some_and(|d| !d.hover) {
             t.view.doc_popup = None;
         }
         let head = t.doc.primary().head;
@@ -3176,7 +3227,9 @@ impl App {
             p.arg = Some(call.arg);
             return None;
         }
-        let sigs = Self::tab_sigs(t);
+        let big = (t.doc.outline_heavy() || t.doc.rope.len_bytes() > 32 * 1024) && !t.doc.awaits_syntax();
+        let sigs = if big && !force { Self::tab_sigs_relaxed(t, ctx) } else { Self::tab_sigs(t) };
+        t.param_stale = big && !force && t.doc.simplified.is_none() && t.sigs.0 != t.doc.version();
         let lang = t.doc.language;
         let entries = crate::docpop::for_call(lang, &call, &sigs, &Self::rel_path(root, t), index);
         t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false, short: false, quick: None, url: None });
@@ -3498,7 +3551,9 @@ impl App {
                 Cmd::Undo => Some(S::Undo),
                 Cmd::Redo => Some(S::Redo),
                 Cmd::Find | Cmd::Replace => Some(S::Find),
-                Cmd::GotoLine => Some(S::GoTo),
+                // Ctrl-G (méthode du fichier) n'a pas de sens dans un tableau : la ligne, comme
+                // « Ligne… » (Ctrl-Maj-G).
+                Cmd::GotoLine | Cmd::GotoMember => Some(S::GoTo),
                 _ => None,
             };
             if let Some(c) = c {
@@ -3752,7 +3807,7 @@ impl App {
             Cmd::ParameterInfo => {
                 let (index, root, enabled) = (self.indexer.current(), self.root.clone(), self.settings.parameter_hints);
                 if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
-                    let ask = Self::update_param_popup(t, &root, index.as_deref(), enabled, true);
+                    let ask = Self::update_param_popup(t, ctx, &root, index.as_deref(), enabled, true);
                     if let Some((head, open)) = ask
                         && let Some(p) = t.doc.path.clone()
                         && self.lsp.signature_help(ctx, &p, &t.doc, head, open)
@@ -6869,7 +6924,7 @@ impl App {
                 crate::magod::Event::Ready(n, ms) => {
                     self.tool_ms.insert(crate::magod::SOURCE, ms);
                     self.tool_errors.remove(crate::magod::SOURCE);
-                    self.message = Some((tr!("Mago : {} fichiers PHP analysés en {} ms, suivis en direct", n, ms), false));
+                    self.note(tr!("Mago : {} fichiers PHP analysés en {} ms, suivis en direct", n, ms), false);
                     // Les textes non enregistrés déjà ouverts.
                     let open: Vec<(PathBuf, String)> = self
                         .tabs
@@ -8359,6 +8414,7 @@ impl App {
         };
         crate::prof::mark(prof, "signatures");
         let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
+        theme::set_selection_style(&selection_style);
         let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
         // Barre de défilement : la valeur survolée au-dessus de settings.json (aperçu), sinon
         // TENET_SCROLLBAR_STYLE / TENET_SCROLLBAR_RADIUS (captures), sinon les réglages.
@@ -8461,7 +8517,8 @@ impl App {
                             std::thread::spawn(move || {
                                 let changes = git_line_changes(&base, &rope);
                                 *out.lock().unwrap() = Some(changes);
-                                ctx.request_repaint();
+                                // Adoptées avant le dessin de l'éditeur : une image suffit.
+                                crate::platform::wake_once(&ctx);
                             });
                             t.git_job = Some((t.doc.version(), slot));
                         } else {
@@ -8510,7 +8567,7 @@ impl App {
             _ => Vec::new(),
         };
         let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open || self.secaudit.open;
-        self.update_inherit();
+        self.update_inherit(&ctx);
         if focused {
             self.track_edits();
         }
@@ -8618,7 +8675,7 @@ impl App {
                 }
                 let index = self.indexer.current();
                 if focused {
-                    if let Some((head, open)) = Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false)
+                    if let Some((head, open)) = Self::update_param_popup(t, &ctx, &self.root, index.as_deref(), self.settings.parameter_hints, false)
                         && let Some(p) = t.doc.path.clone()
                     {
                         self.lsp.signature_help(&ctx, &p, &t.doc, head, open);
@@ -9158,6 +9215,7 @@ impl App {
         self.log_message();
         let mut undo_level = false;
         let mut open_message = false;
+        let mut footer_cmd: Option<Cmd> = None;
         // Essais : TENET_TEST_IGNORE=chemin l'ajoute au .gitignore (une fois).
         if let Some(p) = std::env::var_os("TENET_TEST_IGNORE")
             && self.git_status.lock().unwrap().is_some()
@@ -9193,6 +9251,10 @@ impl App {
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 20.0;
             }
+            // Un tableau (CSV, TSV) ouvert en mode Texte : le sélecteur pour revenir au tableur.
+            if let Some(path) = self.tabs.get(self.active).filter(|_| !self.db_mode).and_then(|t| if let Tab::Editor(e) = t { e.doc.path.clone() } else { None }).filter(|p| tablemode::has_text_mode(p)) {
+                self.table_mode_switch(ui, &path, true);
+            }
             if crate::diagview::counters(ui, errors, warnings).on_hover_text(commands::with_keys(t("Problèmes"), Cmd::ToggleProblems)).clicked() {
                 self.show_problems = !self.show_problems;
             }
@@ -9218,12 +9280,41 @@ impl App {
             {
                 self.tests.panel = !self.tests.panel;
             }
+            // Ce qui travaille en fond (index, serveurs de langage, analyseurs) : rien ne
+            // s'affiche, mais la bulle des messages attend la fin.
             let running: std::collections::BTreeSet<&str> = self.linter.running.keys().map(|(_, t)| *t).collect();
-            if !running.is_empty() {
-                ui.label(RichText::new(format!("{}…", running.into_iter().collect::<Vec<_>>().join(", "))).size(12.0).color(theme::ACCENT_TEXT));
-            }
+            let mut busy: Vec<String> = Vec::new();
             if self.indexer.is_busy() {
-                ui.label(RichText::new(t("indexation…")).size(12.0).color(theme::ACCENT_TEXT));
+                busy.push(t("index du projet").to_string());
+            }
+            for (name, work) in self.lsp.status() {
+                match work {
+                    Some(w) if w.is_empty() => busy.push(tr!("{} : démarrage", name)),
+                    Some(w) => busy.push(format!("{name} : {w}")),
+                    None => {}
+                }
+            }
+            busy.extend(running.iter().map(|r| r.to_string()));
+            // Gardé 150 ms après le dernier travail vu : les travaux du lancement s'enchaînent
+            // (index, serveur de langage, analyseurs) : la bulle ne clignote pas entre eux.
+            const HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+            let now = Instant::now();
+            if crate::prof::startup_enabled() && self.busy_shown.as_ref().map_or(!busy.is_empty(), |b| b.1 != busy) {
+                crate::prof::startup(&format!("pied : travail de fond {busy:?}"));
+            }
+            if !busy.is_empty() {
+                self.busy_shown = Some((now, busy));
+            } else if self.busy_shown.as_ref().is_some_and(|b| now.duration_since(b.0) >= HOLD) {
+                self.busy_shown = None;
+                self.launch_settled = true;
+            } else if self.busy_shown.is_none() && !self.launch_settled && self.launched_at.elapsed() > std::time::Duration::from_secs(2) {
+                // Rien à faire au lancement (pas de PHP, pas de serveur…).
+                self.launch_settled = true;
+            }
+            // Rien ne s'affiche pendant ce travail : quand il est fini, la bulle des messages
+            // apparaît à gauche.
+            if let Some((last, ..)) = &self.busy_shown {
+                ui.ctx().request_repaint_after(HOLD.saturating_sub(now.duration_since(*last)).max(std::time::Duration::from_millis(50)));
             }
             // Autocomplétion par une IA distante : discret, plus vif pendant une demande.
             if let Some(ai) = &self.ai
@@ -9232,16 +9323,6 @@ impl App {
                 let busy = ai.busy();
                 let text = if busy { tr!("IA : {}…", p.name()) } else { tr!("IA : {}", p.name()) };
                 ui.label(RichText::new(text).size(12.0).color(if busy { theme::ACCENT_TEXT } else { theme::FAINT })).on_hover_text(t("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées"));
-            }
-            // Les serveurs de langage : seulement pendant qu'ils travaillent (démarrage,
-            // indexation) ; au repos, leur nom n'apprend rien.
-            for (name, work) in self.lsp.status() {
-                let text = match work {
-                    Some(w) if w.is_empty() => tr!("{} : démarrage…", name),
-                    Some(w) => format!("{name} : {w}"),
-                    None => continue,
-                };
-                ui.label(RichText::new(text).size(12.0).color(theme::ACCENT_TEXT)).on_hover_text(t("Serveur de langage (LSP)"));
             }
             if let Some(db) = &self.sql_db {
                 use crate::editor::SqlState;
@@ -9320,9 +9401,15 @@ impl App {
                         open_message = true;
                     }
                 });
-            } else if !self.message_log.is_empty() {
-                // Plus de message : les précédents restent à un clic.
-                let r = ui.add(egui::Label::new(RichText::new("🕘").size(12.0).color(theme::FAINT)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Messages précédents"));
+            } else if self.launch_settled {
+                // Plus de message, et le lancement fini : une bulle, les messages à un clic. Rien
+                // avant : ni « indexation », ni serveur qui démarre ; ensuite elle reste, même
+                // quand un analyseur repasse (elle clignotait). Une alerte (failles trouvées au
+                // lancement…) s'affiche en rouge dans le panneau.
+                let (rect, r) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                let color = if r.hovered() { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.5) };
+                icons::paint(ui.painter(), Icon::Message, rect.shrink(1.0), color);
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Messages"));
                 if r.clicked() {
                     open_message = true;
                 }
@@ -9351,10 +9438,15 @@ impl App {
                     if t.doc.sels.len() > 1 {
                         ui.label(RichText::new(format!("{} curseurs", t.doc.sels.len())).size(12.0).color(theme::ACCENT_TEXT));
                     }
-                    ui.label(RichText::new(format!("{}:{}", line + 1, col + 1)).size(12.0).color(theme::MUTED));
+                    if ui.add(egui::Label::new(RichText::new(format!("{}:{}", line + 1, col + 1)).size(12.0).color(theme::MUTED)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(commands::with_keys(crate::i18n::t("Ligne…"), Cmd::GotoLine)).clicked() {
+                        footer_cmd = Some(Cmd::GotoLine);
+                    }
                 }
                 if let Some(idx) = self.indexer.current() {
-                    ui.label(RichText::new(tr!("{} symboles", idx.symbols.len())).size(12.0).color(theme::FAINT)).on_hover_text(tr!("{} fichiers indexés en {} ms", idx.files.len(), idx.ms));
+                    let tip = format!("{}\n{}", tr!("{} fichiers indexés en {} ms", idx.files.len(), idx.ms), commands::with_keys(t("Symbole du projet…"), Cmd::GotoSymbol));
+                    if ui.add(egui::Label::new(RichText::new(tr!("{} symboles", idx.symbols.len())).size(12.0).color(theme::FAINT)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                        footer_cmd = Some(Cmd::GotoSymbol);
+                    }
                 }
             });
         });
@@ -9365,7 +9457,22 @@ impl App {
         if open_message {
             self.message_open = !self.message_open;
         }
+        if let Some(cmd) = footer_cmd {
+            let ctx = ui.ctx().clone();
+            self.run(&ctx, cmd);
+        }
         self.message_detail(ui.ctx(), ui.max_rect());
+    }
+
+    /// Un message d'un travail de fond (Mago prêt, failles des dépendances trouvées au
+    /// lancement…) : rien dans le pied de fenêtre, seulement l'historique des messages (🕘),
+    /// en alerte si `alert`. Au lancement, seul « indexation… » s'affiche.
+    pub(crate) fn note(&mut self, msg: String, alert: bool) {
+        let now = crate::ai::now_text().get(11..19).unwrap_or("").to_string();
+        self.message_log.push_back((now, msg, alert));
+        if self.message_log.len() > 100 {
+            self.message_log.pop_front();
+        }
     }
 
     /// Note le message du pied de fenêtre s'il a changé : le panneau garde les 100 derniers.
@@ -9399,21 +9506,25 @@ impl App {
         let past: Vec<(String, String, bool)> = self.message_log.iter().rev().skip(skip).cloned().collect();
         let now_time = self.message_log.back().filter(|_| skip == 1).map(|e| e.0.clone()).unwrap_or_default();
         let text_of = |ui: &mut Ui, msg: &str, error: bool, time: &str| {
+            ui.add_space(3.0);
             ui.horizontal_top(|ui| {
-                if error {
-                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    crate::diagview::badge(ui.painter(), r.center(), 11.0, Severity::Error);
-                }
+                // Une pastille pour chaque message (rouge pour une erreur) : les heures restent
+                // alignées.
+                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                crate::diagview::sev_icon(ui.painter(), r.shrink(0.5), if error { Severity::Error } else { Severity::Info }, error);
                 if !time.is_empty() {
                     ui.label(RichText::new(time).monospace().size(11.0).color(theme::FAINT));
                 }
                 ui.add(egui::Label::new(RichText::new(msg).monospace().size(12.0).color(theme::TEXT)).wrap().selectable(true));
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if ui.small_button("⎘").on_hover_text(t("Copier")).clicked() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                    icons::paint(ui.painter(), Icon::Copy, r.shrink(1.5), if resp.hovered() { theme::TEXT } else { theme::FAINT });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Copier")).clicked() {
                         ui.ctx().copy_text(msg.to_string());
                     }
                 });
             });
+            ui.add_space(3.0);
         };
         let resp = egui::Area::new(egui::Id::new("status-message-detail"))
             .pivot(egui::Align2::LEFT_BOTTOM)
@@ -10740,8 +10851,8 @@ impl App {
                             let bonus = match last {
                                 Some((p, b)) if p.as_os_str() == s.path.as_os_str() => b,
                                 _ => {
-                                    let b = (!excluded_rel.iter().any(|d| s.path.starts_with(d))).then(|| recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64));
-                                    last = Some((s.path.as_path(), b));
+                                    let b = (!excluded_rel.iter().any(|d| s.path.starts_with(d))).then(|| recent_rel.iter().position(|p| *p == &*s.path).map_or(0, |k| 600 - 30 * k as i64));
+                                    last = Some((&*s.path, b));
                                     b
                                 }
                             };
@@ -10847,6 +10958,13 @@ impl App {
                 // Commandes, puis onglets ouverts et projets récents : (titre, icône) des onglets,
                 // (nom, dossier) des projets ; les lignes des commandes sont faites à la demande.
                 let n_cmds = commands::ENTRIES.len();
+                // Un tableau actif : ses commandes propres, après celles de Tenet (absentes
+                // sinon ; grisées quand elles ne s'appliquent pas à lui).
+                let sheet_cmds: Vec<crate::sheet::palette::Entry> = match self.tabs.get(self.active) {
+                    Some(Tab::Sheet(s)) if !self.db_mode => crate::sheet::palette::entries(&s.tab),
+                    _ => Vec::new(),
+                };
+                let n_sheet = sheet_cmds.len();
                 let tabs: Vec<(String, Icon)> = if only_commands {
                     Vec::new()
                 } else {
@@ -10875,29 +10993,33 @@ impl App {
                 let key = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    (&q, crate::i18n::lang() as u8, &tabs.iter().map(|t| &t.0).collect::<Vec<_>>(), projects).hash(&mut h);
+                    (&q, crate::i18n::lang() as u8, n_sheet, &tabs.iter().map(|t| &t.0).collect::<Vec<_>>(), projects).hash(&mut h);
                     h.finish()
                 };
                 if goto.palette.0 != Some(key) {
                     let main = |i: usize| -> std::borrow::Cow<str> {
                         if i < n_cmds {
                             commands::ENTRIES[i].label().into()
-                        } else if i < n_cmds + tabs.len() {
-                            tabs[i - n_cmds].0.as_str().into()
+                        } else if i < n_cmds + n_sheet {
+                            sheet_cmds[i - n_cmds].label.into()
+                        } else if i < n_cmds + n_sheet + tabs.len() {
+                            tabs[i - n_cmds - n_sheet].0.as_str().into()
                         } else {
-                            project_name(&projects[i - n_cmds - tabs.len()]).into()
+                            project_name(&projects[i - n_cmds - n_sheet - tabs.len()]).into()
                         }
                     };
                     let group = |i: usize| -> &str {
                         if i < n_cmds {
                             commands::group(commands::ENTRIES[i].cmd)
-                        } else if i < n_cmds + tabs.len() {
+                        } else if i < n_cmds + n_sheet {
+                            sheet_cmds[i - n_cmds].group
+                        } else if i < n_cmds + n_sheet + tabs.len() {
                             crate::i18n::t("Onglet")
                         } else {
                             t("Projet")
                         }
                     };
-                    let all = n_cmds + tabs.len() + projects.len();
+                    let all = n_cmds + n_sheet + tabs.len() + projects.len();
                     let mut scored: Vec<(i32, usize)> = if q.is_empty() {
                         (0..all).map(|i| (0, i)).collect()
                     } else {
@@ -10908,6 +11030,7 @@ impl App {
                                     .map(|(s, _)| (s, i))
                                     // Le libellé français reste trouvable dans toutes les langues.
                                     .or_else(|| (i < n_cmds).then(|| widgets::fuzzy(&q, commands::ENTRIES[i].fr)).flatten().map(|(s, _)| (s - 5, i)))
+                                    .or_else(|| (n_cmds..n_cmds + n_sheet).contains(&i).then(|| widgets::fuzzy(&q, sheet_cmds[i - n_cmds].fr)).flatten().map(|(s, _)| (s - 5, i)))
                                     .or_else(|| widgets::fuzzy(&q, kw).map(|(s, _)| (s - 10, i)))
                                     .or_else(|| widgets::fuzzy(&q, group(i)).map(|(s, _)| (s - 20, i)))
                             })
@@ -10923,11 +11046,15 @@ impl App {
                     if i < n_cmds {
                         let e = &commands::ENTRIES[i];
                         PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.keys(), group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() }
-                    } else if i < n_cmds + tabs.len() {
-                        let (title, icon) = &tabs[i - n_cmds];
+                    } else if i < n_cmds + n_sheet {
+                        let e = &sheet_cmds[i - n_cmds];
+                        let tint = if e.enabled { theme::ACCENT_TEXT } else { theme::FAINT };
+                        PickRow { main: e.label.to_string(), icon: Some((e.icon, tint)), keys: e.keys, group: e.group, tint: Some(tint), main_color: (!e.enabled).then_some(theme::FAINT), ..Default::default() }
+                    } else if i < n_cmds + n_sheet + tabs.len() {
+                        let (title, icon) = &tabs[i - n_cmds - n_sheet];
                         PickRow { main: title.clone(), icon: Some((*icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }
                     } else {
-                        let p = &projects[i - n_cmds - tabs.len()];
+                        let p = &projects[i - n_cmds - n_sheet - tabs.len()];
                         let detail = p.parent().map(short_home).unwrap_or_default();
                         PickRow { main: project_name(p), detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), tint: Some(findui::REPLACE_TINT), ..Default::default() }
                     }
@@ -10936,10 +11063,13 @@ impl App {
                     let i = order[k];
                     action = Some(if i < n_cmds {
                         Action::Run(commands::ENTRIES[i].cmd)
-                    } else if i < n_cmds + tabs.len() {
-                        Action::Tab(i - n_cmds)
+                    } else if i < n_cmds + n_sheet {
+                        // Grisée : rien (elle ne s'applique pas au tableau tel qu'il est).
+                        Action::SheetCommand(sheet_cmds[i - n_cmds].enabled.then_some(sheet_cmds[i - n_cmds].id))
+                    } else if i < n_cmds + n_sheet + tabs.len() {
+                        Action::Tab(i - n_cmds - n_sheet)
                     } else {
-                        Action::Project(projects[i - n_cmds - tabs.len()].clone(), false)
+                        Action::Project(projects[i - n_cmds - n_sheet - tabs.len()].clone(), false)
                     });
                 }
             }
@@ -11351,6 +11481,11 @@ impl App {
             Action::Run(cmd) => self.run(ctx, cmd),
             Action::RunScript(s) => self.run_script(ctx, &s),
             Action::Guide(g) => self.guide = Some(crate::guide::Runner::new(g)),
+            Action::SheetCommand(id) => {
+                if let (Some(id), Some(Tab::Sheet(s))) = (id, self.tabs.get_mut(self.active)) {
+                    crate::sheet::palette::run(s, id, ctx);
+                }
+            }
             Action::Tab(i) => {
                 if i < self.tabs.len() {
                     self.active = i;
@@ -11404,6 +11539,8 @@ enum Action {
     Goto(usize, usize),
     Run(Cmd),
     Tab(usize),
+    /// Une commande du tableau actif choisie dans la palette (None : grisée, rien à faire).
+    SheetCommand(Option<crate::sheet::palette::Id>),
     RunScript(crate::scripts::Script),
     Project(PathBuf, bool),
 }
@@ -11527,7 +11664,16 @@ fn parse_in_background(ctx: &egui::Context, doc: &Document) -> ParseSlot {
     slot
 }
 
+/// Les commandes de Tenet dont les touches restent à Tenet sur un onglet de données (les
+/// autres sont à la grille : F2, Ctrl-D, Ctrl-E, Ctrl-B…). Enregistrer, rechercher, aller à la
+/// ligne : celles de Tenet, que `run` fait suivre au tableau.
 const SHEET_KEEPS: &[Cmd] = &[
+    Cmd::Save,
+    Cmd::SaveAs,
+    Cmd::Find,
+    Cmd::Replace,
+    Cmd::GotoLine,
+    Cmd::GotoMember,
     Cmd::NewFile,
     Cmd::OpenFile,
     Cmd::OpenProject,
@@ -11851,7 +11997,14 @@ impl eframe::App for App {
         crate::prof::mark(&mut prof, "raccourcis+fenêtres");
         Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
         crate::prof::mark(&mut prof, "barre du haut");
-        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(16, 4))).exact_size(30.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
+        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(16, 4))).exact_size(30.0).show_separator_line(false).show(ui, |ui| {
+            // Un onglet de données : son pied prend la place de celui de Tenet (une seule barre).
+            if !self.db_mode && matches!(self.tabs.get(self.active), Some(Tab::Sheet(_))) {
+                self.sheet_status_ui(ui);
+            } else {
+                self.status_ui(ui);
+            }
+        });
         crate::prof::mark(&mut prof, "barre d'état");
         if self.show_problems {
             let height = self.problems_height;
@@ -11968,7 +12121,9 @@ impl eframe::App for App {
         self.settings_form_panel(&ctx, ui);
         crate::prof::mark(&mut prof, "session");
         let mut area = AreaOut { git_pending: self.git_pending.take(), ..Default::default() };
-        egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: if self.split.is_some() { 0 } else { 5 }, ..Margin::ZERO })).show(ui, |ui| {
+        // Un tableau colle au bord gauche (sa gouttière en est le bord), pas un éditeur.
+        let sheet = matches!(self.tabs.get(self.active), Some(Tab::Sheet(_)));
+        egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: if self.split.is_some() || sheet { 0 } else { 5 }, ..Margin::ZERO })).show(ui, |ui| {
             if self.split.is_some() {
                 self.split_ui(&ctx, ui, &metrics, &mut area, &mut prof);
             } else {
@@ -12041,16 +12196,23 @@ impl eframe::App for App {
         // Onglet de données : un fichier à ouvrir (le CSV d'un export…), ou la fermeture
         // demandée, une fois ses modifications enregistrées.
         let sheet = match self.tabs.get_mut(self.active) {
-            Some(Tab::Sheet(s)) => Some((std::mem::take(&mut s.requests), s.closable())),
+            Some(Tab::Sheet(s)) => {
+                let close = s.closable();
+                // Enregistré avant de passer en mode Texte : le passage, pas la fermeture.
+                let mode = if close { s.mode_after_save.take() } else { None };
+                Some((std::mem::take(&mut s.requests), close, mode))
+            }
             _ => None,
         };
-        if let Some((requests, close)) = sheet {
+        if let Some((requests, close, mode)) = sheet {
             for r in requests {
                 match r {
                     crate::sheet::app::Request::Open(p) => self.open(&ctx, &p, None),
                 }
             }
-            if close && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Sheet(s) if !s.dirty() && !s.saving())).filter(|&i| i == self.active) {
+            if let Some(to_text) = mode {
+                self.switch_table_mode(&ctx, to_text);
+            } else if close && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Sheet(s) if !s.dirty() && !s.saving())).filter(|&i| i == self.active) {
                 self.close(&ctx, i);
             }
         }
@@ -12647,6 +12809,64 @@ fn run_filter(prog: &str, args: &[String], input: &str) -> Option<String> {
     let out = child.wait_with_output().ok()?;
     let _ = writer.join();
     (out.status.success() && !out.stdout.is_empty()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod param_tests {
+    use super::bench::Harness;
+    use std::time::Duration;
+
+    /// Aide aux paramètres dans un fichier de plus de 32 Ko : les signatures du fichier ne sont
+    /// pas recalculées à chaque lettre tapée dans un appel, mais un appel d'une fonction du
+    /// fichier l'ouvre, et une fonction écrite à l'instant est trouvée dès que les nouvelles
+    /// signatures arrivent.
+    #[test]
+    fn parameter_help_in_big_file() {
+        let dir = std::env::temp_dir().join(format!("tenet-param-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.php");
+        let mut src = String::from("<?php\nfunction main() {\n    \n}\n");
+        for i in 0..800 {
+            src.push_str(&format!("function filler_{i}(int $count, string $label) {{\n    return $count . $label;\n}}\n"));
+        }
+        assert!(src.len() > 32 * 1024);
+        std::fs::write(&file, &src).unwrap();
+        let mut h = Harness::new(&dir, Some(&file));
+        h.open(&file);
+        h.settle(Duration::from_secs(5));
+        let popup = |h: &mut Harness| h.app.editor().unwrap().view.param_popup.as_ref().map(|p| p.entries[0].sig.name.clone());
+        let at_body = |h: &mut Harness| {
+            let t = h.app.editor().unwrap();
+            let p = t.doc.line_end(2);
+            t.doc.set_cursor(p, false);
+        };
+        // Une fonction du fichier.
+        at_body(&mut h);
+        h.text("filler_3(");
+        h.settle(Duration::from_secs(5));
+        assert_eq!(popup(&mut h).as_deref(), Some("filler_3"));
+        h.text("1, ");
+        assert_eq!(popup(&mut h).as_deref(), Some("filler_3"));
+        // Une fonction écrite à l'instant, appelée aussitôt.
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        let t = h.app.editor().unwrap();
+        let end = t.doc.rope.len_chars();
+        t.doc.set_cursor(end, false);
+        h.text("function brand_new(int $zz) {}");
+        at_body(&mut h);
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.text("brand_new(");
+        // Les signatures d'il y a moins de 300 ms servent : l'image qui les refait est demandée
+        // pour plus tard, ce que `settle` n'attend pas (sous charge, il conclut avant).
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while popup(&mut h).is_none() && std::time::Instant::now() < until {
+            h.settle(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(popup(&mut h).as_deref(), Some("brand_new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

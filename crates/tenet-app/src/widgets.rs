@@ -586,3 +586,35 @@ mod pad_tests {
         assert_eq!(frame(&ctx, &mut pad, t, Vec::new()), 0.0);
     }
 }
+
+/// Un sélecteur segmenté compact (barre d'état) : les libellés côte à côte dans un cadre de
+/// champ, le segment choisi en accent. Renvoie le segment cliqué s'il n'était pas déjà choisi.
+pub fn segments(ui: &mut Ui, id: Id, labels: &[&str], current: usize) -> Option<usize> {
+    let font = medium(11.5);
+    let pad = 9.0;
+    let h = 20.0;
+    let widths: Vec<f32> = labels.iter().map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), theme::TEXT).size().x + 2.0 * pad).collect();
+    let (r, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 4.0, h), Sense::hover());
+    let pt = ui.painter().clone();
+    pt.rect(r, 6.0, theme::FIELD, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    let mut x = r.min.x + 2.0;
+    let mut hit = None;
+    for (k, (l, w)) in labels.iter().zip(&widths).enumerate() {
+        let cell = Rect::from_min_size(pos2(x, r.min.y + 2.0), vec2(*w, h - 4.0));
+        x += w;
+        let resp = ui.interact(cell, id.with(k), Sense::click());
+        let on = k == current;
+        let hov = ease(ui.ctx(), resp.id, resp.hovered() && !on);
+        if on {
+            pt.rect_filled(cell, 4.0, theme::mix(theme::RAISE_2, theme::ACCENT, 0.35));
+        } else if hov > 0.0 {
+            pt.rect_filled(cell, 4.0, theme::RAISE.gamma_multiply(hov));
+        }
+        let color = if on { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, hov) };
+        pt.text(cell.center(), Align2::CENTER_CENTER, *l, font.clone(), color);
+        if !on && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            hit = Some(k);
+        }
+    }
+    hit
+}

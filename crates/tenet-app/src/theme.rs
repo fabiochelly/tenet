@@ -102,6 +102,51 @@ pub fn selection() -> Color32 {
     mix(BG, ACCENT, 0.32)
 }
 
+/// Les apparences de la sélection de texte de l'éditeur (réglage « selection_style »).
+pub const SELECTION_STYLES: [&str; 7] = ["classic", "soft", "outline", "glow", "violet", "cyan", "graphite"];
+
+/// L'apparence de sélection en cours (indice dans `SELECTION_STYLES`) : l'éditeur la pose à
+/// chaque image, le tableur la lit pour peindre ses cellules choisies de la même couleur.
+static SELECTION_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Pose l'apparence de sélection en cours (un nom inconnu : la classique).
+pub fn set_selection_style(name: &str) {
+    let i = SELECTION_STYLES.iter().position(|s| *s == name).unwrap_or(0);
+    SELECTION_STYLE.store(i as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// L'indice de l'apparence de sélection en cours.
+pub fn selection_style() -> usize {
+    SELECTION_STYLE.load(std::sync::atomic::Ordering::Relaxed) as usize
+}
+
+/// La sélection de l'éditeur pour l'apparence `name` : (fond opaque sur `EDITOR_BG`, contour,
+/// halo). La classique n'a pas de contour (transparent).
+pub fn selection_colors(name: &str) -> (Color32, Color32, bool) {
+    let tint = |c: Color32, fill: f32, stroke: f32, glow: bool| (mix(EDITOR_BG, c, fill), c.gamma_multiply(stroke), glow);
+    match name {
+        "soft" => tint(rgb(0x7aa2f7), 0.20, 0.0, false),
+        "outline" => tint(rgb(0x7aa2f7), 0.17, 0.65, false),
+        "glow" => tint(rgb(0x7aa2f7), 0.19, 0.80, true),
+        "violet" => tint(rgb(0xbb9af7), 0.18, 0.60, false),
+        "cyan" => tint(rgb(0x7dcfff), 0.14, 0.55, false),
+        "graphite" => tint(rgb(0xc0caf5), 0.11, 0.35, false),
+        _ => (selection(), Color32::TRANSPARENT, false),
+    }
+}
+
+/// Le contour de la sélection de l'éditeur, opaque (posé sur `EDITOR_BG`) ; sans contour (la
+/// classique, « soft ») : une version plus vive de son fond.
+pub fn selection_stroke(name: &str) -> Color32 {
+    let (fill, stroke, _) = selection_colors(name);
+    if stroke.a() < 40 {
+        return mix(fill, ACCENT, 0.6);
+    }
+    let a = stroke.a() as f32 / 255.0;
+    let opaque = Color32::from_rgb((stroke.r() as f32 / a).min(255.0) as u8, (stroke.g() as f32 / a).min(255.0) as u8, (stroke.b() as f32 / a).min(255.0) as u8);
+    mix(EDITOR_BG, opaque, a)
+}
+
 /// Le bleu néon de la recherche : fond des occurrences, coins de l'occurrence courante.
 pub const NEON: Color32 = Color32::from_rgb(0x1f, 0xc8, 0xff);
 

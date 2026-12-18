@@ -20,8 +20,8 @@ use std::collections::HashMap;
 /// Les raccourcis de la grille (F1), écrits en français : la fenêtre les traduit avec `t`
 /// (les touches avec `i18n::shortcut`).
 pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("Ctrl-S / Ctrl-Maj-S", "Enregistrer / enregistrer sous"),
-    ("Ctrl-Z / Ctrl-Y, Ctrl-Maj-Z", "Annuler / rétablir"),
+    ("Ctrl-S", "Enregistrer : le formulaire (nom, format, encodage, lignes affichées)"),
+    ("Ctrl-Z / Ctrl-Maj-Z", "Annuler / rétablir"),
     ("Ctrl-F, F3 / Maj-F3", "Rechercher et remplacer, occurrence suivante / précédente"),
     ("Ctrl-C / Ctrl-V", "Copier / coller une plage (format Excel)"),
     ("Ctrl-A, flèches, Maj-flèches", "Sélectionner"),
@@ -35,7 +35,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Suppr", "Vider les cellules sélectionnées"),
     ("Ctrl-D", "Prolonger une série dans la sélection (1, 2, 3… ou la même valeur)"),
     ("Ctrl-E", "Remplir d'après un exemple : un ou deux résultats tapés, la colonne suit"),
-    ("Ctrl-G", "Aller à une ligne"),
+    ("Ctrl-G, Ctrl-Maj-G", "Aller à une ligne"),
     ("Ctrl-B", "Marquer la ligne de départ d'une plage (encore : retirer la marque)"),
     ("Ctrl-Maj-B", "Sélectionner de la ligne de départ jusqu'au curseur"),
     ("Ctrl-Maj-A", "Sélectionner le bloc autour du curseur, jusqu'aux lignes vides"),
@@ -62,8 +62,13 @@ pub const MOUSE: &[(&str, &str)] = &[
 /// Les touches d'une commande de la grille (« Ctrl+Shift+B »), écrites comme celles de tenet
 /// (« Ctrl-Maj-B ») et dans la langue choisie.
 pub fn keys_label(keys: &str) -> String {
-    let fr = keys.replace('+', "-").replace("Shift", "Maj").replace("Delete", "Suppr");
-    crate::i18n::shortcut(&fr)
+    crate::i18n::shortcut(&keys_label_fr(keys))
+}
+
+/// Les touches d'une commande de la grille écrites en français comme celles de tenet
+/// (« Ctrl+Shift+B » → « Ctrl-Maj-B »).
+pub fn keys_label_fr(keys: &str) -> String {
+    keys.replace('+', "-").replace("Shift", "Maj").replace("Delete", "Suppr")
 }
 
 fn ui_font(size: f32) -> FontId {
@@ -93,18 +98,6 @@ fn icon_button_at(ui: &mut Ui, r: Rect, id: Id, tip: &str, draw: impl FnOnce(&eg
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-
-/// One button of a joined outline group: fill `surf_2` easing in on hover (`surf_3` pressed),
-/// border `brd` → `brd_2`, or `color` when given (the Save group with pending edits).
-fn seg(ui: &Ui, p: &Colors, r: Rect, resp: &egui::Response, cr: CornerRadius, color: Option<Color32>) {
-    let h = ease(ui.ctx(), resp.id, resp.hovered());
-    let fill = if resp.is_pointer_button_down_on() { p.surf_3 } else { p.surf_2.gamma_multiply(h) };
-    let brd = color.unwrap_or(mix(p.brd_2, p.brd, h));
-    ui.painter().rect(r, cr, fill, Stroke::new(1.0, brd), StrokeKind::Inside);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-}
 
 /// When each filter chip first showed (by its label), for the pop.
 #[derive(Clone, Default)]
@@ -158,89 +151,67 @@ fn filter_chips(tab: &crate::sheet::tab::Tab) -> Vec<Chip> {
     chips
 }
 
-/// The band above the grid (look.md, "Top band"), laid out by hand: the right group and the
-/// toggles are measured first; the search field keeps its width while the tabs can shrink,
-/// the tabs given what is left, 150 px at least; under that the field shrinks to 110, and
-/// Save loses its label. Tabs left, the search group right.
+/// La ligne d'activité : 2 px de `prim` et leur halo en haut de l'onglet pendant qu'un
+/// fichier est lu, une vue calculée ou un fichier écrit (avancement connu : une jauge ; sinon
+/// un trait qui court). Dessinée par-dessus, elle ne prend aucune place.
+pub fn busy_line(app: &App, ui: &Ui) {
+    let tab = &app.tab;
+    if !(tab.busy() || app.saving()) {
+        return;
+    }
+    let (ctx, p) = (ui.ctx().clone(), app.p);
+    let full = ui.max_rect();
+    let w = full.width();
+    let t = ctx.input(|i| i.time) as f32;
+    let (a, b) = match tab.load_progress() {
+        Some(f) => (0.0, w * f.clamp(0.0, 1.0)),
+        None => {
+            let x = (t * 0.9).fract() * (w + 240.0) - 240.0;
+            (x.max(0.0), (x + 240.0).min(w))
+        }
+    };
+    let line = Rect::from_min_max(pos2(full.min.x + a, full.min.y), pos2(full.min.x + b, full.min.y + 2.0));
+    let pt = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("sheet-busy", tab.uid))));
+    pt.add(egui::Shadow { offset: [0, 0], blur: 8, spread: 0, color: alpha(p.prim, 0.7) }.as_shape(line, 1));
+    pt.rect_filled(line, 1.0, p.prim);
+    // 30 images par seconde (pas autant que l'écran peut en dessiner).
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// La barre du filtre au-dessus de la grille, cachée d'abord : l'entonnoir du coin de la
+/// grille (ou Ctrl-F dans le champ) l'ouvre. Le champ de recherche, ƒx en mode expression, et
+/// les bascules (accents et casse, expression régulière, inverser, expression), à gauche.
 pub fn top_band(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    // Ouverte à l'instant (l'entonnoir) : le champ prend le focus.
+    let open = app.tab.filter_open;
+    let focus = ctx.data_mut(|d| {
+        let k = Id::unique(("filter-was-open", app.tab.uid));
+        let was = d.get_temp::<bool>(k).unwrap_or(false);
+        d.insert_temp(k, open);
+        open && !was
+    });
+    if !open {
+        return;
+    }
     let (p, m) = (app.p.clone(), app.m.clone());
     let mut refresh = false;
-    let mut cmd: Option<&str> = None;
-    let focus = std::mem::take(&mut app.focus_search);
     let mut menu_run: Option<fn(&mut tools::Cx)> = None;
-    let mut dialog = None;
-    let saving = app.saving();
-    let frame = egui::Frame::new().fill(p.bg_deep).inner_margin(egui::Margin::symmetric(m.band_pad_x as i8, 0));
-    egui::Panel::top("sheet-band").exact_size(m.band_h).frame(frame).show_separator_line(false).show(ui, |ui| {
+    let band_h = 40.0;
+    let frame = egui::Frame::new().fill(p.bg_deep).inner_margin(egui::Margin::symmetric(10, 0));
+    egui::Panel::top("sheet-band").exact_size(band_h).frame(frame).show_separator_line(false).show(ui, |ui| {
         let bar = ui.max_rect();
-        let full = bar.x_range().expand(m.band_pad_x);
+        let full = bar.x_range().expand(10.0);
         ui.painter().hline(full, ui.painter().round_to_pixel_center(bar.max.y - 0.5), Stroke::new(1.0, p.brd));
-        // The progress line: 2 px of `prim` with its glow along the bottom edge while a file
-        // is read, a view computed or a file written.
-        if let Some(tab) = Some(&app.tab).filter(|t| t.busy() || saving) {
-            let w = full.max - full.min;
-            let t = ctx.input(|i| i.time) as f32;
-            let (a, b) = match tab.load_progress() {
-                Some(f) => (0.0, w * f.clamp(0.0, 1.0)),
-                None => {
-                    let x = (t * 0.9).fract() * (w + 240.0) - 240.0;
-                    (x.max(0.0), (x + 240.0).min(w))
-                }
-            };
-            let line = Rect::from_min_max(pos2(full.min + a, bar.max.y - 2.0), pos2(full.min + b, bar.max.y));
-            ui.painter().add(egui::Shadow { offset: [0, 0], blur: 8, spread: 0, color: alpha(p.prim, 0.7) }.as_shape(line, 1));
-            ui.painter().rect_filled(line, 1.0, p.prim);
-            // A busy line: 30 frames a second (not every frame the screen can draw).
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        }
         let cy = (bar.center().y - 0.5).round();
-        let gap = m.band_gap;
         let at = |x: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, (cy - h / 2.0).round()), vec2(w, h));
-
-        // Menu button: quiet, it fills on hover or open.
-        let mr = at(bar.min.x, 32.0, 32.0);
-        let resp = ui.interact(mr, Id::unique("tb-menu"), Sense::click());
-        let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&resp));
-        let h = ease(&ctx, resp.id, resp.hovered() || open);
-        if h > 0.0 { ui.painter().rect_filled(mr, m.r_tab, p.surf_2.gamma_multiply(h)); }
-        icons::hamburger(ui.painter(), Rect::from_center_size(mr.center(), vec2(18.0, 18.0)), mix(p.txt_hi, p.txt_mut, h));
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        egui::Popup::menu(&resp).frame(crate::sheet::theme::menu_frame(&p, &m)).show(|ui| {
-            main_menu(ui, app, &p, &mut cmd, &mut menu_run, &mut dialog);
-        });
-
-        // Le nom du fichier, de là jusqu'au groupe de la recherche (sa largeur fixée d'abord).
-        let tabs_x = mr.max.x + gap;
-        let tab = &app.tab;
-        let pt = ui.painter().clone();
-        // The right group: [Discard]  [Save n | ▾], with or without labels (Extract is in ▾).
-        let dirty = tab.dirty();
-        let n = tab.table.as_ref().map_or(0, |t| t.pending_edits());
-        let badge = (dirty && n > 0).then(|| fmt_int(n));
-        let label_w = |s: &str| pt.layout_no_wrap(s.to_string(), medium(13.0), p.txt).size().x;
-        let bw = badge.as_ref().map_or(0.0, |b| pt.layout_no_wrap(b.clone(), semibold(11.0), p.on_warn).size().x + 12.0 + 8.0);
-        let save_full = (36.0 + label_w(t("Enregistrer")) + bw + 14.0).round();
-        let discard_w = if dirty { 34.0 + 10.0 } else { 0.0 };
-        let right_w = |compact: bool| discard_w + if compact { 34.0 + 30.0 - 1.0 } else { save_full + 30.0 - 1.0 };
-        let field_pref = if tab.expr_mode { m.search_expr_w } else { m.search_w };
-        // The search is one frame: the field and the toggles, and ƒx (the functions) in
-        // expression mode only; Save stands further off.
-        let (fx_w, tgl_w, save_gap) = (if tab.expr_mode { 36.0 } else { 0.0 }, 4.0 * 26.0 + 4.0, gap + 6.0);
-        // Width for the tabs and the field: past the ƒx button, the toggles, the right group.
-        let room = |compact: bool| (bar.max.x - tabs_x - gap - fx_w - tgl_w - save_gap - right_w(compact)).max(0.0);
-        let name_g = pt.layout_no_wrap(tab.name.clone(), semibold(13.5), p.txt_hi);
-        let tabs_min = name_g.size().x.min(260.0) + 12.0;
-        let compact = room(false) - tabs_min < 200.0;
-        let field_w = (room(compact) - tabs_min).clamp(110.0_f32.min(room(compact)), field_pref).round();
-
-        // Search group: ƒx, field and toggles in one frame, then Save, against the right edge.
-        let group_x = bar.max.x - right_w(compact) - save_gap - tgl_w - field_w - fx_w;
-        let name_r = Rect::from_x_y_ranges(tabs_x..=group_x - gap, bar.y_range());
-        pt.with_clip_rect(name_r).galley(pos2(name_r.min.x + 4.0, snap(&ctx, cy - name_g.size().y / 2.0)), name_g, p.txt_hi);
         let tab = &mut app.tab;
-        let fr = at(group_x, fx_w, m.input_h);
-        let sr = at(fr.max.x, field_w, m.input_h);
+        let field_pref = if tab.expr_mode { m.search_expr_w } else { m.search_w } + 120.0;
+        let (fx_w, tgl_w) = (if tab.expr_mode { 36.0 } else { 0.0 }, 4.0 * 26.0 + 4.0);
+        let field_w = (bar.width() - fx_w - tgl_w).clamp(110.0_f32.min(bar.width()), field_pref).round();
+        let group_x = bar.min.x;
+        let fr = at(group_x, fx_w, m.input_h - 3.0);
+        let sr = at(fr.max.x, field_w, m.input_h - 3.0);
         let id = Id::unique("global-search");
         let focused = ctx.memory(|mem| mem.has_focus(id));
         let ff = ease(&ctx, id.with("ring"), focused);
@@ -248,7 +219,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
         let group = Rect::from_min_max(fr.min, pos2(sr.max.x + tgl_w, sr.max.y));
         let sh = ease(&ctx, id.with("hover"), ui.rect_contains_pointer(group));
         if ff > 0.0 {
-            ui.painter().rect_stroke(group, 6.0, Stroke::new(4.0, p.focus_ring.gamma_multiply(ff)), StrokeKind::Outside);
+            ui.painter().rect_stroke(group, 6.0, Stroke::new(3.0, p.focus_ring.gamma_multiply(ff)), StrokeKind::Outside);
         }
         let brd = if bad { p.danger } else { mix(p.prim, mix(p.brd_2, p.brd, sh), ff) };
         ui.painter().rect(group, 6.0, p.bg, Stroke::new(1.0, brd), StrokeKind::Inside);
@@ -264,7 +235,7 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
             }
         }
         crate::sheet::tools::formula::search_keys(ui, tab);
-        let font = if tab.expr_mode { FontId::monospace(13.0) } else { ui_font(14.0) };
+        let font = if tab.expr_mode { FontId::monospace(13.0) } else { ui_font(13.5) };
         let te = egui::TextEdit::singleline(&mut tab.filter.global)
             .id(id)
             .font(font.clone())
@@ -315,100 +286,12 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
                 refresh = true;
             }
         }
-
-        // Right group: [Discard]  [Save n | ▾], joined (1 px over each other).
-        let now = ctx.input(|i| i.time);
-        let warn = if dirty { p.warn } else { p.txt };
-        // The badge runs to its new count and pops when it changes.
-        let bid = Id::unique(("save-badge", tab.uid));
-        let shown_n = ctx.animate_value_with_time(bid, n as f32, if crate::sheet::widgets::reduced_motion(&ctx) { 0.0 } else { 0.35 });
-        let shown_n = if (shown_n - n as f32).abs() < 0.5 { n } else { shown_n.round() as usize };
-        let (last_n, changed_at) = ctx.data(|d| d.get_temp::<(usize, f64)>(bid)).unwrap_or((n, f64::NEG_INFINITY));
-        let changed_at = if last_n != n { now } else { changed_at };
-        ctx.data_mut(|d| d.insert_temp(bid, (n, changed_at)));
-        let pop = (((now - changed_at) / 0.25) as f32).clamp(0.0, 1.0);
-        if pop < 1.0 {
-            ctx.request_repaint();
-        }
-        let save_w = if compact { 34.0 } else { save_full };
-        let gx = bar.max.x - (save_w + 30.0 - 1.0);
-        let save_r = at(gx, save_w, m.btn_h);
-        let more_r = at(save_r.max.x - 1.0, 30.0, m.btn_h);
-        let save = ui.interact(save_r, Id::unique("tb-save"), Sense::click());
-        let more = ui.interact(more_r, Id::unique("tb-save-more"), Sense::click());
-        let colored = dirty.then_some(p.warn);
-        seg(ui, &p, save_r, &save, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, colored);
-        seg(ui, &p, more_r, &more, CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 }, colored);
-        let icon_at = |r: Rect| if compact { Rect::from_center_size(r.center(), vec2(16.0, 16.0)) } else { Rect::from_min_size(pos2(r.min.x + 14.0, r.center().y - 8.0), vec2(16.0, 16.0)) };
-        icons::paint(&pt, Icon::Save, icon_at(save_r), warn);
-        if !compact {
-            pt.text(pos2(save_r.min.x + 36.0, save_r.center().y), Align2::LEFT_CENTER, t("Enregistrer"), medium(13.0), warn);
-        }
-        if let Some(b) = &badge {
-            let s = 1.0 + 0.18 * (1.0 - egui::emath::easing::cubic_out(pop));
-            let (font, h) = if compact { (semibold(9.5), 14.0) } else { (semibold(11.0), 18.0) };
-            let gb = pt.layout_no_wrap(fmt_int(shown_n), font.clone(), p.on_warn);
-            let full_w = (pt.layout_no_wrap(b.clone(), font, p.on_warn).size().x + if compact { 8.0 } else { 12.0 }).max(h);
-            // Beside "Save"; compact, on the icon's top-right corner, ringed with the band.
-            let c = if compact { pos2(save_r.center().x + 7.0 + full_w / 2.0 - 4.0, save_r.min.y + 6.0) } else { pos2(save_r.min.x + 36.0 + label_w(t("Enregistrer")) + 8.0 + full_w / 2.0, save_r.center().y) };
-            let br = Rect::from_center_size(c, vec2(full_w, h) * s);
-            if compact {
-                pt.rect_filled(br.expand(1.5), h / 2.0 + 1.5, p.bg_deep);
-            }
-            pt.rect_filled(br, h / 2.0 * s, p.warn);
-            pt.galley(pos2(snap(&ctx, c.x - gb.size().x / 2.0), snap(&ctx, c.y - gb.size().y / 2.0)), gb, p.on_warn);
-        }
-        icons::paint(&pt, Icon::ChevronDownWide, Rect::from_center_size(more_r.center(), vec2(16.0, 12.0)), warn);
-        egui::Popup::menu(&more).frame(crate::sheet::theme::menu_frame(&p, &m)).show(|ui| {
-            crate::sheet::widgets::width(ui, 230.0);
-            if crate::sheet::widgets::Item::new(t("Enregistrer sous…")).icon(Icon::Save).keys("Ctrl+Shift+S").show(ui, &p).clicked() {
-                cmd = Some("save_as");
-                ui.close();
-            }
-            for c in tools::commands().into_iter().filter(|c| c.group == "Save") {
-                if command_item(c.name, c.keys.unwrap_or("")).enabled((c.enabled)(tab)).show(ui, &p).clicked() {
-                    menu_run = Some(c.run);
-                    ui.close();
-                }
-            }
-        });
-        let save_tip = match (&badge, compact) {
-            (Some(b), _) => if n == 1 { tr!("Enregistrer {} modification (Ctrl-S)", b) } else { tr!("Enregistrer {} modifications (Ctrl-S)", b) },
-            _ => t("Enregistrer (Ctrl-S)").to_string(),
-        };
-        // Labelled, it says it all; compact (the icon alone), the tip names it.
-        let save = if compact { save.on_hover_text(save_tip) } else { save };
-        if save.clicked() {
-            cmd = Some("save");
-        }
-        if dirty {
-            let r = at(gx - 10.0 - 34.0, 34.0, m.btn_h);
-            let d = ui.interact(r, Id::unique("tb-discard"), Sense::click());
-            let h = ease(&ctx, d.id, d.hovered());
-            pt.rect(r, 6.0, alpha(p.danger, 0.12 * h), Stroke::new(1.0, mix(p.danger, alpha(p.danger, 0.5), h)), StrokeKind::Inside);
-            icons::paint(&pt, Icon::Discard, Rect::from_center_size(r.center(), vec2(16.0, 16.0)), p.danger);
-            if d.on_hover_text(t("Abandonner les modifications : relire le fichier")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                cmd = Some("discard");
-            }
-        }
     });
-    if let Some(d) = dialog {
-        app.dialog = Some(d);
-    }
     if refresh {
         app.tab.refresh(&ctx);
     }
     if let Some(run) = menu_run {
         app.run_command(run, &ctx);
-    }
-    match cmd {
-        Some("save") => app.save(None, false, &ctx),
-        Some("save_as") => app.save_as(&ctx),
-        Some("undo") => app.undo(false, &ctx),
-        Some("redo") => app.undo(true, &ctx),
-        Some("discard") => app.open_tool(tools::export::discard()),
-        Some("shortcuts") => app.dialog = Some(Dialog::Shortcuts),
-        _ => {}
     }
 }
 
@@ -550,11 +433,11 @@ pub fn filter_bar(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// The web menu's icon for a tool command.
-fn command_icon(name: &str) -> Option<Icon> {
+/// L'icône d'une commande d'outil (la palette la montre).
+pub fn command_icon(name: &str) -> Option<Icon> {
     Some(match name {
         "Fill series down" => Icon::FillDown,
-        "Show or hide columns…" => Icon::Columns,
+        "Show hidden columns" => Icon::Eye,
         "Convert formats…" => Icon::Convert,
         "Look up from another tab…" => Icon::Link,
         "Merge columns…" => Icon::MergeColumns,
@@ -579,83 +462,10 @@ fn command_icon(name: &str) -> Option<Icon> {
     })
 }
 
-/// A menu item for a tool command, with its icon.
-fn command_item(name: &'static str, keys: &'static str) -> crate::sheet::widgets::Item<'static> {
-    let it = crate::sheet::widgets::Item::new(tools::label(name)).keys(keys);
-    match command_icon(name) {
-        Some(i) => it.icon(i),
-        None => it,
-    }
-}
-
 /// Leaving a tool's rows also drops its marks; the duplicates' have their own chip.
 fn drop_marks(tab: &mut crate::sheet::tab::Tab) {
     let dups = tab.marks.dups.clone();
     tab.marks = std::sync::Arc::new(crate::sheet::tab::Marks { dups, ..Default::default() });
-}
-
-/// The main menu (docs/look.md, "Main menu"): the shell's own items, then the tools' by group.
-/// Le menu de l'onglet : aller à une ligne, annuler, chercher, puis les outils par groupe.
-fn main_menu(ui: &mut Ui, app: &App, p: &Colors, cmd: &mut Option<&str>, run: &mut Option<fn(&mut tools::Cx)>, dialog: &mut Option<Dialog>) {
-    use crate::sheet::widgets::{sep, width, Item};
-    width(ui, 300.0);
-    let tab = &app.tab;
-    let has = tab.table.is_some();
-    let table = tab.table.as_ref();
-    let all = tools::commands();
-    let find = |name: &str| all.iter().find(|c| c.name == name);
-    let ok = |name: &str| find(name).is_some_and(|c| (c.enabled)(tab));
-    let mut go = |name: &str| {
-        if let Some(c) = find(name) {
-            *run = Some(c.run);
-        }
-    };
-    if crate::sheet::widgets::row_buttons(ui, p, Some(Icon::Row), t("Ligne"), &[(Some(Icon::Goto), t("Aller à…"), has)]).is_some() {
-        *dialog = Some(Dialog::GoTo(String::new()));
-        ui.close();
-    }
-    let (u, r) = (table.is_some_and(|t| t.can_undo()), table.is_some_and(|t| t.can_redo()));
-    match crate::sheet::widgets::row_buttons(ui, p, Some(Icon::History), t("Édition"), &[(Some(Icon::Undo), t("Annuler"), u), (Some(Icon::Redo), t("Rétablir"), r)]) {
-        Some(0) => {
-            *cmd = Some("undo");
-            ui.close();
-        }
-        Some(_) => {
-            *cmd = Some("redo");
-            ui.close();
-        }
-        None => {}
-    }
-    if Item::new(tools::label("Find & replace")).icon(Icon::Find).keys("Ctrl+F").enabled(ok("Find & replace")).show(ui, p).clicked() {
-        go("Find & replace");
-        ui.close();
-    }
-    sep(ui, p);
-    // The tools' groups, as submenus.
-    for g in ["Transform the file", "Columns", "Rows", "View"] {
-        let icon = match g {
-            "Columns" => Icon::Columns,
-            "Rows" => Icon::Rows,
-            "View" => Icon::Eye,
-            _ => Icon::File,
-        };
-        let resp = Item::new(tools::label(g)).icon(icon).submenu().show(ui, p);
-        egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
-            width(ui, 260.0);
-            for c in all.iter().filter(|c| c.group == g) {
-                let enabled = (c.enabled)(tab);
-                if command_item(c.name, c.keys.unwrap_or("")).enabled(enabled).show(ui, p).clicked() {
-                    *run = Some(c.run);
-                    ui.close();
-                }
-            }
-        });
-    }
-    sep(ui, p);
-    if Item::new(t("Raccourcis clavier")).icon(Icon::Keyboard).keys("F1").show(ui, p).clicked() {
-        *cmd = Some("shortcuts");
-        ui.close();
-    }
 }
 
 // ---------------------------------------------------------------- status bar
@@ -710,6 +520,20 @@ fn counting(ctx: &egui::Context, id: Id, n: usize) -> usize {
     if (v - n as f32).abs() < 0.5 { n } else { v.max(0.0).round() as usize }
 }
 
+/// The selection's rows and shown columns (hidden ones are not copied, not summed), when it
+/// holds more than one cell.
+pub fn selection_dims(tab: &crate::sheet::tab::Tab) -> Option<(usize, usize)> {
+    let (rows, cols) = tab.grid.range()?;
+    let (nr, nc) = (rows.end() - rows.start() + 1, cols.filter(|c| !tab.grid.hidden.contains(c)).count());
+    (nr * nc > 1).then_some((nr, nc))
+}
+
+/// « 9×15 » : la taille d'une sélection de plusieurs cellules (lignes × colonnes) ; None pour
+/// une seule cellule (le pied montre alors la position du curseur).
+pub fn selection_size(tab: &crate::sheet::tab::Tab) -> Option<String> {
+    selection_dims(tab).map(|(nr, nc)| format!("{}×{}", fmt_int(nr), fmt_int(nc)))
+}
+
 /// How many columns the grid hides (the grid's hidden-columns set).
 fn hidden_columns(tab: &crate::sheet::tab::Tab) -> usize {
     tab.grid.hidden.len()
@@ -730,6 +554,10 @@ fn spinner(ui: &mut Ui, p: &Colors) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 }
 
+/// Le pied de l'onglet, dessiné dans la barre d'état de Tenet (une seule barre) après le
+/// sélecteur Texte | CSV : le message de l'onglet (annuler, rétablir, saisie, filtre), à
+/// droite les puces (lignes irrégulières, marques, doublons…), la taille de la sélection ou la
+/// position du curseur, puis les formats (fins de ligne, titres, encodage, séparateur).
 pub fn status_bar(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let (p, m) = (app.p.clone(), app.m.clone());
@@ -737,23 +565,11 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     // Another encoding or delimiter picked on a tab with unsaved edits: asked first.
     let mut reread_ask: Option<(crate::sheet::tab::Choice<Enc>, crate::sheet::tab::Choice<u8>)> = None;
     let mut open_clean = false;
-    let mut follow_toggle = false;
     let big_text = app.big;
-    let frame = egui::Frame::new().inner_margin(egui::Margin { left: 18, right: 12, top: 0, bottom: 0 });
-    egui::Panel::bottom("sheet-status").exact_size(m.status_h).frame(frame).show_separator_line(false).show(ui, |ui| {
-        let r = ui.max_rect().expand2(vec2(18.0, 0.0));
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(r.left_top(), p.status_a);
-        mesh.colored_vertex(r.right_top(), p.status_a);
-        mesh.colored_vertex(r.right_bottom(), p.status_b);
-        mesh.colored_vertex(r.left_bottom(), p.status_b);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        ui.painter().add(egui::Shape::mesh(mesh));
-        ui.painter().hline(r.x_range(), ui.painter().round_to_pixel_center(r.min.y + 0.5), Stroke::new(1.0, p.status_brd));
+    {
         // The pills' open ring, in this theme's colours.
         ctx.data_mut(|d| d.insert_temp(Id::unique("pill-ring"), (p.focus_ring_sm, p.prim)));
-        ui.horizontal_centered(|ui| {
+        ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             ui.style_mut().override_font_id = Some(ui_font(12.0));
             let tab = &mut app.tab;
@@ -767,40 +583,17 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 return;
             };
             let st = t.st.clone();
-            // Message: the file, the selection and what its numbers add up to.
+            // Message: what the tab says (the file's name is the tab's, the position is at the
+            // right: neither is repeated here).
             let mut msg = egui::text::LayoutJob::default();
             let tf = |c: Color32, f: FontId| egui::TextFormat::simple(f, c);
-            msg.append(&tab.name, 0.0, tf(p.status_fg, ui_font(12.0)));
             let sepc = alpha(p.status_fg, 0.45);
-            // Raw text: Ln / Col as an editor says it (tabs to the next multiple of 4).
-            if st.base.dialect.lines {
-                let line_of = |id: RowId| id as usize + 1;
-                let pos = if let Some(e) = &tab.grid.editing {
-                    let caret = egui::TextEdit::load_state(&ctx, Id::unique("cell-editor")).and_then(|s| s.cursor.char_range());
-                    caret.map(|r| {
-                        let (pi, si): (usize, usize) = (r.primary.index.into(), r.secondary.index.into());
-                        let (a, b) = (pi.min(si), pi.max(si));
-                        let before: String = e.text.chars().take(a).collect();
-                        let extra = before.matches('\n').count();
-                        let col = before.rsplit('\n').next().unwrap_or("").chars().fold(0, |c, ch| if ch == '\t' { (c / 4 + 1) * 4 } else { c + 1 });
-                        tr!("Ligne {}, col. {}{}", fmt_int(line_of(e.id) + extra), fmt_int(col + 1), if b > a { format!(" ({})", tr!("{} sélectionnés", fmt_int(b - a))) } else { String::new() })
-                    })
-                } else {
-                    tab.grid.range().filter(|(r, _)| *r.start() < tab.shown()).map(|(r, _)| {
-                        let n = r.end() - r.start() + 1;
-                        tr!("Ligne {}, col. 1{}", fmt_int(line_of(tab.shown_id(*r.start()))), if n > 1 { format!(" ({})", tr!("{} lignes sélectionnées", fmt_int(n))) } else { String::new() })
-                    })
-                };
-                if let Some(pos) = pos {
-                    msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
-                    msg.append(&pos, 0.0, tf(p.txt_hi, ui_font(12.0)));
-                }
-            }
+            let bar = |msg: &mut egui::text::LayoutJob| if !msg.text.is_empty() { msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0))); };
             // A message for this tab (Undo's, Redo's): 8 s, in place of the selection's numbers.
             let now = ctx.input(|i| i.time);
             let line = app.status.as_ref().filter(|(_, at)| now - at < 8.0).map(|(s, at)| (s.clone(), *at));
             if let Some((s, at)) = line {
-                msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
+                bar(&mut msg);
                 msg.append(&s, 0.0, tf(p.txt_hi, ui_font(12.0)));
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64((at + 8.0 - now).max(0.0)));
             } else if tab.grid.editing.is_some() {
@@ -811,42 +604,22 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 } else {
                     if st.base.dialect.lines { crate::i18n::t("Entrée : garder · Maj-Entrée : un retour à la ligne · Tab : une tabulation · Échap : annuler") } else { crate::i18n::t("Entrée : garder · Maj-Entrée : un retour à la ligne · Échap : annuler") }.to_string()
                 };
-                msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
+                bar(&mut msg);
                 msg.append(&hint, 0.0, tf(p.status_fg, ui_font(12.0)));
-            } else if let Some((rows, cols)) = tab.grid.range() {
-                // The columns shown only (hidden ones are not copied, not summed).
-                let (nr, nc) = (rows.end() - rows.start() + 1, cols.filter(|c| !tab.grid.hidden.contains(c)).count());
-                if nr * nc > 1 {
-                    msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
-                    msg.append(&format!("{} × {}", fmt_int(nr), fmt_int(nc)), 0.0, tf(p.txt_hi, semibold(12.0)));
-                    msg.append(&format!(" {}", crate::i18n::t("sélectionnées")), 0.0, tf(p.status_fg, ui_font(12.0)));
-                    // Worked out in the background (a million cells at most), as the web's.
-                    if let Some((sum, n)) = tab.selection_numbers(&ctx) {
-                        {
-                            for (k, v) in [(crate::i18n::t("Somme"), tenet_grid_engine::stats::fmt_num(sum, 0, 2, true)), (crate::i18n::t("Moyenne"), tenet_grid_engine::stats::fmt_num(sum / n as f64, 0, 2, true))] {
-                                msg.append("  ·  ", 0.0, tf(sepc, ui_font(12.0)));
-                                msg.append(&format!("{k} "), 0.0, tf(p.txt_dim, ui_font(12.0)));
-                                msg.append(&v, 0.0, tf(p.num_txt, semibold(12.0)));
-                            }
-                            msg.append("  ·  ", 0.0, tf(sepc, ui_font(12.0)));
-                            msg.append(&tr!("{} nombres", fmt_int(n)), 0.0, tf(p.status_fg, ui_font(12.0)));
-                        }
-                    }
-                }
             } else if let Some(e) = &tab.filter_error {
                 // A filter that does not compile: the rows of the last one that did stay; said.
-                msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
+                bar(&mut msg);
                 msg.append(&tr!("Filtre non appliqué — {}", e), 0.0, tf(p.danger_txt, ui_font(12.0)));
             } else if tab.narrowed() {
-                msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
+                bar(&mut msg);
                 msg.append(crate::i18n::t("filtré"), 0.0, tf(p.stat_filt, ui_font(12.0)));
             } else if !tab.sort.is_empty() {
-                msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
+                bar(&mut msg);
                 msg.append(crate::i18n::t("trié"), 0.0, tf(p.stat_filt, ui_font(12.0)));
             }
             // The expression filter's rows in error: hidden, and said (as the web's).
             if let Some((n, first)) = tab.expr_errors.lock().ok().and_then(|e| e.clone()).filter(|_| tab.expr_mode) {
-                msg.append("  |  ", 0.0, tf(sepc, ui_font(12.0)));
+                bar(&mut msg);
                 msg.append(&if n > 1 { tr!("{} lignes en erreur, masquées ({})", fmt_int(n), first) } else { tr!("{} ligne en erreur, masquée ({})", fmt_int(n), first) }, 0.0, tf(p.warn, ui_font(12.0)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -912,7 +685,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                     b',' => (",", crate::i18n::t("Virgule"), p.cyan_txt, p.cyan),
                     b';' => (";", crate::i18n::t("Point-virgule"), p.violet_txt, p.violet),
                     b'\t' => ("⇥", crate::i18n::t("Tabulation"), p.orange_txt, p.orange),
-                    0 => ("¶", crate::i18n::t("Texte brut"), p.ok_txt, p.ok_rgb),
+                    0 => ("¶", crate::i18n::t("Brut coloré"), p.ok_txt, p.ok_rgb),
                     b'|' => ("|", crate::i18n::t("Barre verticale"), p.pink_txt, p.pink),
                     _ => ("?", crate::i18n::t("Autre"), p.pink_txt, p.pink),
                 };
@@ -929,7 +702,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                         if !auto { reopen.1 = Some(None); }
                         ui.close();
                     }
-                    for (b, l) in [(b',', crate::i18n::t("Virgule ,")), (b';', crate::i18n::t("Point-virgule ;")), (b'\t', crate::i18n::t("Tabulation ⇥")), (b'|', crate::i18n::t("Barre verticale |")), (0u8, crate::i18n::t("Texte brut ¶"))] {
+                    for (b, l) in [(b',', crate::i18n::t("Virgule ,")), (b';', crate::i18n::t("Point-virgule ;")), (b'\t', crate::i18n::t("Tabulation ⇥")), (b'|', crate::i18n::t("Barre verticale |")), (0u8, crate::i18n::t("Brut coloré ¶"))] {
                         if crate::sheet::widgets::Item::new(l).checked(!auto && b == d).show(ui, &p).clicked() {
                             reopen.1 = Some(Some(b));
                             ui.close();
@@ -940,46 +713,66 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 let (sr, _) = ui.allocate_exact_size(vec2(5.0, 14.0), Sense::hover());
                 ui.painter().vline(ui.painter().round_to_pixel_center(sr.center().x), sr.y_range(), Stroke::new(1.0, p.status_sep));
 
-                // Counts, as a dashboard: the figures in ui 600, running to their new values;
-                // under a filter, a slim gauge of the share shown.
+                // Ni le total des lignes ni celui des colonnes (ils prennent la place sans rien
+                // apprendre) : sous un filtre seulement, les lignes affichées et une jauge de leur part.
                 let (shown, total) = (tab.shown(), st.len());
-                let total_a = counting(&ctx, Id::unique(("sb-total", tab.uid)), total);
-                let shown_a = counting(&ctx, Id::unique(("sb-shown", tab.uid)), shown);
-                let mut job = egui::text::LayoutJob::default();
                 let part = tab.filtered() && shown != total;
-                if part {
-                    job.append(&fmt_int(shown_a), 0.0, tf(p.stat_filt, semibold(12.0)));
-                    job.append(" / ", 0.0, tf(sepc, ui_font(12.0)));
-                }
-                job.append(&fmt_int(total_a), 0.0, tf(p.stat_total, semibold(12.0)));
-                job.append(&format!(" {}  ·  ", crate::i18n::t(if total == 1 { "ligne" } else { "lignes" })), 0.0, tf(p.status_fg, ui_font(12.0)));
-                job.append(&st.ncols.to_string(), 0.0, tf(p.txt_hi, semibold(12.0)));
-                job.append(&format!(" {}", crate::i18n::t(if st.ncols == 1 { "colonne" } else { "colonnes" })), 0.0, tf(p.status_fg, ui_font(12.0)));
-                let hidden = hidden_columns(tab);
-                if hidden > 0 {
-                    job.append(&format!(" ({})", tr!("{} masquées", fmt_int(hidden))), 0.0, tf(p.txt_dim, ui_font(12.0)));
-                }
-                ui.label(job).on_hover_text(tr!(
+                let about = tr!(
                     "{} · lu en {} ms{} · index {} · modifications {}",
                     fmt_size(st.base.size),
                     format!("{:.0}", st.base.load_time.as_secs_f64() * 1e3),
                     tab.view_time.map_or(String::new(), |v| format!(" · {}", tr!("vue en {} ms", format!("{:.0}", v.as_secs_f64() * 1e3)))),
                     fmt_size(st.base.heap_bytes() as u64),
                     fmt_size(st.edit_bytes() as u64),
-                ));
+                );
                 if part && total > 0 {
+                    let shown_a = counting(&ctx, Id::unique(("sb-shown", tab.uid)), shown);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&fmt_int(shown_a), 0.0, tf(p.stat_filt, semibold(12.0)));
+                    job.append(&format!(" {}", crate::i18n::t(if shown == 1 { "ligne affichée" } else { "lignes affichées" })), 0.0, tf(p.status_fg, ui_font(12.0)));
                     let share = ctx.animate_value_with_time(Id::unique(("sb-share", tab.uid)), shown as f32 / total as f32, 0.35);
                     let (g, _) = ui.allocate_exact_size(vec2(36.0, 4.0), Sense::hover());
                     ui.painter().rect_filled(g, 2.0, alpha(p.stat_filt, 0.18));
                     ui.painter().rect_filled(Rect::from_min_size(g.min, vec2((g.width() * share).max(2.0), g.height())), 2.0, p.stat_filt);
+                    ui.label(job).on_hover_text(tr!("{} lignes sur {}", fmt_int(shown), fmt_int(total)));
                 }
-                if let Some(c) = tab.grid.cursor {
+                // Des colonnes masquées (depuis le menu d'un titre) : dites, un clic les réaffiche.
+                let hidden = hidden_columns(tab);
+                if hidden > 0 {
+                    let text = if hidden == 1 { crate::i18n::t("1 colonne masquée").to_string() } else { tr!("{} colonnes masquées", fmt_int(hidden)) };
+                    if ui.add(egui::Label::new(RichText::new(text).color(p.txt_dim)).sense(Sense::click())).on_hover_text(crate::i18n::t("Cliquer pour les réafficher")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        tab.grid.hidden.clear();
+                    }
+                }
+                // Plusieurs cellules sélectionnées : leur taille, « 9×15 » (lignes × colonnes
+                // affichées), la somme et la moyenne en infobulle ; sinon la position du curseur.
+                if let Some(text) = selection_size(tab) {
+                    let numbers = tab.selection_numbers(&ctx);
+                    let r = ui.label(RichText::new(text).color(p.status_fg).font(medium(12.0)));
+                    r.on_hover_ui(|ui| {
+                        let mut tip = egui::text::LayoutJob::default();
+                        if let Some((nr, nc)) = selection_dims(tab) {
+                            tip.append(&tr!("{} × {} cellules sélectionnées", fmt_int(nr), fmt_int(nc)), 0.0, tf(p.txt_hi, ui_font(12.0)));
+                        }
+                        // Calculées en fond (un million de cellules au plus).
+                        if let Some((sum, n)) = numbers {
+                            for (k, v) in [(crate::i18n::t("Somme"), tenet_grid_engine::stats::fmt_num(sum, 0, 2, true)), (crate::i18n::t("Moyenne"), tenet_grid_engine::stats::fmt_num(sum / n as f64, 0, 2, true))] {
+                                tip.append("\n", 0.0, tf(p.txt_dim, ui_font(12.0)));
+                                tip.append(&format!("{k} "), 0.0, tf(p.txt_dim, ui_font(12.0)));
+                                tip.append(&v, 0.0, tf(p.num_txt, semibold(12.0)));
+                            }
+                            tip.append("\n", 0.0, tf(p.txt_dim, ui_font(12.0)));
+                            tip.append(&tr!("{} nombres", fmt_int(n)), 0.0, tf(p.status_fg, ui_font(12.0)));
+                        }
+                        ui.label(tip);
+                    });
+                } else if let Some(c) = tab.grid.cursor {
                     let mut job = egui::text::LayoutJob::default();
                     job.append(&format!("{} ", crate::i18n::t("Ligne")), 0.0, tf(p.txt_dim, ui_font(12.0)));
                     job.append(&fmt_int(c.row + 1), 0.0, tf(p.status_fg, medium(12.0)));
                     job.append(&format!("  {} ", crate::i18n::t("Col.")), 0.0, tf(p.txt_dim, ui_font(12.0)));
                     job.append(&(c.col + 1).to_string(), 0.0, tf(p.status_fg, medium(12.0)));
-                    ui.label(job);
+                    ui.label(job).on_hover_text(&about);
                 }
                 if saving || tab.busy() {
                     spinner(ui, &p);
@@ -1011,22 +804,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                             let ids: Vec<RowId> = st.base.odd.iter().map(|&(r, _)| r).filter(|&r| r >= h).collect();
                             tab.restrict_to(crate::i18n::t("Lignes irrégulières"), ids, &ctx);
                         }
-                    }
-                }
-                // A log (raw text): following it is offered here, as the web's pill.
-                if crate::sheet::tools::tail::state(tab.uid).is_none() && st.base.dialect.lines && tab.path.is_some() {
-                    if pill(ui, "follow-offer", None, crate::i18n::t("Suivre"), false, p.txt_mut, alpha(p.hi, 0.04), alpha(p.hi, 0.15), 20.0).on_hover_text(crate::i18n::t("Suivre la fin du fichier (tail -f) : les nouvelles lignes à mesure qu'elles sont écrites")).clicked() {
-                        follow_toggle = true;
-                    }
-                }
-                if let Some(f) = crate::sheet::tools::tail::state(tab.uid) {
-                    let (text, fg, bg) = match f {
-                        crate::sheet::tools::tail::Follow::On => (crate::i18n::t("Suivi en cours"), p.ok_txt, p.ok_rgb),
-                        crate::sheet::tools::tail::Follow::Paused => (crate::i18n::t("Suivi : en pause"), p.warn, p.warn_rgb),
-                        _ => (crate::i18n::t("Suivi : erreur"), p.danger_txt, p.danger),
-                    };
-                    if pill(ui, "follow", None, text, false, fg, alpha(bg, 0.12), alpha(bg, 0.4), 20.0).clicked() {
-                        follow_toggle = true;
                     }
                 }
                 // Un gros fichier texte : ni coloration de l'éditeur, ni analyse, ni index.
@@ -1100,7 +877,7 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                 });
             });
         });
-    });
+    }
     if open_clean {
         if let Some(c) = tools::commands().iter().find(|c| c.name == "Clean up…") {
             app.run_command(c.run, &ctx);
@@ -1108,16 +885,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     }
     if let Some((enc, delim)) = reread_ask {
         app.dialog = Some(Dialog::Reread { enc, delim });
-    }
-    if follow_toggle {
-        app.run_command(
-            |cx| {
-                if let Some(t) = crate::sheet::tools::tail::toggle(cx) {
-                    cx.out.push(tools::Cmd::Tool(t))
-                }
-            },
-            &ctx,
-        );
     }
 }
 
@@ -1171,7 +938,6 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
     let mut moving = false;
     let mut wake = f64::INFINITY;
     let mut dismiss = None;
-    let mut undo = None;
     let mut hold = Vec::new();
     for (k, t) in app.toasts.iter().enumerate().rev() {
         let t0 = *born.0.entry(key(t)).or_insert(now);
@@ -1181,8 +947,7 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
         wake = wake.min(out_at - now);
         let g = ctx.fonts_mut(|f| f.layout(t.text.clone(), ui_font(13.0), p.txt_hi, 400.0));
         let h = (g.size().y + 20.0).max(40.0);
-        let uw = if t.undo.is_some() { 58.0 } else { 0.0 };
-        let w = (g.size().x + 12.0 + 16.0 + 10.0 + 10.0 + 20.0 + 8.0 + uw).clamp(260.0, 440.0 + uw).round();
+        let w = (g.size().x + 12.0 + 16.0 + 10.0 + 10.0 + 20.0 + 8.0).clamp(260.0, 440.0).round();
         // The stack glides when a toast comes or goes.
         let ty = ctx.animate_value_with_time(Id::unique(("toast-y", key(t))), y, if reduced { 0.0 } else { 0.2 });
         moving |= tin < 1.0 || tout > 0.0 || (ty - y).abs() > 0.1;
@@ -1212,17 +977,6 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
                 ui.painter().rect_filled(xr, 5.0, p.surf_2.gamma_multiply(xh));
             }
             icons::cross(ui.painter(), xr.shrink(5.0), 2.0, mix(p.txt_hi, p.txt_dim, xh));
-            if t.undo.is_some() {
-                // Undo: a small outline button before the ×.
-                let ur = Rect::from_min_max(pos2(xr.min.x - 8.0 - 50.0, r.center().y - 12.0), pos2(xr.min.x - 8.0, r.center().y + 12.0));
-                let uresp = ui.interact(ur, Id::unique(("toast-undo", key(t))), Sense::click());
-                let uh = ease(ctx, uresp.id, uresp.hovered());
-                ui.painter().rect(ur, 6.0, mix(p.surf, p.surf_2, uh), Stroke::new(1.0, mix(p.brd_2, p.prim, uh)), StrokeKind::Inside);
-                ui.painter().text(ur.center(), egui::Align2::CENTER_CENTER, crate::i18n::t("Annuler"), ui_font(12.5), mix(p.accent_2, p.txt_hi, uh));
-                if uresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    undo = Some(k);
-                }
-            }
             if xresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 dismiss = Some(k);
             }
@@ -1234,20 +988,38 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
         let t = &mut app.toasts[k];
         t.until = t.until.max(now + 2.5);
     }
-    // Undo once: the toast leaves as by its ×, its button no longer answers.
-    let undo = undo.filter(|&k| !gone.0.contains_key(&key(&app.toasts[k]))).and_then(|k| {
-        gone.0.insert(key(&app.toasts[k]), now);
-        app.toasts[k].undo
-    });
     if let Some(k) = dismiss {
         gone.0.entry(key(&app.toasts[k])).or_insert(now);
     }
     ctx.data_mut(|d| d.insert_temp(gone_id, gone));
-    if let Some(u) = undo { app.undo_from_toast(u, ctx); }
-    if moving || dismiss.is_some() || undo.is_some() {
+    if moving || dismiss.is_some() {
         ctx.request_repaint();
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wake.max(0.0)));
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sheet::grid::Cell;
+
+    /// Le pied : une seule cellule, pas de taille (la position du curseur à la place) ;
+    /// plusieurs, « lignes×colonnes », sans les colonnes masquées.
+    #[test]
+    fn selection_size_only_for_several_cells() {
+        let mut tab = crate::sheet::tab::Tab::blank();
+        assert_eq!(selection_size(&tab), None);
+        tab.grid.select(Cell { row: 3, col: 2 }, false);
+        assert_eq!(selection_size(&tab), None, "une seule cellule : Ligne Y Col X");
+        tab.grid.select(Cell { row: 11, col: 16 }, true);
+        assert_eq!(selection_size(&tab).as_deref(), Some("9×15"));
+        tab.grid.hidden.insert(5);
+        assert_eq!(selection_dims(&tab), Some((9, 14)));
+        // Une ligne de deux cellules : déjà une sélection.
+        tab.grid.select(Cell { row: 0, col: 0 }, false);
+        tab.grid.select(Cell { row: 0, col: 1 }, true);
+        assert_eq!(selection_size(&tab).as_deref(), Some("1×2"));
+    }
+}
