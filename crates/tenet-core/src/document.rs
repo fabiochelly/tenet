@@ -69,6 +69,16 @@ fn class_of(c: char) -> CharClass {
     }
 }
 
+
+/// Les nouvelles versions de tous les documents du processus. Qui suit des dizaines de
+/// documents à chaque image (un multibuffer) sait sans les parcourir qu'aucun n'a changé.
+static EDITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Avance à chaque nouvelle version d'un document, quel qu'il soit.
+pub fn edits_generation() -> u64 {
+    EDITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Document {
     pub rope: Rope,
     pub sels: Vec<Selection>,
@@ -468,7 +478,7 @@ impl Document {
             s.window_only();
         }
         let clean = !self.is_dirty();
-        self.version += 1;
+        self.bump_version();
         if clean {
             self.mark_saved();
         }
@@ -568,6 +578,12 @@ impl Document {
     /// Modifié depuis l'enregistrement (ou l'ouverture) : une autre version, et un autre texte
     /// (annuler jusqu'au texte enregistré n'en laisse rien). La comparaison ne se fait qu'à
     /// longueur égale, une fois par version.
+    /// Une nouvelle version du texte (voir [`edits_generation`]).
+    fn bump_version(&mut self) {
+        self.version += 1;
+        EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn is_dirty(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         if self.version == self.saved_version {
@@ -1378,7 +1394,7 @@ impl Document {
             self.outline_stamp += 1;
         }
         let clean = !self.is_dirty();
-        self.version += 1;
+        self.bump_version();
         self.syntax_bumps += 1;
         if clean {
             self.mark_saved();
@@ -1709,7 +1725,7 @@ impl Document {
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
         }
-        self.version += 1;
+        self.bump_version();
         if same_indents {
             // La suite continue si la version précédente en faisait partie.
             if self.same_indents.1 != self.version - 1 {
@@ -1769,7 +1785,7 @@ impl Document {
         if let Some(s) = &mut self.syntax {
             s.reparse(&self.rope);
         }
-        self.version += 1;
+        self.bump_version();
         self.last_edit_us = started.elapsed().as_micros() as u64;
     }
 
