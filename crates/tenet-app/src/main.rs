@@ -99,6 +99,8 @@ mod diagaudit;
 mod magod;
 #[cfg(test)]
 mod mago_bench;
+#[cfg(test)]
+mod pyright_bench;
 mod mdview;
 #[cfg(target_os = "macos")]
 mod macmenu;
