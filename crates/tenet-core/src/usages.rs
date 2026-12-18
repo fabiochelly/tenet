@@ -85,9 +85,10 @@ const CALLABLES: &[&str] = &["method_declaration", "function_definition", "metho
 pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> FileRefs {
     let inf = Infer::new(lang, src, types);
     let mut out = FileRefs::default();
-    // (nœud, classe englobante, fonction englobante)
-    let mut stack: Vec<(Node, Option<Box<str>>, Option<u32>)> = vec![(root, None, None)];
-    while let Some((n, class, caller)) = stack.pop() {
+    // (nœud, son parent, classe englobante, fonction englobante). Le parent vient du parcours :
+    // `Node::parent` redescend depuis la racine de l'arbre, à chaque feuille du fichier.
+    let mut stack: Vec<(Node, Option<Node>, Option<Box<str>>, Option<u32>)> = vec![(root, None, None, None)];
+    while let Some((n, parent, class, caller)) = stack.pop() {
         let (mut class, mut caller) = (class, caller);
         if CLASSES.contains(&n.kind())
             && let Some(nm) = n.child_by_field_name("name")
@@ -104,7 +105,9 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
             continue;
         }
         if n.child_count() == 0 || matches!(n.kind(), "variable_name" | "qualified_name") {
-            if let Some((kind, target, at)) = classify(lang, &inf, n, src, class.as_deref()) {
+            if let Some(parent) = parent
+                && let Some((kind, target, at)) = classify(lang, &inf, n, parent, src, class.as_deref())
+            {
                 let name = text(at, src);
                 let name = if lang == Language::Php { name.trim_start_matches('$') } else { name };
                 out.sites.push(RefSite { name: short_name(name).into(), kind, target, start: at.start_byte() as u32, end: at.end_byte() as u32, line: at.start_position().row as u32, caller });
@@ -114,7 +117,7 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
         let mut c = n.walk();
         let children: Vec<Node> = n.children(&mut c).collect();
         for ch in children.into_iter().rev() {
-            stack.push((ch, class.clone(), caller));
+            stack.push((ch, Some(n), class.clone(), caller));
         }
     }
     out.sites.sort_by_key(|s| s.start);
@@ -137,10 +140,9 @@ fn exact<T>(v: Vec<T>) -> Vec<T> {
 }
 
 /// Le genre de référence d'un nœud feuille (ou d'un nom qualifié, d'une variable PHP).
-fn classify<'t>(lang: Language, inf: &Infer, n: Node<'t>, src: &[u8], class: Option<&str>) -> Option<(UsageKind, RefTarget, Node<'t>)> {
+fn classify<'t>(lang: Language, inf: &Infer, n: Node<'t>, parent: Node<'t>, src: &[u8], class: Option<&str>) -> Option<(UsageKind, RefTarget, Node<'t>)> {
     use RefTarget as T;
     use UsageKind as K;
-    let parent = n.parent()?;
     let member = |obj: Option<Node>| T::Member(obj.and_then(|o| inf.class_of(o)).map(Into::into));
     match lang {
         Language::Php => {
