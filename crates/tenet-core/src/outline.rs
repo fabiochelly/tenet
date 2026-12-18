@@ -264,6 +264,8 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], words: Option<
     let mut by_kind: Vec<Option<Option<usize>>> = vec![None; tree.language().node_kind_count() + 1];
     // Le frère précédent du nœud courant à chaque profondeur (voir `top_from`).
     let mut prevs: Vec<Option<Sib>> = vec![None];
+    // Les places des mots dans le dernier sous-arbre changé lu (parcours repris) : voir plus bas.
+    let mut local: Option<(std::ops::Range<usize>, Vec<usize>)> = None;
     loop {
         let node = cursor.node();
         let find = || patterns.iter().position(|p| p.0 == node.kind());
@@ -287,13 +289,27 @@ fn outline_walk(tree: &Tree, patterns: &[(&str, &str, ItemKind)], words: Option<
             };
             items.push((item(node, name, kind, &ancestors, rope, Some(top)), key_of(node)));
         }
-        let unmentioned = || match (&starts, words) {
+        let reused = skip.is_some_and(|s| s.contains(&node.id()));
+        let unmentioned = |local: &mut Option<(std::ops::Range<usize>, Vec<usize>)>| match (&starts, words) {
             (Some(s), _) => node.child_count() > 0 && !mentions(s, node.byte_range()),
-            (None, Some(w)) => node.descendant_count() >= REUSE_MIN_NODES && node.byte_range().len() <= SCAN_MAX_BYTES && word_starts(rope, node.byte_range(), w).is_empty(),
+            (None, Some(w)) => {
+                let r = node.byte_range();
+                // Le texte d'un sous-arbre changé est lu une fois (le plus haut assez petit) :
+                // ses descendants regardent les places trouvées, comme au premier parcours. Lu
+                // à chaque niveau, et sans regarder les petits sous-arbres (moins de
+                // REUSE_MIN_NODES nœuds, jamais retenus vides), un tableau de centaines
+                // d'éléments était parcouru nœud par nœud à chaque frappe (2,3 M d'instructions).
+                if !local.as_ref().is_some_and(|(l, _)| l.start <= r.start && r.end <= l.end) {
+                    if r.len() > SCAN_MAX_BYTES || node.child_count() == 0 {
+                        return false;
+                    }
+                    *local = Some((r.clone(), word_starts(rope, r.clone(), w)));
+                }
+                node.child_count() > 0 && local.as_ref().is_some_and(|(_, at)| !mentions(at, r))
+            }
             (None, None) => false,
         };
-        let reused = skip.is_some_and(|s| s.contains(&node.id()));
-        if reused || unmentioned() {
+        if reused || unmentioned(&mut local) {
             if reused || node.descendant_count() >= REUSE_MIN_NODES {
                 empty.insert(node.id());
             }
