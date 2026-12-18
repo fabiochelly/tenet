@@ -629,6 +629,19 @@ impl Inspector {
             // Après un enregistrement qui ne change aucune déclaration : les fichiers modifiés
             // seulement (un balayage complet coûte des secondes de processeur).
             let only = self.swept.as_ref().and_then(|prev| changed_files(prev, &ix));
+            // Le fichier affiché vient d'être enregistré, seul changement (les déclarations des
+            // autres fichiers et la forme des siennes sont les mêmes) : sa vérification en direct,
+            // faite sur ce même texte avec ses déclarations en cours, vaut pour le nouvel index,
+            // et le balayage en redonne le résultat. Pas de seconde vérification du même texte.
+            if let (Some((changed, gone)), Some((path, version, doc)), Some(prev)) = (&only, active, &self.swept)
+                && gone.is_empty()
+                && !doc.is_dirty()
+                && changed.len() == 1
+                && root.join(&changed[0]) == path
+                && self.checked.get(path) == Some(&(version, prev.index.as_ptr() as usize))
+            {
+                self.checked.insert(path.to_path_buf(), (version, Arc::as_ptr(&ix) as usize));
+            }
             let first = self.swept.is_none();
             let (tx, ctx, root, results) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), self.results.clone());
             std::thread::Builder::new()
@@ -753,6 +766,56 @@ pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le fichier affiché enregistré, seul changement : le balayage le revérifie, la
+    /// vérification en direct (déjà faite sur ce texte) n'est pas relancée pour le nouvel index.
+    #[test]
+    fn own_save_not_checked_twice() {
+        let root = std::env::temp_dir().join(format!("tenet-inspect-own-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nfunction f() { return g() + nope(); }\n").unwrap();
+        std::fs::write(root.join("b.php"), "<?php\nfunction g() { return 1; }\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = root.join("a.php");
+        let settings = crate::settings::Settings::default();
+        let v1 = Arc::new(crate::project::build(&root, &settings));
+        let doc = tenet_core::Document::open(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut ins = Inspector::default();
+        let mut scopes = HashMap::new();
+        let key = |ix: &Arc<ProjectIndex>| (doc.version(), Arc::as_ptr(ix) as usize);
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut found = Vec::new();
+        while !(ins.project_done() && ins.checked.get(&path) == Some(&key(&v1))) && Instant::now() < until {
+            found.extend(ins.poll(&ctx, &root, Some(v1.clone()), Some((&path, doc.version(), &doc)), &mut scopes));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ins.checked.get(&path), Some(&key(&v1)));
+        let live = found.iter().rev().find(|u| u.0 == path && !u.2).map(|u| u.1.clone()).expect("vérification en direct");
+        assert!(live.iter().any(|d| d.message.contains("nope")), "{live:?}");
+        // a.php enregistré (même texte, nouvelle analyse), b.php inchangé.
+        let mut v2 = crate::project::build(&root, &settings);
+        for (p, f) in &v1.files {
+            if p != Path::new("a.php") {
+                v2.files.insert(p.clone(), f.clone());
+            }
+        }
+        let v2 = Arc::new(v2);
+        let mut found = ins.poll(&ctx, &root, Some(v2.clone()), Some((&path, doc.version(), &doc)), &mut scopes);
+        assert!(!ins.file_running, "pas de seconde vérification du même texte");
+        assert_eq!(ins.checked.get(&path), Some(&key(&v2)));
+        // Le balayage redonne le même résultat pour le fichier.
+        let until = Instant::now() + Duration::from_secs(20);
+        while !ins.project_done() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            found.extend(ins.poll(&ctx, &root, Some(v2.clone()), Some((&path, doc.version(), &doc)), &mut scopes));
+        }
+        let swept = found.iter().find(|u| u.0 == path && u.2).map(|u| u.1.clone()).expect("balayage");
+        assert_eq!(format!("{swept:?}"), format!("{live:?}"));
+        assert!(!ins.file_running);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Diagnostics gardés sur disque : relus à l'identique ; l'empreinte des déclarations
     /// ignore les numéros de ligne et suit une signature changée.
