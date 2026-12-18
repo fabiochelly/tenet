@@ -90,7 +90,7 @@ fn bench_lancement() {
                 points.lock().unwrap().push((t0.elapsed().as_secs_f64() * 1000.0, live, status("VmRSS:")));
                 if crate::memcount::sampling() && live > best + 20.0 {
                     best = live;
-                    *at_peak.lock().unwrap() = (live, crate::memcount::profile(6, 25));
+                    *at_peak.lock().unwrap() = (live, crate::memcount::profile(std::env::var("TENET_BENCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(6), 25));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -174,6 +174,13 @@ fn bench_lancement() {
     if !prof.is_empty() {
         lines.push(format!("profil au plus haut relevé ({live:.1} Mo vivants) :"));
         for (mb, stack) in prof {
+            lines.push(format!("   {mb:>7.2} Mo  {stack}"));
+        }
+    }
+    if crate::memcount::sampling() {
+        let depth = std::env::var("TENET_BENCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        lines.push(format!("profil à la fin ({:.1} Mo vivants) :", crate::memcount::live() as f64 / MB));
+        for (mb, stack) in crate::memcount::profile(depth, 40) {
             lines.push(format!("   {mb:>7.2} Mo  {stack}"));
         }
     }

@@ -121,9 +121,22 @@ pub fn profile(depth: usize, top: usize) -> Vec<(f64, String)> {
             .map(str::trim)
             .filter(|l| !l.starts_with("at "))
             .map(|l| l.split_once(": ").map_or(l, |x| x.1))
-            .filter(|l| !l.contains("memcount") && !l.contains("alloc::") && !l.contains("core::") && !l.contains("std::") && !l.contains("backtrace"))
+            // Les fonctions de la bibliothèque standard sont sautées, pas celles qui la citent
+            // dans leurs paramètres de type (décodage serde, fermetures appelées par rayon).
+            .filter(|l| {
+                let f = l.trim_start_matches('<');
+                let skip = ["alloc::", "core::", "std::", "bincode::", "serde", "hashbrown::", "u8 as", "__rustc::"];
+                !l.contains("memcount") && !skip.iter().any(|x| f.starts_with(x)) && !l.contains("backtrace")
+            })
             .take(depth)
+            .map(|l| l.get(..l.char_indices().nth(140).map_or(l.len(), |c| c.0)).unwrap_or(l))
             .collect();
+        // Rien de reconnu : la pile entière (sans le relevé lui-même).
+        let frames: Vec<&str> = if frames.iter().all(|f| *f == "<unknown>") {
+            text.lines().map(str::trim).filter(|l| !l.starts_with("at ")).map(|l| l.split_once(": ").map_or(l, |x| x.1)).filter(|l| !l.contains("memcount") && !l.contains("backtrace")).take(depth).map(|l| l.get(..l.char_indices().nth(100).map_or(l.len(), |c| c.0)).unwrap_or(l)).collect()
+        } else {
+            frames
+        };
         *by.entry(frames.join(" < ")).or_default() += n.max(&(INTERVAL as usize)).to_owned() as f64 / (1024.0 * 1024.0);
     }
     let mut v: Vec<(f64, String)> = by.into_iter().map(|(k, w)| (w, k)).collect();

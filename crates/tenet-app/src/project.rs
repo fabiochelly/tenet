@@ -799,6 +799,67 @@ fn write_if_changed(path: &Path, content: &[u8]) {
 mod tests {
     use super::*;
 
+    /// Mémoire des tables de l'index (assemblées par `rebuild`), table par table :
+    ///   TENET_BENCH_MEM=1 TENET_BENCH_ROOT=<projet> cargo test --profile fast -p tenet-app \
+    ///     index_tables_memory -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn index_tables_memory() {
+        let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from) else { return };
+        assert!(crate::memcount::on(), "TENET_BENCH_MEM=1");
+        let mb = |a: usize, b: usize| (a as f64 - b as f64) / (1024.0 * 1024.0);
+        let live = crate::memcount::live;
+        let mut ix = build(&root, &Settings::default());
+        let all = live();
+        // Temps de processeur du processus (tous les fils de rebuild), en ms.
+        let cpu_ms = || {
+            // SAFETY: getrusage écrit dans la structure, sur la pile.
+            let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
+            let tv = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+            tv(r.ru_utime) + tv(r.ru_stime)
+        };
+        let (mut wall, mut cpu) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            let (t, c) = (Instant::now(), cpu_ms());
+            ix.rebuild();
+            wall.push(t.elapsed().as_secs_f64() * 1000.0);
+            cpu.push(cpu_ms() - c);
+        }
+        wall.sort_by(f64::total_cmp);
+        cpu.sort_by(f64::total_cmp);
+        println!("index : {} fichiers, {} symboles, {:.1} Mo vivants ; rebuild médian {:.1} ms (minimum {:.1}), processeur médian {:.0} ms (minimum {:.0})", ix.files.len(), ix.symbols.len(), all as f64 / 1048576.0, wall[7], wall[0], cpu[7], cpu[0]);
+        let mut at = live();
+        let mut step = |label: &str, at: &mut usize| {
+            let now = live();
+            println!("   {:>7.2} Mo  {label}", mb(*at, now));
+            *at = now;
+        };
+        ix.symbols = Vec::new();
+        step("symbols", &mut at);
+        ix.names = Default::default();
+        step("names", &mut at);
+        ix.sig_names = Default::default();
+        step("sig_names", &mut at);
+        ix.php_fns = Default::default();
+        ix.php_classes = Default::default();
+        step("php_fns + php_classes", &mut at);
+        ix.refs = Default::default();
+        step("refs", &mut at);
+        ix.hierarchy = Default::default();
+        step("hierarchy", &mut at);
+        ix.norms = Default::default();
+        step("norms", &mut at);
+        ix.types_classes = Default::default();
+        ix.types_fns = Default::default();
+        ix.types_globals = Default::default();
+        step("types_*", &mut at);
+        ix.stamps = Default::default();
+        step("stamps", &mut at);
+        ix.files = Default::default();
+        step("files (FileIndex)", &mut at);
+    }
+
     /// Les déclarations d'un nom par dichotomie : les mêmes, dans le même ordre, que par le
     /// parcours de tous les symboles.
     #[test]
