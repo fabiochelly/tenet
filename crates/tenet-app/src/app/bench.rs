@@ -1001,3 +1001,24 @@ fn bench_app() {
     remove_bench_dir(&base);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[cfg(test)]
+mod scale_tests {
+    /// Le hinting des polices suit l'échelle de l'écran quand la fenêtre change d'écran (choisi
+    /// sinon une fois pour toutes au lancement).
+    #[test]
+    fn font_hinting_follows_the_screen_scale() {
+        let dir = std::env::temp_dir().join(format!("tenet-hinting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = super::Harness::new(&dir, None);
+        let hinting = |h: &super::Harness| h.ctx.global_style().visuals.text_options.font_hinting;
+        assert_eq!(hinting(&h), crate::theme::hinting_at(h.ctx.pixels_per_point()));
+        // Le style d'un autre écran (comme au lancement sur l'autre) : rattrapé à l'image suivante.
+        let other = !hinting(&h);
+        h.ctx.all_styles_mut(|s| s.visuals.text_options.font_hinting = other);
+        h.frame(Vec::new());
+        assert_eq!(hinting(&h), crate::theme::hinting_at(h.ctx.pixels_per_point()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

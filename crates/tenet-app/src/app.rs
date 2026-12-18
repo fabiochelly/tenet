@@ -11780,6 +11780,12 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
             return;
         }
+        // La fenêtre passée sur un écran d'une autre échelle (portable HiDPI, écran externe) :
+        // le style la suit (hinting des polices, voir theme::hinting_at), choisi sinon une fois
+        // pour toutes d'après l'écran du lancement.
+        if ui.ctx().global_style().visuals.text_options.font_hinting != theme::hinting_at(ui.ctx().pixels_per_point()) {
+            theme::apply_style(ui.ctx(), self.settings.ui_font_size, self.settings.code_font_size);
+        }
         self.adopt_early_docs();
         self.adopt_parsed(&ui.ctx().clone());
         // Diagnostic : TENET_TEST_OPEN=fichier[:ligne[:colonne]] l'ouvre au démarrage (colonne

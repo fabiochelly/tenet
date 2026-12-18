@@ -302,6 +302,13 @@ pub fn code_size(size: f32) -> f32 {
     size / ui_zoom()
 }
 
+/// Écran HiDPI : pas de hinting (il déforme les lettres, et chaque glyphe neuf coûte 7 fois
+/// plus à dessiner) ; à l'échelle 1 (écran externe ordinaire d'un Mac), sans lui le texte est
+/// flou.
+pub fn hinting_at(pixels_per_point: f32) -> bool {
+    pixels_per_point < 1.5
+}
+
 pub fn apply_style(ctx: &egui::Context, ui_size: f32, code_size: f32) {
     let zoom = if ui_size.is_finite() { (ui_size / UI_BASE).clamp(0.6, 2.5) } else { 1.0 };
     UI_ZOOM.store(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -313,9 +320,7 @@ pub fn apply_style(ctx: &egui::Context, ui_size: f32, code_size: f32) {
     let code_size = code_size / zoom;
     let _ = &PALETTES;
     ctx.set_theme(egui::Theme::Dark);
-    // Écran HiDPI : pas de hinting (il déforme les lettres) ; à l'échelle 1 (écran externe
-    // ordinaire d'un Mac), sans lui le texte est flou.
-    let hinting = ctx.pixels_per_point() < 1.5;
+    let hinting = hinting_at(ctx.pixels_per_point());
     ctx.all_styles_mut(|style| {
         let mut visuals = egui::Visuals::dark();
         visuals.text_options.font_hinting = hinting;
