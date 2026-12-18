@@ -565,23 +565,25 @@ pub struct Hierarchy {
     /// Clé d'un parent → ses enfants directs, avec le lien.
     subs: Arc<HashMap<(Family, String), Vec<(usize, Rel)>>>,
     /// Les noms des propriétés typées de tous les types, relevés à la première demande.
-    prop_names: PropNames,
+    prop_names: NameSet,
+    /// Les clés des méthodes dont le type de retour est connu, de même.
+    ret_names: NameSet,
 }
 
-/// Les noms des propriétés dont le type est connu, dans tout le projet (voir
-/// [`Hierarchy::has_prop_name`]). Tirés des types : sans effet sur l'égalité.
+/// Des noms tirés des types (voir [`Hierarchy::has_prop_name`], [`Hierarchy::has_ret_name`]),
+/// relevés à la première demande : sans effet sur l'égalité.
 #[derive(Default)]
-struct PropNames(std::sync::OnceLock<rustc_hash::FxHashSet<Box<str>>>);
+struct NameSet(std::sync::OnceLock<rustc_hash::FxHashSet<Box<str>>>);
 
-impl PartialEq for PropNames {
+impl PartialEq for NameSet {
     fn eq(&self, _: &Self) -> bool {
         true
     }
 }
 
-impl std::fmt::Debug for PropNames {
+impl std::fmt::Debug for NameSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PropNames")
+        f.write_str("NameSet")
     }
 }
 
@@ -640,7 +642,7 @@ impl Hierarchy {
         // Ordre stable (fichier, ligne) : les résultats ne dépendent pas de l'ordre des fichiers.
         types.sort_by(|a, b| a.path.cmp(&b.path).then(a.decl.line.cmp(&b.decl.line)));
         let (by_key, subs) = maps(&types);
-        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: PropNames::default() }
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: NameSet::default(), ret_names: NameSet::default() }
     }
 
     /// Une nouvelle hiérarchie : celle-ci avec les types de ces fichiers remplacés (une liste
@@ -674,10 +676,10 @@ impl Hierarchy {
         }
         types.extend_from_slice(&self.types[at..]);
         if same_shape {
-            return Hierarchy { types, by_key: self.by_key.clone(), subs: self.subs.clone(), prop_names: PropNames::default() };
+            return Hierarchy { types, by_key: self.by_key.clone(), subs: self.subs.clone(), prop_names: NameSet::default(), ret_names: NameSet::default() };
         }
         let (by_key, subs) = maps(&types);
-        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: PropNames::default() }
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: NameSet::default(), ret_names: NameSet::default() }
     }
 
     /// Les types de ce nom.
@@ -758,6 +760,14 @@ impl Hierarchy {
     pub fn has_prop_name(&self, name: &str) -> bool {
         let names = self.prop_names.0.get_or_init(|| self.types.iter().flat_map(|t| t.decl.props.iter()).filter(|(_, ty)| !ty.is_empty()).map(|(n, _)| n.as_str().into()).collect());
         names.contains(name.trim_start_matches('$'))
+    }
+
+    /// Un type du projet a-t-il une méthode de ce nom dont le type de retour est connu ? Sinon,
+    /// aucune méthode de ce nom n'a de retour à donner, quel que soit le type qui la reçoit
+    /// (Python sans annotations : presque toutes).
+    pub fn has_ret_name(&self, family: Family, name: &str) -> bool {
+        let names = self.ret_names.0.get_or_init(|| self.types.iter().flat_map(|t| t.decl.methods.iter().filter(|m| !m.ret.is_empty()).map(|m| key(t.family, &m.name).into())).collect());
+        names.contains(key(family, name).as_str())
     }
 
     /// Tous les ancêtres, les plus proches d'abord.
@@ -983,6 +993,12 @@ pub struct ProjectTypes<'a> {
 
 impl crate::typeinfer::Types for ProjectTypes<'_> {
     fn method_ret(&self, class: &str, method: &str) -> Option<String> {
+        // Aucune méthode de ce nom n'a de type de retour : aucune réponse, sans parcourir les
+        // ancêtres de chaque type du nom (202 classes Migration dans Django : des millisecondes
+        // par demande).
+        if !self.h.has_ret_name(self.family, method) {
+            return None;
+        }
         self.h.find(self.family, class).iter().find_map(|&id| self.h.resolve_method(id, method).map(|m| self.h.method_decl(m).ret.clone()).filter(|r| !r.is_empty()))
     }
 
@@ -1262,6 +1278,29 @@ final class Ring extends Circle { function area(): float { return 2.0; } }
         }
         assert_eq!(ProjectTypes { h: &h, family: Family::Python, fn_ret: &none }.prop_type("Child", "items"), Some("Items".into()));
         assert!(!h.has_prop_name("absent") && h.has_prop_name("repo"));
+    }
+
+    /// Le retour d'une méthode : le même qu'en résolvant la méthode sur chaque type du nom, que
+    /// le nom soit celui d'une méthode au retour connu ou non (casse PHP, méthode sans type de
+    /// retour d'un côté, avec de l'autre, héritée).
+    #[test]
+    fn method_ret_same_as_naive() {
+        use crate::typeinfer::Types;
+        let py = decls(Language::Python, "class Base:\n    def run(self) -> Repo:\n        pass\n    def go(self):\n        pass\nclass Child(Base):\n    def go(self) -> 'Child':\n        pass\nclass Child(Other):\n    def run(self):\n        pass\n");
+        let php = decls(Language::Php, "<?php\nclass P { function Find(): Repo {} function plain() {} /** @return Clock */ function clock() {} }\nclass Q extends P { function find() {} }\n");
+        let (a, b) = (PathBuf::from("a.py"), PathBuf::from("b.php"));
+        let h = Hierarchy::build([(a.as_path(), Family::Python, py.as_slice()), (b.as_path(), Family::Php, php.as_slice())]);
+        let none = |_: &str| None;
+        for family in [Family::Python, Family::Php] {
+            let t = ProjectTypes { h: &h, family, fn_ret: &none };
+            for class in ["Base", "Child", "P", "Q", "Missing"] {
+                for m in ["run", "go", "Run", "find", "FIND", "Find", "plain", "clock", "absent", "", "ns\\Find"] {
+                    let naive = h.find(family, class).iter().find_map(|&id| h.resolve_method(id, m).map(|x| h.method_decl(x).ret.clone()).filter(|r| !r.is_empty()));
+                    assert_eq!(t.method_ret(class, m), naive, "{family:?} {class} {m}");
+                }
+            }
+        }
+        assert_eq!(ProjectTypes { h: &h, family: Family::Php, fn_ret: &none }.method_ret("Q", "clock"), Some("Clock".into()));
     }
 
     /// Plus de 5001 ancêtres : le parcours s'arrête au même endroit.
