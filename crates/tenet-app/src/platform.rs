@@ -440,10 +440,6 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Après un gros travail sur le groupe de fils commun (rayon : balayage des inspections) : chacun
-/// de ses fils rend au système les pages libres de son tas. mimalloc ne les rend qu'à la
-/// prochaine allocation du fil, et un fil de rayon se tait jusqu'au travail suivant (banc
-/// bench_memoire : une quinzaine de Mo gardés par seize fils au repos). Sans attendre les fils.
 /// Les résultats gardés sur disque d'un lancement à l'autre (inspections, références) sont-ils
 /// lus et écrits ? Toujours dans l'application ; dans les essais, jamais (ils n'écrivent pas
 /// dans le dossier d'état de l'utilisateur), sauf le banc du lancement, dans un dossier d'état
@@ -452,6 +448,10 @@ pub fn disk_caches() -> bool {
     !cfg!(test) || (std::env::var_os("TENET_BENCH_DISK").is_some() && std::env::var_os("TENET_TEST_ISOLATED").is_some())
 }
 
+/// Après un gros travail sur le groupe de fils commun (rayon : balayage des inspections) : chacun
+/// de ses fils rend au système les pages libres de son tas. mimalloc ne les rend qu'à la
+/// prochaine allocation du fil, et un fil de rayon se tait jusqu'au travail suivant (banc
+/// bench_memoire : une quinzaine de Mo gardés par seize fils au repos). Sans attendre les fils.
 pub fn release_pool_memory() {
     unsafe extern "C" {
         fn mi_collect(force: bool);

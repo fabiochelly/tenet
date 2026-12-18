@@ -13,7 +13,11 @@
 //! vivants (allocateur des essais) et la mémoire résidente ; le relevé donne le pic et le moment
 //! de chaque étape (index prêt, inspections du projet finies), le temps de processeur du
 //! processus et la durée des images. TENET_BENCH_MEM=profil : les piles d'allocation des blocs
-//! vivants au plus haut.
+//! vivants au plus haut ; TENET_BENCH_THREADS=1 : le temps de processeur de chaque fil.
+//!
+//! Le compte des octets vivants (TENET_BENCH_MEM) passe par un compteur commun à tous les fils :
+//! sur seize fils qui allouent ensemble (décodage du cache de l'index), il coûte à lui seul plus
+//! d'une seconde de processeur. Les temps et le processeur se mesurent sans lui.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,8 +42,8 @@ fn cpu_ms() -> f64 {
     tv(r.ru_utime) + tv(r.ru_stime)
 }
 
-/// Le temps de processeur de chaque fil vivant : tid → (nom, ms).
-fn thread_cpu(into: &mut std::collections::HashMap<u32, (String, f64)>) {
+/// Le temps de processeur de chaque fil vivant : tid → (nom, ms utilisateur, ms système).
+fn thread_cpu(into: &mut std::collections::HashMap<u32, (String, f64, f64)>) {
     // SAFETY: lecture d'une constante du système.
     let tick = 1000.0 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
@@ -48,8 +52,8 @@ fn thread_cpu(into: &mut std::collections::HashMap<u32, (String, f64)>) {
         let Some((head, rest)) = stat.rsplit_once(')') else { continue };
         let name = head.split_once('(').map_or("", |x| x.1).to_string();
         let f: Vec<&str> = rest.split_whitespace().collect();
-        let ms = (f.get(11).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) + f.get(12).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0)) * tick;
-        into.insert(tid, (name, ms));
+        let field = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) * tick;
+        into.insert(tid, (name, field(11), field(12)));
     }
 }
 
@@ -71,7 +75,7 @@ fn bench_lancement() {
     let stop = Arc::new(AtomicBool::new(false));
     let points: Arc<Mutex<Vec<Point>>> = Default::default();
     let at_peak: Arc<Mutex<(f64, Vec<(f64, String)>)>> = Default::default();
-    let threads: Arc<Mutex<std::collections::HashMap<u32, (String, f64)>>> = Default::default();
+    let threads: Arc<Mutex<std::collections::HashMap<u32, (String, f64, f64)>>> = Default::default();
     let sampler = {
         let (stop, points, at_peak, threads) = (stop.clone(), points.clone(), at_peak.clone(), threads.clone());
         std::thread::spawn(move || {
@@ -146,13 +150,20 @@ fn bench_lancement() {
             next = p.0 + 100.0;
         }
     }
-    let mut by: std::collections::HashMap<String, f64> = Default::default();
-    for (name, ms) in threads.lock().unwrap().values() {
-        *by.entry(name.trim_end_matches(char::is_numeric).to_string()).or_default() += ms;
+    if std::env::var_os("TENET_BENCH_THREADS").is_some() {
+        let mut each: Vec<(u32, String, f64)> = threads.lock().unwrap().iter().map(|(t, (n, u, s))| (*t, n.clone(), u + s)).collect();
+        each.sort_by(|a, b| b.2.total_cmp(&a.2));
+        lines.push(format!("fils : {}", each.iter().take(24).map(|(t, n, ms)| format!("{t} {n} {ms:.0}")).collect::<Vec<_>>().join(", ")));
     }
-    let mut by: Vec<(String, f64)> = by.into_iter().filter(|x| x.1 >= 10.0).collect();
-    by.sort_by(|a, b| b.1.total_cmp(&a.1));
-    lines.push(format!("processeur par fil (relevé toutes les 50 ms) : {}", by.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", ")));
+    let mut by: std::collections::HashMap<String, (f64, f64)> = Default::default();
+    for (name, user, sys) in threads.lock().unwrap().values() {
+        let e = by.entry(name.trim_end_matches(char::is_numeric).to_string()).or_default();
+        e.0 += user;
+        e.1 += sys;
+    }
+    let mut by: Vec<(String, (f64, f64))> = by.into_iter().filter(|x| x.1.0 + x.1.1 >= 10.0).collect();
+    by.sort_by(|a, b| (b.1.0 + b.1.1).total_cmp(&(a.1.0 + a.1.1)));
+    lines.push(format!("processeur par fil, utilisateur + système en ms (relevé toutes les 50 ms) : {}", by.iter().map(|(n, (u, s))| format!("{n} {u:.0}+{s:.0}")).collect::<Vec<_>>().join(", ")));
     let (live, prof) = at_peak.lock().unwrap().clone();
     if !prof.is_empty() {
         lines.push(format!("profil au plus haut relevé ({live:.1} Mo vivants) :"));
