@@ -53,10 +53,14 @@ use crate::settings::Settings;
 pub struct SymbolRef {
     pub name: String,
     pub kind: SymbolKind,
-    pub path: PathBuf,
+    /// Partagé par tous les symboles du fichier.
+    pub path: Arc<Path>,
     pub line: usize,
     pub container: Option<String>,
 }
+
+/// Nom → (fichier, rang de la déclaration dans le fichier), triés par fichier puis par rang.
+type Table = HashMap<String, Vec<(Arc<Path>, u32)>>;
 
 /// Noms du projet pour la complétion, avec leur ordre sans tenir compte de la casse : les noms
 /// qui commencent par un préfixe se trouvent par dichotomie, sans parcourir ni copier la liste.
@@ -99,10 +103,10 @@ pub struct ProjectIndex {
     /// Noms distincts, triés, pour la complétion.
     pub names: Arc<Names>,
     /// Nom de fonction ou de méthode (minuscules) → (fichier, rang de la signature).
-    sig_names: HashMap<String, Vec<(PathBuf, u32)>>,
+    sig_names: Table,
     /// PHP, clé de `phpcheck::key` → (fichier, rang) des fonctions et des classes.
-    php_fns: HashMap<String, Vec<(PathBuf, u32)>>,
-    php_classes: HashMap<String, Vec<(PathBuf, u32)>>,
+    php_fns: Table,
+    php_classes: Table,
     /// composer.lock en minuscules : les bibliothèques de vendor/ (pas indexé).
     pub vendor: Arc<String>,
     pub ms: u64,
@@ -114,8 +118,8 @@ pub struct ProjectIndex {
     pub norms: Arc<tenet_core::beliefs::Norms>,
     /// Types PHP : nom court (minuscules) → (fichier, rang) des classes et des fonctions, et
     /// variables globales affectées par `new X` au niveau d'un fichier.
-    types_classes: HashMap<String, Vec<(PathBuf, u32)>>,
-    types_fns: HashMap<String, Vec<(PathBuf, u32)>>,
+    types_classes: Table,
+    types_fns: Table,
     types_globals: HashMap<String, String>,
     /// Date et taille de chaque fichier au moment de son analyse (cache sur disque).
     stamps: HashMap<PathBuf, Stamp>,
@@ -125,42 +129,50 @@ impl ProjectIndex {
     /// Les tables de recherche, recalculées depuis `files` : cinq parties indépendantes, sur
     /// cinq fils, plus les références sur celui-ci (une centaine de ms sur un seul pour un gros projet).
     fn rebuild(&mut self) {
-        let files = &self.files;
+        // Les fichiers triés par chemin, chacun avec son chemin partagé : les tables en gardent
+        // une référence (un compteur) au lieu d'une copie du chemin par entrée (des dizaines de
+        // milliers de chemins alloués, et autant de copies, à chaque reconstruction).
+        let mut sorted: Vec<(&PathBuf, &FileIndex, Arc<Path>)> = self.files.iter().map(|(p, f)| (p, &**f, Arc::from(p.as_path()))).collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let (files, sorted) = (&self.files, &sorted);
         let (symbols, sig_names, (fns, classes), refs, hierarchy, (tc, tf, tg)) = std::thread::scope(|scope| {
             let symbols = scope.spawn(|| {
                 // Triés par nom, chemin, ligne. Les chemins sont comparés une fois pour toutes
                 // (leur rang) : comparer deux `Path` (composant par composant) des dizaines de
                 // milliers de fois coûtait 60 ms.
-                let mut paths: Vec<&PathBuf> = files.keys().collect();
-                paths.sort_unstable();
-                let mut keyed = Vec::new();
-                for (rank, path) in paths.into_iter().enumerate() {
-                    for s in &files[path].symbols {
+                let mut keyed = Vec::with_capacity(sorted.iter().map(|f| f.1.symbols.len()).sum());
+                for (rank, (_, f, path)) in sorted.iter().enumerate() {
+                    for s in &f.symbols {
                         keyed.push((rank as u32, SymbolRef { name: s.name.clone(), kind: s.kind, path: path.clone(), line: s.line, container: s.container.clone() }));
                     }
                 }
                 keyed.sort_unstable_by(|(ra, a), (rb, b)| a.name.cmp(&b.name).then(ra.cmp(rb)).then(a.line.cmp(&b.line)));
-                keyed.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+                // Dans un vecteur à la taille exacte : recueillis sur place, les symboles
+                // garderaient le bloc des paires (rang, symbole), plus grand.
+                let mut out = Vec::with_capacity(keyed.len());
+                out.extend(keyed.into_iter().map(|(_, s)| s));
+                out
             });
             let hierarchy = scope.spawn(|| {
                 let types = files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
                 tenet_core::hierarchy::Hierarchy::build(types)
             });
+            // Les fichiers parcourus dans l'ordre des chemins, et chacun dans l'ordre de ses
+            // déclarations : les listes de chaque nom sont déjà triées par (fichier, rang), un
+            // ordre stable d'un démarrage à l'autre (la classe retenue parmi plusieurs homonymes,
+            // l'étape « cherché dans » d'un constat ne dépendent pas de la table).
             let sig_names = scope.spawn(|| {
-                let mut sig_names: HashMap<String, Vec<(PathBuf, u32)>> = HashMap::new();
-                for (path, f) in files {
+                let mut sig_names: HashMap<String, Vec<(Arc<Path>, u32)>> = HashMap::new();
+                for (_, f, path) in sorted {
                     for (i, s) in f.sigs.iter().enumerate() {
                         sig_names.entry(s.name.to_ascii_lowercase()).or_default().push((path.clone(), i as u32));
                     }
                 }
-                for v in sig_names.values_mut() {
-                    v.sort();
-                }
                 sig_names
             });
             let php = scope.spawn(|| {
-                let (mut fns, mut classes): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>) = Default::default();
-                for (path, f) in files {
+                let (mut fns, mut classes): (Table, Table) = Default::default();
+                for (_, f, path) in sorted {
                     for (i, x) in f.php.functions.iter().enumerate() {
                         fns.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
                     }
@@ -168,21 +180,12 @@ impl ProjectIndex {
                         classes.entry(tenet_core::phpcheck::key(&x.name)).or_default().push((path.clone(), i as u32));
                     }
                 }
-                // Ordre stable d'un démarrage à l'autre : la classe retenue parmi plusieurs
-                // homonymes, et l'étape « cherché dans » d'un constat, ne dépendent plus de la table.
-                for v in fns.values_mut().chain(classes.values_mut()) {
-                    v.sort();
-                }
                 (fns, classes)
             });
             let types = scope.spawn(|| {
-                let (mut tc, mut tf, mut tg): (HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, Vec<(PathBuf, u32)>>, HashMap<String, String>) = Default::default();
-                // Les chemins dans l'ordre : la variable globale gardée (la première affectée) ne
-                // dépend pas de l'ordre de la table.
-                let mut paths: Vec<&PathBuf> = files.keys().collect();
-                paths.sort_unstable();
-                for path in paths {
-                    let f = &files[path];
+                let (mut tc, mut tf, mut tg): (Table, Table, HashMap<String, String>) = Default::default();
+                // La variable globale gardée est la première affectée, dans l'ordre des chemins.
+                for (_, f, path) in sorted {
                     for (i, c) in f.phpt.classes.iter().enumerate() {
                         tc.entry(tenet_core::phptypes::key(&c.fqn)).or_default().push((path.clone(), i as u32));
                     }
@@ -192,10 +195,6 @@ impl ProjectIndex {
                     for (name, class) in &f.phpt.globals {
                         tg.entry(name.clone()).or_insert_with(|| class.clone());
                     }
-                }
-                // Ordre stable d'un démarrage à l'autre (plusieurs déclarations : la première par chemin).
-                for v in tc.values_mut().chain(tf.values_mut()) {
-                    v.sort();
                 }
                 (tc, tf, tg)
             });
@@ -253,31 +252,31 @@ impl ProjectIndex {
 
     /// Fonctions PHP du projet de ce nom, sauf celles du fichier `skip` (relatif).
     pub fn php_functions(&self, key: &str, skip: Option<&Path>) -> Vec<&tenet_core::phpcheck::FnInfo> {
-        self.php_fns.get(key).into_iter().flatten().filter(|(p, _)| Some(p.as_path()) != skip).filter_map(|(p, i)| self.files.get(p)?.php.functions.get(*i as usize)).collect()
+        self.php_fns.get(key).into_iter().flatten().filter(|(p, _)| Some(&**p) != skip).filter_map(|(p, i)| self.files.get(&**p)?.php.functions.get(*i as usize)).collect()
     }
 
     /// Les fonctions PHP de cette clé avec le fichier (relatif) qui déclare chacune, dans l'ordre
     /// de [`Self::php_functions`].
     pub fn php_function_decls(&self, key: &str) -> impl Iterator<Item = (&PathBuf, &tenet_core::phpcheck::FnInfo)> {
-        self.php_fns.get(key).into_iter().flatten().filter_map(|(p, i)| Some((p, self.files.get(p)?.php.functions.get(*i as usize)?)))
+        self.php_fns.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get_key_value(&**p).and_then(|(p, f)| Some((p, f.php.functions.get(*i as usize)?))))
     }
 
     /// Les classes PHP de cette clé avec le fichier (relatif) qui déclare chacune, dans l'ordre
     /// de [`Self::php_classes`].
     pub fn php_class_decls(&self, key: &str) -> impl Iterator<Item = (&PathBuf, &tenet_core::phpcheck::ClassInfo)> {
-        self.php_classes.get(key).into_iter().flatten().filter_map(|(p, i)| Some((p, self.files.get(p)?.php.classes.get(*i as usize)?)))
+        self.php_classes.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get_key_value(&**p).and_then(|(p, f)| Some((p, f.php.classes.get(*i as usize)?))))
     }
 
     /// Le fichier (relatif à la racine) qui déclare cette classe, rendue par [`Self::php_classes`].
     pub fn php_class_file(&self, c: &tenet_core::phpcheck::ClassInfo) -> Option<&PathBuf> {
         let k = tenet_core::phpcheck::key(&c.name);
-        self.php_classes.get(&k)?.iter().find(|(p, i)| self.files.get(p).and_then(|f| f.php.classes.get(*i as usize)).is_some_and(|x| std::ptr::eq(x, c))).map(|(p, _)| p)
+        self.php_classes.get(&k)?.iter().find_map(|(p, i)| self.files.get_key_value(&**p).filter(|(_, f)| f.php.classes.get(*i as usize).is_some_and(|x| std::ptr::eq(x, c))).map(|(p, _)| p))
     }
 
     /// Le fichier (relatif à la racine) qui déclare cette fonction, rendue par [`Self::php_functions`].
     pub fn php_function_file(&self, f: &tenet_core::phpcheck::FnInfo) -> Option<&PathBuf> {
         let k = tenet_core::phpcheck::key(&f.name);
-        self.php_fns.get(&k)?.iter().find(|(p, i)| self.files.get(p).and_then(|x| x.php.functions.get(*i as usize)).is_some_and(|x| std::ptr::eq(x, f))).map(|(p, _)| p)
+        self.php_fns.get(&k)?.iter().find_map(|(p, i)| self.files.get_key_value(&**p).filter(|(_, x)| x.php.functions.get(*i as usize).is_some_and(|x| std::ptr::eq(x, f))).map(|(p, _)| p))
     }
 
     /// Le projet déclare-t-il des fonctions ou classes PHP ?
@@ -286,13 +285,13 @@ impl ProjectIndex {
     }
 
     pub fn php_classes(&self, key: &str, skip: Option<&Path>) -> Vec<&tenet_core::phpcheck::ClassInfo> {
-        self.php_classes.get(key).into_iter().flatten().filter(|(p, _)| Some(p.as_path()) != skip).filter_map(|(p, i)| self.files.get(p)?.php.classes.get(*i as usize)).collect()
+        self.php_classes.get(key).into_iter().flatten().filter(|(p, _)| Some(&**p) != skip).filter_map(|(p, i)| self.files.get(&**p)?.php.classes.get(*i as usize)).collect()
     }
 
     /// Les signatures du projet qui portent ce nom.
     pub fn signatures(&self, name: &str) -> Vec<(&PathBuf, &tenet_core::signature::Signature)> {
         let Some(found) = self.sig_names.get(&name.to_ascii_lowercase()) else { return Vec::new() };
-        found.iter().filter_map(|(p, i)| self.files.get_key_value(p).and_then(|(k, f)| f.sigs.get(*i as usize).map(|s| (k, s)))).collect()
+        found.iter().filter_map(|(p, i)| self.files.get_key_value(&**p).and_then(|(k, f)| f.sigs.get(*i as usize).map(|s| (k, s)))).collect()
     }
 
     /// Les déclarations de ce nom exact (casse comprise), par dichotomie dans les symboles
@@ -344,10 +343,10 @@ impl ProjectIndex {
 /// L'index sert de base de classes à l'inférence de types PHP.
 impl tenet_core::phptypes::Classes for ProjectIndex {
     fn classes(&self, key: &str) -> Vec<&tenet_core::phptypes::Class> {
-        self.types_classes.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get(p)?.phpt.classes.get(*i as usize)).collect()
+        self.types_classes.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get(&**p)?.phpt.classes.get(*i as usize)).collect()
     }
     fn functions(&self, key: &str) -> Vec<&tenet_core::phptypes::Function> {
-        self.types_fns.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get(p)?.phpt.functions.get(*i as usize)).collect()
+        self.types_fns.get(key).into_iter().flatten().filter_map(|(p, i)| self.files.get(&**p)?.phpt.functions.get(*i as usize)).collect()
     }
     fn global(&self, name: &str) -> Option<String> {
         self.types_globals.get(name).cloned()

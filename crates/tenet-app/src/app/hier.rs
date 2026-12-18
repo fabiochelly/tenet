@@ -205,7 +205,7 @@ fn callees(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
                     path: root.join(&f.path),
                     line: f.line,
                     name: f.name.clone(),
-                    expand: Expand::Callees(CallKey { rel: f.path.clone(), class: None, name: f.name.clone() }),
+                    expand: Expand::Callees(CallKey { rel: f.path.to_path_buf(), class: None, name: f.name.clone() }),
                 },
                 None => continue,
             },

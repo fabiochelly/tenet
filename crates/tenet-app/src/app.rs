@@ -10809,8 +10809,8 @@ impl App {
                             let bonus = match last {
                                 Some((p, b)) if p.as_os_str() == s.path.as_os_str() => b,
                                 _ => {
-                                    let b = (!excluded_rel.iter().any(|d| s.path.starts_with(d))).then(|| recent_rel.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64));
-                                    last = Some((s.path.as_path(), b));
+                                    let b = (!excluded_rel.iter().any(|d| s.path.starts_with(d))).then(|| recent_rel.iter().position(|p| *p == &*s.path).map_or(0, |k| 600 - 30 * k as i64));
+                                    last = Some((&*s.path, b));
                                     b
                                 }
                             };
