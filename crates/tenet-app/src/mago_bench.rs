@@ -10,6 +10,8 @@
 //! - TENET_BENCH_ROUNDS : nombre de passes (3 par défaut) ; le rapport donne les médianes ;
 //! - TENET_BENCH_EDITS : fichiers modifiés, relatifs à la racine, séparés par des virgules (défaut :
 //!   trois fichiers de Laravel, l'un très utilisé, un moyen, un test) ;
+//! - TENET_BENCH_PAUSE : pause avant chaque modification, en ms (3000 par défaut : tenet-mago
+//!   est alors au calme, comme entre deux frappes espacées) ;
 //! - TENET_BENCH_OUT : dossier où écrire, par programme et par passe, tous les constats reçus
 //!   (au départ, puis après chaque modification), triés : deux programmes équivalents y écrivent
 //!   les mêmes fichiers.
@@ -86,7 +88,7 @@ fn dump(state: &State) -> String {
     out
 }
 
-fn run(bin: &Path, root: &Path, edits: &[String], out: Option<(PathBuf, String)>) -> Run {
+fn run(bin: &Path, root: &Path, edits: &[String], pause: u64, out: Option<(PathBuf, String)>) -> Run {
     let mut child = std::process::Command::new(bin)
         .arg(root)
         .args(["--ignore", &crate::lint::MAGO_IGNORED.join(",")])
@@ -169,6 +171,7 @@ fn run(bin: &Path, root: &Path, edits: &[String], out: Option<(PathBuf, String)>
         let cut = text.rfind('}').expect("accolade");
         let changed = format!("{}\n    public function tenetBenchProbe(): int\n    {{\n        return strlen(1);\n    }}\n{}", &text[..cut], &text[cut..]);
         for (label, body) in [("modifié", changed), ("rétabli", text)] {
+            std::thread::sleep(Duration::from_millis(pause));
             let t = Instant::now();
             send(&mut stdin, json!({"path": path, "text": body}));
             wait(&rx, &mut state, "done");
@@ -216,11 +219,12 @@ fn mago_bench() {
         .split(',')
         .map(str::to_owned)
         .collect();
+    let pause: u64 = std::env::var("TENET_BENCH_PAUSE").ok().and_then(|r| r.parse().ok()).unwrap_or(3000);
     let out = std::env::var_os("TENET_BENCH_OUT").map(PathBuf::from);
     let mut runs: Vec<Vec<Run>> = vec![Vec::new(); bins.len()];
     for round in 0..rounds {
         for (i, bin) in bins.iter().enumerate() {
-            let r = run(bin, &root, &edits, out.clone().map(|d| (d, format!("{i}-{round}.txt"))));
+            let r = run(bin, &root, &edits, pause, out.clone().map(|d| (d, format!("{i}-{round}.txt"))));
             println!(
                 "passe {round} programme {i} : prêt {:.0} ms, premier passage {:.0} ms ({} ms CPU), modifications {:?} ms, pic {} Mo PSS, repos {} Mo PSS",
                 r.ready_ms,
