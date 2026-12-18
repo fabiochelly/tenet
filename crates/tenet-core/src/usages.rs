@@ -488,7 +488,11 @@ mod bench {
         for (p, src, s) in &parsed {
             let Some(family) = Family::of(Language::from_path(p)) else { continue };
             let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
+            let one = std::time::Instant::now();
             let refs = file_refs(Language::from_path(p), s.tree().unwrap().root_node(), src.as_bytes(), &types);
+            if one.elapsed().as_millis() >= 300 {
+                eprintln!("lent : {} ({} Ko) {} ms", p.display(), src.len() >> 10, one.elapsed().as_millis());
+            }
             let mut hh = std::collections::hash_map::DefaultHasher::new();
             format!("{:?}\n{:?}", refs.sites, refs.callables).hash(&mut hh);
             text.push_str(&format!("{} {} {:016x}\n", p.display(), refs.sites.len(), hh.finish()));
