@@ -166,6 +166,12 @@ mod tests {
         let Some(Tab::Editor(e)) = h.app.tabs.get(h.app.active) else { panic!("pas l'éditeur") };
         assert!(e.doc.path.as_deref().is_some_and(|p| p.ends_with("data.csv")));
         assert_eq!(e.doc.line_of(e.doc.primary().head), 5);
+        // En mode Texte, chaque colonne a sa couleur (comme Rainbow CSV), le séparateur à part.
+        assert_eq!(e.doc.table_delimiter(), Some(b','));
+        let spans = e.doc.highlight_lines(1..2).pop().unwrap();
+        let colors: Vec<_> = spans.iter().filter(|s| s.2 != tenet_core::syntax::Highlight::Punctuation).map(|s| s.2).collect();
+        assert_eq!(colors.len(), 3, "{spans:?}");
+        assert!(colors[0] != colors[1] && colors[1] != colors[2]);
         // Et retour au tableur, sur le même enregistrement.
         h.app.request_table_mode(&ctx, false);
         assert!(wait(&mut h, Duration::from_secs(10), loaded));
@@ -188,6 +194,10 @@ mod tests {
         s.tab.table.as_mut().unwrap().set_cells(&[(id, 1, "changé".into())]);
         s.tab.after_edit(false, &ctx);
         assert!(s.dirty());
+        // Le message d'une modification : au pied, pas de bulle avec « Annuler » (Ctrl-Z suffit).
+        s.toast("1 cellule modifiée", &ctx);
+        assert!(s.toasts.is_empty());
+        assert_eq!(s.status.as_ref().map(|m| m.0.as_str()), Some("1 cellule modifiée"));
         h.app.request_table_mode(&ctx, true);
         assert!(wait(&mut h, Duration::from_secs(10), |h| matches!(h.app.tabs.get(h.app.active), Some(Tab::Editor(_)))));
         assert!(std::fs::read_to_string(&path).unwrap().contains("1,changé,10"));

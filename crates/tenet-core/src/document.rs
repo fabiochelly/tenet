@@ -1193,10 +1193,25 @@ impl Document {
         self.syntax.as_ref().map(|s| s.sql_strings(&self.rope)).unwrap_or_default()
     }
 
+    /// Un tableau texte (CSV, TSV) ouvert dans l'éditeur : son séparateur, pour colorer chaque
+    /// colonne de sa couleur (lu sur les premiers caractères de la première ligne).
+    pub fn table_delimiter(&self) -> Option<u8> {
+        if self.language != Language::Plain {
+            return None;
+        }
+        crate::simple::table_delimiter(self.path.as_deref()?, || self.line_slice(0, 0..4096))
+    }
+
     pub fn highlight_lines(&self, lines: Range<usize>) -> Vec<Vec<(usize, usize, Highlight)>> {
         let simple = |lines: Range<usize>| -> Vec<Vec<(usize, usize, Highlight)>> {
             let end = lines.end.min(self.len_lines());
-            (lines.start..end.max(lines.start)).map(|l| crate::simple::highlight_line(self.language, &self.line_text(l))).collect()
+            let delim = self.table_delimiter();
+            (lines.start..end.max(lines.start))
+                .map(|l| match delim {
+                    Some(d) => crate::simple::rainbow_line(&self.line_text(l), d),
+                    None => crate::simple::highlight_line(self.language, &self.line_text(l)),
+                })
+                .collect()
         };
         match &self.syntax {
             // Gros fichier : les lignes hors de la fenêtre (la vue vient d'y sauter, la nouvelle
@@ -1310,10 +1325,19 @@ impl Document {
         match &self.syntax {
             Some(s) if self.covered_lines().contains(&line) => s.highlight_cols(&self.rope, line, cols),
             // Hors de la fenêtre d'un gros fichier : le coloriage simple, comme sans analyse.
-            _ => {
-                let text = self.line_slice(line, cols.clone());
-                crate::simple::highlight_line(self.language, &text).into_iter().map(|(a, b, h)| (a + cols.start, b + cols.start, h)).collect()
-            }
+            _ => match self.table_delimiter() {
+                // Les colonnes se comptent depuis le début de la ligne : lue jusqu'à la fin de la
+                // partie visible, ses tranches coupées à elle.
+                Some(d) => crate::simple::rainbow_line(&self.line_slice(line, 0..cols.end), d)
+                    .into_iter()
+                    .filter(|&(_, b, _)| b > cols.start)
+                    .map(|(a, b, h)| (a.max(cols.start), b.min(cols.end), h))
+                    .collect(),
+                None => {
+                    let text = self.line_slice(line, cols.clone());
+                    crate::simple::highlight_line(self.language, &text).into_iter().map(|(a, b, h)| (a + cols.start, b + cols.start, h)).collect()
+                }
+            },
         }
     }
 

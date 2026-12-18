@@ -8362,6 +8362,7 @@ impl App {
         };
         crate::prof::mark(prof, "signatures");
         let selection_style = std::env::var("TENET_SELECTION_STYLE").unwrap_or_else(|_| self.settings.selection_style.clone());
+        theme::set_selection_style(&selection_style);
         let usage_style = std::env::var("TENET_USAGE_STYLE").unwrap_or_else(|_| self.settings.usage_style.clone());
         // Barre de défilement : la valeur survolée au-dessus de settings.json (aperçu), sinon
         // TENET_SCROLLBAR_STYLE / TENET_SCROLLBAR_RADIUS (captures), sinon les réglages.
@@ -12017,7 +12018,9 @@ impl eframe::App for App {
         self.settings_form_panel(&ctx, ui);
         crate::prof::mark(&mut prof, "session");
         let mut area = AreaOut { git_pending: self.git_pending.take(), ..Default::default() };
-        egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: if self.split.is_some() { 0 } else { 5 }, ..Margin::ZERO })).show(ui, |ui| {
+        // Un tableau colle au bord gauche (sa gouttière en est le bord), pas un éditeur.
+        let sheet = matches!(self.tabs.get(self.active), Some(Tab::Sheet(_)));
+        egui::CentralPanel::default().frame(Frame::new().fill(theme::EDITOR_BG).inner_margin(Margin { left: if self.split.is_some() || sheet { 0 } else { 5 }, ..Margin::ZERO })).show(ui, |ui| {
             if self.split.is_some() {
                 self.split_ui(&ctx, ui, &metrics, &mut area, &mut prof);
             } else {

@@ -661,7 +661,9 @@ impl App {
             self.make_live(p, tab);
             self.active = tab;
             let focused = self.split.as_ref().is_some_and(|sp| sp.focus == p);
-            let body = Rect::from_min_max(pos2(rect.left() + 5.0, bar.bottom()), rect.max);
+            // Un tableau colle au bord gauche du groupe (sa gouttière en est le bord).
+            let left = if matches!(self.tabs.get(tab), Some(Tab::Sheet(_))) { 0.0 } else { 5.0 };
+            let body = Rect::from_min_max(pos2(rect.left() + left, bar.bottom()), rect.max);
             let mut body_ui = child.new_child(egui::UiBuilder::new().max_rect(body).id_salt("body"));
             body_ui.set_clip_rect(body.intersect(child.clip_rect()));
             self.editor_area(ctx, &mut body_ui, metrics, focused, area, prof);
