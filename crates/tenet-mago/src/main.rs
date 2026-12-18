@@ -21,12 +21,14 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use mago_database::file::{File, FileId, FileType};
+use mago_analyzer::plugin::{HookResult, IssueFilterDecision, IssueFilterHook, Provider, ProviderMeta};
 use mago_database::DatabaseReader;
 use mago_orchestrator::config::OrchestratorConfiguration;
+use mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService;
 use mago_orchestrator::Orchestrator;
 use mago_php_version::PHPVersion;
 use mago_prelude::Prelude;
@@ -56,6 +58,34 @@ fn release_after_first_analysis() {
         ctl(c"thread.tcache.flush");
         // … puis les pages libres de toutes les zones (4096 : MALLCTL_ARENAS_ALL) sont rendues.
         ctl(c"arena.4096.purge");
+    }
+}
+
+/// Constats que tenet n'affiche pas (codes passés par `--ignore`, notes et aides) : Mago les écarte
+/// dès l'analyse de chaque fichier, au lieu de les garder en mémoire jusqu'à la prochaine. Sur
+/// Laravel, 75 000 des 104 000 constats (surtout `mixed-*`), ~30 Mo. Le rapport trie de même ce qui
+/// lui parvient : les constats de structure (héritage, déclarations) ne passent pas par ce filtre.
+/// (Un filtre fait compter Mago comme « avec greffon » : il garde les types des expressions de
+/// chaque fichier le temps de son analyse et ne raccourcit plus les boucles par convergence ;
+/// mesuré sans effet sur les constats ni sur le temps.)
+struct Hidden(Arc<HashSet<String>>);
+
+impl Hidden {
+    fn hides(&self, i: &Issue) -> bool {
+        matches!(i.level, Level::Note | Level::Help) || i.code.as_deref().is_some_and(|c| self.0.contains(c))
+    }
+}
+
+impl Provider for Hidden {
+    fn meta() -> &'static ProviderMeta {
+        static META: ProviderMeta = ProviderMeta::new("tenet-hidden", "Tenet", "Constats masqués par Tenet");
+        &META
+    }
+}
+
+impl IssueFilterHook for Hidden {
+    fn filter_issue(&self, _: &File, issue: &Issue) -> HookResult<IssueFilterDecision> {
+        Ok(if self.hides(issue) { IssueFilterDecision::Remove } else { IssueFilterDecision::Keep })
     }
 }
 
@@ -227,7 +257,7 @@ fn main() {
         extensions: vec!["php"],
         glob: Default::default(),
         parser_settings: Default::default(),
-        analyzer_settings: settings,
+        analyzer_settings: settings.clone(),
         linter_settings: Default::default(),
         guard_settings: Default::default(),
         formatter_settings: Default::default(),
@@ -250,7 +280,11 @@ fn main() {
             eprintln!("{:?} {:?}", String::from_utf8_lossy(&f.name), f.path);
         }
     }
-    let mut service = orchestrator.get_incremental_analysis_service(db.read_only(), metadata, symbol_references);
+    // Le service de l'orchestrateur, avec en plus le filtre des constats masqués (voir `Hidden`).
+    let mut registry = mago_analyzer::plugin::create_registry_with_plugins(&[], false);
+    let hidden = Hidden(Arc::new(ignored));
+    registry.register_issue_filter_hook(Hidden(Arc::clone(&hidden.0)));
+    let mut service = IncrementalAnalysisService::new(db.read_only(), metadata, symbol_references, settings, Default::default(), Arc::new(registry));
 
     // Les constats sont rangés par Mago en groupes partagés (par fichier, analyse ou structure) : un groupe
     // inchangé garde le même pointeur, seuls les groupes neufs sont convertis. Chaque constat est gardé
@@ -259,19 +293,19 @@ fn main() {
     // Constats déjà envoyés, par fichier : seuls les changements repartent. Seule leur empreinte est
     // gardée (xxh3 sur 128 bits du texte envoyé), avec le chemin pour annoncer un fichier supprimé.
     let mut sent: HashMap<FileId, (PathBuf, u128)> = HashMap::new();
-    let mut report = |db: &mago_database::ReadDatabase, service: &mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService| {
+    let mut report = |db: &mago_database::ReadDatabase, service: &IncrementalAnalysisService| {
         let mut touched: HashSet<FileId> = HashSet::new();
         let mut alive: HashSet<(Option<FileId>, bool)> = HashSet::new();
         for (owner, codebase, issues) in service.shared_issue_collections() {
             let key = (owner, codebase);
             alive.insert(key);
-            let ptr = std::sync::Arc::as_ptr(issues) as usize;
+            let ptr = Arc::as_ptr(issues) as usize;
             if groups.get(&key).is_some_and(|(p, _)| *p == ptr) {
                 continue;
             }
             let list: Vec<Ready> = issues
                 .iter()
-                .filter(|i| !matches!(i.level, Level::Note | Level::Help) && !i.code.as_deref().is_some_and(|c| ignored.contains(c)))
+                .filter(|i| !hidden.hides(i))
                 .filter_map(|i| issue_json(db, i))
                 .map(|(file, v)| Ready { file, at: (v["line"].as_u64(), v["col"].as_u64()), json: v.to_string().into_boxed_str() })
                 .collect();
