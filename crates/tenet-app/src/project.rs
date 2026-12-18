@@ -206,11 +206,11 @@ impl ProjectIndex {
             });
             let mut refs: HashMap<Box<str>, u32> = HashMap::new();
             for f in files.values() {
-                for (name, n) in &f.refs {
+                for (name, n) in f.refs.iter() {
                     match refs.get_mut(name) {
                         Some(c) => *c += n,
                         None => {
-                            refs.insert(name.clone(), *n);
+                            refs.insert(name.into(), n);
                         }
                     }
                 }

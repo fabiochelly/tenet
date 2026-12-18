@@ -47,7 +47,7 @@ pub struct FileIndex {
     pub php: crate::phpcheck::Decls,
     /// Références à des noms (appels, `->x`, `::x`, `new X`), en minuscules, avec leur nombre :
     /// les compteurs d'usages au-dessus des méthodes.
-    pub refs: Vec<(Box<str>, u32)>,
+    pub refs: RefNames,
     /// Classes, interfaces, traits : parents et méthodes (hiérarchie des types).
     /// Partagés avec la hiérarchie du projet (`Hierarchy::build`), qui n'en fait pas de copie.
     pub types: Vec<std::sync::Arc<crate::hierarchy::TypeDecl>>,
@@ -207,7 +207,7 @@ fn php_outline(flat: &crate::flat::Flat, text: &str) -> Vec<(ItemKind, String, u
 /// À part, sous leur propre clé, les noms appelés par une chaîne : `x@` pour `'x@Classe'`
 /// (appel de méthode par un moteur JS), `'x'` pour un nom seul entre guillemets (rappel
 /// `[$this, 'x']`, `call_user_func('x')`). Ils font qu'une méthode n'est pas « inutilisée ».
-pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
+pub fn references(text: &str) -> RefNames {
     let b = text.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
     // Les noms comptés, sous une clé en minuscules faite dans un tampon (une allocation par nom
@@ -270,9 +270,46 @@ pub fn references(text: &str) -> Vec<(Box<str>, u32)> {
             count(&key);
         }
     }
-    let mut v: Vec<(Box<str>, u32)> = counts.into_iter().map(|(k, n)| (k.into_boxed_str(), n)).collect();
-    v.sort();
-    v
+    let mut v: Vec<(String, u32)> = counts.into_iter().collect();
+    v.sort_unstable();
+    RefNames::new(&v)
+}
+
+/// Les noms cités par un fichier ([`references`]), triés, avec leur nombre : écrits bout à
+/// bout, sans un bloc par nom (des milliers de noms par gros fichier, gardés par l'index).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RefNames {
+    text: Box<str>,
+    ends: Box<[u32]>,
+    counts: Box<[u32]>,
+}
+
+impl RefNames {
+    fn new(sorted: &[(String, u32)]) -> Self {
+        let mut text = String::with_capacity(sorted.iter().map(|x| x.0.len()).sum());
+        let mut ends = Vec::with_capacity(sorted.len());
+        for (k, _) in sorted {
+            text.push_str(k);
+            ends.push(text.len() as u32);
+        }
+        Self { text: text.into_boxed_str(), ends: ends.into_boxed_slice(), counts: sorted.iter().map(|x| x.1).collect() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// (nom, nombre), dans l'ordre des noms.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
+        (0..self.ends.len()).map(|i| {
+            let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+            (&self.text[start..self.ends[i] as usize], self.counts[i])
+        })
+    }
 }
 
 /// Le hachage des noms de [`references`] : FNV-1a, sans la protection contre les collisions
