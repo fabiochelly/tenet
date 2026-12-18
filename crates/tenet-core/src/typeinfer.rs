@@ -9,7 +9,6 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -103,6 +102,18 @@ struct ScopeBindings<'a> {
     bare: FxHashMap<String, Vec<u32>>,
 }
 
+type Members = FxHashMap<Box<str>, FxHashMap<Box<str>, Option<String>>>;
+
+/// `get(class, member)`, gardé dans `cache`.
+fn cached(cache: &RefCell<Members>, class: &str, member: &str, get: impl FnOnce() -> Option<String>) -> Option<String> {
+    if let Some(r) = cache.borrow().get(class).and_then(|m| m.get(member)) {
+        return r.clone();
+    }
+    let r = get();
+    cache.borrow_mut().entry(class.into()).or_default().insert(member.into(), r.clone());
+    r
+}
+
 pub struct Infer<'a> {
     pub lang: Language,
     pub src: &'a [u8],
@@ -111,12 +122,19 @@ pub struct Infer<'a> {
     /// Le type de chaque expression déjà demandée, par nœud et par profondeur (la réponse
     /// dépend de la profondeur, coupée à 16) : la même expression est redemandée par chaque
     /// variable qui en dépend (affectations en chaîne d'une même variable).
-    memo: RefCell<HashMap<(usize, u32), Option<String>>>,
+    memo: RefCell<FxHashMap<(usize, u32), Option<String>>>,
+    /// Les retours de méthodes et les types de propriétés déjà demandés à l'index, par classe
+    /// puis par membre : les mêmes reviennent à chaque appel du fichier, et l'index les cherche
+    /// chaque fois dans les ancêtres de la classe.
+    rets: RefCell<Members>,
+    props: RefCell<Members>,
     /// Les liaisons de chaque portée déjà vue, par nœud de la portée. Vit autant que l'`Infer`
     /// (un fichier, une requête) : quelques dizaines d'octets par affectation.
     scopes: RefCell<FxHashMap<usize, Rc<ScopeBindings<'a>>>>,
     /// La racine de l'arbre, trouvée à la première remontée (voir `ancestors`).
     root: Cell<Option<Node<'a>>>,
+    /// Le chemin de la dernière demande d'ancêtres : de la racine au nœud demandé.
+    finger: RefCell<Vec<Node<'a>>>,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -146,7 +164,7 @@ pub fn node_at<'t>(root: Node<'t>, src: &[u8], pos: usize) -> Option<Node<'t>> {
 
 impl<'a> Infer<'a> {
     pub fn new(lang: Language, src: &'a [u8], types: &'a dyn Types) -> Self {
-        Self { lang, src, types, depth: Cell::new(0), memo: RefCell::new(HashMap::new()), scopes: RefCell::new(FxHashMap::default()), root: Cell::new(None) }
+        Self { lang, src, types, depth: Cell::new(0), memo: RefCell::new(FxHashMap::default()), rets: RefCell::default(), props: RefCell::default(), scopes: RefCell::new(FxHashMap::default()), root: Cell::new(None), finger: RefCell::default() }
     }
 
     pub(crate) fn funcs(&self) -> &'static [&'static str] {
@@ -161,13 +179,17 @@ impl<'a> Infer<'a> {
         text(n, self.src)
     }
 
-    /// Les ancêtres de `n`, de la racine à son parent : ceux que donnerait `Node::parent` de
-    /// proche en proche, en une seule descente depuis la racine (chaque `Node::parent`
-    /// redescend depuis la racine : remonter de `d` niveaux en coûtait `d` descentes). La
-    /// descente est celle de `Node::parent` (`child_with_descendant`) ; elle choisit les mêmes
-    /// ancêtres tant que le nœud n'est pas vide. None quand on ne sait pas (nœud vide, nœud
-    /// d'un autre arbre) : remonter alors un à un.
-    fn ancestors(&self, n: Node<'a>) -> Option<Vec<Node<'a>>> {
+    /// `f` sur les ancêtres de `n`, de la racine à son parent : ceux que donnerait
+    /// `Node::parent` de proche en proche, trouvés en une seule descente (chaque
+    /// `Node::parent` redescend depuis la racine : remonter de `d` niveaux en coûtait `d`
+    /// descentes). La descente est celle de `Node::parent` (`child_with_descendant` : à
+    /// chaque niveau, le premier enfant non feuille qui finit après la fin du nœud) ; tant que
+    /// le nœud n'est pas vide, elle passe par tout nœud déjà trouvé ainsi dont l'étendue
+    /// contient la sienne. Elle part donc du plus profond nœud du chemin précédent qui contient
+    /// `n` (les demandes suivent l'ordre du fichier : voisines, elles partagent presque tous
+    /// leurs ancêtres), sinon de la racine. None quand on ne sait pas (nœud vide, nœud d'un
+    /// autre arbre) : remonter alors un à un.
+    fn with_ancestors<R>(&self, n: Node<'a>, f: impl FnOnce(&[Node<'a>]) -> R) -> Option<R> {
         if n.start_byte() == n.end_byte() {
             return None;
         }
@@ -182,25 +204,51 @@ impl<'a> Infer<'a> {
                 r
             }
         };
+        let mut finger = self.finger.borrow_mut();
         if root == n {
-            return Some(Vec::new());
+            finger.clear();
+            finger.push(root);
+            return Some(f(&[]));
         }
-        let mut path = vec![root];
-        let mut node = root;
-        loop {
-            let next = node.child_with_descendant(n)?;
-            if next == n {
-                return Some(path);
+        // Le chemin précédent finit par le nœud demandé alors : `n` y est peut-être déjà.
+        if let Some(j) = finger.iter().position(|&x| x == n) {
+            finger.truncate(j + 1);
+            return Some(f(&finger[..j]));
+        }
+        let (start, end) = (n.start_byte(), n.end_byte());
+        let k = finger.iter().rposition(|x| x.start_byte() <= start && end <= x.end_byte());
+        let descend = |path: &mut Vec<Node<'a>>| -> Option<()> {
+            let mut node = *path.last()?;
+            loop {
+                let next = node.child_with_descendant(n)?;
+                if next == n {
+                    path.push(n);
+                    return Some(());
+                }
+                path.push(next);
+                node = next;
             }
-            path.push(next);
-            node = next;
+        };
+        let found = k.is_some_and(|k| {
+            finger.truncate(k + 1);
+            descend(&mut finger).is_some()
+        });
+        if !found {
+            // Le nœud d'un chemin précédent est un descendant de même étendue : depuis la racine.
+            finger.clear();
+            finger.push(root);
+            if descend(&mut finger).is_none() {
+                finger.clear();
+                return None;
+            }
         }
+        Some(f(&finger[..finger.len() - 1]))
     }
 
     /// La classe qui contient un nœud.
     pub fn enclosing_class(&self, n: Node<'a>) -> Option<String> {
-        if let Some(path) = self.ancestors(n) {
-            return path.iter().rev().find(|p| CLASSES.contains(&p.kind())).and_then(|p| p.child_by_field_name("name")).map(|x| self.t(x).to_string());
+        if let Some(r) = self.with_ancestors(n, |path| path.iter().rev().find(|p| CLASSES.contains(&p.kind())).copied()) {
+            return r.and_then(|p| p.child_by_field_name("name")).map(|x| self.t(x).to_string());
         }
         let mut up = n.parent();
         while let Some(p) = up {
@@ -235,9 +283,19 @@ impl<'a> Infer<'a> {
         if matches!(c.as_str(), "self" | "static" | "$this") { self.enclosing_class(n) } else { Some(c) }
     }
 
+    /// `Types::method_ret`, une fois par (classe, méthode).
+    fn method_ret(&self, class: &str, method: &str) -> Option<String> {
+        cached(&self.rets, class, method, || self.types.method_ret(class, method))
+    }
+
+    /// `Types::prop_type`, une fois par (classe, propriété).
+    fn prop_type(&self, class: &str, prop: &str) -> Option<String> {
+        cached(&self.props, class, prop, || self.types.prop_type(class, prop))
+    }
+
     /// Retour d'une méthode appelée sur `class` : `static`, `self`, `$this` donnent `class`.
     fn ret_on(&self, class: &str, method: &str) -> Option<String> {
-        let ret = self.types.method_ret(class, method)?;
+        let ret = self.method_ret(class, method)?;
         match class_of_type(&ret).as_deref() {
             Some("self" | "static" | "$this") => Some(class.to_string()),
             _ => Some(ret),
@@ -274,7 +332,7 @@ impl<'a> Infer<'a> {
             }
             (Language::Php, "member_access_expression" | "nullsafe_member_access_expression") => {
                 let c = self.class_of(field("object")?)?;
-                self.types.prop_type(&c, self.t(field("name")?))
+                self.prop_type(&c, self.t(field("name")?))
             }
             (Language::Php, "scoped_call_expression") => {
                 let c = self.scope_class(field("scope")?)?;
@@ -307,7 +365,7 @@ impl<'a> Infer<'a> {
             }
             (Language::Python, "attribute") => {
                 let c = self.class_of(field("object")?)?;
-                self.types.prop_type(&c, self.t(field("attribute")?))
+                self.prop_type(&c, self.t(field("attribute")?))
             }
             (Language::JavaScript | Language::TypeScript | Language::Tsx, k) => match k {
                 "new_expression" => Some(self.t(field("constructor")?).to_string()),
@@ -318,7 +376,7 @@ impl<'a> Infer<'a> {
                 }
                 "member_expression" => {
                     let c = self.class_of(field("object")?)?;
-                    self.types.prop_type(&c, self.t(field("property")?))
+                    self.prop_type(&c, self.t(field("property")?))
                 }
                 "call_expression" => {
                     let f = field("function")?;
@@ -341,8 +399,8 @@ impl<'a> Infer<'a> {
 
     /// La fonction (ou le fichier) où vit une variable.
     pub(crate) fn scope_of(&self, n: Node<'a>) -> Node<'a> {
-        if let Some(path) = self.ancestors(n) {
-            return path.iter().rev().find(|p| self.funcs().contains(&p.kind())).or(path.first()).copied().unwrap_or(n);
+        if let Some(s) = self.with_ancestors(n, |path| path.iter().rev().find(|p| self.funcs().contains(&p.kind())).or(path.first()).copied().unwrap_or(n)) {
+            return s;
         }
         let mut up = n.parent();
         let mut last = n;
@@ -489,6 +547,8 @@ impl<'a> Infer<'a> {
             }
         }
         let mut stack = vec![scope];
+        // Un seul curseur pour tout le parcours (`named_children` le replace sur le nœud).
+        let mut c = scope.walk();
         while let Some(n) = stack.pop() {
             if n != scope && self.funcs().contains(&n.kind()) {
                 continue;
@@ -501,7 +561,6 @@ impl<'a> Infer<'a> {
                 }
                 b.all.push((byte, ty));
             }
-            let mut c = n.walk();
             stack.extend(n.named_children(&mut c));
         }
         // Par octet, puis par rang de rencontre (le tri est stable : les rangs restent croissants).
