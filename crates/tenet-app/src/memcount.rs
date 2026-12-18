@@ -44,6 +44,16 @@ static INIT: extern "C" fn() = {
             unsafe {
                 tree_sitter::set_allocator(Some(tree_sitter::Allocator { malloc: ts_malloc, calloc: ts_calloc, realloc: ts_realloc, free: ts_free }));
             }
+        } else {
+            // Sans compte, Tree-sitter alloue par mimalloc comme dans l'application (voir
+            // `tree_sitter_allocator`) : sinon le malloc de glibc garde dans ses arènes, une
+            // par fil, ce que les analyses ont libéré, et la mémoire résidente des bancs
+            // n'est pas celle de l'application.
+            // SAFETY: fonctions de mimalloc compatibles avec malloc/calloc/realloc/free ; aucune
+            // allocation de Tree-sitter n'existe encore.
+            unsafe {
+                tree_sitter::set_allocator(Some(tree_sitter::Allocator { malloc: mi_malloc, calloc: mi_calloc, realloc: mi_realloc, free: mi_free }));
+            }
         }
     }
     init

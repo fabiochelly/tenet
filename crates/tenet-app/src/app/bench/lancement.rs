@@ -137,6 +137,10 @@ fn bench_lancement() {
     let frames: Vec<f64> = h.report.frames.iter().map(|f| f.1).collect();
     let worst = frames.iter().copied().fold(0.0, f64::max);
     let slow = frames.iter().filter(|&&f| f > 16.0).count();
+    // La fin en détail : part anonyme et part des fichiers du résident, mémoire proportionnelle.
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let pss = rollup.lines().find_map(|l| l.strip_prefix("Pss:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).map_or(0.0, |k| k / 1024.0);
+    let detail = format!("fin : anonyme {:.1} Mo, fichiers {:.1} Mo, proportionnelle (PSS) {pss:.1} Mo", status("RssAnon:"), status("RssFile:"));
     let mut lines = vec![format!(
         "pic vivant {peak_live:.1} Mo, pic résident {peak_rss:.1} Mo (VmHWM {:.1}) · fin : vivant {:.1} Mo, résident {:.1} Mo · processeur {cpu:.0} ms (durée {wall:.0} ms) · index prêt {:.0} ms, inspections finies {:.0} ms, compteurs d'usages {:.0} ms · images {} (pire {worst:.1} ms, {slow} > 16 ms)",
         status("VmHWM:"),
@@ -147,6 +151,7 @@ fn bench_lancement() {
         counts_ms.unwrap_or(f64::NAN),
         frames.len(),
     )];
+    lines.push(detail);
     // La courbe, toutes les 100 ms jusqu'à 3 s après les inspections, puis à la fin.
     let mut next = 0.0;
     let end = inspect_ms.zip(counts_ms).map_or(wall, |(a, b)| a.max(b)) + 3000.0;
