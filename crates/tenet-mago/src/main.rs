@@ -3,8 +3,9 @@
 //! Lancement : `tenet-mago <racine> [--ignore code,…] [--exclude dossier]… [--php 8.4]`. Les fichiers ignorés par git
 //! sont exclus d'office. Le projet entier (avec `vendor/`) est chargé
 //! une fois, puis chaque fichier modifié n'est réanalysé qu'avec ce qui en dépend.
-//! Un texte d'éditeur qui ne se lit plus (frappe en cours) est analysé seul, sans toucher au reste
-//! du projet, jusqu'à ce qu'il se relise.
+//! Un texte d'éditeur qui ne se lit plus (frappe en cours) n'est pas analysé : ses constats sont ceux
+//! de la dernière version lisible, déplacés autour de la zone modifiée, avec ses erreurs de syntaxe,
+//! jusqu'à ce qu'il se relise.
 //!
 //! Entrée, une ligne JSON par message :
 //! - `{"path": "/abs/x.php", "text": "…"}` : contenu d'un éditeur, même non enregistré ;
@@ -35,6 +36,7 @@ use mago_orchestrator::Orchestrator;
 use mago_php_version::PHPVersion;
 use mago_prelude::Prelude;
 use mago_reporting::{Issue, IssueCollection, Level};
+use mago_span::Span;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
@@ -194,10 +196,68 @@ impl DiskWatch {
     }
 }
 
-/// Le texte se lit sans erreur de syntaxe (mêmes réglages que l'analyse).
-fn parses(file: &File) -> bool {
+/// Erreurs de syntaxe du texte (mêmes réglages et mêmes constats que l'analyse) ; vide : il se lit.
+fn syntax_errors(file: &File) -> Vec<Issue> {
     let arena = mago_allocator::LocalArena::new();
-    !mago_syntax::parser::parse_file_with_settings(&arena, file, Default::default()).has_errors()
+    mago_syntax::parser::parse_file_with_settings(&arena, file, Default::default()).errors.iter().map(Issue::from).collect()
+}
+
+/// Texte d'éditeur qui ne se lit plus (frappe en cours : parenthèse ouverte, instruction
+/// inachevée…), alors que la version analysée se lisait. Il reste hors de la base : Mago prendrait
+/// la classe tronquée par l'erreur pour sa nouvelle signature et réanalyserait tous ses dépendants,
+/// pour y signaler des méthodes « disparues » le temps d'une frappe (Str.php de Laravel : ~1 s de
+/// calcul sur tous les cœurs). Analysé seul, il perdait presque tous ses constats : Mago passe une
+/// classe ou une méthode dont la position ne correspond plus à celle qu'il connaît. Ses constats
+/// sont donc ceux de la version analysée, déplacés de part et d'autre de la zone modifiée (ceux qui
+/// la touchent sont écartés), plus ses erreurs de syntaxe, sans autre calcul qu'une lecture.
+struct Unreadable {
+    /// Le texte de l'éditeur, sous l'identifiant du fichier.
+    file: File,
+    errors: Vec<Issue>,
+    /// Zone modifiée, dans la version analysée : `start..end` y a été remplacé, le reste est
+    /// décalé de `delta` octets.
+    start: u32,
+    end: u32,
+    delta: i64,
+}
+
+impl Unreadable {
+    fn new(analysed: &File, file: File, errors: Vec<Issue>) -> Self {
+        let (old, new) = (analysed.contents.as_ref(), file.contents.as_ref());
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+        Self { start: prefix as u32, end: (old.len() - suffix) as u32, delta: new.len() as i64 - old.len() as i64, file, errors }
+    }
+
+    /// Une zone de la version analysée, dans le texte de l'éditeur ; `None` si elle touche la modification.
+    fn map(&self, mut span: Span) -> Option<Span> {
+        if span.file_id != self.file.id {
+            return Some(span);
+        }
+        let shift = |o: u32| (i64::from(o) + self.delta) as u32;
+        let (s, e) = (span.start.offset, span.end.offset);
+        if e < self.start {
+            // Avant la modification.
+        } else if s > self.end {
+            (span.start.offset, span.end.offset) = (shift(s), shift(e));
+        } else if s < self.start && e > self.end {
+            // Autour (une fonction entière, par exemple) : elle s'allonge ou raccourcit.
+            span.end.offset = shift(e);
+        } else {
+            return None;
+        }
+        Some(span)
+    }
+
+    /// Ses constats, convertis : erreurs de syntaxe, puis ceux de la version analysée qui le
+    /// désignent (`collections` : tous ceux du projet).
+    fn issues<'a>(&self, db: &mago_database::ReadDatabase, collections: impl Iterator<Item = &'a IssueCollection>, hidden: &Hidden) -> Vec<Ready> {
+        let files = |id: FileId| if id == self.file.id { Some(&self.file) } else { db.get_ref(&id).ok() };
+        let mut out: Vec<Ready> = self.errors.iter().filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(files, i, Some)).collect();
+        let analysed = collections.flat_map(IssueCollection::iter).filter(|i| primary(i).is_some_and(|a| a.span.file_id == self.file.id));
+        out.extend(analysed.filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(files, i, |s| self.map(s))));
+        out
+    }
 }
 
 /// Calme après lequel la mémoire libérée par les réanalyses est rendue au système (voir
@@ -221,6 +281,24 @@ fn send_raw(line: &str) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
+}
+
+/// Un groupe de constats de Mago (voir `shared_issue_collections`), converti : les fichiers qu'ils
+/// désignent (un seul, le plus souvent) évitent de parcourir tous les constats du projet pour en revoir un.
+struct Group {
+    /// Gardé pour reconnaître un groupe inchangé (même pointeur, qui ne peut pas être réutilisé tant qu'il est tenu).
+    issues: Arc<IssueCollection>,
+    files: Vec<FileId>,
+    list: Vec<Ready>,
+}
+
+impl Group {
+    fn new(issues: Arc<IssueCollection>, list: Vec<Ready>) -> Self {
+        let mut files: Vec<FileId> = list.iter().map(|r| r.file).collect();
+        files.sort_unstable();
+        files.dedup();
+        Self { issues, files, list }
+    }
 }
 
 /// Un constat converti, prêt à envoyer : son fichier, sa position (ligne, colonne) pour le tri, son texte JSON.
@@ -270,13 +348,20 @@ fn push_opt(out: &mut String, s: Option<&str>) {
     }
 }
 
+/// L'annotation principale d'un constat (à défaut, la première) : sa position.
+fn primary(i: &Issue) -> Option<&mago_reporting::Annotation> {
+    i.annotations.iter().find(|a| a.is_primary()).or(i.annotations.first())
+}
+
 /// Un constat en texte JSON, écrit directement (mêmes octets que l'arbre `json!` d'avant, clés dans
-/// le même ordre) : pas d'arbre `Value` intermédiaire par constat.
-fn issue_json(db: &mago_database::ReadDatabase, i: &Issue) -> Option<Ready> {
+/// le même ordre) : pas d'arbre `Value` intermédiaire par constat. `files` donne le texte de chaque
+/// fichier, `map` la position de chaque zone dans ce texte (`None` : zone écartée, et le constat
+/// entier si c'est la principale).
+fn issue_json<'f>(files: impl Fn(FileId) -> Option<&'f File>, i: &Issue, map: impl Fn(Span) -> Option<Span>) -> Option<Ready> {
     use std::fmt::Write as _;
-    let a = i.annotations.iter().find(|a| a.is_primary()).or(i.annotations.first())?;
-    let s = a.span;
-    let f = db.get_ref(&s.file_id).ok()?;
+    let a = primary(i)?;
+    let s = map(a.span)?;
+    let f = files(s.file_id)?;
     let (line, col) = line_col(f, s.start.offset);
     let (end_line, end_col) = line_col(f, s.end.offset.max(s.start.offset + 1));
     let mut out = String::with_capacity(256);
@@ -300,13 +385,16 @@ fn issue_json(db: &mago_database::ReadDatabase, i: &Issue) -> Option<Ready> {
     let related = i
         .annotations
         .iter()
-        .filter(|o| !std::ptr::eq(*o, a) && o.span != s)
-        .filter_map(|o| Some((o, db.get_ref(&o.span.file_id).ok()?)))
+        .filter(|o| !std::ptr::eq(*o, a) && o.span != a.span)
+        .filter_map(|o| {
+            let span = map(o.span)?;
+            Some((o, span, files(span.file_id)?))
+        })
         .take(8);
-    for (k, (o, of)) in related.enumerate() {
-        let (line, col) = line_col(of, o.span.start.offset);
-        let (end_line, end_col) = line_col(of, o.span.end.offset.max(o.span.start.offset + 1));
-        let path = (o.span.file_id != s.file_id).then(|| of.path.as_deref()).flatten();
+    for (k, (o, os, of)) in related.enumerate() {
+        let (line, col) = line_col(of, os.start.offset);
+        let (end_line, end_col) = line_col(of, os.end.offset.max(os.start.offset + 1));
+        let path = (os.file_id != s.file_id).then(|| of.path.as_deref()).flatten();
         out.push_str(if k > 0 { ",{\"path\":" } else { "{\"path\":" });
         push_opt(&mut out, path.map(|p| p.to_string_lossy()).as_deref());
         let _ = write!(out, ",\"line\":{line},\"col\":{col},\"end_line\":{end_line},\"end_col\":{end_col},\"label\":");
@@ -433,64 +521,68 @@ fn main() {
     let mut service = IncrementalAnalysisService::new(db.read_only(), metadata, symbol_references, settings, Default::default(), Arc::new(registry));
 
     // Les constats sont rangés par Mago en groupes partagés (par fichier, analyse ou structure) : un groupe
-    // inchangé garde le même pointeur, seuls les groupes neufs sont convertis. Chaque constat est gardé
+    // inchangé reste le même (même pointeur), seuls les groupes neufs sont convertis. Chaque constat est gardé
     // déjà écrit en JSON (une chaîne, pas un arbre `Value` : bien plus petit pour des dizaines de milliers).
-    let mut groups: HashMap<(Option<FileId>, bool), (usize, Vec<Ready>)> = HashMap::new();
+    let mut groups: foldhash::HashMap<(Option<FileId>, bool), Group> = Default::default();
     // Constats déjà envoyés, par fichier : seuls les changements repartent. Seule leur empreinte est
     // gardée (xxh3 sur 128 bits du texte envoyé), avec le chemin pour annoncer un fichier supprimé.
     let mut sent: HashMap<FileId, (PathBuf, u128)> = HashMap::new();
-    // `local` : constats des fichiers analysés seuls (texte en cours de frappe qui ne se lit pas, voir
-    // `parses`), qui priment sur ceux des groupes ; `touched` : fichiers à revoir en plus des groupes neufs.
-    let mut report = |service: &IncrementalAnalysisService, local: &HashMap<FileId, Vec<Ready>>, mut touched: HashSet<FileId>| {
+    // `analysed` : le projet vient d'être (ré)analysé, ses groupes ont pu changer ; `unreadable` : textes
+    // en cours de frappe qui ne se lisent pas (voir `Unreadable`), dont les constats remplacent ceux des
+    // groupes ; `touched` : fichiers à revoir en plus de ceux des groupes neufs.
+    let mut report = |service: &IncrementalAnalysisService, analysed: bool, unreadable: &HashMap<FileId, Unreadable>, mut touched: HashSet<FileId>| {
         let db = service.database();
-        let mut alive: HashSet<(Option<FileId>, bool)> = HashSet::new();
-        // Groupes neufs, convertis en parallèle : au premier passage tous (des dizaines de milliers
-        // de constats), après une modification de signature ceux des fichiers réanalysés.
-        let mut fresh = Vec::new();
-        for (owner, codebase, issues) in service.shared_issue_collections() {
-            let key = (owner, codebase);
-            alive.insert(key);
-            let ptr = Arc::as_ptr(issues) as usize;
-            if groups.get(&key).is_some_and(|(p, _)| *p == ptr) {
-                continue;
+        if analysed {
+            let mut alive: foldhash::HashSet<(Option<FileId>, bool)> = Default::default();
+            // Groupes neufs, convertis en parallèle : au premier passage tous (des dizaines de milliers
+            // de constats), après une modification de signature ceux des fichiers réanalysés.
+            let mut fresh = Vec::new();
+            for (owner, codebase, issues) in service.shared_issue_collections() {
+                let key = (owner, codebase);
+                alive.insert(key);
+                if !groups.get(&key).is_some_and(|g| Arc::ptr_eq(&g.issues, issues)) {
+                    fresh.push((key, issues));
+                }
             }
-            fresh.push((key, ptr, issues));
+            let convert = |key, issues: &Arc<IssueCollection>| (key, Group::new(Arc::clone(issues), issues.iter().filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(|id| db.get_ref(&id).ok(), i, Some)).collect()));
+            let converted: Vec<_> = if fresh.iter().filter(|(_, i)| !i.is_empty()).nth(1).is_some() {
+                fresh.into_par_iter().map(|(key, issues)| convert(key, issues)).collect()
+            } else {
+                fresh.into_iter().map(|(key, issues)| convert(key, issues)).collect()
+            };
+            for (key, group) in converted {
+                if let Some(old) = groups.get(&key) {
+                    touched.extend(&old.files);
+                }
+                touched.extend(&group.files);
+                groups.insert(key, group);
+            }
+            groups.retain(|k, old| {
+                let keep = alive.contains(k);
+                if !keep {
+                    touched.extend(&old.files);
+                }
+                keep
+            });
         }
-        let convert = |issues: &IssueCollection| -> Vec<Ready> { issues.iter().filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(db, i)).collect() };
-        let converted: Vec<_> = if fresh.iter().filter(|(_, _, i)| !i.is_empty()).nth(1).is_some() {
-            fresh.into_par_iter().map(|(key, ptr, issues)| (key, ptr, convert(issues))).collect()
-        } else {
-            fresh.into_iter().map(|(key, ptr, issues)| (key, ptr, convert(issues))).collect()
-        };
-        for (key, ptr, list) in converted {
-            if let Some((_, old)) = groups.get(&key) {
-                touched.extend(old.iter().map(|r| r.file));
-            }
-            touched.extend(list.iter().map(|r| r.file));
-            groups.insert(key, (ptr, list));
-        }
-        groups.retain(|k, (_, old)| {
-            let keep = alive.contains(k);
-            if !keep {
-                touched.extend(old.iter().map(|r| r.file));
-            }
-            keep
-        });
         if touched.is_empty() {
             return;
         }
+        let shifted: Vec<(FileId, Vec<Ready>)> = unreadable
+            .iter()
+            .filter(|(id, _)| touched.contains(id))
+            .map(|(id, u)| (*id, u.issues(db, groups.values().filter(|g| g.files.contains(id)).map(|g| &*g.issues), &hidden)))
+            .collect();
         let mut now: HashMap<FileId, Vec<&Ready>> = HashMap::new();
-        for (_, list) in groups.values() {
-            for r in list {
-                if touched.contains(&r.file) && !local.contains_key(&r.file) {
+        for g in groups.values().filter(|g| g.files.iter().any(|f| touched.contains(f))) {
+            for r in &g.list {
+                if touched.contains(&r.file) && !unreadable.contains_key(&r.file) {
                     now.entry(r.file).or_default().push(r);
                 }
             }
         }
-        for (id, list) in local {
-            if touched.contains(id) {
-                now.insert(*id, list.iter().collect());
-            }
+        for (id, list) in &shifted {
+            now.insert(*id, list.iter().collect());
         }
         for id in touched {
             let mut new = now.remove(&id).unwrap_or_default();
@@ -523,7 +615,7 @@ fn main() {
             let n = service.database().files_with_type(FileType::Host).count();
             // « ready » d'abord : tenet efface alors les anciens résultats, puis reçoit les nouveaux.
             send(json!({"ready": n, "ms": started.elapsed().as_millis() as u64}));
-            report(&service, &HashMap::new(), HashSet::new());
+            report(&service, true, &HashMap::new(), HashSet::new());
             release_memory();
         }
         Err(e) => {
@@ -532,8 +624,11 @@ fn main() {
         }
     }
 
-    // Constats des fichiers analysés seuls (voir plus bas), qui priment sur ceux de l'analyse du projet.
-    let mut local: HashMap<FileId, Vec<Ready>> = HashMap::new();
+    // Textes d'éditeur qui ne se lisent pas, gardés hors de la base (voir `Unreadable`).
+    let mut unreadable: HashMap<FileId, Unreadable> = HashMap::new();
+    // Le texte de la base se lit-il ? Retenu pour les fichiers déjà vus (sans quoi il faudrait le relire
+    // à chaque frappe) ; oublié quand le disque le remplace.
+    let mut readable: HashMap<FileId, bool> = HashMap::new();
     // Fichiers dont le texte vient d'un éditeur : le disque ne fait plus foi pour eux.
     let mut edited: HashSet<PathBuf> = HashSet::new();
     let mut stamps: HashMap<PathBuf, std::time::SystemTime> = HashMap::new();
@@ -581,10 +676,11 @@ fn main() {
             continue;
         }
         let t = Instant::now();
-        // Fichiers changés, dans l'ordre, avec la version d'avant si le texte vient d'un éditeur (voir `parses`).
+        // Fichiers changés, dans l'ordre ; `touched` : fichiers dont les constats sont à revoir
+        // sans réanalyse (texte qui ne se lit plus, ou de nouveau comme celui de la base).
         let mut changed: Vec<FileId> = Vec::new();
         let mut listed: HashSet<FileId> = HashSet::new();
-        let mut typed: HashMap<FileId, Option<Arc<File>>> = HashMap::new();
+        let mut touched: HashSet<FileId> = HashSet::new();
         for msg in first.into_iter().chain(rx.try_iter()) {
             match msg {
                 Msg::Text(path, text) => {
@@ -611,25 +707,37 @@ fn main() {
                     };
                     let id = match db.get_by_path(&path) {
                         Ok(f) => {
-                            // Le disque fait foi : un fichier analysé seul repart dans le projet, même inchangé.
-                            if f.contents.as_ref() == contents.as_slice() && (from_editor || !local.contains_key(&f.id)) {
+                            let mut contents = contents;
+                            if from_editor && f.contents.as_ref() != contents.as_slice() {
+                                let file = File::new(f.name.clone(), f.file_type, f.path.clone(), Cow::Owned(contents));
+                                let errors = syntax_errors(&file);
+                                let ok = errors.is_empty();
+                                // Illisible alors que la version de la base se lit : gardé à part.
+                                if !ok && (unreadable.contains_key(&f.id) || *readable.entry(f.id).or_insert_with(|| syntax_errors(&f).is_empty())) {
+                                    unreadable.insert(f.id, Unreadable::new(&f, file, errors));
+                                    touched.insert(f.id);
+                                    continue;
+                                }
+                                readable.insert(f.id, ok);
+                                contents = file.contents.into_owned();
+                            } else if !from_editor {
+                                readable.remove(&f.id);
+                            }
+                            // De nouveau lisible (ou remplacé par le disque) : ses constats reviennent à ceux du projet.
+                            if unreadable.remove(&f.id).is_some() {
+                                touched.insert(f.id);
+                            }
+                            if f.contents.as_ref() == contents.as_slice() {
                                 continue;
                             }
                             db.update(f.id, Cow::Owned(contents));
-                            if from_editor {
-                                typed.entry(f.id).or_insert(Some(f.clone()));
-                            } else {
-                                typed.remove(&f.id);
-                            }
                             f.id
                         }
                         Err(_) => {
                             let Ok(rel) = path.strip_prefix(root) else { continue };
                             let name = rel.as_os_str().as_encoded_bytes().to_owned();
-                            let id = db.add(File::new(Cow::Owned(name), FileType::Host, Some(path.clone()), Cow::Owned(contents)));
                             // Nouveau pour Mago : il passe par l'analyse du projet.
-                            typed.insert(id, None);
-                            id
+                            db.add(File::new(Cow::Owned(name), FileType::Host, Some(path.clone()), Cow::Owned(contents)))
                         }
                     };
                     if listed.insert(id) {
@@ -641,7 +749,10 @@ fn main() {
                     edited.remove(&path);
                     if let Ok(f) = db.get_by_path(&path) {
                         db.delete(f.id);
-                        typed.remove(&f.id);
+                        readable.remove(&f.id);
+                        if unreadable.remove(&f.id).is_some() {
+                            touched.insert(f.id);
+                        }
                         if listed.insert(f.id) {
                             changed.push(f.id);
                         }
@@ -649,49 +760,59 @@ fn main() {
                 }
             }
         }
-        if changed.is_empty() {
+        if changed.is_empty() && touched.is_empty() {
             if !timer {
                 send(json!({"done": 0, "analysis": 0}));
             }
             continue;
         }
-        // Texte d'éditeur qui ne se lit plus (frappe en cours : parenthèse ouverte, instruction
-        // inachevée…), alors que la version analysée se lisait : analysé seul, contre le reste du
-        // projet tel qu'il était. Mago, lui, prendrait la classe tronquée par l'erreur pour sa
-        // nouvelle signature et réanalyserait tous ses dépendants, pour y signaler des méthodes
-        // « disparues » le temps d'une frappe (Str.php de Laravel : ~1 s de calcul sur tous les
-        // cœurs, 181 fichiers dont les constats changent puis reviennent). Le projet suit dès que
-        // le texte se relit.
-        let mut alone: Vec<FileId> = Vec::new();
-        let mut touched: HashSet<FileId> = HashSet::new();
-        changed.retain(|id| {
-            let keep_alone = match typed.get(id) {
-                Some(Some(before)) => {
-                    db.get(id).is_ok_and(|now| !parses(&now)) && (local.contains_key(id) || parses(before))
-                }
-                _ => false,
-            };
-            if keep_alone {
-                alone.push(*id);
-            } else if local.remove(id).is_some() {
-                touched.insert(*id);
-            }
-            !keep_alone
-        });
-        service.update_database(db.read_only());
-        let analysis = if changed.is_empty() { Ok(()) } else { service.analyze_incremental_without_collecting(Some(&changed)) };
-        for id in alone {
-            let issues = service.analyze_file(id);
-            let db = service.database();
-            local.insert(id, issues.iter().filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(db, i)).collect());
-            touched.insert(id);
-        }
+        let analysis = if changed.is_empty() {
+            Ok(())
+        } else {
+            service.update_database(db.read_only());
+            service.analyze_incremental_without_collecting(Some(&changed))
+        };
         let analysed = t.elapsed().as_millis() as u64;
         match analysis {
-            Ok(()) => report(&service, &local, touched),
+            Ok(()) => report(&service, !changed.is_empty(), &unreadable, touched),
             Err(e) => send(json!({"error": e.to_string()})),
         }
         send(json!({"done": t.elapsed().as_millis() as u64, "analysis": analysed}));
         last_work = Some(Instant::now());
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(text: &str) -> File {
+        File::new(Cow::Borrowed(b"a.php"), FileType::Host, None, Cow::Owned(text.as_bytes().to_vec()))
+    }
+
+    fn span(f: &File, start: u32, end: u32) -> Span {
+        Span::new(f.id, mago_span::Position::new(start), mago_span::Position::new(end))
+    }
+
+    #[test]
+    fn texte_illisible_garde_les_constats_hors_de_la_zone_modifiee() {
+        // « strlen( » inséré à l'octet 20 (une ligne de plus).
+        let old = "<?php\nfoo();\nbar();\nbaz();\n";
+        let new = "<?php\nfoo();\nbar();\nstrlen(\nbaz();\n";
+        let (before, after) = (file(old), file(new));
+        let errors = syntax_errors(&after);
+        assert!(!errors.is_empty() && syntax_errors(&before).is_empty());
+        let u = Unreadable::new(&before, after, errors);
+        let at = |s: Span| (s.start.offset, s.end.offset);
+        // Avant : inchangé ; après : décalé de 8 octets ; autour : allongé ; contre la zone : écarté.
+        assert_eq!(u.map(span(&before, 6, 11)).map(at), Some((6, 11)));
+        assert_eq!(u.map(span(&before, 21, 25)).map(at), Some((29, 33)));
+        assert_eq!(u.map(span(&before, 6, 25)).map(at), Some((6, 33)));
+        assert_eq!(u.map(span(&before, 13, 20)), None);
+        assert_eq!(u.map(span(&before, 20, 20)), None);
+        // Les constats d'un autre fichier ne bougent pas.
+        let other = Span::new(FileId::new(b"b.php"), mago_span::Position::new(20), mago_span::Position::new(25));
+        assert_eq!(u.map(other), Some(other));
     }
 }
