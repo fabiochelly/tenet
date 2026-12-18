@@ -151,11 +151,16 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
             (sigs, rets)
         }
         (Some(flat), None) => crate::signature::signatures_flat_rets(lang, flat, text.as_bytes()),
-        (None, _) => (crate::signature::signatures(&syntax, &rope, lang), Default::default()),
+        // Python : les types de retour resservis à la hiérarchie, comme pour PHP.
+        (None, _) => match syntax.tree() {
+            Some(tree) if lang == Language::Python => crate::signature::signatures_in_rets(lang, tree.root_node(), text.as_bytes()),
+            _ => (crate::signature::signatures(&syntax, &rope, lang), Default::default()),
+        },
     };
     lap(&mut clock, 3);
     let types = match (syntax.tree(), &flat) {
         (_, Some(flat)) => crate::hierarchy::type_decls_flat_with(flat, text.as_bytes(), Some(&rets)),
+        (Some(tree), None) if lang == Language::Python => crate::hierarchy::type_decls_with(lang, tree.root_node(), text.as_bytes(), Some(&rets)),
         (Some(tree), None) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
         _ => Vec::new(),
     };

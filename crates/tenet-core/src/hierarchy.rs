@@ -157,20 +157,43 @@ pub fn element_type(ty: &str) -> Option<String> {
 
 /// Les types déclarés dans un fichier.
 pub fn type_decls(lang: Language, root: Node, src: &[u8]) -> Vec<TypeDecl> {
+    type_decls_with(lang, root, src, None)
+}
+
+/// [`type_decls`] ; `rets` : le type de retour des déclarations dont la signature est déjà faite,
+/// par octet de début (voir `signature::signatures_in_rets`), repris tel quel.
+///
+/// Python : un sous-arbre dont le texte ne contient pas le mot `class` n'est pas parcouru (le
+/// mot-clé ouvre toute déclaration de classe, dans son étendue) : le corps de la plupart des
+/// fonctions, des milliers de nœuds par fichier. Le parcours garde le même ordre.
+pub fn type_decls_with(lang: Language, root: Node, src: &[u8], rets: Option<&HashMap<usize, String>>) -> Vec<TypeDecl> {
     let mut out = Vec::new();
+    // Python : les places du mot `class`, triées.
+    let starts: Option<Vec<usize>> = (lang == Language::Python).then(|| {
+        let r = root.byte_range();
+        let r = r.start.min(src.len())..r.end.min(src.len());
+        memchr::memmem::find_iter(&src[r.clone()], b"class").map(|i| r.start + i).collect()
+    });
+    let mentions = |n: Node| match &starts {
+        Some(s) => {
+            let r = n.byte_range();
+            s.get(s.partition_point(|&x| x < r.start)).is_some_and(|&x| x < r.end)
+        }
+        None => true,
+    };
     let mut stack = vec![root];
+    let mut c = root.walk();
     while let Some(n) = stack.pop() {
         let decl = match (lang, n.kind()) {
-            (Language::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration") => php_type(n, src, None),
-            (Language::Python, "class_definition") => py_type(n, src),
+            (Language::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration") => php_type(n, src, rets),
+            (Language::Python, "class_definition") => py_type(n, src, rets),
             (Language::JavaScript | Language::TypeScript | Language::Tsx, "class_declaration" | "abstract_class_declaration" | "interface_declaration" | "class") => js_type(lang, n, src),
             _ => None,
         };
         if let Some(d) = decl {
             out.push(d);
         }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c).filter(|ch| !matches!(ch.kind(), "comment" | "string" | "encapsed_string")));
+        stack.extend(n.named_children(&mut c).filter(|ch| !matches!(ch.kind(), "comment" | "string" | "encapsed_string") && mentions(*ch)));
     }
     out.sort_by_key(|d| d.line);
     out
@@ -317,7 +340,7 @@ pub fn doc_var(comment: &str) -> Option<(String, Option<String>)> {
     Some((first.to_string(), name))
 }
 
-fn py_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
+fn py_type(n: Node, src: &[u8], rets: Option<&HashMap<usize, String>>) -> Option<TypeDecl> {
     let name = n.child_by_field_name("name")?;
     let mut d = TypeDecl { name: text(name, src).to_string(), line: name.start_position().row, ..Default::default() };
     if let Some(sup) = n.child_by_field_name("superclasses") {
@@ -364,7 +387,7 @@ fn py_type(n: Node, src: &[u8]) -> Option<TypeDecl> {
         let Some(nm) = def.child_by_field_name("name") else { continue };
         let is_abstract = decorators.contains("abstractmethod") || (d.kind == TypeKind::Interface);
         let is_static = decorators.contains("staticmethod") || decorators.contains("classmethod");
-        d.methods.push(method_of(Language::Python, def, nm, src, is_abstract, is_static, None));
+        d.methods.push(method_of(Language::Python, def, nm, src, is_abstract, is_static, rets));
         // self.x = Foo(…) / self.x: Foo = … dans __init__.
         if text(nm, src) == "__init__"
             && let Some(b) = def.child_by_field_name("body")
@@ -1143,6 +1166,47 @@ final class Ring extends Circle { function area(): float { return 2.0; } }
             })
             .sum();
         eprintln!("{} types, {n} ancêtres et descendants : les mêmes", h.types.len());
+    }
+
+    /// `type_decls` d'avant : tout l'arbre parcouru, le type de retour de chaque méthode
+    /// refait.
+    fn type_decls_naive(lang: Language, root: Node, src: &[u8]) -> Vec<TypeDecl> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let decl = match (lang, n.kind()) {
+                (Language::Python, "class_definition") => py_type(n, src, None),
+                _ => None,
+            };
+            if let Some(d) = decl {
+                out.push(d);
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c).filter(|ch| !matches!(ch.kind(), "comment" | "string" | "encapsed_string")));
+        }
+        out.sort_by_key(|d| d.line);
+        out
+    }
+
+    /// Python : les classes trouvées sans parcourir les sous-arbres sans le mot `class`, les
+    /// types de retour repris des signatures, sont celles d'avant : classes imbriquées dans des
+    /// fonctions, décorées, deux sur une ligne, le mot dans une chaîne, un commentaire, un nom,
+    /// fichiers coupés.
+    #[test]
+    fn python_type_decls_same_as_naive() {
+        let py = "# class Commentee:\n@dataclass\nclass A(B, metaclass=M):\n    x: Foo = None\n    s = 'class S: pass'\n    @abstractmethod\n    def run(self) -> Bar:\n        \"\"\"Run.\n\n        Returns:\n            Baz: un baz.\n        \"\"\"\n        class Local(A):\n            def l(self) -> 'Local':\n                pass\n        return Local\n    def __init__(self):\n        self.repo = Repo()\n        self.classe = 1\ndef f():\n    def g():\n        class Deep(Protocol):\n            def d(self): ...\n    subclass = 1\nclass X: pass\nif x: \n    class Y(X): pass\nclass\n";
+        let mut cases: Vec<String> = vec![py.to_string()];
+        cases.extend((1..py.len()).step_by(3).filter(|&c| py.is_char_boundary(c)).map(|c| py[..c].to_string()));
+        for src in &cases {
+            let rope = ropey::Rope::from_str(src);
+            let s = crate::syntax::Syntax::new(Language::Python, &rope).unwrap();
+            let root = s.tree().unwrap().root_node();
+            let want = format!("{:?}", type_decls_naive(Language::Python, root, src.as_bytes()));
+            assert_eq!(format!("{:?}", type_decls(Language::Python, root, src.as_bytes())), want, "{src}");
+            let (_, rets) = crate::signature::signatures_in_rets(Language::Python, root, src.as_bytes());
+            assert_eq!(format!("{:?}", type_decls_with(Language::Python, root, src.as_bytes(), Some(&rets))), want, "{src}");
+        }
+        assert_eq!(decls(Language::Python, py).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["A", "Local", "Deep", "X", "Y"]);
     }
 
     /// Plus de 5001 ancêtres : le parcours s'arrête au même endroit.
