@@ -442,3 +442,58 @@ class Child extends Base implements Thing {
         assert_eq!(hits(child_save), vec![(9, Match::Maybe), (11, Match::Yes), (16, Match::Yes)]);
     }
 }
+
+/// Banc : les références de tous les fichiers d'un dossier, une ligne par fichier (chemin,
+/// nombre de sites, empreinte des sites et des fonctions), pour vérifier qu'un changement de
+/// l'inférence ou du relevé ne change rien. La hiérarchie est celle de tout le dossier.
+///
+///   TENET_DIR=<dossier> TENET_OUT=<fichier> [TENET_SKIP=chemin,…] cargo test --profile fast \
+///     -p tenet-core --lib refs_dump -- --ignored --nocapture
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn refs_dump() {
+        use std::hash::{Hash, Hasher};
+        let (Some(dir), Some(out)) = (std::env::var_os("TENET_DIR"), std::env::var_os("TENET_OUT")) else { return };
+        let skip: Vec<String> = std::env::var("TENET_SKIP").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+        let mut files = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if matches!(Language::from_path(&p), Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) && !skip.iter().any(|s| p.ends_with(s)) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let parsed: Vec<(std::path::PathBuf, String, crate::syntax::Syntax)> = files
+            .into_iter()
+            .filter_map(|p| {
+                let src = std::fs::read_to_string(&p).ok().filter(|s| s.len() <= 1 << 20)?;
+                let s = crate::syntax::Syntax::new(Language::from_path(&p), &ropey::Rope::from_str(&src))?;
+                Some((p, src, s))
+            })
+            .collect();
+        let decls: Vec<(std::path::PathBuf, Family, Vec<crate::hierarchy::TypeDecl>)> = parsed.iter().filter_map(|(p, src, s)| Some((p.clone(), Family::of(Language::from_path(p))?, crate::hierarchy::type_decls(Language::from_path(p), s.tree()?.root_node(), src.as_bytes())))).collect();
+        let h = Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        let none = |_: &str| None;
+        let mut text = String::new();
+        let t = std::time::Instant::now();
+        for (p, src, s) in &parsed {
+            let Some(family) = Family::of(Language::from_path(p)) else { continue };
+            let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
+            let refs = file_refs(Language::from_path(p), s.tree().unwrap().root_node(), src.as_bytes(), &types);
+            let mut hh = std::collections::hash_map::DefaultHasher::new();
+            format!("{:?}\n{:?}", refs.sites, refs.callables).hash(&mut hh);
+            text.push_str(&format!("{} {} {:016x}\n", p.display(), refs.sites.len(), hh.finish()));
+        }
+        eprintln!("{} fichiers en {} ms", parsed.len(), t.elapsed().as_millis());
+        std::fs::write(out, text).unwrap();
+    }
+}

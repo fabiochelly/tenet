@@ -7,7 +7,8 @@
 //! affectée plusieurs fois prend le type de la dernière affectation dont le type est connu
 //! avant la position demandée.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use tree_sitter::Node;
 
@@ -66,11 +67,27 @@ impl Sym {
     }
 }
 
+/// Le type qu'une liaison donne à une variable, à calculer (voir `Infer::var_type_here`).
+enum Ty<'t> {
+    /// Écrit tel quel (paramètre, `@var`, `catch`, `instanceof`).
+    Known(Option<String>),
+    /// Celui de l'expression (affectation).
+    Of(Option<Node<'t>>),
+    /// Celui d'un élément de l'expression (`foreach`, `for`).
+    ElementOf(Option<Node<'t>>),
+    /// L'annotation, sinon celui de l'expression.
+    Or(Option<String>, Option<Node<'t>>),
+}
+
 pub struct Infer<'a> {
     pub lang: Language,
     pub src: &'a [u8],
     pub types: &'a dyn Types,
     depth: Cell<u32>,
+    /// Le type de chaque expression déjà demandée, par nœud et par profondeur (la réponse
+    /// dépend de la profondeur, coupée à 16) : la même expression est redemandée par chaque
+    /// variable qui en dépend (affectations en chaîne d'une même variable).
+    memo: RefCell<HashMap<(usize, u32), Option<String>>>,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -100,7 +117,7 @@ pub fn node_at<'t>(root: Node<'t>, src: &[u8], pos: usize) -> Option<Node<'t>> {
 
 impl<'a> Infer<'a> {
     pub fn new(lang: Language, src: &'a [u8], types: &'a dyn Types) -> Self {
-        Self { lang, src, types, depth: Cell::new(0) }
+        Self { lang, src, types, depth: Cell::new(0), memo: RefCell::new(HashMap::new()) }
     }
 
     pub(crate) fn funcs(&self) -> &'static [&'static str] {
@@ -133,9 +150,13 @@ impl<'a> Infer<'a> {
         if d > 16 {
             return None;
         }
+        if let Some(r) = self.memo.borrow().get(&(n.id(), d)) {
+            return r.clone();
+        }
         self.depth.set(d + 1);
         let r = self.type_text_inner(n);
         self.depth.set(d);
+        self.memo.borrow_mut().insert((n.id(), d), r.clone());
         r
     }
 
@@ -284,24 +305,23 @@ impl<'a> Infer<'a> {
     fn var_type_here(&self, var: &str, at: Node) -> Option<Option<String>> {
         let scope = self.scope_of(at);
         let pos = at.start_byte();
-        let mut best: Option<(usize, String)> = None;
-        let mut offer = |byte: usize, ty: Option<String>| {
-            if let Some(ty) = ty.filter(|t| !t.is_empty())
-                && byte <= pos
-                && best.as_ref().is_none_or(|b| byte >= b.0)
-            {
-                best = Some((byte, ty));
-            }
-        };
-        // Paramètres (et @param de la doc).
+        // Ce qui donne un type à la variable avant `pos`, dans l'ordre où on le rencontre :
+        // paramètres (et @param de la doc), puis le corps, sans descendre dans les fonctions
+        // imbriquées. Le type retenu est celui de la dernière (par octet ; à octet égal, la
+        // dernière rencontrée) dont le type est connu : les types sont calculés de la plus
+        // récente à la plus ancienne, jusqu'au premier connu. Les calculer tous d'avance
+        // coûtait une exponentielle : `$c = $c->map(…)` demande le type de `$c` à sa propre
+        // affectation, qui le redemande à chacune des affectations précédentes, et ainsi de
+        // suite jusqu'à la limite de profondeur (des minutes pour une classe de tests qui
+        // enchaîne les affectations).
+        let mut found: Vec<(usize, Ty)> = Vec::new();
         if self.funcs().contains(&scope.kind()) {
             for (name, ty) in self.params(scope) {
                 if name == var {
-                    offer(scope.start_byte(), ty);
+                    found.push((scope.start_byte(), Ty::Known(ty)));
                 }
             }
         }
-        // Le corps, sans descendre dans les fonctions imbriquées.
         let mut stack = vec![scope];
         while let Some(n) = stack.pop() {
             if n.start_byte() > pos {
@@ -311,13 +331,19 @@ impl<'a> Infer<'a> {
                 continue;
             }
             if let Some((ty, byte)) = self.binding(n, var) {
-                offer(byte, ty);
+                found.push((byte, ty));
             }
             let mut c = n.walk();
             stack.extend(n.named_children(&mut c));
         }
-        if let Some((_, t)) = best {
-            return Some(Some(t));
+        // Les plus récentes d'abord ; à octet égal, la dernière rencontrée (tri stable, à l'envers).
+        let mut order: Vec<usize> = (0..found.len()).filter(|&i| found[i].0 <= pos).collect();
+        order.reverse();
+        order.sort_by(|&a, &b| found[b].0.cmp(&found[a].0));
+        for i in order {
+            if let Some(t) = self.resolve(&found[i].1).filter(|t| !t.is_empty()) {
+                return Some(Some(t));
+            }
         }
         // Fermeture : `function () use ($x)` et les fonctions fléchées voient la portée parente.
         if self.funcs().contains(&scope.kind()) && scope.parent().is_some() {
@@ -381,25 +407,35 @@ impl<'a> Infer<'a> {
         out
     }
 
-    /// Ce que le nœud `n` dit du type de `var` : (type, octet où il s'applique).
-    fn binding(&self, n: Node, var: &str) -> Option<(Option<String>, usize)> {
+    /// Le type d'une liaison, calculé seulement quand il est demandé.
+    fn resolve(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Known(t) => t.clone(),
+            Ty::Of(n) => n.and_then(|n| self.type_text(n)),
+            Ty::ElementOf(n) => n.and_then(|n| self.type_text(n)).and_then(|t| element_type(&t)),
+            Ty::Or(t, n) => t.clone().or_else(|| self.type_text((*n)?)),
+        }
+    }
+
+    /// Ce que le nœud `n` dit du type de `var` : (type, à calculer ; octet où il s'applique).
+    fn binding<'t>(&self, n: Node<'t>, var: &str) -> Option<(Ty<'t>, usize)> {
         let field = |f: &str| n.child_by_field_name(f);
         match (self.lang, n.kind()) {
             (Language::Php, "assignment_expression") => {
                 let l = field("left")?;
-                (l.kind() == "variable_name" && self.t(l) == var).then(|| (field("right").and_then(|r| self.type_text(r)), n.start_byte()))
+                (l.kind() == "variable_name" && self.t(l) == var).then(|| (Ty::Of(field("right")), n.start_byte()))
             }
             (Language::Php, "comment") => {
                 let (ty, name) = doc_var(self.t(n))?;
                 let bare = var.trim_start_matches('$');
                 match name {
-                    Some(v) if v == bare => Some((Some(ty), n.start_byte())),
+                    Some(v) if v == bare => Some((Ty::Known(Some(ty)), n.start_byte())),
                     // `/** @var Foo */` au-dessus de `$x = …`.
                     None => {
                         let next = n.next_named_sibling()?;
                         let a = if next.kind() == "expression_statement" { next.named_child(0)? } else { next };
                         let l = a.child_by_field_name("left")?;
-                        (a.kind() == "assignment_expression" && self.t(l) == var).then(|| (Some(ty), next.end_byte()))
+                        (a.kind() == "assignment_expression" && self.t(l) == var).then(|| (Ty::Known(Some(ty)), next.end_byte()))
                     }
                     _ => None,
                 }
@@ -409,32 +445,32 @@ impl<'a> Infer<'a> {
                 let target = n.named_child(1)?;
                 let value = if target.kind() == "pair" { target.named_child(1)? } else { target };
                 let value = if value.kind() == "by_ref" { value.named_child(0)? } else { value };
-                (self.t(value) == var).then(|| (self.type_text(iter).and_then(|t| element_type(&t)), value.start_byte()))
+                (self.t(value) == var).then(|| (Ty::ElementOf(Some(iter)), value.start_byte()))
             }
             (Language::Php, "catch_clause") => {
                 let v = field("name")?;
-                (self.t(v) == var).then(|| (field("type").map(|t| self.t(t).split('|').next().unwrap_or("").trim().to_string()), v.start_byte()))
+                (self.t(v) == var).then(|| (Ty::Known(field("type").map(|t| self.t(t).split('|').next().unwrap_or("").trim().to_string())), v.start_byte()))
             }
             (Language::Php, "binary_expression") => {
                 let op = field("operator")?;
                 let l = field("left")?;
-                (self.t(op).eq_ignore_ascii_case("instanceof") && self.t(l) == var).then(|| (field("right").map(|r| self.t(r).to_string()), n.start_byte()))
+                (self.t(op).eq_ignore_ascii_case("instanceof") && self.t(l) == var).then(|| (Ty::Known(field("right").map(|r| self.t(r).to_string())), n.start_byte()))
             }
             (Language::Python, "assignment") => {
                 let l = field("left")?;
-                (l.kind() == "identifier" && self.t(l) == var).then(|| (field("type").map(|t| self.t(t).to_string()).or_else(|| self.type_text(field("right")?)), n.start_byte()))
+                (l.kind() == "identifier" && self.t(l) == var).then(|| (Ty::Or(field("type").map(|t| self.t(t).to_string()), field("right")), n.start_byte()))
             }
             (Language::Python, "for_statement") => {
                 let l = field("left")?;
-                (self.t(l) == var).then(|| (field("right").and_then(|r| self.type_text(r)).and_then(|t| element_type(&t)), n.start_byte()))
+                (self.t(l) == var).then(|| (Ty::ElementOf(field("right")), n.start_byte()))
             }
             (Language::JavaScript | Language::TypeScript | Language::Tsx, "variable_declarator") => {
                 let l = field("name")?;
-                (self.t(l) == var).then(|| (field("type").map(|t| self.t(t).trim_start_matches(':').trim().to_string()).or_else(|| self.type_text(field("value")?)), n.start_byte()))
+                (self.t(l) == var).then(|| (Ty::Or(field("type").map(|t| self.t(t).trim_start_matches(':').trim().to_string()), field("value")), n.start_byte()))
             }
             (Language::JavaScript | Language::TypeScript | Language::Tsx, "assignment_expression") => {
                 let l = field("left")?;
-                (l.kind() == "identifier" && self.t(l) == var).then(|| (field("right").and_then(|r| self.type_text(r)), n.start_byte()))
+                (l.kind() == "identifier" && self.t(l) == var).then(|| (Ty::Of(field("right")), n.start_byte()))
             }
             _ => None,
         }
@@ -645,6 +681,25 @@ class Ctl extends Base {
     }
 }
 "#;
+
+    /// Une variable réaffectée des dizaines de fois à partir d'elle-même (`$c = $c->m()`,
+    /// fréquent dans les tests) : chaque affectation demande le type de la précédente. Les
+    /// types se calculaient tous, à chaque niveau, jusqu'à la limite de profondeur : des
+    /// minutes pour une seule méthode ; ici, le type de la dernière affectation connue, tout de
+    /// suite, et rien quand aucune ne l'est.
+    #[test]
+    fn php_chained_reassignments() {
+        let body = |first: &str| {
+            let mut s = format!("<?php\nfunction f($cls) {{\n    $c = {first};\n");
+            for _ in 0..40 {
+                s.push_str("    $c = $c->self();\n    $d = $c;\n");
+            }
+            s.push_str("    $last = $c;\n}\n");
+            s
+        };
+        assert_eq!(type_at(Language::Php, &body("new Repo()"), "$last = $c"), Some("Repo".into()));
+        assert_eq!(type_at(Language::Php, &body("new $cls()"), "$last = $c"), None);
+    }
 
     #[test]
     fn php_variables() {
