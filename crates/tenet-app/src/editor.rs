@@ -4417,7 +4417,7 @@ impl EditorView {
             .iter()
             .filter(|w| crate::project::starts_with_lower(w, &lower))
             .map(|w| (w.as_str(), 0))
-            .chain((!variable).then(|| symbols.with_prefix(&lower).take(200)).into_iter().flatten().map(|w| (w.as_str(), 1)))
+            .chain((!variable).then(|| symbols.with_prefix(&lower).take(200)).into_iter().flatten().map(|w| (&**w, 1)))
             .chain(db.map(|db| tenet_core::docs::free_with_prefix(db, &lower).take(400)).into_iter().flatten().map(|f| (f.name, 2)));
         for (w, src) in candidates {
             if w != prefix && seen.insert(w) {

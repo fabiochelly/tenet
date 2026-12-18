@@ -333,7 +333,7 @@ fn class_items(lang: Language, src: &str, prefix: &str, rel: Option<&Path>, inde
         }
         Language::Python | Language::JavaScript | Language::TypeScript | Language::Tsx => {
             let py = lang == Language::Python;
-            for s in &index.symbols {
+            for s in index.symbols.iter() {
                 if n >= 40 {
                     break;
                 }
@@ -352,16 +352,16 @@ fn class_items(lang: Language, src: &str, prefix: &str, rel: Option<&Path>, inde
                     if parts.last().is_some_and(|l| l == "__init__") {
                         parts.pop();
                     }
-                    Import::Py { module: parts.join("."), name: s.name.clone() }
+                    Import::Py { module: parts.join("."), name: s.name.to_string() }
                 } else {
-                    Import::Js { source: js_relative(rel, &s.path), name: s.name.clone() }
+                    Import::Js { source: js_relative(rel, &s.path), name: s.name.to_string() }
                 };
                 n += 1;
                 let class = s.kind == tenet_core::index::SymbolKind::Class;
                 let (hl, kind) = if class { (Highlight::Type, Kind::Class) } else { (Highlight::Function, Kind::Function) };
                 out.push(CompItem {
-                    label: s.name.clone(),
-                    insert: s.name.clone(),
+                    label: s.name.to_string(),
+                    insert: s.name.to_string(),
                     highlight: Some(hl),
                     import: Some(import),
                     freq: index.ref_count(&s.name),

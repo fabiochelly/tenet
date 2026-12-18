@@ -8,7 +8,7 @@ use crate::Language;
 use crate::outline::{ItemKind, outline};
 use crate::syntax::Syntax;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub kind: SymbolKind,

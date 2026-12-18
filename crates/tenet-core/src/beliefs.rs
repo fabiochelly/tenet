@@ -71,8 +71,9 @@ pub struct EntryFact {
     pub line: u32,
 }
 
-/// Les normes du projet, tirées des faits de tous ses fichiers.
-#[derive(Clone, Debug, Default)]
+/// Les normes du projet, tirées des faits de tous ses fichiers. `PartialEq` : pour les essais
+/// (l'index mis à jour fichier par fichier égale l'index reconstruit).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Norms {
     returns: HashMap<String, (u32, u32)>,
     pairs: HashMap<String, (u32, u32)>,
