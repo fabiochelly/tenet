@@ -1543,6 +1543,7 @@ mod tests {
         let mut async_parses = 0;
         // Des essais de reste : sur une machine chargée, une analyse rapide peut dépasser
         // FAST_REPARSE en heure réelle (la série repart alors de zéro).
+        let mut back = false;
         for _ in 0..300 {
             // Une lettre de plus dans le commentaire de la fin.
             let at = rope.len_bytes() - 1;
@@ -1551,20 +1552,24 @@ mod tests {
             rope.insert(rope.byte_to_char(at), "x");
             let p = |c| tree_sitter::Point { row, column: c };
             syntax.edit(&InputEdit { start_byte: at, old_end_byte: at, new_end_byte: at + 1, start_position: p(col), old_end_position: p(col), new_end_position: p(col + 1) });
-            let was_slow = syntax.slow;
             syntax.reparse(&rope);
-            if !was_slow {
-                assert!(syntax.job.is_none(), "analysé sur place");
-                break;
-            }
+            assert!(syntax.job.is_some(), "analysé sur place alors que lent");
             async_parses += 1;
             let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !syntax.poll(&rope) {
                 assert!(std::time::Instant::now() < until, "analyse jamais rendue");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            // Revenu : la suivante se fait sur place (elle peut le renvoyer sur l'autre fil si
+            // la machine est assez chargée pour qu'elle dépasse SLOW_REPARSE, sans importance ici).
+            if !syntax.slow {
+                back = true;
+                syntax.reparse(&rope);
+                assert!(syntax.job.is_none(), "analysé sur place");
+                break;
+            }
         }
-        assert!(!syntax.slow, "toujours sur l'autre fil après {async_parses} analyses");
+        assert!(back, "toujours sur l'autre fil après {async_parses} analyses");
         assert!(async_parses >= FAST_STREAK as usize, "{async_parses}");
         assert!(syntax.tree().is_some_and(|t| !t.root_node().has_error()));
     }

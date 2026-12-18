@@ -394,10 +394,12 @@ impl Harness {
     /// `max` ; une image tous les 8 ms comme un écran rapide. Pas calmé : noté.
     ///
     /// Les travaux de fond qui écrivent dans l'état lu par les tests (l'index du projet, les
-    /// inspections du projet et du fichier affiché, le premier `git status`) sont attendus : sur
+    /// inspections du projet et du fichier affiché, le premier `git status`, les recherches des
+    /// onglets de résultats) sont attendus : sur
     /// une machine chargée, ils finissaient après quelques images calmes, et leurs résultats
     /// tombaient au milieu du test (« Indexation en cours… » à la place d'un refactoring,
-    /// « Aucune modification non commitée » avant l'arrivée de l'état git).
+    /// « Aucune modification non commitée » avant l'arrivée de l'état git, « Rien à montrer en
+    /// multibuffer » avant la fin d'une recherche).
     pub fn settle(&mut self, max: Duration) {
         self.settle_with(max, true);
     }
@@ -411,6 +413,10 @@ impl Harness {
     fn background_done(&self) -> bool {
         // Le premier `git status` (ensuite, l'état connu reste en place pendant les relectures).
         if self.app.indexer.is_busy() || self.app.git_status.lock().unwrap().is_none() {
+            return false;
+        }
+        // Les recherches dans le projet des onglets de résultats, finies.
+        if self.app.tabs.iter().any(|t| matches!(t, Tab::Search(s) if !s.job.shared.lock().unwrap().done)) {
             return false;
         }
         if !self.app.settings.inspections {
