@@ -145,7 +145,7 @@ const REFS_MAGIC: &[u8; 8] = b"TENETREF";
 
 fn refs_file(root: &Path) -> Option<PathBuf> {
     // Les tests n'écrivent jamais dans le dossier d'état de l'utilisateur.
-    if cfg!(test) {
+    if !crate::platform::disk_caches() {
         return None;
     }
     let f = tenet_core::index_cache::file_for(&crate::platform::state_dir()?.join("tenet").join("index"), root);

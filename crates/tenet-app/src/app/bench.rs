@@ -34,6 +34,7 @@ pub(super) mod extreme;
 pub(super) mod scroll;
 pub(super) mod reel;
 mod memoire;
+mod lancement;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];

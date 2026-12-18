@@ -421,7 +421,7 @@ struct Results {
 
 fn disk_file(root: &Path) -> Option<PathBuf> {
     // Les tests n'écrivent jamais dans le dossier d'état de l'utilisateur.
-    if cfg!(test) {
+    if !crate::platform::disk_caches() {
         return None;
     }
     let f = tenet_core::index_cache::file_for(&crate::platform::state_dir()?.join("tenet").join("index"), root);
@@ -585,6 +585,13 @@ impl Default for Inspector {
 pub type Update = (PathBuf, Vec<Diagnostic>, bool);
 
 impl Inspector {
+    /// Le projet a été balayé avec l'index courant, et aucun balayage n'est en cours (banc du
+    /// lancement).
+    #[cfg(test)]
+    pub(crate) fn project_done(&self) -> bool {
+        self.swept.is_some() && !self.sweep_running
+    }
+
     /// À chaque image : résultats arrivés, balayage du projet si l'index a changé, et
     /// vérification du fichier affiché (`active` : chemin, version, arbre, texte) quand il a
     /// changé depuis 150 ms. `scopes` reçoit les commentaires `@noinspection` des fichiers
