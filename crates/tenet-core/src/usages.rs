@@ -494,7 +494,19 @@ mod bench {
                 eprintln!("lent : {} ({} Ko) {} ms", p.display(), src.len() >> 10, one.elapsed().as_millis());
             }
             let mut hh = std::collections::hash_map::DefaultHasher::new();
-            format!("{:?}\n{:?}", refs.sites, refs.callables).hash(&mut hh);
+            // Les sites et les fonctions en clair (noms et classes), indépendamment de leur forme
+            // en mémoire.
+            for s in &refs.sites {
+                let target = match &s.target {
+                    RefTarget::Member(c) => format!("Member({:?})", c.as_deref()),
+                    RefTarget::Class => "Class".into(),
+                    RefTarget::Function => "Function".into(),
+                };
+                (&*s.name, s.kind, target, s.start, s.end, s.line, s.caller).hash(&mut hh);
+            }
+            for c in &refs.callables {
+                (c.class.as_deref(), &*c.name, c.line).hash(&mut hh);
+            }
             text.push_str(&format!("{} {} {:016x}\n", p.display(), refs.sites.len(), hh.finish()));
         }
         eprintln!("{} fichiers en {} ms", parsed.len(), t.elapsed().as_millis());

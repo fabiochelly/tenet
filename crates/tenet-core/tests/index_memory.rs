@@ -120,6 +120,7 @@ fn file_refs_bytes() {
     use tenet_core::usages::{RefTarget, file_refs};
     let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from) else { return };
     let mut all = Vec::new();
+    let mut spent = 0.0;
     let base = live();
     for p in files(&root) {
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
@@ -127,7 +128,9 @@ fn file_refs_bytes() {
         let rope = tenet_core::Rope::from_str(&text);
         let Some(syntax) = tenet_core::syntax::Syntax::new(lang, &rope) else { continue };
         let Some(tree) = syntax.tree() else { continue };
+        let t = std::time::Instant::now();
         let refs = file_refs(lang, tree.root_node(), text.as_bytes(), &tenet_core::typeinfer::NoTypes);
+        spent += t.elapsed().as_secs_f64() * 1000.0;
         drop(syntax);
         all.push(refs);
     }
@@ -137,6 +140,7 @@ fn file_refs_bytes() {
     let callables: usize = all.iter().map(|r| r.callables.len()).sum();
     let names: std::collections::HashSet<&str> = all.iter().flat_map(|r| r.sites.iter().map(|s| &*s.name)).collect();
     let classes = all.iter().flat_map(|r| r.sites.iter()).filter(|s| matches!(s.target, RefTarget::Member(Some(_)))).count();
+    println!("file_refs : {spent:.0} ms en tout (hors analyse)");
     println!(
         "{} fichiers : {total:.2} Mo, {sites} sites (capacité {cap}, {} octets chacun), {callables} fonctions, {} noms distincts, {classes} classes de receveur ; {:.0} octets par site",
         all.len(),
@@ -144,4 +148,24 @@ fn file_refs_bytes() {
         names.len(),
         total * 1048576.0 / sites.max(1) as f64
     );
+    // Relues du disque comme au lancement (cache des références) : mémoire et durée du décodage.
+    let file = std::env::temp_dir().join(format!("tenet-refs-bench-{}.bin", std::process::id()));
+    let key = tenet_core::index_cache::Key::current();
+    let stamp = tenet_core::index_cache::Stamp { secs: 1, nanos: 0, size: 1 };
+    let names: Vec<String> = (0..all.len()).map(|i| format!("f{i}.php")).collect();
+    tenet_core::index_cache::save_tagged(&file, b"TENETREF", &key, 0, names.iter().zip(&all).map(|(n, r)| (Path::new(n.as_str()), stamp, r))).unwrap();
+    drop(all);
+    let (mut times, mut sizes) = (Vec::new(), Vec::new());
+    for _ in 0..9 {
+        let before = live();
+        let t = std::time::Instant::now();
+        let loaded = tenet_core::index_cache::load_tagged::<tenet_core::usages::FileRefs>(&file, b"TENETREF", &key, false).unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        sizes.push(live() - before);
+        assert_eq!(loaded.1.len(), names.len());
+        drop(loaded);
+    }
+    let _ = std::fs::remove_file(&file);
+    times.sort_by(f64::total_cmp);
+    println!("relues du disque : {:.2} Mo, décodage médian {:.1} ms (minimum {:.1})", sizes[0], times[4], times[0]);
 }
