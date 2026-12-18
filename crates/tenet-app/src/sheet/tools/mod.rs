@@ -27,7 +27,6 @@ pub mod split;
 pub mod combine;
 pub mod anonymize;
 pub mod compare;
-pub mod tail;
 pub mod dupes;
 pub mod analysis_kit;
 pub mod names;
@@ -126,7 +125,6 @@ fn all_commands() -> Vec<Command> {
     v.extend(split::commands());
     v.extend(combine::commands());
     v.extend(compare::commands());
-    v.extend(tail::commands());
     v.extend(rows::commands());
     v.extend(range::commands());
     v

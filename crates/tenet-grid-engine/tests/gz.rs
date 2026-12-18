@@ -1,4 +1,4 @@
-//! `.gz` files opened and saved as they are, as a `.z64` is: the engine sees the content, and
+//! `.gz` files opened and saved as they are, the engine sees the content, and
 //! what lands on the disk is a gzip file any gzip reader unpacks to exactly what a plain save
 //! would write.
 
@@ -105,7 +105,7 @@ fn deleting_lines_and_saving_in_place() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The first rows at once, then the whole: as for a `.z64`.
+/// The first rows at once, then the whole.
 #[test]
 fn a_big_gz_shows_its_head_then_the_whole() {
     let d = dir("head");

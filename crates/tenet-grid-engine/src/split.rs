@@ -431,7 +431,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_customers() {
-        use crate::{anonymize, combine, fill_example, review, tail};
+        use crate::{anonymize, combine, fill_example, review};
         use std::time::Instant;
         let path = PathBuf::from(std::env::var("TENET_GRID_BENCH").expect("TENET_GRID_BENCH: a CSV file"));
         let out = std::env::var("TENET_GRID_BENCH_OUT").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("tenet-bench-{}", std::process::id()));
@@ -518,13 +518,6 @@ mod tests {
         drop(c);
         t.undo();
 
-        let t0 = Instant::now();
-        let b = Base::open(&path, OpenOptions { enc: None, delim: Some(0) }, None).unwrap();
-        time(&format!("tail: re-take the file as raw text ({} lines)", b.n), t0);
-        let mut f = tail::Follower::new();
-        let t0 = Instant::now();
-        assert!(matches!(f.step(&b, false).unwrap(), tail::Tail::Same));
-        time("tail: a check with nothing new", t0);
         std::fs::remove_dir_all(&out).unwrap();
         let hwm = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(str::to_string));
         eprintln!("peak memory: {}", hwm.unwrap_or_default());

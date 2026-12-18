@@ -40,7 +40,7 @@ pub enum Format {
     Parquet,
     /// `.xls`, `.xlsb`, `.ods`.
     Book,
-    /// `.zst`, a `.gz` or `.z64` of what needs an import: one file.
+    /// `.zst`, or a `.gz` of what needs an import: one file.
     Packed,
     /// `.zip`: its tables, listed as sheets.
     Zip,
@@ -54,13 +54,13 @@ impl Format {
 }
 
 /// The format a file is opened through, from its extension (None: a CSV or
-/// text file, opened as it is, a `.z64` or `.gz` of one too).
+/// text file, opened as it is, a `.gz` of one too).
 pub fn import_format(path: &Path) -> Option<Format> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
-        // A `.z64` or `.gz` of text (`dump.sql.gz`, `data.csv.z64`, `data.gz`) opens as it is
+        // A `.gz` of text (`dump.sql.gz`, `data.csv.gz`, `data.gz`) opens as it is
         // (`packfile`); of a format with an import (`data.json.gz`), unpacked beside it first.
-        "z64" | "gz" | "gzip" => import_format(Path::new(path.file_stem()?)).map(|_| Format::Packed)?,
+        "gz" | "gzip" => import_format(Path::new(path.file_stem()?)).map(|_| Format::Packed)?,
         "xlsx" | "xlsm" => Format::Xlsx,
         "json" | "jsonl" | "ndjson" => Format::Json,
         "sqlite" | "sqlite3" | "db" | "db3" => Format::Sqlite,

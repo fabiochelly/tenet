@@ -1,4 +1,4 @@
-//! `.gz` files opened and saved as they are, as a `.z64` is (`z64file`): the tab stands on the
+//! `.gz` files opened and saved as they are (`packfile`): the tab stands on the
 //! `.gz`, its content unpacked whole into memory (or an unnamed file past half the memory
 //! available), Ctrl+S writes a `.gz` back. Nothing is left beside it.
 //!
@@ -14,7 +14,7 @@
 
 use crate::base::Data;
 use crate::mapguard::Guarded;
-use crate::z64file::{fits_in_memory, threads, unnamed_file, Unpacked};
+use crate::packfile::{fits_in_memory, threads, unnamed_file, Unpacked};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use memmap2::{Mmap, MmapMut};
 use rayon::prelude::*;

@@ -126,8 +126,8 @@ impl Tool for Import {
             Stage::AskJson => {
                 let a = Ask {
                     main: &tr!("Ouvrir « {} » comme un tableau ou comme du texte ?", name),
-                    sub: t("Aplatir en CSV transforme ses enregistrements en lignes et colonnes, écrites dans un CSV à côté. Texte brut ouvre le fichier lui-même, une ligne par ligne du tableau, chaque espace gardé."),
-                    choices: &[t("Texte brut")],
+                    sub: t("Aplatir en CSV transforme ses enregistrements en lignes et colonnes, écrites dans un CSV à côté. Brut coloré ouvre le fichier lui-même, une ligne par ligne du tableau, chaque espace gardé."),
+                    choices: &[t("Brut coloré")],
                     cancel: Some(t("Ne pas ouvrir")),
                     ok: t("Aplatir en CSV"),
                     danger: false,

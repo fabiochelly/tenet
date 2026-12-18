@@ -4,7 +4,7 @@
 //! the file's delimiter, encoding and line break. Saves are atomic: a
 //! temporary file beside the target, synced, then renamed over it — after a
 //! timestamped `.bak` of the original, the first time it is overwritten. A target
-//! named `.z64` or `.gz` is written compressed, the same bytes through `packfile`.
+//! named `.gz` is written compressed, the same bytes through `packfile`.
 
 use crate::base::{Base, Expect, Stamp};
 use crate::enc::{self, Enc};

@@ -71,7 +71,7 @@ enum Load {
 struct Loader {
     rx: Receiver<Load>,
     progress: Arc<AtomicUsize>,
-    /// What `progress` runs to; for a `.z64` or `.gz`, known on the read's thread once its size is read.
+    /// What `progress` runs to; for a `.gz`, known on the read's thread once its size is read.
     cancel: Arc<AtomicBool>,
     total: Arc<AtomicUsize>,
 }
@@ -320,6 +320,9 @@ pub struct Tab {
     pub sort: Vec<SortKey>,
     pub restrict: Option<Restrict>,
     /// The search box holds a formula (`num({Amount}) > 1000`), not text.
+    /// La barre du filtre (recherche, expression) montrée au-dessus de la grille : cachée
+    /// d'abord, l'entonnoir du coin de la grille l'ouvre et la ferme.
+    pub filter_open: bool,
     pub expr_mode: bool,
     pub marks: Arc<Marks>,
     pub filter_error: Option<String>,
@@ -446,6 +449,7 @@ impl Tab {
             filter: FilterSpec::default(),
             sort: Vec::new(),
             restrict: None,
+            filter_open: false,
             expr_mode: false,
             marks: Arc::default(),
             filter_error: None,
@@ -502,7 +506,7 @@ impl Tab {
             Some(Load::Failed(e)) => {
                 self.loading = None;
                 self.error = Some(e);
-                // The first rows came, the rest cannot (a damaged block further down a `.z64`):
+                // The first rows came, the rest cannot (a damaged member further down a `.gz`):
                 // the first rows alone would pass for the file.
                 if self.partial() { crate::sheet::app::drop_later(self.table.take()); }
             }
@@ -510,11 +514,7 @@ impl Tab {
             Some(Load::Full(r)) => {
                 self.loading = None;
                 if r.table.st.base.unfinished() {
-                    self.note = Some(if r.table.st.base.path.as_deref().and_then(tenet_grid_engine::packfile::kind) == Some(tenet_grid_engine::packfile::Kind::Gz) {
-                        crate::i18n::tr!("{} | Ce fichier gz est tronqué : son écriture ou sa copie s'est arrêtée avant la fin. Tout ce qu'il contient jusqu'à la coupure est affiché ; l'enregistrer écrit un fichier complet.", self.name)
-                    } else {
-                        crate::i18n::tr!("{} | Ce fichier z64 n'a pas de marque de fin : son écriture s'est arrêtée avant la fin. Tous ses blocs complets sont affichés ; l'enregistrer écrit un fichier complet.", self.name)
-                    });
+                    self.note = Some(crate::i18n::tr!("{} | Ce fichier gz est tronqué : son écriture ou sa copie s'est arrêtée avant la fin. Tout ce qu'il contient jusqu'à la coupure est affiché ; l'enregistrer écrit un fichier complet.", self.name));
                 }
                 self.install(*r, ctx, m);
             }

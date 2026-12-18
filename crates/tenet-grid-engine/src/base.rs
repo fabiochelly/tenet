@@ -1,5 +1,5 @@
-//! A file as read: its bytes (memory-mapped, never copied — transcoded encodings aside; a `.z64`
-//! or `.gz` unpacked, `packfile`) and where each record starts. Immutable once built, shared with
+//! A file as read: its bytes (memory-mapped, never copied — transcoded encodings aside; a `.gz`
+//! unpacked, `packfile`) and where each record starts. Immutable once built, shared with
 //! background jobs.
 
 use crate::enc::{self, Enc};
@@ -12,8 +12,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-/// Shared: a base read again with another encoding or delimiter, or grown by
-/// a tail, keeps the same bytes (and the pages already mapped).
+/// Shared: a base read again with another encoding or delimiter keeps the same bytes (and the
+/// pages already mapped).
 #[derive(Clone)]
 pub enum Data {
     Map(Arc<Guarded>),
@@ -121,7 +121,7 @@ fn windows_file_index(path: &Path) -> u64 {
     ((i.index_hi as u64) << 32) | i.index_lo as u64
 }
 
-/// A base read from a `.z64`: what is held is what the file holds, not the file's own bytes.
+/// A base read from a `.gz`: what is held is what the file holds, not the file's own bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Packed {
     /// `file_sample` of the file itself, for `Base::sample`.
@@ -157,7 +157,7 @@ pub struct Base {
     pub width: usize,
     pub odd: Vec<(u32, u32)>,
     pub qerr: u32,
-    /// The size of the data: of what a `.z64` holds, for one (`stamp` has the file's own).
+    /// The size of the data: of what a `.gz` holds, for one (`stamp` has the file's own).
     pub size: u64,
     pub stamp: Option<Stamp>,
     pub load_time: std::time::Duration,
@@ -214,7 +214,7 @@ impl Base {
         Ok(b)
     }
 
-    /// `open_head` of a `.z64`: only the blocks of its first records unpacked. None when a head
+    /// `open_head` of a `.gz`: only the members of its first records unpacked. None when a head
     /// cannot stand alone (a small file, a first record past them, a UTF-16 file): read it whole.
     fn packed_head(path: &Path, o: OpenOptions) -> std::io::Result<Option<Base>> {
         let stamp = Stamp::of(path);
@@ -229,7 +229,7 @@ impl Base {
     }
 
     /// The whole base of a head from `open_head`: the same mapping (its pages
-    /// already in), every record indexed. A `.z64`'s head holds its first blocks only: the file
+    /// already in), every record indexed. A `.gz`'s head holds its first members only: the file
     /// is unpacked here, which a damaged block can stop. Progress: bytes unpacked, then indexed.
     pub fn complete(&self, o: OpenOptions, progress: Option<&AtomicUsize>) -> std::io::Result<Base> {
         let t0 = Instant::now();
@@ -275,44 +275,6 @@ impl Base {
         b.packed = self.packed;
         b.load_time = t0.elapsed();
         Some(b)
-    }
-
-    /// A raw-text file that grew (complete lines appended after a line
-    /// break): its new lines indexed after the ones known, the old ones kept
-    /// as they are. None when that does not apply — then `open` it again.
-    pub fn append(&self) -> std::io::Result<Option<Base>> {
-        let Some(path) = &self.path else { return Ok(None) };
-        if self.partial || !self.dialect.lines || self.enc.transcoded() || !self.mapped() || self.skip > 0 {
-            return Ok(None);
-        }
-        let old = self.bytes().len();
-        if old > 0 && self.bytes()[old - 1] != self.dialect.nl {
-            return Ok(None);
-        }
-        let t0 = Instant::now();
-        let (data, stamp, size, _) = map(path, None)?;
-        if (size as usize) < old || data[..old.min(4096)] != self.bytes()[..old.min(4096)] {
-            return Ok(None);
-        }
-        let (s, _) = scan::scan_range(&data, old, data.len(), self.dialect, Some(1), usize::MAX, None);
-        let mut starts = self.starts.clone();
-        starts.truncate(self.n);
-        starts.widen_for(data.len());
-        for k in 0..s.starts.len() { starts.push(s.starts.get(k) as u64); }
-        starts.push(data.len() as u64);
-        Ok(Some(Base {
-            data,
-            n: self.n + s.starts.len(),
-            starts,
-            odd: Vec::new(),
-            path: self.path.clone(),
-            stamp,
-            size,
-            load_time: t0.elapsed(),
-            raw: None,
-            valid_utf8: false,
-            ..*self
-        }))
     }
 
     pub fn from_bytes(bytes: Vec<u8>, o: OpenOptions) -> Base {
@@ -533,24 +495,24 @@ impl Base {
         });
     }
 
-    /// Whether the bytes are the file's, mapped (not a copy in memory, not a `.z64` unpacked).
+    /// Whether the bytes are the file's, mapped (not a copy in memory, not a `.gz` unpacked).
     pub fn mapped(&self) -> bool {
         matches!(self.data, Data::Map(_)) && self.packed.is_none()
     }
 
     /// Whether the file's content is held as it is on disk, read again the same way (behind a
-    /// transcoded base too; a `.z64` unpacked is): edits can stand on it.
+    /// transcoded base too; a `.gz` unpacked is): edits can stand on it.
     pub fn file_mapped(&self) -> bool {
         matches!(self.source(), Data::Map(_))
     }
 
-    /// Read from a `.z64`.
+    /// Read from a `.gz`.
     pub fn is_packed(&self) -> bool {
         self.packed.is_some()
     }
 
-    /// Read from a `.z64` with no end marker: its writer stopped before the end, and what is
-    /// here is every complete block.
+    /// Read from a `.gz` cut short: what is
+    /// here is everything up to the cut.
     pub fn unfinished(&self) -> bool {
         self.packed.is_some_and(|p| p.unfinished)
     }
@@ -646,7 +608,7 @@ impl Base {
     }
 
     /// Whether both hold the very same bytes (one map, one buffer), or one is the head of the
-    /// other (a `.z64`'s: its first blocks, the file unpacked apart for the whole).
+    /// other (a `.gz`'s: its first members, the file unpacked apart for the whole).
     pub fn same_bytes(&self, other: &Base) -> bool {
         if self.partial && self.packed.is_some() && other.packed.is_some() {
             return self.path == other.path && self.stamp.is_some() && self.stamp == other.stamp;
@@ -664,7 +626,7 @@ impl Base {
     }
 }
 
-/// The file mapped (read-only), as it is now; a `.z64` unpacked. Progress: bytes unpacked.
+/// The file mapped (read-only), as it is now; a `.gz` unpacked. Progress: bytes unpacked.
 fn map(path: &Path, progress: Option<&AtomicUsize>) -> std::io::Result<(Data, Option<Stamp>, u64, Option<Packed>)> {
     let stamp = Stamp::of(path);
     if packfile::is_packed(path) {
@@ -975,20 +937,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         std::fs::write(&p, b"changed\n").unwrap();
         assert!(b.reopen(OpenOptions::default(), None).is_none());
-        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn append_indexes_the_new_lines_only() {
-        let p = tmp("log.txt", b"one\ntwo\n\n");
-        let o = OpenOptions { enc: None, delim: Some(0) };
-        let b = Base::open(&p, o, None).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&p).map(|mut f| std::io::Write::write_all(&mut f, b"three\nfour\n")).unwrap().unwrap();
-        let a = b.append().unwrap().unwrap();
-        same(&a, &Base::open(&p, o, None).unwrap());
-        assert_eq!(a.record(4), b"four");
-        let csv = Base::open(&p, OpenOptions::default(), None).unwrap();
-        assert!(csv.dialect.lines || csv.append().unwrap().is_none());
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 }

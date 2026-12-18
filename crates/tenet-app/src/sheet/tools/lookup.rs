@@ -132,7 +132,7 @@ impl LookupTool {
     /// The system's file dialog, then the file read — off the UI thread.
     fn pick(&mut self, ctx: &eframe::egui::Context) {
         self.picking = Some(Job::spawn(ctx, |_, _| {
-            let path = rfd::FileDialog::new().add_filter(t("CSV et texte"), &["csv", "tsv", "txt", "tab", "psv", "dat", "z64"]).add_filter(t("Tous les fichiers"), &["*"]).pick_file()?;
+            let path = rfd::FileDialog::new().add_filter(t("CSV et texte"), &["csv", "tsv", "txt", "tab", "psv", "dat"]).add_filter(t("Tous les fichiers"), &["*"]).pick_file()?;
             Some(tenet_grid_engine::combine::Source::open(&path).map(|s| (s.name, s.st)).map_err(|e| tr!("Impossible de lire {} : {}", path.display(), e)))
         }));
     }
