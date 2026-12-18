@@ -6782,12 +6782,15 @@ dependencies = [
 name = "tenet-mago"
 version = "0.3.0"
 dependencies = [
+ "inotify",
+ "mago-allocator",
  "mago-analyzer",
  "mago-database",
  "mago-orchestrator",
  "mago-php-version",
  "mago-prelude",
  "mago-reporting",
+ "mago-syntax",
  "rayon",
  "serde_json",
  "tikv-jemalloc-sys",
