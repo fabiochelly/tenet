@@ -737,7 +737,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     // Another encoding or delimiter picked on a tab with unsaved edits: asked first.
     let mut reread_ask: Option<(crate::sheet::tab::Choice<Enc>, crate::sheet::tab::Choice<u8>)> = None;
     let mut open_clean = false;
-    let mut follow_toggle = false;
     let big_text = app.big;
     let frame = egui::Frame::new().inner_margin(egui::Margin { left: 18, right: 12, top: 0, bottom: 0 });
     egui::Panel::bottom("sheet-status").exact_size(m.status_h).frame(frame).show_separator_line(false).show(ui, |ui| {
@@ -1013,22 +1012,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                         }
                     }
                 }
-                // A log (raw text): following it is offered here, as the web's pill.
-                if crate::sheet::tools::tail::state(tab.uid).is_none() && st.base.dialect.lines && tab.path.is_some() {
-                    if pill(ui, "follow-offer", None, crate::i18n::t("Suivre"), false, p.txt_mut, alpha(p.hi, 0.04), alpha(p.hi, 0.15), 20.0).on_hover_text(crate::i18n::t("Suivre la fin du fichier (tail -f) : les nouvelles lignes à mesure qu'elles sont écrites")).clicked() {
-                        follow_toggle = true;
-                    }
-                }
-                if let Some(f) = crate::sheet::tools::tail::state(tab.uid) {
-                    let (text, fg, bg) = match f {
-                        crate::sheet::tools::tail::Follow::On => (crate::i18n::t("Suivi en cours"), p.ok_txt, p.ok_rgb),
-                        crate::sheet::tools::tail::Follow::Paused => (crate::i18n::t("Suivi : en pause"), p.warn, p.warn_rgb),
-                        _ => (crate::i18n::t("Suivi : erreur"), p.danger_txt, p.danger),
-                    };
-                    if pill(ui, "follow", None, text, false, fg, alpha(bg, 0.12), alpha(bg, 0.4), 20.0).clicked() {
-                        follow_toggle = true;
-                    }
-                }
                 // Un gros fichier texte : ni coloration de l'éditeur, ni analyse, ni index.
                 if big_text {
                     pill(ui, "big", None, crate::i18n::t("Gros fichier, analyse désactivée"), false, p.txt_mut, alpha(p.hi, 0.04), alpha(p.hi, 0.15), 20.0)
@@ -1108,16 +1091,6 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
     }
     if let Some((enc, delim)) = reread_ask {
         app.dialog = Some(Dialog::Reread { enc, delim });
-    }
-    if follow_toggle {
-        app.run_command(
-            |cx| {
-                if let Some(t) = crate::sheet::tools::tail::toggle(cx) {
-                    cx.out.push(tools::Cmd::Tool(t))
-                }
-            },
-            &ctx,
-        );
     }
 }
 

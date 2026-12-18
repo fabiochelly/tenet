@@ -162,7 +162,7 @@ fn rows_n(n: usize) -> String {
 fn pick(cx: &Cx, dir: Option<PathBuf>) -> Job<Option<PathBuf>> {
     let ctx = cx.ctx.clone();
     Job::spawn(&ctx, move |_, _| {
-        let mut d = rfd::FileDialog::new().set_title(t("Comparer avec…")).add_filter(t("CSV et texte"), &["csv", "tsv", "txt", "tab", "psv", "dat", "z64"]).add_filter(t("Tous les fichiers"), &["*"]);
+        let mut d = rfd::FileDialog::new().set_title(t("Comparer avec…")).add_filter(t("CSV et texte"), &["csv", "tsv", "txt", "tab", "psv", "dat"]).add_filter(t("Tous les fichiers"), &["*"]);
         if let Some(dir) = dir { d = d.set_directory(dir); }
         d.pick_file()
     })

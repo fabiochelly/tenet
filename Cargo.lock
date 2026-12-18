@@ -6773,7 +6773,6 @@ dependencies = [
  "sha3",
  "simdutf8",
  "unicode-normalization",
- "z64",
  "zip",
  "zmij",
  "zstd 0.14.5",
@@ -8508,15 +8507,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "z64"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "rayon",
- "zstd 0.14.5",
 ]
 
 [[package]]

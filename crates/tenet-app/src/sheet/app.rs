@@ -207,7 +207,6 @@ impl Drop for Sheet {
         if let Ok(mut o) = OPEN.lock() {
             o.retain(|x| x.0 != uid);
         }
-        tools::tail::forget(uid);
         tools::lookup::unpublish(uid);
         // Le fichier mappé et son index sont libérés hors du fil de l'interface.
         drop_later(self.tab.table.take());
@@ -431,8 +430,7 @@ impl Sheet {
         self.disk_at = now;
         self.cuts_seen = cuts;
         let t = &self.tab;
-        // A followed file cut short (a log rotated by truncation) is read again by the tail.
-        if t.st().is_some_and(|st| st.base.cut_short()) && tools::tail::state(t.uid).is_none() && !matches!(self.told, Some(None)) {
+        if t.st().is_some_and(|st| st.base.cut_short()) && !matches!(self.told, Some(None)) {
             self.told = Some(None);
             self.dialog = Some(Dialog::OnDisk(OnDisk::Cut));
             return;
@@ -441,7 +439,7 @@ impl Sheet {
             return;
         }
         let Some(path) = &t.path else { return };
-        if t.table.is_none() || t.busy() || tools::tail::state(t.uid).is_some() {
+        if t.table.is_none() || t.busy() {
             return;
         }
         let Some(want) = expected(&self.written, t) else { return };
@@ -1331,7 +1329,7 @@ impl Sheet {
 /// Comment lire `path` : un tableau par son nom (CSV, TSV…), sinon du texte brut, comme un
 /// journal ou du code dont les virgules ne doivent pas couper les lignes en colonnes. Les
 /// fichiers .txt et .dat sont des tableaux aussi souvent que non : lus d'après leur contenu.
-/// Un `.z64` ou un `.gz` d'après ce qu'il contient (`data.csv.z64`, `dump.sql.gz`).
+/// Un `.gz` d'après ce qu'il contient (`data.csv.gz`, `dump.sql.gz`).
 fn open_options(path: &std::path::Path, text: bool) -> OpenOptions {
     if text {
         return OpenOptions { delim: Some(0), ..Default::default() };
