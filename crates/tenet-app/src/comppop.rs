@@ -281,7 +281,7 @@ pub fn classify(it: &mut CompItem, lang: Language, family: Option<Family>, index
             it.place = s.path.display().to_string();
             let file = s.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             it.origin = match &s.container {
-                Some(c) if !c.is_empty() => c.clone(),
+                Some(c) if !c.is_empty() => c.to_string(),
                 _ if here.is_some() => String::new(),
                 _ => file,
             };

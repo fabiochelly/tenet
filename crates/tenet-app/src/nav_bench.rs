@@ -125,7 +125,7 @@ fn most_cited(index: &ProjectIndex, n: usize) -> Vec<(Option<String>, String, us
         .iter()
         .filter(|s| s.path.extension().is_some_and(|e| e == "php") && matches!(s.kind, tenet_core::index::SymbolKind::Function | tenet_core::index::SymbolKind::Method))
         .filter(|s| s.name.len() > 2 && seen.insert((s.container.clone(), s.name.clone())))
-        .map(|s| (s.container.clone(), s.name.clone(), files_by_name.get(s.name.to_ascii_lowercase().as_str()).copied().unwrap_or(0)))
+        .map(|s| (s.container.as_deref().map(String::from), s.name.to_string(), files_by_name.get(s.name.to_ascii_lowercase().as_str()).copied().unwrap_or(0)))
         .collect();
     out.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
     // Une fonction et des méthodes.
@@ -373,7 +373,7 @@ fn nav_bench() {
 
     if on("declaration") {
         // Ctrl-B : les déclarations de chaque nom de symbole distinct (un sur cinquante).
-        let names: Vec<String> = index.symbols.iter().step_by(50).map(|s| s.name.clone()).collect();
+        let names: Vec<String> = index.symbols.iter().step_by(50).map(|s| s.name.to_string()).collect();
         measure(&format!("lookup de {} noms", names.len()), rounds, &instr, &mut || {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             for n in &names {

@@ -281,7 +281,7 @@ fn index_digest(ix: &ProjectIndex) -> u64 {
         p.hash(&mut h);
         tenet_core::index_cache::encoded(&*ix.files[p]).hash(&mut h);
     }
-    for s in &ix.symbols {
+    for s in ix.symbols.iter() {
         (&s.name, &s.path, s.line, &s.container).hash(&mut h);
     }
     let mut refs: Vec<_> = ix.refs.iter().collect();
@@ -721,5 +721,106 @@ fn template_bench() {
     }
     if let Some(out) = std::env::var_os("TENET_BENCH_OUT") {
         std::fs::write(&out, lines.join("\n")).unwrap();
+    }
+}
+
+/// Le coût de chaque table de `rebuild`, seule, sur un fil (temps de processeur du fil et
+/// instructions, médianes de TENET_BENCH_ROUNDS passes, 7 par défaut).
+///
+///   TENET_BENCH_ROOT=/chemin/projet cargo test --profile fast -p tenet-app rebuild_parts_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn rebuild_parts_bench() {
+    let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from) else { return };
+    let rounds: usize = std::env::var("TENET_BENCH_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(7);
+    let mut index = build(&root, &Settings::default());
+    println!("{} fichiers, {} symboles, {} types", index.files.len(), index.symbols.len(), index.hierarchy.types.len());
+    let instr = Instructions::open();
+    report("rebuild (tous les fils)", measure(rounds, &instr, &mut || index.rebuild()));
+    let files = &index.files;
+    report("sorted_files", measure(rounds, &instr, &mut || drop(std::hint::black_box(sorted_files(files)))));
+    let sorted = sorted_files(files);
+    report("symbols", measure(rounds, &instr, &mut || drop(std::hint::black_box(build_symbols(&sorted)))));
+    let symbols = build_symbols(&sorted);
+    report("names", measure(rounds, &instr, &mut || drop(std::hint::black_box(names_of(&symbols)))));
+    report("hierarchy", measure(rounds, &instr, &mut || drop(std::hint::black_box(build_hierarchy(files)))));
+    report("sig_names", measure(rounds, &instr, &mut || drop(std::hint::black_box(build_sig_names(&sorted)))));
+    report("php", measure(rounds, &instr, &mut || drop(std::hint::black_box(build_php(&sorted)))));
+    report("types", measure(rounds, &instr, &mut || drop(std::hint::black_box(build_types(&sorted)))));
+    report("refs", measure(rounds, &instr, &mut || drop(std::hint::black_box(build_refs(files)))));
+    report("norms", measure(rounds, &instr, &mut || drop(std::hint::black_box(build_norms(files)))));
+    report("clone files + stamps", measure(rounds, &instr, &mut || drop(std::hint::black_box((index.files.clone(), index.stamps.clone())))));
+}
+
+/// Un enregistrement, côté index : la nouvelle version de l'index après la réanalyse du plus
+/// gros fichier PHP (la réanalyse elle-même, la même dans les deux cas, est mesurée à part).
+/// A : copie des analyses et reconstruction de toutes les tables (`rebuild`, sur six fils, la
+/// voie d'avant) ; B : mise à jour (`with_files`). En alternance A B A B, médianes de
+/// TENET_BENCH_ROUNDS passes (11 par défaut) : temps de processeur du programme (tous les fils,
+/// getrusage), temps écoulé, et le temps de libérer la version remplacée. TENET_BENCH_MEM=1 :
+/// la mémoire que la nouvelle version ne partage pas avec l'ancienne.
+///
+///   TENET_BENCH_ROOT=/chemin/projet cargo test --profile fast -p tenet-app save_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn save_bench() {
+    let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from) else { return };
+    let rounds: usize = std::env::var("TENET_BENCH_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(11);
+    let index = build(&root, &Settings::default());
+    let rusage = || {
+        // SAFETY: getrusage écrit dans la structure, sur la pile.
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
+        let tv = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+        tv(r.ru_utime) + tv(r.ru_stime)
+    };
+    let mem = crate::memcount::on();
+    let rel = index.files.keys().filter(|p| p.extension().is_some_and(|e| e == "php")).max_by_key(|p| (std::fs::metadata(root.join(p)).map_or(0, |m| m.len()), (*p).clone())).cloned().expect("un fichier PHP");
+    let text = std::fs::read_to_string(root.join(&rel)).unwrap();
+    let stamp = index.stamps[&rel];
+    println!("{} fichiers, {} symboles ; fichier enregistré : {} ({} Ko)", index.files.len(), index.symbols.len(), rel.display(), text.len() / 1024);
+    let t = Instant::now();
+    let _ = index_text(tenet_core::Language::Php, &text);
+    println!("{:>9.1} ms  réanalyse du fichier (la même avant et après)", ms(t));
+    let head = text.find("<?php").map_or(0, |i| i + 5);
+    let scenarios: Vec<(&str, String)> = vec![
+        ("texte inchangé", text.clone()),
+        ("une ligne ajoutée en tête (lignes décalées)", format!("{}\n{}", &text[..head], &text[head..])),
+        ("un appel ajouté à la fin (références)", format!("{text}\nappel_ajoute_par_le_banc();\n")),
+        ("une fonction ajoutée (noms, signatures)", format!("{text}\nfunction ajoutee_par_le_banc() {{}}\n")),
+        ("une classe ajoutée (hiérarchie)", format!("{text}\nclass AjouteeParLeBanc extends Exception {{ function run() {{}} }}\n")),
+    ];
+    for (what, text) in scenarios {
+        let f = index_text(tenet_core::Language::Php, &text);
+        let (mut a, mut b) = ((Vec::new(), Vec::new(), Vec::new(), Vec::new()), (Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        for _ in 0..rounds {
+            for incremental in [false, true] {
+                let input = f.clone();
+                let (live0, c0, t0) = (crate::memcount::live(), rusage(), Instant::now());
+                let next = if incremental {
+                    index.with_files(vec![(rel.clone(), Some((stamp, input)))])
+                } else {
+                    let mut next = ProjectIndex { files: index.files.clone(), stamps: index.stamps.clone(), vendor: index.vendor.clone(), ..Default::default() };
+                    next.files.insert(rel.clone(), Arc::new(input));
+                    next.stamps.insert(rel.clone(), stamp);
+                    next.rebuild();
+                    next
+                };
+                let (wall, cpu, extra) = (ms(t0), rusage() - c0, crate::memcount::live() as f64 - live0 as f64);
+                let c1 = rusage();
+                drop(next);
+                let free = rusage() - c1;
+                let out = if incremental { &mut b } else { &mut a };
+                out.0.push(cpu);
+                out.1.push(wall);
+                out.2.push(free);
+                out.3.push(extra / 1048576.0);
+            }
+        }
+        println!("  {what} :");
+        for (label, v) in [("A rebuild    ", a), ("B with_files ", b)] {
+            let m = if mem { format!(", {:.1} Mo non partagés", median(v.3)) } else { String::new() };
+            println!("    {label} processeur {:>7.2} ms, écoulé {:>7.2} ms, libération {:>6.2} ms{m}", median(v.0), median(v.1), median(v.2));
+        }
     }
 }

@@ -4322,7 +4322,7 @@ impl App {
             .map(|s| {
                 let label = match &s.container {
                     Some(c) => format!("{c}::{}", s.name),
-                    None => s.name.clone(),
+                    None => s.name.to_string(),
                 };
                 (label, format!("{}:{}", s.path.display(), s.line + 1), root.join(&s.path), s.line)
             })
@@ -4811,8 +4811,10 @@ impl App {
         let mut live_settings = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let Tab::Editor(t) = tab else { continue };
-            if let Some(n) = &names
-                && !Arc::ptr_eq(n, &t.view.symbols)
+            // Une nouvelle version de l'index (ses noms peuvent être ceux de la précédente,
+            // partagés : un enregistrement qui ne déclare rien de nouveau).
+            if let (Some(n), Some(ix)) = (&names, &index)
+                && !t.view.index.as_ref().is_some_and(|v| Arc::ptr_eq(v, ix))
             {
                 // L'ancienne version de l'index : si l'onglet en tenait la dernière référence,
                 // sa libération (des centaines de milliers d'allocations) se fait sur un autre fil.
@@ -10879,7 +10881,7 @@ impl App {
                     let s = &index.symbols[cache.1[k]];
                     let main = match &s.container {
                         Some(c) => format!("{c}::{}", s.name),
-                        None => s.name.clone(),
+                        None => s.name.to_string(),
                     };
                     PickRow {
                         main,
@@ -10898,7 +10900,7 @@ impl App {
                 };
                 if let Some((i, _)) = Self::picker_lazy(ctx, t("Symboles du projet"), t("Classe, méthode, fonction, constante…"), query, cache.1.len(), &row, selected, &footer, 820.0, None, None) {
                     let s = &index.symbols[cache.1[i]];
-                    action = Some(Action::Open(root.join(&s.path), Some(s.line), Some(s.name.clone())));
+                    action = Some(Action::Open(root.join(&s.path), Some(s.line), Some(s.name.to_string())));
                 }
             }
             Overlay::Members { query, selected, items, shown } => {

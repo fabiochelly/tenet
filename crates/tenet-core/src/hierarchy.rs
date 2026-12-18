@@ -450,15 +450,23 @@ fn js_type(lang: Language, n: Node, src: &[u8]) -> Option<TypeDecl> {
 // ---------------------------------------------------------------- hiérarchie du projet
 
 /// Un type du projet, avec son fichier (relatif à la racine).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TypeEntry {
     /// Partagé par les types du fichier.
     pub path: Arc<Path>,
     pub family: Family,
     /// Partagée avec l'index du fichier quand elle en vient (voir [`AsDecl`]).
     pub decl: Arc<TypeDecl>,
-    /// Nom de méthode (clé) → rang dans `decl.methods`.
-    methods: HashMap<String, usize>,
+    /// Nom de méthode (clé) → rang dans `decl.methods`. Partagée d'une version de la
+    /// hiérarchie à la suivante (mise à jour d'un fichier : voir [`Hierarchy::with_files`]).
+    methods: Arc<HashMap<String, usize>>,
+}
+
+impl TypeEntry {
+    fn new(path: Arc<Path>, family: Family, decl: Arc<TypeDecl>) -> Self {
+        let methods = Arc::new(decl.methods.iter().enumerate().map(|(i, m)| (key(family, &m.name), i)).rev().collect());
+        TypeEntry { path, family, decl, methods }
+    }
 }
 
 impl TypeEntry {
@@ -519,12 +527,40 @@ pub struct Item<'a> {
     pub container: Option<&'a str>,
 }
 
-#[derive(Default, Debug)]
+/// `PartialEq` : l'égalité de tout (essais : une mise à jour donne la même hiérarchie qu'une
+/// construction complète).
+#[derive(Default, Debug, PartialEq)]
 pub struct Hierarchy {
     pub types: Vec<TypeEntry>,
-    by_key: HashMap<(Family, String), Vec<usize>>,
+    /// Partagées d'une version à la suivante tant que les types gardent leurs rangs, leurs noms
+    /// et leurs parents (voir [`Hierarchy::with_files`]).
+    by_key: Arc<HashMap<(Family, String), Vec<usize>>>,
     /// Clé d'un parent → ses enfants directs, avec le lien.
-    subs: HashMap<(Family, String), Vec<(usize, Rel)>>,
+    subs: Arc<HashMap<(Family, String), Vec<(usize, Rel)>>>,
+}
+
+/// Les tables de noms de la hiérarchie : clé d'un type → ses rangs, clé d'un parent → ses
+/// enfants directs.
+type Maps = (HashMap<(Family, String), Vec<usize>>, HashMap<(Family, String), Vec<(usize, Rel)>>);
+
+/// Ce qui, d'un type, compte pour les tables de noms : sa clé, et les clés de ses parents avec
+/// leur lien (sans les vides ni lui-même).
+fn shape(t: &TypeEntry) -> (String, Vec<(String, Rel)>) {
+    let own = key(t.family, &t.decl.name);
+    let supers = t.decl.supers.iter().map(|(s, rel)| (key(t.family, s), *rel)).filter(|(k, _)| !k.is_empty() && *k != own).collect();
+    (own, supers)
+}
+
+fn maps(types: &[TypeEntry]) -> Maps {
+    let (mut by_key, mut subs): Maps = Default::default();
+    for (i, t) in types.iter().enumerate() {
+        let (own, supers) = shape(t);
+        by_key.entry((t.family, own)).or_insert_with(|| Vec::with_capacity(1)).push(i);
+        for (k, rel) in supers {
+            subs.entry((t.family, k)).or_insert_with(|| Vec::with_capacity(1)).push((i, rel));
+        }
+    }
+    (by_key, subs)
 }
 
 /// Une déclaration de type à ranger dans la hiérarchie : celles de l'index sont partagées
@@ -547,31 +583,55 @@ impl AsDecl for Arc<TypeDecl> {
 
 impl Hierarchy {
     pub fn build<'a, D: AsDecl + 'a>(files: impl IntoIterator<Item = (&'a Path, Family, &'a [D])>) -> Self {
-        let mut h = Hierarchy::default();
+        let mut types = Vec::new();
         for (path, family, decls) in files {
             if decls.is_empty() {
                 continue;
             }
             let path: Arc<Path> = Arc::from(path);
-            for d in decls {
-                let d = d.shared();
-                let methods = d.methods.iter().enumerate().map(|(i, m)| (key(family, &m.name), i)).rev().collect();
-                h.types.push(TypeEntry { path: path.clone(), family, decl: d, methods });
-            }
+            types.extend(decls.iter().map(|d| TypeEntry::new(path.clone(), family, d.shared())));
         }
         // Ordre stable (fichier, ligne) : les résultats ne dépendent pas de l'ordre des fichiers.
-        h.types.sort_by(|a, b| a.path.cmp(&b.path).then(a.decl.line.cmp(&b.decl.line)));
-        for (i, t) in h.types.iter().enumerate() {
-            h.by_key.entry((t.family, key(t.family, &t.decl.name))).or_insert_with(|| Vec::with_capacity(1)).push(i);
-            for (s, rel) in &t.decl.supers {
-                let k = key(t.family, s);
-                if k.is_empty() || k == key(t.family, &t.decl.name) {
-                    continue;
-                }
-                h.subs.entry((t.family, k)).or_insert_with(|| Vec::with_capacity(1)).push((i, *rel));
+        types.sort_by(|a, b| a.path.cmp(&b.path).then(a.decl.line.cmp(&b.decl.line)));
+        let (by_key, subs) = maps(&types);
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs) }
+    }
+
+    /// Une nouvelle hiérarchie : celle-ci avec les types de ces fichiers remplacés (une liste
+    /// vide : fichier retiré, ou sans famille). Exactement ce que donnerait [`Self::build`] sur
+    /// les fichiers ainsi changés, sans tout refaire : les types des autres fichiers sont
+    /// repris (partagés), et les tables de noms aussi quand les types des fichiers changés
+    /// gardent leurs rangs, leurs noms et leurs parents (une méthode modifiée, des lignes
+    /// décalées : le cas de presque chaque enregistrement) ; sinon, seules les tables sont
+    /// refaites, d'après les types (quelques ms pour un gros projet).
+    pub fn with_files(&self, changed: &[(&Path, Option<Family>, &[Arc<TypeDecl>])]) -> Self {
+        let mut changed: Vec<&(&Path, Option<Family>, &[Arc<TypeDecl>])> = changed.iter().collect();
+        changed.sort_by(|a, b| a.0.cmp(b.0));
+        changed.dedup_by(|a, b| a.0 == b.0);
+        let mut types = Vec::with_capacity(self.types.len());
+        let mut same_shape = true;
+        let mut at = 0;
+        for (path, family, decls) in changed {
+            // Les types d'un fichier se suivent (triés par fichier puis ligne).
+            let start = at + self.types[at..].partition_point(|t| &*t.path < *path);
+            let end = start + self.types[start..].partition_point(|t| &*t.path == *path);
+            types.extend_from_slice(&self.types[at..start]);
+            let first = types.len();
+            if let Some(family) = family.filter(|_| !decls.is_empty()) {
+                let shared: Arc<Path> = Arc::from(*path);
+                types.extend(decls.iter().map(|d| TypeEntry::new(shared.clone(), family, d.clone())));
+                types[first..].sort_by(|a, b| a.decl.line.cmp(&b.decl.line));
             }
+            let (old, new) = (&self.types[start..end], &types[first..]);
+            same_shape &= old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.family == b.family && shape(a) == shape(b));
+            at = end;
         }
-        h
+        types.extend_from_slice(&self.types[at..]);
+        if same_shape {
+            return Hierarchy { types, by_key: self.by_key.clone(), subs: self.subs.clone() };
+        }
+        let (by_key, subs) = maps(&types);
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs) }
     }
 
     /// Les types de ce nom.
