@@ -8550,7 +8550,7 @@ impl App {
             _ => Vec::new(),
         };
         let blocked = !matches!(self.overlay, Overlay::None) || self.deploy_win.open || self.about.open || self.tools_win.open || self.secaudit.open;
-        self.update_inherit();
+        self.update_inherit(&ctx);
         if focused {
             self.track_edits();
         }

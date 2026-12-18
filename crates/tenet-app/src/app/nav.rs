@@ -23,6 +23,8 @@ pub(super) struct TabNav {
     pub inherit_items: Vec<(bool, String, usize, Option<String>)>,
     /// Durée du dernier calcul des marques, en µs.
     pub us: u64,
+    /// Le calcul des marques en cours sur un autre fil (voir `update_inherit`).
+    pub inherit_job: Option<InheritJob>,
     /// Nombres d'usages précis du fichier : (index du projet, fichier, (classe, nom) → nombre).
     pub counts: (usize, Option<PathBuf>, Arc<HashMap<(Option<String>, String), u32>>),
     /// Le calcul en cours : (index du projet, résultat, arrêt). Remplacé (nouvel index) ou
@@ -39,6 +41,15 @@ pub(super) struct TabNav {
     /// déclarations inutilisées a été donnée : la même liste avec les mêmes commentaires ne
     /// se refiltre pas (voir `update_unused`).
     pub unused_comments: Vec<(usize, String)>,
+}
+
+/// Des marques d'héritage calculées sur un autre fil, pour ces déclarations.
+pub(super) struct InheritJob {
+    version: u64,
+    ptr: usize,
+    band: Option<Range<usize>>,
+    items: Vec<(bool, String, usize, Option<String>)>,
+    slot: Arc<Mutex<Option<(Vec<Mark>, Vec<crate::editor::GutterMark>, u64)>>>,
 }
 
 /// Les lignes qui contiennent `noinspection` (numéro, texte), lues morceau par morceau dans le
@@ -202,11 +213,27 @@ fn type_icon(h: &Hierarchy, id: usize) -> Icon {
 
 impl App {
     /// Recalcule les marques d'héritage de l'onglet actif quand le document ou l'index change.
-    pub(super) fn update_inherit(&mut self) {
+    ///
+    /// Les marques d'une nouvelle liste de déclarations (onglet affiché, fichier enregistré :
+    /// nouvel index) se calculent sur un autre fil (une recherche dans la hiérarchie par
+    /// déclaration, 18,7 millions d'instructions sur les plus gros fichiers de crmchelly, soit
+    /// 5 ms d'image à chaque Ctrl-S) ; les précédentes, qui suivent les lignes, restent en
+    /// attendant.
+    pub(super) fn update_inherit(&mut self, ctx: &egui::Context) {
         let Some(index) = self.indexer.current() else { return };
         let ptr = Arc::as_ptr(&index) as usize;
         let root = self.root.clone();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
+        let arrived = t.nav.inherit_job.as_ref().and_then(|j| j.slot.lock().unwrap().take());
+        if let Some((marks, gutter, us)) = arrived
+            && let Some(job) = t.nav.inherit_job.take()
+        {
+            t.nav.inherit = (job.version, job.ptr, Arc::new(gutter));
+            t.nav.inherit_items = job.items;
+            t.nav.inherit_band = job.band;
+            t.nav.marks = Arc::new(marks);
+            t.nav.us = us;
+        }
         let band = t.doc.outline_band();
         if t.nav.inherit.0 == t.doc.outline_key() && t.nav.inherit.1 == ptr && t.nav.inherit_band == band {
             return;
@@ -216,7 +243,6 @@ impl App {
         if t.doc.outline_pending() {
             return;
         }
-        let started = Instant::now();
         let version = t.doc.outline_key();
         let Some(family) = Family::of(t.doc.language) else {
             t.nav.inherit = (version, ptr, Default::default());
@@ -240,38 +266,48 @@ impl App {
             t.nav.inherit_items = items;
             return;
         }
-        let list: Vec<Item> = items.iter().map(|(is_class, name, line, container)| Item { is_class: *is_class, name, line: *line, container: container.as_deref() }).collect();
-        let h = &index.hierarchy;
-        let marks = h.marks(family, rel.as_deref(), &list);
-        let gutter: Vec<crate::editor::GutterMark> = marks
-            .iter()
-            .map(|mk| {
-                let up = mk.up.map(|implement| {
-                    let types = mk.up_types.join(", ");
-                    (implement, if implement { tr!("Implémente la méthode de {}", types) } else { tr!("Redéfinit la méthode de {}", types) })
-                });
-                let down = mk.down.map(|implement| {
-                    let tip = match &mk.member {
-                        Some(_) if implement => tr!("Implémentée dans {} classe(s)", mk.down_n),
-                        Some(_) => tr!("Redéfinie dans {} classe(s)", mk.down_n),
-                        None => match h.find_one(family, &mk.class, rel.as_deref()).map(|id| h.types[id].decl.kind) {
-                            Some(TypeKind::Interface) => tr!("Implémentée par {} classe(s)", mk.down_n),
-                            Some(TypeKind::Trait) => tr!("Utilisé par {} classe(s)", mk.down_n),
-                            _ => tr!("Héritée par {} classe(s)", mk.down_n),
-                        },
-                    };
-                    (implement, tip)
-                });
-                crate::editor::GutterMark { line: mk.line, up, down }
-            })
-            .collect();
-        t.nav.inherit = (version, ptr, Arc::new(gutter));
-        t.nav.inherit_items = items;
-        t.nav.inherit_band = band;
-        t.nav.marks = Arc::new(marks);
-        t.nav.us = started.elapsed().as_micros() as u64;
-        if std::env::var_os("TENET_NAV_DEBUG").is_some() {
-            eprintln!("marques d'héritage : {} en {} µs", t.nav.marks.len(), t.nav.us);
+        // Déjà en route pour ces déclarations.
+        if t.nav.inherit_job.as_ref().is_some_and(|j| j.version == version && j.ptr == ptr && j.band == band) {
+            return;
+        }
+        let slot: Arc<Mutex<Option<(Vec<Mark>, Vec<crate::editor::GutterMark>, u64)>>> = Default::default();
+        let (out, ctx, job_items) = (slot.clone(), ctx.clone(), items.clone());
+        let spawned = std::thread::Builder::new().name("tenet-inherit".into()).spawn(move || {
+            let started = Instant::now();
+            let list: Vec<Item> = job_items.iter().map(|(is_class, name, line, container)| Item { is_class: *is_class, name, line: *line, container: container.as_deref() }).collect();
+            let h = &index.hierarchy;
+            let marks = h.marks(family, rel.as_deref(), &list);
+            let gutter: Vec<crate::editor::GutterMark> = marks
+                .iter()
+                .map(|mk| {
+                    let up = mk.up.map(|implement| {
+                        let types = mk.up_types.join(", ");
+                        (implement, if implement { tr!("Implémente la méthode de {}", types) } else { tr!("Redéfinit la méthode de {}", types) })
+                    });
+                    let down = mk.down.map(|implement| {
+                        let tip = match &mk.member {
+                            Some(_) if implement => tr!("Implémentée dans {} classe(s)", mk.down_n),
+                            Some(_) => tr!("Redéfinie dans {} classe(s)", mk.down_n),
+                            None => match h.find_one(family, &mk.class, rel.as_deref()).map(|id| h.types[id].decl.kind) {
+                                Some(TypeKind::Interface) => tr!("Implémentée par {} classe(s)", mk.down_n),
+                                Some(TypeKind::Trait) => tr!("Utilisé par {} classe(s)", mk.down_n),
+                                _ => tr!("Héritée par {} classe(s)", mk.down_n),
+                            },
+                        };
+                        (implement, tip)
+                    });
+                    crate::editor::GutterMark { line: mk.line, up, down }
+                })
+                .collect();
+            let us = started.elapsed().as_micros() as u64;
+            if std::env::var_os("TENET_NAV_DEBUG").is_some() {
+                eprintln!("marques d'héritage : {} en {} µs", marks.len(), us);
+            }
+            *out.lock().unwrap() = Some((marks, gutter, us));
+            ctx.request_repaint();
+        });
+        if spawned.is_ok() {
+            t.nav.inherit_job = Some(InheritJob { version, ptr, band, items, slot });
         }
     }
 
@@ -670,6 +706,11 @@ impl App {
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
         let Some(code) = unused_code(t.doc.language) else { return };
         let Some(path) = t.doc.path.clone() else { return };
+        // Les marques d'héritage en route (voir `update_inherit`) : une méthode qui en redéfinit
+        // une autre n'est pas inutilisée ; la liste attend les marques.
+        if t.nav.inherit_job.is_some() {
+            return;
+        }
         let key = (Arc::as_ptr(&t.nav.chips.2) as usize, t.nav.chips.0, Arc::as_ptr(&t.nav.marks) as usize, Arc::as_ptr(&index) as usize);
         if t.nav.unused_key == key {
             return;
