@@ -518,3 +518,224 @@ mod tests {
         assert_eq!(php_outline(&flat, src), expected);
     }
 }
+
+/// Banc : l'analyse de chaque fichier d'un dossier par [`index_text`], sur un fil, une ligne par
+/// fichier (chemin, empreinte de chaque champ de l'analyse) ; le temps de chaque passe, par
+/// langage ; puis la hiérarchie des types de tout le dossier et son empreinte. De quoi vérifier
+/// qu'une optimisation ne change rien et voir ce qu'elle gagne.
+///
+///   TENET_DIR=<dossier> TENET_OUT=<fichier> cargo test --profile fast -p tenet-core --lib index_dump -- --ignored --nocapture
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn index_dump() {
+        use std::hash::{Hash, Hasher};
+        let (Some(dir), Some(out)) = (std::env::var_os("TENET_DIR"), std::env::var_os("TENET_OUT")) else { return };
+        let mut files = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if matches!(Language::from_path(&p), Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        // TENET_EXT : les seuls fichiers de cette extension.
+        if let Ok(ext) = std::env::var("TENET_EXT") {
+            files.retain(|p| p.extension().is_some_and(|e| *e == *ext));
+        }
+        let texts: Vec<(std::path::PathBuf, String)> = files.into_iter().filter_map(|p| Some((p.clone(), std::fs::read_to_string(&p).ok().filter(|s| s.len() <= 3 << 20)?))).collect();
+        let mut by_lang: std::collections::BTreeMap<String, (usize, usize, f64)> = Default::default();
+        let mut lines = String::new();
+        let mut all = Vec::new();
+        let hash = |bytes: &[u8]| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            h.finish()
+        };
+        time_phases(true);
+        let mut slow: Vec<(f64, &std::path::Path)> = Vec::new();
+        for (p, src) in &texts {
+            let lang = Language::from_path(p);
+            let t = std::time::Instant::now();
+            let fi = index_text(lang, src);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            slow.push((ms, p));
+            let e = by_lang.entry(format!("{lang:?}")).or_default();
+            e.0 += 1;
+            e.1 += src.len();
+            e.2 += ms;
+            lines.push_str(&format!(
+                "{} sym {:016x} sig {:016x} types {:016x} refs {:016x} tout {:016x}\n",
+                p.display(),
+                hash(&crate::index_cache::encoded(&fi.symbols)),
+                hash(&crate::index_cache::encoded(&fi.sigs)),
+                hash(&crate::index_cache::encoded(&fi.types)),
+                hash(&crate::index_cache::encoded(&fi.refs)),
+                hash(&crate::index_cache::encoded(&fi))
+            ));
+            all.push((p.clone(), lang, fi));
+        }
+        time_phases(false);
+        for (l, (n, bytes, ms)) in &by_lang {
+            eprintln!("{l:>12} : {n} fichiers, {} Ko, {ms:.0} ms ({:.1} µs/Ko)", bytes >> 10, ms * 1000.0 / (*bytes as f64 / 1024.0));
+        }
+        phase_report();
+        slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (ms, p) in slow.iter().take(5) {
+            eprintln!("          {ms:>7.1} ms  {}", p.display());
+        }
+        let decls: Vec<(&std::path::Path, crate::hierarchy::Family, Vec<crate::hierarchy::TypeDecl>)> =
+            all.iter().filter_map(|(p, l, f)| Some((p.as_path(), crate::hierarchy::Family::of(*l)?, f.types.iter().map(|t| (**t).clone()).collect()))).collect();
+        let t = std::time::Instant::now();
+        let h = crate::hierarchy::Hierarchy::build(decls.iter().map(|(p, f, d)| (*p, *f, d.as_slice())));
+        eprintln!("hiérarchie : {} types en {:.1} ms", h.types.len(), t.elapsed().as_secs_f64() * 1000.0);
+        let mut hh = std::collections::hash_map::DefaultHasher::new();
+        for (i, ty) in h.types.iter().enumerate() {
+            format!("{:?} {} {:?} {:?} {:?}", ty.family, ty.path.display(), ty.decl, h.supers(i), h.subs(i)).hash(&mut hh);
+        }
+        lines.push_str(&format!("hiérarchie {:016x}\n", hh.finish()));
+        std::fs::write(out, lines).unwrap();
+    }
+}
+
+/// Banc : le coût de chaque analyse d'un fichier, seule, sur les arbres déjà faits de tous les
+/// fichiers d'un dossier (TENET_EXT : une extension), en temps de processeur du fil, médiane de
+/// TENET_ROUNDS passes (5 par défaut).
+///
+///   TENET_DIR=<dossier> TENET_EXT=py cargo test --profile fast -p tenet-core --lib passes_bench -- --ignored --nocapture
+#[cfg(test)]
+mod passes_bench {
+    use super::*;
+
+    fn thread_ms() -> f64 {
+        let mut t = libc_timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime écrit dans la structure, sur la pile.
+        unsafe { clock_gettime(3, &mut t) };
+        t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+    }
+
+    #[repr(C)]
+    struct libc_timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    unsafe extern "C" {
+        fn clock_gettime(clk: i32, tp: *mut libc_timespec) -> i32;
+        fn syscall(n: i64, ...) -> i64;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, n: usize) -> isize;
+    }
+
+    /// Les instructions exécutées par le fil (espace utilisateur), d'après les compteurs du
+    /// processeur (comme `Instructions` du banc de tenet-app) : stables sur une machine chargée.
+    struct Instructions(Vec<i32>);
+
+    impl Instructions {
+        fn open() -> Self {
+            let pmus: Vec<u64> = ["cpu", "cpu_core", "cpu_atom"].iter().filter_map(|d| std::fs::read_to_string(format!("/sys/bus/event_source/devices/{d}/type")).ok()?.trim().parse().ok()).collect();
+            Instructions(
+                pmus.into_iter()
+                    .filter_map(|pmu| {
+                        let mut attr = [0u8; 128];
+                        attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
+                        attr[8..16].copy_from_slice(&((pmu << 32) | 1).to_ne_bytes());
+                        attr[40..48].copy_from_slice(&((1u64 << 5) | (1u64 << 6)).to_ne_bytes());
+                        // SAFETY: perf_event_open (298 sur x86-64) lit la structure, sur la pile.
+                        let fd = unsafe { syscall(298, attr.as_ptr(), 0i32, -1i32, -1i32, 0u64) } as i32;
+                        (fd >= 0).then_some(fd)
+                    })
+                    .collect(),
+            )
+        }
+
+        /// En millions.
+        fn now(&self) -> f64 {
+            self.0
+                .iter()
+                .map(|fd| {
+                    let mut v = 0u64;
+                    // SAFETY: huit octets lus dans `v`.
+                    unsafe { read(*fd, &mut v as *mut u64 as *mut std::ffi::c_void, 8) };
+                    v
+                })
+                .sum::<u64>() as f64
+                / 1e6
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn passes_bench() {
+        let Some(dir) = std::env::var_os("TENET_DIR") else { return };
+        let ext = std::env::var("TENET_EXT").unwrap_or_else(|_| "py".into());
+        let rounds: usize = std::env::var("TENET_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+        let mut files = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| *e == *ext) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let parsed: Vec<(Language, String, Rope, Syntax)> = files
+            .iter()
+            .filter_map(|p| {
+                let src = std::fs::read_to_string(p).ok().filter(|s| s.len() <= 3 << 20)?;
+                let lang = Language::from_path(p);
+                let rope = Rope::from_str(&src);
+                let s = Syntax::new(lang, &rope)?;
+                Some((lang, src, rope, s))
+            })
+            .collect();
+        let bytes: usize = parsed.iter().map(|p| p.1.len()).sum();
+        println!("{} fichiers .{ext}, {} Ko", parsed.len(), bytes >> 10);
+        let instr = Instructions::open();
+        let measure = |what: &str, f: &dyn Fn(&(Language, String, Rope, Syntax)) -> usize| {
+            let (mut v, mut m) = (Vec::new(), Vec::new());
+            let mut n = 0;
+            for _ in 0..rounds {
+                let (t, i) = (thread_ms(), instr.now());
+                n = parsed.iter().map(f).sum::<usize>();
+                v.push(thread_ms() - t);
+                m.push(instr.now() - i);
+            }
+            v.sort_by(f64::total_cmp);
+            m.sort_by(f64::total_cmp);
+            println!("{:>9.1} ms {:>8.0} M instr.  {what} ({n})", v[v.len() / 2], m[m.len() / 2]);
+        };
+        measure("arbre (Rope + Syntax::new)", &|(l, s, _, _)| Syntax::new(*l, &Rope::from_str(s)).map_or(0, |_| 1));
+        measure("structure (outline)", &|(_, _, r, s)| outline(s, r).len());
+        measure("signatures", &|(l, _, r, s)| crate::signature::signatures(s, r, *l).len());
+        measure("types (type_decls)", &|(l, src, _, s)| crate::hierarchy::type_decls(*l, s.tree().unwrap().root_node(), src.as_bytes()).len());
+        measure("références (octets)", &|(_, src, _, _)| references(src).len());
+        measure("index_text", &|(l, src, _, _)| index_text(*l, src).symbols.len());
+        let none = |_: &str| None;
+        let decls: Vec<(std::path::PathBuf, crate::hierarchy::Family, Vec<crate::hierarchy::TypeDecl>)> = parsed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (l, src, _, s))| Some((std::path::PathBuf::from(i.to_string()), crate::hierarchy::Family::of(*l)?, crate::hierarchy::type_decls(*l, s.tree()?.root_node(), src.as_bytes()))))
+            .collect();
+        let h = crate::hierarchy::Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        let t = thread_ms();
+        let _ = crate::hierarchy::Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        println!("{:>9.1} ms  hiérarchie (build, une fois)", thread_ms() - t);
+        measure("relevé des références (file_refs)", &|(l, src, _, s)| {
+            let Some(family) = crate::hierarchy::Family::of(*l) else { return 0 };
+            let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
+            crate::usages::file_refs(*l, s.tree().unwrap().root_node(), src.as_bytes(), &types).sites.len()
+        });
+    }
+}
