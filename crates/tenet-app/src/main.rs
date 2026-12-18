@@ -66,6 +66,7 @@ mod i18n_goto;
 mod icons;
 mod keymap;
 mod lint;
+mod tyd;
 mod platform;
 mod prof;
 mod project;

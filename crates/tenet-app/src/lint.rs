@@ -113,12 +113,14 @@ pub struct Linter {
     /// ruff : empreinte du dernier texte analysé par fichier. Le même texte n'est pas réanalysé
     /// (l'enregistrement qui suit une pause dans la frappe : ruff vient de le lire).
     sent: HashMap<PathBuf, u64>,
+    /// ty résident, un par projet (ligne de commande s'il ne peut pas servir).
+    tyd: std::sync::Arc<crate::tyd::Pool>,
 }
 
 impl Default for Linter {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { tx, rx, running: HashMap::new(), pending: HashMap::new(), sent: HashMap::new() }
+        Self { tx, rx, running: HashMap::new(), pending: HashMap::new(), sent: HashMap::new(), tyd: Default::default() }
     }
 }
 
@@ -207,9 +209,12 @@ impl Linter {
         }
         let (tx, ctx, root, path) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), path.to_path_buf());
         let memory = settings.phpstan_memory.clone();
+        let tyd = (tool == "ty").then(|| std::sync::Arc::clone(&self.tyd));
         std::thread::spawn(move || {
             let started = Instant::now();
-            let out = run_tool(tool, &exe, &root, &path, text.as_deref(), &memory);
+            // ty résident d'abord : la ligne de commande s'il ne peut pas servir.
+            let resident = tyd.and_then(|pool| pool.check(&exe, &root, &path)).map(|v| Ok(finish_ty(&v, &path, &root, text.as_deref())));
+            let out = resident.unwrap_or_else(|| run_tool(tool, &exe, &root, &path, text.as_deref(), &memory));
             let (diagnostics, error) = match out {
                 Ok(d) => (d, None),
                 Err(e) => (Vec::new(), Some(e)),
@@ -385,8 +390,13 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
             if let Some((project, venv)) = python_env(path, root) {
                 cmd.current_dir(&project).arg("--project").arg(&project).arg("--python").arg(&venv);
             }
-            // Variables et attributs peut-être absents : désactivés par défaut, des bugs fréquents.
-            cmd.args(["--output-format", "gitlab", "--no-progress", "--error", "possibly-unresolved-reference", "--warn", "possibly-missing-attribute", "--warn", "possibly-missing-import"]).arg(path);
+            // Variables et attributs peut-être absents : désactivés par défaut, des bugs fréquents
+            // (les mêmes règles que pour ty résident).
+            cmd.args(["--output-format", "gitlab", "--no-progress"]);
+            for (rule, level) in crate::tyd::RULES {
+                cmd.arg(format!("--{level}")).arg(rule);
+            }
+            cmd.arg(path);
         }
         "oxlint" => {
             // Sans configuration dans le projet : celle de Tenet (globaux du projet, règles
@@ -556,7 +566,7 @@ fn parse_mago(v: &Value, text: &str) -> Vec<Diagnostic> {
     out
 }
 
-/// Les constats de ty (format « gitlab »), filtrés.
+/// Les constats de ty (format « gitlab », de `ty check` ou du serveur résident), filtrés.
 fn finish_ty(value: &Value, path: &Path, root: &Path, text: Option<&str>) -> Vec<Diagnostic> {
     let mut list = parse_ty(value);
     py_filter(&mut list, path, root, text);
@@ -574,7 +584,7 @@ fn parse_ty(v: &Value) -> Vec<Diagnostic> {
         .into_iter()
         .flatten()
         // Les avertissements sur la configuration (règle inconnue dans pyproject.toml) visent ce
-        // fichier-là, pas le script.
+        // fichier-là, pas le script (ty résident ne les donne pas).
         .filter(|d| d.pointer("/location/path").and_then(Value::as_str).is_none_or(|p| p.ends_with(".py") || p.ends_with(".pyi")))
         .map(|d| {
             let p = d.pointer("/location/positions");
@@ -660,6 +670,11 @@ fn py_filter(list: &mut Vec<Diagnostic>, path: &Path, root: &Path, text: Option<
         }
     };
     crate::pypolicy::apply(list, text, crate::pypolicy::pyright_configured(path, root));
+}
+
+#[cfg(test)]
+pub fn parse_ty_for_tests(v: &Value) -> Vec<Diagnostic> {
+    parse_ty(v)
 }
 
 #[cfg(test)]
