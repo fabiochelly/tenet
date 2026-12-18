@@ -621,6 +621,30 @@ mod bench {
             lines.push_str(&format!("marques {} {} {:016x}\n", p.display(), marks.len(), hash(format!("{marks:?}").as_bytes())));
         }
         eprintln!("marques d'héritage : {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+        // L'inférence à chaque point de chaque fichier (au plus 400 par fichier), avec la
+        // hiérarchie de tout le dossier : ce que demandent la complétion et Ctrl-Maj-B.
+        // TENET_NO_INFER : sans cette partie.
+        if std::env::var_os("TENET_NO_INFER").is_none() {
+            let t = std::time::Instant::now();
+            let none = |_: &str| None;
+            for (p, src) in &texts {
+                let lang = Language::from_path(p);
+                let Some(family) = crate::hierarchy::Family::of(lang) else { continue };
+                let Some(s) = Syntax::new(lang, &Rope::from_str(src)) else { continue };
+                let Some(tree) = s.tree() else { continue };
+                let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
+                let found: Vec<(usize, Option<String>, Option<crate::typeinfer::Sym>)> = src
+                    .match_indices(['.', '>'])
+                    .take(400)
+                    .map(|(i, _)| {
+                        let inf = crate::typeinfer::Infer::new(lang, src.as_bytes(), &types);
+                        (i, inf.type_at(tree.root_node(), i), inf.symbol_at(tree.root_node(), i))
+                    })
+                    .collect();
+                lines.push_str(&format!("inférence {} {:016x}\n", p.display(), hash(format!("{found:?}").as_bytes())));
+            }
+            eprintln!("inférence : {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
         std::fs::write(out, lines).unwrap();
     }
 }
@@ -655,10 +679,10 @@ mod passes_bench {
 
     /// Les instructions exécutées par le fil (espace utilisateur), d'après les compteurs du
     /// processeur (comme `Instructions` du banc de tenet-app) : stables sur une machine chargée.
-    struct Instructions(Vec<i32>);
+    pub(super) struct Instructions(Vec<i32>);
 
     impl Instructions {
-        fn open() -> Self {
+        pub(super) fn open() -> Self {
             let pmus: Vec<u64> = ["cpu", "cpu_core", "cpu_atom"].iter().filter_map(|d| std::fs::read_to_string(format!("/sys/bus/event_source/devices/{d}/type")).ok()?.trim().parse().ok()).collect();
             Instructions(
                 pmus.into_iter()
@@ -676,7 +700,7 @@ mod passes_bench {
         }
 
         /// En millions.
-        fn now(&self) -> f64 {
+        pub(super) fn now(&self) -> f64 {
             self.0
                 .iter()
                 .map(|fd| {
