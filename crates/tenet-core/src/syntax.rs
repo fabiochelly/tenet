@@ -654,13 +654,20 @@ fn parse_cancellable(lang: Language, parser: &mut Parser, rope: &Rope, cancel: &
 /// L'analyse des seules plages `ranges` du texte (vide : tout le texte) ; les nœuds gardent
 /// leurs positions dans le texte entier (voir `window`).
 pub(crate) fn parse_ranges(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tree>, ranges: &[Range<usize>]) -> Option<Tree> {
+    parse_ranges_until(lang, parser, rope, old, ranges, None).unwrap_or(None)
+}
+
+/// Comme `parse_ranges`, arrêtée passé `deadline` : Err alors (l'analyseur remis à zéro).
+fn parse_ranges_until(lang: Language, parser: &mut Parser, rope: &Rope, old: Option<&Tree>, ranges: &[Range<usize>], deadline: Option<std::time::Instant>) -> Result<Option<Tree>, ()> {
     if lang == Language::Yaml {
         let deep = if ranges.is_empty() { yaml_too_deep(rope) } else { yaml_too_deep_chunks(ranges.iter().flat_map(|r| rope.byte_slice(r.clone()).chunks().map(str::as_bytes))) };
         if deep {
-            return None;
+            return Ok(None);
         }
     }
-    parser.set_included_ranges(&crate::window::ts_ranges(rope, ranges)).ok()?;
+    if parser.set_included_ranges(&crate::window::ts_ranges(rope, ranges)).is_err() {
+        return Ok(None);
+    }
     let bash = lang == Language::Bash;
     let len = rope.len_bytes();
     let mut read = |byte: usize, _: Point| -> std::borrow::Cow<'_, [u8]> {
@@ -671,7 +678,24 @@ pub(crate) fn parse_ranges(lang: Language, parser: &mut Parser, rope: &Rope, old
         let bytes = &chunk.as_bytes()[byte - start..];
         if bash { patch_high_planes(bytes) } else { patch_reserved_keys(bytes) }
     };
-    parser.parse_with_options(&mut read, old, None)
+    let Some(deadline) = deadline else { return Ok(parser.parse_with_options(&mut read, old, None)) };
+    let mut stopped = false;
+    let mut stop = |_: &tree_sitter::ParseState| {
+        if std::time::Instant::now() > deadline {
+            stopped = true;
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut stop);
+    let tree = parser.parse_with_options(&mut read, old, Some(options));
+    if stopped {
+        // Arrêtée, l'analyse reprendrait là au prochain appel : l'analyseur est remis à zéro.
+        parser.reset();
+        return Err(());
+    }
+    Ok(tree)
 }
 
 /// Contourne un défaut du scanner de tree-sitter-bash 0.25 : un caractère des plans 4 à 16
@@ -799,6 +823,9 @@ pub struct Syntax {
     /// Analyses sur un autre fil rapides de suite (voir FAST_REPARSE) depuis que `slow` est
     /// mis : à FAST_STREAK, les suivantes se refont sur place.
     fast_streak: u8,
+    /// Au-delà, l'analyse sur place d'un fichier moyen s'arrête et se refait sur un autre fil
+    /// (voir PARSE_BUDGET ; réglable pour les essais).
+    budget: std::time::Duration,
     /// Modifications reportées sur l'arbre depuis la dernière analyse lancée.
     edits: usize,
     /// Plus de MAX_TRACKED_EDITS modifications : l'arbre n'est plus tenu à jour, la prochaine
@@ -841,6 +868,17 @@ const MAX_TRACKED_EDITS: usize = 1000;
 
 /// Au-delà, une analyse ralentirait la frappe.
 const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Au-delà, l'analyse sur place d'un fichier moyen (plus de MEDIUM_BYTES) est abandonnée et
+/// refaite sur un autre fil, l'arbre ajusté aux modifications servant en attendant (comme
+/// après une analyse lente, voir `slow`). En Python, la reprise sur erreur d'un guillemet ou
+/// d'une affectation inachevés dans un gros fichier de tests de Django coûtait 15 à 60 ms : une
+/// image figée à la frappe ; elle l'est désormais au plus de ce budget.
+const PARSE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Un fichier moyen : son analyse peut passer sur un autre fil (en deçà, elle reste sur place,
+/// une machine chargée ne doit pas la faire basculer).
+const MEDIUM_BYTES: usize = 32 * 1024;
 
 /// Un fichier moyen passé sur un autre fil (`slow`) y reste tant que ses analyses ne sont pas
 /// redevenues rapides : FAST_STREAK de suite sous FAST_REPARSE, il revient sur place. Sans
@@ -907,6 +945,7 @@ impl Syntax {
             stale: false,
             slow: false,
             fast_streak: 0,
+            budget: PARSE_BUDGET,
             edits: 0,
             untracked: false,
             window,
@@ -984,11 +1023,24 @@ impl Syntax {
         self.job = None;
         self.stale = false;
         let t = std::time::Instant::now();
+        let untracked = self.untracked;
         let base = self.base().cloned();
-        self.tree = parse_lang(self.language, &mut self.parser, rope, base.as_ref());
+        let medium = rope.len_bytes() > MEDIUM_BYTES;
+        match parse_ranges_until(self.language, &mut self.parser, rope, base.as_ref(), &[], medium.then(|| t + self.budget)) {
+            Ok(tree) => self.tree = tree,
+            Err(()) => {
+                // Trop longue pour une image : refaite sur un autre fil, depuis le même arbre.
+                self.untracked = untracked;
+                self.slow = true;
+                self.fast_streak = 0;
+                self.stale = true;
+                self.poll(rope);
+                return;
+            }
+        }
         // Un petit fichier reste analysé sur place (une machine chargée ne doit pas le
         // faire basculer).
-        self.slow = rope.len_bytes() > 32 * 1024 && t.elapsed() > SLOW_REPARSE;
+        self.slow = medium && t.elapsed() > SLOW_REPARSE;
         self.fast_streak = 0;
     }
 
@@ -1572,6 +1624,58 @@ mod tests {
         assert!(back, "toujours sur l'autre fil après {async_parses} analyses");
         assert!(async_parses >= FAST_STREAK as usize, "{async_parses}");
         assert!(syntax.tree().is_some_and(|t| !t.root_node().has_error()));
+    }
+
+    /// Une analyse sur place qui dépasse son budget (un guillemet ouvert dans un gros fichier
+    /// Python : reprise sur erreur jusqu'au bout du fichier) est abandonnée et refaite sur un
+    /// autre fil : l'arbre adopté est celui d'une analyse complète du texte, et l'analyseur,
+    /// remis à zéro, analyse ensuite sur place un arbre exact.
+    #[test]
+    fn a_reparse_over_budget_finishes_on_another_thread() {
+        let mut text = String::from("class T:\n");
+        while text.len() < 64 * 1024 {
+            text.push_str("    def test_x(self):\n        self.assertEqual(response.status_code, \"ok\")\n");
+        }
+        let mut rope = Rope::from_str(&text);
+        let mut syntax = Syntax::new(Language::Python, &rope).unwrap();
+        let full = |rope: &Rope| Syntax::new(Language::Python, rope).unwrap().tree().unwrap().root_node().to_sexp();
+        // Insère `s` au début de la ligne `row`.
+        let insert = |rope: &mut Rope, syntax: &mut Syntax, row: usize, s: &str| {
+            let at = rope.line_to_byte(row);
+            rope.insert(rope.byte_to_char(at), s);
+            let p = |c| tree_sitter::Point { row, column: c };
+            syntax.edit(&InputEdit { start_byte: at, old_end_byte: at, new_end_byte: at + s.len(), start_position: p(0), old_end_position: p(0), new_end_position: p(s.len()) });
+        };
+        // Budget nul : toute analyse sur place s'arrête aussitôt.
+        syntax.budget = std::time::Duration::ZERO;
+        insert(&mut rope, &mut syntax, 2, "        x = '");
+        syntax.reparse(&rope);
+        assert!(syntax.job.is_some(), "analysé sur place malgré le budget");
+        assert!(syntax.slow);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !syntax.poll(&rope) {
+            assert!(std::time::Instant::now() < until, "analyse jamais rendue");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(syntax.tree().unwrap().root_node().to_sexp(), full(&rope));
+        // Le budget rendu, de retour sur place : l'analyseur repart de l'arbre, pas de
+        // l'analyse arrêtée.
+        syntax.budget = std::time::Duration::from_secs(60);
+        syntax.slow = false;
+        insert(&mut rope, &mut syntax, 5, "        y = 1\n");
+        syntax.reparse(&rope);
+        assert!(syntax.job.is_none(), "analysé sur un autre fil");
+        assert_eq!(syntax.tree().unwrap().root_node().to_sexp(), full(&rope));
+        // Un petit fichier n'a pas de budget : toujours sur place.
+        let small = Rope::from_str("x = 1\n");
+        let mut s2 = Syntax::new(Language::Python, &small).unwrap();
+        s2.budget = std::time::Duration::ZERO;
+        let mut small = small;
+        small.insert(0, "'");
+        s2.edit(&InputEdit { start_byte: 0, old_end_byte: 0, new_end_byte: 1, start_position: tree_sitter::Point { row: 0, column: 0 }, old_end_position: tree_sitter::Point { row: 0, column: 0 }, new_end_position: tree_sitter::Point { row: 0, column: 1 } });
+        s2.reparse(&small);
+        assert!(s2.job.is_none() && !s2.slow);
+        assert_eq!(s2.tree().unwrap().root_node().to_sexp(), full(&small));
     }
 
     /// La requête réduite aux chaînes trouve exactement les mêmes chaînes SQL que la requête de
