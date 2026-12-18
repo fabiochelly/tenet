@@ -712,15 +712,66 @@ impl Hierarchy {
 
     /// Tous les ancêtres, les plus proches d'abord.
     pub fn ancestors(&self, id: usize) -> Vec<usize> {
-        self.walk(id, |i| self.supers(i).into_iter().map(|x| x.0).collect())
+        self.walk(id, |i, out| {
+            let t = &self.types[i];
+            for (s, _) in &t.decl.supers {
+                out.push(self.find(t.family, s));
+            }
+        })
     }
 
     /// Tous les descendants, les plus proches d'abord.
     pub fn descendants(&self, id: usize) -> Vec<usize> {
-        self.walk(id, |i| self.subs(i).into_iter().map(|x| x.0).collect())
+        self.walk(id, |i, out| {
+            let t = &self.types[i];
+            if let Some(l) = self.subs.get(&(t.family, key(t.family, &t.decl.name))) {
+                out.push(l);
+            }
+        })
     }
 
-    fn walk(&self, id: usize, next: impl Fn(usize) -> Vec<usize>) -> Vec<usize> {
+    /// Le parcours en largeur de `ancestors` et `descendants` : les voisins de chaque type sont
+    /// les listes que `groups` donne (parents, enfants : par nom, partagées par tous les types
+    /// de ce nom), sans le type lui-même ni les doublons ; un type paraît à sa première place,
+    /// 5001 au plus.
+    ///
+    /// Les mêmes réponses que la file de tous les voisins, dédoublonnée à la sortie (la manière
+    /// d'avant, gardée par les essais), sans ses répétitions : un type n'y entre qu'une fois, et
+    /// une liste déjà versée ne l'est plus (tous ses types y sont déjà entrés, sauf celui qui
+    /// l'a versée, déjà vu). Des centaines de classes Python du même nom (`Model`, `Meta`,
+    /// `TestCase` dans Django) versaient chacune les centaines d'autres à chaque pas : un
+    /// dixième de seconde par appel, à chaque type demandé par l'inférence.
+    fn walk<'s, T: Walked + 's>(&'s self, id: usize, groups: impl Fn(usize, &mut Vec<&'s [T]>)) -> Vec<usize> {
+        let mut seen: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+        seen.insert(id);
+        let mut poured: rustc_hash::FxHashSet<*const T> = rustc_hash::FxHashSet::default();
+        let mut out = Vec::new();
+        let mut todo: VecDeque<usize> = VecDeque::new();
+        let mut lists = Vec::new();
+        let mut expand = |i: usize, todo: &mut VecDeque<usize>, seen: &mut rustc_hash::FxHashSet<usize>| {
+            lists.clear();
+            groups(i, &mut lists);
+            for l in lists.iter() {
+                if l.is_empty() || !poured.insert(l.as_ptr()) {
+                    continue;
+                }
+                todo.extend(l.iter().map(|x| x.id()).filter(|&x| seen.insert(x)));
+            }
+        };
+        expand(id, &mut todo, &mut seen);
+        while let Some(i) = todo.pop_front() {
+            if out.len() > 5000 {
+                break;
+            }
+            out.push(i);
+            expand(i, &mut todo, &mut seen);
+        }
+        out
+    }
+
+    /// Le parcours d'avant (essais) : la file de tous les voisins, dédoublonnée à la sortie.
+    #[cfg(test)]
+    fn walk_naive(&self, id: usize, next: impl Fn(usize) -> Vec<usize>) -> Vec<usize> {
         let mut seen: HashSet<usize> = HashSet::from([id]);
         let mut out = Vec::new();
         let mut todo: VecDeque<usize> = next(id).into();
@@ -750,7 +801,44 @@ impl Hierarchy {
     }
 
     /// Les méthodes parentes de `name` dans `id` : sur chaque branche, la plus proche.
+    ///
+    /// Comme `walk`, un type n'entre qu'une fois dans la file, et une liste de parents déjà
+    /// versée ne l'est plus : les mêmes réponses que la file de tous les parents, dédoublonnée
+    /// à la sortie (`super_methods_naive`, essais).
     pub fn super_methods(&self, id: usize, name: &str) -> Vec<MethodTarget> {
+        let mut out = Vec::new();
+        let mut queued: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+        queued.insert(id);
+        let mut poured: rustc_hash::FxHashSet<*const usize> = rustc_hash::FxHashSet::default();
+        let mut todo: VecDeque<usize> = VecDeque::new();
+        let mut expand = |i: usize, todo: &mut VecDeque<usize>| {
+            let t = &self.types[i];
+            for (s, _) in &t.decl.supers {
+                let l = self.find(t.family, s);
+                if !l.is_empty() && poured.insert(l.as_ptr()) {
+                    todo.extend(l.iter().copied().filter(|&x| queued.insert(x)));
+                }
+            }
+        };
+        expand(id, &mut todo);
+        // Les types sortis de la file, `id` compris.
+        let mut seen = 1;
+        while let Some(i) = todo.pop_front() {
+            seen += 1;
+            if seen > 5000 {
+                break;
+            }
+            match self.target(i, name) {
+                Some(m) => out.push(m),
+                None => expand(i, &mut todo),
+            }
+        }
+        out
+    }
+
+    /// `super_methods` d'avant (essais).
+    #[cfg(test)]
+    fn super_methods_naive(&self, id: usize, name: &str) -> Vec<MethodTarget> {
         let mut out = Vec::new();
         let mut seen: HashSet<usize> = HashSet::from([id]);
         let mut todo: VecDeque<usize> = self.supers(id).into_iter().map(|x| x.0).collect();
@@ -815,6 +903,23 @@ impl Hierarchy {
             }
         }
         out
+    }
+}
+
+/// Un élément des listes de voisins de `Hierarchy::walk` : un type, avec son lien ou non.
+trait Walked {
+    fn id(&self) -> usize;
+}
+
+impl Walked for usize {
+    fn id(&self) -> usize {
+        *self
+    }
+}
+
+impl Walked for (usize, Rel) {
+    fn id(&self) -> usize {
+        self.0
     }
 }
 
@@ -964,6 +1069,99 @@ final class Ring extends Circle { function area(): float { return 2.0; } }
         let js = decls(Language::JavaScript, "class A extends B { m() {} static s() {} }\n");
         assert_eq!(js[0].supers, vec![("B".to_string(), Rel::Extends)]);
         assert!(js[0].methods[1].is_static);
+    }
+
+    /// Des classes Python du même nom par dizaines (`Model`, `Meta(Parent.Meta)` qui se nomme
+    /// lui-même pour parent, `TestCase`), des cycles, plusieurs parents : ancêtres et
+    /// descendants de chaque type, les mêmes, dans le même ordre, que par la file d'avant.
+    #[test]
+    fn walk_same_as_naive() {
+        let mut files: Vec<(PathBuf, Vec<TypeDecl>)> = Vec::new();
+        for i in 0..40 {
+            let mut src = String::from("from django.db import models\nfrom django.test import TestCase\n");
+            src.push_str("class Model(models.Model):\n    class Meta:\n        abstract = True\n");
+            src.push_str(&format!("class Author{}(Model, mod.Mixin{}):\n    class Meta(Model.Meta):\n        pass\n    def save(self):\n        pass\n", i % 7, i % 3));
+            src.push_str(&format!("class TestCase(TestCase):\n    pass\nclass Tests{i}(TestCase, Author{}):\n    def test(self):\n        pass\n", i % 5));
+            src.push_str(&format!("class Mixin{}(Tests{}):\n    pass\nclass Loop{i}(Loop{}):\n    pass\n", i % 3, (i + 1) % 40, (i + 1) % 40));
+            files.push((PathBuf::from(format!("m{i}.py")), decls(Language::Python, &src)));
+        }
+        let h = Hierarchy::build(files.iter().map(|(p, d)| (p.as_path(), Family::Python, d.as_slice())));
+        assert!(h.types.len() > 200);
+        let mut long = 0;
+        for id in 0..h.types.len() {
+            let up = h.ancestors(id);
+            assert_eq!(up, h.walk_naive(id, |i| h.supers(i).into_iter().map(|x| x.0).collect()), "ancêtres de {id}");
+            assert_eq!(h.descendants(id), h.walk_naive(id, |i| h.subs(i).into_iter().map(|x| x.0).collect()), "descendants de {id}");
+            for m in ["test", "save", "absent"] {
+                assert_eq!(h.super_methods(id, m), h.super_methods_naive(id, m), "{m} de {id}");
+            }
+            long = long.max(up.len());
+        }
+        assert!(long > 100, "{long}");
+    }
+
+    /// Banc : ancêtres et descendants de chaque type d'un dossier, comparés à la file d'avant.
+    ///
+    ///   TENET_DIR=<dossier> cargo test --profile fast -p tenet-core --lib walk_same_on_project -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn walk_same_on_project() {
+        use rayon::prelude::*;
+        let Some(dir) = std::env::var_os("TENET_DIR") else { return };
+        let mut files = Vec::new();
+        let mut stack = vec![PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if Family::of(Language::from_path(&p)).is_some() {
+                    files.push(p);
+                }
+            }
+        }
+        let decls: Vec<(PathBuf, Family, Vec<TypeDecl>)> = files
+            .par_iter()
+            .filter_map(|p| {
+                let src = std::fs::read_to_string(p).ok().filter(|s| s.len() <= 3 << 20)?;
+                let lang = Language::from_path(p);
+                Some((p.clone(), Family::of(lang)?, decls(lang, &src)))
+            })
+            .collect();
+        let h = Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        let n: usize = (0..h.types.len())
+            .into_par_iter()
+            .map(|id| {
+                let up = h.ancestors(id);
+                assert_eq!(up, h.walk_naive(id, |i| h.supers(i).into_iter().map(|x| x.0).collect()), "ancêtres de {id}");
+                let down = h.descendants(id);
+                assert_eq!(down, h.walk_naive(id, |i| h.subs(i).into_iter().map(|x| x.0).collect()), "descendants de {id}");
+                for m in h.types[id].decl.methods.iter().map(|m| m.name.as_str()).chain(["absent"]) {
+                    assert_eq!(h.super_methods(id, m), h.super_methods_naive(id, m), "{m} de {id}");
+                }
+                up.len() + down.len()
+            })
+            .sum();
+        eprintln!("{} types, {n} ancêtres et descendants : les mêmes", h.types.len());
+    }
+
+    /// Plus de 5001 ancêtres : le parcours s'arrête au même endroit.
+    #[test]
+    fn walk_cap_same_as_naive() {
+        let mut src = String::new();
+        for i in 0..5100 {
+            src.push_str(&format!("class C{i}(C{}, Shared):\n    pass\nclass Shared(C{}):\n    pass\n", i + 1, (i * 7) % 5100));
+        }
+        let d = decls(Language::Python, &src);
+        let p = PathBuf::from("big.py");
+        let h = Hierarchy::build([(p.as_path(), Family::Python, d.as_slice())]);
+        for id in [0, 1, 2, 5000, h.types.len() - 1] {
+            let up = h.ancestors(id);
+            assert_eq!(up, h.walk_naive(id, |i| h.supers(i).into_iter().map(|x| x.0).collect()));
+            assert_eq!(h.descendants(id), h.walk_naive(id, |i| h.subs(i).into_iter().map(|x| x.0).collect()));
+            assert_eq!(h.super_methods(id, "absent"), h.super_methods_naive(id, "absent"));
+        }
+        assert_eq!(h.ancestors(0).len(), 5001);
     }
 
     #[test]
