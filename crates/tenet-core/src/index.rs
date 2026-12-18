@@ -602,6 +602,20 @@ mod bench {
             format!("{:?} {} {:?} {:?} {:?}", ty.family, ty.path.display(), ty.decl, h.supers(i), h.subs(i)).hash(&mut hh);
         }
         lines.push_str(&format!("hiérarchie {:016x}\n", hh.finish()));
+        // Les marques d'héritage de chaque fichier (sa structure lue dans l'index).
+        let t = std::time::Instant::now();
+        for (p, l, f) in &all {
+            let Some(family) = crate::hierarchy::Family::of(*l) else { continue };
+            let items: Vec<crate::hierarchy::Item> = f
+                .symbols
+                .iter()
+                .filter(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Method))
+                .map(|s| crate::hierarchy::Item { is_class: s.kind == SymbolKind::Class, name: &s.name, line: s.line, container: s.container.as_deref() })
+                .collect();
+            let marks = h.marks(family, Some(p.as_path()), &items);
+            lines.push_str(&format!("marques {} {} {:016x}\n", p.display(), marks.len(), hash(format!("{marks:?}").as_bytes())));
+        }
+        eprintln!("marques d'héritage : {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
         std::fs::write(out, lines).unwrap();
     }
 }
@@ -732,6 +746,18 @@ mod passes_bench {
         let t = thread_ms();
         let _ = crate::hierarchy::Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
         println!("{:>9.1} ms  hiérarchie (build, une fois)", thread_ms() - t);
+        let symbols: Vec<Vec<Symbol>> = parsed.iter().map(|(l, src, _, _)| index_text(*l, src).symbols).collect();
+        let at = |p: &(Language, String, Rope, Syntax)| parsed.iter().position(|q| std::ptr::eq(q, p)).unwrap();
+        measure("marques d'héritage (marks)", &|p| {
+            let i = at(p);
+            let Some(family) = crate::hierarchy::Family::of(p.0) else { return 0 };
+            let items: Vec<crate::hierarchy::Item> = symbols[i]
+                .iter()
+                .filter(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Method))
+                .map(|s| crate::hierarchy::Item { is_class: s.kind == SymbolKind::Class, name: &s.name, line: s.line, container: s.container.as_deref() })
+                .collect();
+            h.marks(family, Some(std::path::Path::new(&i.to_string())), &items).len()
+        });
         measure("relevé des références (file_refs)", &|(l, src, _, s)| {
             let Some(family) = crate::hierarchy::Family::of(*l) else { return 0 };
             let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
