@@ -1538,7 +1538,10 @@ pub mod tests {
         assert!(st.can_set_variable);
         assert_eq!(st.watches[0].1.as_deref(), Ok("1"));
         s.send(Order::SetVariable(10, "x".into(), "41 + 1".into()));
-        let st = wait_for(&s, "nouvelle valeur", |st| st.children.get(&10).is_some_and(|v| v[0].value == "41 + 1"));
+        // Le conteneur relu, puis la surveillance réévaluée : deux mises à jour de l'état, un
+        // instantané pris entre les deux (machine chargée) voyait encore l'ancienne valeur
+        // surveillée. Les deux sont attendues.
+        let st = wait_for(&s, "nouvelle valeur", |st| st.children.get(&10).is_some_and(|v| v[0].value == "41 + 1") && st.watches.first().is_some_and(|w| w.1.as_deref() == Ok("41 + 1")));
         assert_eq!(st.watches[0].1.as_deref(), Ok("41 + 1"));
         assert_eq!(sent(&fake, "setVariable")[0], json!({"variablesReference": 10, "name": "x", "value": "41 + 1"}));
         // Un refus va dans la console.
