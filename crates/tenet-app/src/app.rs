@@ -8424,7 +8424,22 @@ impl App {
         let scrollbar_radius = crate::editor::scrollbar_radius(std::env::var("TENET_SCROLLBAR_RADIUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.settings.scrollbar_radius));
         let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
         crate::prof::mark(prof, "contexte des indications");
-        self.update_usage_counts(&ctx);
+        // Les compteurs ne servent qu'aux pastilles et au code inutilisé (PHP, JavaScript) :
+        // pastilles masquées, un fichier Python n'a rien à compter (le premier calcul pour un
+        // gros fichier de Django occupe tous les cœurs une demi-minute), et un calcul en
+        // cours s'arrête.
+        let counted = self.settings.usage_counts || matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if nav::unused_code(t.doc.language).is_some());
+        if counted {
+            self.update_usage_counts(&ctx);
+        } else {
+            for tab in &mut self.tabs {
+                if let Tab::Editor(e) = tab
+                    && e.nav.counts_job.as_ref().is_some_and(|(_, slot, _)| slot.lock().unwrap().is_none())
+                {
+                    e.nav.counts_job = None;
+                }
+            }
+        }
         crate::prof::mark(prof, "compteurs d'usages");
         self.update_unused();
         crate::prof::mark(prof, "code inutilisé");

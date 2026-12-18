@@ -229,3 +229,68 @@ fn run(_c: &corpus::Corpus) -> Report {
         h.report.notes = notes;
     })
 }
+
+/// TENET_BENCH_FILE=fichier TENET_BENCH_LINE=n : le temps de chaque touche d'une ligne tapée
+/// en fin de la ligne n (1 = la première), analyse syntaxique comprise.
+#[test]
+#[ignore]
+fn bench_keys() {
+    let Some(file) = std::env::var_os("TENET_BENCH_FILE").map(std::path::PathBuf::from) else { return };
+    let line: usize = std::env::var("TENET_BENCH_LINE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lang = tenet_core::Language::from_path(&file);
+    let mut doc = tenet_core::Document::new(&text, lang);
+    let l = line - 1;
+    let end = doc.line_text(l).trim_end_matches(['\n', '\r']).chars().count();
+    let at = doc.pos(l, end);
+    doc.set_cursor(at, false);
+    let typed = std::env::var("TENET_BENCH_TYPED").unwrap_or_else(|_| "\ntotal = self.compute(client, 42) + len('abc')".into());
+    for c in typed.chars() {
+        let t = Instant::now();
+        doc.type_text(&c.to_string());
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if ms > 1.0 {
+            println!("{c:?} : {ms:.2} ms");
+        }
+    }
+}
+
+/// Pastilles d'usages masquées : un fichier Python (sans inspection du code inutilisé, qui les
+/// lit aussi) ne lance aucun compte ; affichées, le compte se fait.
+#[test]
+fn python_usage_counts_only_when_shown() {
+    let dir = std::env::temp_dir().join(format!("tenet-py-counts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.py");
+    std::fs::write(&file, "class A:\n    def run(self):\n        return 1\n\n\ndef helper():\n    return A().run()\n").unwrap();
+    std::fs::write(dir.join("b.py"), "from a import A, helper\n\nA().run()\nhelper()\n").unwrap();
+    for shown in [false, true] {
+        let mut h = Harness::new(&dir, None);
+        h.app.settings.usage_counts = shown;
+        h.open(&file);
+        // L'index prêt, puis deux secondes d'images (ou jusqu'aux compteurs).
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut ready: Option<Instant> = None;
+        let mut launched = false;
+        while Instant::now() < until && ready.is_none_or(|r| r.elapsed() < Duration::from_secs(2)) {
+            h.frame(Vec::new());
+            if ready.is_none() && h.app.indexer.current().is_some() && !h.app.indexer.is_busy() {
+                ready = Some(Instant::now());
+            }
+            let t = h.app.editor().unwrap();
+            launched |= t.nav.counts_job.is_some() || !t.nav.counts.2.is_empty();
+            if shown && !t.nav.counts.2.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.is_some(), "index jamais prêt");
+        assert_eq!(launched, shown, "pastilles affichées : {shown}");
+        if shown {
+            let t = h.app.editor().unwrap();
+            assert!(t.nav.counts.2.contains_key(&(Some("A".to_string()), "run".to_string())), "{:?}", t.nav.counts.2);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
