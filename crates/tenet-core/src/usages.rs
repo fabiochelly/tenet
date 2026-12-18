@@ -174,7 +174,8 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
     // (nœud, son parent, le parent de son parent, classe englobante, fonction englobante). Les
     // parents viennent du parcours : `Node::parent` redescend depuis la racine de l'arbre, à
     // chaque feuille du fichier.
-    let mut stack: Vec<(Node, Option<Node>, Option<Node>, Option<&str>, Option<u32>)> = vec![(root, None, None, None, None)];
+    type Frame<'t, 's> = (Node<'t>, Option<Node<'t>>, Option<Node<'t>>, Option<&'s str>, Option<u32>);
+    let mut stack: Vec<Frame> = vec![(root, None, None, None, None)];
     while let Some((n, parent, grand, class, caller)) = stack.pop() {
         let (mut class, mut caller) = (class, caller);
         if CLASSES.contains(&n.kind())
