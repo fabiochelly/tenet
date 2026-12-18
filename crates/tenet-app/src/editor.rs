@@ -1823,7 +1823,8 @@ impl EditorView {
         std::thread::spawn(move || {
             let marks = snap.local_marks();
             *out.lock().unwrap() = Some(marks);
-            ctx.request_repaint();
+            // Adoptées dans `show`, avant le dessin du texte : une image suffit.
+            crate::platform::wake_once(&ctx);
         });
         self.marks_job = Some((doc.version(), slot));
     }

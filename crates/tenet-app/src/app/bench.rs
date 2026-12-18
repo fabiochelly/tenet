@@ -35,6 +35,7 @@ pub(super) mod scroll;
 pub(super) mod reel;
 mod memoire;
 mod lancement;
+mod cpu;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];
@@ -327,6 +328,11 @@ impl Harness {
             let key = format!("{who} ({})", if info.delay.is_zero() { "aussitôt".to_string() } else { format!("{} ms", info.delay.as_millis()) });
             *c.lock().unwrap().entry(key).or_default() += 1;
         });
+        // Une demande arrivée avant ce rappel (entre deux appels au banc) n'a réveillé personne,
+        // et egui n'appelle plus le rappel tant qu'elle n'est pas servie : servie tout de suite.
+        if self.ctx.has_requested_repaint() && self.next_delay == Duration::MAX {
+            *wake.0.lock().unwrap() = Some(Instant::now());
+        }
         let end = Instant::now() + d;
         let mut frames = 0;
         loop {

@@ -3154,7 +3154,8 @@ impl App {
                 let (out, ctx, snap) = (slot.clone(), ctx.clone(), t.doc.snapshot());
                 std::thread::spawn(move || {
                     *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.signatures());
-                    ctx.request_repaint();
+                    // Lues en haut de la zone d'édition, avant son dessin : une image suffit.
+                    crate::platform::wake_once(&ctx);
                 });
                 t.sigs_job = Some((v, slot));
             }
@@ -8516,7 +8517,8 @@ impl App {
                             std::thread::spawn(move || {
                                 let changes = git_line_changes(&base, &rope);
                                 *out.lock().unwrap() = Some(changes);
-                                ctx.request_repaint();
+                                // Adoptées avant le dessin de l'éditeur : une image suffit.
+                                crate::platform::wake_once(&ctx);
                             });
                             t.git_job = Some((t.doc.version(), slot));
                         } else {

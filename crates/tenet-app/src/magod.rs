@@ -234,14 +234,14 @@ impl Daemon {
         self.rx = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let mut reader = BufReader::new(stdout);
+            let parse = |line: &str| -> Option<Event> {
+                let v = serde_json::from_str::<Value>(line).ok()?;
                 if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
                     let codes: Vec<String> = v.get("issues").and_then(Value::as_array).into_iter().flatten().map(|i| format!("{}:{}", i["line"].as_u64().unwrap_or(0) + 1, i["code"].as_str().unwrap_or(""))).collect();
                     eprintln!("magod ← {} {}", v.get("path").and_then(Value::as_str).map_or_else(|| line.chars().take(80).collect(), String::from), codes.join(" "));
                 }
-                let event = if let Some(n) = v.get("ready").and_then(Value::as_u64) {
+                Some(if let Some(n) = v.get("ready").and_then(Value::as_u64) {
                     crate::prof::startup("mago résident : prêt");
                     Event::Ready(n as usize, v.get("ms").and_then(Value::as_u64).unwrap_or(0))
                 } else if let Some(p) = v.get("path").and_then(Value::as_str) {
@@ -251,12 +251,30 @@ impl Daemon {
                 } else if let Some(e) = v.get("error").and_then(Value::as_str) {
                     Event::Error(e.to_string())
                 } else {
-                    continue;
-                };
-                if tx.send(event).is_err() {
-                    break;
+                    return None;
+                })
+            };
+            let mut unseen = false;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
                 }
-                ctx.request_repaint();
+                if let Some(event) = parse(line.trim_end_matches(['\n', '\r'])) {
+                    if tx.send(event).is_err() {
+                        break;
+                    }
+                    unseen = true;
+                }
+                // Une réanalyse envoie ses constats d'un trait (un message par fichier, puis
+                // « done ») : l'interface est réveillée une fois, quand tout ce qui est arrivé est
+                // lu. Les événements sont lus au début de l'image (`poll_magod`) : une image suffit.
+                if unseen && reader.buffer().is_empty() {
+                    unseen = false;
+                    crate::platform::wake_once(&ctx);
+                }
             }
             RUNNING.store(false, Ordering::Relaxed);
             ctx.request_repaint();
