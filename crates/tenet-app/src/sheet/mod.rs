@@ -9,6 +9,7 @@ pub mod colpanel;
 pub mod grid;
 pub mod icons;
 pub mod job;
+pub mod palette;
 pub mod syntax;
 pub mod tab;
 pub mod theme;

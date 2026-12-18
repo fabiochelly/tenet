@@ -97,13 +97,10 @@ pub struct Palette {
     pub status_fg: Color32,
     pub stat_filt: Color32,
     pub stat_total: Color32,
-    pub idx_hover: Color32,
-    /// Rows of an odd record id (`--row-bg`, `bg` where the theme has none).
+    /// Rows of an odd record id: the editor's background.
     pub row_bg: Color32,
-    /// Rows of an even record id.
+    /// Rows of an even record id: the stripe, a slight lift of the editor's background.
     pub row_alt: Color32,
-    /// Unused by the grid since the accent hover (kept: the CSS still defines it).
-    pub row_hover: Color32,
     // Syntax colours of the raw text mode.
     pub sy_kw: Color32,
     pub sy_ctl: Color32,
@@ -125,17 +122,22 @@ pub struct Palette {
     pub sy_dbg: Color32,
 
     // ---- Derived (computed by `derived()`): the mixes app.css makes ----
-    /// Hovered row, opaque: 12 % accent into `row_bg` / `row_alt`.
+    /// Hovered row, opaque: 7 % accent into `row_bg` / `row_alt`.
     pub row_hover_bg: Color32,
     pub row_hover_alt: Color32,
-    /// The active cell's row, opaque: 16 % accent.
+    /// The active cell's row: the editor's text selection (`theme::selection`).
     pub row_cur_bg: Color32,
     pub row_cur_alt: Color32,
-    /// Selected cells, translucent (over the row colour): accent at .18.
+    /// Selected cells, translucent over the row colour: the editor's selection once laid on
+    /// its background.
     pub sel_fill: Color32,
-    /// Selected cells of a frozen column, opaque: 18 % accent into the row colour.
+    /// Selected cells of a frozen column, opaque: the editor's selection.
     pub sel_frz_bg: Color32,
     pub sel_frz_alt: Color32,
+    /// The row numbers' gutter, as the editor's: its background, its numbers, the active one's.
+    pub gutter_bg: Color32,
+    pub gutter_num: Color32,
+    pub gutter_num_hi: Color32,
     /// The active cell's 2 px inset frame, the fill handle: `prim`.
     pub cursor: Color32,
     /// Fill-drag preview: accent .08, its 1 px frame accent .6.
@@ -187,13 +189,16 @@ impl Palette {
     /// The colours app.css mixes from the base ones.
     fn derived(mut self) -> Self {
         let a = self.accent;
-        self.row_hover_bg = mix(a, self.row_bg, 0.12);
-        self.row_hover_alt = mix(a, self.row_alt, 0.12);
-        self.row_cur_bg = mix(a, self.row_bg, 0.16);
-        self.row_cur_alt = mix(a, self.row_alt, 0.16);
-        self.sel_fill = alpha(a, 0.18);
-        self.sel_frz_bg = mix(a, self.row_bg, 0.18);
-        self.sel_frz_alt = mix(a, self.row_alt, 0.18);
+        self.row_hover_bg = mix(a, self.row_bg, 0.07);
+        self.row_hover_alt = mix(a, self.row_alt, 0.07);
+        self.row_cur_bg = crate::theme::selection();
+        self.row_cur_alt = crate::theme::selection();
+        self.sel_fill = alpha(a, 0.32);
+        self.sel_frz_bg = crate::theme::selection();
+        self.sel_frz_alt = crate::theme::selection();
+        self.gutter_bg = crate::theme::EDITOR_BG;
+        self.gutter_num = crate::theme::LINE_NUMBER;
+        self.gutter_num_hi = crate::theme::LINE_NUMBER_ACTIVE;
         self.cursor = self.prim;
         self.fill_preview = alpha(a, 0.08);
         self.fill_preview_brd = alpha(a, 0.6);
@@ -266,7 +271,7 @@ pub fn palette() -> &'static Palette {
             cyan_txt: h(0x7dcfff), pink_txt: h(0xff75b5), menu_bg_hover: t::RAISE_2,
             status_a: t::SOLID, status_b: t::SOLID, status_brd: t::BORDER,
             status_sep: t::BORDER_STRONG, status_fg: t::MUTED, stat_filt: h(0xff9e64), stat_total: h(0x9ece6a),
-            idx_hover: t::RAISE, row_alt: h(0x171920), row_hover: t::RAISE, sy_kw: h(0x9d7cd8),
+            row_alt: t::mix(t::EDITOR_BG, t::TEXT, 0.025), sy_kw: h(0x9d7cd8),
             sy_ctl: h(0xbb9af7), sy_str: h(0x9ece6a), sy_num: h(0xff9e64), sy_com: h(0x565f89),
             sy_fn: h(0x7aa2f7), sy_type: h(0x2ac3de), sy_var: h(0xe0af68), sy_prop: h(0x73daca),
             sy_re: h(0xb4f9f8), sy_tag: h(0xf7768e), sy_attr: h(0xbb9af7), sy_esc: h(0x89ddff),

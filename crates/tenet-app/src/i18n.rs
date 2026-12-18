@@ -1972,7 +1972,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Sélectionner de la ligne de départ jusqu'ici", "Select from the start row to here", "Seleccionar desde la fila de inicio hasta aquí"),
     ("Réafficher toutes les lignes (quitter la vue des doublons)", "Show all rows again (leave the duplicates view)", "Mostrar de nuevo todas las filas (salir de la vista de duplicados)"),
     ("N'afficher que les lignes en double", "Show only the duplicate rows", "Mostrar solo las filas duplicadas"),
-    ("Afficher ou masquer des colonnes…", "Show or hide columns…", "Mostrar u ocultar columnas…"),
+    ("Afficher les colonnes masquées", "Show hidden columns", "Mostrar las columnas ocultas"),
     ("Aller à la ligne de départ", "Show the start row", "Ir a la fila de inicio"),
     ("Scinder la colonne…", "Split column…", "Dividir la columna…"),
     ("Découper en fichiers…", "Split into files…", "Dividir en archivos…"),
@@ -1985,7 +1985,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Colonnes", "Columns", "Columnas"),
     ("Lignes", "Rows", "Filas"),
     ("Transformer le fichier", "Transform the file", "Transformar el archivo"),
-    ("Enregistrer / enregistrer sous", "Save / save as", "Guardar / guardar como"),
+    ("Enregistrer : le formulaire (nom, format, encodage, lignes affichées)", "Save: the form (name, format, encoding, rows shown)", "Guardar: el formulario (nombre, formato, codificación, filas mostradas)"),
     ("Annuler / rétablir", "Undo / redo", "Deshacer / rehacer"),
     ("Rechercher et remplacer, occurrence suivante / précédente", "Find & replace, next / previous match", "Buscar y reemplazar, coincidencia siguiente / anterior"),
     ("Copier / coller une plage (format Excel)", "Copy / paste a range (Excel format)", "Copiar / pegar un rango (formato Excel)"),
@@ -2102,7 +2102,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Virgule", "Comma", "Coma"),
     ("Point-virgule", "Semicolon", "Punto y coma"),
     ("Tabulation", "Tab", "Tabulación"),
-    ("Texte brut", "Raw text", "Texto sin formato"),
+    ("Brut coloré", "Raw colored", "Sin formato coloreado"),
     ("Barre verticale", "Pipe", "Barra vertical"),
     ("Autre", "Other", "Otro"),
     ("Journal", "Log", "Registro"),
@@ -2111,7 +2111,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Point-virgule ;", "Semicolon ;", "Punto y coma ;"),
     ("Tabulation ⇥", "Tab ⇥", "Tabulación ⇥"),
     ("Barre verticale |", "Pipe |", "Barra vertical |"),
-    ("Texte brut ¶", "Raw text ¶", "Texto sin formato ¶"),
+    ("Brut coloré ¶", "Raw colored ¶", "Sin formato coloreado ¶"),
     ("lignes", "rows", "filas"),
     ("ligne", "row", "fila"),
     ("colonnes", "columns", "columnas"),
@@ -2324,7 +2324,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Enregistrer en UTF-8", "Save as UTF-8", "Guardar en UTF-8"),
     ("Relire le fichier en {} ?", "Read the file again in {}?", "¿Volver a leer el archivo en {}?"),
     ("Relire le fichier avec son encodage détecté ?", "Read the file again with its encoding detected?", "¿Volver a leer el archivo con su codificación detectada?"),
-    ("Relire le fichier en texte brut ?", "Read the file again as raw text?", "¿Volver a leer el archivo como texto sin formato?"),
+    ("Relire le fichier en brut coloré ?", "Read the file again as raw colored?", "¿Volver a leer el archivo sin formato coloreado?"),
     ("Relire le fichier avec la tabulation comme séparateur ?", "Read the file again with tabs as the delimiter?", "¿Volver a leer el archivo con el tabulador como separador?"),
     ("Relire le fichier avec « {} » comme séparateur ?", "Read the file again with \"{}\" as the delimiter?", "¿Volver a leer el archivo con «{}» como separador?"),
     ("Relire le fichier avec son séparateur détecté ?", "Read the file again with its delimiter detected?", "¿Volver a leer el archivo con su separador detectado?"),
@@ -2759,7 +2759,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Ajouter les colonnes", "Add the columns", "Añadir las columnas"),
     ("« {} » ne contient aucune table.", "\"{}\" has no table.", "«{}» no contiene ninguna tabla."),
     ("Ouvrir « {} » comme un tableau ou comme du texte ?", "Open \"{}\" as a table or as text?", "¿Abrir «{}» como tabla o como texto?"),
-    ("Aplatir en CSV transforme ses enregistrements en lignes et colonnes, écrites dans un CSV à côté. Texte brut ouvre le fichier lui-même, une ligne par ligne du tableau, chaque espace gardé.", "Flatten to CSV turns its records into rows and columns, written to a CSV beside it. Raw text opens the file itself, one line per row, every space kept.", "Aplanar a CSV convierte sus registros en filas y columnas, escritas en un CSV al lado. Texto sin formato abre el propio archivo, una línea por fila, conservando cada espacio."),
+    ("Aplatir en CSV transforme ses enregistrements en lignes et colonnes, écrites dans un CSV à côté. Brut coloré ouvre le fichier lui-même, une ligne par ligne du tableau, chaque espace gardé.", "Flatten to CSV turns its records into rows and columns, written to a CSV beside it. Raw colored opens the file itself, one line per row, every space kept.", "Aplanar a CSV convierte sus registros en filas y columnas, escritas en un CSV al lado. Sin formato coloreado abre el propio archivo, una línea por fila, conservando cada espacio."),
     ("Ne pas ouvrir", "Cancel", "Cancelar"),
     ("Aplatir en CSV", "Flatten to CSV", "Aplanar a CSV"),
     ("Impossible de lire « {} ».\n\n{}", "Could not read \"{}\".\n\n{}", "No se pudo leer «{}».\n\n{}"),
@@ -3246,6 +3246,25 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("`{1}` : `{2}` et `{3}` semblent inversés (paramètres `{4}` puis `{5}`)", "`{1}`: `{2}` and `{3}` look swapped (parameters `{4}` then `{5}`)", "`{1}`: `{2}` y `{3}` parecen invertidos (parámetros `{4}` y luego `{5}`)"),
     ("Deux arguments croisés : chacun porte le nom de l'autre paramètre.", "Two crossed arguments: each bears the name of the other parameter.", "Dos argumentos cruzados: cada uno lleva el nombre del otro parámetro."),
     ("Ouverture du multibuffer : {} fichiers…", "Opening the multibuffer: {} files…", "Abriendo el multibuffer: {} archivos…"),
+    ("Afficher les colonnes masquées ({})", "Show hidden columns ({})", "Mostrar las columnas ocultas ({})"),
+    ("Filtrer les lignes", "Filter the rows", "Filtrar las filas"),
+    ("Masquer le filtre", "Hide the filter", "Ocultar el filtro"),
+    ("Tableau · Colonnes", "Table · Columns", "Tabla · Columnas"),
+    ("Tableau · Lignes", "Table · Rows", "Tabla · Filas"),
+    ("Tableau · Affichage", "Table · View", "Tabla · Vista"),
+    ("Tableau · Enregistrer", "Table · Save", "Tabla · Guardar"),
+    ("Tableau · Édition", "Table · Edit", "Tabla · Edición"),
+    ("Tableau · Transformer", "Table · Transform", "Tabla · Transformar"),
+    ("Tableau · Aide", "Table · Help", "Tabla · Ayuda"),
+    ("Tableau", "Table", "Tabla"),
+    ("Raccourcis clavier du tableau", "Table keyboard shortcuts", "Atajos de teclado de la tabla"),
+    ("ligne affichée", "row shown", "fila mostrada"),
+    ("{} lignes sur {}", "{} rows of {}", "{} filas de {}"),
+    ("1 colonne masquée", "1 hidden column", "1 columna oculta"),
+    ("{} colonnes masquées", "{} hidden columns", "{} columnas ocultas"),
+    ("Cliquer pour les réafficher", "Click to show them again", "Haga clic para volver a mostrarlas"),
+    ("{} × {} cellules sélectionnées", "{} × {} cells selected", "{} × {} celdas seleccionadas"),
+    ("Suivre", "Follow", "Seguir"),
 ];
 
 /// Tests qui changent ou lisent la langue : un à la fois (la langue est globale).
@@ -3279,7 +3298,7 @@ mod tests {
         }
         let mut keys: Vec<String> = Vec::new();
         let re = regex::Regex::new(r#"(?:^|[^\w])(?:t\(|tr!\()"((?:[^"\\]|\\.)*)""#).unwrap();
-        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("gitops.rs"), include_str!("shelf.rs"), include_str!("rebaseview.rs"), include_str!("shelfview.rs"), include_str!("app/gitadv.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("pagetpl.rs"), include_str!("folderpick.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("aicloud.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("app/settingsform.rs"), include_str!("app/inspectlevel.rs"), include_str!("inspectlist.rs"), include_str!("testrun.rs"), include_str!("debug/dap.rs"), include_str!("debug/launch.rs"), include_str!("debug/phpdocker.rs"), include_str!("debug/session.rs"), include_str!("debug/view.rs"), include_str!("debug/check.rs"), include_str!("debug/checkview.rs"), include_str!("debug/firewall.rs"), include_str!("debug/xdebugver.rs"), include_str!("remote.rs"), include_str!("remoteview.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs"), include_str!("multibuffer.rs"), include_str!("app/multi.rs"), include_str!("app/refactor_more.rs"), include_str!("agent.rs"), include_str!("agentview.rs"), include_str!("app/agentui.rs"), include_str!("app/sidetabs.rs"), include_str!("colorwheel.rs"), include_str!("advisories.rs"), include_str!("aitriage.rs"), include_str!("app/triage.rs"), include_str!("secaudit.rs"), include_str!("secauditview.rs"), include_str!("sarif.rs")] {
+        for src in [include_str!("app.rs"), include_str!("diffview.rs"), include_str!("editor.rs"), include_str!("lint.rs"), include_str!("settings.rs"), include_str!("widgets.rs"), include_str!("historyview.rs"), include_str!("git.rs"), include_str!("logview.rs"), include_str!("gitops.rs"), include_str!("shelf.rs"), include_str!("rebaseview.rs"), include_str!("shelfview.rs"), include_str!("app/gitadv.rs"), include_str!("mergeview.rs"), include_str!("lsp.rs"), include_str!("docker.rs"), include_str!("dockerview.rs"), include_str!("settings_help.rs"), include_str!("terminal.rs"), include_str!("commands.rs"), include_str!("hunkview.rs"), include_str!("searchview.rs"), include_str!("diagview.rs"), include_str!("sqlcheck.rs"), include_str!("pagetpl.rs"), include_str!("folderpick.rs"), include_str!("commitgen.rs"), include_str!("phpmsg.rs"), include_str!("inspect.rs"), include_str!("suppress.rs"), include_str!("deploy.rs"), include_str!("deployview.rs"), include_str!("aboutview.rs"), include_str!("httpview.rs"), include_str!("mdview.rs"), include_str!("folderview.rs"), include_str!("mediaview.rs"), include_str!("macmenu.rs"), include_str!("zipedit.rs"), include_str!("scripts.rs"), include_str!("hexview.rs"), include_str!("guide.rs"), include_str!("app/refactor.rs"), include_str!("findui.rs"), include_str!("findfiles.rs"), include_str!("tools.rs"), include_str!("toolsview.rs"), include_str!("ai.rs"), include_str!("aicloud.rs"), include_str!("app/aifix.rs"), include_str!("app/aidoc.rs"), include_str!("aiask.rs"), include_str!("gemini.rs"), include_str!("claude.rs"), include_str!("textai.rs"), include_str!("aiview.rs"), include_str!("app/nav.rs"), include_str!("app/hier.rs"), include_str!("app/todo.rs"), include_str!("app/places.rs"), include_str!("usagesearch.rs"), include_str!("app/codegen.rs"), include_str!("filemeta.rs"), include_str!("smart.rs"), include_str!("comppop.rs"), include_str!("snippets.rs"), include_str!("keymap.rs"), include_str!("app/keymapbar.rs"), include_str!("app/settingskeys.rs"), include_str!("app/settingsform.rs"), include_str!("app/inspectlevel.rs"), include_str!("inspectlist.rs"), include_str!("testrun.rs"), include_str!("debug/dap.rs"), include_str!("debug/launch.rs"), include_str!("debug/phpdocker.rs"), include_str!("debug/session.rs"), include_str!("debug/view.rs"), include_str!("debug/check.rs"), include_str!("debug/checkview.rs"), include_str!("debug/firewall.rs"), include_str!("debug/xdebugver.rs"), include_str!("remote.rs"), include_str!("remoteview.rs"), include_str!("dbhost.rs"), include_str!("../../tenet-dbui/src/aifix.rs"), include_str!("../../tenet-dbui/src/app.rs"), include_str!("../../tenet-dbui/src/session.rs"), include_str!("multibuffer.rs"), include_str!("app/multi.rs"), include_str!("app/refactor_more.rs"), include_str!("agent.rs"), include_str!("agentview.rs"), include_str!("app/agentui.rs"), include_str!("app/sidetabs.rs"), include_str!("app/tablemode.rs"), include_str!("colorwheel.rs"), include_str!("advisories.rs"), include_str!("aitriage.rs"), include_str!("app/triage.rs"), include_str!("secaudit.rs"), include_str!("secauditview.rs"), include_str!("sarif.rs")] {
             keys.extend(re.captures_iter(src).map(|c| c[1].replace("\\n", "\n")));
         }
         // Les onglets de données.
@@ -3292,6 +3311,7 @@ mod tests {
             include_str!("sheet/grid.rs"),
             include_str!("sheet/icons.rs"),
             include_str!("sheet/job.rs"),
+            include_str!("sheet/palette.rs"),
             include_str!("sheet/syntax.rs"),
             include_str!("sheet/tab.rs"),
             include_str!("sheet/theme.rs"),

@@ -42,7 +42,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("Select from the start row to here", "Sélectionner de la ligne de départ jusqu'ici"),
     ("Show all rows again (leave the duplicates view)", "Réafficher toutes les lignes (quitter la vue des doublons)"),
     ("Show only the duplicate rows", "N'afficher que les lignes en double"),
-    ("Show or hide columns…", "Afficher ou masquer des colonnes…"),
+    ("Show hidden columns", "Afficher les colonnes masquées"),
     ("Show the start row", "Aller à la ligne de départ"),
     ("Split column…", "Scinder la colonne…"),
     ("Split into files…", "Découper en fichiers…"),

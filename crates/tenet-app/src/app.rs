@@ -48,6 +48,7 @@ mod gitadv;
 mod gotoany;
 mod multi;
 mod split;
+mod tablemode;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
@@ -3498,7 +3499,9 @@ impl App {
                 Cmd::Undo => Some(S::Undo),
                 Cmd::Redo => Some(S::Redo),
                 Cmd::Find | Cmd::Replace => Some(S::Find),
-                Cmd::GotoLine => Some(S::GoTo),
+                // Ctrl-G (méthode du fichier) n'a pas de sens dans un tableau : la ligne, comme
+                // « Ligne… » (Ctrl-Maj-G).
+                Cmd::GotoLine | Cmd::GotoMember => Some(S::GoTo),
                 _ => None,
             };
             if let Some(c) = c {
@@ -9193,6 +9196,10 @@ impl App {
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 20.0;
             }
+            // Un tableau (CSV, TSV) ouvert en mode Texte : le sélecteur pour revenir au tableur.
+            if let Some(path) = self.tabs.get(self.active).filter(|_| !self.db_mode).and_then(|t| if let Tab::Editor(e) = t { e.doc.path.clone() } else { None }).filter(|p| tablemode::has_text_mode(p)) {
+                self.table_mode_switch(ui, &path, true);
+            }
             if crate::diagview::counters(ui, errors, warnings).on_hover_text(commands::with_keys(t("Problèmes"), Cmd::ToggleProblems)).clicked() {
                 self.show_problems = !self.show_problems;
             }
@@ -10847,6 +10854,13 @@ impl App {
                 // Commandes, puis onglets ouverts et projets récents : (titre, icône) des onglets,
                 // (nom, dossier) des projets ; les lignes des commandes sont faites à la demande.
                 let n_cmds = commands::ENTRIES.len();
+                // Un tableau actif : ses commandes propres, après celles de Tenet (absentes
+                // sinon ; grisées quand elles ne s'appliquent pas à lui).
+                let sheet_cmds: Vec<crate::sheet::palette::Entry> = match self.tabs.get(self.active) {
+                    Some(Tab::Sheet(s)) if !self.db_mode => crate::sheet::palette::entries(&s.tab),
+                    _ => Vec::new(),
+                };
+                let n_sheet = sheet_cmds.len();
                 let tabs: Vec<(String, Icon)> = if only_commands {
                     Vec::new()
                 } else {
@@ -10875,29 +10889,33 @@ impl App {
                 let key = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    (&q, crate::i18n::lang() as u8, &tabs.iter().map(|t| &t.0).collect::<Vec<_>>(), projects).hash(&mut h);
+                    (&q, crate::i18n::lang() as u8, n_sheet, &tabs.iter().map(|t| &t.0).collect::<Vec<_>>(), projects).hash(&mut h);
                     h.finish()
                 };
                 if goto.palette.0 != Some(key) {
                     let main = |i: usize| -> std::borrow::Cow<str> {
                         if i < n_cmds {
                             commands::ENTRIES[i].label().into()
-                        } else if i < n_cmds + tabs.len() {
-                            tabs[i - n_cmds].0.as_str().into()
+                        } else if i < n_cmds + n_sheet {
+                            sheet_cmds[i - n_cmds].label.into()
+                        } else if i < n_cmds + n_sheet + tabs.len() {
+                            tabs[i - n_cmds - n_sheet].0.as_str().into()
                         } else {
-                            project_name(&projects[i - n_cmds - tabs.len()]).into()
+                            project_name(&projects[i - n_cmds - n_sheet - tabs.len()]).into()
                         }
                     };
                     let group = |i: usize| -> &str {
                         if i < n_cmds {
                             commands::group(commands::ENTRIES[i].cmd)
-                        } else if i < n_cmds + tabs.len() {
+                        } else if i < n_cmds + n_sheet {
+                            sheet_cmds[i - n_cmds].group
+                        } else if i < n_cmds + n_sheet + tabs.len() {
                             crate::i18n::t("Onglet")
                         } else {
                             t("Projet")
                         }
                     };
-                    let all = n_cmds + tabs.len() + projects.len();
+                    let all = n_cmds + n_sheet + tabs.len() + projects.len();
                     let mut scored: Vec<(i32, usize)> = if q.is_empty() {
                         (0..all).map(|i| (0, i)).collect()
                     } else {
@@ -10908,6 +10926,7 @@ impl App {
                                     .map(|(s, _)| (s, i))
                                     // Le libellé français reste trouvable dans toutes les langues.
                                     .or_else(|| (i < n_cmds).then(|| widgets::fuzzy(&q, commands::ENTRIES[i].fr)).flatten().map(|(s, _)| (s - 5, i)))
+                                    .or_else(|| (n_cmds..n_cmds + n_sheet).contains(&i).then(|| widgets::fuzzy(&q, sheet_cmds[i - n_cmds].fr)).flatten().map(|(s, _)| (s - 5, i)))
                                     .or_else(|| widgets::fuzzy(&q, kw).map(|(s, _)| (s - 10, i)))
                                     .or_else(|| widgets::fuzzy(&q, group(i)).map(|(s, _)| (s - 20, i)))
                             })
@@ -10923,11 +10942,15 @@ impl App {
                     if i < n_cmds {
                         let e = &commands::ENTRIES[i];
                         PickRow { main: e.label().to_string(), icon: Some((commands::icon(e.cmd).unwrap_or(Icon::Command), theme::MUTED)), keys: e.keys(), group: commands::group(e.cmd), tint: Some(commands::tint(e.cmd)), ..Default::default() }
-                    } else if i < n_cmds + tabs.len() {
-                        let (title, icon) = &tabs[i - n_cmds];
+                    } else if i < n_cmds + n_sheet {
+                        let e = &sheet_cmds[i - n_cmds];
+                        let tint = if e.enabled { theme::ACCENT_TEXT } else { theme::FAINT };
+                        PickRow { main: e.label.to_string(), icon: Some((e.icon, tint)), keys: e.keys, group: e.group, tint: Some(tint), main_color: (!e.enabled).then_some(theme::FAINT), ..Default::default() }
+                    } else if i < n_cmds + n_sheet + tabs.len() {
+                        let (title, icon) = &tabs[i - n_cmds - n_sheet];
                         PickRow { main: title.clone(), icon: Some((*icon, Color32::WHITE)), group: crate::i18n::t("Onglet"), tint: Some(findui::FIND_TINT), ..Default::default() }
                     } else {
-                        let p = &projects[i - n_cmds - tabs.len()];
+                        let p = &projects[i - n_cmds - n_sheet - tabs.len()];
                         let detail = p.parent().map(short_home).unwrap_or_default();
                         PickRow { main: project_name(p), detail, icon: Some((Icon::Folder, theme::ACCENT_TEXT)), group: t("Projet"), tint: Some(findui::REPLACE_TINT), ..Default::default() }
                     }
@@ -10936,10 +10959,13 @@ impl App {
                     let i = order[k];
                     action = Some(if i < n_cmds {
                         Action::Run(commands::ENTRIES[i].cmd)
-                    } else if i < n_cmds + tabs.len() {
-                        Action::Tab(i - n_cmds)
+                    } else if i < n_cmds + n_sheet {
+                        // Grisée : rien (elle ne s'applique pas au tableau tel qu'il est).
+                        Action::SheetCommand(sheet_cmds[i - n_cmds].enabled.then_some(sheet_cmds[i - n_cmds].id))
+                    } else if i < n_cmds + n_sheet + tabs.len() {
+                        Action::Tab(i - n_cmds - n_sheet)
                     } else {
-                        Action::Project(projects[i - n_cmds - tabs.len()].clone(), false)
+                        Action::Project(projects[i - n_cmds - n_sheet - tabs.len()].clone(), false)
                     });
                 }
             }
@@ -11351,6 +11377,11 @@ impl App {
             Action::Run(cmd) => self.run(ctx, cmd),
             Action::RunScript(s) => self.run_script(ctx, &s),
             Action::Guide(g) => self.guide = Some(crate::guide::Runner::new(g)),
+            Action::SheetCommand(id) => {
+                if let (Some(id), Some(Tab::Sheet(s))) = (id, self.tabs.get_mut(self.active)) {
+                    crate::sheet::palette::run(s, id, ctx);
+                }
+            }
             Action::Tab(i) => {
                 if i < self.tabs.len() {
                     self.active = i;
@@ -11404,6 +11435,8 @@ enum Action {
     Goto(usize, usize),
     Run(Cmd),
     Tab(usize),
+    /// Une commande du tableau actif choisie dans la palette (None : grisée, rien à faire).
+    SheetCommand(Option<crate::sheet::palette::Id>),
     RunScript(crate::scripts::Script),
     Project(PathBuf, bool),
 }
@@ -11527,7 +11560,16 @@ fn parse_in_background(ctx: &egui::Context, doc: &Document) -> ParseSlot {
     slot
 }
 
+/// Les commandes de Tenet dont les touches restent à Tenet sur un onglet de données (les
+/// autres sont à la grille : F2, Ctrl-D, Ctrl-E, Ctrl-B…). Enregistrer, rechercher, aller à la
+/// ligne : celles de Tenet, que `run` fait suivre au tableau.
 const SHEET_KEEPS: &[Cmd] = &[
+    Cmd::Save,
+    Cmd::SaveAs,
+    Cmd::Find,
+    Cmd::Replace,
+    Cmd::GotoLine,
+    Cmd::GotoMember,
     Cmd::NewFile,
     Cmd::OpenFile,
     Cmd::OpenProject,
@@ -11851,7 +11893,14 @@ impl eframe::App for App {
         crate::prof::mark(&mut prof, "raccourcis+fenêtres");
         Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
         crate::prof::mark(&mut prof, "barre du haut");
-        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(16, 4))).exact_size(30.0).show_separator_line(false).show(ui, |ui| self.status_ui(ui));
+        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(16, 4))).exact_size(30.0).show_separator_line(false).show(ui, |ui| {
+            // Un onglet de données : son pied prend la place de celui de Tenet (une seule barre).
+            if !self.db_mode && matches!(self.tabs.get(self.active), Some(Tab::Sheet(_))) {
+                self.sheet_status_ui(ui);
+            } else {
+                self.status_ui(ui);
+            }
+        });
         crate::prof::mark(&mut prof, "barre d'état");
         if self.show_problems {
             let height = self.problems_height;
@@ -12041,16 +12090,23 @@ impl eframe::App for App {
         // Onglet de données : un fichier à ouvrir (le CSV d'un export…), ou la fermeture
         // demandée, une fois ses modifications enregistrées.
         let sheet = match self.tabs.get_mut(self.active) {
-            Some(Tab::Sheet(s)) => Some((std::mem::take(&mut s.requests), s.closable())),
+            Some(Tab::Sheet(s)) => {
+                let close = s.closable();
+                // Enregistré avant de passer en mode Texte : le passage, pas la fermeture.
+                let mode = if close { s.mode_after_save.take() } else { None };
+                Some((std::mem::take(&mut s.requests), close, mode))
+            }
             _ => None,
         };
-        if let Some((requests, close)) = sheet {
+        if let Some((requests, close, mode)) = sheet {
             for r in requests {
                 match r {
                     crate::sheet::app::Request::Open(p) => self.open(&ctx, &p, None),
                 }
             }
-            if close && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Sheet(s) if !s.dirty() && !s.saving())).filter(|&i| i == self.active) {
+            if let Some(to_text) = mode {
+                self.switch_table_mode(&ctx, to_text);
+            } else if close && let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Sheet(s) if !s.dirty() && !s.saving())).filter(|&i| i == self.active) {
                 self.close(&ctx, i);
             }
         }

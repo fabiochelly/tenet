@@ -320,6 +320,9 @@ pub struct Tab {
     pub sort: Vec<SortKey>,
     pub restrict: Option<Restrict>,
     /// The search box holds a formula (`num({Amount}) > 1000`), not text.
+    /// La barre du filtre (recherche, expression) montrée au-dessus de la grille : cachée
+    /// d'abord, l'entonnoir du coin de la grille l'ouvre et la ferme.
+    pub filter_open: bool,
     pub expr_mode: bool,
     pub marks: Arc<Marks>,
     pub filter_error: Option<String>,
@@ -446,6 +449,7 @@ impl Tab {
             filter: FilterSpec::default(),
             sort: Vec::new(),
             restrict: None,
+            filter_open: false,
             expr_mode: false,
             marks: Arc::default(),
             filter_error: None,

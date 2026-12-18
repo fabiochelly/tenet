@@ -165,7 +165,6 @@ pub struct Sheet {
     /// When the file was last looked at, and the cuts counted then (mapguard).
     disk_at: f64,
     cuts_seen: usize,
-    pub focus_search: bool,
     /// Tools open on the tab.
     pub tools: Vec<Box<dyn Tool>>,
     pending: Vec<Cmd>,
@@ -188,6 +187,9 @@ pub struct Sheet {
     pending_line: Option<usize>,
     /// Fermer l'onglet une fois enregistré (Tenet enregistre ce qu'on ferme, comme IntelliJ).
     close_when_saved: bool,
+    /// Passer en mode Texte (true) une fois enregistré, plutôt que fermer : Tenet le relève
+    /// avec `closable`.
+    pub mode_after_save: Option<bool>,
 }
 
 /// Les commandes de Tenet que l'onglet de données reprend à son compte.
@@ -199,6 +201,8 @@ pub enum Command {
     Redo,
     Find,
     GoTo,
+    /// Les raccourcis clavier de la grille (F1).
+    Shortcuts,
 }
 
 impl Drop for Sheet {
@@ -244,7 +248,6 @@ impl Sheet {
             told: None,
             disk_at: 0.0,
             cuts_seen: 0,
-            focus_search: false,
             tools,
             pending: Vec::new(),
             pending_goto: None,
@@ -256,6 +259,7 @@ impl Sheet {
             big: text || crate::sheet::is_big(&path),
             pending_line: None,
             close_when_saved: false,
+            mode_after_save: None,
         };
         s.note_open();
         s
@@ -272,8 +276,9 @@ impl Sheet {
     /// Une commande de Tenet (menu, palette) sur l'onglet.
     pub fn command(&mut self, c: Command, ctx: &egui::Context) {
         match c {
-            Command::Save => self.save(None, false, ctx),
-            Command::SaveAs => self.save_as(ctx),
+            // Enregistrer ouvre le formulaire (nom, format, séparateur, encodage, BOM, lignes
+            // affichées) : « Enregistrer » y écrit le fichier à sa place quand rien ne change.
+            Command::Save | Command::SaveAs => self.save_as(ctx),
             Command::Undo => self.undo(false, ctx),
             Command::Redo => self.undo(true, ctx),
             Command::Find => {
@@ -282,6 +287,7 @@ impl Sheet {
                 }
             }
             Command::GoTo => self.dialog = Some(Dialog::GoTo(String::new())),
+            Command::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
         }
     }
 
@@ -314,7 +320,31 @@ impl Sheet {
             return false;
         }
         self.close_when_saved = false;
+        if self.dirty() {
+            self.mode_after_save = None;
+        }
         !self.dirty()
+    }
+
+    /// Passer à l'autre mode (Texte : l'éditeur de Tenet ; sinon le tableau) : `true` si c'est
+    /// possible tout de suite. Des modifications : elles s'enregistrent d'abord, comme à la
+    /// fermeture, et Tenet fait le passage une fois l'enregistrement réussi.
+    pub fn switch_mode(&mut self, to_text: bool, ctx: &egui::Context) -> bool {
+        if self.close(ctx) {
+            return true;
+        }
+        if self.close_when_saved {
+            self.mode_after_save = Some(to_text);
+        }
+        false
+    }
+
+    /// Le numéro (à partir de 0) de la ligne du fichier où est le curseur, à peu près : celle
+    /// de son enregistrement (la ligne des titres compte : c'est la ligne 0 ; une valeur sur
+    /// plusieurs lignes décale la suite).
+    pub fn cursor_line(&self) -> Option<usize> {
+        let c = self.tab.grid.cursor?;
+        (c.row < self.tab.shown()).then(|| self.tab.shown_id(c.row) as usize)
     }
 
     /// En quittant : les modifications écrites sur place, tout de suite (rien n'est perdu).
@@ -915,26 +945,31 @@ impl Sheet {
         }
     }
 
-    /// Les raccourcis de l'onglet. Ceux de Tenet (onglets, palette, projet) passent avant ;
-    /// Tenet laisse à l'onglet de données l'annulation, la recherche, l'enregistrement.
+    /// Les raccourcis propres à l'onglet. Les communs (enregistrer, rechercher, aller à la
+    /// ligne) sont ceux de la carte des touches de Tenet, qui les fait suivre (`command`) ;
+    /// annuler et rétablir aussi, lus ici dans la carte (ce sont des touches d'édition).
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-        if sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
-            self.save_as(ctx);
-        } else if sc(Modifiers::COMMAND, Key::S) {
-            self.save(None, false, ctx);
-        }
         // In a text field, Ctrl+Z / Ctrl+Y are the field's own (its typing), not the table's.
         let in_field = ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
         if !in_field {
-            if sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || sc(Modifiers::COMMAND, Key::Y) {
-                self.undo(true, ctx);
-            } else if sc(Modifiers::COMMAND, Key::Z) {
-                self.undo(false, ctx);
+            let keymap = crate::keymap::current();
+            let mut hit = None;
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+                    match keymap.editor_command(*key, *modifiers) {
+                        Some(c @ (crate::commands::Cmd::Undo | crate::commands::Cmd::Redo)) if hit.is_none() => {
+                            hit = Some(c == crate::commands::Cmd::Redo);
+                            false
+                        }
+                        _ => true,
+                    }
+                })
+            });
+            if let Some(redo) = hit {
+                self.undo(redo, ctx);
             }
-        }
-        if sc(Modifiers::COMMAND, Key::G) {
-            self.dialog = Some(Dialog::GoTo(String::new()));
         }
         if sc(Modifiers::NONE, Key::F1) {
             self.dialog = Some(Dialog::Shortcuts);
@@ -1043,10 +1078,12 @@ impl Sheet {
             self.shortcuts(&ctx);
         }
 
+        // Le pied de l'onglet est dessiné par Tenet, dans sa propre barre d'état (une seule
+        // barre en bas) : `chrome::status_bar`.
+        crate::sheet::chrome::busy_line(self, ui);
         crate::sheet::chrome::top_band(self, ui);
         crate::sheet::chrome::filter_bar(self, ui);
         crate::sheet::tools::find::bar(self, ui);
-        crate::sheet::chrome::status_bar(self, ui);
         let mut actions = Vec::new();
         let p = self.p;
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -1248,7 +1285,7 @@ impl Sheet {
                     let how = match (*enc, *delim) {
                         (Some(Some(e)), _) => tr!("Relire le fichier en {} ?", e.label()),
                         (Some(None), _) => t("Relire le fichier avec son encodage détecté ?").into(),
-                        (_, Some(Some(0))) => t("Relire le fichier en texte brut ?").into(),
+                        (_, Some(Some(0))) => t("Relire le fichier en brut coloré ?").into(),
                         (_, Some(Some(b'\t'))) => t("Relire le fichier avec la tabulation comme séparateur ?").into(),
                         (_, Some(Some(d))) => tr!("Relire le fichier avec « {} » comme séparateur ?", d as char),
                         (_, Some(None)) => t("Relire le fichier avec son séparateur détecté ?").into(),

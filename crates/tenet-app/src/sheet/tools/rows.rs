@@ -35,7 +35,7 @@ pub fn commands() -> Vec<Command> {
         // Ctrl+D is the grid's own (it reads the selection there): these ask it for one.
         // Offered without a selection too: it then says what to select (as the web's).
         Command { name: "Fill series down", group: "Rows", keys: Some("Ctrl+D"), enabled: |t| t.table.is_some(), run: |cx| cx.tab.grid.want_fill_down = true },
-        Command { name: "Show or hide columns…", group: "Columns", keys: None, enabled: has_table, run: |cx| cx.tab.grid.open_manager = true },
+        Command { name: "Show hidden columns", group: "Columns", keys: None, enabled: |t| has_table(t) && !t.grid.hidden.is_empty(), run: |cx| cx.tab.grid.hidden.clear() },
         Command { name: "Freeze the first column", group: "Columns", keys: None, enabled: |t| t.table.is_some() && t.grid.frozen == 0, run: |cx| crate::sheet::grid::freeze_to(cx.tab, 0) },
         Command { name: "Unfreeze the columns", group: "Columns", keys: None, enabled: |t| t.table.is_some() && t.grid.frozen > 0, run: |cx| cx.tab.grid.frozen = 0 },
         Command {
