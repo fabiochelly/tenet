@@ -245,6 +245,10 @@ fn nav_bench() {
         let ti = thread_instr();
         let (mut rope_i, mut parse_i, mut refs_i) = (0.0, 0.0, 0.0);
         let mut worst: Vec<(f64, PathBuf, usize)> = Vec::new();
+        let mut all = std::collections::hash_map::DefaultHasher::new();
+        // TENET_BENCH_REFS_OUT=<fichier> : les empreintes de chaque fichier.
+        let dump_to = std::env::var_os("TENET_BENCH_REFS_OUT");
+        let mut dump = dump_to.as_ref().map(|_| String::new());
         for (rel, text) in &texts {
             let a = ti.now();
             let rope = tenet_core::Rope::from_str(text);
@@ -253,15 +257,27 @@ fn nav_bench() {
             let c = ti.now();
             let fns = |n: &str| index.function_ret(n);
             let types = tenet_core::hierarchy::ProjectTypes { h: &index.hierarchy, family: Family::Php, fn_ret: &fns };
-            std::hint::black_box(tenet_core::usages::file_refs(lang, syntax.tree().unwrap().root_node(), text.as_bytes(), &types));
+            let refs = std::hint::black_box(tenet_core::usages::file_refs(lang, syntax.tree().unwrap().root_node(), text.as_bytes(), &types));
             let d = ti.now();
+            // L'empreinte des références (hors mesure), fichier par fichier : à comparer avant et
+            // après un changement de l'inférence.
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{refs:?}").hash(&mut h);
+            let fp = h.finish();
+            fp.hash(&mut all);
+            if let Some(out) = dump.as_mut() {
+                out.push_str(&format!("{} {fp:016x}\n", rel.display()));
+            }
             rope_i += b - a;
             parse_i += c - b;
             refs_i += d - c;
             worst.push((d - c, rel.clone(), text.len()));
         }
         worst.sort_by(|a, b| b.0.total_cmp(&a.0));
-        println!("analyse de {} fichiers PHP : corde {rope_i:.0} M instr., arbre {parse_i:.0} M, références {refs_i:.0} M ; les pires : {:?}", texts.len(), &worst[..worst.len().min(8)]);
+        println!("analyse de {} fichiers PHP : corde {rope_i:.0} M instr., arbre {parse_i:.0} M, références {refs_i:.0} M [{:016x}] ; les pires : {:?}", texts.len(), all.finish(), &worst[..worst.len().min(8)]);
+        if let (Some(to), Some(text)) = (dump_to, dump) {
+            std::fs::write(to, text).unwrap();
+        }
     }
 
     if on("usages") {
