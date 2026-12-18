@@ -33,6 +33,32 @@ use mago_prelude::Prelude;
 use mago_reporting::{Issue, Level};
 use serde_json::{json, Value};
 
+/// jemalloc sous Linux : sur Laravel (3 222 fichiers), la première analyse et les réanalyses prennent
+/// 5 à 10 % de processeur de moins qu'avec le malloc de glibc, et la mémoire libérée par les fils
+/// d'analyse est rendue au fil de l'eau (glibc la gardait : ~150 Mo de plus au repos).
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Rend au système, une fois, ce que la première analyse a libéré (arbres syntaxiques, résultats
+/// intermédiaires) : sans cela, jemalloc ne le rend qu'au fil des allocations suivantes, donc jamais
+/// si aucun fichier ne change. Pas après chaque réanalyse : la suivante devrait de nouveau obtenir
+/// ces pages du système (défauts de page, temps de réponse).
+fn release_after_first_analysis() {
+    #[cfg(target_os = "linux")]
+    {
+        let ctl = |name: &std::ffi::CStr| {
+            // SAFETY: commandes de jemalloc sans argument ni résultat (pointeurs nuls, longueur 0).
+            unsafe { tikv_jemalloc_sys::mallctl(name.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        };
+        // Les petits blocs gardés en réserve par chaque fil d'analyse retournent à leur zone…
+        rayon::broadcast(|_| ctl(c"thread.tcache.flush"));
+        ctl(c"thread.tcache.flush");
+        // … puis les pages libres de toutes les zones (4096 : MALLCTL_ARENAS_ALL) sont rendues.
+        ctl(c"arena.4096.purge");
+    }
+}
+
 static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
 
 fn prelude() -> Prelude {
@@ -305,6 +331,7 @@ fn main() {
             // « ready » d'abord : tenet efface alors les anciens résultats, puis reçoit les nouveaux.
             send(json!({"ready": n, "ms": started.elapsed().as_millis() as u64}));
             report(&read, &service);
+            release_after_first_analysis();
         }
         Err(e) => {
             send(json!({"error": e.to_string()}));
