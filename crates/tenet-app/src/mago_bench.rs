@@ -12,6 +12,10 @@
 //!   trois fichiers de Laravel, l'un très utilisé, un moyen, un test) ;
 //! - TENET_BENCH_PAUSE : pause avant chaque modification, en ms (3000 par défaut : tenet-mago
 //!   est alors au calme, comme entre deux frappes espacées) ;
+//! - TENET_BENCH_KIND : la modification faite à chaque fichier : `signature` (défaut, une méthode
+//!   publique ajoutée), `body` (une ligne ajoutée dans le corps de la dernière méthode : une frappe
+//!   qui ne change aucune signature) ou `broken` (la même ligne inachevée, `strlen(` : le texte ne
+//!   se lit plus, comme au milieu d'une frappe) ;
 //! - TENET_BENCH_OUT : dossier où écrire, par programme et par passe, tous les constats reçus
 //!   (au départ, puis après chaque modification), triés : deux programmes équivalents y écrivent
 //!   les mêmes fichiers.
@@ -169,7 +173,15 @@ fn run(bin: &Path, root: &Path, edits: &[String], pause: u64, out: Option<(PathB
         let path = root.join(rel);
         let text = std::fs::read_to_string(&path).expect("fichier à modifier");
         let cut = text.rfind('}').expect("accolade");
-        let changed = format!("{}\n    public function tenetBenchProbe(): int\n    {{\n        return strlen(1);\n    }}\n{}", &text[..cut], &text[cut..]);
+        let kind = std::env::var("TENET_BENCH_KIND").unwrap_or_default();
+        let changed = if kind == "body" || kind == "broken" {
+            // Avant l'accolade qui ferme la dernière méthode.
+            let cut = text[..cut].rfind('}').expect("accolade de méthode");
+            let line = if kind == "body" { "strlen(1);" } else { "strlen(" };
+            format!("{}    $tenetBenchProbe = {line}\n    {}", &text[..cut], &text[cut..])
+        } else {
+            format!("{}\n    public function tenetBenchProbe(): int\n    {{\n        return strlen(1);\n    }}\n{}", &text[..cut], &text[cut..])
+        };
         for (label, body) in [("modifié", changed), ("rétabli", text)] {
             std::thread::sleep(Duration::from_millis(pause));
             let t = Instant::now();
