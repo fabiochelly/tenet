@@ -52,6 +52,11 @@ fn markup_start() -> &'static regex::Regex {
     })
 }
 
+/// Compile d'avance l'expression de `markup_start` (voir `syntax::warm_strings`).
+pub(crate) fn warm() {
+    let _ = markup_start();
+}
+
 /// Les langages hôtes dont les chaînes peuvent contenir du HTML reconnu à son contenu.
 fn hosts_markup(host: Language) -> bool {
     matches!(host, Language::Php | Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Python | Language::Rust | Language::Lua)

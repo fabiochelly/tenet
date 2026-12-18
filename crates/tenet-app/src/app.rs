@@ -206,6 +206,22 @@ impl Early {
         // Les serveurs de langage des onglets : lancés sur un fil (créer un processus prend 1 à
         // 2 ms), ils s'initialisent pendant que la fenêtre se crée.
         let langs: Vec<Language> = paths.iter().map(|p| Language::from_path(p)).collect();
+        // Les expressions de la coloration des chaînes (SQL, HTML : une vingtaine de ms à la
+        // première coloration d'un fichier, sur le fil de l'interface) et les requêtes des
+        // langages de la session, compilées pendant que la fenêtre se crée.
+        let mut warm: Vec<Language> = Vec::new();
+        for l in &langs {
+            if !warm.contains(l) {
+                warm.push(*l);
+            }
+        }
+        let _ = std::thread::Builder::new().name("tenet-warm".into()).spawn(move || {
+            crate::platform::background_thread();
+            tenet_core::syntax::warm_strings();
+            for l in warm {
+                tenet_core::syntax::warm(l);
+            }
+        });
         let (lsp_root, overrides) = (root.to_path_buf(), settings.lsp.clone());
         let lsp = std::thread::Builder::new()
             .name("tenet-lsp-start".into())
