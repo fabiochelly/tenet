@@ -4115,8 +4115,15 @@ mod tests {
     }
 
     /// La structure recalculée en reprenant le parcours précédent est celle d'un calcul neuf,
-    /// modification après modification (ajouts, suppressions, méthodes créées ou cassées).
+    /// modification après modification (ajouts, suppressions, méthodes créées ou cassées) : sur
+    /// le même arbre et, si `fresh_parse`, sur celui d'une analyse neuve du texte (sur un vrai
+    /// fichier, la reprise sur erreur d'une analyse incrémentale peut donner un autre arbre
+    /// qu'une analyse neuve : seule la première comparaison y vaut).
     fn incremental_outline_matches(src: &str, lang: Language, steps: usize) {
+        incremental_outline_matches_with(src, lang, steps, true);
+    }
+
+    fn incremental_outline_matches_with(src: &str, lang: Language, steps: usize, fresh_parse: bool) {
         let key = |d: &mut Document| d.outline().iter().map(|i| (i.kind, i.name.clone(), i.line, i.top_line, i.end_line, i.depth)).collect::<Vec<_>>();
         let mut d = Document::new(src, lang);
         key(&mut d);
@@ -4139,8 +4146,17 @@ mod tests {
                 let text = inserts[next(inserts.len())];
                 d.apply(vec![(at..at, text.to_string())], Kind::Other);
             }
-            let fresh = key(&mut Document::new(&d.rope.to_string(), lang));
-            assert_eq!(key(&mut d), fresh, "après modification :\n{}", d.rope);
+            let got = key(&mut d);
+            let same_tree: Vec<_> = {
+                let mut items = crate::outline::outline(d.syntax.as_ref().unwrap(), &d.rope);
+                items.sort_by_key(|i| i.line);
+                items.into_iter().map(|i| (i.kind, i.name, i.line, i.top_line, i.end_line, i.depth)).collect()
+            };
+            assert_eq!(got, same_tree, "même arbre, après modification :\n{}", d.rope);
+            if fresh_parse {
+                let fresh = key(&mut Document::new(&d.rope.to_string(), lang));
+                assert_eq!(got, fresh, "après modification :\n{}", d.rope);
+            }
         }
     }
 
@@ -4172,7 +4188,9 @@ mod tests {
     fn incremental_outline_real() {
         let Ok(path) = std::env::var("TENET_OUTLINE_FILE") else { return };
         let text = std::fs::read_to_string(&path).unwrap();
-        incremental_outline_matches(&text, Language::from_path(std::path::Path::new(&path)), 150);
+        // Au-delà, la structure se calcule sur un autre fil : celle rendue date d'avant.
+        assert!(text.len() <= ASYNC_OUTLINE_BYTES, "fichier trop gros pour ce test");
+        incremental_outline_matches_with(&text, Language::from_path(std::path::Path::new(&path)), 150, false);
     }
 
     #[test]

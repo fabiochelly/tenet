@@ -23,10 +23,15 @@
 //!    pratique : toujours, par prudence). Une passe coûte d'abord un parcours de l'arbre (~1 ms
 //!    pour 5 000 nœuds) : éviter de descendre dans ce qui ne peut rien contenir d'utile, et
 //!    tester d'abord le texte quand un mot-clé est nécessaire (voir `define`).
-//! 2. **De tout le projet** (une table : nom → fichiers) : un champ de `ProjectIndex`, calculé
-//!    dans [`ProjectIndex::rebuild`] sur son propre fil du `std::thread::scope`, à partir des
-//!    `FileIndex` seuls (jamais en relisant les fichiers) : `rebuild` tourne à chaque
-//!    enregistrement.
+//! 2. **De tout le projet** (une table : nom → fichiers) : un champ de `ProjectIndex`, dans un
+//!    `Arc`, calculé dans [`ProjectIndex::rebuild`] sur son propre fil du `std::thread::scope`,
+//!    à partir des `FileIndex` seuls (jamais en relisant les fichiers) : `rebuild` tourne à
+//!    l'indexation complète (lancement, « Réindexer »). Un enregistrement passe par
+//!    [`ProjectIndex::with_files`], qui doit donner exactement le même champ : le partager tel
+//!    quel quand les fichiers changés n'y touchent pas, sinon le recopier en corrigeant leurs
+//!    seules entrées (voir `patch_table`), ou à défaut le recalculer. L'essai
+//!    `incremental_same_as_rebuild` compare tout l'index mis à jour à l'index reconstruit
+//!    (ajouter le champ à `assert_same`).
 //! 3. **Du texte d'un fichier et des déclarations du projet** (inspections) : une vérification
 //!    de `tenet_core::phpcheck::check`, appelée par le balayage de `inspect::Inspector`, en
 //!    parallèle (rayon) ; ses résultats sont gardés par fichier (en mémoire et sur disque),
@@ -51,12 +56,14 @@ use crate::settings::Settings;
 
 #[derive(Clone, Debug)]
 pub struct SymbolRef {
-    pub name: String,
+    /// Partagé d'une version de l'index à la suivante : recopier les symboles (mise à jour
+    /// après un enregistrement) n'alloue rien.
+    pub name: Arc<str>,
     pub kind: SymbolKind,
     /// Partagé par tous les symboles du fichier.
     pub path: Arc<Path>,
     pub line: usize,
-    pub container: Option<String>,
+    pub container: Option<Arc<str>>,
 }
 
 /// Nom → (fichier, rang de la déclaration dans le fichier), triés par fichier puis par rang.
@@ -72,20 +79,24 @@ fn one<T>() -> Vec<T> {
 /// qui commencent par un préfixe se trouvent par dichotomie, sans parcourir ni copier la liste.
 #[derive(Default, Debug)]
 pub struct Names {
-    pub list: Vec<String>,
+    /// Partagés avec les symboles (même allocation).
+    pub list: Vec<Arc<str>>,
     /// Rangs dans `list`, triés par nom en minuscules.
     by_lower: Vec<u32>,
 }
 
 impl Names {
-    pub fn new(list: Vec<String>) -> Self {
+    pub fn new(list: Vec<Arc<str>>) -> Self {
         let mut by_lower: Vec<u32> = (0..list.len() as u32).collect();
-        by_lower.sort_by(|&a, &b| lower_chars(&list[a as usize]).cmp(lower_chars(&list[b as usize])));
+        // Les minuscules de chaque nom faites une fois, pas à chaque comparaison (70 ms pour les
+        // 25 000 noms d'un gros projet, contre quelques ms) ; le même ordre que la comparaison
+        // caractère par caractère (UTF-8 se trie comme ses caractères), stable.
+        by_lower.sort_by_cached_key(|&i| lower_chars(&list[i as usize]).collect::<String>());
         Self { list, by_lower }
     }
 
     /// Les noms qui commencent par `lower` (déjà en minuscules), sans tenir compte de la casse.
-    pub fn with_prefix<'a>(&'a self, lower: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+    pub fn with_prefix<'a>(&'a self, lower: &'a str) -> impl Iterator<Item = &'a Arc<str>> + 'a {
         let start = self.by_lower.partition_point(|&i| lower_chars(&self.list[i as usize]).lt(lower.chars()));
         self.by_lower[start..].iter().map(|&i| &self.list[i as usize]).take_while(move |n| starts_with_lower(n, lower))
     }
@@ -105,28 +116,30 @@ pub fn starts_with_lower(s: &str, lower: &str) -> bool {
 pub struct ProjectIndex {
     /// Partagés d'une version de l'index à la suivante : réindexer un fichier n'en copie aucun.
     pub files: HashMap<PathBuf, Arc<FileIndex>>,
-    pub symbols: Vec<SymbolRef>,
+    /// Les tables qui suivent sont partagées d'une version à la suivante quand un fichier
+    /// enregistré ne les change pas (voir [`ProjectIndex::with_files`]).
+    pub symbols: Arc<Vec<SymbolRef>>,
     /// Noms distincts, triés, pour la complétion.
     pub names: Arc<Names>,
     /// Nom de fonction ou de méthode (minuscules) → (fichier, rang de la signature).
-    sig_names: Table,
+    sig_names: Arc<Table>,
     /// PHP, clé de `phpcheck::key` → (fichier, rang) des fonctions et des classes.
-    php_fns: Table,
-    php_classes: Table,
+    php_fns: Arc<Table>,
+    php_classes: Arc<Table>,
     /// composer.lock en minuscules : les bibliothèques de vendor/ (pas indexé).
     pub vendor: Arc<String>,
     pub ms: u64,
     /// Nom (minuscules) → nombre de références dans le projet (compteurs d'usages).
-    refs: HashMap<Box<str>, u32>,
+    refs: Arc<HashMap<Box<str>, u32>>,
     /// Classes, interfaces et traits du projet, reliés (marques d'héritage, hiérarchies).
     pub hierarchy: Arc<tenet_core::hierarchy::Hierarchy>,
     /// Conventions apprises du projet (voir `tenet_core::beliefs`), tirées des faits des fichiers.
     pub norms: Arc<tenet_core::beliefs::Norms>,
     /// Types PHP : nom court (minuscules) → (fichier, rang) des classes et des fonctions, et
     /// variables globales affectées par `new X` au niveau d'un fichier.
-    types_classes: Table,
-    types_fns: Table,
-    types_globals: HashMap<String, String>,
+    types_classes: Arc<Table>,
+    types_fns: Arc<Table>,
+    types_globals: Arc<HashMap<String, String>>,
     /// Date et taille de chaque fichier au moment de son analyse (cache sur disque).
     stamps: HashMap<PathBuf, Stamp>,
 }
@@ -138,102 +151,92 @@ impl ProjectIndex {
         // Les fichiers triés par chemin, chacun avec son chemin partagé : les tables en gardent
         // une référence (un compteur) au lieu d'une copie du chemin par entrée (des dizaines de
         // milliers de chemins alloués, et autant de copies, à chaque reconstruction).
-        let mut sorted: Vec<(&PathBuf, &FileIndex, Arc<Path>)> = self.files.iter().map(|(p, f)| (p, &**f, Arc::from(p.as_path()))).collect();
-        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let sorted = sorted_files(&self.files);
         let (files, sorted) = (&self.files, &sorted);
         let (symbols, sig_names, (fns, classes), refs, hierarchy, (tc, tf, tg)) = std::thread::scope(|scope| {
-            let symbols = scope.spawn(|| {
-                // Triés par nom, chemin, ligne. Les chemins sont comparés une fois pour toutes
-                // (leur rang) : comparer deux `Path` (composant par composant) des dizaines de
-                // milliers de fois coûtait 60 ms.
-                let mut keyed = Vec::with_capacity(sorted.iter().map(|f| f.1.symbols.len()).sum());
-                for (rank, (_, f, path)) in sorted.iter().enumerate() {
-                    for s in &f.symbols {
-                        keyed.push((rank as u32, SymbolRef { name: s.name.clone(), kind: s.kind, path: path.clone(), line: s.line, container: s.container.clone() }));
-                    }
-                }
-                keyed.sort_unstable_by(|(ra, a), (rb, b)| a.name.cmp(&b.name).then(ra.cmp(rb)).then(a.line.cmp(&b.line)));
-                // Dans un vecteur à la taille exacte : recueillis sur place, les symboles
-                // garderaient le bloc des paires (rang, symbole), plus grand.
-                let mut out = Vec::with_capacity(keyed.len());
-                out.extend(keyed.into_iter().map(|(_, s)| s));
-                out
-            });
-            let hierarchy = scope.spawn(|| {
-                let types = files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
-                tenet_core::hierarchy::Hierarchy::build(types)
-            });
-            // Les fichiers parcourus dans l'ordre des chemins, et chacun dans l'ordre de ses
-            // déclarations : les listes de chaque nom sont déjà triées par (fichier, rang), un
-            // ordre stable d'un démarrage à l'autre (la classe retenue parmi plusieurs homonymes,
-            // l'étape « cherché dans » d'un constat ne dépendent pas de la table).
-            let sig_names = scope.spawn(|| {
-                let mut sig_names: HashMap<String, Vec<(Arc<Path>, u32)>> = HashMap::new();
-                for (_, f, path) in sorted {
-                    for (i, s) in f.sigs.iter().enumerate() {
-                        sig_names.entry(s.name.to_ascii_lowercase()).or_insert_with(one).push((path.clone(), i as u32));
-                    }
-                }
-                sig_names
-            });
-            let php = scope.spawn(|| {
-                let (mut fns, mut classes): (Table, Table) = Default::default();
-                for (_, f, path) in sorted {
-                    for (i, x) in f.php.functions.iter().enumerate() {
-                        fns.entry(tenet_core::phpcheck::key(&x.name)).or_insert_with(one).push((path.clone(), i as u32));
-                    }
-                    for (i, x) in f.php.classes.iter().enumerate() {
-                        classes.entry(tenet_core::phpcheck::key(&x.name)).or_insert_with(one).push((path.clone(), i as u32));
-                    }
-                }
-                (fns, classes)
-            });
-            let types = scope.spawn(|| {
-                let (mut tc, mut tf, mut tg): (Table, Table, HashMap<String, String>) = Default::default();
-                // La variable globale gardée est la première affectée, dans l'ordre des chemins.
-                for (_, f, path) in sorted {
-                    for (i, c) in f.phpt.classes.iter().enumerate() {
-                        tc.entry(tenet_core::phptypes::key(&c.fqn)).or_insert_with(one).push((path.clone(), i as u32));
-                    }
-                    for (i, x) in f.phpt.functions.iter().enumerate() {
-                        tf.entry(tenet_core::phptypes::key(&x.fqn)).or_insert_with(one).push((path.clone(), i as u32));
-                    }
-                    for (name, class) in &f.phpt.globals {
-                        tg.entry(name.clone()).or_insert_with(|| class.clone());
-                    }
-                }
-                (tc, tf, tg)
-            });
-            let mut refs: HashMap<Box<str>, u32> = HashMap::new();
-            for f in files.values() {
-                for (name, n) in f.refs.iter() {
-                    match refs.get_mut(name) {
-                        Some(c) => *c += n,
-                        None => {
-                            refs.insert(name.into(), n);
-                        }
-                    }
-                }
-            }
+            let symbols = scope.spawn(|| build_symbols(sorted));
+            let hierarchy = scope.spawn(|| build_hierarchy(files));
+            let sig_names = scope.spawn(|| build_sig_names(sorted));
+            let php = scope.spawn(|| build_php(sorted));
+            let types = scope.spawn(|| build_types(sorted));
+            let refs = build_refs(files);
             (symbols.join().unwrap_or_default(), sig_names.join().unwrap_or_default(), php.join().unwrap_or_default(), refs, hierarchy.join().unwrap_or_default(), types.join().unwrap_or_default())
         });
-        let mut names: Vec<String> = Vec::new();
-        for s in &symbols {
-            if names.last() != Some(&s.name) {
-                names.push(s.name.clone());
-            }
-        }
-        self.symbols = symbols;
-        self.names = Arc::new(Names::new(names));
-        self.sig_names = sig_names;
-        self.php_fns = fns;
-        self.php_classes = classes;
-        self.refs = refs;
+        self.names = Arc::new(names_of(&symbols));
+        self.symbols = Arc::new(symbols);
+        self.sig_names = Arc::new(sig_names);
+        self.php_fns = Arc::new(fns);
+        self.php_classes = Arc::new(classes);
+        self.refs = Arc::new(refs);
         self.hierarchy = Arc::new(hierarchy);
-        self.norms = Arc::new(tenet_core::beliefs::Norms::build(self.files.iter().map(|(p, f)| (p.as_path(), &f.beliefs))));
-        self.types_classes = tc;
-        self.types_fns = tf;
-        self.types_globals = tg;
+        self.norms = Arc::new(build_norms(&self.files));
+        self.types_classes = Arc::new(tc);
+        self.types_fns = Arc::new(tf);
+        self.types_globals = Arc::new(tg);
+    }
+
+    /// Une nouvelle version de l'index : celle-ci avec ces fichiers (chemins relatifs)
+    /// remplacés par leur nouvelle analyse, ou retirés (None). Le résultat est exactement celui
+    /// de [`Self::rebuild`] sur les fichiers ainsi changés (essai `incremental_same_as_rebuild`),
+    /// pour un coût qui suit le fichier enregistré et non plus le projet :
+    ///
+    /// - chaque table que les fichiers changés laissent intacte est partagée avec la version
+    ///   précédente (le cas de presque chaque enregistrement pour les tables de noms : le corps
+    ///   d'une méthode modifié ne change ni les noms déclarés ni leurs rangs) ;
+    /// - sinon, elle est recopiée puis corrigée des seules entrées de ces fichiers : symboles
+    ///   (fusion de listes triées, sans nouveau tri), noms et rangs des déclarations, nombres de
+    ///   références (retranchés puis ajoutés), hiérarchie (types des autres fichiers repris,
+    ///   tables de noms refaites seulement si un type apparaît, disparaît, change de nom ou de
+    ///   parents) ;
+    /// - restent recalculées entièrement quand les faits d'un fichier changent : les conventions
+    ///   apprises (`Norms`, quelques ms : leurs seuils, exemples et empreintes dépendent de tout
+    ///   le projet), les variables globales (première affectation dans l'ordre des chemins,
+    ///   rare) et la liste des noms quand un nom apparaît ou disparaît (un tri, quelques ms).
+    pub fn with_files(&self, changes: Vec<(PathBuf, Option<(Stamp, FileIndex)>)>) -> ProjectIndex {
+        let (mut files, mut stamps) = (self.files.clone(), self.stamps.clone());
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(changes.len());
+        for (rel, new) in changes {
+            match new {
+                Some((stamp, idx)) => {
+                    files.insert(rel.clone(), Arc::new(idx));
+                    stamps.insert(rel.clone(), stamp);
+                }
+                None => {
+                    files.remove(&rel);
+                    stamps.remove(&rel);
+                }
+            }
+            paths.push(rel);
+        }
+        paths.sort();
+        paths.dedup();
+        let empty = FileIndex::default();
+        let changed: Vec<Change> = paths
+            .iter()
+            .filter_map(|p| {
+                let (old, new) = (self.files.get(p), files.get(p));
+                if old.is_none() && new.is_none() || old.zip(new).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+                    return None;
+                }
+                Some(Change { path: p, shared: Arc::from(p.as_path()), old: old.map_or(&empty, |f| &**f), new: new.map_or(&empty, |f| &**f) })
+            })
+            .collect();
+        let symbols = patch_symbols(&self.symbols, &changed);
+        let names = if Arc::ptr_eq(&symbols, &self.symbols) { self.names.clone() } else { patch_names(&self.names, &symbols) };
+        let hier: Vec<(&Path, Option<tenet_core::hierarchy::Family>, &[Arc<tenet_core::hierarchy::TypeDecl>])> =
+            changed.iter().filter(|c| c.old.types != c.new.types).map(|c| (c.path, tenet_core::hierarchy::Family::of(Language::from_path(c.path)), c.new.types.as_slice())).collect();
+        let hierarchy = if hier.is_empty() { self.hierarchy.clone() } else { Arc::new(self.hierarchy.with_files(&hier)) };
+        let norms = if changed.iter().all(|c| c.old.beliefs == c.new.beliefs) { self.norms.clone() } else { Arc::new(build_norms(&files)) };
+        let types_globals = if changed.iter().all(|c| c.old.phpt.globals == c.new.phpt.globals) { self.types_globals.clone() } else { Arc::new(build_globals(&files)) };
+        let sig_names = patch_table(&self.sig_names, &changed, |f| f.sigs.iter().map(|s| s.name.to_ascii_lowercase()).collect());
+        let refs = patch_refs(&self.refs, &changed);
+        let php_fns = patch_table(&self.php_fns, &changed, |f| f.php.functions.iter().map(|x| tenet_core::phpcheck::key(&x.name)).collect());
+        let php_classes = patch_table(&self.php_classes, &changed, |f| f.php.classes.iter().map(|x| tenet_core::phpcheck::key(&x.name)).collect());
+        let types_classes = patch_table(&self.types_classes, &changed, |f| f.phpt.classes.iter().map(|c| tenet_core::phptypes::key(&c.fqn)).collect());
+        let types_fns = patch_table(&self.types_fns, &changed, |f| f.phpt.functions.iter().map(|x| tenet_core::phptypes::key(&x.fqn)).collect());
+        // Les fichiers changés empruntent `files` : libérés avant que `files` passe à l'index.
+        drop((hier, changed));
+        ProjectIndex { files, stamps, symbols, names, sig_names, php_fns, php_classes, vendor: self.vendor.clone(), ms: self.ms, refs, hierarchy, norms, types_classes, types_fns, types_globals }
     }
 
     /// Type de retour d'une fonction libre du projet (pour l'inférence de types).
@@ -303,8 +306,8 @@ impl ProjectIndex {
     /// Les déclarations de ce nom exact (casse comprise), par dichotomie dans les symboles
     /// triés : la complétion en cherche une dizaine à chaque frappe.
     pub fn declared(&self, name: &str) -> &[SymbolRef] {
-        let a = self.symbols.partition_point(|s| s.name.as_str() < name);
-        let b = a + self.symbols[a..].partition_point(|s| s.name == name);
+        let a = self.symbols.partition_point(|s| &*s.name < name);
+        let b = a + self.symbols[a..].partition_point(|s| &*s.name == name);
         &self.symbols[a..b]
     }
 
@@ -332,7 +335,7 @@ impl ProjectIndex {
         // plage (d'autres aussi, que la comparaison exacte écarte).
         let a = by.partition_point(|&i| lower_chars(&list[i as usize]).lt(lower_chars(name)));
         let b = a + by[a..].partition_point(|&i| lower_chars(&list[i as usize]).eq(lower_chars(name)));
-        let mut runs: Vec<&[SymbolRef]> = by[a..b].iter().map(|&i| list[i as usize].as_str()).filter(|n| n.eq_ignore_ascii_case(name)).map(|n| self.declared(n)).collect();
+        let mut runs: Vec<&[SymbolRef]> = by[a..b].iter().map(|&i| &*list[i as usize]).filter(|n| n.eq_ignore_ascii_case(name)).map(|n| self.declared(n)).collect();
         // Chaque nom est une tranche des symboles : dans leur ordre, comme le parcours.
         runs.sort_by_key(|r| r.as_ptr());
         runs.into_iter().flatten().collect()
@@ -344,6 +347,271 @@ impl ProjectIndex {
         let name = name.trim_start_matches('$');
         self.symbols.iter().filter(|s| s.name.eq_ignore_ascii_case(name)).collect()
     }
+}
+
+/// Les fichiers de l'index triés par chemin, chacun avec son chemin partagé.
+fn sorted_files(files: &HashMap<PathBuf, Arc<FileIndex>>) -> Vec<(&PathBuf, &FileIndex, Arc<Path>)> {
+    let mut sorted: Vec<(&PathBuf, &FileIndex, Arc<Path>)> = files.iter().map(|(p, f)| (p, &**f, Arc::from(p.as_path()))).collect();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    sorted
+}
+
+/// Les symboles du projet, triés par nom, chemin, ligne.
+fn build_symbols(sorted: &[(&PathBuf, &FileIndex, Arc<Path>)]) -> Vec<SymbolRef> {
+    // Les chemins sont comparés une fois pour toutes (leur rang) : comparer deux `Path`
+    // (composant par composant) des dizaines de milliers de fois coûtait 60 ms. Tri stable : à
+    // nom, fichier et ligne égaux, l'ordre du fichier (celui que garde `patch_symbols`).
+    let mut keyed = Vec::with_capacity(sorted.iter().map(|f| f.1.symbols.len()).sum());
+    for (rank, (_, f, path)) in sorted.iter().enumerate() {
+        for s in &f.symbols {
+            keyed.push((rank as u32, SymbolRef { name: s.name.as_str().into(), kind: s.kind, path: path.clone(), line: s.line, container: s.container.as_deref().map(Arc::from) }));
+        }
+    }
+    keyed.sort_by(|(ra, a), (rb, b)| a.name.cmp(&b.name).then(ra.cmp(rb)).then(a.line.cmp(&b.line)));
+    // Dans un vecteur à la taille exacte : recueillis sur place, les symboles garderaient le
+    // bloc des paires (rang, symbole), plus grand.
+    let mut out = Vec::with_capacity(keyed.len());
+    out.extend(keyed.into_iter().map(|(_, s)| s));
+    out
+}
+
+/// Les noms distincts des symboles (triés).
+fn names_of(symbols: &[SymbolRef]) -> Names {
+    let mut names: Vec<Arc<str>> = Vec::new();
+    for s in symbols {
+        if names.last() != Some(&s.name) {
+            names.push(s.name.clone());
+        }
+    }
+    Names::new(names)
+}
+
+fn build_hierarchy(files: &HashMap<PathBuf, Arc<FileIndex>>) -> tenet_core::hierarchy::Hierarchy {
+    let types = files.iter().filter_map(|(path, f)| Some((path.as_path(), tenet_core::hierarchy::Family::of(Language::from_path(path))?, f.types.as_slice())));
+    tenet_core::hierarchy::Hierarchy::build(types)
+}
+
+// Les fichiers parcourus dans l'ordre des chemins, et chacun dans l'ordre de ses déclarations :
+// les listes de chaque nom sont déjà triées par (fichier, rang), un ordre stable d'un démarrage
+// à l'autre (la classe retenue parmi plusieurs homonymes, l'étape « cherché dans » d'un constat
+// ne dépendent pas de la table).
+
+fn build_sig_names(sorted: &[(&PathBuf, &FileIndex, Arc<Path>)]) -> Table {
+    let mut sig_names: Table = HashMap::new();
+    for (_, f, path) in sorted {
+        for (i, s) in f.sigs.iter().enumerate() {
+            sig_names.entry(s.name.to_ascii_lowercase()).or_insert_with(one).push((path.clone(), i as u32));
+        }
+    }
+    sig_names
+}
+
+fn build_php(sorted: &[(&PathBuf, &FileIndex, Arc<Path>)]) -> (Table, Table) {
+    let (mut fns, mut classes): (Table, Table) = Default::default();
+    for (_, f, path) in sorted {
+        for (i, x) in f.php.functions.iter().enumerate() {
+            fns.entry(tenet_core::phpcheck::key(&x.name)).or_insert_with(one).push((path.clone(), i as u32));
+        }
+        for (i, x) in f.php.classes.iter().enumerate() {
+            classes.entry(tenet_core::phpcheck::key(&x.name)).or_insert_with(one).push((path.clone(), i as u32));
+        }
+    }
+    (fns, classes)
+}
+
+fn build_types(sorted: &[(&PathBuf, &FileIndex, Arc<Path>)]) -> (Table, Table, HashMap<String, String>) {
+    let (mut tc, mut tf, mut tg): (Table, Table, HashMap<String, String>) = Default::default();
+    // La variable globale gardée est la première affectée, dans l'ordre des chemins.
+    for (_, f, path) in sorted {
+        for (i, c) in f.phpt.classes.iter().enumerate() {
+            tc.entry(tenet_core::phptypes::key(&c.fqn)).or_insert_with(one).push((path.clone(), i as u32));
+        }
+        for (i, x) in f.phpt.functions.iter().enumerate() {
+            tf.entry(tenet_core::phptypes::key(&x.fqn)).or_insert_with(one).push((path.clone(), i as u32));
+        }
+        for (name, class) in &f.phpt.globals {
+            tg.entry(name.clone()).or_insert_with(|| class.clone());
+        }
+    }
+    (tc, tf, tg)
+}
+
+fn build_refs(files: &HashMap<PathBuf, Arc<FileIndex>>) -> HashMap<Box<str>, u32> {
+    let mut refs: HashMap<Box<str>, u32> = HashMap::new();
+    for f in files.values() {
+        for (name, n) in f.refs.iter() {
+            match refs.get_mut(name) {
+                Some(c) => *c += n,
+                None => {
+                    refs.insert(name.into(), n);
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn build_norms(files: &HashMap<PathBuf, Arc<FileIndex>>) -> tenet_core::beliefs::Norms {
+    tenet_core::beliefs::Norms::build(files.iter().map(|(p, f)| (p.as_path(), &f.beliefs)))
+}
+
+/// Un fichier changé, pour [`ProjectIndex::with_files`] : son ancienne analyse et la nouvelle
+/// (vides : fichier nouveau, fichier retiré), et son chemin partagé par les nouvelles entrées.
+struct Change<'a> {
+    path: &'a Path,
+    shared: Arc<Path>,
+    old: &'a FileIndex,
+    new: &'a FileIndex,
+}
+
+/// Les entrées de l'index qui viennent d'un des fichiers changés (comparaison des octets du
+/// chemin, sans le découper en composants).
+fn from_changed<'a>(changed: &'a [&'a Change]) -> impl Fn(&Path) -> bool + 'a {
+    let set: Option<std::collections::HashSet<&std::ffi::OsStr>> = (changed.len() > 8).then(|| changed.iter().map(|c| c.path.as_os_str()).collect());
+    move |p: &Path| match &set {
+        Some(set) => set.contains(p.as_os_str()),
+        None => changed.iter().any(|c| c.path.as_os_str() == p.as_os_str()),
+    }
+}
+
+/// Les symboles avec ceux des fichiers changés remplacés : ceux des autres fichiers gardent leur
+/// ordre, ceux des fichiers changés (triés comme dans `build_symbols`) y sont fusionnés.
+fn patch_symbols(old: &Arc<Vec<SymbolRef>>, changed: &[Change]) -> Arc<Vec<SymbolRef>> {
+    let changed: Vec<&Change> = changed.iter().filter(|c| c.old.symbols != c.new.symbols).collect();
+    if changed.is_empty() {
+        return old.clone();
+    }
+    let gone = from_changed(&changed);
+    // Les fichiers changés sont dans l'ordre des chemins, leurs symboles dans l'ordre du
+    // fichier : le tri stable donne (nom, chemin, ligne, rang dans le fichier).
+    let mut add: Vec<SymbolRef> = changed
+        .iter()
+        .flat_map(|c| c.new.symbols.iter().map(|s| SymbolRef { name: s.name.as_str().into(), kind: s.kind, path: c.shared.clone(), line: s.line, container: s.container.as_deref().map(Arc::from) }))
+        .collect();
+    add.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)).then(a.line.cmp(&b.line)));
+    let mut out = Vec::with_capacity(old.len() + add.len());
+    let mut add = add.into_iter().peekable();
+    for s in old.iter().filter(|s| !gone(&s.path)) {
+        // Jamais le même fichier des deux côtés : (nom, chemin) suffit à les ordonner.
+        while let Some(a) = add.next_if(|a| (&*a.name, &*a.path) < (&*s.name, &*s.path)) {
+            out.push(a);
+        }
+        out.push(s.clone());
+    }
+    out.extend(add);
+    Arc::new(out)
+}
+
+/// Les noms distincts des symboles : la liste précédente s'ils n'ont pas changé ; sinon, la
+/// nouvelle liste, et son ordre sans la casse tiré du précédent (les rangs décalés, les noms
+/// nouveaux placés par dichotomie) au lieu d'un nouveau tri, tant qu'il y a peu de noms nouveaux.
+fn patch_names(old: &Arc<Names>, symbols: &[SymbolRef]) -> Arc<Names> {
+    let mut list: Vec<Arc<str>> = Vec::with_capacity(old.list.len() + 16);
+    for s in symbols {
+        if list.last() != Some(&s.name) {
+            list.push(s.name.clone());
+        }
+    }
+    if list == old.list {
+        return old.clone();
+    }
+    // Les deux listes sont triées : le rang nouveau de chaque nom ancien (None : disparu), et les
+    // rangs des noms nouveaux.
+    let (mut moved, mut added) = (Vec::with_capacity(old.list.len()), Vec::new());
+    let mut j = 0;
+    for name in &old.list {
+        while j < list.len() && list[j] < *name {
+            added.push(j as u32);
+            j += 1;
+        }
+        if j < list.len() && list[j] == *name {
+            moved.push(Some(j as u32));
+            j += 1;
+        } else {
+            moved.push(None);
+        }
+    }
+    added.extend(j as u32..list.len() as u32);
+    if added.len() > 64 {
+        return Arc::new(Names::new(list));
+    }
+    // L'ordre sans la casse est celui de (minuscules, rang) : les rangs décalés le gardent.
+    let mut by_lower: Vec<u32> = old.by_lower.iter().filter_map(|&i| moved[i as usize]).collect();
+    for j in added {
+        let lower: String = lower_chars(&list[j as usize]).collect();
+        let at = by_lower.partition_point(|&i| lower_chars(&list[i as usize]).cmp(lower.chars()).then(i.cmp(&j)).is_lt());
+        by_lower.insert(at, j);
+    }
+    Arc::new(Names { list, by_lower })
+}
+
+/// Une table nom → (fichier, rang) avec les entrées des fichiers changés remplacées ; `keys` :
+/// la clé de chaque déclaration d'un fichier, dans l'ordre des rangs. Partagée telle quelle si
+/// aucun fichier changé n'y change de clés.
+fn patch_table(old: &Arc<Table>, changed: &[Change], keys: impl Fn(&FileIndex) -> Vec<String>) -> Arc<Table> {
+    let diffs: Vec<(&Change, Vec<String>, Vec<String>)> = changed.iter().map(|c| (c, keys(c.old), keys(c.new))).filter(|(_, a, b)| a != b).collect();
+    if diffs.is_empty() {
+        return old.clone();
+    }
+    let mut t: Table = (**old).clone();
+    for (c, before, after) in diffs {
+        for k in &before {
+            if let Some(list) = t.get_mut(k) {
+                list.retain(|(p, _)| p.as_os_str() != c.path.as_os_str());
+                if list.is_empty() {
+                    t.remove(k);
+                }
+            }
+        }
+        // Chaque liste reste triée par (fichier, rang), comme dans `build_sig_names`.
+        for (i, k) in after.into_iter().enumerate() {
+            let list = t.entry(k).or_insert_with(one);
+            let at = list.partition_point(|(p, r)| (&**p, *r) < (c.path, i as u32));
+            list.insert(at, (c.shared.clone(), i as u32));
+        }
+    }
+    Arc::new(t)
+}
+
+/// Les nombres de références avec ceux des fichiers changés retranchés puis ajoutés de nouveau.
+fn patch_refs(old: &Arc<HashMap<Box<str>, u32>>, changed: &[Change]) -> Arc<HashMap<Box<str>, u32>> {
+    let changed: Vec<&Change> = changed.iter().filter(|c| c.old.refs != c.new.refs).collect();
+    if changed.is_empty() {
+        return old.clone();
+    }
+    let mut refs = (**old).clone();
+    for c in changed {
+        for (name, n) in c.old.refs.iter() {
+            if let Some(count) = refs.get_mut(name) {
+                *count -= n.min(*count);
+                if *count == 0 {
+                    refs.remove(name);
+                }
+            }
+        }
+        for (name, n) in c.new.refs.iter() {
+            match refs.get_mut(name) {
+                Some(count) => *count += n,
+                None => {
+                    refs.insert(name.into(), n);
+                }
+            }
+        }
+    }
+    Arc::new(refs)
+}
+
+/// Les variables globales du projet : la première affectée, dans l'ordre des chemins.
+fn build_globals(files: &HashMap<PathBuf, Arc<FileIndex>>) -> HashMap<String, String> {
+    let mut with: Vec<(&PathBuf, &FileIndex)> = files.iter().filter(|(_, f)| !f.phpt.globals.is_empty()).map(|(p, f)| (p, &**f)).collect();
+    with.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut tg = HashMap::new();
+    for (_, f) in with {
+        for (name, class) in &f.phpt.globals {
+            tg.entry(name.clone()).or_insert_with(|| class.clone());
+        }
+    }
+    tg
 }
 
 /// L'index sert de base de classes à l'inférence de types PHP.
@@ -585,24 +853,29 @@ impl Indexer {
 }
 
 /// Les fichiers enregistrés, réanalysés, remplacent les leurs dans une nouvelle version de
-/// l'index (les autres analyses sont partagées, pas copiées).
+/// l'index (les autres analyses sont partagées, pas copiées), mise à jour par
+/// [`ProjectIndex::with_files`] et non plus reconstruite. Un fichier disparu, ou devenu trop
+/// gros, en sort, comme d'une indexation complète.
 fn apply_updates(slot: &Mutex<Option<Arc<ProjectIndex>>>, jobs: Vec<(PathBuf, PathBuf)>) {
     let Some(current) = slot.lock().unwrap().clone() else { return };
     let Some(root) = jobs.first().map(|j| j.0.clone()) else { return };
-    let mut next = ProjectIndex { files: current.files.clone(), stamps: current.stamps.clone(), ms: current.ms, vendor: current.vendor.clone(), ..Default::default() };
     let mut defines_changed = false;
     let mut seen = std::collections::HashSet::new();
+    let mut changes = Vec::new();
     for (r, rel) in jobs {
         // Un autre projet entre-temps, ou le même fichier deux fois.
         if r != root || !seen.insert(rel.clone()) {
             continue;
         }
-        let Some((stamp, idx)) = index_file(&root.join(&rel)) else { continue };
-        defines_changed |= current.files.get(&rel).map(|f| f.defines.len()) != Some(idx.defines.len()) || !idx.defines.is_empty();
-        next.files.insert(rel.clone(), Arc::new(idx));
-        next.stamps.insert(rel, stamp);
+        let new = index_file(&root.join(&rel));
+        let old = current.files.get(&rel).map(|f| f.defines.len());
+        defines_changed |= match &new {
+            Some((_, idx)) => old != Some(idx.defines.len()) || !idx.defines.is_empty(),
+            None => old.is_some_and(|n| n > 0),
+        };
+        changes.push((rel, new));
     }
-    next.rebuild();
+    let next = current.with_files(changes);
     if defines_changed {
         write_phpstan_bootstrap(&root, &next);
     }
@@ -840,7 +1113,7 @@ mod tests {
             println!("   {:>7.2} Mo  {label}", mb(*at, now));
             *at = now;
         };
-        ix.symbols = Vec::new();
+        ix.symbols = Default::default();
         step("symbols", &mut at);
         ix.names = Default::default();
         step("names", &mut at);
@@ -865,6 +1138,135 @@ mod tests {
         step("files (FileIndex)", &mut at);
     }
 
+    /// Tout l'index, champ par champ (sauf la durée) : `a` et `b` sont-ils identiques ? Les
+    /// listes des tables sont comparées dans leur ordre.
+    fn assert_same(a: &ProjectIndex, b: &ProjectIndex, step: &str) {
+        let mut pa: Vec<&PathBuf> = a.files.keys().collect();
+        let mut pb: Vec<&PathBuf> = b.files.keys().collect();
+        pa.sort();
+        pb.sort();
+        assert_eq!(pa, pb, "{step} : fichiers");
+        for p in pa {
+            assert_eq!(index_cache::encoded(&*a.files[p]), index_cache::encoded(&*b.files[p]), "{step} : analyse de {}", p.display());
+        }
+        assert_eq!(a.stamps, b.stamps, "{step} : dates");
+        let sym = |ix: &ProjectIndex| ix.symbols.iter().map(|s| (s.name.clone(), s.kind, s.path.to_path_buf(), s.line, s.container.clone())).collect::<Vec<_>>();
+        assert_eq!(sym(a), sym(b), "{step} : symboles");
+        assert_eq!(a.names.list, b.names.list, "{step} : noms");
+        assert_eq!(a.names.by_lower, b.names.by_lower, "{step} : noms sans la casse");
+        let table = |t: &Table| {
+            let mut v: Vec<(String, Vec<(PathBuf, u32)>)> = t.iter().map(|(k, l)| (k.clone(), l.iter().map(|(p, i)| (p.to_path_buf(), *i)).collect())).collect();
+            v.sort();
+            v
+        };
+        for (what, x, y) in [("sig_names", &a.sig_names, &b.sig_names), ("php_fns", &a.php_fns, &b.php_fns), ("php_classes", &a.php_classes, &b.php_classes), ("types_classes", &a.types_classes, &b.types_classes), ("types_fns", &a.types_fns, &b.types_fns)] {
+            assert_eq!(table(x), table(y), "{step} : {what}");
+        }
+        assert_eq!(a.types_globals, b.types_globals, "{step} : variables globales");
+        assert_eq!(a.refs, b.refs, "{step} : références");
+        assert_eq!(a.hierarchy, b.hierarchy, "{step} : hiérarchie");
+        assert_eq!(a.norms, b.norms, "{step} : conventions");
+        assert_eq!(a.vendor, b.vendor, "{step} : vendor");
+    }
+
+    /// Le texte de chaque variante d'un fichier du projet d'essai (None : fichier absent).
+    fn variant(file: &str, v: usize) -> Option<String> {
+        let php = |body: &str| Some(format!("<?php\n{body}\n"));
+        match (file, v % 7) {
+            (_, 0) => None,
+            ("a.php", 1) => php("namespace App;\nclass Base { function run() { return $this->go(); } function go() {} }\nfunction helper() { return new Base(); }\ndefine('A_CONST', 1);\n$app = new Base();"),
+            ("a.php", 2) => php("namespace App;\n\n\nclass Base {\n  function run() {\n    return $this->go() + $this->go();\n  }\n  function go() {}\n}\nfunction helper() { return new Base(); }\ndefine('A_CONST', 1);\n$app = new Base();"),
+            ("a.php", 3) => php("namespace App;\nclass Base { function run() {} function go() {} function added(): int { return 1; } }\nfunction helper() {}\nfunction other() { helper(); }\ndefine('A_CONST', getenv('X'));"),
+            ("a.php", 4) => php("namespace App;\nclass Renamed extends Base2 implements Shape { function run() {} }\ninterface Shape { function area(); }\nconst LIMIT = 3;\n$other = new Renamed();"),
+            ("a.php", 5) => php("function dup() {} function dup() {} class Dup { function dup() {} }\nfunction go() {} trait T { function t() {} }"),
+            ("a.php", _) => php("class Base { function run() { $r = mysqli_query($c, 'x'); if (!$r) { return; } } }"),
+            ("b.php", 1) => php("class Child extends Base { function run() { parent::run(); } function go() {} }"),
+            ("b.php", 2) => php("class Child extends Other { function run() {} }\nclass Other implements Shape { function area() { return 1; } }"),
+            ("b.php", 3) => php("class Child extends Base implements Shape { function run() {} function area() {} }\nfunction helper() {}"),
+            ("b.php", 4) => php("\n\nclass Child extends Base { function run() { parent::run(); } function go() {} }"),
+            ("b.php", 5) => php("abstract class Child extends Base { abstract function run(); }\nenum Kind { case A; function label() {} }"),
+            ("b.php", _) => php("class child extends base { function RUN() {} }\nfunction Helper() {}"),
+            ("sub/c.php", 1) => php("namespace Sub;\nclass Base { function go() {} }\nclass Leaf extends Base {}\nfunction helper() { $x = new Leaf(); $x->go(); }"),
+            ("sub/c.php", 2) => php("namespace Sub;\nclass Base { function go() {} function more() {} }\nclass Leaf extends \\App\\Base {}"),
+            ("sub/c.php", 3) => php("define('C_CONST', 'c');\ndefine('A_CONST', 2);\n$app = new Leaf();"),
+            ("sub/c.php", _) => php("class Shape {}\nclass Base extends Shape { function run() {} }"),
+            ("d.js", 1) => Some("class Animal { speak() { return this.name(); } name() {} }\nclass Dog extends Animal { speak() {} }\nfunction helper() { return new Dog(); }\n".into()),
+            ("d.js", 2) => Some("class Animal { speak() {} }\n\nclass Cat extends Animal { speak() { super.speak(); } purr() {} }\n".into()),
+            ("d.js", 3) => Some("export class Dog extends Animal { bark() {} }\nconst x = () => run();\n".into()),
+            ("d.js", _) => Some("function run() { helper(); go(); }\n".into()),
+            ("e.py", 1) => Some("class Base:\n    def run(self):\n        return self.go()\n\nclass Child(Base):\n    def run(self):\n        pass\n".into()),
+            ("e.py", 2) => Some("class Base:\n    def go(self):\n        pass\n\ndef helper():\n    return Base()\n".into()),
+            ("e.py", _) => Some("def run():\n    helper()\n".into()),
+            (_, 1) => php("function free_fn() { return helper(); }"),
+            (_, 2) => php("class Extra extends Base { function go() {} }"),
+            (_, 3) => php("interface Shape { function area(); }\nclass Square implements Shape { function area() { return 4; } }"),
+            (_, _) => php("// rien\n$z = 1;"),
+        }
+    }
+
+    /// L'index mis à jour fichier par fichier (`with_files`, la voie des enregistrements) est
+    /// identique, champ par champ, à l'index reconstruit de tout le projet : après chaque
+    /// modification d'une suite (méthode, classe, fonction ajoutée, supprimée, renommée,
+    /// héritage changé, fichier ajouté, supprimé, plusieurs fichiers à la fois), mise à jour
+    /// après mise à jour (une erreur ne s'efface pas d'une version à la suivante).
+    #[test]
+    fn incremental_same_as_rebuild() {
+        let root = std::env::temp_dir().join(format!("tenet-index-incremental-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let files = ["a.php", "b.php", "sub/c.php", "d.js", "e.py", "f.php", "sub/g.php"];
+        let write = |file: &str, v: usize| match variant(file, v) {
+            Some(text) => std::fs::write(root.join(file), text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(root.join(file));
+            }
+        };
+        for (i, f) in files.iter().enumerate() {
+            write(f, 1 + i % 3);
+        }
+        let settings = Settings::default();
+        let mut ix = build(&root, &settings);
+        assert_same(&ix, &build(&root, &settings), "départ");
+        let update = |ix: &ProjectIndex, changed: &[&str]| ix.with_files(changed.iter().map(|f| (PathBuf::from(f), index_file(&root.join(f)))).collect());
+        // Une suite écrite à la main, puis une suite tirée au hasard (graine fixe).
+        let mut steps: Vec<Vec<(&str, usize)>> = vec![
+            vec![("a.php", 2)],
+            vec![("a.php", 3)],
+            vec![("a.php", 4)],
+            vec![("b.php", 2)],
+            vec![("b.php", 3)],
+            vec![("sub/c.php", 2)],
+            vec![("sub/c.php", 0)],
+            vec![("sub/c.php", 1)],
+            vec![("a.php", 5), ("b.php", 5), ("d.js", 2)],
+            vec![("e.py", 2), ("d.js", 3)],
+            vec![("f.php", 0), ("sub/g.php", 3)],
+            vec![("a.php", 1), ("a.php", 2)],
+            vec![("a.php", 6)],
+            vec![("a.php", 2)],
+        ];
+        let mut seed: u64 = 0x5eed;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..120 {
+            let k = 1 + next(3);
+            steps.push((0..k).map(|_| (files[next(files.len())], next(7))).collect());
+        }
+        for (n, step) in steps.iter().enumerate() {
+            for (f, v) in step {
+                write(f, *v);
+            }
+            let changed: Vec<&str> = step.iter().map(|s| s.0).collect();
+            ix = update(&ix, &changed);
+            assert_same(&ix, &build(&root, &settings), &format!("étape {n} {step:?}"));
+        }
+        // Un fichier signalé sans avoir changé : tout est partagé.
+        let same = update(&ix, &["a.php"]);
+        assert!(Arc::ptr_eq(&same.symbols, &ix.symbols) && Arc::ptr_eq(&same.hierarchy, &ix.hierarchy) && Arc::ptr_eq(&same.refs, &ix.refs) && Arc::ptr_eq(&same.names, &ix.names));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// Les déclarations d'un nom par dichotomie : les mêmes, dans le même ordre, que par le
     /// parcours de tous les symboles.
     #[test]
@@ -876,7 +1278,7 @@ mod tests {
             ("c.js", "function getUser() {}\nclass Kelvin { \u{212a}elvin() {} kelvin() {} run() {} }\n"),
         ]);
         assert!(ix.symbols.len() > 8);
-        let mut names: Vec<String> = ix.symbols.iter().map(|s| s.name.clone()).collect();
+        let mut names: Vec<String> = ix.symbols.iter().map(|s| s.name.to_string()).collect();
         names.extend(["GetUser", "getuser", "$getUser", "RUN", "ÉCLAIR", "éclair", "Éclair", "kelvin", "KELVIN", "", "$", "zz", "get"].map(String::from));
         for n in &names {
             let fast: Vec<*const SymbolRef> = ix.lookup(n).into_iter().map(|s| s as *const _).collect();
@@ -888,8 +1290,8 @@ mod tests {
 
     #[test]
     fn names_by_prefix_ignore_case() {
-        let n = Names::new(["getUser", "GetUsers", "get", "Getaway", "setUser", "Éclair", "éclat", "zeta"].map(String::from).to_vec());
-        let mut got: Vec<&str> = n.with_prefix("getu").map(String::as_str).collect();
+        let n = Names::new(["getUser", "GetUsers", "get", "Getaway", "setUser", "Éclair", "éclat", "zeta"].map(Arc::from).to_vec());
+        let mut got: Vec<&str> = n.with_prefix("getu").map(|n| &**n).collect();
         got.sort();
         assert_eq!(got, ["GetUsers", "getUser"]);
         assert_eq!(n.with_prefix("get").count(), 4);
@@ -967,7 +1369,7 @@ mod tests {
         assert!(ix.symbols.len() >= 18);
         let key = |s: &SymbolRef| (s.name.clone(), s.path.clone(), s.line);
         assert!(ix.symbols.windows(2).all(|w| key(&w[0]) <= key(&w[1])), "{:?}", ix.symbols.iter().map(key).collect::<Vec<_>>());
-        let mut names: Vec<String> = ix.symbols.iter().map(|s| s.name.clone()).collect();
+        let mut names: Vec<Arc<str>> = ix.symbols.iter().map(|s| s.name.clone()).collect();
         names.dedup();
         assert_eq!(ix.names.list, names);
         std::fs::remove_dir_all(&root).ok();

@@ -497,6 +497,8 @@ mod message_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut h = Harness::new(&dir, None);
+        // L'indexation finie : ses messages n'arrivent plus au milieu du test.
+        h.settle(std::time::Duration::from_secs(10));
         h.app.message = Some(("premier".into(), false));
         h.frame(Vec::new());
         h.app.message = Some(("The following paths are ignored:\nbatches".into(), true));

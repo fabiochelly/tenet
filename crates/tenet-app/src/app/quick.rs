@@ -112,7 +112,7 @@ impl App {
                 }
                 // define() et `const` du projet (PHP) : l'index sait dans quel fichier.
                 let index = index?;
-                for s in index.lookup(name).into_iter().filter(|s| s.kind == SymbolKind::Constant && s.name == *name).take(3) {
+                for s in index.lookup(name).into_iter().filter(|s| s.kind == SymbolKind::Constant && *s.name == **name).take(3) {
                     let Some(src) = self.quick_source(&s.path) else { continue };
                     if let Some(i) = quickinfo::global(src.lang, src.tree.root_node(), src.text.as_bytes(), name) {
                         return Some(at(&src, i));

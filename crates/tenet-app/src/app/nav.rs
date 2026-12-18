@@ -366,7 +366,7 @@ impl App {
 
     /// Le symbole sous le curseur de l'onglet actif, vu par l'inférence de types : `f` reçoit
     /// l'inférence, la racine de l'arbre et l'octet du curseur.
-    pub(super) fn with_infer<R>(&mut self, pos: Option<usize>, f: impl FnOnce(&Infer, tenet_core::tree_sitter::Node, usize, &Hierarchy, Family, Option<&Path>) -> Option<R>) -> Option<R> {
+    pub(super) fn with_infer<R>(&mut self, pos: Option<usize>, f: impl for<'t> FnOnce(&Infer<'t>, tenet_core::tree_sitter::Node<'t>, usize, &Hierarchy, Family, Option<&Path>) -> Option<R>) -> Option<R> {
         let index = self.indexer.current()?;
         let root = self.root.clone();
         let t = self.editor()?;
@@ -925,8 +925,16 @@ bar();
             let got = h.app.active_diagnostics();
             let Some(super::Tab::Editor(t)) = h.app.tabs.get(h.app.active) else { panic!("pas d'éditeur") };
             assert!(!t.syntax.1.is_empty(), "pas d'erreur de syntaxe");
+            // Les résultats posés plus haut sont toujours là : aucun analyseur réel n'a écrit
+            // par-dessus (l'inspection du fichier, finie avant grâce à `settle`).
+            assert_eq!(h.app.raw_diags.get(&file).and_then(|m| m.get("tenet")).map(Vec::len), Some(2), "diagnostics « tenet » remplacés");
             let want = h.app.compute_active_diagnostics(t, true);
-            assert!(want.len() >= 5);
+            // Au moins ceux posés ici et les erreurs de syntaxe, après les règles (familles
+            // fondues, la ligne en cours de frappe cachée) : Mago 1:0, tenet 2:0, syntaxe 2:11,
+            // puis hors frappe Mago 5:0, syntaxe 5:5, tenet 5:5. Les vrais analyseurs (Mago s'il
+            // est installé, code inutilisé) en ajoutent quand ils ont répondu : le seuil n'en
+            // dépend pas (il en dépendait, et sur une machine chargée Mago répondait trop tard).
+            assert!(want.len() >= if typing { 3 } else { 6 }, "frappe : {typing} : {want:?}");
             assert_eq!(format!("{:?}", *got), format!("{want:?}"), "frappe : {typing}");
         }
         let _ = std::fs::remove_dir_all(&dir);

@@ -760,6 +760,8 @@ struct Reparse {
     edits: Vec<InputEdit>,
     /// La fenêtre d'un texte qu'on range : elle rendra aussi le parcours du fichier.
     seeded: bool,
+    /// La durée de l'analyse (µs), écrite par son fil ; u64::MAX : pas mesurée (fenêtre).
+    took: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// L'arbre complet d'un texte tenu en fenêtre (rangé, ou juste ouvert ; voir `window`), analysé
@@ -794,6 +796,9 @@ pub struct Syntax {
     /// La dernière analyse sur place a pris plus de SLOW_REPARSE : les suivantes se font sur un
     /// autre fil, même pour un fichier moyen (texte pathologique, grammaire lente).
     slow: bool,
+    /// Analyses sur un autre fil rapides de suite (voir FAST_REPARSE) depuis que `slow` est
+    /// mis : à FAST_STREAK, les suivantes se refont sur place.
+    fast_streak: u8,
     /// Modifications reportées sur l'arbre depuis la dernière analyse lancée.
     edits: usize,
     /// Plus de MAX_TRACKED_EDITS modifications : l'arbre n'est plus tenu à jour, la prochaine
@@ -835,7 +840,17 @@ impl Drop for Syntax {
 const MAX_TRACKED_EDITS: usize = 1000;
 
 /// Au-delà, une analyse ralentirait la frappe.
-const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
+const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Un fichier moyen passé sur un autre fil (`slow`) y reste tant que ses analyses ne sont pas
+/// redevenues rapides : FAST_STREAK de suite sous FAST_REPARSE, il revient sur place. Sans
+/// retour, une seule analyse lente (une parenthèse ouverte au milieu d'un fichier de 2 600
+/// lignes : reprise sur erreur de 30 M d'instructions, ou un moment de machine chargée) le
+/// laissait sur l'autre fil pour toute la session : chaque frappe faisait alors deux versions
+/// du texte (la modification, puis l'arbre adopté), et tout ce qui en dépend (couleurs,
+/// structure, erreurs de syntaxe, code inutilisé…) se refaisait deux fois.
+const FAST_REPARSE: std::time::Duration = std::time::Duration::from_millis(1);
+const FAST_STREAK: u8 = 3;
 
 /// L'arbre d'une fenêtre remplacée (déplacée, ou réanalysée après une frappe) est libéré sur un
 /// autre fil : des centaines de milliers de nœuds, plusieurs ms qui figeraient une image.
@@ -891,6 +906,7 @@ impl Syntax {
             job: None,
             stale: false,
             slow: false,
+            fast_streak: 0,
             edits: 0,
             untracked: false,
             window,
@@ -973,6 +989,7 @@ impl Syntax {
         // Un petit fichier reste analysé sur place (une machine chargée ne doit pas le
         // faire basculer).
         self.slow = rope.len_bytes() > 32 * 1024 && t.elapsed() > SLOW_REPARSE;
+        self.fast_streak = 0;
     }
 
     /// Reprend l'arbre analysé sur un autre fil (true : il a remplacé l'ancien, ou le parcours
@@ -999,6 +1016,15 @@ impl Syntax {
         if let Some(job) = &self.job {
             let Some((tree, win)) = job.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return adopted };
             let job = self.job.take().unwrap();
+            // Un fichier moyen redevenu rapide à analyser revient sur place (voir FAST_REPARSE).
+            let took = job.took.load(std::sync::atomic::Ordering::Relaxed);
+            if self.slow && self.window.is_none() && took != u64::MAX {
+                self.fast_streak = if took < FAST_REPARSE.as_micros() as u64 { self.fast_streak + 1 } else { 0 };
+                if self.fast_streak >= FAST_STREAK && rope.len_bytes() <= ASYNC_REPARSE_BYTES {
+                    self.slow = false;
+                    self.fast_streak = 0;
+                }
+            }
             let moved = win.is_some();
             if let Some(mut tree) = tree {
                 // Les modifications faites pendant l'analyse : reportées, et à réanalyser (trop
@@ -1046,6 +1072,7 @@ impl Syntax {
             return adopted;
         }
         let slot: std::sync::Arc<std::sync::Mutex<Option<Parsed>>> = Default::default();
+        let took = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let (out, rope) = (slot.clone(), rope.clone());
         match window {
             // Une nouvelle fenêtre autour de la vue : ses points de reprise d'abord (cherchés au
@@ -1075,14 +1102,17 @@ impl Syntax {
                 self.stale = false;
                 let old = self.base().cloned();
                 let ranges = self.window.as_ref().map(|w| w.span.ranges()).unwrap_or_default();
+                let took = took.clone();
                 std::thread::spawn(move || {
                     let mut parser = Parser::new();
+                    let t = std::time::Instant::now();
                     let tree = parser.set_language(&lang).ok().and_then(|_| parse_ranges(language, &mut parser, &rope, old.as_ref(), &ranges));
+                    took.store(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                     *out.lock().unwrap_or_else(|e| e.into_inner()) = Some((tree, None));
                 });
             }
         }
-        self.job = Some(Reparse { slot, edits: Vec::new(), seeded });
+        self.job = Some(Reparse { slot, edits: Vec::new(), seeded, took });
         adopted
     }
 
@@ -1496,6 +1526,53 @@ fn paint_injection(paint: &mut [u8], start_byte: usize, rope: &Rope, node: Node,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un fichier moyen passé sur un autre fil après une analyse lente revient sur place quand
+    /// ses analyses redeviennent rapides (FAST_STREAK de suite), au lieu d'y rester.
+    #[test]
+    fn a_medium_file_comes_back_from_the_other_thread() {
+        let mut text = String::from("<?php\n");
+        while text.len() < 48 * 1024 {
+            text.push_str("function f() { return [1, 2, 3]; }\n");
+        }
+        text.push_str("// fin\n");
+        let mut rope = Rope::from_str(&text);
+        let mut syntax = Syntax::new(Language::Php, &rope).unwrap();
+        // Comme après une analyse lente (machine chargée, reprise sur erreur).
+        syntax.slow = true;
+        let mut async_parses = 0;
+        // Des essais de reste : sur une machine chargée, une analyse rapide peut dépasser
+        // FAST_REPARSE en heure réelle (la série repart alors de zéro).
+        let mut back = false;
+        for _ in 0..300 {
+            // Une lettre de plus dans le commentaire de la fin.
+            let at = rope.len_bytes() - 1;
+            let row = rope.len_lines() - 2;
+            let col = at - rope.line_to_byte(row);
+            rope.insert(rope.byte_to_char(at), "x");
+            let p = |c| tree_sitter::Point { row, column: c };
+            syntax.edit(&InputEdit { start_byte: at, old_end_byte: at, new_end_byte: at + 1, start_position: p(col), old_end_position: p(col), new_end_position: p(col + 1) });
+            syntax.reparse(&rope);
+            assert!(syntax.job.is_some(), "analysé sur place alors que lent");
+            async_parses += 1;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !syntax.poll(&rope) {
+                assert!(std::time::Instant::now() < until, "analyse jamais rendue");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Revenu : la suivante se fait sur place (elle peut le renvoyer sur l'autre fil si
+            // la machine est assez chargée pour qu'elle dépasse SLOW_REPARSE, sans importance ici).
+            if !syntax.slow {
+                back = true;
+                syntax.reparse(&rope);
+                assert!(syntax.job.is_none(), "analysé sur place");
+                break;
+            }
+        }
+        assert!(back, "toujours sur l'autre fil après {async_parses} analyses");
+        assert!(async_parses >= FAST_STREAK as usize, "{async_parses}");
+        assert!(syntax.tree().is_some_and(|t| !t.root_node().has_error()));
+    }
 
     /// La requête réduite aux chaînes trouve exactement les mêmes chaînes SQL que la requête de
     /// coloration entière (chaînes imbriquées, interpolées, heredoc, nowdoc, concaténées).

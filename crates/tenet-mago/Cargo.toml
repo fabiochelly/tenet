@@ -14,10 +14,12 @@ mago-analyzer = "=1.65.1"
 mago-php-version = "=1.65.1"
 mago-syntax = "=1.65.1"
 mago-allocator = "=1.65.1"
+mago-span = "=1.65.1"
 serde_json = "1.0.157"
 zstd = "0.13"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rayon = "1.10"
+foldhash = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = "0.7.0"

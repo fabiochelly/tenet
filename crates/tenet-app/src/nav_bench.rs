@@ -125,7 +125,7 @@ fn most_cited(index: &ProjectIndex, n: usize) -> Vec<(Option<String>, String, us
         .iter()
         .filter(|s| s.path.extension().is_some_and(|e| e == "php") && matches!(s.kind, tenet_core::index::SymbolKind::Function | tenet_core::index::SymbolKind::Method))
         .filter(|s| s.name.len() > 2 && seen.insert((s.container.clone(), s.name.clone())))
-        .map(|s| (s.container.clone(), s.name.clone(), files_by_name.get(s.name.to_ascii_lowercase().as_str()).copied().unwrap_or(0)))
+        .map(|s| (s.container.as_deref().map(String::from), s.name.to_string(), files_by_name.get(s.name.to_ascii_lowercase().as_str()).copied().unwrap_or(0)))
         .collect();
     out.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
     // Une fonction et des méthodes.
@@ -245,6 +245,10 @@ fn nav_bench() {
         let ti = thread_instr();
         let (mut rope_i, mut parse_i, mut refs_i) = (0.0, 0.0, 0.0);
         let mut worst: Vec<(f64, PathBuf, usize)> = Vec::new();
+        let mut all = std::collections::hash_map::DefaultHasher::new();
+        // TENET_BENCH_REFS_OUT=<fichier> : les empreintes de chaque fichier.
+        let dump_to = std::env::var_os("TENET_BENCH_REFS_OUT");
+        let mut dump = dump_to.as_ref().map(|_| String::new());
         for (rel, text) in &texts {
             let a = ti.now();
             let rope = tenet_core::Rope::from_str(text);
@@ -253,15 +257,27 @@ fn nav_bench() {
             let c = ti.now();
             let fns = |n: &str| index.function_ret(n);
             let types = tenet_core::hierarchy::ProjectTypes { h: &index.hierarchy, family: Family::Php, fn_ret: &fns };
-            std::hint::black_box(tenet_core::usages::file_refs(lang, syntax.tree().unwrap().root_node(), text.as_bytes(), &types));
+            let refs = std::hint::black_box(tenet_core::usages::file_refs(lang, syntax.tree().unwrap().root_node(), text.as_bytes(), &types));
             let d = ti.now();
+            // L'empreinte des références (hors mesure), fichier par fichier : à comparer avant et
+            // après un changement de l'inférence.
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{refs:?}").hash(&mut h);
+            let fp = h.finish();
+            fp.hash(&mut all);
+            if let Some(out) = dump.as_mut() {
+                out.push_str(&format!("{} {fp:016x}\n", rel.display()));
+            }
             rope_i += b - a;
             parse_i += c - b;
             refs_i += d - c;
             worst.push((d - c, rel.clone(), text.len()));
         }
         worst.sort_by(|a, b| b.0.total_cmp(&a.0));
-        println!("analyse de {} fichiers PHP : corde {rope_i:.0} M instr., arbre {parse_i:.0} M, références {refs_i:.0} M ; les pires : {:?}", texts.len(), &worst[..worst.len().min(8)]);
+        println!("analyse de {} fichiers PHP : corde {rope_i:.0} M instr., arbre {parse_i:.0} M, références {refs_i:.0} M [{:016x}] ; les pires : {:?}", texts.len(), all.finish(), &worst[..worst.len().min(8)]);
+        if let (Some(to), Some(text)) = (dump_to, dump) {
+            std::fs::write(to, text).unwrap();
+        }
     }
 
     if on("usages") {
@@ -373,7 +389,7 @@ fn nav_bench() {
 
     if on("declaration") {
         // Ctrl-B : les déclarations de chaque nom de symbole distinct (un sur cinquante).
-        let names: Vec<String> = index.symbols.iter().step_by(50).map(|s| s.name.clone()).collect();
+        let names: Vec<String> = index.symbols.iter().step_by(50).map(|s| s.name.to_string()).collect();
         measure(&format!("lookup de {} noms", names.len()), rounds, &instr, &mut || {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             for n in &names {

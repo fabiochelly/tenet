@@ -244,7 +244,7 @@ impl App {
             }
             Language::Python | Language::JavaScript | Language::TypeScript | Language::Tsx => {
                 let py = lang == Language::Python;
-                for s in index.symbols.iter().filter(|s| s.name == name && s.container.is_none()) {
+                for s in index.symbols.iter().filter(|s| *s.name == *name && s.container.is_none()) {
                     if current.as_deref() == Some(&*s.path) {
                         continue;
                     }
@@ -258,9 +258,9 @@ impl App {
                         if parts.last().is_some_and(|l| l == "__init__") {
                             parts.pop();
                         }
-                        crate::smart::Import::Py { module: parts.join("."), name: s.name.clone() }
+                        crate::smart::Import::Py { module: parts.join("."), name: s.name.to_string() }
                     } else {
-                        crate::smart::Import::Js { source: crate::smart::js_relative(current.as_deref(), &s.path), name: s.name.clone() }
+                        crate::smart::Import::Js { source: crate::smart::js_relative(current.as_deref(), &s.path), name: s.name.to_string() }
                     };
                     let label = match &imp {
                         crate::smart::Import::Py { module, name } => format!("from {module} import {name}"),
