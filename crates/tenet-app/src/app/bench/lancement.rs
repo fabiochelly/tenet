@@ -98,10 +98,16 @@ fn bench_lancement() {
     };
     let mut h = Harness::new(&root, open.as_deref());
     let (mut index_ms, mut inspect_ms, mut counts_ms) = (None, None, None);
+    // Les messages du pied de fenêtre, dans l'ordre où ils s'affichent.
+    let mut shown: Vec<(f64, String)> = Vec::new();
     let until = Instant::now() + Duration::from_secs(120);
     while Instant::now() < until {
         h.frame(Vec::new());
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let now = h.app.message.as_ref().map(|(m, e)| format!("{}{}", if *e { "[erreur] " } else { "" }, m.lines().next().unwrap_or(""))).unwrap_or_default();
+        if shown.last().map(|s| &s.1) != Some(&now) {
+            shown.push((ms, now));
+        }
         if index_ms.is_none() && h.app.indexer.current().is_some() && !h.app.indexer.is_busy() {
             index_ms = Some(ms);
         }
@@ -170,6 +176,10 @@ fn bench_lancement() {
         for (mb, stack) in prof {
             lines.push(format!("   {mb:>7.2} Mo  {stack}"));
         }
+    }
+    lines.push(format!("messages du pied ({}) :", shown.len()));
+    for (ms, m) in &shown {
+        lines.push(format!("   {ms:>7.0} ms  {}", if m.is_empty() { "(aucun)" } else { m }));
     }
     println!("\n== lancement\n{}", lines.join("\n"));
     if let Ok(f) = std::env::var("TENET_BENCH_OUT") {

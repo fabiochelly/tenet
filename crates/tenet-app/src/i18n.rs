@@ -600,6 +600,8 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Branches distantes", "Remote branches", "Ramas remotas"),
     ("Mises de côté", "Stashes", "Stashes"),
     ("Git", "Git", "Git"),
+    ("index du projet", "project index", "índice del proyecto"),
+    ("{} : démarrage", "{}: starting", "{}: iniciando"),
     (" / {} symboles", " / {} symbols", " / {} símbolos"),
     ("Contrôles du fichier", "File checks", "Comprobaciones del archivo"),
     ("Tous les contrôles", "All checks", "Todas las comprobaciones"),

@@ -1316,6 +1316,14 @@ pub struct App {
     /// Les messages passés dans le pied de fenêtre (le plus récent à la fin) : un message est
     /// vite remplacé par le suivant, le panneau les garde tous. (heure, texte, erreur)
     message_log: std::collections::VecDeque<(String, String, bool)>,
+    /// Le travail de fond en cours (index, serveurs de langage, analyseurs) : la fin du
+    /// dernier vu, et leur liste. Gardé un instant entre deux travaux qui s'enchaînent : la
+    /// bulle des messages n'apparaît qu'une fois tout fini, sans clignoter.
+    busy_shown: Option<(Instant, Vec<String>)>,
+    /// Le lancement est fini (son travail de fond vu, puis terminé) : la bulle des messages
+    /// peut paraître. Avant, rien, même dans les premières images où rien n'a encore démarré.
+    launch_settled: bool,
+    launched_at: Instant,
     /// Le refus d'une refactorisation, en bulle près du curseur (voir `refactor::Refusal`).
     refusal: Option<refactor::Refusal>,
     tree: Tree,
@@ -1629,6 +1637,9 @@ impl App {
             message_open: false,
             message_hit: Rect::NOTHING,
             message_log: std::collections::VecDeque::new(),
+            busy_shown: None,
+            launch_settled: false,
+            launched_at: Instant::now(),
             refusal: None,
             tree: Tree::default(),
             show_tree: true,
@@ -6872,7 +6883,7 @@ impl App {
                 crate::magod::Event::Ready(n, ms) => {
                     self.tool_ms.insert(crate::magod::SOURCE, ms);
                     self.tool_errors.remove(crate::magod::SOURCE);
-                    self.message = Some((tr!("Mago : {} fichiers PHP analysés en {} ms, suivis en direct", n, ms), false));
+                    self.note(tr!("Mago : {} fichiers PHP analysés en {} ms, suivis en direct", n, ms), false);
                     // Les textes non enregistrés déjà ouverts.
                     let open: Vec<(PathBuf, String)> = self
                         .tabs
@@ -9162,6 +9173,7 @@ impl App {
         self.log_message();
         let mut undo_level = false;
         let mut open_message = false;
+        let mut footer_cmd: Option<Cmd> = None;
         // Essais : TENET_TEST_IGNORE=chemin l'ajoute au .gitignore (une fois).
         if let Some(p) = std::env::var_os("TENET_TEST_IGNORE")
             && self.git_status.lock().unwrap().is_some()
@@ -9226,12 +9238,41 @@ impl App {
             {
                 self.tests.panel = !self.tests.panel;
             }
+            // Ce qui travaille en fond (index, serveurs de langage, analyseurs) : rien ne
+            // s'affiche, mais la bulle des messages attend la fin.
             let running: std::collections::BTreeSet<&str> = self.linter.running.keys().map(|(_, t)| *t).collect();
-            if !running.is_empty() {
-                ui.label(RichText::new(format!("{}…", running.into_iter().collect::<Vec<_>>().join(", "))).size(12.0).color(theme::ACCENT_TEXT));
-            }
+            let mut busy: Vec<String> = Vec::new();
             if self.indexer.is_busy() {
-                ui.label(RichText::new(t("indexation…")).size(12.0).color(theme::ACCENT_TEXT));
+                busy.push(t("index du projet").to_string());
+            }
+            for (name, work) in self.lsp.status() {
+                match work {
+                    Some(w) if w.is_empty() => busy.push(tr!("{} : démarrage", name)),
+                    Some(w) => busy.push(format!("{name} : {w}")),
+                    None => {}
+                }
+            }
+            busy.extend(running.iter().map(|r| r.to_string()));
+            // Gardé 150 ms après le dernier travail vu : les travaux du lancement s'enchaînent
+            // (index, serveur de langage, analyseurs) : la bulle ne clignote pas entre eux.
+            const HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+            let now = Instant::now();
+            if crate::prof::startup_enabled() && self.busy_shown.as_ref().map_or(!busy.is_empty(), |b| b.1 != busy) {
+                crate::prof::startup(&format!("pied : travail de fond {busy:?}"));
+            }
+            if !busy.is_empty() {
+                self.busy_shown = Some((now, busy));
+            } else if self.busy_shown.as_ref().is_some_and(|b| now.duration_since(b.0) >= HOLD) {
+                self.busy_shown = None;
+                self.launch_settled = true;
+            } else if self.busy_shown.is_none() && !self.launch_settled && self.launched_at.elapsed() > std::time::Duration::from_secs(2) {
+                // Rien à faire au lancement (pas de PHP, pas de serveur…).
+                self.launch_settled = true;
+            }
+            // Rien ne s'affiche pendant ce travail : quand il est fini, la bulle des messages
+            // apparaît à gauche.
+            if let Some((last, ..)) = &self.busy_shown {
+                ui.ctx().request_repaint_after(HOLD.saturating_sub(now.duration_since(*last)).max(std::time::Duration::from_millis(50)));
             }
             // Autocomplétion par une IA distante : discret, plus vif pendant une demande.
             if let Some(ai) = &self.ai
@@ -9240,16 +9281,6 @@ impl App {
                 let busy = ai.busy();
                 let text = if busy { tr!("IA : {}…", p.name()) } else { tr!("IA : {}", p.name()) };
                 ui.label(RichText::new(text).size(12.0).color(if busy { theme::ACCENT_TEXT } else { theme::FAINT })).on_hover_text(t("Autocomplétion par une IA distante (réglage ai_completion_provider) : quelques lignes autour du curseur lui sont envoyées"));
-            }
-            // Les serveurs de langage : seulement pendant qu'ils travaillent (démarrage,
-            // indexation) ; au repos, leur nom n'apprend rien.
-            for (name, work) in self.lsp.status() {
-                let text = match work {
-                    Some(w) if w.is_empty() => tr!("{} : démarrage…", name),
-                    Some(w) => format!("{name} : {w}"),
-                    None => continue,
-                };
-                ui.label(RichText::new(text).size(12.0).color(theme::ACCENT_TEXT)).on_hover_text(t("Serveur de langage (LSP)"));
             }
             if let Some(db) = &self.sql_db {
                 use crate::editor::SqlState;
@@ -9328,9 +9359,15 @@ impl App {
                         open_message = true;
                     }
                 });
-            } else if !self.message_log.is_empty() {
-                // Plus de message : les précédents restent à un clic.
-                let r = ui.add(egui::Label::new(RichText::new("🕘").size(12.0).color(theme::FAINT)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Messages précédents"));
+            } else if self.launch_settled {
+                // Plus de message, et le lancement fini : une bulle, les messages à un clic. Rien
+                // avant : ni « indexation », ni serveur qui démarre ; ensuite elle reste, même
+                // quand un analyseur repasse (elle clignotait). Une alerte (failles trouvées au
+                // lancement…) s'affiche en rouge dans le panneau.
+                let (rect, r) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                let color = if r.hovered() { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.5) };
+                icons::paint(ui.painter(), Icon::Message, rect.shrink(1.0), color);
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Messages"));
                 if r.clicked() {
                     open_message = true;
                 }
@@ -9359,10 +9396,15 @@ impl App {
                     if t.doc.sels.len() > 1 {
                         ui.label(RichText::new(format!("{} curseurs", t.doc.sels.len())).size(12.0).color(theme::ACCENT_TEXT));
                     }
-                    ui.label(RichText::new(format!("{}:{}", line + 1, col + 1)).size(12.0).color(theme::MUTED));
+                    if ui.add(egui::Label::new(RichText::new(format!("{}:{}", line + 1, col + 1)).size(12.0).color(theme::MUTED)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(commands::with_keys(crate::i18n::t("Ligne…"), Cmd::GotoLine)).clicked() {
+                        footer_cmd = Some(Cmd::GotoLine);
+                    }
                 }
                 if let Some(idx) = self.indexer.current() {
-                    ui.label(RichText::new(tr!("{} symboles", idx.symbols.len())).size(12.0).color(theme::FAINT)).on_hover_text(tr!("{} fichiers indexés en {} ms", idx.files.len(), idx.ms));
+                    let tip = format!("{}\n{}", tr!("{} fichiers indexés en {} ms", idx.files.len(), idx.ms), commands::with_keys(t("Symbole du projet…"), Cmd::GotoSymbol));
+                    if ui.add(egui::Label::new(RichText::new(tr!("{} symboles", idx.symbols.len())).size(12.0).color(theme::FAINT)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                        footer_cmd = Some(Cmd::GotoSymbol);
+                    }
                 }
             });
         });
@@ -9373,7 +9415,22 @@ impl App {
         if open_message {
             self.message_open = !self.message_open;
         }
+        if let Some(cmd) = footer_cmd {
+            let ctx = ui.ctx().clone();
+            self.run(&ctx, cmd);
+        }
         self.message_detail(ui.ctx(), ui.max_rect());
+    }
+
+    /// Un message d'un travail de fond (Mago prêt, failles des dépendances trouvées au
+    /// lancement…) : rien dans le pied de fenêtre, seulement l'historique des messages (🕘),
+    /// en alerte si `alert`. Au lancement, seul « indexation… » s'affiche.
+    pub(crate) fn note(&mut self, msg: String, alert: bool) {
+        let now = crate::ai::now_text().get(11..19).unwrap_or("").to_string();
+        self.message_log.push_back((now, msg, alert));
+        if self.message_log.len() > 100 {
+            self.message_log.pop_front();
+        }
     }
 
     /// Note le message du pied de fenêtre s'il a changé : le panneau garde les 100 derniers.
@@ -9407,21 +9464,25 @@ impl App {
         let past: Vec<(String, String, bool)> = self.message_log.iter().rev().skip(skip).cloned().collect();
         let now_time = self.message_log.back().filter(|_| skip == 1).map(|e| e.0.clone()).unwrap_or_default();
         let text_of = |ui: &mut Ui, msg: &str, error: bool, time: &str| {
+            ui.add_space(3.0);
             ui.horizontal_top(|ui| {
-                if error {
-                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    crate::diagview::badge(ui.painter(), r.center(), 11.0, Severity::Error);
-                }
+                // Une pastille pour chaque message (rouge pour une erreur) : les heures restent
+                // alignées.
+                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                crate::diagview::sev_icon(ui.painter(), r.shrink(0.5), if error { Severity::Error } else { Severity::Info }, error);
                 if !time.is_empty() {
                     ui.label(RichText::new(time).monospace().size(11.0).color(theme::FAINT));
                 }
                 ui.add(egui::Label::new(RichText::new(msg).monospace().size(12.0).color(theme::TEXT)).wrap().selectable(true));
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if ui.small_button("⎘").on_hover_text(t("Copier")).clicked() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                    icons::paint(ui.painter(), Icon::Copy, r.shrink(1.5), if resp.hovered() { theme::TEXT } else { theme::FAINT });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Copier")).clicked() {
                         ui.ctx().copy_text(msg.to_string());
                     }
                 });
             });
+            ui.add_space(3.0);
         };
         let resp = egui::Area::new(egui::Id::new("status-message-detail"))
             .pivot(egui::Align2::LEFT_BOTTOM)
