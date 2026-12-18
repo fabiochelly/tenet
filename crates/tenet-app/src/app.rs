@@ -75,6 +75,9 @@ struct EditorTab {
     sigs_job: Option<(u64, SigsSlot)>,
     /// (version, curseur) de la dernière recherche d'appel.
     param_key: (u64, usize),
+    /// Cette recherche s'est faite avec les signatures d'une version précédente (gros fichier,
+    /// voir `update_param_popup`) : refaite à l'arrivée des nouvelles.
+    param_stale: bool,
     /// IA : dernière version vue, demande programmée (échéance, version, curseur), demande
     /// en cours (numéro, curseur, version).
     ai_seen: u64,
@@ -243,7 +246,7 @@ type SqlJob = (PathBuf, u64, u64, Arc<Mutex<Option<Vec<Diagnostic>>>>);
 
 impl EditorTab {
     fn new(doc: Document) -> Self {
-        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), edited_at: None, seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None), timeline: None }
+        Self { doc, view: EditorView::default(), syntax: (u64::MAX, Vec::new()), edited_at: None, seen_version: 0, lint_due: None, sigs: (u64::MAX, Default::default()), sigs_at: Instant::now(), sigs_job: None, param_key: (u64::MAX, usize::MAX), param_stale: false, ai_seen: 0, ai_due: None, ai_req: None, linted: false, blame: None, blame_shown: (None, 0, Instant::now()), marks_version: u64::MAX, git_base: None, git_changes: (u64::MAX, Vec::new(), None), git_job: None, disk: None, nav: Default::default(), scopes: (u64::MAX, None), timeline: None }
     }
 }
 
@@ -3145,14 +3148,33 @@ impl App {
     /// curseur bougent. `force` (Ctrl-Maj-P) la rouvre après un Échap.
     /// Rend (curseur, parenthèse de l'appel) quand le serveur de langage est à interroger :
     /// un nouvel appel dans un langage sans documentation intégrée (Python).
-    fn update_param_popup(t: &mut EditorTab, root: &Path, index: Option<&crate::project::ProjectIndex>, enabled: bool, force: bool) -> Option<(usize, usize)> {
-        let key = (t.doc.version(), t.doc.primary().head);
-        if (key == t.param_key && !force) || !(enabled || force) {
+    ///
+    /// Les signatures d'un gros fichier (voir `tab_sigs_relaxed`) ne sont pas recalculées ici à
+    /// chaque frappe : un appel que l'aide ne connaît pas (méthode d'un autre fichier, fonction
+    /// pas encore écrite) parcourait tout le fichier à chaque lettre tapée entre ses
+    /// parenthèses (3,3 ms d'image sur 4 700 lignes de PHP). Celles d'il y a au plus 300 ms
+    /// servent, et la recherche est refaite à l'arrivée des nouvelles. Ctrl-Maj-P (`force`)
+    /// attend les signatures à jour.
+    fn update_param_popup(t: &mut EditorTab, ctx: &egui::Context, root: &Path, index: Option<&crate::project::ProjectIndex>, enabled: bool, force: bool) -> Option<(usize, usize)> {
+        if !(enabled || force) {
             return None;
         }
+        let key = (t.doc.version(), t.doc.primary().head);
+        let moved = key != t.param_key;
+        if !moved && !force {
+            if !t.param_stale {
+                return None;
+            }
+            // Les signatures attendues sont-elles arrivées ?
+            let _ = Self::tab_sigs_relaxed(t, ctx);
+            if t.sigs.0 != t.doc.version() {
+                return None;
+            }
+        }
         t.param_key = key;
+        t.param_stale = false;
         // La documentation de Ctrl-Q suit le curseur : elle se ferme s'il bouge.
-        if t.view.doc_popup.as_ref().is_some_and(|d| !d.hover) {
+        if (moved || force) && t.view.doc_popup.as_ref().is_some_and(|d| !d.hover) {
             t.view.doc_popup = None;
         }
         let head = t.doc.primary().head;
@@ -3176,7 +3198,9 @@ impl App {
             p.arg = Some(call.arg);
             return None;
         }
-        let sigs = Self::tab_sigs(t);
+        let big = (t.doc.outline_heavy() || t.doc.rope.len_bytes() > 32 * 1024) && !t.doc.awaits_syntax();
+        let sigs = if big && !force { Self::tab_sigs_relaxed(t, ctx) } else { Self::tab_sigs(t) };
+        t.param_stale = big && !force && t.doc.simplified.is_none() && t.sigs.0 != t.doc.version();
         let lang = t.doc.language;
         let entries = crate::docpop::for_call(lang, &call, &sigs, &Self::rel_path(root, t), index);
         t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false, short: false, quick: None, url: None });
@@ -3752,7 +3776,7 @@ impl App {
             Cmd::ParameterInfo => {
                 let (index, root, enabled) = (self.indexer.current(), self.root.clone(), self.settings.parameter_hints);
                 if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
-                    let ask = Self::update_param_popup(t, &root, index.as_deref(), enabled, true);
+                    let ask = Self::update_param_popup(t, ctx, &root, index.as_deref(), enabled, true);
                     if let Some((head, open)) = ask
                         && let Some(p) = t.doc.path.clone()
                         && self.lsp.signature_help(ctx, &p, &t.doc, head, open)
@@ -8618,7 +8642,7 @@ impl App {
                 }
                 let index = self.indexer.current();
                 if focused {
-                    if let Some((head, open)) = Self::update_param_popup(t, &self.root, index.as_deref(), self.settings.parameter_hints, false)
+                    if let Some((head, open)) = Self::update_param_popup(t, &ctx, &self.root, index.as_deref(), self.settings.parameter_hints, false)
                         && let Some(p) = t.doc.path.clone()
                     {
                         self.lsp.signature_help(&ctx, &p, &t.doc, head, open);
@@ -12647,6 +12671,58 @@ fn run_filter(prog: &str, args: &[String], input: &str) -> Option<String> {
     let out = child.wait_with_output().ok()?;
     let _ = writer.join();
     (out.status.success() && !out.stdout.is_empty()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod param_tests {
+    use super::bench::Harness;
+    use std::time::Duration;
+
+    /// Aide aux paramètres dans un fichier de plus de 32 Ko : les signatures du fichier ne sont
+    /// pas recalculées à chaque lettre tapée dans un appel, mais un appel d'une fonction du
+    /// fichier l'ouvre, et une fonction écrite à l'instant est trouvée dès que les nouvelles
+    /// signatures arrivent.
+    #[test]
+    fn parameter_help_in_big_file() {
+        let dir = std::env::temp_dir().join(format!("tenet-param-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.php");
+        let mut src = String::from("<?php\nfunction main() {\n    \n}\n");
+        for i in 0..800 {
+            src.push_str(&format!("function filler_{i}(int $count, string $label) {{\n    return $count . $label;\n}}\n"));
+        }
+        assert!(src.len() > 32 * 1024);
+        std::fs::write(&file, &src).unwrap();
+        let mut h = Harness::new(&dir, Some(&file));
+        h.open(&file);
+        h.settle(Duration::from_secs(5));
+        let popup = |h: &mut Harness| h.app.editor().unwrap().view.param_popup.as_ref().map(|p| p.entries[0].sig.name.clone());
+        let at_body = |h: &mut Harness| {
+            let t = h.app.editor().unwrap();
+            let p = t.doc.line_end(2);
+            t.doc.set_cursor(p, false);
+        };
+        // Une fonction du fichier.
+        at_body(&mut h);
+        h.text("filler_3(");
+        h.settle(Duration::from_secs(5));
+        assert_eq!(popup(&mut h).as_deref(), Some("filler_3"));
+        h.text("1, ");
+        assert_eq!(popup(&mut h).as_deref(), Some("filler_3"));
+        // Une fonction écrite à l'instant, appelée aussitôt.
+        h.key(egui::Key::Escape, egui::Modifiers::NONE);
+        let t = h.app.editor().unwrap();
+        let end = t.doc.rope.len_chars();
+        t.doc.set_cursor(end, false);
+        h.text("function brand_new(int $zz) {}");
+        at_body(&mut h);
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.text("brand_new(");
+        h.settle(Duration::from_secs(5));
+        assert_eq!(popup(&mut h).as_deref(), Some("brand_new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
