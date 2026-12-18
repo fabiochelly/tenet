@@ -7,7 +7,8 @@
 //! comme le reste de l'index : un nom déclaré deux fois (fichiers en miroir) relie les deux.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::Node;
 
@@ -451,9 +452,11 @@ fn js_type(lang: Language, n: Node, src: &[u8]) -> Option<TypeDecl> {
 /// Un type du projet, avec son fichier (relatif à la racine).
 #[derive(Clone, Debug)]
 pub struct TypeEntry {
-    pub path: PathBuf,
+    /// Partagé par les types du fichier.
+    pub path: Arc<Path>,
     pub family: Family,
-    pub decl: TypeDecl,
+    /// Partagée avec l'index du fichier quand elle en vient (voir [`AsDecl`]).
+    pub decl: Arc<TypeDecl>,
     /// Nom de méthode (clé) → rang dans `decl.methods`.
     methods: HashMap<String, usize>,
 }
@@ -524,13 +527,36 @@ pub struct Hierarchy {
     subs: HashMap<(Family, String), Vec<(usize, Rel)>>,
 }
 
+/// Une déclaration de type à ranger dans la hiérarchie : celles de l'index sont partagées
+/// (`Arc`), les autres copiées.
+pub trait AsDecl {
+    fn shared(&self) -> Arc<TypeDecl>;
+}
+
+impl AsDecl for TypeDecl {
+    fn shared(&self) -> Arc<TypeDecl> {
+        Arc::new(self.clone())
+    }
+}
+
+impl AsDecl for Arc<TypeDecl> {
+    fn shared(&self) -> Arc<TypeDecl> {
+        self.clone()
+    }
+}
+
 impl Hierarchy {
-    pub fn build<'a>(files: impl IntoIterator<Item = (&'a Path, Family, &'a [TypeDecl])>) -> Self {
+    pub fn build<'a, D: AsDecl + 'a>(files: impl IntoIterator<Item = (&'a Path, Family, &'a [D])>) -> Self {
         let mut h = Hierarchy::default();
         for (path, family, decls) in files {
+            if decls.is_empty() {
+                continue;
+            }
+            let path: Arc<Path> = Arc::from(path);
             for d in decls {
+                let d = d.shared();
                 let methods = d.methods.iter().enumerate().map(|(i, m)| (key(family, &m.name), i)).rev().collect();
-                h.types.push(TypeEntry { path: path.to_path_buf(), family, decl: d.clone(), methods });
+                h.types.push(TypeEntry { path: path.clone(), family, decl: d, methods });
             }
         }
         // Ordre stable (fichier, ligne) : les résultats ne dépendent pas de l'ordre des fichiers.
@@ -556,14 +582,14 @@ impl Hierarchy {
     /// Le type de ce nom, celui du fichier `prefer` d'abord.
     pub fn find_one(&self, family: Family, name: &str, prefer: Option<&Path>) -> Option<usize> {
         let all = self.find(family, name);
-        all.iter().copied().find(|&i| Some(self.types[i].path.as_path()) == prefer).or_else(|| all.first().copied())
+        all.iter().copied().find(|&i| Some(&*self.types[i].path) == prefer).or_else(|| all.first().copied())
     }
 
     /// Les types de ce nom : ceux du fichier `prefer` seuls s'il y en a (la classe du fichier
     /// courant), sinon tous (des copies dans d'autres dossiers : une liste de choix).
     pub fn find_preferring(&self, family: Family, name: &str, prefer: Option<&Path>) -> Vec<usize> {
         let all = self.find(family, name);
-        let here: Vec<usize> = all.iter().copied().filter(|&i| Some(self.types[i].path.as_path()) == prefer).collect();
+        let here: Vec<usize> = all.iter().copied().filter(|&i| Some(&*self.types[i].path) == prefer).collect();
         if here.is_empty() { all.to_vec() } else { here }
     }
 
@@ -763,6 +789,7 @@ impl crate::typeinfer::Types for ProjectTypes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn decls(lang: Language, src: &str) -> Vec<TypeDecl> {
         let rope = ropey::Rope::from_str(src);

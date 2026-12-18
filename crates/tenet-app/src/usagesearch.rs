@@ -165,7 +165,7 @@ fn types_print(index: &ProjectIndex) -> u64 {
             continue;
         }
         p.hash(&mut h);
-        let mut types = f.types.clone();
+        let mut types: Vec<tenet_core::hierarchy::TypeDecl> = f.types.iter().map(|t| (**t).clone()).collect();
         for t in &mut types {
             t.line = 0;
             for m in &mut t.methods {
@@ -186,7 +186,7 @@ fn types_print(index: &ProjectIndex) -> u64 {
 /// de ligne, qu'une ligne ajoutée plus haut décale.
 fn types_unchanged(a: &tenet_core::index::FileIndex, b: &tenet_core::index::FileIndex) -> bool {
     fn shape(f: &tenet_core::index::FileIndex) -> (Vec<tenet_core::hierarchy::TypeDecl>, Vec<(&str, &str, &str)>) {
-        let mut types = f.types.clone();
+        let mut types: Vec<tenet_core::hierarchy::TypeDecl> = f.types.iter().map(|t| (**t).clone()).collect();
         for t in &mut types {
             t.line = 0;
             for m in &mut t.methods {
@@ -883,7 +883,7 @@ mod tests {
     fn refs_follow_new_index_versions() {
         use tenet_core::hierarchy::{MethodDecl, TypeDecl};
         use tenet_core::index::FileIndex;
-        let typed = |line: usize, method: &str| FileIndex { types: vec![TypeDecl { name: "A".into(), line, methods: vec![MethodDecl { name: method.into(), line: line + 1, ..Default::default() }], ..Default::default() }], ..Default::default() };
+        let typed = |line: usize, method: &str| FileIndex { types: vec![TypeDecl { name: "A".into(), line, methods: vec![MethodDecl { name: method.into(), line: line + 1, ..Default::default() }], ..Default::default() }.into()], ..Default::default() };
         let version = |files: &[(&str, &Arc<FileIndex>)]| {
             let mut ix = ProjectIndex::default();
             ix.files = files.iter().map(|(p, f)| (PathBuf::from(p), Arc::clone(f))).collect();

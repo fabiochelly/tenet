@@ -49,7 +49,8 @@ pub struct FileIndex {
     /// les compteurs d'usages au-dessus des méthodes.
     pub refs: Vec<(Box<str>, u32)>,
     /// Classes, interfaces, traits : parents et méthodes (hiérarchie des types).
-    pub types: Vec<crate::hierarchy::TypeDecl>,
+    /// Partagés avec la hiérarchie du projet (`Hierarchy::build`), qui n'en fait pas de copie.
+    pub types: Vec<std::sync::Arc<crate::hierarchy::TypeDecl>>,
     /// PHP : classes avec membres et types, pour l'inférence (complétion après `->`).
     pub phpt: crate::phptypes::FileTypes,
     /// PHP : ce que le fichier apprend des conventions du projet (voir `beliefs`).
@@ -158,6 +159,7 @@ pub fn index_text(lang: Language, text: &str) -> FileIndex {
         (Some(tree), None) if crate::hierarchy::Family::of(lang).is_some() => crate::hierarchy::type_decls(lang, tree.root_node(), text.as_bytes()),
         _ => Vec::new(),
     };
+    let types = types.into_iter().map(std::sync::Arc::new).collect();
     lap(&mut clock, 4);
     // ---- Passes par fichier : une nouvelle analyse qui ne dépend que du texte du fichier se
     // place ici, avec `syntax.tree()` déjà construit, et range son résultat dans un champ de

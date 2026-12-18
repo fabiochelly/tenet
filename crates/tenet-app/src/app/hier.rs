@@ -190,7 +190,7 @@ fn callees(index: &Arc<crate::project::ProjectIndex>, cache: &crate::usagesearch
                             path: root.join(&t.path),
                             line: d.line,
                             name: d.name.clone(),
-                            expand: Expand::Callees(CallKey { rel: t.path.clone(), class: Some(t.decl.name.clone()), name: d.name.clone() }),
+                            expand: Expand::Callees(CallKey { rel: t.path.to_path_buf(), class: Some(t.decl.name.clone()), name: d.name.clone() }),
                         }
                     }
                     None => NodeData { label: callable_label(Some(c), &s.name), detail: t("hors du projet").into(), icon: Icon::IjMethod, path: root.join(&key.rel), line: s.line as usize, name: s.name.to_string(), expand: Expand::None },
@@ -286,7 +286,7 @@ impl App {
             };
             // Le fichier de la déclaration : celui de la méthode atteinte, sinon le fichier courant.
             let (decl_rel, class, line) = match class.as_deref().and_then(|c| h.find_one(family, c, rel)).and_then(|id| h.resolve_method(id, &name)) {
-                Some(m) => (h.types[m.type_id].path.clone(), Some(h.types[m.type_id].decl.name.clone()), h.method_decl(m).line),
+                Some(m) => (h.types[m.type_id].path.to_path_buf(), Some(h.types[m.type_id].decl.name.clone()), h.method_decl(m).line),
                 None => (rel?.to_path_buf(), class, 0),
             };
             Some((CallKey { rel: decl_rel, class, name }, line))
