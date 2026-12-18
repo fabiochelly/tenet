@@ -135,6 +135,10 @@ pub struct Infer<'a> {
     root: Cell<Option<Node<'a>>>,
     /// Le chemin de la dernière demande d'ancêtres : de la racine au nœud demandé.
     finger: RefCell<Vec<Node<'a>>>,
+    /// Essais : l'inférence d'avant (un parcours de la portée par variable demandée, ancêtres
+    /// par `Node::parent`, index sans cache), la référence des comparaisons.
+    #[cfg(test)]
+    naive: bool,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -164,7 +168,7 @@ pub fn node_at<'t>(root: Node<'t>, src: &[u8], pos: usize) -> Option<Node<'t>> {
 
 impl<'a> Infer<'a> {
     pub fn new(lang: Language, src: &'a [u8], types: &'a dyn Types) -> Self {
-        Self { lang, src, types, depth: Cell::new(0), memo: RefCell::new(FxHashMap::default()), rets: RefCell::default(), props: RefCell::default(), scopes: RefCell::new(FxHashMap::default()), root: Cell::new(None), finger: RefCell::default() }
+        Self { lang, src, types, depth: Cell::new(0), memo: RefCell::new(FxHashMap::default()), rets: RefCell::default(), props: RefCell::default(), scopes: RefCell::new(FxHashMap::default()), root: Cell::new(None), finger: RefCell::default(), #[cfg(test)] naive: false }
     }
 
     pub(crate) fn funcs(&self) -> &'static [&'static str] {
@@ -190,6 +194,10 @@ impl<'a> Infer<'a> {
     /// leurs ancêtres), sinon de la racine. None quand on ne sait pas (nœud vide, nœud d'un
     /// autre arbre) : remonter alors un à un.
     fn with_ancestors<R>(&self, n: Node<'a>, f: impl FnOnce(&[Node<'a>]) -> R) -> Option<R> {
+        #[cfg(test)]
+        if self.naive {
+            return None;
+        }
         if n.start_byte() == n.end_byte() {
             return None;
         }
@@ -285,11 +293,19 @@ impl<'a> Infer<'a> {
 
     /// `Types::method_ret`, une fois par (classe, méthode).
     fn method_ret(&self, class: &str, method: &str) -> Option<String> {
+        #[cfg(test)]
+        if self.naive {
+            return self.types.method_ret(class, method);
+        }
         cached(&self.rets, class, method, || self.types.method_ret(class, method))
     }
 
     /// `Types::prop_type`, une fois par (classe, propriété).
     fn prop_type(&self, class: &str, prop: &str) -> Option<String> {
+        #[cfg(test)]
+        if self.naive {
+            return self.types.prop_type(class, prop);
+        }
         cached(&self.props, class, prop, || self.types.prop_type(class, prop))
     }
 
@@ -432,6 +448,10 @@ impl<'a> Infer<'a> {
     /// `var_type` dans la portée de `at` seule : Some(réponse), ou None quand la fermeture
     /// voit la portée parente et qu'il faut y chercher (depuis la fermeture même).
     fn var_type_here(&self, var: &str, at: Node<'a>) -> Option<Option<String>> {
+        #[cfg(test)]
+        if self.naive {
+            return self.var_type_here_naive(var, at);
+        }
         let scope = self.scope_of(at);
         let pos = at.start_byte();
         // Ce qui donne un type à la variable avant `pos` (voir `scope_bindings`). Le type retenu
@@ -529,6 +549,130 @@ impl<'a> Infer<'a> {
             Ty::Of(n) => n.and_then(|n| self.type_text(n)),
             Ty::ElementOf(n) => n.and_then(|n| self.type_text(n)).and_then(|t| element_type(&t)),
             Ty::Or(t, n) => t.clone().or_else(|| self.type_text((*n)?)),
+        }
+    }
+
+    /// Essais : `var_type_here` d'avant les liaisons par portée, tel quel (un parcours de la
+    /// portée par demande), pour vérifier que les réponses n'ont pas changé.
+    #[cfg(test)]
+    fn var_type_here_naive(&self, var: &str, at: Node<'a>) -> Option<Option<String>> {
+        let scope = self.scope_of(at);
+        let pos = at.start_byte();
+        // Ce qui donne un type à la variable avant `pos`, dans l'ordre où on le rencontre :
+        // paramètres (et @param de la doc), puis le corps, sans descendre dans les fonctions
+        // imbriquées. Le type retenu est celui de la dernière (par octet ; à octet égal, la
+        // dernière rencontrée) dont le type est connu : les types sont calculés de la plus
+        // récente à la plus ancienne, jusqu'au premier connu. Les calculer tous d'avance
+        // coûtait une exponentielle : `$c = $c->map(…)` demande le type de `$c` à sa propre
+        // affectation, qui le redemande à chacune des affectations précédentes, et ainsi de
+        // suite jusqu'à la limite de profondeur (des minutes pour une classe de tests qui
+        // enchaîne les affectations).
+        let mut found: Vec<(usize, Ty)> = Vec::new();
+        if self.funcs().contains(&scope.kind()) {
+            for (name, ty) in self.params(scope) {
+                if name == var {
+                    found.push((scope.start_byte(), Ty::Known(ty)));
+                }
+            }
+        }
+        let mut stack = vec![scope];
+        while let Some(n) = stack.pop() {
+            if n.start_byte() > pos {
+                continue;
+            }
+            if n != scope && self.funcs().contains(&n.kind()) {
+                continue;
+            }
+            if let Some((ty, byte)) = self.binding_naive(n, var) {
+                found.push((byte, ty));
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+        // Les plus récentes d'abord ; à octet égal, la dernière rencontrée (tri stable, à l'envers).
+        let mut order: Vec<usize> = (0..found.len()).filter(|&i| found[i].0 <= pos).collect();
+        order.reverse();
+        order.sort_by(|&a, &b| found[b].0.cmp(&found[a].0));
+        for i in order {
+            if let Some(t) = self.resolve(&found[i].1).filter(|t| !t.is_empty()) {
+                return Some(Some(t));
+            }
+        }
+        // Fermeture : `function () use ($x)` et les fonctions fléchées voient la portée parente.
+        if self.funcs().contains(&scope.kind()) && scope.parent().is_some() {
+            let captures = match scope.kind() {
+                "arrow_function" => self.lang == Language::Php || !self.t(scope).is_empty(),
+                "anonymous_function" | "anonymous_function_creation_expression" => {
+                    let mut c = scope.walk();
+                    scope.named_children(&mut c).any(|u| u.kind() == "anonymous_function_use_clause" && self.t(u).split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$')).any(|w| w == var))
+                }
+                "function_expression" | "function" | "lambda" => true,
+                _ => false,
+            };
+            if captures {
+                return None;
+            }
+        }
+        Some(None)
+    }
+
+    /// Essais : la liaison d'avant, telle quelle.
+    #[cfg(test)]
+    fn binding_naive<'t>(&self, n: Node<'t>, var: &str) -> Option<(Ty<'t>, usize)> {
+        let field = |f: &str| n.child_by_field_name(f);
+        match (self.lang, n.kind()) {
+            (Language::Php, "assignment_expression") => {
+                let l = field("left")?;
+                (l.kind() == "variable_name" && self.t(l) == var).then(|| (Ty::Of(field("right")), n.start_byte()))
+            }
+            (Language::Php, "comment") => {
+                let (ty, name) = doc_var(self.t(n))?;
+                let bare = var.trim_start_matches('$');
+                match name {
+                    Some(v) if v == bare => Some((Ty::Known(Some(ty)), n.start_byte())),
+                    // `/** @var Foo */` au-dessus de `$x = …`.
+                    None => {
+                        let next = n.next_named_sibling()?;
+                        let a = if next.kind() == "expression_statement" { next.named_child(0)? } else { next };
+                        let l = a.child_by_field_name("left")?;
+                        (a.kind() == "assignment_expression" && self.t(l) == var).then(|| (Ty::Known(Some(ty)), next.end_byte()))
+                    }
+                    _ => None,
+                }
+            }
+            (Language::Php, "foreach_statement") => {
+                let iter = n.named_child(0)?;
+                let target = n.named_child(1)?;
+                let value = if target.kind() == "pair" { target.named_child(1)? } else { target };
+                let value = if value.kind() == "by_ref" { value.named_child(0)? } else { value };
+                (self.t(value) == var).then(|| (Ty::ElementOf(Some(iter)), value.start_byte()))
+            }
+            (Language::Php, "catch_clause") => {
+                let v = field("name")?;
+                (self.t(v) == var).then(|| (Ty::Known(field("type").map(|t| self.t(t).split('|').next().unwrap_or("").trim().to_string())), v.start_byte()))
+            }
+            (Language::Php, "binary_expression") => {
+                let op = field("operator")?;
+                let l = field("left")?;
+                (self.t(op).eq_ignore_ascii_case("instanceof") && self.t(l) == var).then(|| (Ty::Known(field("right").map(|r| self.t(r).to_string())), n.start_byte()))
+            }
+            (Language::Python, "assignment") => {
+                let l = field("left")?;
+                (l.kind() == "identifier" && self.t(l) == var).then(|| (Ty::Or(field("type").map(|t| self.t(t).to_string()), field("right")), n.start_byte()))
+            }
+            (Language::Python, "for_statement") => {
+                let l = field("left")?;
+                (self.t(l) == var).then(|| (Ty::ElementOf(field("right")), n.start_byte()))
+            }
+            (Language::JavaScript | Language::TypeScript | Language::Tsx, "variable_declarator") => {
+                let l = field("name")?;
+                (self.t(l) == var).then(|| (Ty::Or(field("type").map(|t| self.t(t).trim_start_matches(':').trim().to_string()), field("value")), n.start_byte()))
+            }
+            (Language::JavaScript | Language::TypeScript | Language::Tsx, "assignment_expression") => {
+                let l = field("left")?;
+                (l.kind() == "identifier" && self.t(l) == var).then(|| (Ty::Of(field("right")), n.start_byte()))
+            }
+            _ => None,
         }
     }
 
@@ -915,5 +1059,270 @@ class Ctl extends Base {
             .join()
             .unwrap();
         assert_eq!(ty.as_deref(), Some("Foo"));
+    }
+
+    /// Tout ce que l'inférence peut répondre sur un arbre, nœud par nœud, dans l'ordre `order`
+    /// des nœuds : type et classe de chaque nœud, classe et portée englobantes, type de chaque
+    /// variable, symbole et type sous chaque octet de début de nœud.
+    fn answers<'a>(inf: &Infer<'a>, root: Node<'a>, nodes: &[Node<'a>]) -> Vec<String> {
+        nodes
+            .iter()
+            .map(|&n| {
+                let var = (matches!(n.kind(), "variable_name" | "identifier")).then(|| inf.var_type(inf.t(n), n));
+                format!(
+                    "{} {}..{} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                    n.kind(),
+                    n.start_byte(),
+                    n.end_byte(),
+                    inf.type_text(n),
+                    inf.class_of(n),
+                    inf.enclosing_class(n),
+                    inf.scope_of(n).id(),
+                    var,
+                    inf.symbol_at(root, n.start_byte()),
+                    inf.type_at(root, n.start_byte()),
+                )
+            })
+            .collect()
+    }
+
+    fn all_nodes(root: Node) -> Vec<Node> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            let mut c = n.walk();
+            let children: Vec<Node> = n.children(&mut c).collect();
+            stack.extend(children.into_iter().rev());
+        }
+        out
+    }
+
+    /// Les réponses de l'inférence (liaisons par portée, ancêtres en une descente, caches de
+    /// l'index) sont celles de l'inférence d'avant, nœud par nœud, que les demandes suivent
+    /// l'ordre du fichier, l'ordre inverse ou un ordre mélangé.
+    fn same_as_naive(lang: Language, src: &str, types: &dyn Types) {
+        let rope = ropey::Rope::from_str(src);
+        let s = crate::syntax::Syntax::new(lang, &rope).unwrap();
+        let root = s.tree().unwrap().root_node();
+        let nodes = all_nodes(root);
+        let mut naive = Infer::new(lang, src.as_bytes(), types);
+        naive.naive = true;
+        let want = answers(&naive, root, &nodes);
+        let mut orders: Vec<Vec<usize>> = vec![(0..nodes.len()).collect(), (0..nodes.len()).rev().collect()];
+        // Mélangé (congruences : reproductible).
+        let mut mixed: Vec<usize> = (0..nodes.len()).collect();
+        let mut x = 12345u64;
+        for i in (1..mixed.len()).rev() {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            mixed.swap(i, (x >> 33) as usize % (i + 1));
+        }
+        orders.push(mixed);
+        for order in orders {
+            let inf = Infer::new(lang, src.as_bytes(), types);
+            let picked: Vec<Node> = order.iter().map(|&i| nodes[i]).collect();
+            let got = answers(&inf, root, &picked);
+            for (k, &i) in order.iter().enumerate() {
+                assert_eq!(got[k], want[i], "nœud {i} de {lang:?}");
+            }
+        }
+    }
+
+    const PHP_CASES: &str = r#"<?php
+class Ctl extends Base {
+    private Repo $repo;
+    /**
+     * @param User $u
+     */
+    function a(Repo $r, $u, ?Repo $maybe = null) {
+        $x = $r;
+        $x->find(1);
+        $x = $x->find(1);
+        $x->team;
+        $x = $x->team();
+        $lastx = $x;
+        if ($maybe) { $y = new User(); } else { $y = repo(); }
+        $y->all();
+        foreach ($r->all() as $k => $item) { $item->team(); }
+        foreach ($y->all() as &$ref) { $ref->team(); }
+        for ($i = 0; $i < 3; $i++) { $z = $r->find($i); }
+        $z->team();
+        while ($w = $r->find(1)) { $w->team(); }
+        $f = function () use ($r, $x) { $inner = $r->find(1); return $inner->team(); };
+        $g = fn() => $r->all();
+        $h = fn($p) => fn() => $r->self();
+        $own = $this->repo->self();
+        $s = new static();
+        $pt = parent::make()->find(2)->team();
+        $m = (clone $r)->find(1);
+        $q = $maybe ?? $r;
+        $t = $maybe ? $maybe : $r;
+        /** @var User $doc */
+        $doc = mystery();
+        /** @var Team */
+        $doc2 = mystery();
+        $afterdoc = $doc2;
+        try { $u->x(); } catch (Oops|Other $e) { $e->y(); }
+        if ($u instanceof User) { $u->team(); }
+        $a = $b = new Repo();
+        $b->find(1);
+        [$l1, $l2] = [1, 2];
+        $c = new Repo();
+        $c = $c->self();
+        $c = $c->self();
+        $endc = $c;
+        $c = 3;
+        $afterint = $c;
+    }
+    function b() {
+        $x = new User();
+        $bx = $x;
+        $r->find(1);
+        return function () { return $x; };
+    }
+    static function st() { return static::make(); }
+}
+function top(Repo $r) { $u = $r->find(1); return $u->team(); }
+$g = new Repo();
+$g->all();
+$cl = function () use ($g) { return $g->find(1)->team(); };
+$arrow = fn() => $g->find(1);
+"#;
+
+    /// Cas ciblés : réaffectations, conditions, boucles, fermetures, paramètres typés et
+    /// documentés, propriétés, `$this`, `static`, `parent`, retours chaînés, `@var`, `catch`,
+    /// `instanceof` ; et les mêmes réponses que l'inférence d'avant sur chaque nœud.
+    #[test]
+    fn php_cases() {
+        let ty = |m: &str| type_at(Language::Php, PHP_CASES, m);
+        let bad = std::cell::RefCell::new(Vec::new());
+        let chk = |m: &str, w: Option<String>| { let g = ty(m); if g != w { bad.borrow_mut().push(format!("{m:?}: {g:?} != {w:?}")); } };
+        // Réaffectations : le dernier type connu avant l'endroit.
+        chk("$x = $r;\n        $x-", Some("Repo".into()));
+        chk("find(1);\n        $x-", Some("User".into()));
+        // `$lastx` (après `$x = $x->team()`, qui redemande le type de `$x` à sa propre
+        // affectation jusqu'à la limite de profondeur) : la réponse dépend de cette limite ;
+        // seule la comparaison avec l'inférence d'avant la vérifie.
+        chk("$endc", Some("Repo".into()));
+        chk("$afterint", Some("Repo".into()));
+        // Conditions : la dernière branche dans le texte.
+        chk("$y-", Some("Repo".into()));
+        // Boucles.
+        chk("$item-", Some("User".into()));
+        chk("$ref-", Some("User".into()));
+        chk("$z-", Some("User".into()));
+        chk("$w-", Some("User".into()));
+        // Fermetures : `use`, fonctions fléchées imbriquées, sans `use` rien.
+        chk("$inner-", Some("User".into()));
+        chk("$g = fn() => $r-", Some("Repo".into()));
+        chk("$h = fn($p) => fn() => $r-", Some("Repo".into()));
+        chk("return $x;", None);
+        chk("use ($g) { return $g-", Some("Repo".into()));
+        chk("$arrow = fn() => $g", Some("Repo".into()));
+        // Paramètres : typé, documenté.
+        chk("$u-", Some("User".into()));
+        chk("$q", Some("Repo".into()));
+        chk("\n        $t", Some("Repo".into()));
+        // Propriétés, $this, static, parent, retours chaînés.
+        chk("$own", Some("Repo".into()));
+        chk("\n        $s", Some("Ctl".into()));
+        chk("$pt", Some("Team".into()));
+        chk("\n        $m", Some("User".into()));
+        chk("$this-", Some("Ctl".into()));
+        // @var, catch, instanceof, affectations en chaîne.
+        chk("\n        $doc", Some("User".into()));
+        // `@var` sans nom : à partir de la fin de l'affectation qui suit.
+        chk("$doc2", None);
+        chk("= $doc2", Some("Team".into()));
+        chk("$e-", Some("Oops".into()));
+        chk("User) { $u-", Some("User".into()));
+        chk("$b-", Some("Repo".into()));
+        // Une autre méthode : ses propres variables.
+        chk("$bx", Some("User".into()));
+        chk("User();\n        $bx = $x;\n        $r-", None);
+        chk("return $u-", Some("User".into()));
+        assert!(bad.borrow().is_empty(), "{:#?}", bad.borrow());
+        same_as_naive(Language::Php, PHP_CASES, &Fake);
+    }
+
+    /// Les mêmes réponses que l'inférence d'avant, nœud par nœud, sur les autres exemples (dont
+    /// une variable réaffectée à partir d'elle-même des dizaines de fois) et en Python, en
+    /// JavaScript et en TypeScript.
+    #[test]
+    fn same_answers_as_before() {
+        same_as_naive(Language::Php, PHP, &Fake);
+        let mut chained = String::from("<?php\nfunction f($cls) {\n    $c = new Repo();\n");
+        for _ in 0..40 {
+            chained.push_str("    $c = $c->self();\n    $d = $c;\n");
+        }
+        chained.push_str("    $last = $c;\n}\n");
+        same_as_naive(Language::Php, &chained, &Fake);
+        let py = "class Svc:\n    def run(self, repo: Repo, n):\n        u = repo.find(1)\n        u.team\n        x = Repo()\n        x.all()\n        for one in repo.all():\n            one.team()\n        f = lambda: x.all()\n        def inner():\n            return u.team\n        y: Repo = make()\n        y.find(2)\n        self.go()\n";
+        same_as_naive(Language::Python, py, &Fake);
+        let js = "class Svc {\n  run(repo) {\n    const u = repo.find(1);\n    let x = new Repo();\n    x = x.self();\n    x.all();\n    const f = () => x.find(1);\n    function g() { return u; }\n    for (const one of repo.all()) { one.team(); }\n    this.go();\n  }\n}\nconst r = new Repo();\nr.all();\n";
+        same_as_naive(Language::JavaScript, js, &Fake);
+        let ts = "class Svc {\n  run(repo: Repo, u?: User) {\n    const v = repo.find(1);\n    let x: Repo = make();\n    x.all();\n    const y = v as User;\n    y.team;\n    const f = (z: Repo) => z.find(2);\n  }\n}\n";
+        same_as_naive(Language::TypeScript, ts, &Fake);
+    }
+
+    /// Banc : les réponses de l'inférence comparées à celles d'avant sur tous les fichiers d'un
+    /// dossier, nœud par nœud, avec la hiérarchie de tout le dossier.
+    ///
+    ///   TENET_DIR=<dossier> cargo test --profile fast -p tenet-core --lib same_answers_on_project -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn same_answers_on_project() {
+        use crate::hierarchy::{Family, Hierarchy};
+        use rayon::prelude::*;
+        let Some(dir) = std::env::var_os("TENET_DIR") else { return };
+        let mut files = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(dir)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if matches!(Language::from_path(&p), Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let texts: Vec<(std::path::PathBuf, String)> = files.into_iter().filter_map(|p| Some((p.clone(), std::fs::read_to_string(&p).ok().filter(|s| s.len() <= 1 << 20)?))).collect();
+        let decls: Vec<(std::path::PathBuf, Family, Vec<crate::hierarchy::TypeDecl>)> = texts
+            .iter()
+            .filter_map(|(p, src)| {
+                let lang = Language::from_path(p);
+                let s = crate::syntax::Syntax::new(lang, &ropey::Rope::from_str(src))?;
+                Some((p.clone(), Family::of(lang)?, crate::hierarchy::type_decls(lang, s.tree()?.root_node(), src.as_bytes())))
+            })
+            .collect();
+        let h = Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        let none = |_: &str| None;
+        let checked: usize = texts
+            .par_iter()
+            .map(|(p, src)| {
+                let lang = Language::from_path(p);
+                let Some(family) = Family::of(lang) else { return 0 };
+                let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
+                let Some(s) = crate::syntax::Syntax::new(lang, &ropey::Rope::from_str(src)) else { return 0 };
+                let root = s.tree().unwrap().root_node();
+                // Les nœuds que le relevé des références interroge, et les variables : tous les
+                // nœuds d'un gros fichier coûteraient des minutes à l'inférence d'avant.
+                let nodes: Vec<Node> = all_nodes(root).into_iter().filter(|n| n.is_named() && (n.child_count() == 0 || n.kind() == "variable_name" || n.parent().is_some_and(|p| p.child_by_field_name("object").is_some_and(|o| o == *n) || p.child_by_field_name("scope").is_some_and(|o| o == *n)))).collect();
+                let mut naive = Infer::new(lang, src.as_bytes(), &types);
+                naive.naive = true;
+                fn lite<'a>(inf: &Infer<'a>, nodes: &[Node<'a>]) -> Vec<String> {
+                    nodes.iter().map(|&n| format!("{:?} {:?} {:?}", inf.type_text(n), inf.class_of(n), inf.scope_of(n).id())).collect()
+                }
+                let want = lite(&naive, &nodes);
+                let got = lite(&Infer::new(lang, src.as_bytes(), &types), &nodes);
+                for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+                    assert_eq!(a, b, "{} : nœud {:?}", p.display(), nodes[i]);
+                }
+                nodes.len()
+            })
+            .sum();
+        eprintln!("{} fichiers, {checked} nœuds : mêmes réponses", texts.len());
     }
 }
