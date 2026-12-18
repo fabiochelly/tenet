@@ -1196,7 +1196,16 @@ mod tests {
             ("d.js", _) => Some("function run() { helper(); go(); }\n".into()),
             ("e.py", 1) => Some("class Base:\n    def run(self):\n        return self.go()\n\nclass Child(Base):\n    def run(self):\n        pass\n".into()),
             ("e.py", 2) => Some("class Base:\n    def go(self):\n        pass\n\ndef helper():\n    return Base()\n".into()),
+            ("e.py", 3) => Some("class Base:\n    def run(self):\n        pass\n    def go(self) -> 'Base':\n        return self\n\nclass Child(Base):\n    @staticmethod\n    def make() -> 'Child':\n        return Child()\n".into()),
+            ("e.py", 4) => Some("from abc import ABC, abstractmethod\n\nclass Base(ABC):\n    @abstractmethod\n    def run(self) -> int:\n        ...\n\nclass Meta:\n    pass\n".into()),
+            ("e.py", 5) => Some("class Base:\n    class Meta:\n        ordering = ['x']\n    def __init__(self):\n        self.repo = Repo()\n        self.n: int = 0\n\ndef helper():\n    class Local(Base):\n        def run(self):\n            \"\"\"Run.\n\n            Returns:\n                int: un.\n            \"\"\"\n            return 1\n    return Local()\n".into()),
             ("e.py", _) => Some("def run():\n    helper()\n".into()),
+            ("sub/h.py", 1) => Some("from e import Base\n\nclass Leaf(Base):\n    def run(self):\n        return super().run()\n\nclass Model(Leaf):\n    class Meta(Base.Meta):\n        pass\n".into()),
+            ("sub/h.py", 2) => Some("from e import Base\n\n\nclass Leaf(Base):\n    def run(self):\n        return super().run()\n    def go(self):\n        self.helper()\n".into()),
+            ("sub/h.py", 3) => Some("class Leaf(Child, Protocol):\n    def run(self) -> 'Leaf':\n        pass\n".into()),
+            ("sub/h.py", 4) => Some("class Base:\n    def go(self):\n        pass\n\nclass Base(Base):\n    pass\n".into()),
+            ("sub/h.py", 5) => Some("import os\n\ndef helper():\n    return os.path.join('a', 'b')\n".into()),
+            ("sub/h.py", _) => Some("class Leaf(Base):\n    x: Foo = None\n    def run(self):\n        Leaf.run(self)\n".into()),
             (_, 1) => php("function free_fn() { return helper(); }"),
             (_, 2) => php("class Extra extends Base { function go() {} }"),
             (_, 3) => php("interface Shape { function area(); }\nclass Square implements Shape { function area() { return 4; } }"),
@@ -1213,7 +1222,7 @@ mod tests {
     fn incremental_same_as_rebuild() {
         let root = std::env::temp_dir().join(format!("tenet-index-incremental-{}", std::process::id()));
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        let files = ["a.php", "b.php", "sub/c.php", "d.js", "e.py", "f.php", "sub/g.php"];
+        let files = ["a.php", "b.php", "sub/c.php", "d.js", "e.py", "f.php", "sub/g.php", "sub/h.py"];
         let write = |file: &str, v: usize| match variant(file, v) {
             Some(text) => std::fs::write(root.join(file), text).unwrap(),
             None => {
@@ -1243,6 +1252,19 @@ mod tests {
             vec![("a.php", 1), ("a.php", 2)],
             vec![("a.php", 6)],
             vec![("a.php", 2)],
+            // Python : héritage d'un fichier à l'autre, méthodes ajoutées, retirées, décorées,
+            // classes imbriquées, homonymes, fichier supprimé puis recréé.
+            vec![("e.py", 3)],
+            vec![("sub/h.py", 2)],
+            vec![("e.py", 4)],
+            vec![("sub/h.py", 3)],
+            vec![("e.py", 5), ("sub/h.py", 4)],
+            vec![("sub/h.py", 5)],
+            vec![("sub/h.py", 0)],
+            vec![("sub/h.py", 6), ("e.py", 1)],
+            vec![("sub/h.py", 1)],
+            vec![("e.py", 0), ("sub/h.py", 2)],
+            vec![("e.py", 2)],
         ];
         let mut seed: u64 = 0x5eed;
         let mut next = |n: usize| {
