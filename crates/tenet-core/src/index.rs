@@ -763,6 +763,15 @@ mod passes_bench {
                 .collect();
             h.marks(family, Some(std::path::Path::new(&i.to_string())), &items).len()
         });
+        measure("imports (optimize, analyse comprise)", &|(l, src, _, _)| crate::imports::optimize(*l, src, true).map_or(0, |e| e.len()));
+        // L'inférence à chaque point d'un fichier (au plus 400 par fichier) : ce que demandent la
+        // complétion après `.` / `->` et Ctrl-Maj-B, un nouvel `Infer` à chaque fois.
+        measure("inférence (type_at à chaque point)", &|(l, src, _, s)| {
+            let Some(family) = crate::hierarchy::Family::of(*l) else { return 0 };
+            let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
+            let root = s.tree().unwrap().root_node();
+            src.match_indices(['.', '>']).take(400).filter(|(i, _)| crate::typeinfer::Infer::new(*l, src.as_bytes(), &types).type_at(root, *i).is_some()).count()
+        });
         measure("relevé des références (file_refs)", &|(l, src, _, s)| {
             let Some(family) = crate::hierarchy::Family::of(*l) else { return 0 };
             let types = crate::hierarchy::ProjectTypes { h: &h, family, fn_ret: &none };
