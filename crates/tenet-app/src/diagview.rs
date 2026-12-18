@@ -53,11 +53,13 @@ pub fn badge(p: &Painter, c: Pos2, size: f32, sev: Severity) {
             p.line_segment([c + vec2(-k, k), c + vec2(k, -k)], s);
         }
         Severity::Warning => {
-            let (top, bl, br) = (c + vec2(0.0, -r * 0.98), c + vec2(-r * 1.08, r * 0.86), c + vec2(r * 1.08, r * 0.86));
-            p.add(Shape::convex_polygon(vec![top, br, bl], color, Stroke::new(size * 0.16, color)));
-            let s = Stroke::new((size * 0.13).max(1.3), ink);
-            p.line_segment([c + vec2(0.0, -r * 0.38), c + vec2(0.0, r * 0.22)], s);
-            p.circle_filled(c + vec2(0.0, r * 0.55), s.width * 0.6, ink);
+            // Même géométrie que sev-warning.svg : le triangle tient dans le cercle des autres
+            // gravités (contour compris), sans déborder ni paraître plus gros.
+            let (top, bl, br) = (c + vec2(0.0, -r * 0.84), c + vec2(-r * 0.9, r * 0.78), c + vec2(r * 0.9, r * 0.78));
+            p.add(Shape::convex_polygon(vec![top, br, bl], color, Stroke::new(r * 0.18, color)));
+            let s = Stroke::new((size * 0.12).max(1.2), ink);
+            p.line_segment([c + vec2(0.0, -r * 0.3), c + vec2(0.0, r * 0.2)], s);
+            p.circle_filled(c + vec2(0.0, r * 0.5), s.width * 0.6, ink);
         }
         Severity::Info | Severity::Weak => {
             p.circle_filled(c, r, color);
