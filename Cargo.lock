@@ -6618,6 +6618,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "image",
+ "inotify",
  "libc",
  "log",
  "memchr",
