@@ -211,6 +211,10 @@ pub(super) struct Harness {
     /// Le délai avant l'image suivante demandé par la dernière (Duration::MAX : aucune).
     next_delay: Duration,
     sampler: Option<Sampler>,
+    /// Le temps retiré de l'horloge réelle (voir `click`) : l'horloge d'egui reste croissante.
+    clock_shift: f64,
+    /// L'heure donnée à egui pour la dernière image.
+    last_time: f64,
 }
 
 impl Harness {
@@ -232,13 +236,20 @@ impl Harness {
         // TENET_BENCH_SETTINGS=fichier : des réglages (ceux de l'utilisateur, sans ses clés).
         let base = std::env::var_os("TENET_BENCH_SETTINGS").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<crate::settings::Settings>(&t).ok()).unwrap_or_default();
         let settings = crate::settings::Settings { ai_completion: false, ..base };
+        // Comme eframe avant de créer l'application : l'échelle de l'écran est connue du
+        // contexte (le style en dépend : pas de hinting des polices au-delà de 1,5).
+        ctx.input_mut(|i| {
+            i.raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(screen().2), ..Default::default() });
+            i.pixels_per_point = screen().2;
+        });
         theme::apply_style(&ctx, settings.ui_font_size, settings.code_font_size);
         noise(&ctx);
         load();
         let early = Early::start(root, open, &state, &settings);
         let app = App::new(&ctx, root.to_path_buf(), open.map(Path::to_path_buf), settings, state, early, None);
-        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0), carry_instr: 0.0, next_delay: Duration::MAX, sampler: Sampler::start() };
-        h.settle(Duration::from_secs(20));
+        let mut h = Self { ctx, app, frame: eframe::Frame::_new_kittest(), start: Instant::now(), report: Report::default(), action: "démarrage".into(), pointer: pos2(700.0, 400.0), pace: None, carry: (0.0, 0.0), carry_instr: 0.0, next_delay: Duration::MAX, sampler: Sampler::start(), clock_shift: 0.0, last_time: 0.0 };
+        // Sans attendre l'index ni les inspections : le banc du lancement les chronomètre.
+        h.settle_quiet(Duration::from_secs(20));
         h
     }
 
@@ -254,8 +265,9 @@ impl Harness {
                 *sim += *period;
                 *sim
             }
-            None => self.start.elapsed().as_secs_f64(),
+            None => self.start.elapsed().as_secs_f64() - self.clock_shift,
         };
+        self.last_time = time;
         let mut viewports = egui::ViewportIdMap::default();
         viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(screen().2), ..Default::default() });
         let input = RawInput {
@@ -380,12 +392,50 @@ impl Harness {
 
     /// Des images jusqu'au calme (plus d'image demandée, travaux de fond finis), au plus
     /// `max` ; une image tous les 8 ms comme un écran rapide. Pas calmé : noté.
+    ///
+    /// Les travaux de fond qui écrivent dans l'état lu par les tests (l'index du projet, les
+    /// inspections du projet et du fichier affiché, le premier `git status`, les recherches des
+    /// onglets de résultats) sont attendus : sur
+    /// une machine chargée, ils finissaient après quelques images calmes, et leurs résultats
+    /// tombaient au milieu du test (« Indexation en cours… » à la place d'un refactoring,
+    /// « Aucune modification non commitée » avant l'arrivée de l'état git, « Rien à montrer en
+    /// multibuffer » avant la fin d'une recherche).
     pub fn settle(&mut self, max: Duration) {
+        self.settle_with(max, true);
+    }
+
+    /// Comme `settle`, sans attendre l'index ni les inspections : seulement des images calmes.
+    pub fn settle_quiet(&mut self, max: Duration) {
+        self.settle_with(max, false);
+    }
+
+    /// Les travaux de fond attendus par `settle` : finis.
+    fn background_done(&self) -> bool {
+        // Le premier `git status` (ensuite, l'état connu reste en place pendant les relectures).
+        if self.app.indexer.is_busy() || self.app.git_status.lock().unwrap().is_none() {
+            return false;
+        }
+        // Les recherches dans le projet des onglets de résultats, finies.
+        if self.app.tabs.iter().any(|t| matches!(t, Tab::Search(s) if !s.job.shared.lock().unwrap().done)) {
+            return false;
+        }
+        if !self.app.settings.inspections {
+            return true;
+        }
+        // Le fichier affiché que les inspections vérifient (voir `App::poll_inspect`).
+        let active = match self.app.tabs.get(self.app.active) {
+            Some(Tab::Editor(t)) if t.doc.language == Language::Php && t.doc.simplified.is_none() && !t.doc.windowed() => t.doc.path.as_deref().map(|p| (p, t.doc.version())),
+            _ => None,
+        };
+        self.app.inspector.settled(self.app.indexer.current().as_ref(), active)
+    }
+
+    fn settle_with(&mut self, max: Duration, background: bool) {
         let until = Instant::now() + max;
         let mut quiet = 0;
         while Instant::now() < until {
             let (_, again) = self.frame(Vec::new());
-            if again {
+            if again || (background && !self.background_done()) {
                 quiet = 0;
             } else {
                 quiet += 1;
@@ -402,7 +452,7 @@ impl Harness {
 
     /// Images suivantes à `hz` images par seconde (None : au plus vite, horloge réelle).
     pub fn pace(&mut self, hz: Option<f64>) {
-        let now = self.start.elapsed().as_secs_f64();
+        let now = self.start.elapsed().as_secs_f64() - self.clock_shift;
         let sim = self.pace.map_or(now, |p| p.1).max(now);
         self.pace = hz.map(|hz| (1.0 / hz, sim, Instant::now()));
     }
@@ -443,6 +493,15 @@ impl Harness {
         self.move_to(p);
         let b = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         self.frame(vec![b(true)]);
+        // Relâché une image plus tard, comme un vrai clic : sur une machine chargée, l'image
+        // de l'appui durait parfois plus de 0,8 s (`max_click_duration`) et egui y voyait un
+        // appui long, pas un clic. L'horloge réelle est reculée d'autant (pas sous `pace`).
+        if self.pace.is_none() {
+            let late = self.start.elapsed().as_secs_f64() - self.clock_shift - (self.last_time + 1.0 / 60.0);
+            if late > 0.0 {
+                self.clock_shift += late;
+            }
+        }
         self.frame(vec![b(false)]);
     }
 
@@ -947,4 +1006,25 @@ fn bench_app() {
     }
     remove_bench_dir(&base);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(test)]
+mod scale_tests {
+    /// Le hinting des polices suit l'échelle de l'écran quand la fenêtre change d'écran (choisi
+    /// sinon une fois pour toutes au lancement).
+    #[test]
+    fn font_hinting_follows_the_screen_scale() {
+        let dir = std::env::temp_dir().join(format!("tenet-hinting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = super::Harness::new(&dir, None);
+        let hinting = |h: &super::Harness| h.ctx.global_style().visuals.text_options.font_hinting;
+        assert_eq!(hinting(&h), crate::theme::hinting_at(h.ctx.pixels_per_point()));
+        // Le style d'un autre écran (comme au lancement sur l'autre) : rattrapé à l'image suivante.
+        let other = !hinting(&h);
+        h.ctx.all_styles_mut(|s| s.visuals.text_options.font_hinting = other);
+        h.frame(Vec::new());
+        assert_eq!(hinting(&h), crate::theme::hinting_at(h.ctx.pixels_per_point()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

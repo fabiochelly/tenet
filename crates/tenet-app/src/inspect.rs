@@ -599,6 +599,18 @@ impl Inspector {
         self.swept.is_some() && !self.sweep_running
     }
 
+    /// Plus rien à rendre (banc d'essai, `Harness::settle`) : aucun calcul en cours, le projet
+    /// balayé avec `index`, et le fichier affiché (`active` : chemin, version) vérifié avec lui.
+    /// Sans index, rien ne part encore.
+    #[cfg(test)]
+    pub(crate) fn settled(&self, index: Option<&Arc<ProjectIndex>>, active: Option<(&Path, u64)>) -> bool {
+        let Some(ix) = index else { return true };
+        if self.file_running || self.sweep_running || self.swept.as_ref().is_none_or(|s| s.index.as_ptr() != Arc::as_ptr(ix)) {
+            return false;
+        }
+        active.is_none_or(|(p, v)| self.checked.get(p) == Some(&(v, Arc::as_ptr(ix) as usize)))
+    }
+
     /// À chaque image : résultats arrivés, balayage du projet si l'index a changé, et
     /// vérification du fichier affiché (`active` : chemin, version, arbre, texte) quand il a
     /// changé depuis 150 ms. `scopes` reçoit les commentaires `@noinspection` des fichiers
