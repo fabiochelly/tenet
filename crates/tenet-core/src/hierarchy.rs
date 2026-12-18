@@ -138,7 +138,11 @@ pub fn element_type(ty: &str) -> Option<String> {
         if let Some(inner) = p.strip_suffix("[]") {
             return class_of_type(inner);
         }
-        if let (Some(a), Some(b)) = (p.find(['<', '[']), p.rfind(['>', ']'])) {
+        // `a < b` : un morceau d'une forme de tableau coupée aux `|` (`IS_ARRAY>, 2?: list<…`)
+        // ferme avant d'ouvrir.
+        if let (Some(a), Some(b)) = (p.find(['<', '[']), p.rfind(['>', ']']))
+            && a < b
+        {
             let inner = &p[a + 1..b];
             let last = inner.rsplit(',').next().unwrap_or(inner);
             if let Some(c) = class_of_type(last) {
@@ -911,6 +915,8 @@ final class Ring extends Circle { function area(): float { return 2.0; } }
         assert_eq!(element_type("Foo[]"), Some("Foo".into()));
         assert_eq!(element_type("array<int, Foo>"), Some("Foo".into()));
         assert_eq!(element_type("List[Foo]"), Some("Foo".into()));
+        // Une forme de tableau coupée aux `|` : un morceau qui ferme avant d'ouvrir (paniquait).
+        let _ = element_type("(A|array{1?: int-mask-of<A::X|A::Y>, 2?: list<string|B>})[]");
         assert_eq!(doc_var("/** @var Foo $x */"), Some(("Foo".into(), Some("x".into()))));
         assert_eq!(doc_var("/** @var Foo */"), Some(("Foo".into(), None)));
     }
