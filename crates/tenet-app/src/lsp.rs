@@ -38,6 +38,11 @@ impl Family {
     }
 
     /// Clé des réglages (`lsp` dans settings.json).
+    /// L'inverse de [`Self::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        [Self::Php, Self::Script, Self::Python, Self::Rust].into_iter().find(|f| f.key() == key)
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Php => "php",
@@ -137,6 +142,94 @@ fn to_lsp_col(line: &str, col: usize, utf32: bool) -> usize {
     if utf32 { col } else { line.chars().take(col).map(char::len_utf16).sum() }
 }
 
+/// La réponse à `workspace/configuration` pour une section Python, `probe` étant un fichier du
+/// dossier concerné (voir le banc `pyright_bench`).
+fn python_configuration(section: &str, probe: &Path, root: &Path) -> Value {
+    if section == "python" {
+        return match crate::lint::python_env(probe, root) {
+            Some((_, venv)) => json!({ "pythonPath": crate::lint::venv_python(&venv).to_string_lossy() }),
+            None => Value::Null,
+        };
+    }
+    // basedpyright lit la section « basedpyright » (sinon « pyright »), pyright « python.analysis » ;
+    // jamais « basedpyright.analysis », à laquelle seule Tenet répondait : rien ne s'appliquait.
+    let nested = match section {
+        "basedpyright" | "pyright" => true,
+        "python.analysis" | "basedpyright.analysis" => false,
+        _ => return Value::Null,
+    };
+    if bench_legacy() {
+        return Value::Null;
+    }
+    // Une section « analysis » fournie remplace tous ses réglages : `autoSearchPaths` (vrai par
+    // défaut) passerait à faux s'il n'y figurait pas.
+    //
+    // Pas de complétion avec import automatique : Tenet n'applique pas les modifications
+    // annexes d'une proposition (`additionalTextEdits`), le nom choisi arrivait sans son
+    // import. Et ces propositions sont ruineuses : le serveur parcourt et garde en mémoire tout
+    // le projet et ses bibliothèques pour les trouver. Sur Django, en tapant une ligne dans
+    // query.py : 20 s de processeur au lieu de 9,5, 1,7 Gio au lieu de 0,7, et la complétion
+    // revenait en 11 s au lieu de 1.
+    let mut a = json!({ "autoSearchPaths": true, "autoImportCompletions": false });
+    // Sans configuration du projet, le mode « standard » de pyright : basedpyright est sinon très
+    // strict (« recommended » : types inconnus, résultat d'appel ignoré…), règles que pypolicy
+    // retire ensuite mais que le serveur calcule à chaque frappe (query.py de Django : 2 465
+    // constats au lieu de 109 ; les quelques erreurs de plus venaient de l'inférence stricte, des
+    // faux positifs). Un projet qui configure pyright garde son mode.
+    if !crate::pypolicy::pyright_configured(probe, root) {
+        a["typeCheckingMode"] = json!("standard");
+    }
+    if cfg!(test)
+        && let Some(extra) = std::env::var("TENET_BENCH_PYANALYSIS").ok().and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
+    {
+        a.as_object_mut().unwrap().extend(extra);
+    }
+    if nested { json!({ "analysis": a }) } else { a }
+}
+
+/// Banc d'essai (pyright_bench) : `TENET_BENCH_LEGACY` rétablit l'ancien comportement pour
+/// comparer (texte complet à chaque frappe, requêtes jamais annulées, réglages d'origine) ;
+/// `TENET_BENCH_PYANALYSIS` (objet JSON) s'ajoute aux réglages `analysis` envoyés.
+fn bench_legacy() -> bool {
+    cfg!(test) && std::env::var_os("TENET_BENCH_LEGACY").is_some()
+}
+
+/// La position LSP de l'octet `at` de `text` (ligne, colonne en UTF-16 ou en caractères).
+fn lsp_pos(text: &str, at: usize, utf32: bool) -> Value {
+    let before = &text[..at];
+    let line = before.bytes().filter(|&b| b == b'\n').count();
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    let col = &before[start..];
+    let character: usize = if utf32 { col.chars().count() } else { col.chars().map(char::len_utf16).sum() };
+    json!({ "line": line, "character": character })
+}
+
+/// La modification partielle qui mène de `old` à `new` : la plage remplacée (dans `old`), entre
+/// le début et la fin communs, et son nouveau texte.
+fn text_change(old: &str, new: &str, utf32: bool) -> Value {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let mut start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+        start -= 1;
+    }
+    let max = a.len().min(b.len()) - start;
+    let mut end = a.iter().rev().zip(b.iter().rev()).take(max).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(a.len() - end) || !new.is_char_boundary(b.len() - end) {
+        end -= 1;
+    }
+    // Jamais entre le \r et le \n d'une fin de ligne Windows : la plage s'élargit d'un octet.
+    if start > 0 && a[start - 1] == b'\r' {
+        start -= 1;
+    }
+    if end > 0 && a.len() - end > 0 && a[a.len() - end - 1] == b'\r' {
+        end -= 1;
+    }
+    json!({
+        "range": { "start": lsp_pos(old, start, utf32), "end": lsp_pos(old, a.len() - end, utf32) },
+        "text": &new[start..b.len() - end],
+    })
+}
+
 /// Colonne en caractères d'une colonne LSP.
 fn from_lsp_col(line: &str, col: usize, utf32: bool) -> usize {
     if utf32 {
@@ -217,6 +310,9 @@ struct Server {
     pending: HashMap<i64, (Req, Instant)>,
     ready: bool,
     utf32: bool,
+    /// Le serveur accepte les modifications partielles (`textDocumentSync.change` = 2) : seule
+    /// la portion changée part à chaque frappe, pas tout le fichier.
+    incremental: bool,
     /// Messages en attente de la fin de l'initialisation.
     queue: Vec<Value>,
     open: HashMap<PathBuf, Open>,
@@ -224,6 +320,17 @@ struct Server {
     progress: BTreeMap<String, String>,
     dead: bool,
     root: PathBuf,
+    /// Relevé pour les bancs : messages envoyés, `didChange` et leurs octets.
+    stats: Stats,
+}
+
+/// Ce qu'un serveur a reçu de Tenet (bancs d'essai).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub messages: u64,
+    pub bytes: u64,
+    pub did_change: u64,
+    pub did_change_bytes: u64,
 }
 
 impl Server {
@@ -288,7 +395,7 @@ impl Server {
             }
         })?;
         let source: &'static str = Box::leak(name.to_string().into_boxed_str());
-        let mut s = Self { name: name.into(), source, child: Some(child), tx, rx, next: 1, pending: HashMap::new(), ready: false, utf32: false, queue: Vec::new(), open: HashMap::new(), triggers: Vec::new(), progress: BTreeMap::new(), dead: false, root: root.to_path_buf() };
+        let mut s = Self { name: name.into(), source, child: Some(child), tx, rx, next: 1, pending: HashMap::new(), ready: false, utf32: false, incremental: false, queue: Vec::new(), open: HashMap::new(), triggers: Vec::new(), progress: BTreeMap::new(), dead: false, root: root.to_path_buf(), stats: Stats::default() };
         let root_uri = uri(root);
         let storage = servers_dir().join("storage");
         let params = json!({
@@ -317,8 +424,15 @@ impl Server {
         Ok(s)
     }
 
-    fn send_now(&self, v: Value) {
-        let _ = self.tx.send(serde_json::to_vec(&v).unwrap_or_default());
+    fn send_now(&mut self, v: Value) {
+        let bytes = serde_json::to_vec(&v).unwrap_or_default();
+        self.stats.messages += 1;
+        self.stats.bytes += bytes.len() as u64;
+        if v["method"].as_str() == Some("textDocument/didChange") {
+            self.stats.did_change += 1;
+            self.stats.did_change_bytes += bytes.len() as u64;
+        }
+        let _ = self.tx.send(bytes);
     }
 
     fn send(&mut self, v: Value) {
@@ -351,10 +465,17 @@ impl Server {
                 if o.sent != version && (force || o.last_send.elapsed() > Duration::from_millis(150)) {
                     o.sent = version;
                     o.lsp_version += 1;
-                    o.text = doc.rope.to_string();
+                    let text = doc.rope.to_string();
                     o.last_send = Instant::now();
-                    let (v, text) = (o.lsp_version, o.text.clone());
-                    self.notify("textDocument/didChange", json!({ "textDocument": { "uri": u, "version": v }, "contentChanges": [{ "text": text }] }));
+                    // Une frappe : la portion changée seulement (le fichier entier, plus de
+                    // 100 Kio pour un gros module, partait à chaque lettre).
+                    let change = match self.incremental && !bench_legacy() {
+                        true => text_change(&o.text, &text, self.utf32),
+                        false => json!({ "text": text }),
+                    };
+                    o.text = text;
+                    let v = o.lsp_version;
+                    self.notify("textDocument/didChange", json!({ "textDocument": { "uri": u, "version": v }, "contentChanges": [change] }));
                 }
                 let o = self.open.get_mut(path).unwrap();
                 if o.dirty && !dirty && o.sent == version {
@@ -363,6 +484,18 @@ impl Server {
                 } else if dirty {
                     o.dirty = true;
                 }
+            }
+        }
+    }
+
+    /// Abandonne les requêtes en vol de cette sorte : leur réponse ne servirait plus, et le
+    /// serveur est prié de ne pas finir le calcul (`$/cancelRequest`).
+    fn cancel(&mut self, which: impl Fn(&Req) -> bool) {
+        let ids: Vec<i64> = self.pending.iter().filter(|(_, (r, _))| which(r)).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.pending.remove(&id);
+            if !bench_legacy() {
+                self.notify("$/cancelRequest", json!({ "id": id }));
             }
         }
     }
@@ -402,14 +535,7 @@ impl Server {
                                         let section = it["section"].as_str().unwrap_or("");
                                         let scope = it["scopeUri"].as_str().and_then(path_of).unwrap_or_else(|| self.root.clone());
                                         let probe = if scope.is_dir() { scope.join("x.py") } else { scope };
-                                        match (section, crate::lint::python_env(&probe, &self.root)) {
-                                            ("python", Some((_, venv))) => json!({ "pythonPath": crate::lint::venv_python(&venv).to_string_lossy() }),
-                                            // Sans configuration du projet, le mode « standard » de
-                                            // pyright : basedpyright est sinon très strict (types
-                                            // inconnus, résultat d'appel ignoré…).
-                                            ("python.analysis" | "basedpyright.analysis", _) if !crate::pypolicy::pyright_configured(&probe, &self.root) => json!({ "typeCheckingMode": "standard" }),
-                                            _ => Value::Null,
-                                        }
+                                        python_configuration(section, &probe, &self.root)
                                     })
                                     .collect(),
                             )
@@ -444,7 +570,17 @@ impl Server {
         match method {
             "textDocument/publishDiagnostics" => {
                 let Some(path) = params["uri"].as_str().and_then(path_of) else { return };
-                let text = self.open.get(&path).map(|o| o.text.clone()).or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
+                // Le texte envoyé, celui que décrivent les positions ; lu sur le disque pour un
+                // fichier fermé. Emprunté, pas copié : publié à chaque frappe sur le fil de
+                // l'interface.
+                let read;
+                let text: &str = match self.open.get(&path) {
+                    Some(o) => &o.text,
+                    None => {
+                        read = std::fs::read_to_string(&path).unwrap_or_default();
+                        &read
+                    }
+                };
                 let lines: Vec<&str> = text.split('\n').collect();
                 let col = |l: usize, c: usize| from_lsp_col(lines.get(l).copied().unwrap_or(""), c, self.utf32);
                 let list: Vec<Diagnostic> = params["diagnostics"]
@@ -501,12 +637,13 @@ impl Server {
                     .unwrap_or_default();
                 // Python : les règles strictes de basedpyright retirées, le doute en discret.
                 let mut list = list;
-                let text = if self.name.contains("typescript") || self.name.contains("pyright") { std::fs::read_to_string(&path).unwrap_or_default() } else { String::new() };
+                // Les règles lisent le texte que décrivent les diagnostics (celui de l'onglet, même
+                // modifié), pas une copie relue sur le disque à chaque publication.
                 if self.name.contains("typescript") {
-                    crate::jspolicy::typescript(&mut list, &path, &text);
+                    crate::jspolicy::typescript(&mut list, &path, text);
                 }
                 if self.name.contains("pyright") {
-                    crate::pypolicy::apply(&mut list, &text, crate::pypolicy::pyright_configured(&path, &self.root));
+                    crate::pypolicy::apply(&mut list, text, crate::pypolicy::pyright_configured(&path, &self.root));
                 }
                 out.push(Event::Diagnostics { path, source: self.source, list });
             }
@@ -540,6 +677,8 @@ impl Server {
             Req::Init => {
                 let caps = &result["capabilities"];
                 self.utf32 = caps["positionEncoding"].as_str() == Some("utf-32");
+                let sync = &caps["textDocumentSync"];
+                self.incremental = sync.as_u64().or_else(|| sync["change"].as_u64()) == Some(2);
                 self.triggers = caps.pointer("/completionProvider/triggerCharacters").and_then(Value::as_array).map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()).unwrap_or_default();
                 crate::prof::startup(&format!("LSP {} : initialisé", self.name));
                 self.ready = true;
@@ -649,9 +788,17 @@ pub struct Lsp {
     servers: HashMap<Family, Server>,
     /// Familles sans serveur (absent, désactivé, ou arrêté).
     missing: HashSet<Family>,
+    /// La techno principale du projet : son serveur reste chargé. Les autres s'arrêtent quand
+    /// aucun onglet de leur langage n'est ouvert depuis [`IDLE_RELEASE`].
+    main: Option<Family>,
+    /// Depuis quand chaque serveur n'a plus d'onglet ouvert.
+    unused: HashMap<Family, Instant>,
     /// L'interface, réveillée à chaque message des serveurs (vide avant la fenêtre).
     wake: Wake,
 }
+
+/// Délai avant d'arrêter le serveur d'une techno secondaire dont aucun onglet n'est ouvert.
+pub const IDLE_RELEASE: Duration = Duration::from_secs(300);
 
 /// L'interface à réveiller ; vide tant que la fenêtre n'existe pas.
 pub type Wake = std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>;
@@ -667,6 +814,11 @@ impl Lsp {
         if w.is_none() {
             *w = Some(ctx.clone());
         }
+    }
+
+    /// La techno principale du projet (voir [`Self::main`]).
+    pub fn set_main(&mut self, main: Option<Family>) {
+        self.main = main;
     }
 
     /// Lance tout de suite les serveurs de ces langages (au démarrage, avant la fenêtre : ceux
@@ -734,6 +886,37 @@ impl Lsp {
                 s.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri(&p) } }));
             }
         }
+        self.release_unused(ctx);
+    }
+
+    /// Arrête le serveur d'une techno secondaire (un fichier Python ouvert dans un projet PHP)
+    /// quand plus aucun onglet de son langage n'est ouvert depuis [`IDLE_RELEASE`] : quelques
+    /// centaines de Mo rendus. Il se relance au prochain fichier de ce langage.
+    fn release_unused(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut stop: Vec<Family> = Vec::new();
+        for (f, s) in &self.servers {
+            if Some(*f) == self.main || !s.open.is_empty() {
+                self.unused.remove(f);
+                continue;
+            }
+            let since = *self.unused.entry(*f).or_insert(now);
+            match IDLE_RELEASE.checked_sub(now - since) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => stop.push(*f),
+            }
+        }
+        for f in stop {
+            self.unused.remove(&f);
+            // Drop : shutdown puis exit, sans bloquer l'interface.
+            self.servers.remove(&f);
+        }
+    }
+
+    /// Le serveur de cette famille tourne-t-il ? (tests)
+    #[cfg(test)]
+    pub fn running(&self, f: Family) -> bool {
+        self.servers.contains_key(&f)
     }
 
     pub fn poll(&mut self) -> Vec<Event> {
@@ -764,7 +947,7 @@ impl Lsp {
             None => json!({ "triggerKind": 1 }),
         };
         // Une seule complétion en vol : la précédente n'a plus d'intérêt.
-        s.pending.retain(|_, (r, _)| !matches!(r, Req::Completion { .. }));
+        s.cancel(|r| matches!(r, Req::Completion { .. }));
         s.request("textDocument/completion", json!({ "textDocument": { "uri": uri(path) }, "position": at, "context": context }), Req::Completion { path: path.to_path_buf(), pos, version: doc.version() });
         true
     }
@@ -772,7 +955,7 @@ impl Lsp {
     pub fn hover(&mut self, ctx: &egui::Context, path: &Path, doc: &Document, pos: usize) -> bool {
         let Some(s) = self.ready(ctx, path, doc) else { return false };
         let at = s.position(doc, pos);
-        s.pending.retain(|_, (r, _)| !matches!(r, Req::Hover { .. }));
+        s.cancel(|r| matches!(r, Req::Hover { .. }));
         s.request("textDocument/hover", json!({ "textDocument": { "uri": uri(path) }, "position": at }), Req::Hover { path: path.to_path_buf(), pos });
         true
     }
@@ -781,7 +964,7 @@ impl Lsp {
     pub fn signature_help(&mut self, ctx: &egui::Context, path: &Path, doc: &Document, pos: usize, anchor: usize) -> bool {
         let Some(s) = self.ready(ctx, path, doc) else { return false };
         let at = s.position(doc, pos);
-        s.pending.retain(|_, (r, _)| !matches!(r, Req::Signature { .. }));
+        s.cancel(|r| matches!(r, Req::Signature { .. }));
         s.request("textDocument/signatureHelp", json!({ "textDocument": { "uri": uri(path) }, "position": at, "context": { "triggerKind": 1, "isRetrigger": false } }), Req::Signature { path: path.to_path_buf(), anchor });
         true
     }
@@ -812,7 +995,7 @@ impl Lsp {
     /// Abandonne les demandes de déclaration en cours (leur réponse sera ignorée).
     pub fn cancel_definitions(&mut self) {
         for s in self.servers.values_mut() {
-            s.pending.retain(|_, (r, _)| !matches!(r, Req::Definition { .. }));
+            s.cancel(|r| matches!(r, Req::Definition { .. }));
         }
     }
 
@@ -821,6 +1004,12 @@ impl Lsp {
         let mut v: Vec<(String, Option<String>)> = self.servers.values().filter(|s| !s.dead).map(|s| (s.name.clone(), if !s.ready { Some(String::new()) } else { s.progress.values().next().cloned() })).collect();
         v.sort();
         v
+    }
+
+    /// Les processus des serveurs et ce qu'ils ont reçu (bancs d'essai).
+    #[cfg(test)]
+    pub fn bench_info(&self) -> Vec<(u32, Stats)> {
+        self.servers.values().filter_map(|s| Some((s.child.as_ref()?.id(), s.stats))).collect()
     }
 
     /// Relance tout (réglages changés).
@@ -1096,6 +1285,76 @@ mod tests {
         let Some(Event::Definition { targets, .. }) = wait(&mut lsp, &|e| matches!(e, Event::Definition { .. })) else { panic!("pas de déclaration") };
         assert_eq!(targets.first().map(|t| (t.0.file_name().unwrap().to_string_lossy().into_owned(), t.1)), Some(("Foo.php".to_string(), 3)));
         drop(lsp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Applique une modification partielle comme le ferait le serveur (positions LSP).
+    fn apply_change(text: &str, change: &Value, utf32: bool) -> String {
+        let offset = |p: &Value| {
+            let (line, col) = (p["line"].as_u64().unwrap() as usize, p["character"].as_u64().unwrap() as usize);
+            let start: usize = text.split('\n').take(line).map(|l| l.len() + 1).sum();
+            let l = text[start..].split('\n').next().unwrap();
+            start + l.chars().take(from_lsp_col(l, col, utf32)).map(char::len_utf8).sum::<usize>()
+        };
+        let (a, b) = (offset(&change["range"]["start"]), offset(&change["range"]["end"]));
+        format!("{}{}{}", &text[..a], change["text"].as_str().unwrap(), &text[b..])
+    }
+
+    /// Pendant la frappe, seule la portion changée part ; appliquée au texte précédent, elle
+    /// redonne exactement le nouveau (caractères hors du plan de base, fins de ligne Windows,
+    /// répétitions qui rendent le début et la fin communs ambigus).
+    #[test]
+    fn incremental_changes() {
+        let cases = [
+            ("def f():\n    pass\n", "def f():\n    x = 1\n    pass\n"),
+            ("a😀b\nc", "a😀😀b\nc"),
+            ("é😀\n", "é\n"),
+            ("aaaa", "aaaaa"),
+            ("aaaa", "aa"),
+            ("", "x"),
+            ("x", ""),
+            ("même", "même"),
+            ("l1\r\nl2\r\n", "l1\r\nnouvelle\r\nl2\r\n"),
+            ("l1\r\nl2", "l1\nl2"),
+            ("ab\ncd", "ab\r\ncd"),
+        ];
+        for (old, new) in cases {
+            for utf32 in [false, true] {
+                let c = text_change(old, new, utf32);
+                assert_eq!(apply_change(old, &c, utf32), new, "{old:?} → {new:?} ({c})");
+            }
+        }
+        // Une lettre tapée au milieu d'un gros fichier : quelques octets, pas le fichier.
+        let big = "x = 1\n".repeat(20_000);
+        let mut typed = big.clone();
+        typed.insert(60_000, 'y');
+        let c = text_change(&big, &typed, false);
+        assert_eq!(c["text"], "y");
+        assert!(c.to_string().len() < 120, "{c}");
+    }
+
+    /// basedpyright demande la section « basedpyright » : elle porte le mode standard (sans
+    /// configuration du projet), garde la recherche des chemins et coupe l'import automatique.
+    #[test]
+    fn python_settings() {
+        let dir = std::env::temp_dir().join(format!("tenet-pycfg-{}", std::process::id()));
+        let (plain, configured) = (dir.join("plain"), dir.join("configured"));
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&configured).unwrap();
+        std::fs::write(configured.join("pyproject.toml"), "[tool.basedpyright]\ntypeCheckingMode = \"strict\"\n").unwrap();
+        let v = python_configuration("basedpyright", &plain.join("x.py"), &plain);
+        assert_eq!(v["analysis"]["typeCheckingMode"], "standard");
+        assert_eq!(v["analysis"]["autoSearchPaths"], true);
+        assert_eq!(v["analysis"]["autoImportCompletions"], false);
+        assert_eq!(python_configuration("pyright", &plain.join("x.py"), &plain)["analysis"]["typeCheckingMode"], "standard");
+        assert_eq!(python_configuration("python.analysis", &plain.join("x.py"), &plain)["typeCheckingMode"], "standard");
+        // Le projet configure pyright : son mode s'applique.
+        let v = python_configuration("basedpyright", &configured.join("x.py"), &configured);
+        assert!(v["analysis"].get("typeCheckingMode").is_none(), "{v}");
+        assert_eq!(v["analysis"]["autoImportCompletions"], false);
+        // Sans venv : l'interpréteur par défaut ; les autres sections ne sont pas les nôtres.
+        assert!(python_configuration("python", &plain.join("x.py"), &plain).is_null());
+        assert!(python_configuration("intelephense", &plain.join("x.py"), &plain).is_null());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

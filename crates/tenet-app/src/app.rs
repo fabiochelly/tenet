@@ -207,6 +207,10 @@ impl Early {
         // Les serveurs de langage des onglets : lancés sur un fil (créer un processus prend 1 à
         // 2 ms), ils s'initialisent pendant que la fenêtre se crée.
         let langs: Vec<Language> = paths.iter().map(|p| Language::from_path(p)).collect();
+        // Seule la techno principale se précharge ; un onglet d'une autre lance son serveur
+        // à la demande.
+        let main = state.sessions.get(root).and_then(|s| s.main.as_deref()).and_then(crate::lsp::Family::from_key);
+        let prestart: Vec<Language> = langs.iter().copied().filter(|l| main.is_some() && crate::lsp::Family::of(*l) == main).collect();
         // Les expressions de la coloration des chaînes (SQL, HTML : une vingtaine de ms à la
         // première coloration d'un fichier, sur le fil de l'interface) et les requêtes des
         // langages de la session, compilées pendant que la fenêtre se crée.
@@ -228,7 +232,8 @@ impl Early {
             .name("tenet-lsp-start".into())
             .spawn(move || {
                 let mut lsp = crate::lsp::Lsp::new(&lsp_root, &overrides);
-                lsp.prestart(langs);
+                lsp.set_main(main);
+                lsp.prestart(prestart);
                 crate::prof::startup("LSP : serveurs lancés");
                 lsp
             })
@@ -1426,6 +1431,10 @@ pub struct App {
     smart: crate::smart::Smart,
     inspector: crate::inspect::Inspector,
     magod: crate::magod::Daemon,
+    /// La techno principale calculée pour la version de l'index (adresse) : voir `main_family`.
+    main_seen: (usize, Option<crate::lsp::Family>),
+    /// Depuis quand aucun onglet Python n'est ouvert (ty résident d'une techno secondaire).
+    py_unused: Option<Instant>,
     /// Erreurs PHP réellement survenues (journal d'erreurs), sur leurs lignes.
     runtime: crate::runtime::Runtime,
     /// Version de chaque onglet déjà confrontée aux erreurs d'exécution (lignes réécrites).
@@ -1718,6 +1727,8 @@ impl App {
             smart: Default::default(),
             inspector: Default::default(),
             magod: Default::default(),
+            main_seen: (0, None),
+            py_unused: None,
             runtime: Default::default(),
             runtime_seen: HashMap::new(),
             advisories: Default::default(),
@@ -2828,9 +2839,9 @@ impl App {
             excluded: self.excluded.to_vec(),
             hide_excluded: self.hide_excluded,
             sql_db: self.sql_db.as_ref().map(|d| (d.conn_id.clone(), d.database.clone())),
-            php: match self.indexer.current() {
-                Some(i) => i.has_php(),
-                None => self.state.sessions.get(&self.root).is_some_and(|s| s.php),
+            main: match self.main_seen {
+                (0, _) => self.state.sessions.get(&self.root).and_then(|s| s.main.clone()),
+                (_, main) => main.map(|f| f.key().to_string()),
             },
             split: self.split_session(),
         }
@@ -4046,6 +4057,8 @@ impl App {
                     && let Some(path) = t.doc.path.clone()
                 {
                     let (lang, text) = (t.doc.language, t.doc.rope.to_string());
+                    // Demandé : tout est relancé, même sur un texte déjà analysé.
+                    self.linter.forget(&path);
                     self.linter.request(ctx, &self.root, &path, lang, &text, Trigger::Save, &self.settings);
                 self.magod.text(&path, &text);
                 }
@@ -6865,7 +6878,7 @@ impl App {
     /// Erreurs d'exécution : le journal suivi pour un projet PHP ; les nouvelles erreurs vont
     /// sur leurs lignes, et celles des lignes réécrites dans un onglet s'en vont.
     fn poll_runtime(&mut self, ctx: &egui::Context) {
-        let php = self.frame_nr > 2 && (self.state.sessions.get(&self.root).is_some_and(|s| s.php) || self.indexer.current().is_some_and(|i| i.has_php()) || self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)));
+        let php = self.frame_nr > 2 && (self.main_family() == Some(crate::lsp::Family::Php) || self.indexer.current().is_some_and(|i| i.has_php()) || self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)));
         self.runtime.ensure(ctx, &self.root, self.settings.runtime_errors && php, &self.settings.runtime_log);
         let mut touched = self.runtime.poll();
         if let Some(src) = self.runtime.announce()
@@ -6893,26 +6906,38 @@ impl App {
         }
     }
 
+    /// La techno principale du projet : d'après l'index (calculée une fois par version de
+    /// l'index), sinon d'après la session (lancement précédent), en attendant l'index.
+    fn main_family(&mut self) -> Option<crate::lsp::Family> {
+        if let Some(i) = self.indexer.current() {
+            let key = Arc::as_ptr(&i) as usize;
+            if self.main_seen.0 != key {
+                let main = i.main_family(&self.root);
+                self.main_seen = (key, main);
+                self.lsp.set_main(main);
+                // Retenu tout de suite (pas seulement à la fermeture) : le prochain lancement le saura.
+                let k = main.map(|f| f.key().to_string());
+                if let Some(s) = self.state.sessions.get_mut(&self.root)
+                    && s.main != k
+                {
+                    s.main = k;
+                    self.state.save();
+                }
+            }
+            return self.main_seen.1;
+        }
+        self.state.sessions.get(&self.root).and_then(|s| s.main.as_deref()).and_then(crate::lsp::Family::from_key)
+    }
+
     /// Mago résident : lancé pour un projet PHP, ses constats couvrent tout le projet.
     fn poll_magod(&mut self, ctx: &egui::Context) {
         // Un onglet PHP suffit : inutile d'attendre la fin de l'index pour lancer Mago. Jamais
         // pendant la première image utile (lancer un programme prend 1 à 2 ms).
         // Avant l'index, la session dit si le projet a du PHP (lancement précédent).
-        let php_project = match self.indexer.current() {
-            Some(i) => {
-                // Retenu tout de suite (pas seulement à la fermeture) : le prochain lancement le saura.
-                let php = i.has_php();
-                if let Some(s) = self.state.sessions.get_mut(&self.root)
-                    && s.php != php
-                {
-                    s.php = php;
-                    self.state.save();
-                }
-                php
-            }
-            None => self.state.sessions.get(&self.root).is_some_and(|s| s.php),
-        };
-        let has_php = self.frame_nr > 2 && (php_project || self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.language == Language::Php)));
+        let main = self.main_family();
+        // Seulement si PHP est la techno principale : un fichier PHP ouvert dans un projet
+        // Python est vérifié seul, par mago en ligne de commande (lint.rs).
+        let has_php = self.frame_nr > 2 && main == Some(crate::lsp::Family::Php);
         self.magod.ensure(ctx, &self.root, &self.settings, has_php);
         let events = self.magod.poll();
         // Prêt : les résultats de Mago lancé par fichier, d'avant, ne font plus foi.
@@ -6990,7 +7015,21 @@ impl App {
                 _ => None,
             })
             .collect();
+        let python_open = docs.iter().any(|(_, d)| d.language == Language::Python);
         self.lsp.sync(ctx, &docs);
+        // ty résident : même règle que les serveurs de langage (lsp::IDLE_RELEASE).
+        if python_open || self.main_family() == Some(crate::lsp::Family::Python) {
+            self.py_unused = None;
+        } else if self.linter.ty_running() {
+            let since = *self.py_unused.get_or_insert_with(Instant::now);
+            match crate::lsp::IDLE_RELEASE.checked_sub(since.elapsed()) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => {
+                    self.linter.release_ty();
+                    self.py_unused = None;
+                }
+            }
+        }
         if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
             && let Some((head, forced)) = t.view.smart_wanted.take()
         {
@@ -8424,7 +8463,22 @@ impl App {
         let scrollbar_radius = crate::editor::scrollbar_radius(std::env::var("TENET_SCROLLBAR_RADIUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.settings.scrollbar_radius));
         let usage_index = self.indexer.current().filter(|_| self.settings.usage_counts);
         crate::prof::mark(prof, "contexte des indications");
-        self.update_usage_counts(&ctx);
+        // Les compteurs ne servent qu'aux pastilles et au code inutilisé (PHP, JavaScript) :
+        // pastilles masquées, un fichier Python n'a rien à compter (le premier calcul pour un
+        // gros fichier de Django occupe tous les cœurs une demi-minute), et un calcul en
+        // cours s'arrête.
+        let counted = self.settings.usage_counts || matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if nav::unused_code(t.doc.language).is_some());
+        if counted {
+            self.update_usage_counts(&ctx);
+        } else {
+            for tab in &mut self.tabs {
+                if let Tab::Editor(e) = tab
+                    && e.nav.counts_job.as_ref().is_some_and(|(_, slot, _)| slot.lock().unwrap().is_none())
+                {
+                    e.nav.counts_job = None;
+                }
+            }
+        }
         crate::prof::mark(prof, "compteurs d'usages");
         self.update_unused();
         crate::prof::mark(prof, "code inutilisé");

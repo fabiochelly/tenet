@@ -288,6 +288,12 @@ impl ProjectIndex {
         self.php_fns.get(&k)?.iter().find_map(|(p, i)| self.files.get_key_value(&**p).filter(|(_, x)| x.php.functions.get(*i as usize).is_some_and(|x| std::ptr::eq(x, f))).map(|(p, _)| p))
     }
 
+    /// La techno principale du projet, celle dont les outils résidents se préchargent (Mago,
+    /// serveur de langage, ty) : voir [`main_family`].
+    pub fn main_family(&self, root: &Path) -> Option<crate::lsp::Family> {
+        main_family(root, self.files.keys().map(PathBuf::as_path))
+    }
+
     /// Le projet déclare-t-il des fonctions ou classes PHP ?
     pub fn has_php(&self) -> bool {
         !self.php_classes.is_empty() || !self.php_fns.is_empty()
@@ -1077,6 +1083,36 @@ fn write_if_changed(path: &Path, content: &[u8]) {
 mod tests {
     use super::*;
 
+    /// La techno principale : le plus de fichiers de code, hors fichiers générés ; le marqueur
+    /// de la racine départage.
+    #[test]
+    fn main_technology() {
+        use crate::lsp::Family;
+        let dir = std::env::temp_dir().join(format!("tenet-main-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = |spec: &[(&str, usize)]| -> Vec<PathBuf> { spec.iter().flat_map(|(pat, n)| (0..*n).map(move |i| PathBuf::from(pat.replace('#', &i.to_string())))).collect() };
+        let main = |files: &[PathBuf]| main_family(&dir, files.iter().map(PathBuf::as_path));
+        // Le crm : 691 JS compilés dans assets/build, 160 sources JS, 335 PHP.
+        let crm = paths(&[("assets/build/b#.js", 691), ("assets/src/s#.js", 153), ("lib/x#.min.js", 20), ("classes/c#.php", 335), ("scripts/s#.py", 23)]);
+        assert_eq!(main(&crm), Some(Family::Php));
+        // Un projet Python avec quelques pages PHP.
+        let py = paths(&[("app/m#.py", 57), ("web/p#.php", 3), (".venv/lib/site-packages/x#.py", 900)]);
+        assert_eq!(main(&py), Some(Family::Python));
+        // Rust et Python : Rust.
+        let rs = paths(&[("src/m#.rs", 142), ("tools/t#.py", 45), ("target/debug/build/x#.rs", 300)]);
+        assert_eq!(main(&rs), Some(Family::Rust));
+        // Égalité : le marqueur de la racine décide.
+        let tie = paths(&[("a#.py", 5), ("b#.php", 5)]);
+        std::fs::write(dir.join("pyproject.toml"), "").unwrap();
+        assert_eq!(main(&tie), Some(Family::Python));
+        // Aucun fichier de code : le seul marqueur.
+        assert_eq!(main(&[]), Some(Family::Python));
+        std::fs::write(dir.join("composer.json"), "{}").unwrap();
+        assert_eq!(main(&[]), None);
+        assert_eq!(main(&paths(&[("README.md", 1), ("style.css", 1)])), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Mémoire des tables de l'index (assemblées par `rebuild`), table par table :
     ///   TENET_BENCH_MEM=1 TENET_BENCH_ROOT=<projet> cargo test --profile fast -p tenet-app \
     ///     index_tables_memory -- --ignored --nocapture
@@ -1196,7 +1232,16 @@ mod tests {
             ("d.js", _) => Some("function run() { helper(); go(); }\n".into()),
             ("e.py", 1) => Some("class Base:\n    def run(self):\n        return self.go()\n\nclass Child(Base):\n    def run(self):\n        pass\n".into()),
             ("e.py", 2) => Some("class Base:\n    def go(self):\n        pass\n\ndef helper():\n    return Base()\n".into()),
+            ("e.py", 3) => Some("class Base:\n    def run(self):\n        pass\n    def go(self) -> 'Base':\n        return self\n\nclass Child(Base):\n    @staticmethod\n    def make() -> 'Child':\n        return Child()\n".into()),
+            ("e.py", 4) => Some("from abc import ABC, abstractmethod\n\nclass Base(ABC):\n    @abstractmethod\n    def run(self) -> int:\n        ...\n\nclass Meta:\n    pass\n".into()),
+            ("e.py", 5) => Some("class Base:\n    class Meta:\n        ordering = ['x']\n    def __init__(self):\n        self.repo = Repo()\n        self.n: int = 0\n\ndef helper():\n    class Local(Base):\n        def run(self):\n            \"\"\"Run.\n\n            Returns:\n                int: un.\n            \"\"\"\n            return 1\n    return Local()\n".into()),
             ("e.py", _) => Some("def run():\n    helper()\n".into()),
+            ("sub/h.py", 1) => Some("from e import Base\n\nclass Leaf(Base):\n    def run(self):\n        return super().run()\n\nclass Model(Leaf):\n    class Meta(Base.Meta):\n        pass\n".into()),
+            ("sub/h.py", 2) => Some("from e import Base\n\n\nclass Leaf(Base):\n    def run(self):\n        return super().run()\n    def go(self):\n        self.helper()\n".into()),
+            ("sub/h.py", 3) => Some("class Leaf(Child, Protocol):\n    def run(self) -> 'Leaf':\n        pass\n".into()),
+            ("sub/h.py", 4) => Some("class Base:\n    def go(self):\n        pass\n\nclass Base(Base):\n    pass\n".into()),
+            ("sub/h.py", 5) => Some("import os\n\ndef helper():\n    return os.path.join('a', 'b')\n".into()),
+            ("sub/h.py", _) => Some("class Leaf(Base):\n    x: Foo = None\n    def run(self):\n        Leaf.run(self)\n".into()),
             (_, 1) => php("function free_fn() { return helper(); }"),
             (_, 2) => php("class Extra extends Base { function go() {} }"),
             (_, 3) => php("interface Shape { function area(); }\nclass Square implements Shape { function area() { return 4; } }"),
@@ -1213,7 +1258,7 @@ mod tests {
     fn incremental_same_as_rebuild() {
         let root = std::env::temp_dir().join(format!("tenet-index-incremental-{}", std::process::id()));
         std::fs::create_dir_all(root.join("sub")).unwrap();
-        let files = ["a.php", "b.php", "sub/c.php", "d.js", "e.py", "f.php", "sub/g.php"];
+        let files = ["a.php", "b.php", "sub/c.php", "d.js", "e.py", "f.php", "sub/g.php", "sub/h.py"];
         let write = |file: &str, v: usize| match variant(file, v) {
             Some(text) => std::fs::write(root.join(file), text).unwrap(),
             None => {
@@ -1243,6 +1288,19 @@ mod tests {
             vec![("a.php", 1), ("a.php", 2)],
             vec![("a.php", 6)],
             vec![("a.php", 2)],
+            // Python : héritage d'un fichier à l'autre, méthodes ajoutées, retirées, décorées,
+            // classes imbriquées, homonymes, fichier supprimé puis recréé.
+            vec![("e.py", 3)],
+            vec![("sub/h.py", 2)],
+            vec![("e.py", 4)],
+            vec![("sub/h.py", 3)],
+            vec![("e.py", 5), ("sub/h.py", 4)],
+            vec![("sub/h.py", 5)],
+            vec![("sub/h.py", 0)],
+            vec![("sub/h.py", 6), ("e.py", 1)],
+            vec![("sub/h.py", 1)],
+            vec![("e.py", 0), ("sub/h.py", 2)],
+            vec![("e.py", 2)],
         ];
         let mut seed: u64 = 0x5eed;
         let mut next = |n: usize| {
@@ -1373,5 +1431,51 @@ mod tests {
         names.dedup();
         assert_eq!(ix.names.list, names);
         std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+/// Dossiers de fichiers générés ou copiés : ils ne disent pas dans quoi on travaille (le CSS et
+/// le JS compilés d'un projet PHP, par exemple).
+const GENERATED_DIRS: &[&str] = &["build", "dist", "out", "target", "vendor", "node_modules", "bower_components", "__pycache__", "site-packages", ".venv", "venv", "coverage"];
+
+/// La techno principale d'un projet : celle qui a le plus de fichiers de code, hors fichiers
+/// générés (dossiers de build, `.min.js`) ; à égalité, celle dont le marqueur est à la racine
+/// (composer.json, pyproject.toml…). Un seul marqueur et aucun fichier : sa techno.
+pub fn main_family<'a>(root: &Path, files: impl Iterator<Item = &'a Path>) -> Option<crate::lsp::Family> {
+    use crate::lsp::Family;
+    let mut counts: HashMap<Family, usize> = HashMap::new();
+    for f in files {
+        let generated = f.parent().is_some_and(|d| d.components().any(|c| GENERATED_DIRS.iter().any(|g| c.as_os_str() == *g)))
+            || f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".min.js") || n.ends_with(".bundle.js"));
+        if generated {
+            continue;
+        }
+        if let Some(fam) = Family::of(Language::from_path(f)) {
+            *counts.entry(fam).or_default() += 1;
+        }
+    }
+    let marker = |fam: Family| -> bool {
+        let names: &[&str] = match fam {
+            Family::Php => &["composer.json"],
+            Family::Python => &["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile"],
+            Family::Rust => &["Cargo.toml"],
+            Family::Script => &["package.json", "tsconfig.json"],
+        };
+        names.iter().any(|n| root.join(n).is_file())
+    };
+    let best = counts.values().copied().max();
+    match best {
+        Some(n) if n > 0 => {
+            let mut top: Vec<Family> = counts.iter().filter(|(_, c)| **c == n).map(|(f, _)| *f).collect();
+            top.sort_by_key(|f| f.key());
+            match top.as_slice() {
+                [one] => Some(*one),
+                many => many.iter().copied().find(|f| marker(*f)).or(many.first().copied()),
+            }
+        }
+        _ => {
+            let found: Vec<Family> = [Family::Php, Family::Python, Family::Rust, Family::Script].into_iter().filter(|f| marker(*f)).collect();
+            (found.len() == 1).then(|| found[0])
+        }
     }
 }

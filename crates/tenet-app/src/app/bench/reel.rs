@@ -278,7 +278,7 @@ fn startup(root: &Path) -> Report {
         files: files.iter().map(|p| crate::settings::FileSession { path: p.clone(), cursor: 0, scroll: 0.0, folds: Vec::new(), soft_wrap: None }).collect(),
         active: files.first().cloned(),
         expanded: ["assets", "classes", "layout"].iter().map(|d| root.join(d)).collect(),
-        php: true,
+        main: Some("php".into()),
         ..Default::default()
     };
     let mut state = crate::settings::State::default();

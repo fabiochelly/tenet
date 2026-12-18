@@ -66,6 +66,7 @@ mod i18n_goto;
 mod icons;
 mod keymap;
 mod lint;
+mod tyd;
 mod platform;
 mod prof;
 mod project;
@@ -99,6 +100,8 @@ mod diagaudit;
 mod magod;
 #[cfg(test)]
 mod mago_bench;
+#[cfg(test)]
+mod pyright_bench;
 mod mdview;
 #[cfg(target_os = "macos")]
 mod macmenu;

@@ -422,9 +422,9 @@ pub struct ProjectSession {
     /// La base qui valide les requêtes SQL : (connexion le module base de données, base).
     #[serde(default)]
     pub sql_db: Option<(String, String)>,
-    /// Le projet a du PHP (vu par l'index) : Mago se lance au démarrage suivant sans attendre
-    /// l'index ni un onglet PHP.
-    pub php: bool,
+    /// La techno principale du projet (clé de `lsp::Family`, vue par l'index) : ses outils
+    /// résidents (Mago, serveur de langage) se lancent au démarrage suivant sans attendre l'index.
+    pub main: Option<String>,
     /// Explorateur : les dossiers exclus sont masqués.
     pub hide_excluded: bool,
     /// Éditeurs côte à côte : les groupes d'onglets et leur disposition (None : un seul groupe).
@@ -465,7 +465,7 @@ pub struct GroupSession {
 
 impl Default for ProjectSession {
     fn default() -> Self {
-        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), breakpoints: Vec::new(), watches: Vec::new(), debug_exceptions: Default::default(), excluded: Vec::new(), sql_db: None, php: false, hide_excluded: false, split: None }
+        Self { files: Vec::new(), active: None, expanded: Vec::new(), show_tree: true, tree_width: 290.0, show_problems: false, problems_height: 180.0, recent_files: Vec::new(), bookmarks: Vec::new(), numbered: Vec::new(), breakpoints: Vec::new(), watches: Vec::new(), debug_exceptions: Default::default(), excluded: Vec::new(), sql_db: None, main: None, hide_excluded: false, split: None }
     }
 }
 

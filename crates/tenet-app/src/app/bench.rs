@@ -36,6 +36,7 @@ pub(super) mod reel;
 mod memoire;
 mod lancement;
 mod cpu;
+mod langue;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];
@@ -815,6 +816,7 @@ fn scenarios() -> Vec<Scenario> {
     v.extend(extreme::scenarios());
     v.extend(scroll::scenarios());
     v.extend(reel::scenarios());
+    v.extend(langue::scenarios());
     v
 }
 

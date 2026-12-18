@@ -136,9 +136,31 @@ fn is_field(parent: Node, field: &str, n: Node) -> bool {
     parent.child_by_field_name(field).is_some_and(|x| x.id() == n.id())
 }
 
-/// Une écriture : la cible d'une affectation.
-fn written(n: Node) -> bool {
-    n.parent().is_some_and(|p| matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression" | "assignment" | "augmented_assignment" | "reference_assignment_expression") && is_field(p, "left", n))
+/// Une écriture : la cible d'une affectation (`up` : le parent de `n`).
+fn written(n: Node, up: Option<Node>) -> bool {
+    up.is_some_and(|p| matches!(p.kind(), "assignment_expression" | "augmented_assignment_expression" | "assignment" | "augmented_assignment" | "reference_assignment_expression") && is_field(p, "left", n))
+}
+
+/// Le parent de `n`, celui du parcours (`known`) : le même que `Node::parent`, qui redescend
+/// depuis la racine (à chaque feuille, des centaines de frères passés en revue dans une longue
+/// classe), sauf pour un nœud vide (un nœud manquant), où `Node::parent` peut s'arrêter sur un
+/// autre ancêtre : celui-là reste demandé à `Node::parent`.
+fn parent_of<'t>(n: Node<'t>, known: Option<Node<'t>>) -> Option<Node<'t>> {
+    if n.start_byte() < n.end_byte() {
+        #[cfg(test)]
+        if CHECK_PARENTS.get() {
+            assert_eq!(known, n.parent(), "parent de {n:?}");
+        }
+        known
+    } else {
+        n.parent()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Essais : vérifier chaque parent pris au parcours contre `Node::parent`.
+    static CHECK_PARENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 const CLASSES: &[&str] = &["class_declaration", "interface_declaration", "trait_declaration", "enum_declaration", "class_definition", "abstract_class_declaration"];
@@ -149,10 +171,12 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
     let inf = Infer::new(lang, src, types);
     let mut out = FileRefs::default();
     let mut names = Names::default();
-    // (nœud, son parent, classe englobante, fonction englobante). Le parent vient du parcours :
-    // `Node::parent` redescend depuis la racine de l'arbre, à chaque feuille du fichier.
-    let mut stack: Vec<(Node, Option<Node>, Option<&str>, Option<u32>)> = vec![(root, None, None, None)];
-    while let Some((n, parent, class, caller)) = stack.pop() {
+    // (nœud, son parent, le parent de son parent, classe englobante, fonction englobante). Les
+    // parents viennent du parcours : `Node::parent` redescend depuis la racine de l'arbre, à
+    // chaque feuille du fichier.
+    type Frame<'t, 's> = (Node<'t>, Option<Node<'t>>, Option<Node<'t>>, Option<&'s str>, Option<u32>);
+    let mut stack: Vec<Frame> = vec![(root, None, None, None, None)];
+    while let Some((n, parent, grand, class, caller)) = stack.pop() {
         let (mut class, mut caller) = (class, caller);
         if CLASSES.contains(&n.kind())
             && let Some(nm) = n.child_by_field_name("name")
@@ -170,7 +194,7 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
         }
         if n.child_count() == 0 || matches!(n.kind(), "variable_name" | "qualified_name") {
             if let Some(parent) = parent
-                && let Some((kind, found, at)) = classify(lang, &inf, n, parent, src, class)
+                && let Some((kind, found, at)) = classify(lang, &inf, n, parent, grand, src, class)
             {
                 let name = text(at, src);
                 let name = if lang == Language::Php { name.trim_start_matches('$') } else { name };
@@ -186,7 +210,7 @@ pub fn file_refs(lang: Language, root: Node, src: &[u8], types: &dyn Types) -> F
         let mut c = n.walk();
         let children: Vec<Node> = n.children(&mut c).collect();
         for ch in children.into_iter().rev() {
-            stack.push((ch, Some(n), class, caller));
+            stack.push((ch, Some(n), parent, class, caller));
         }
     }
     out.sites.sort_by_key(|s| s.start);
@@ -211,9 +235,14 @@ fn exact<T>(v: Vec<T>) -> Vec<T> {
 }
 
 /// Le genre de référence d'un nœud feuille (ou d'un nom qualifié, d'une variable PHP).
-fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'t>, src: &[u8], class: Option<&'c str>) -> Option<(UsageKind, Found<'c>, Node<'t>)> {
+/// `grand` : le parent de `parent` dans le parcours (voir [`parent_of`]).
+#[allow(clippy::too_many_arguments)]
+fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'t>, grand: Option<Node<'t>>, src: &[u8], class: Option<&'c str>) -> Option<(UsageKind, Found<'c>, Node<'t>)> {
     use Found as T;
     use UsageKind as K;
+    // Le parent de `parent`, et les écritures sur `parent` ou sur `n`.
+    let grand = || parent_of(parent, grand);
+    let parent_written = || written(parent, grand());
     let member = |obj: Option<Node<'t>>| T::Member(obj.and_then(|o| inf.class_of(o)).map(Into::into));
     match lang {
         Language::Php => {
@@ -222,7 +251,7 @@ fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'
                 if parent.kind() == "scoped_property_access_expression" && is_field(parent, "name", n) {
                     let scope = parent.child_by_field_name("scope");
                     let cls = scope.and_then(|s| scope_class(inf, s, src));
-                    return Some((if written(parent) { K::Write } else { K::Read }, T::Member(cls.map(Into::into)), n));
+                    return Some((if parent_written() { K::Write } else { K::Read }, T::Member(cls.map(Into::into)), n));
                 }
                 if parent.kind() == "property_element" {
                     return Some((K::Declaration, T::Member(class.map(Into::into)), n));
@@ -240,7 +269,7 @@ fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'
             let p = parent.kind();
             Some(match p {
                 "member_call_expression" | "nullsafe_member_call_expression" if is_field(parent, "name", n) => (K::Call, member(parent.child_by_field_name("object")), n),
-                "member_access_expression" | "nullsafe_member_access_expression" if is_field(parent, "name", n) => (if written(parent) { K::Write } else { K::Read }, member(parent.child_by_field_name("object")), n),
+                "member_access_expression" | "nullsafe_member_access_expression" if is_field(parent, "name", n) => (if parent_written() { K::Write } else { K::Read }, member(parent.child_by_field_name("object")), n),
                 "scoped_call_expression" if is_field(parent, "name", n) => {
                     let cls = parent.child_by_field_name("scope").and_then(|s| scope_class(inf, s, src));
                     (K::Call, T::Member(cls.map(Into::into)), n)
@@ -277,8 +306,8 @@ fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'
             let p = parent.kind();
             Some(match p {
                 "attribute" if is_field(parent, "attribute", n) => {
-                    let call = parent.parent().is_some_and(|g| g.kind() == "call" && is_field(g, "function", parent));
-                    (if call { K::Call } else if written(parent) { K::Write } else { K::Read }, member(parent.child_by_field_name("object")), n)
+                    let call = grand().is_some_and(|g| g.kind() == "call" && is_field(g, "function", parent));
+                    (if call { K::Call } else if parent_written() { K::Write } else { K::Read }, member(parent.child_by_field_name("object")), n)
                 }
                 "call" if is_field(parent, "function", n) => {
                     if inf.types.is_class(name) {
@@ -289,13 +318,13 @@ fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'
                 }
                 "class_definition" if is_field(parent, "name", n) => (K::Declaration, T::Class, n),
                 "function_definition" if is_field(parent, "name", n) => match class {
-                    Some(c) if parent.parent().is_some_and(|b| b.kind() == "block") => (K::Declaration, T::Member(Some(c.into())), n),
+                    Some(c) if grand().is_some_and(|b| b.kind() == "block") => (K::Declaration, T::Member(Some(c.into())), n),
                     _ => (K::Declaration, T::Function, n),
                 },
-                "argument_list" if parent.parent().is_some_and(|g| g.kind() == "class_definition") => (K::Extends, T::Class, n),
+                "argument_list" if grand().is_some_and(|g| g.kind() == "class_definition") => (K::Extends, T::Class, n),
                 "dotted_name" | "aliased_import" if ancestor_is(n, &["import_statement", "import_from_statement"]) => (K::Import, if inf.types.is_class(name) { T::Class } else { T::Function }, n),
                 "type" | "generic_type" | "type_parameter" => (K::TypeRef, T::Class, n),
-                _ if inf.types.is_class(name) && !written(n) => {
+                _ if inf.types.is_class(name) && !written(n, parent_of(n, Some(parent))) => {
                     if p == "attribute" { (K::StaticRef, T::Class, n) } else { (K::TypeRef, T::Class, n) }
                 }
                 _ => return None,
@@ -306,8 +335,8 @@ fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'
             let p = parent.kind();
             Some(match (n.kind(), p) {
                 ("property_identifier", "member_expression") if is_field(parent, "property", n) => {
-                    let call = parent.parent().is_some_and(|g| g.kind() == "call_expression" && is_field(g, "function", parent));
-                    (if call { K::Call } else if written(parent) { K::Write } else { K::Read }, member(parent.child_by_field_name("object")), n)
+                    let call = grand().is_some_and(|g| g.kind() == "call_expression" && is_field(g, "function", parent));
+                    (if call { K::Call } else if parent_written() { K::Write } else { K::Read }, member(parent.child_by_field_name("object")), n)
                 }
                 ("property_identifier", "method_definition" | "method_signature" | "abstract_method_signature" | "public_field_definition" | "property_signature") if is_field(parent, "name", n) => {
                     (K::Declaration, T::Member(class.map(Into::into)), n)
@@ -468,6 +497,46 @@ class Child extends Base implements Thing {
     }
 }
 "#;
+
+    /// Les parents pris au parcours sont ceux de `Node::parent`, pour chaque nœud non vide
+    /// qu'interroge le relevé, dans des fichiers PHP, Python et JavaScript, entiers ou coupés
+    /// (nœuds manquants, erreurs) ; les références relevées ne dépendent pas de la vérification.
+    #[test]
+    fn parents_from_walk_match_node_parent() {
+        let py = "import os\nfrom a.b import C as D\nclass K(Base, metaclass=M):\n    x: int = 1\n    def run(self, repo: Repo):\n        self.y = repo.find(1)\n        self.y.z += 2\n        K.attr = os.path.join('a', 'b')\n        Base.go(self)\n        call()(1).w = 3\n        def inner():\n            return self.y\n";
+        let js = "class A extends B { m() { this.x = 1; this.go(); new C().d.e = f(); } }\nconst o = { a: 1 }; o.a = A.b;\n";
+        let mut cases: Vec<(Language, String)> = vec![(Language::Python, py.into()), (Language::Php, SRC.into()), (Language::JavaScript, js.into())];
+        for (lang, src) in cases.clone() {
+            // Coupés en plusieurs endroits : des nœuds manquants (vides) et des erreurs.
+            for cut in (1..src.len()).step_by(7).filter(|&c| src.is_char_boundary(c)) {
+                cases.push((lang, src[..cut].to_string()));
+            }
+            cases.push((lang, src.replace(':', "")));
+            cases.push((lang, src.replace(')', "")));
+        }
+        // Des classes connues : la branche des noms de classe est prise.
+        let decls: Vec<(std::path::PathBuf, Family, Vec<crate::hierarchy::TypeDecl>)> = [(Language::Python, "k.py", py, "class Base:\n    pass\nclass C:\n    pass\n"), (Language::JavaScript, "a.js", js, "class B {}\nclass C {}\n")]
+            .iter()
+            .map(|(l, p, src, extra)| {
+                let src = format!("{src}\n{extra}");
+                let s = crate::syntax::Syntax::new(*l, &ropey::Rope::from_str(&src)).unwrap();
+                (std::path::PathBuf::from(p), Family::of(*l).unwrap(), type_decls(*l, s.tree().unwrap().root_node(), src.as_bytes()))
+            })
+            .collect();
+        let h = Hierarchy::build(decls.iter().map(|(p, f, d)| (p.as_path(), *f, d.as_slice())));
+        let none = |_: &str| None;
+        for (lang, src) in &cases {
+            let s = crate::syntax::Syntax::new(*lang, &ropey::Rope::from_str(src)).unwrap();
+            let Some(family) = Family::of(*lang) else { continue };
+            let types = ProjectTypes { h: &h, family, fn_ret: &none };
+            let root = s.tree().unwrap().root_node();
+            let plain = file_refs(*lang, root, src.as_bytes(), &types);
+            CHECK_PARENTS.set(true);
+            let checked = file_refs(*lang, root, src.as_bytes(), &types);
+            CHECK_PARENTS.set(false);
+            assert_eq!(format!("{:?}", plain.sites), format!("{:?}", checked.sites));
+        }
+    }
 
     fn setup() -> (Hierarchy, FileRefs) {
         let rope = ropey::Rope::from_str(SRC);

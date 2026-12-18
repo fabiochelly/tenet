@@ -125,33 +125,46 @@ fn builtin_source(db: Db) -> &'static str {
 }
 
 /// Les signatures d'un nom selon son receveur : fichier courant, projet, puis natives.
+///
+/// Un nom très déclaré (`__init__` : près de 900 fois dans Django) : les doublons se cherchent
+/// parmi les sources de même numéro de ligne (et non dans toutes : 4 à 6 ms par appel, à chaque
+/// frappe pour les indications des paramètres des appels visibles), et seules les signatures
+/// gardées (12 au plus) sont copiées.
 pub fn resolve(lang: Language, name: &str, receiver: &Receiver, current: &[Signature], current_path: &str, index: Option<&ProjectIndex>) -> Vec<Entry> {
     let ci = lang == Language::Php;
     let same = |a: &str, b: &str| if ci { a.eq_ignore_ascii_case(b) } else { a == b };
-    let mut local: Vec<Entry> = Vec::new();
+    // (signature, source) : le fichier courant, puis le projet sans les doublons.
+    let mut local: Vec<(&Signature, String)> = Vec::new();
+    // Les places dans `local` par numéro de ligne de la source (« chemin:ligne ») : une source
+    // qui finit par « autre:12 » finit par « :12 », et a donc le même numéro.
+    let mut by_line: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
     for s in current.iter().filter(|s| same(&s.name, name)) {
-        local.push(Entry { sig: s.clone(), source: format!("{current_path}:{}", s.line + 1) });
+        by_line.entry(s.line + 1).or_default().push(local.len());
+        local.push((s, format!("{current_path}:{}", s.line + 1)));
     }
     if let Some(idx) = index {
         for (path, s) in idx.signatures(name) {
             let src = format!("{}:{}", path.display(), s.line + 1);
-            if !local.iter().any(|e| e.source.ends_with(&src) || (e.sig.container == s.container && e.sig.name == s.name && e.source.starts_with(current_path) && path.ends_with(current_path))) {
-                local.push(Entry { sig: s.clone(), source: src });
+            let dup = by_line.get(&(s.line + 1)).is_some_and(|v| v.iter().any(|&i| local[i].1.ends_with(&src)))
+                || (path.ends_with(current_path) && local.iter().any(|(e, source)| e.container == s.container && e.name == s.name && source.starts_with(current_path)));
+            if !dup {
+                by_line.entry(s.line + 1).or_default().push(local.len());
+                local.push((s, src));
             }
         }
     }
-    let builtin = |class: Option<&str>| -> Vec<Entry> {
+    let builtin = |class: Option<&str>| -> Vec<(&'static Signature, String)> {
         let Some(db) = db_of(lang) else { return Vec::new() };
-        docs::lookup(db, name, class).into_iter().map(|s| Entry { sig: s.clone(), source: builtin_source(db).to_string() }).collect()
+        docs::lookup(db, name, class).into_iter().map(|s| (s, builtin_source(db).to_string())).collect()
     };
-    let mut out: Vec<Entry> = match receiver {
+    let out: Vec<(&Signature, String)> = match receiver {
         Receiver::None => {
-            let mut v: Vec<Entry> = local.into_iter().filter(|e| e.sig.container.is_empty() || e.sig.kind == SigKind::Constructor).collect();
-            v.extend(builtin(None).into_iter().filter(|e| e.sig.container.is_empty()));
+            let mut v: Vec<(&Signature, String)> = local.into_iter().filter(|e| e.0.container.is_empty() || e.0.kind == SigKind::Constructor).collect();
+            v.extend(builtin(None).into_iter().filter(|e| e.0.container.is_empty()));
             v
         }
         Receiver::This(class) => {
-            let (own, other): (Vec<Entry>, Vec<Entry>) = local.into_iter().partition(|e| same(&e.sig.container, class));
+            let (own, other): (Vec<_>, Vec<_>) = local.into_iter().partition(|e| same(&e.0.container, class));
             let mut v = own;
             // Les autres classes (héritage), et les méthodes d'une classe que l'erreur de saisie
             // en cours empêche de reconnaître (sans conteneur).
@@ -159,28 +172,27 @@ pub fn resolve(lang: Language, name: &str, receiver: &Receiver, current: &[Signa
             v
         }
         Receiver::Class(class) => {
-            let mut v: Vec<Entry> = local.into_iter().filter(|e| same(&e.sig.container, class)).collect();
+            let mut v: Vec<(&Signature, String)> = local.into_iter().filter(|e| same(&e.0.container, class)).collect();
             v.extend(builtin(Some(class)));
             if v.is_empty() && lang == Language::Php {
                 // Classe inconnue (alias, héritage) : les méthodes de ce nom, toutes classes.
-                v.extend(docs::by_name(Db::Php, name).into_iter().filter(|s| s.kind == SigKind::Method).map(|s| Entry { sig: s.clone(), source: "PHP".into() }));
+                v.extend(docs::by_name(Db::Php, name).into_iter().filter(|s| s.kind == SigKind::Method).map(|s| (s, "PHP".to_string())));
             }
             v
         }
         Receiver::Unknown => {
-            let mut v: Vec<Entry> = local.into_iter().filter(|e| !e.sig.container.is_empty()).collect();
+            let mut v: Vec<(&Signature, String)> = local.into_iter().filter(|e| !e.0.container.is_empty()).collect();
             if let Some(db) = db_of(lang) {
                 let natives: Vec<&Signature> = match db {
                     Db::Js => docs::lookup(Db::Js, name, None),
                     _ => docs::by_name(db, name).into_iter().filter(|s| matches!(s.kind, SigKind::Method | SigKind::Property)).collect(),
                 };
-                v.extend(natives.into_iter().map(|s| Entry { sig: s.clone(), source: builtin_source(db).to_string() }));
+                v.extend(natives.into_iter().map(|s| (s, builtin_source(db).to_string())));
             }
             v
         }
     };
-    out.truncate(12);
-    out
+    out.into_iter().take(12).map(|(sig, source)| Entry { sig: sig.clone(), source }).collect()
 }
 
 pub fn for_call(lang: Language, call: &CallSite, current: &[Signature], current_path: &str, index: Option<&ProjectIndex>) -> Vec<Entry> {
@@ -652,5 +664,148 @@ mod tests {
         let q = Quick::new(Language::Php, info, String::new(), String::new());
         assert_eq!(q.value.len(), v.code.lines().count() + 1);
         assert!(q.value.iter().flatten().any(|s| s.2 == Highlight::String));
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    /// L'ancienne `resolve` (doublons cherchés dans toute la liste, toutes les signatures
+    /// copiées) : la nouvelle doit donner exactement la même liste.
+    fn resolve_reference(lang: Language, name: &str, receiver: &Receiver, current: &[Signature], current_path: &str, index: Option<&ProjectIndex>) -> Vec<Entry> {
+        let ci = lang == Language::Php;
+        let same = |a: &str, b: &str| if ci { a.eq_ignore_ascii_case(b) } else { a == b };
+        let mut local: Vec<Entry> = Vec::new();
+        for s in current.iter().filter(|s| same(&s.name, name)) {
+            local.push(Entry { sig: s.clone(), source: format!("{current_path}:{}", s.line + 1) });
+        }
+        if let Some(idx) = index {
+            for (path, s) in idx.signatures(name) {
+                let src = format!("{}:{}", path.display(), s.line + 1);
+                if !local.iter().any(|e| e.source.ends_with(&src) || (e.sig.container == s.container && e.sig.name == s.name && e.source.starts_with(current_path) && path.ends_with(current_path))) {
+                    local.push(Entry { sig: s.clone(), source: src });
+                }
+            }
+        }
+        let builtin = |class: Option<&str>| -> Vec<Entry> {
+            let Some(db) = db_of(lang) else { return Vec::new() };
+            docs::lookup(db, name, class).into_iter().map(|s| Entry { sig: s.clone(), source: builtin_source(db).to_string() }).collect()
+        };
+        let mut out: Vec<Entry> = match receiver {
+            Receiver::None => {
+                let mut v: Vec<Entry> = local.into_iter().filter(|e| e.sig.container.is_empty() || e.sig.kind == SigKind::Constructor).collect();
+                v.extend(builtin(None).into_iter().filter(|e| e.sig.container.is_empty()));
+                v
+            }
+            Receiver::This(class) => {
+                let (own, other): (Vec<Entry>, Vec<Entry>) = local.into_iter().partition(|e| same(&e.sig.container, class));
+                let mut v = own;
+                // Les autres classes (héritage), et les méthodes d'une classe que l'erreur de saisie
+                // en cours empêche de reconnaître (sans conteneur).
+                v.extend(other);
+                v
+            }
+            Receiver::Class(class) => {
+                let mut v: Vec<Entry> = local.into_iter().filter(|e| same(&e.sig.container, class)).collect();
+                v.extend(builtin(Some(class)));
+                if v.is_empty() && lang == Language::Php {
+                    // Classe inconnue (alias, héritage) : les méthodes de ce nom, toutes classes.
+                    v.extend(docs::by_name(Db::Php, name).into_iter().filter(|s| s.kind == SigKind::Method).map(|s| Entry { sig: s.clone(), source: "PHP".into() }));
+                }
+                v
+            }
+            Receiver::Unknown => {
+                let mut v: Vec<Entry> = local.into_iter().filter(|e| !e.sig.container.is_empty()).collect();
+                if let Some(db) = db_of(lang) {
+                    let natives: Vec<&Signature> = match db {
+                        Db::Js => docs::lookup(Db::Js, name, None),
+                        _ => docs::by_name(db, name).into_iter().filter(|s| matches!(s.kind, SigKind::Method | SigKind::Property)).collect(),
+                    };
+                    v.extend(natives.into_iter().map(|s| Entry { sig: s.clone(), source: builtin_source(db).to_string() }));
+                }
+                v
+            }
+        };
+        out.truncate(12);
+        out
+    }
+
+    fn pairs(v: Vec<Entry>) -> Vec<(Signature, String)> {
+        v.into_iter().map(|e| (e.sig, e.source)).collect()
+    }
+
+    fn receivers() -> Vec<Receiver> {
+        vec![Receiver::None, Receiver::Unknown, Receiver::This("A".into()), Receiver::This("a".into()), Receiver::Class("A".into()), Receiver::Class("Zz".into()), Receiver::This("Nope".into())]
+    }
+
+    /// La même liste que l'ancienne recherche, dans le même ordre : fichier courant aussi
+    /// dans l'index (lignes décalées ou non), propriété et son mutateur (même nom, même
+    /// classe), chemins dont l'un finit l'autre, plus de 12 déclarations, casse de PHP.
+    #[test]
+    fn resolve_same_as_reference() {
+        let py_cur = "class A:\n    def __init__(self, a):\n        pass\n    @property\n    def x(self):\n        return 1\n    @x.setter\n    def x(self, v):\n        pass\ndef free(a, b):\n    pass\n";
+        let mut files: Vec<(String, String)> = vec![
+            ("pkg/cur.py".into(), py_cur.into()),
+            // Le fichier courant tel qu'enregistré : une ligne de plus en tête.
+            ("cur.py".into(), format!("import os\n{py_cur}")),
+            ("b.py".into(), "class B:\n    def __init__(self, b):\n        pass\n    def x(self):\n        pass\n".into()),
+            ("sub/b.py".into(), "class B:\n    def __init__(self, b):\n        pass\n    def x(self):\n        pass\n".into()),
+            ("free.py".into(), "def free(a):\n    pass\ndef __init__(z):\n    pass\n".into()),
+        ];
+        for k in 0..20 {
+            files.push((format!("m{k}/mod.py"), format!("class C{k}:\n    def __init__(self, p{k}):\n        pass\n\n    def x(self):\n        pass\n")));
+        }
+        let php_cur = "<?php\nclass A {\n    function __construct($a) {}\n    function Run($x) {}\n}\nfunction run($y) {}\n";
+        files.push(("src/A.php".into(), php_cur.into()));
+        files.push(("A.php".into(), php_cur.into()));
+        files.push(("lib/B.php".into(), "<?php\nclass B {\n    function run($z) {}\n    function count($c) {}\n}\n".into()));
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        let mut ix = ProjectIndex::default();
+        ix.insert_for_tests(&refs);
+        let cases: [(Language, &str, &str, &[&str]); 4] = [
+            (Language::Python, py_cur, "pkg/cur.py", &["__init__", "x", "free", "nothing"]),
+            (Language::Python, py_cur, "cur.py", &["__init__", "x", "free"]),
+            (Language::Php, php_cur, "src/A.php", &["__construct", "run", "RUN", "count", "strlen"]),
+            (Language::Php, php_cur, "A.php", &["run", "Run"]),
+        ];
+        for (lang, src, path, names) in cases {
+            let current = tenet_core::Document::new(src, lang).signatures();
+            for name in names {
+                for r in receivers() {
+                    for index in [None, Some(&ix)] {
+                        let (new, old) = (resolve(lang, name, &r, &current, path, index), resolve_reference(lang, name, &r, &current, path, index));
+                        assert_eq!(pairs(new), pairs(old), "{lang:?} {path} {name} {r:?}");
+                    }
+                }
+            }
+        }
+        // Le cas qui comptait : beaucoup de déclarations du même nom, au plus 12 gardées.
+        assert_eq!(resolve(Language::Python, "__init__", &Receiver::Unknown, &[], "x.py", Some(&ix)).len(), 12);
+    }
+
+    /// TENET_BENCH_ROOT=projet : le temps de `resolve` (et de l'ancienne) pour des noms très
+    /// déclarés, résultats comparés.
+    #[test]
+    #[ignore]
+    fn resolve_bench() {
+        let Some(root) = std::env::var_os("TENET_BENCH_ROOT").map(std::path::PathBuf::from) else { return };
+        let index = crate::project::build(&root, &crate::settings::Settings::default());
+        let time = |f: &dyn Fn() -> Vec<Entry>| {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1000.0 / 20.0
+        };
+        for name in ["__init__", "__str__", "setUp", "as_sql", "get", "save"] {
+            for r in [Receiver::Unknown, Receiver::This("Model".into()), Receiver::None] {
+                let path = "django/db/models/base.py";
+                assert_eq!(pairs(resolve(Language::Python, name, &r, &[], path, Some(&index))), pairs(resolve_reference(Language::Python, name, &r, &[], path, Some(&index))));
+                let new = time(&|| resolve(Language::Python, name, &r, &[], path, Some(&index)));
+                let old = time(&|| resolve_reference(Language::Python, name, &r, &[], path, Some(&index)));
+                println!("{name} {r:?} : {} déclarations · avant {old:.3} ms · après {new:.3} ms", index.signatures(name).len());
+            }
+        }
     }
 }
