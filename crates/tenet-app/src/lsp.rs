@@ -38,6 +38,11 @@ impl Family {
     }
 
     /// Clé des réglages (`lsp` dans settings.json).
+    /// L'inverse de [`Self::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        [Self::Php, Self::Script, Self::Python, Self::Rust].into_iter().find(|f| f.key() == key)
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::Php => "php",
@@ -783,9 +788,17 @@ pub struct Lsp {
     servers: HashMap<Family, Server>,
     /// Familles sans serveur (absent, désactivé, ou arrêté).
     missing: HashSet<Family>,
+    /// La techno principale du projet : son serveur reste chargé. Les autres s'arrêtent quand
+    /// aucun onglet de leur langage n'est ouvert depuis [`IDLE_RELEASE`].
+    main: Option<Family>,
+    /// Depuis quand chaque serveur n'a plus d'onglet ouvert.
+    unused: HashMap<Family, Instant>,
     /// L'interface, réveillée à chaque message des serveurs (vide avant la fenêtre).
     wake: Wake,
 }
+
+/// Délai avant d'arrêter le serveur d'une techno secondaire dont aucun onglet n'est ouvert.
+pub const IDLE_RELEASE: Duration = Duration::from_secs(300);
 
 /// L'interface à réveiller ; vide tant que la fenêtre n'existe pas.
 pub type Wake = std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>;
@@ -801,6 +814,11 @@ impl Lsp {
         if w.is_none() {
             *w = Some(ctx.clone());
         }
+    }
+
+    /// La techno principale du projet (voir [`Self::main`]).
+    pub fn set_main(&mut self, main: Option<Family>) {
+        self.main = main;
     }
 
     /// Lance tout de suite les serveurs de ces langages (au démarrage, avant la fenêtre : ceux
@@ -868,6 +886,37 @@ impl Lsp {
                 s.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri(&p) } }));
             }
         }
+        self.release_unused(ctx);
+    }
+
+    /// Arrête le serveur d'une techno secondaire (un fichier Python ouvert dans un projet PHP)
+    /// quand plus aucun onglet de son langage n'est ouvert depuis [`IDLE_RELEASE`] : quelques
+    /// centaines de Mo rendus. Il se relance au prochain fichier de ce langage.
+    fn release_unused(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut stop: Vec<Family> = Vec::new();
+        for (f, s) in &self.servers {
+            if Some(*f) == self.main || !s.open.is_empty() {
+                self.unused.remove(f);
+                continue;
+            }
+            let since = *self.unused.entry(*f).or_insert(now);
+            match IDLE_RELEASE.checked_sub(now - since) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => stop.push(*f),
+            }
+        }
+        for f in stop {
+            self.unused.remove(&f);
+            // Drop : shutdown puis exit, sans bloquer l'interface.
+            self.servers.remove(&f);
+        }
+    }
+
+    /// Le serveur de cette famille tourne-t-il ? (tests)
+    #[cfg(test)]
+    pub fn running(&self, f: Family) -> bool {
+        self.servers.contains_key(&f)
     }
 
     pub fn poll(&mut self) -> Vec<Event> {

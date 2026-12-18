@@ -140,6 +140,16 @@ pub enum Trigger {
 }
 
 impl Linter {
+    /// Un ty résident tourne-t-il ?
+    pub fn ty_running(&self) -> bool {
+        self.tyd.running()
+    }
+
+    /// Arrête les ty résidents (plus aucun onglet Python dans un projet d'une autre techno).
+    pub fn release_ty(&self) {
+        self.tyd.release();
+    }
+
     pub fn request(&mut self, ctx: &egui::Context, root: &Path, path: &Path, lang: Language, text: &str, trigger: Trigger, settings: &Settings) {
         let mut jobs: Vec<&'static str> = Vec::new();
         match lang {

@@ -120,6 +120,17 @@ impl Pool {
         out
     }
 
+    /// Un serveur tourne-t-il ?
+    pub fn running(&self) -> bool {
+        !self.servers.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Arrête tous les serveurs ; ils se relancent à la vérification suivante. Une vérification
+    /// en cours garde le sien jusqu'à sa fin.
+    pub fn release(&self) {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// Nombre de serveurs vivants (bancs, tests).
     #[cfg(test)]
     pub fn len(&self) -> usize {
