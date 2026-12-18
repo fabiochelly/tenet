@@ -938,7 +938,6 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
     let mut moving = false;
     let mut wake = f64::INFINITY;
     let mut dismiss = None;
-    let mut undo = None;
     let mut hold = Vec::new();
     for (k, t) in app.toasts.iter().enumerate().rev() {
         let t0 = *born.0.entry(key(t)).or_insert(now);
@@ -948,8 +947,7 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
         wake = wake.min(out_at - now);
         let g = ctx.fonts_mut(|f| f.layout(t.text.clone(), ui_font(13.0), p.txt_hi, 400.0));
         let h = (g.size().y + 20.0).max(40.0);
-        let uw = if t.undo.is_some() { 58.0 } else { 0.0 };
-        let w = (g.size().x + 12.0 + 16.0 + 10.0 + 10.0 + 20.0 + 8.0 + uw).clamp(260.0, 440.0 + uw).round();
+        let w = (g.size().x + 12.0 + 16.0 + 10.0 + 10.0 + 20.0 + 8.0).clamp(260.0, 440.0).round();
         // The stack glides when a toast comes or goes.
         let ty = ctx.animate_value_with_time(Id::unique(("toast-y", key(t))), y, if reduced { 0.0 } else { 0.2 });
         moving |= tin < 1.0 || tout > 0.0 || (ty - y).abs() > 0.1;
@@ -979,17 +977,6 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
                 ui.painter().rect_filled(xr, 5.0, p.surf_2.gamma_multiply(xh));
             }
             icons::cross(ui.painter(), xr.shrink(5.0), 2.0, mix(p.txt_hi, p.txt_dim, xh));
-            if t.undo.is_some() {
-                // Undo: a small outline button before the ×.
-                let ur = Rect::from_min_max(pos2(xr.min.x - 8.0 - 50.0, r.center().y - 12.0), pos2(xr.min.x - 8.0, r.center().y + 12.0));
-                let uresp = ui.interact(ur, Id::unique(("toast-undo", key(t))), Sense::click());
-                let uh = ease(ctx, uresp.id, uresp.hovered());
-                ui.painter().rect(ur, 6.0, mix(p.surf, p.surf_2, uh), Stroke::new(1.0, mix(p.brd_2, p.prim, uh)), StrokeKind::Inside);
-                ui.painter().text(ur.center(), egui::Align2::CENTER_CENTER, crate::i18n::t("Annuler"), ui_font(12.5), mix(p.accent_2, p.txt_hi, uh));
-                if uresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    undo = Some(k);
-                }
-            }
             if xresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 dismiss = Some(k);
             }
@@ -1001,17 +988,11 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
         let t = &mut app.toasts[k];
         t.until = t.until.max(now + 2.5);
     }
-    // Undo once: the toast leaves as by its ×, its button no longer answers.
-    let undo = undo.filter(|&k| !gone.0.contains_key(&key(&app.toasts[k]))).and_then(|k| {
-        gone.0.insert(key(&app.toasts[k]), now);
-        app.toasts[k].undo
-    });
     if let Some(k) = dismiss {
         gone.0.entry(key(&app.toasts[k])).or_insert(now);
     }
     ctx.data_mut(|d| d.insert_temp(gone_id, gone));
-    if let Some(u) = undo { app.undo_from_toast(u, ctx); }
-    if moving || dismiss.is_some() || undo.is_some() {
+    if moving || dismiss.is_some() {
         ctx.request_repaint();
     } else {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wake.max(0.0)));

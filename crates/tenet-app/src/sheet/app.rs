@@ -125,14 +125,12 @@ pub struct Toast {
     pub until: f64,
     /// Its own: the animations follow it while its time is pushed back (hovered).
     pub id: u64,
-    /// The edit it tells about, still undoable from it: (tab, table version).
-    pub undo: Option<(u64, u64)>,
 }
 
 impl Toast {
     pub fn new(text: String, until: f64) -> Toast {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Toast { text, until, id: N.fetch_add(1, std::sync::atomic::Ordering::Relaxed), undo: None }
+        Toast { text, until, id: N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
     }
 }
 
@@ -367,15 +365,20 @@ impl Sheet {
         self.tab.busy() || self.saving.is_some()
     }
 
+    /// Un message en bulle. Celui d'une modification (« 12 lignes modifiées ») n'en fait pas :
+    /// il va au pied de l'onglet, sans bouton (Ctrl-Z annule), et nomme ce qu'annulera Ctrl-Z.
     pub fn toast(&mut self, msg: impl Into<String>, ctx: &egui::Context) {
-        let mut t = Toast::new(msg.into(), ctx.input(|i| i.time) + 5.0);
+        let text = msg.into();
+        let time = ctx.input(|i| i.time);
         let now = self.version_now();
         if now.0 == self.seen.0 && now.1 != self.seen.1 && self.tab.table.as_ref().is_some_and(|t| t.can_undo()) {
-            t.undo = Some(now);
             // "Row 3 moved to 7 — not written yet…": what the edit did, for Undo's line.
-            let what = t.text.split(" — ").next().unwrap_or(&t.text).trim_end_matches('.').to_string();
+            let what = text.split(" — ").next().unwrap_or(&text).trim_end_matches('.').to_string();
             edit_what::note(now, what);
+            self.status = Some((text, time));
+            return;
         }
+        let t = Toast::new(text, time + 5.0);
         self.toasts.push(t);
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -898,15 +901,6 @@ impl Sheet {
         (self.tab.uid, self.tab.table.as_ref().map_or(0, |x| x.version()))
     }
 
-    /// A toast's Undo: only while that edit is still the last (else it would undo another).
-    pub fn undo_from_toast(&mut self, (uid, version): (u64, u64), ctx: &egui::Context) {
-        if self.tab.uid == uid && self.tab.table.as_ref().is_some_and(|x| x.version() == version && x.can_undo()) {
-            self.undo(false, ctx);
-        } else {
-            self.toast(t("Cette modification n'est plus la dernière : utilisez Ctrl+Z pour revenir jusqu'à elle."), ctx);
-        }
-    }
-
     pub fn undo(&mut self, redo: bool, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let tab = &mut self.tab;
@@ -1043,6 +1037,8 @@ impl Sheet {
     /// Une image de l'onglet, dans `ui` (la zone centrale de Tenet).
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // L'apparence de la sélection de l'éditeur a pu changer (réglages) : sa palette.
+        self.p = theme::palette();
         let m = self.m.clone();
         self.tab.poll(&ctx, &m);
         if let Some(n) = self.tab.note.take() {

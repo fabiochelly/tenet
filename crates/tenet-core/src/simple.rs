@@ -138,6 +138,69 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<(usize, usize, Highligh
     out
 }
 
+/// Les couleurs des colonnes d'un tableau texte (CSV, TSV), à tour de rôle : celles du thème du
+/// code, comme le mode « Brut coloré » du tableur prend celles de sa coloration.
+const RAINBOW: [Highlight; 7] = [Highlight::Function, Highlight::String, Highlight::Number, Highlight::HtmlAttribute, Highlight::Property, Highlight::FunctionBuiltin, Highlight::PhpVariable];
+
+/// Le séparateur d'un tableau texte d'après son nom : TSV la tabulation, PSV la barre ; un CSV,
+/// celui de sa première ligne (`first`, ses premiers caractères) parmi la virgule, le
+/// point-virgule, la tabulation et la barre, hors guillemets (la virgule à égalité ou sans
+/// rien). Pas un tableau : None.
+pub fn table_delimiter<'a>(path: &std::path::Path, first: impl FnOnce() -> std::borrow::Cow<'a, str>) -> Option<u8> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "tsv" | "tab" => Some(b'\t'),
+        "psv" => Some(b'|'),
+        "csv" => {
+            let line = first();
+            let mut counts = [0usize; 4];
+            let mut quoted = false;
+            for b in line.bytes() {
+                match b {
+                    b'"' => quoted = !quoted,
+                    b'\n' | b'\r' if !quoted => break,
+                    _ if !quoted => {
+                        if let Some(k) = [b',', b';', b'\t', b'|'].iter().position(|&d| d == b) {
+                            counts[k] += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let best = (0..4).max_by_key(|&k| (counts[k], std::cmp::Reverse(k))).unwrap_or(0);
+            Some([b',', b';', b'\t', b'|'][if counts[best] == 0 { 0 } else { best }])
+        }
+        _ => None,
+    }
+}
+
+/// Les colonnes d'une ligne d'un tableau texte, chacune de sa couleur (comme Rainbow CSV), le
+/// séparateur en ponctuation ; les guillemets CSV respectés (un séparateur entre guillemets
+/// est du texte). Tranches en colonnes (caractères) ; une seule passe sur la ligne.
+pub fn rainbow_line(line: &str, delim: u8) -> Vec<(usize, usize, Highlight)> {
+    let d = delim as char;
+    let mut out = Vec::new();
+    let (mut field, mut start, mut col, mut quoted) = (0usize, 0usize, 0usize, false);
+    for c in line.chars() {
+        if c == '"' {
+            quoted = !quoted;
+        } else if c == d && !quoted {
+            if col > start {
+                out.push((start, col, RAINBOW[field % RAINBOW.len()]));
+            }
+            out.push((col, col + 1, Highlight::Punctuation));
+            field += 1;
+            start = col + 1;
+        }
+        col += 1;
+    }
+    let end = if line.ends_with('\n') { col - 1 - line.ends_with("\r\n") as usize } else { col };
+    if end > start {
+        out.push((start, end, RAINBOW[field % RAINBOW.len()]));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +221,22 @@ mod tests {
         assert_eq!(highlight_line(Language::Http, "Content-Type: x")[0], (0, 12, Highlight::Property));
         assert_eq!(highlight_line(Language::Http, "### Connexion"), vec![(0, 13, Highlight::Keyword)]);
         assert_eq!(highlight_line(Language::Http, "# @name login")[1], (2, 7, Highlight::Decorator));
+    }
+
+    #[test]
+    fn table_columns_take_turns() {
+        use std::path::Path;
+        let first = |s: &'static str| move || std::borrow::Cow::Borrowed(s);
+        assert_eq!(table_delimiter(Path::new("a.csv"), first("id;nom;\"a,b\"")), Some(b';'));
+        assert_eq!(table_delimiter(Path::new("a.csv"), first("id,nom")), Some(b','));
+        assert_eq!(table_delimiter(Path::new("a.csv"), first("seul")), Some(b','));
+        assert_eq!(table_delimiter(Path::new("a.TSV"), first("")), Some(b'\t'));
+        assert_eq!(table_delimiter(Path::new("a.txt"), first("a,b")), None);
+        // Un séparateur entre guillemets reste dans sa colonne ; colonnes en caractères.
+        let s = rainbow_line("é,\"x,y\",3\n", b',');
+        assert_eq!(s, vec![(0, 1, RAINBOW[0]), (1, 2, Highlight::Punctuation), (2, 7, RAINBOW[1]), (7, 8, Highlight::Punctuation), (8, 9, RAINBOW[2])]);
+        // Une colonne vide : seulement le séparateur ; la couleur suit le rang de la colonne.
+        assert_eq!(rainbow_line(",b", b',')[1], (1, 2, RAINBOW[1]));
     }
 
     #[test]

@@ -2286,7 +2286,6 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("La ligne {} est masquée par les filtres", "Row {} is hidden by the filters", "La fila {} está oculta por los filtros"),
     ("Effacer les filtres pour l'afficher ?", "Clear the filters to show it?", "¿Borrar los filtros para mostrarla?"),
     ("Effacer les filtres", "Clear the filters", "Borrar los filtros"),
-    ("Cette modification n'est plus la dernière : utilisez Ctrl+Z pour revenir jusqu'à elle.", "That edit is no longer the last one: use Ctrl+Z to step back to it.", "Esa modificación ya no es la última: use Ctrl+Z para volver hasta ella."),
     ("Rien à annuler.", "Nothing to undo.", "Nada que deshacer."),
     ("Rien à rétablir.", "Nothing to redo.", "Nada que rehacer."),
     ("la dernière modification", "the last edit", "la última modificación"),
