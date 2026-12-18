@@ -97,6 +97,8 @@ mod inspectlist;
 #[cfg(test)]
 mod diagaudit;
 mod magod;
+#[cfg(test)]
+mod mago_bench;
 mod mdview;
 #[cfg(target_os = "macos")]
 mod macmenu;

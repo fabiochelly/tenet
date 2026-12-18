@@ -21,17 +21,73 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use mago_database::file::{File, FileId, FileType};
+use mago_analyzer::plugin::{HookResult, IssueFilterDecision, IssueFilterHook, Provider, ProviderMeta};
 use mago_database::DatabaseReader;
 use mago_orchestrator::config::OrchestratorConfiguration;
+use mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService;
 use mago_orchestrator::Orchestrator;
 use mago_php_version::PHPVersion;
 use mago_prelude::Prelude;
 use mago_reporting::{Issue, Level};
 use serde_json::{json, Value};
+
+/// jemalloc sous Linux : sur Laravel (3 222 fichiers), la première analyse et les réanalyses prennent
+/// 5 à 10 % de processeur de moins qu'avec le malloc de glibc, et la mémoire libérée par les fils
+/// d'analyse est rendue au fil de l'eau (glibc la gardait : ~150 Mo de plus au repos).
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Rend au système, une fois, ce que la première analyse a libéré (arbres syntaxiques, résultats
+/// intermédiaires) : sans cela, jemalloc ne le rend qu'au fil des allocations suivantes, donc jamais
+/// si aucun fichier ne change. Pas après chaque réanalyse : la suivante devrait de nouveau obtenir
+/// ces pages du système (défauts de page, temps de réponse).
+fn release_after_first_analysis() {
+    #[cfg(target_os = "linux")]
+    {
+        let ctl = |name: &std::ffi::CStr| {
+            // SAFETY: commandes de jemalloc sans argument ni résultat (pointeurs nuls, longueur 0).
+            unsafe { tikv_jemalloc_sys::mallctl(name.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        };
+        // Les petits blocs gardés en réserve par chaque fil d'analyse retournent à leur zone…
+        rayon::broadcast(|_| ctl(c"thread.tcache.flush"));
+        ctl(c"thread.tcache.flush");
+        // … puis les pages libres de toutes les zones (4096 : MALLCTL_ARENAS_ALL) sont rendues.
+        ctl(c"arena.4096.purge");
+    }
+}
+
+/// Constats que tenet n'affiche pas (codes passés par `--ignore`, notes et aides) : Mago les écarte
+/// dès l'analyse de chaque fichier, au lieu de les garder en mémoire jusqu'à la prochaine. Sur
+/// Laravel, 75 000 des 104 000 constats (surtout `mixed-*`), ~30 Mo. Le rapport trie de même ce qui
+/// lui parvient : les constats de structure (héritage, déclarations) ne passent pas par ce filtre.
+/// (Un filtre fait compter Mago comme « avec greffon » : il garde les types des expressions de
+/// chaque fichier le temps de son analyse et ne raccourcit plus les boucles par convergence ;
+/// mesuré sans effet sur les constats ni sur le temps.)
+struct Hidden(Arc<HashSet<String>>);
+
+impl Hidden {
+    fn hides(&self, i: &Issue) -> bool {
+        matches!(i.level, Level::Note | Level::Help) || i.code.as_deref().is_some_and(|c| self.0.contains(c))
+    }
+}
+
+impl Provider for Hidden {
+    fn meta() -> &'static ProviderMeta {
+        static META: ProviderMeta = ProviderMeta::new("tenet-hidden", "Tenet", "Constats masqués par Tenet");
+        &META
+    }
+}
+
+impl IssueFilterHook for Hidden {
+    fn filter_issue(&self, _: &File, issue: &Issue) -> HookResult<IssueFilterDecision> {
+        Ok(if self.hides(issue) { IssueFilterDecision::Remove } else { IssueFilterDecision::Keep })
+    }
+}
 
 static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
 
@@ -43,9 +99,20 @@ fn prelude() -> Prelude {
 }
 
 fn send(v: Value) {
+    send_raw(&v.to_string());
+}
+
+fn send_raw(line: &str) {
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{v}");
+    let _ = writeln!(out, "{line}");
     let _ = out.flush();
+}
+
+/// Un constat converti, prêt à envoyer : son fichier, sa position (ligne, colonne) pour le tri, son texte JSON.
+struct Ready {
+    file: FileId,
+    at: (Option<u64>, Option<u64>),
+    json: Box<str>,
 }
 
 enum Msg {
@@ -190,7 +257,7 @@ fn main() {
         extensions: vec!["php"],
         glob: Default::default(),
         parser_settings: Default::default(),
-        analyzer_settings: settings,
+        analyzer_settings: settings.clone(),
         linter_settings: Default::default(),
         guard_settings: Default::default(),
         formatter_settings: Default::default(),
@@ -213,56 +280,65 @@ fn main() {
             eprintln!("{:?} {:?}", String::from_utf8_lossy(&f.name), f.path);
         }
     }
-    let mut service = orchestrator.get_incremental_analysis_service(db.read_only(), metadata, symbol_references);
+    // Le service de l'orchestrateur, avec en plus le filtre des constats masqués (voir `Hidden`).
+    let mut registry = mago_analyzer::plugin::create_registry_with_plugins(&[], false);
+    let hidden = Hidden(Arc::new(ignored));
+    registry.register_issue_filter_hook(Hidden(Arc::clone(&hidden.0)));
+    let mut service = IncrementalAnalysisService::new(db.read_only(), metadata, symbol_references, settings, Default::default(), Arc::new(registry));
 
     // Les constats sont rangés par Mago en groupes partagés (par fichier, analyse ou structure) : un groupe
-    // inchangé garde le même pointeur, seuls les groupes neufs sont convertis.
-    let mut groups: HashMap<(Option<FileId>, bool), (usize, Vec<(FileId, Value)>)> = HashMap::new();
-    // Constats déjà envoyés, par fichier : seuls les changements repartent.
-    let mut sent: HashMap<FileId, (PathBuf, Vec<Value>)> = HashMap::new();
-    let mut report = |db: &mago_database::ReadDatabase, service: &mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService| {
+    // inchangé garde le même pointeur, seuls les groupes neufs sont convertis. Chaque constat est gardé
+    // déjà écrit en JSON (une chaîne, pas un arbre `Value` : bien plus petit pour des dizaines de milliers).
+    let mut groups: HashMap<(Option<FileId>, bool), (usize, Vec<Ready>)> = HashMap::new();
+    // Constats déjà envoyés, par fichier : seuls les changements repartent. Seule leur empreinte est
+    // gardée (xxh3 sur 128 bits du texte envoyé), avec le chemin pour annoncer un fichier supprimé.
+    let mut sent: HashMap<FileId, (PathBuf, u128)> = HashMap::new();
+    let mut report = |db: &mago_database::ReadDatabase, service: &IncrementalAnalysisService| {
         let mut touched: HashSet<FileId> = HashSet::new();
         let mut alive: HashSet<(Option<FileId>, bool)> = HashSet::new();
         for (owner, codebase, issues) in service.shared_issue_collections() {
             let key = (owner, codebase);
             alive.insert(key);
-            let ptr = std::sync::Arc::as_ptr(issues) as usize;
+            let ptr = Arc::as_ptr(issues) as usize;
             if groups.get(&key).is_some_and(|(p, _)| *p == ptr) {
                 continue;
             }
-            let list: Vec<(FileId, Value)> = issues
+            let list: Vec<Ready> = issues
                 .iter()
-                .filter(|i| !matches!(i.level, Level::Note | Level::Help) && !i.code.as_deref().is_some_and(|c| ignored.contains(c)))
+                .filter(|i| !hidden.hides(i))
                 .filter_map(|i| issue_json(db, i))
+                .map(|(file, v)| Ready { file, at: (v["line"].as_u64(), v["col"].as_u64()), json: v.to_string().into_boxed_str() })
                 .collect();
             if let Some((_, old)) = groups.get(&key) {
-                touched.extend(old.iter().map(|(f, _)| *f));
+                touched.extend(old.iter().map(|r| r.file));
             }
-            touched.extend(list.iter().map(|(f, _)| *f));
+            touched.extend(list.iter().map(|r| r.file));
             groups.insert(key, (ptr, list));
         }
         groups.retain(|k, (_, old)| {
             let keep = alive.contains(k);
             if !keep {
-                touched.extend(old.iter().map(|(f, _)| *f));
+                touched.extend(old.iter().map(|r| r.file));
             }
             keep
         });
         if touched.is_empty() {
             return;
         }
-        let mut now: HashMap<FileId, Vec<Value>> = HashMap::new();
+        let mut now: HashMap<FileId, Vec<&Ready>> = HashMap::new();
         for (_, list) in groups.values() {
-            for (f, v) in list {
-                if touched.contains(f) {
-                    now.entry(*f).or_default().push(v.clone());
+            for r in list {
+                if touched.contains(&r.file) {
+                    now.entry(r.file).or_default().push(r);
                 }
             }
         }
         for id in touched {
             let mut new = now.remove(&id).unwrap_or_default();
-            new.sort_by_key(|v| (v["line"].as_u64(), v["col"].as_u64()));
-            if sent.get(&id).map_or(new.is_empty(), |(_, old)| *old == new) {
+            new.sort_by_key(|r| r.at);
+            let issues = new.iter().map(|r| &*r.json).collect::<Vec<_>>().join(",");
+            let print = xxhash_rust::xxh3::xxh3_128(issues.as_bytes());
+            if sent.get(&id).map_or(new.is_empty(), |(_, old)| *old == print) {
                 continue;
             }
             // Un fichier supprimé n'est plus dans la base : son chemin vient des envois précédents.
@@ -272,11 +348,12 @@ fn main() {
                 Err(_) => sent.get(&id).map(|(p, _)| p.clone()),
             };
             let Some(path) = path else { continue };
-            send(json!({"path": path, "issues": new}));
+            // Mêmes octets que `json!({"path": …, "issues": […]})` (serde_json garde l'ordre des clés).
+            send_raw(&format!("{{\"path\":{},\"issues\":[{issues}]}}", Value::from(path.to_string_lossy())));
             if new.is_empty() {
                 sent.remove(&id);
             } else {
-                sent.insert(id, (path, new));
+                sent.insert(id, (path, print));
             }
         }
     };
@@ -288,6 +365,7 @@ fn main() {
             // « ready » d'abord : tenet efface alors les anciens résultats, puis reçoit les nouveaux.
             send(json!({"ready": n, "ms": started.elapsed().as_millis() as u64}));
             report(&read, &service);
+            release_after_first_analysis();
         }
         Err(e) => {
             send(json!({"error": e.to_string()}));

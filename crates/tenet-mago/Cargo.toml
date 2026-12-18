@@ -14,6 +14,12 @@ mago-analyzer = "=1.65.1"
 mago-php-version = "=1.65.1"
 serde_json = "1.0.157"
 zstd = "0.13"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = "0.7.0"
+tikv-jemalloc-sys = "0.7.1"
+rayon = "1.10"
 
 [build-dependencies]
 mago-prelude = { version = "=1.65.1", features = ["build"] }
