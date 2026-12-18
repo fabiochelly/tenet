@@ -7,8 +7,12 @@
 //! affectée plusieurs fois prend le type de la dernière affectation dont le type est connu
 //! avant la position demandée.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
 
 use tree_sitter::Node;
 
@@ -79,6 +83,26 @@ enum Ty<'t> {
     Or(Option<String>, Option<Node<'t>>),
 }
 
+/// La variable que nomme une liaison.
+enum Key<'a> {
+    /// Telle qu'écrite (`$x`, `x`).
+    Exact(&'a str),
+    /// `@var Foo $x` : le nom sans `$`, comparé au nom demandé sans ses `$`.
+    Bare(String),
+}
+
+/// Ce qui donne un type aux variables d'une portée (paramètres, affectations, `@var`, `catch`,
+/// `instanceof`, `foreach`), relevé une fois par portée : chaque variable de la portée y était
+/// cherchée par un parcours de toute la fonction, recommencé à chaque endroit demandé.
+struct ScopeBindings<'a> {
+    /// Les liaisons dans l'ordre du parcours (paramètres d'abord) : (octet où elle s'applique,
+    /// type à calculer).
+    all: Vec<(usize, Ty<'a>)>,
+    /// Les rangs dans `all` des liaisons de chaque nom, par (octet, rang) croissants.
+    exact: FxHashMap<Cow<'a, str>, Vec<u32>>,
+    bare: FxHashMap<String, Vec<u32>>,
+}
+
 pub struct Infer<'a> {
     pub lang: Language,
     pub src: &'a [u8],
@@ -88,6 +112,11 @@ pub struct Infer<'a> {
     /// dépend de la profondeur, coupée à 16) : la même expression est redemandée par chaque
     /// variable qui en dépend (affectations en chaîne d'une même variable).
     memo: RefCell<HashMap<(usize, u32), Option<String>>>,
+    /// Les liaisons de chaque portée déjà vue, par nœud de la portée. Vit autant que l'`Infer`
+    /// (un fichier, une requête) : quelques dizaines d'octets par affectation.
+    scopes: RefCell<FxHashMap<usize, Rc<ScopeBindings<'a>>>>,
+    /// La racine de l'arbre, trouvée à la première remontée (voir `ancestors`).
+    root: Cell<Option<Node<'a>>>,
 }
 
 fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
@@ -117,7 +146,7 @@ pub fn node_at<'t>(root: Node<'t>, src: &[u8], pos: usize) -> Option<Node<'t>> {
 
 impl<'a> Infer<'a> {
     pub fn new(lang: Language, src: &'a [u8], types: &'a dyn Types) -> Self {
-        Self { lang, src, types, depth: Cell::new(0), memo: RefCell::new(HashMap::new()) }
+        Self { lang, src, types, depth: Cell::new(0), memo: RefCell::new(HashMap::new()), scopes: RefCell::new(FxHashMap::default()), root: Cell::new(None) }
     }
 
     pub(crate) fn funcs(&self) -> &'static [&'static str] {
@@ -132,8 +161,47 @@ impl<'a> Infer<'a> {
         text(n, self.src)
     }
 
+    /// Les ancêtres de `n`, de la racine à son parent : ceux que donnerait `Node::parent` de
+    /// proche en proche, en une seule descente depuis la racine (chaque `Node::parent`
+    /// redescend depuis la racine : remonter de `d` niveaux en coûtait `d` descentes). La
+    /// descente est celle de `Node::parent` (`child_with_descendant`) ; elle choisit les mêmes
+    /// ancêtres tant que le nœud n'est pas vide. None quand on ne sait pas (nœud vide, nœud
+    /// d'un autre arbre) : remonter alors un à un.
+    fn ancestors(&self, n: Node<'a>) -> Option<Vec<Node<'a>>> {
+        if n.start_byte() == n.end_byte() {
+            return None;
+        }
+        let root = match self.root.get() {
+            Some(r) => r,
+            None => {
+                let mut r = n;
+                while let Some(p) = r.parent() {
+                    r = p;
+                }
+                self.root.set(Some(r));
+                r
+            }
+        };
+        if root == n {
+            return Some(Vec::new());
+        }
+        let mut path = vec![root];
+        let mut node = root;
+        loop {
+            let next = node.child_with_descendant(n)?;
+            if next == n {
+                return Some(path);
+            }
+            path.push(next);
+            node = next;
+        }
+    }
+
     /// La classe qui contient un nœud.
-    pub fn enclosing_class(&self, n: Node) -> Option<String> {
+    pub fn enclosing_class(&self, n: Node<'a>) -> Option<String> {
+        if let Some(path) = self.ancestors(n) {
+            return path.iter().rev().find(|p| CLASSES.contains(&p.kind())).and_then(|p| p.child_by_field_name("name")).map(|x| self.t(x).to_string());
+        }
         let mut up = n.parent();
         while let Some(p) = up {
             if CLASSES.contains(&p.kind()) {
@@ -145,7 +213,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Le type d'une expression, tel qu'écrit (« Foo », « Foo[] », « ?Foo »).
-    pub fn type_text(&self, n: Node) -> Option<String> {
+    pub fn type_text(&self, n: Node<'a>) -> Option<String> {
         let d = self.depth.get();
         if d > 16 {
             return None;
@@ -161,7 +229,7 @@ impl<'a> Infer<'a> {
     }
 
     /// La classe d'une expression.
-    pub fn class_of(&self, n: Node) -> Option<String> {
+    pub fn class_of(&self, n: Node<'a>) -> Option<String> {
         let ty = self.type_text(n)?;
         let c = class_of_type(&ty)?;
         if matches!(c.as_str(), "self" | "static" | "$this") { self.enclosing_class(n) } else { Some(c) }
@@ -176,7 +244,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn scope_class(&self, scope: Node) -> Option<String> {
+    fn scope_class(&self, scope: Node<'a>) -> Option<String> {
         match scope.kind() {
             "relative_scope" => {
                 let here = self.enclosing_class(scope)?;
@@ -187,7 +255,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn type_text_inner(&self, n: Node) -> Option<String> {
+    fn type_text_inner(&self, n: Node<'a>) -> Option<String> {
         let field = |f: &str| n.child_by_field_name(f);
         match (self.lang, n.kind()) {
             (_, "parenthesized_expression" | "clone_expression" | "await_expression" | "non_null_expression" | "await") => self.type_text(n.named_child(0)?),
@@ -272,7 +340,10 @@ impl<'a> Infer<'a> {
     }
 
     /// La fonction (ou le fichier) où vit une variable.
-    pub(crate) fn scope_of<'t>(&self, n: Node<'t>) -> Node<'t> {
+    pub(crate) fn scope_of(&self, n: Node<'a>) -> Node<'a> {
+        if let Some(path) = self.ancestors(n) {
+            return path.iter().rev().find(|p| self.funcs().contains(&p.kind())).or(path.first()).copied().unwrap_or(n);
+        }
         let mut up = n.parent();
         let mut last = n;
         while let Some(p) = up {
@@ -290,7 +361,7 @@ impl<'a> Infer<'a> {
     ///
     /// Une fermeture qui voit la portée parente y poursuit la recherche : en boucle plutôt
     /// qu'en récursion (des fonctions fléchées imbriquées sur des milliers de niveaux).
-    pub fn var_type(&self, var: &str, at: Node) -> Option<String> {
+    pub fn var_type(&self, var: &str, at: Node<'a>) -> Option<String> {
         let mut at = at;
         loop {
             if let Some(found) = self.var_type_here(var, at) {
@@ -302,46 +373,32 @@ impl<'a> Infer<'a> {
 
     /// `var_type` dans la portée de `at` seule : Some(réponse), ou None quand la fermeture
     /// voit la portée parente et qu'il faut y chercher (depuis la fermeture même).
-    fn var_type_here(&self, var: &str, at: Node) -> Option<Option<String>> {
+    fn var_type_here(&self, var: &str, at: Node<'a>) -> Option<Option<String>> {
         let scope = self.scope_of(at);
         let pos = at.start_byte();
-        // Ce qui donne un type à la variable avant `pos`, dans l'ordre où on le rencontre :
-        // paramètres (et @param de la doc), puis le corps, sans descendre dans les fonctions
-        // imbriquées. Le type retenu est celui de la dernière (par octet ; à octet égal, la
-        // dernière rencontrée) dont le type est connu : les types sont calculés de la plus
-        // récente à la plus ancienne, jusqu'au premier connu. Les calculer tous d'avance
-        // coûtait une exponentielle : `$c = $c->map(…)` demande le type de `$c` à sa propre
-        // affectation, qui le redemande à chacune des affectations précédentes, et ainsi de
-        // suite jusqu'à la limite de profondeur (des minutes pour une classe de tests qui
-        // enchaîne les affectations).
-        let mut found: Vec<(usize, Ty)> = Vec::new();
-        if self.funcs().contains(&scope.kind()) {
-            for (name, ty) in self.params(scope) {
-                if name == var {
-                    found.push((scope.start_byte(), Ty::Known(ty)));
-                }
-            }
-        }
-        let mut stack = vec![scope];
-        while let Some(n) = stack.pop() {
-            if n.start_byte() > pos {
-                continue;
-            }
-            if n != scope && self.funcs().contains(&n.kind()) {
-                continue;
-            }
-            if let Some((ty, byte)) = self.binding(n, var) {
-                found.push((byte, ty));
-            }
-            let mut c = n.walk();
-            stack.extend(n.named_children(&mut c));
-        }
-        // Les plus récentes d'abord ; à octet égal, la dernière rencontrée (tri stable, à l'envers).
-        let mut order: Vec<usize> = (0..found.len()).filter(|&i| found[i].0 <= pos).collect();
-        order.reverse();
-        order.sort_by(|&a, &b| found[b].0.cmp(&found[a].0));
-        for i in order {
-            if let Some(t) = self.resolve(&found[i].1).filter(|t| !t.is_empty()) {
+        // Ce qui donne un type à la variable avant `pos` (voir `scope_bindings`). Le type retenu
+        // est celui de la dernière liaison (par octet ; à octet égal, la dernière rencontrée)
+        // dont le type est connu : les types sont calculés de la plus récente à la plus
+        // ancienne, jusqu'au premier connu. Les calculer tous d'avance coûtait une
+        // exponentielle : `$c = $c->map(…)` demande le type de `$c` à sa propre affectation, qui
+        // le redemande à chacune des affectations précédentes, et ainsi de suite jusqu'à la
+        // limite de profondeur (des minutes pour une classe de tests qui enchaîne les
+        // affectations).
+        let b = self.scope_bindings(scope);
+        let before = |l: &[u32]| l.partition_point(|&i| b.all[i as usize].0 <= pos);
+        let exact = b.exact.get(var).map_or(&[][..], |l| &l[..before(l)]);
+        let bare = if b.bare.is_empty() { &[][..] } else { b.bare.get(var.trim_start_matches('$')).map_or(&[][..], |l| &l[..before(l)]) };
+        let merged;
+        let order: &[u32] = if bare.is_empty() {
+            exact
+        } else {
+            let mut m: Vec<u32> = exact.iter().chain(bare).copied().collect();
+            m.sort_by_key(|&i| (b.all[i as usize].0, i));
+            merged = m;
+            &merged
+        };
+        for &i in order.iter().rev() {
+            if let Some(t) = self.resolve(&b.all[i as usize].1).filter(|t| !t.is_empty()) {
                 return Some(Some(t));
             }
         }
@@ -364,7 +421,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Les paramètres d'une fonction : (nom tel qu'utilisé dans le corps, type).
-    pub(crate) fn params(&self, f: Node) -> Vec<(String, Option<String>)> {
+    pub(crate) fn params(&self, f: Node<'a>) -> Vec<(String, Option<String>)> {
         let mut out = Vec::new();
         let doc = crate::signature::doc_comment(f, self.src).map(crate::signature::parse_docblock);
         let Some(ps) = f.child_by_field_name("parameters") else { return out };
@@ -408,7 +465,7 @@ impl<'a> Infer<'a> {
     }
 
     /// Le type d'une liaison, calculé seulement quand il est demandé.
-    fn resolve(&self, ty: &Ty) -> Option<String> {
+    fn resolve(&self, ty: &Ty<'a>) -> Option<String> {
         match ty {
             Ty::Known(t) => t.clone(),
             Ty::Of(n) => n.and_then(|n| self.type_text(n)),
@@ -417,27 +474,65 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// Ce que le nœud `n` dit du type de `var` : (type, à calculer ; octet où il s'applique).
-    fn binding<'t>(&self, n: Node<'t>, var: &str) -> Option<(Ty<'t>, usize)> {
+    /// Les liaisons de la portée `scope`, relevées à sa première demande : paramètres (et
+    /// @param de la doc), puis le corps, sans descendre dans les fonctions imbriquées, dans
+    /// l'ordre d'un parcours en profondeur (le dernier enfant d'abord).
+    fn scope_bindings(&self, scope: Node<'a>) -> Rc<ScopeBindings<'a>> {
+        if let Some(b) = self.scopes.borrow().get(&scope.id()) {
+            return b.clone();
+        }
+        let mut b = ScopeBindings { all: Vec::new(), exact: FxHashMap::default(), bare: FxHashMap::default() };
+        if self.funcs().contains(&scope.kind()) {
+            for (name, ty) in self.params(scope) {
+                b.exact.entry(Cow::Owned(name)).or_default().push(b.all.len() as u32);
+                b.all.push((scope.start_byte(), Ty::Known(ty)));
+            }
+        }
+        let mut stack = vec![scope];
+        while let Some(n) = stack.pop() {
+            if n != scope && self.funcs().contains(&n.kind()) {
+                continue;
+            }
+            if let Some((key, ty, byte)) = self.binder(n) {
+                let i = b.all.len() as u32;
+                match key {
+                    Key::Exact(k) => b.exact.entry(Cow::Borrowed(k)).or_default().push(i),
+                    Key::Bare(k) => b.bare.entry(k).or_default().push(i),
+                }
+                b.all.push((byte, ty));
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+        // Par octet, puis par rang de rencontre (le tri est stable : les rangs restent croissants).
+        for l in b.exact.values_mut().chain(b.bare.values_mut()) {
+            l.sort_by_key(|&i| b.all[i as usize].0);
+        }
+        let b = Rc::new(b);
+        self.scopes.borrow_mut().insert(scope.id(), b.clone());
+        b
+    }
+
+    /// Ce que le nœud `n` dit du type d'une variable : (laquelle, type à calculer, octet où il
+    /// s'applique).
+    fn binder<'t>(&self, n: Node<'t>) -> Option<(Key<'a>, Ty<'t>, usize)> {
         let field = |f: &str| n.child_by_field_name(f);
         match (self.lang, n.kind()) {
             (Language::Php, "assignment_expression") => {
                 let l = field("left")?;
-                (l.kind() == "variable_name" && self.t(l) == var).then(|| (Ty::Of(field("right")), n.start_byte()))
+                (l.kind() == "variable_name").then(|| (Key::Exact(self.t(l)), Ty::Of(field("right")), n.start_byte()))
             }
             (Language::Php, "comment") => {
                 let (ty, name) = doc_var(self.t(n))?;
-                let bare = var.trim_start_matches('$');
                 match name {
-                    Some(v) if v == bare => Some((Ty::Known(Some(ty)), n.start_byte())),
+                    Some(v) => Some((Key::Bare(v), Ty::Known(Some(ty)), n.start_byte())),
                     // `/** @var Foo */` au-dessus de `$x = …`.
                     None => {
                         let next = n.next_named_sibling()?;
                         let a = if next.kind() == "expression_statement" { next.named_child(0)? } else { next };
                         let l = a.child_by_field_name("left")?;
-                        (a.kind() == "assignment_expression" && self.t(l) == var).then(|| (Ty::Known(Some(ty)), next.end_byte()))
+                        (a.kind() == "assignment_expression").then(|| (Key::Exact(self.t(l)), Ty::Known(Some(ty)), next.end_byte()))
                     }
-                    _ => None,
                 }
             }
             (Language::Php, "foreach_statement") => {
@@ -445,39 +540,39 @@ impl<'a> Infer<'a> {
                 let target = n.named_child(1)?;
                 let value = if target.kind() == "pair" { target.named_child(1)? } else { target };
                 let value = if value.kind() == "by_ref" { value.named_child(0)? } else { value };
-                (self.t(value) == var).then(|| (Ty::ElementOf(Some(iter)), value.start_byte()))
+                Some((Key::Exact(self.t(value)), Ty::ElementOf(Some(iter)), value.start_byte()))
             }
             (Language::Php, "catch_clause") => {
                 let v = field("name")?;
-                (self.t(v) == var).then(|| (Ty::Known(field("type").map(|t| self.t(t).split('|').next().unwrap_or("").trim().to_string())), v.start_byte()))
+                Some((Key::Exact(self.t(v)), Ty::Known(field("type").map(|t| self.t(t).split('|').next().unwrap_or("").trim().to_string())), v.start_byte()))
             }
             (Language::Php, "binary_expression") => {
                 let op = field("operator")?;
                 let l = field("left")?;
-                (self.t(op).eq_ignore_ascii_case("instanceof") && self.t(l) == var).then(|| (Ty::Known(field("right").map(|r| self.t(r).to_string())), n.start_byte()))
+                self.t(op).eq_ignore_ascii_case("instanceof").then(|| (Key::Exact(self.t(l)), Ty::Known(field("right").map(|r| self.t(r).to_string())), n.start_byte()))
             }
             (Language::Python, "assignment") => {
                 let l = field("left")?;
-                (l.kind() == "identifier" && self.t(l) == var).then(|| (Ty::Or(field("type").map(|t| self.t(t).to_string()), field("right")), n.start_byte()))
+                (l.kind() == "identifier").then(|| (Key::Exact(self.t(l)), Ty::Or(field("type").map(|t| self.t(t).to_string()), field("right")), n.start_byte()))
             }
             (Language::Python, "for_statement") => {
                 let l = field("left")?;
-                (self.t(l) == var).then(|| (Ty::ElementOf(field("right")), n.start_byte()))
+                Some((Key::Exact(self.t(l)), Ty::ElementOf(field("right")), n.start_byte()))
             }
             (Language::JavaScript | Language::TypeScript | Language::Tsx, "variable_declarator") => {
                 let l = field("name")?;
-                (self.t(l) == var).then(|| (Ty::Or(field("type").map(|t| self.t(t).trim_start_matches(':').trim().to_string()), field("value")), n.start_byte()))
+                Some((Key::Exact(self.t(l)), Ty::Or(field("type").map(|t| self.t(t).trim_start_matches(':').trim().to_string()), field("value")), n.start_byte()))
             }
             (Language::JavaScript | Language::TypeScript | Language::Tsx, "assignment_expression") => {
                 let l = field("left")?;
-                (l.kind() == "identifier" && self.t(l) == var).then(|| (Ty::Of(field("right")), n.start_byte()))
+                (l.kind() == "identifier").then(|| (Key::Exact(self.t(l)), Ty::Of(field("right")), n.start_byte()))
             }
             _ => None,
         }
     }
 
     /// Le symbole à l'octet `pos`.
-    pub fn symbol_at(&self, root: Node, pos: usize) -> Option<Sym> {
+    pub fn symbol_at(&self, root: Node<'a>, pos: usize) -> Option<Sym> {
         let n = node_at(root, self.src, pos)?;
         let parent = n.parent()?;
         let name = self.t(n).to_string();
@@ -573,7 +668,7 @@ impl<'a> Infer<'a> {
 
     /// Le type à aller voir depuis l'octet `pos` (Ctrl-Maj-B) : celui de la variable, du
     /// retour de la méthode ou de la propriété, ou la classe nommée.
-    pub fn type_at(&self, root: Node, pos: usize) -> Option<String> {
+    pub fn type_at(&self, root: Node<'a>, pos: usize) -> Option<String> {
         let n = node_at(root, self.src, pos)?;
         let sym = self.symbol_at(root, pos)?;
         let ty = match sym {

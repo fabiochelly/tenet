@@ -211,10 +211,10 @@ fn exact<T>(v: Vec<T>) -> Vec<T> {
 }
 
 /// Le genre de référence d'un nœud feuille (ou d'un nom qualifié, d'une variable PHP).
-fn classify<'t, 'c>(lang: Language, inf: &Infer, n: Node<'t>, parent: Node<'t>, src: &[u8], class: Option<&'c str>) -> Option<(UsageKind, Found<'c>, Node<'t>)> {
+fn classify<'t, 'c>(lang: Language, inf: &Infer<'t>, n: Node<'t>, parent: Node<'t>, src: &[u8], class: Option<&'c str>) -> Option<(UsageKind, Found<'c>, Node<'t>)> {
     use Found as T;
     use UsageKind as K;
-    let member = |obj: Option<Node>| T::Member(obj.and_then(|o| inf.class_of(o)).map(Into::into));
+    let member = |obj: Option<Node<'t>>| T::Member(obj.and_then(|o| inf.class_of(o)).map(Into::into));
     match lang {
         Language::Php => {
             // `A::$x` : propriété statique.
@@ -341,7 +341,7 @@ fn ancestor_is(n: Node, kinds: &[&str]) -> bool {
     false
 }
 
-fn scope_class(inf: &Infer, scope: Node, src: &[u8]) -> Option<String> {
+fn scope_class<'t>(inf: &Infer<'t>, scope: Node<'t>, src: &[u8]) -> Option<String> {
     match scope.kind() {
         "relative_scope" => {
             let here = inf.enclosing_class(scope)?;

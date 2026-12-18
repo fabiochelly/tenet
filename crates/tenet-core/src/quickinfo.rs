@@ -100,7 +100,7 @@ const SHORT_CHARS: usize = 80;
 
 /// Ce que désigne l'octet `byte` : une information complète si tout est dans ce fichier, sinon
 /// où la chercher. None : rien à montrer (mot-clé, appel, nom inconnu).
-pub fn at(inf: &Infer, root: Node, byte: usize) -> Option<Lookup> {
+pub fn at<'t>(inf: &Infer<'t>, root: Node<'t>, byte: usize) -> Option<Lookup> {
     let src = inf.src;
     let lang = inf.lang;
     let n = node_at(root, src, byte)?;
@@ -199,7 +199,7 @@ fn param_of(lang: Language, v: Node) -> Option<Node> {
 }
 
 /// Un paramètre : son type (déclaré ou @param) et sa valeur par défaut.
-fn parameter(inf: &Infer, p: Node, name: &str) -> Info {
+fn parameter<'t>(inf: &Infer<'t>, p: Node<'t>, name: &str) -> Info {
     let src = inf.src;
     let lang = inf.lang;
     // Le type : celui que l'inférence donne au paramètre (déclaré, précisé par @param).
@@ -232,7 +232,7 @@ fn parameter(inf: &Infer, p: Node, name: &str) -> Info {
 
 /// Une variable : type déduit, et valeur si sa dernière affectation avant le curseur est un
 /// littéral.
-fn variable(inf: &Infer, v: Node, name: &str, byte: usize) -> Option<Info> {
+fn variable<'t>(inf: &Infer<'t>, v: Node<'t>, name: &str, byte: usize) -> Option<Info> {
     let src = inf.src;
     let lang = inf.lang;
     if let Some(p) = param_of(lang, v) {

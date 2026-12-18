@@ -366,7 +366,7 @@ impl App {
 
     /// Le symbole sous le curseur de l'onglet actif, vu par l'inférence de types : `f` reçoit
     /// l'inférence, la racine de l'arbre et l'octet du curseur.
-    pub(super) fn with_infer<R>(&mut self, pos: Option<usize>, f: impl FnOnce(&Infer, tenet_core::tree_sitter::Node, usize, &Hierarchy, Family, Option<&Path>) -> Option<R>) -> Option<R> {
+    pub(super) fn with_infer<R>(&mut self, pos: Option<usize>, f: impl for<'t> FnOnce(&Infer<'t>, tenet_core::tree_sitter::Node<'t>, usize, &Hierarchy, Family, Option<&Path>) -> Option<R>) -> Option<R> {
         let index = self.indexer.current()?;
         let root = self.root.clone();
         let t = self.editor()?;
