@@ -564,6 +564,25 @@ pub struct Hierarchy {
     by_key: Arc<HashMap<(Family, String), Vec<usize>>>,
     /// Clé d'un parent → ses enfants directs, avec le lien.
     subs: Arc<HashMap<(Family, String), Vec<(usize, Rel)>>>,
+    /// Les noms des propriétés typées de tous les types, relevés à la première demande.
+    prop_names: PropNames,
+}
+
+/// Les noms des propriétés dont le type est connu, dans tout le projet (voir
+/// [`Hierarchy::has_prop_name`]). Tirés des types : sans effet sur l'égalité.
+#[derive(Default)]
+struct PropNames(std::sync::OnceLock<rustc_hash::FxHashSet<Box<str>>>);
+
+impl PartialEq for PropNames {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PropNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PropNames")
+    }
 }
 
 /// Les tables de noms de la hiérarchie : clé d'un type → ses rangs, clé d'un parent → ses
@@ -621,7 +640,7 @@ impl Hierarchy {
         // Ordre stable (fichier, ligne) : les résultats ne dépendent pas de l'ordre des fichiers.
         types.sort_by(|a, b| a.path.cmp(&b.path).then(a.decl.line.cmp(&b.decl.line)));
         let (by_key, subs) = maps(&types);
-        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs) }
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: PropNames::default() }
     }
 
     /// Une nouvelle hiérarchie : celle-ci avec les types de ces fichiers remplacés (une liste
@@ -655,10 +674,10 @@ impl Hierarchy {
         }
         types.extend_from_slice(&self.types[at..]);
         if same_shape {
-            return Hierarchy { types, by_key: self.by_key.clone(), subs: self.subs.clone() };
+            return Hierarchy { types, by_key: self.by_key.clone(), subs: self.subs.clone(), prop_names: PropNames::default() };
         }
         let (by_key, subs) = maps(&types);
-        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs) }
+        Hierarchy { types, by_key: Arc::new(by_key), subs: Arc::new(subs), prop_names: PropNames::default() }
     }
 
     /// Les types de ce nom.
@@ -731,6 +750,14 @@ impl Hierarchy {
         let mut out: Vec<(usize, Rel)> = self.subs.get(&(t.family, key(t.family, &t.decl.name))).cloned().unwrap_or_default();
         out.retain(|(x, _)| *x != id);
         out
+    }
+
+    /// Un type du projet a-t-il une propriété de ce nom dont le type est connu ? Sinon,
+    /// inutile de la chercher dans les ancêtres de chaque type d'un nom (des centaines de
+    /// parcours pour une propriété Python posée hors de `__init__`, presque toujours).
+    pub fn has_prop_name(&self, name: &str) -> bool {
+        let names = self.prop_names.0.get_or_init(|| self.types.iter().flat_map(|t| t.decl.props.iter()).filter(|(_, ty)| !ty.is_empty()).map(|(n, _)| n.as_str().into()).collect());
+        names.contains(name.trim_start_matches('$'))
     }
 
     /// Tous les ancêtres, les plus proches d'abord.
@@ -960,6 +987,10 @@ impl crate::typeinfer::Types for ProjectTypes<'_> {
     }
 
     fn prop_type(&self, class: &str, prop: &str) -> Option<String> {
+        // Aucun type n'en a de ce nom : aucune réponse, sans parcourir les ancêtres.
+        if !self.h.has_prop_name(prop) {
+            return None;
+        }
         self.h.find(self.family, class).iter().find_map(|&id| {
             std::iter::once(id).chain(self.h.ancestors(id)).find_map(|t| self.h.types[t].prop(prop).filter(|p| !p.is_empty()).map(str::to_string))
         })
@@ -1207,6 +1238,30 @@ final class Ring extends Circle { function area(): float { return 2.0; } }
             assert_eq!(format!("{:?}", type_decls_with(Language::Python, root, src.as_bytes(), Some(&rets))), want, "{src}");
         }
         assert_eq!(decls(Language::Python, py).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["A", "Local", "Deep", "X", "Y"]);
+    }
+
+    /// Le type d'une propriété : le même qu'en parcourant les ancêtres de chaque type du nom,
+    /// que le nom soit celui d'une propriété typée du projet ou non (PHP avec ou sans `$`,
+    /// propriété sans type avant une autre du même nom).
+    #[test]
+    fn prop_type_same_as_naive() {
+        use crate::typeinfer::Types;
+        let py = decls(Language::Python, "class Base:\n    repo: Repo = None\n    def __init__(self):\n        self.items = Items()\n        self.n = 1\nclass Child(Base):\n    other: 'Other'\nclass Child(Unknown):\n    pass\n");
+        let php = decls(Language::Php, "<?php\nclass P { /** @var Repo */ protected $repo; private Clock $clock; }\nclass Q extends P { public $plain; }\n");
+        let (a, b) = (PathBuf::from("a.py"), PathBuf::from("b.php"));
+        let h = Hierarchy::build([(a.as_path(), Family::Python, py.as_slice()), (b.as_path(), Family::Php, php.as_slice())]);
+        let none = |_: &str| None;
+        for family in [Family::Python, Family::Php] {
+            let t = ProjectTypes { h: &h, family, fn_ret: &none };
+            for class in ["Base", "Child", "P", "Q", "Missing"] {
+                for prop in ["repo", "$repo", "items", "n", "other", "clock", "$clock", "plain", "$plain", "absent", ""] {
+                    let naive = h.find(family, class).iter().find_map(|&id| std::iter::once(id).chain(h.ancestors(id)).find_map(|x| h.types[x].prop(prop).filter(|p| !p.is_empty()).map(str::to_string)));
+                    assert_eq!(t.prop_type(class, prop), naive, "{family:?} {class} {prop}");
+                }
+            }
+        }
+        assert_eq!(ProjectTypes { h: &h, family: Family::Python, fn_ret: &none }.prop_type("Child", "items"), Some("Items".into()));
+        assert!(!h.has_prop_name("absent") && h.has_prop_name("repo"));
     }
 
     /// Plus de 5001 ancêtres : le parcours s'arrête au même endroit.
