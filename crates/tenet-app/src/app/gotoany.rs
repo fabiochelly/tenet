@@ -727,7 +727,7 @@ mod tests {
                 .symbols
                 .iter()
                 .enumerate()
-                .filter_map(|(i, s)| Some((search::symbol_score(&s.name, q)? + recent.iter().position(|p| *p == s.path.as_path()).map_or(0, |k| 600 - 30 * k as i64), i)))
+                .filter_map(|(i, s)| Some((search::symbol_score(&s.name, q)? + recent.iter().position(|p| *p == &*s.path).map_or(0, |k| 600 - 30 * k as i64), i)))
                 .collect();
             v.sort_by(|a, b| b.0.cmp(&a.0));
             v.into_iter().take(200).map(|(_, i)| i).collect()

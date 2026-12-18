@@ -165,7 +165,7 @@ fn types_print(index: &ProjectIndex) -> u64 {
             continue;
         }
         p.hash(&mut h);
-        let mut types = f.types.clone();
+        let mut types: Vec<tenet_core::hierarchy::TypeDecl> = f.types.iter().map(|t| (**t).clone()).collect();
         for t in &mut types {
             t.line = 0;
             for m in &mut t.methods {
@@ -186,7 +186,7 @@ fn types_print(index: &ProjectIndex) -> u64 {
 /// de ligne, qu'une ligne ajoutée plus haut décale.
 fn types_unchanged(a: &tenet_core::index::FileIndex, b: &tenet_core::index::FileIndex) -> bool {
     fn shape(f: &tenet_core::index::FileIndex) -> (Vec<tenet_core::hierarchy::TypeDecl>, Vec<(&str, &str, &str)>) {
-        let mut types = f.types.clone();
+        let mut types: Vec<tenet_core::hierarchy::TypeDecl> = f.types.iter().map(|t| (**t).clone()).collect();
         for t in &mut types {
             t.line = 0;
             for m in &mut t.methods {
@@ -591,8 +591,8 @@ impl Target {
         }
     }
 
-    pub fn matches(&self, s: &RefSite) -> Option<Match> {
-        site_matches(s, &self.want, self.family, self.filter.as_ref())
+    pub fn matches(&self, refs: &FileRefs, s: &RefSite) -> Option<Match> {
+        site_matches(refs, s, &self.want, self.family, self.filter.as_ref())
     }
 }
 
@@ -614,12 +614,12 @@ pub fn search(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, target: 
     // Les onglets modifiés (`dirty`) sont relus dans leur texte.
     let mine: Vec<Entry> = index.files.iter().filter(|(p, _)| family_of(p) == Some(family) && kept(p, skip)).collect();
     let (known, others) = cache.split(&index, &root, mine, |p| !dirty.contains_key(p));
-    let with_hits: Vec<&(&PathBuf, Arc<FileRefs>)> = known.iter().filter(|(_, r)| r.sites.iter().any(|s| target.matches(s).is_some())).collect();
+    let with_hits: Vec<&(&PathBuf, Arc<FileRefs>)> = known.iter().filter(|(_, r)| r.sites.iter().any(|s| target.matches(r, s).is_some())).collect();
     let collect = |rel: &Path, text: &str, refs: &FileRefs| {
         let mut local: Vec<(usize, Hit)> = Vec::new();
         let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
         for s in &refs.sites {
-            let Some(m) = target.matches(s) else { continue };
+            let Some(m) = target.matches(refs, s) else { continue };
             let label = group_label(s.kind, m);
             let order = if m == Match::Maybe { 100 } else { s.kind as usize };
             let line = s.line as usize;
@@ -693,10 +693,12 @@ pub fn count(index: Arc<ProjectIndex>, cache: RefCache, root: PathBuf, decls: Ve
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let totals: Vec<AtomicUsize> = (0..decls.len()).map(|_| AtomicUsize::new(0)).collect();
     let add = |r: &FileRefs| {
+        // La clé de chaque nom du fichier une fois, et non à chaque site.
+        let lists: Vec<Option<&Vec<usize>>> = r.names().map(|n| by_name.get(&tenet_core::hierarchy::key(family, n))).collect();
         for s in &r.sites {
-            let Some(list) = by_name.get(&tenet_core::hierarchy::key(family, &s.name)) else { continue };
+            let Some(list) = lists[s.name.index()] else { continue };
             for &i in list {
-                if decls[i].target.matches(s).is_some() {
+                if decls[i].target.matches(r, s).is_some() {
                     totals[i].fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -730,8 +732,9 @@ pub(crate) fn check_mentions(index: &Arc<ProjectIndex>, root: &Path) -> (usize, 
         let Some(p) = cache.get(index, root, rel, None) else { continue };
         for s in &p.refs.sites {
             seen += 1;
-            if !Mentions::new(&[&s.name], family).any(&p.text) {
-                missed.push(format!("{}:{} « {} »", rel.display(), s.line + 1, s.name));
+            let name = p.refs.name(s.name);
+            if !Mentions::new(&[name], family).any(&p.text) {
+                missed.push(format!("{}:{} « {} »", rel.display(), s.line + 1, name));
             }
         }
     }
@@ -821,7 +824,8 @@ mod tests {
             let refs = file_refs(lang, syntax.tree().unwrap().root_node(), src.as_bytes(), &types);
             assert!(refs.sites.len() > 5);
             for s in &refs.sites {
-                assert!(Mentions::new(&[&s.name], family).any(src), "{lang:?} : « {} » ligne {}", s.name, s.line);
+                let name = refs.name(s.name);
+                assert!(Mentions::new(&[name], family).any(src), "{lang:?} : « {} » ligne {}", name, s.line);
             }
         }
     }
@@ -883,7 +887,7 @@ mod tests {
     fn refs_follow_new_index_versions() {
         use tenet_core::hierarchy::{MethodDecl, TypeDecl};
         use tenet_core::index::FileIndex;
-        let typed = |line: usize, method: &str| FileIndex { types: vec![TypeDecl { name: "A".into(), line, methods: vec![MethodDecl { name: method.into(), line: line + 1, ..Default::default() }], ..Default::default() }], ..Default::default() };
+        let typed = |line: usize, method: &str| FileIndex { types: vec![TypeDecl { name: "A".into(), line, methods: vec![MethodDecl { name: method.into(), line: line + 1, ..Default::default() }], ..Default::default() }.into()], ..Default::default() };
         let version = |files: &[(&str, &Arc<FileIndex>)]| {
             let mut ix = ProjectIndex::default();
             ix.files = files.iter().map(|(p, f)| (PathBuf::from(p), Arc::clone(f))).collect();

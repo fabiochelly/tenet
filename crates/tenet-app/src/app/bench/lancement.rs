@@ -90,7 +90,7 @@ fn bench_lancement() {
                 points.lock().unwrap().push((t0.elapsed().as_secs_f64() * 1000.0, live, status("VmRSS:")));
                 if crate::memcount::sampling() && live > best + 20.0 {
                     best = live;
-                    *at_peak.lock().unwrap() = (live, crate::memcount::profile(6, 25));
+                    *at_peak.lock().unwrap() = (live, crate::memcount::profile(std::env::var("TENET_BENCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(6), 25));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -137,6 +137,10 @@ fn bench_lancement() {
     let frames: Vec<f64> = h.report.frames.iter().map(|f| f.1).collect();
     let worst = frames.iter().copied().fold(0.0, f64::max);
     let slow = frames.iter().filter(|&&f| f > 16.0).count();
+    // La fin en détail : part anonyme et part des fichiers du résident, mémoire proportionnelle.
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let pss = rollup.lines().find_map(|l| l.strip_prefix("Pss:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).map_or(0.0, |k| k / 1024.0);
+    let detail = format!("fin : anonyme {:.1} Mo, fichiers {:.1} Mo, proportionnelle (PSS) {pss:.1} Mo", status("RssAnon:"), status("RssFile:"));
     let mut lines = vec![format!(
         "pic vivant {peak_live:.1} Mo, pic résident {peak_rss:.1} Mo (VmHWM {:.1}) · fin : vivant {:.1} Mo, résident {:.1} Mo · processeur {cpu:.0} ms (durée {wall:.0} ms) · index prêt {:.0} ms, inspections finies {:.0} ms, compteurs d'usages {:.0} ms · images {} (pire {worst:.1} ms, {slow} > 16 ms)",
         status("VmHWM:"),
@@ -147,6 +151,7 @@ fn bench_lancement() {
         counts_ms.unwrap_or(f64::NAN),
         frames.len(),
     )];
+    lines.push(detail);
     // La courbe, toutes les 100 ms jusqu'à 3 s après les inspections, puis à la fin.
     let mut next = 0.0;
     let end = inspect_ms.zip(counts_ms).map_or(wall, |(a, b)| a.max(b)) + 3000.0;
@@ -174,6 +179,13 @@ fn bench_lancement() {
     if !prof.is_empty() {
         lines.push(format!("profil au plus haut relevé ({live:.1} Mo vivants) :"));
         for (mb, stack) in prof {
+            lines.push(format!("   {mb:>7.2} Mo  {stack}"));
+        }
+    }
+    if crate::memcount::sampling() {
+        let depth = std::env::var("TENET_BENCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        lines.push(format!("profil à la fin ({:.1} Mo vivants) :", crate::memcount::live() as f64 / MB));
+        for (mb, stack) in crate::memcount::profile(depth, 40) {
             lines.push(format!("   {mb:>7.2} Mo  {stack}"));
         }
     }

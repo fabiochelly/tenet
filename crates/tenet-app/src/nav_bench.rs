@@ -115,7 +115,7 @@ fn wait<T>(job: &crate::search::Job<T>) {
 fn most_cited(index: &ProjectIndex, n: usize) -> Vec<(Option<String>, String, usize)> {
     let mut files_by_name: HashMap<&str, usize> = HashMap::new();
     for f in index.files.values() {
-        for (name, _) in &f.refs {
+        for (name, _) in f.refs.iter() {
             *files_by_name.entry(name).or_default() += 1;
         }
     }

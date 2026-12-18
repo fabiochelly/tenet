@@ -290,7 +290,7 @@ pub fn classify(it: &mut CompItem, lang: Language, family: Option<Family>, index
                 it.origin = format!("{} +{files}", it.origin);
             }
             if matches!(it.kind, Kind::Function | Kind::Method)
-                && let Some((_, sig)) = ix.signatures(&name).into_iter().find(|(p, g)| **p == s.path && s.container.as_deref().is_none_or(|c| c == g.container))
+                && let Some((_, sig)) = ix.signatures(&name).into_iter().find(|(p, g)| p.as_path() == &*s.path && s.container.as_deref().is_none_or(|c| c == g.container))
             {
                 if it.params.is_empty() {
                     it.params = params_text(lang, sig);

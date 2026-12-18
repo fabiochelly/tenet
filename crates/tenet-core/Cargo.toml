@@ -13,7 +13,8 @@ md-5 = "0.10"
 # Recherche d'octets vectorisée (déjà là, via regex).
 memchr = "2"
 serde_json = "1.0.157"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+rustc-hash = "2"
 # Cache de l'index sur disque (déjà dans le graphe, via Mago).
 bincode = { version = "2.0.1", features = ["serde"] }
 # Recherche de sous-chaînes (déjà dans le graphe, via regex).

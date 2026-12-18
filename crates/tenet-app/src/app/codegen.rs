@@ -245,7 +245,7 @@ impl App {
             Language::Python | Language::JavaScript | Language::TypeScript | Language::Tsx => {
                 let py = lang == Language::Python;
                 for s in index.symbols.iter().filter(|s| s.name == name && s.container.is_none()) {
-                    if current.as_deref() == Some(s.path.as_path()) {
+                    if current.as_deref() == Some(&*s.path) {
                         continue;
                     }
                     let ext = s.path.extension().and_then(|e| e.to_str()).unwrap_or("");

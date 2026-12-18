@@ -338,7 +338,7 @@ fn class_items(lang: Language, src: &str, prefix: &str, rel: Option<&Path>, inde
                     break;
                 }
                 let top = s.container.is_none() && matches!(s.kind, tenet_core::index::SymbolKind::Class | tenet_core::index::SymbolKind::Function);
-                if !top || !s.name.to_ascii_lowercase().starts_with(&lower) || Some(s.path.as_path()) == rel || src.contains(&format!("{} ", s.name)) && defined_here(src, &s.name, py) {
+                if !top || !s.name.to_ascii_lowercase().starts_with(&lower) || Some(&*s.path) == rel || src.contains(&format!("{} ", s.name)) && defined_here(src, &s.name, py) {
                     continue;
                 }
                 let ext = s.path.extension().and_then(|e| e.to_str()).unwrap_or("");

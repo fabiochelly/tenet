@@ -6668,6 +6668,7 @@ dependencies = [
  "rayon",
  "regex",
  "ropey",
+ "rustc-hash 2.1.4",
  "serde",
  "serde_json",
  "sha1 0.10.7",
