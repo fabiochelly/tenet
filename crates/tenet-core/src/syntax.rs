@@ -840,7 +840,7 @@ impl Drop for Syntax {
 const MAX_TRACKED_EDITS: usize = 1000;
 
 /// Au-delà, une analyse ralentirait la frappe.
-const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
+const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// Un fichier moyen passé sur un autre fil (`slow`) y reste tant que ses analyses ne sont pas
 /// redevenues rapides : FAST_STREAK de suite sous FAST_REPARSE, il revient sur place. Sans
@@ -849,7 +849,7 @@ const SLOW_REPARSE: std::time::Duration = std::time::Duration::from_millis(6);
 /// laissait sur l'autre fil pour toute la session : chaque frappe faisait alors deux versions
 /// du texte (la modification, puis l'arbre adopté), et tout ce qui en dépend (couleurs,
 /// structure, erreurs de syntaxe, code inutilisé…) se refaisait deux fois.
-const FAST_REPARSE: std::time::Duration = std::time::Duration::from_millis(2);
+const FAST_REPARSE: std::time::Duration = std::time::Duration::from_millis(1);
 const FAST_STREAK: u8 = 3;
 
 /// L'arbre d'une fenêtre remplacée (déplacée, ou réanalysée après une frappe) est libéré sur un
