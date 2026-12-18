@@ -466,3 +466,87 @@ fn nav_bench() {
     }
     let _ = Path::new("");
 }
+
+/// Les compteurs d'usages au-dessus des déclarations de fichiers donnés, comme l'éditeur les
+/// calcule à l'ouverture (`app/nav.rs`) : la structure du fichier, les cibles (héritage, filtre
+/// des receveurs), puis le compte sur tout le projet, cache des références vide. Une passe
+/// par fichier : instructions (tous les fils), processeur, temps écoulé, et l'empreinte des
+/// comptes ; TENET_BENCH_OUT : chaque compte, pour comparer avant et après.
+///
+///   TENET_BENCH_ROOT=/chemin/projet TENET_BENCH_FILES=a.py,b/c.py cargo test --profile fast -p tenet-app counts_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn counts_bench() {
+    use tenet_core::outline::ItemKind;
+    let (Some(root), Ok(files)) = (std::env::var_os("TENET_BENCH_ROOT").map(PathBuf::from), std::env::var("TENET_BENCH_FILES")) else { return };
+    let root = root.canonicalize().unwrap();
+    let t = Instant::now();
+    let index = Arc::new(crate::project::build(&root, &Settings::default()));
+    println!("index : {} fichiers en {} ms", index.files.len(), t.elapsed().as_millis());
+    let instr = Instructions::open();
+    let mut out = String::new();
+    for rel in files.split(',').map(PathBuf::from) {
+        let text = std::fs::read_to_string(root.join(&rel)).unwrap();
+        let lang = tenet_core::Language::from_path(&rel);
+        let Some(family) = Family::of(lang) else { continue };
+        let rope = tenet_core::Rope::from_str(&text);
+        let syntax = tenet_core::syntax::Syntax::new(lang, &rope).unwrap();
+        let outline = tenet_core::outline::outline(&syntax, &rope);
+        // Comme `app::nav::outline_items`.
+        let mut items: Vec<(bool, String, Option<String>)> = Vec::new();
+        let mut classes: Vec<(String, usize)> = Vec::new();
+        for it in &outline {
+            while classes.last().is_some_and(|(_, d)| *d >= it.depth) {
+                classes.pop();
+            }
+            let container = classes.last().map(|(n, _)| n.clone());
+            match it.kind {
+                ItemKind::Class => {
+                    items.push((true, it.name.clone(), None));
+                    classes.push((it.name.clone(), it.depth));
+                }
+                ItemKind::Method => items.push((false, it.name.clone(), container)),
+                _ => {}
+            }
+        }
+        let free: Vec<String> = outline.iter().filter(|i| i.kind == ItemKind::Function && i.depth == 0).map(|i| i.name.clone()).collect();
+        let decls = || {
+            let h = &index.hierarchy;
+            let mut decls = Vec::new();
+            for (is_class, name, container) in &items {
+                let target = if *is_class {
+                    Target { want: Want::Class { name: name.clone() }, family, filter: None }
+                } else if let Some(c) = container {
+                    let id = h.find_one(family, c, Some(rel.as_path()));
+                    let decl = id.and_then(|id| h.resolve_method(id, name));
+                    let filter = Some(MemberFilter::new(h, family, name, decl, Some(c)));
+                    Target { want: Want::Member { name: name.clone(), decl, class: Some(c.clone()) }, family, filter }
+                } else {
+                    continue;
+                };
+                decls.push(crate::usagesearch::Counted { key: (container.clone(), name.clone()), target });
+            }
+            for name in &free {
+                decls.push(crate::usagesearch::Counted { key: (None, name.clone()), target: Target { want: Want::Function { name: name.clone() }, family, filter: None } });
+            }
+            decls
+        };
+        let n = decls().len();
+        measure(&format!("cibles de {} ({n} déclarations)", rel.display()), 1, &instr, &mut || decls().len() as u64);
+        let mut counts = Vec::new();
+        measure(&format!("compteurs d'usages de {}", rel.display()), 1, &instr, &mut || {
+            let c = crate::usagesearch::count(index.clone(), RefCache::default(), root.clone(), decls(), &[], &AtomicBool::new(false));
+            counts = c.into_iter().collect::<Vec<_>>();
+            counts.sort();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            counts.hash(&mut h);
+            h.finish()
+        });
+        for ((c, name), k) in &counts {
+            out.push_str(&format!("{} {}::{name} {k}\n", rel.display(), c.as_deref().unwrap_or("")));
+        }
+    }
+    if let Some(o) = std::env::var_os("TENET_BENCH_OUT") {
+        std::fs::write(o, out).unwrap();
+    }
+}
