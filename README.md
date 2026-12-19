@@ -39,33 +39,35 @@
 ## Temps de lancement
 
 Du lancement à l'apparition de la fenêtre du projet, sur le dépôt du framework Laravel (3 500 fichiers),
-lancements à chaud, médiane de 3 :
+`Collection.php` ouvert, lancements à chaud, médiane de 3 :
 
 | Éditeur | Temps |
 |---|---|
-| **Tenet** 0.1.7 | **0,15 s** |
-| Zed 1.32 (extension PHP) | 0,48 s |
-| VS Code 1.150 | 2,9 s |
+| **Tenet** 0.3.7 | **0,13 s** |
+| Zed 1.32 (extension PHP) | 0,35 s |
+| VS Code 1.151 | 0,71 s |
 | IntelliJ IDEA 2026.3 | 9,6 s |
 
-<sub>Linux (Hyprland), même machine. VS Code avec un profil vierge, Zed avec un profil vierge et son
-extension PHP, IntelliJ avec une configuration habituelle.</sub>
+<sub>Linux (Hyprland), même machine, décembre 2026. VS Code avec un profil vierge, Zed avec un profil
+vierge et son extension PHP, IntelliJ avec une configuration habituelle (mesuré avec Tenet 0.1.7).</sub>
 
-## Mémoire
+## Mémoire et processeur
 
 Mémoire réellement occupée (PSS, tous les processus de l'éditeur et de ses serveurs de langage
 additionnés) sur le dépôt Laravel, le même fichier PHP ouvert (`Collection.php`), 3 minutes après
-le lancement :
+le lancement, et temps de processeur consommé pendant ces 3 minutes :
 
-| Éditeur | Mémoire | Pic | Ce qu'il a fait du projet |
-|---|---|---|---|
-| **Tenet** 0.1.7 | **236 Mo** | **274 Mo** | tout le projet indexé (35 000 symboles), PHP analysé |
-| Zed 1.32 (extension PHP) | 597 Mo | 1 395 Mo | projet approuvé, phpactor (son serveur de langage PHP) a indexé le projet |
-| VS Code 1.150 | 825 Mo | 1 209 Mo | aucune extension PHP (profil vierge), aucun fichier ouvert, après 60 s |
-| IntelliJ IDEA 2026.3 | 3 853 Mo | 3 853 Mo | projet indexé, aucun fichier ouvert, après 60 s |
+| Éditeur | Mémoire | Pic | Processeur | Ce qu'il a fait du projet |
+|---|---|---|---|---|
+| **Tenet** 0.3.7 | **605 Mo** | ≤ 770 Mo | **4 s** | tout le projet indexé, et analysé par Mago en continu (434 Mo, 3,5 s) |
+| Zed 1.32 (extension PHP) | 460 Mo | 638 Mo | 5 s | projet approuvé, extension PHP |
+| VS Code 1.151 | 938 Mo | 1 346 Mo | 19 s | aucune extension PHP (profil vierge) |
+| IntelliJ IDEA 2026.3 | 3 853 Mo | 3 853 Mo | — | projet indexé, aucun fichier ouvert, après 60 s (mesure plus ancienne) |
 
 <sub>Lancement habituel : l'index de Tenet est repris de son cache, comme à chaque ouverture après la
-première.</sub>
+première. Mago, qui garde l'analyse de tout le projet pour signaler les erreurs de tous les fichiers,
+pas seulement de ceux ouverts, compte pour 434 Mo ; sans lui, Tenet occupe 171 Mo. Son processeur est
+dépensé au lancement (environ 1 s réelle, sur plusieurs cœurs), puis rien au repos.</sub>
 
 ## Très gros fichiers
 
