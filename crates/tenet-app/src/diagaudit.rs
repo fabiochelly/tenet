@@ -171,7 +171,7 @@ fn collect(root: &Path, php: &[PathBuf], js: &[PathBuf], py: &[PathBuf], setting
     let wanted: std::collections::HashSet<PathBuf> = php.iter().chain(js).cloned().collect();
 
     // Syntaxe (Tree-sitter), comme l'onglet actif.
-    for p in php.iter().chain(js) {
+    for p in php.iter().chain(js).chain(py) {
         let text = std::fs::read_to_string(p).unwrap_or_default();
         let doc = Document::new(&text, Language::from_path(p));
         let list: Vec<Diagnostic> = doc
@@ -262,6 +262,10 @@ fn collect(root: &Path, php: &[PathBuf], js: &[PathBuf], py: &[PathBuf], setting
 
     // Python : ruff, ty, basedpyright, comme à l'enregistrement.
     for tool in ["ruff", "ty", "basedpyright"] {
+        // Audit des projets réels : les seuls analyseurs actifs par défaut.
+        if std::env::var_os("TENET_AUDIT_ROOTS").is_some() && !settings.linter(tool) {
+            continue;
+        }
         let Some(exe) = crate::lint::find_tool(tool, root, settings) else {
             println!("{tool} absent");
             continue;
@@ -369,6 +373,199 @@ fn diag_audit() {
     if let Ok(out) = std::env::var("TENET_AUDIT_OUT") {
         std::fs::write(&out, lines_out.join("\n")).unwrap();
         println!("détail : {out}");
+    }
+}
+
+/// Les fichiers PHP et Python d'un projet, sans les dépendances (vendor, environnements
+/// virtuels, site-packages) ni les dossiers de construction.
+fn project_files(dir: &Path, php: &mut Vec<PathBuf>, py: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if p.is_dir() {
+            let skip = name.starts_with('.') || matches!(name.as_str(), "vendor" | "node_modules" | "venv" | "env" | "site-packages" | "__pycache__" | "build" | "dist" | "target");
+            if !skip && !p.join("pyvenv.cfg").exists() {
+                project_files(&p, php, py);
+            }
+        } else if name.ends_with(".php") {
+            php.push(p);
+        } else if name.ends_with(".py") {
+            py.push(p);
+        }
+    }
+}
+
+/// Audit de projets réels, PHP et Python : chaque constat que l'éditeur montrerait (chaîne
+/// complète : analyseurs, commentaires de suppression, filtre de l'affichage), un par ligne,
+/// avec la ligne de code visée. Un fichier TSV par projet dans TENET_AUDIT_OUT_DIR.
+///   TENET_AUDIT_ROOTS=/p1,/p2 TENET_AUDIT_OUT_DIR=/tmp/x cargo test --profile fast -p tenet-app devs_audit -- --ignored --nocapture
+/// TENET_AUDIT_SKIP : sous-dossiers (relatifs) à ignorer, séparés par des virgules (code tiers recopié).
+#[test]
+#[ignore]
+fn devs_audit() {
+    let Ok(roots) = std::env::var("TENET_AUDIT_ROOTS") else { return };
+    let out_dir = PathBuf::from(std::env::var("TENET_AUDIT_OUT_DIR").unwrap_or_else(|_| ".".into()));
+    let skip: Vec<String> = std::env::var("TENET_AUDIT_SKIP").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let settings = Settings::default();
+    for root in roots.split(',').map(|r| PathBuf::from(r.trim())) {
+        let Ok(root) = root.canonicalize() else { continue };
+        let (mut php, mut py) = (Vec::new(), Vec::new());
+        project_files(&root, &mut php, &mut py);
+        let keep = |p: &PathBuf| !skip.iter().any(|s| p.strip_prefix(&root).is_ok_and(|r| r.starts_with(s)));
+        php.retain(keep);
+        py.retain(keep);
+        let t = Instant::now();
+        let per = collect(&root, &php, &[], &py, &settings, 0);
+        let rules = diagfilter::Rules::new(&settings, Some(&root));
+        let mut lines = Vec::new();
+        let mut counts: BTreeMap<(String, String, &'static str), usize> = BTreeMap::new();
+        for (p, by) in &per {
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            let lang = Language::from_path(p);
+            let src_lines: Vec<&str> = text.lines().collect();
+            let shown = rules.shown(by.values().flat_map(|l| crate::suppress::filter(Some(&text), lang, rules.classify(l.clone()), &[])).collect());
+            for d in shown.iter().filter(|d| d.severity >= Severity::Weak) {
+                *counts.entry((d.source.to_string(), code(d), sev(d.severity))).or_insert(0) += 1;
+                let src: String = src_lines.get(d.line).map_or("", |l| l.trim()).chars().take(160).collect();
+                let msg = d.message.replace('\n', " ⏎ ");
+                lines.push(format!("{}\t{}\t{}\t{}:{}:{}\t{}\t{}", d.source, code(d), sev(d.severity), p.strip_prefix(&root).unwrap_or(p).display(), d.line + 1, d.col + 1, msg, src));
+            }
+        }
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(out_dir.join(format!("{name}.tsv")), lines.join("\n")).unwrap();
+        println!("\n### {name} : {} PHP, {} Python, {} constats montrés, {:.1} s", php.len(), py.len(), lines.len(), t.elapsed().as_secs_f64());
+        table(&name, &counts, 25);
+    }
+}
+
+/// Tous les fichiers d'un projet hors PHP et Python, sans dépendances ni dossiers cachés.
+fn other_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if p.is_symlink() {
+            continue;
+        }
+        if p.is_dir() {
+            let skip = name.starts_with('.') || matches!(name.as_str(), "vendor" | "node_modules" | "venv" | "site-packages" | "__pycache__" | "target");
+            if !skip && !p.join("pyvenv.cfg").exists() {
+                other_files(&p, out);
+            }
+        } else if !name.ends_with(".php") && !name.ends_with(".py") && Language::from_path(&p) != Language::Plain {
+            out.push(p);
+        }
+    }
+}
+
+/// Audit des autres langages des projets réels : erreurs de syntaxe de tout fichier qui a une
+/// grammaire (comme à l'ouverture : mode simplifié compris), SQL des chaînes (PHP, JS,
+/// Python), et oxlint (+ failles JS) et html-validate sur les fichiers non minifiés (au plus
+/// TENET_AUDIT_TOOL_MAX par projet et par outil, défaut 150). Mêmes variables que devs_audit ;
+/// un fichier `<projet>.other.tsv`.
+#[test]
+#[ignore]
+fn devs_audit_other() {
+    let Ok(roots) = std::env::var("TENET_AUDIT_ROOTS") else { return };
+    let out_dir = PathBuf::from(std::env::var("TENET_AUDIT_OUT_DIR").unwrap_or_else(|_| ".".into()));
+    let skip: Vec<String> = std::env::var("TENET_AUDIT_SKIP").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let max: usize = std::env::var("TENET_AUDIT_TOOL_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let settings = Settings::default();
+    for root in roots.split(',').map(|r| PathBuf::from(r.trim())) {
+        let Ok(root) = root.canonicalize() else { continue };
+        let t = Instant::now();
+        let mut files = Vec::new();
+        other_files(&root, &mut files);
+        let (mut php, mut py) = (Vec::new(), Vec::new());
+        project_files(&root, &mut php, &mut py);
+        let keep = |p: &PathBuf| !skip.iter().any(|s| p.strip_prefix(&root).is_ok_and(|r| r.starts_with(s)));
+        files.retain(keep);
+        php.retain(keep);
+        py.retain(keep);
+        let mut per: PerFile = BTreeMap::new();
+        let mut by_lang: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut simplified = 0;
+        for p in &files {
+            let Ok(meta) = std::fs::metadata(p) else { continue };
+            if meta.len() > 8 << 20 {
+                continue;
+            }
+            let Ok(doc) = Document::open(p) else { continue };
+            if doc.simplified.is_some() {
+                simplified += 1;
+            }
+            let list: Vec<Diagnostic> = doc
+                .syntax_errors()
+                .into_iter()
+                .take(50)
+                .map(|(r, m)| {
+                    let (line, col) = doc.line_col(r.start);
+                    Diagnostic { line, col, end_line: line, end_col: col + 1, severity: Severity::Error, message: m, source: "syntaxe", related: Vec::new() }
+                })
+                .collect();
+            let e = by_lang.entry(format!("{:?}", doc.language)).or_default();
+            e.0 += 1;
+            e.1 += usize::from(!list.is_empty());
+            per.entry(p.clone()).or_default().insert("syntaxe", list);
+        }
+        // SQL dans les chaînes, sans base (comme sans connexion choisie).
+        for p in php.iter().chain(&py).chain(files.iter().filter(|p| matches!(Language::from_path(p), Language::JavaScript | Language::TypeScript))) {
+            let Ok(doc) = Document::open(p) else { continue };
+            if doc.simplified.is_some() {
+                continue;
+            }
+            let d = crate::sqlcheck::diagnostics(&doc, None);
+            if !d.is_empty() {
+                per.entry(p.clone()).or_default().insert(crate::sqlcheck::SOURCE, d);
+            }
+        }
+        // oxlint et html-validate, sur un échantillon de fichiers non minifiés.
+        for (tool, langs) in [("oxlint", &[Language::JavaScript, Language::TypeScript][..]), ("html-validate", &[Language::Html][..])] {
+            let Some(exe) = crate::lint::find_tool(tool, &root, &settings) else {
+                println!("{tool} absent");
+                continue;
+            };
+            let sample: Vec<&PathBuf> = files
+                .iter()
+                .filter(|p| langs.contains(&Language::from_path(p)))
+                .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.len() < 400_000 && tenet_core::document::simplified_reason(&t).is_none()))
+                .take(max)
+                .collect();
+            for p in sample {
+                let text = std::fs::read_to_string(p).unwrap_or_default();
+                match crate::lint::run_tool(tool, &exe, &root, p, Some(&text), "1G") {
+                    Ok(d) => {
+                        per.entry(p.clone()).or_default().insert(tool, d);
+                    }
+                    Err(e) => println!("{tool} {} : {e}", p.display()),
+                }
+            }
+        }
+        let rules = diagfilter::Rules::new(&settings, Some(&root));
+        let mut lines = Vec::new();
+        let mut counts: BTreeMap<(String, String, &'static str), usize> = BTreeMap::new();
+        for (p, by) in &per {
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            let lang = Language::from_path(p);
+            let src_lines: Vec<&str> = text.lines().collect();
+            let shown = rules.shown(by.values().flat_map(|l| crate::suppress::filter(Some(&text), lang, rules.classify(l.clone()), &[])).collect());
+            for d in shown.iter().filter(|d| d.severity >= Severity::Weak) {
+                *counts.entry((d.source.to_string(), code(d), sev(d.severity))).or_insert(0) += 1;
+                let src: String = src_lines.get(d.line).map_or("", |l| l.trim()).chars().take(160).collect();
+                let msg = d.message.replace('\n', " ⏎ ");
+                lines.push(format!("{}\t{}\t{}\t{}:{}:{}\t{:?}\t{}\t{}", d.source, code(d), sev(d.severity), p.strip_prefix(&root).unwrap_or(p).display(), d.line + 1, d.col + 1, lang, msg, src));
+            }
+        }
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(out_dir.join(format!("{name}.other.tsv")), lines.join("\n")).unwrap();
+        println!("\n### {name} : {} fichiers ({simplified} simplifiés), {} constats montrés, {:.1} s", files.len(), lines.len(), t.elapsed().as_secs_f64());
+        for (l, (n, bad)) in &by_lang {
+            println!("   {l:<12} {n:>5} fichiers, {bad:>4} avec erreurs de syntaxe");
+        }
+        table(&name, &counts, 25);
     }
 }
 
