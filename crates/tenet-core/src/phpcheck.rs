@@ -461,6 +461,12 @@ impl<'a> Ctx<'a> {
                     return None;
                 }
                 if let Some(p) = &d.parent {
+                    // Un parent du même nom court qu'une classe déjà vue est une autre classe
+                    // (`class CompiledContainer extends DI\CompiledContainer`) : l'index par nom
+                    // court ne la distingue pas, l'ascendance reste inconnue.
+                    if seen.contains(&key(p)) {
+                        return None;
+                    }
                     todo.push(key(p));
                 }
                 todo.extend(d.traits.iter().map(|t| key(t)));
@@ -673,12 +679,53 @@ fn check_swap(cx: &mut Ctx, args: Node, label: &str, params: &[String], decl: Op
     for i in 0..names.len().min(ps.len()) {
         for j in i + 1..names.len().min(ps.len()) {
             if ps[i] != ps[j] && ps[i].len() > 1 && ps[j].len() > 1 && names[i].as_deref() == Some(ps[j].as_str()) && names[j].as_deref() == Some(ps[i].as_str()) {
+                if mirrored(args, list[i], list[j], src) {
+                    return;
+                }
                 let r = list[i].start_byte()..list[j].end_byte();
                 cx.push_notes(r, Level::Warning, "swapped-args", vec![label.to_string(), text(list[i], src).to_string(), text(list[j], src).to_string(), params[i].clone(), params[j].clone()], decl.into_iter().collect());
                 return;
             }
         }
     }
+}
+
+/// Le même appel, dans la même fonction, avec ces deux arguments dans l'ordre des paramètres
+/// (`copy($a, $b); copy($b, $a);`) : une opération faite dans les deux sens, exprès.
+fn mirrored(args: Node, a: Node, b: Node, src: &[u8]) -> bool {
+    let Some(call) = args.parent() else { return false };
+    let callee = &src[call.start_byte()..args.start_byte()];
+    let mut scope = call;
+    while let Some(p) = scope.parent() {
+        scope = p;
+        if matches!(kind(p), "function_definition" | "method_declaration" | "anonymous_function" | "arrow_function") {
+            break;
+        }
+    }
+    let (ta, tb) = (text(a, src), text(b, src));
+    let mut stack = vec![scope];
+    while let Some(n) = stack.pop() {
+        if n.id() != call.id()
+            && kind(n) == call.kind()
+            && let Some(other) = field(n, "arguments").or_else(|| {
+                let mut c = n.walk();
+                n.named_children(&mut c).find(|x| kind(*x) == "arguments")
+            })
+            && src.get(n.start_byte()..other.start_byte()) == Some(callee)
+        {
+            let mut c = other.walk();
+            let list: Vec<&str> = other.named_children(&mut c).filter(|x| x.kind() == "argument").map(|x| text(x, src)).collect();
+            let at = |t: &str| list.iter().position(|x| *x == t);
+            if let (Some(x), Some(y)) = (at(tb), at(ta))
+                && x < y
+            {
+                return true;
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    false
 }
 
 fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usize, max: Option<usize>, params: &[String], strict_extra: bool, decl: Option<Note>) {
@@ -1262,6 +1309,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn parent_of_the_same_short_name_is_another_class() {
+        // Conteneur compilé de PHP-DI : le parent, de vendor, porte le même nom court.
+        let src = "<?php\nclass CompiledContainer extends DI\\CompiledContainer {\n  protected function get1() { return $this->resolveFactory(1); }\n}\n";
+        assert!(!codes(src).contains(&"unknown-method"), "{:?}", codes(src));
+        // Une méthode absente d'une ascendance connue reste signalée.
+        let src = "<?php\nclass A {}\nclass B extends A {\n  function f() { return $this->nope(); }\n}\n";
+        assert_eq!(codes(src), vec!["unknown-method"]);
+    }
+
+    #[test]
     fn notes_explain_findings() {
         // Le chemin d'une donnée de la requête : l'entrée, puis chaque variable traversée.
         let src = "<?php\nfunction f() {\n  $id = $_GET['id'];\n  $q = 'SELECT * FROM t WHERE id=' . trim($id);\n  db::query($q);\n}\n";
@@ -1286,11 +1343,15 @@ pub(crate) mod tests {
 
     #[test]
     fn swapped_arguments() {
-        let src = "<?php\nfunction period($date_debut, $date_fin, $label = '') {}\nclass R {\n  public $dateFin;\n  function m($debut) {\n    period($this->dateFin, $debut);\n    period($date_fin, $date_debut, 'x');\n    period($date_debut, $date_fin);\n    period($a, $b);\n    period($date_fin, $x);\n  }\n}\n";
+        let src = "<?php\nfunction period($date_debut, $date_fin, $label = '') {}\nclass R {\n  public $dateFin;\n  function m($debut) {\n    period($this->dateFin, $debut);\n    period($date_fin, $date_debut, 'x');\n    period($a, $b);\n    period($date_fin, $x);\n  }\n  function n() { period($date_debut, $date_fin); }\n}\n";
         let found: Vec<String> = run(src).into_iter().filter(|(c, _)| *c == "swapped-args").map(|(_, t)| t).collect();
         // `$this->dateFin` vaut `date_fin`, mais `$debut` n'est pas `date_debut` : rien. Seul le
         // croisement complet compte.
         assert_eq!(found, vec!["$date_fin, $date_debut"]);
+        // Le même appel fait aussi dans l'ordre, dans la même fonction : les deux sens, exprès
+        // (synchronisation dans un sens puis dans l'autre).
+        let src = "<?php\nclass S {\n  function copy_dir($dir1, $dir2) {}\n  function sync($dir1, $dir2) {\n    $this->copy_dir($dir1, $dir2);\n    $this->copy_dir($dir2, $dir1);\n  }\n}\n";
+        assert!(!codes(src).contains(&"swapped-args"), "{:?}", codes(src));
         // Fonction de PHP : leurs noms de paramètres aussi.
         let src = "<?php\nfunction f($needle, $haystack) { return in_array($haystack, $needle); }\n";
         assert_eq!(codes(src), vec!["swapped-args"]);
