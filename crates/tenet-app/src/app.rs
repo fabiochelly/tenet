@@ -1620,6 +1620,11 @@ pub struct App {
     /// Dernier `git status` lancé, HEAD vu, et états par chemin absolu (explorateur).
     git_checked: Instant,
     git_head: String,
+    /// L'empreinte de la liste des fichiers de `git status` (créés, modifiés, supprimés), et si
+    /// la fenêtre avait le focus : qu'ils changent, et l'index relit le disque (fichiers changés
+    /// hors de Tenet).
+    git_files_print: Option<u64>,
+    window_focused: bool,
     git_marks: (u64, Arc<HashMap<PathBuf, Color32>>),
     /// Bloc git à ouvrir à l'image suivante (navigation ↑ ↓ dans sa fenêtre).
     git_pending: Option<usize>,
@@ -1844,6 +1849,8 @@ impl App {
             git_dirty: (None, false),
             git_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             git_head: String::new(),
+            git_files_print: None,
+            window_focused: true,
             git_marks: (u64::MAX, Default::default()),
             git_pending: None,
             changes_collapsed: HashSet::new(),
@@ -2473,6 +2480,9 @@ impl App {
             self.tree.expanded.retain(|e| !e.starts_with(r) || e.exists());
         }
         self.tree_sel.clear();
+        // L'index, ses usages et ses inspections oublient les fichiers supprimés.
+        self.indexer.refresh(&self.root, &self.settings, &self.excluded);
+        self.prune_vanished_diags();
         self.message = Some(if errors.is_empty() {
             (if done > 1 { tr!("{} éléments mis à la corbeille", done) } else { t("Mis à la corbeille").to_string() }, false)
         } else {
@@ -12433,6 +12443,21 @@ impl eframe::App for App {
             self.git_checked = Instant::now();
             self.prune_vanished_diags();
             self.git_status = git_status(&ctx, &self.root, &self.git_status);
+        }
+        // Fichiers changés hors de Tenet (git, terminal, autre éditeur) : au retour dans la
+        // fenêtre, ou quand `git status` change (fichier créé, supprimé, déplacé, modifié pour
+        // la première fois, HEAD changé), l'index relit le disque.
+        let focused = ctx.input(|i| i.focused);
+        let regained = focused && !std::mem::replace(&mut self.window_focused, focused);
+        let files_print = self.git_status.lock().unwrap().as_ref().filter(|g| g.error.is_none()).map(|g| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&g.head, &g.files).hash(&mut h);
+            h.finish()
+        });
+        let git_moved = files_print.is_some() && files_print != self.git_files_print && std::mem::replace(&mut self.git_files_print, files_print).is_some();
+        if regained || git_moved {
+            self.indexer.refresh(&self.root, &self.settings, &self.excluded);
         }
         let head = self.git_status.lock().unwrap().as_ref().map(|g| g.head.clone());
         if let Some(head) = head.filter(|h| !h.is_empty() && *h != self.git_head) {
