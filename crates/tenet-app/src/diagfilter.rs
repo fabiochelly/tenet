@@ -186,23 +186,35 @@ fn opposes_array_or_object(first: &str) -> bool {
     let between = |start: &str, end: char| first.split_once(start).and_then(|(_, r)| r.split_once(end)).map(|(t, _)| t);
     let expected = between("attend `", '`').or_else(|| between("Expected type '", '\'')).or_else(|| between("renvoyer `", '`'));
     let got = between("reçoit `", '`').or_else(|| between("Found '", '\'')).or_else(|| between("renvoie ici `", '`'));
-    let kind = |t: &str| -> Option<char> {
-        let t = t.trim().to_lowercase();
-        let base = t.split(['<', '(']).next().unwrap_or("");
-        if matches!(base, "string" | "int" | "float" | "bool" | "vrai" | "faux" | "true" | "false" | "numeric" | "non-empty-string" | "truthy-string" | "numeric-string") {
-            Some('s')
-        } else if ["array", "list", "non-empty-array", "non-empty-list"].iter().any(|a| t.starts_with(a)) {
-            Some('a')
-        } else if matches!(t.as_str(), "null" | "mixed" | "object" | "iterable" | "void" | "never") || t.starts_with("callable") || t.starts_with("closure") {
-            None
-        } else {
-            Some('o')
-        }
-    };
-    match (expected.and_then(kind), got.and_then(kind)) {
+    match (expected.and_then(type_kind), got.and_then(type_kind)) {
         (Some(a), Some(b)) => a != b,
         _ => false,
     }
+}
+
+/// La sorte d'un type cité par un analyseur PHP : `s` scalaire (y compris les sous-types de Mago :
+/// `non-negative-int`, `float(0.1)`, `lowercase-string`, `int<0, 10>`…), `a` tableau, `o` objet
+/// ou ressource ; `None` : indécis (`mixed`, `null`, `callable`…).
+fn type_kind(t: &str) -> Option<char> {
+    let t = t.trim().to_lowercase();
+    let base = t.split(['<', '(']).next().unwrap_or("").trim();
+    let scalar_word = |w: &str| matches!(w, "string" | "int" | "integer" | "float" | "double" | "bool" | "boolean" | "vrai" | "faux" | "true" | "false" | "numeric" | "scalar" | "array-key");
+    if scalar_word(base) || base.ends_with("-string") || base.ends_with("-int") || base.ends_with("-float") || base.starts_with("class-string") || base.starts_with("literal-") {
+        Some('s')
+    } else if ["array", "list", "non-empty-array", "non-empty-list"].iter().any(|a| t.starts_with(a)) {
+        Some('a')
+    } else if matches!(t.as_str(), "null" | "mixed" | "object" | "iterable" | "void" | "never") || t.starts_with("callable") || t.starts_with("closure") || t.starts_with("unknown-ref") {
+        None
+    } else {
+        Some('o')
+    }
+}
+
+/// `false` passé là où il faut un tableau, un objet ou une ressource (`fclose($fp)` juste après
+/// `if (!$fp)`) : une TypeError sûre, que PHP ne convertit jamais. Le type attendu est le dernier
+/// cité, dans toutes les langues du message.
+fn false_where_object_needed(code: &str, first: &str) -> bool {
+    code == "false-argument" && first.split('`').skip(1).step_by(2).last().is_some_and(|t| !t.contains('|') && matches!(type_kind(t), Some('a' | 'o')))
 }
 
 /// Un paramètre de gabarit de docblock (`TKey`, `T`) pris pour une classe.
@@ -459,8 +471,11 @@ impl Rules {
                             if PHP_OFF_BY_DEFAULT.contains(&code) {
                                 return None;
                             }
-                            let keep = PHP_FOREGROUND.contains(&code) || php_certain_by_message(code, first) || (PHP_TYPE_CERTAIN.contains(&code) && opposes_array_or_object(first));
-                            let maybe = (code == "variable.undefined" && (first.contains("might not") || first.contains("peut-être")))
+                            let keep = PHP_FOREGROUND.contains(&code) || php_certain_by_message(code, first) || (PHP_TYPE_CERTAIN.contains(&code) && opposes_array_or_object(first)) || false_where_object_needed(code, first);
+                            // Mago dit « `null` ne s'appelle pas » pour la part `null` d'un `?Closure` :
+                            // un « peut-être », comme les autres valeurs peut-être null.
+                            let maybe = (code == "invalid-callable" && first.contains("`null`"))
+                                || (code == "variable.undefined" && (first.contains("might not") || first.contains("peut-être")))
                                 || (matches!(code, "non-existent-class-like" | "class.notfound" | "p1009") && quoted(first).any(template_name));
                             if !keep || maybe {
                                 d.severity = Severity::Weak;
@@ -906,6 +921,20 @@ mod tests {
         assert_eq!(sev(msg(1, Severity::Warning, "`fetchColumn()` appelée sur une valeur qui peut être `faux` (type `PDOStatement|false`) : vérifiez-la avant [invalid-method-access]", "Mago")), Some(Severity::Weak));
         assert_eq!(sev(msg(1, Severity::Warning, "Écriture invalide dans `$x` [invalid-property-write]", "Mago")), Some(Severity::Weak));
         assert_eq!(sev(msg(1, Severity::Warning, "Accès à une propriété d'une valeur qui peut être null [possibly-null-property-access]", "Mago")), Some(Severity::Weak));
+        // Deux scalaires (coercition) : faible, même pour les sous-types de Mago ; un tableau
+        // contre un scalaire : une TypeError sûre.
+        assert_eq!(sev(msg(1, Severity::Error, "`sleep()` : l'argument 1 attend `non-negative-int`, reçoit `float(0.1)` [invalid-argument]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Error, "`str_pad()` : l'argument 1 attend `string`, reçoit `positive-int` [invalid-argument]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Error, "`f()` : l'argument 1 attend `string`, reçoit `array<array-key, mixed>` [invalid-argument]", "Mago")), Some(Severity::Error));
+        // Le type d'une classe absente (`unknown-ref`) : une conséquence, pas une faute sûre.
+        assert_eq!(sev(msg(1, Severity::Error, "`f()` : l'argument 1 attend `unknown-ref(Vendor\\Node)`, reçoit `string` [invalid-argument]", "Mago")), Some(Severity::Weak));
+        // `false` là où il faut une ressource ou un objet : TypeError sûre ; un scalaire : coercition.
+        assert_eq!(sev(msg(1, Severity::Error, "`fclose()` : l'argument 1 vaut toujours `faux` alors qu'il faut `resource` [false-argument]", "Mago")), Some(Severity::Error));
+        assert_eq!(sev(msg(1, Severity::Error, "`fclose()`: argument 1 is always `false` but `resource` is required [false-argument]", "Mago")), Some(Severity::Error));
+        assert_eq!(sev(msg(1, Severity::Error, "`f()` : l'argument 2 vaut toujours `faux` alors qu'il faut `string` [false-argument]", "Mago")), Some(Severity::Weak));
+        // Appeler la part `null` d'un `?Closure` : un doute.
+        assert_eq!(sev(msg(1, Severity::Error, "Expression of type `null` cannot be called as a function or method. [invalid-callable]", "Mago")), Some(Severity::Weak));
+        assert_eq!(sev(msg(1, Severity::Error, "Expression of type `int` cannot be called as a function or method. [invalid-callable]", "Mago")), Some(Severity::Error));
     }
 
     /// Deux analyseurs PHP d'accord sur un type sûr : un avertissement, une seule fois ; un
