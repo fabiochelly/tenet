@@ -17,9 +17,13 @@ use crate::project::ProjectIndex;
 use crate::search::Hit;
 
 /// Références par fichier (chemin relatif), valables pour une version de l'index ; et les mots
-/// de chaque fichier déjà lu ([`Words`]), tant qu'il n'a pas changé.
+/// de chaque fichier déjà lu ([`Words`]), avec la date et la taille du texte lu : valables tant
+/// que le fichier sur le disque n'a pas changé, que l'index l'ait vu ou non (enregistré juste
+/// avant sa réindexation, modifié hors de Tenet).
 #[derive(Clone, Default)]
-pub struct RefCache(pub(crate) Arc<Mutex<Refs>>, Arc<std::sync::RwLock<HashMap<PathBuf, (std::sync::Weak<FileIndex>, Arc<Words>)>>>);
+pub struct RefCache(pub(crate) Arc<Mutex<Refs>>, Arc<std::sync::RwLock<HashMap<PathBuf, (Stamp, Arc<Words>)>>>);
+
+use tenet_core::index_cache::Stamp;
 
 use tenet_core::index::FileIndex;
 
@@ -513,21 +517,23 @@ fn candidates_among(index: &ProjectIndex, cache: &RefCache, files: Vec<Entry>, r
     let php = family == Family::Php;
     let out: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
     // Les mots des fichiers lus cette fois, gardés ensuite (une seule prise du verrou).
-    let learned: Mutex<Vec<(PathBuf, std::sync::Weak<FileIndex>, Arc<Words>)>> = Mutex::new(Vec::new());
-    par_each(&files, &AtomicBool::new(false), &|&(rel, fi)| {
+    let learned: Mutex<Vec<(PathBuf, Stamp, Arc<Words>)>> = Mutex::new(Vec::new());
+    par_each(&files, &AtomicBool::new(false), &|&(rel, _)| {
         let found = match dirty.get(rel) {
             Some(t) => any_name.any(t).then(|| (rel.clone(), Some(t.clone()))),
             None => {
                 // Les mots du fichier, gardés à sa dernière lecture s'il n'a pas changé depuis
-                // (même analyse dans l'index) : pas besoin de le relire s'ils ne contiennent
-                // aucun des noms.
-                let words = cache.1.read().unwrap_or_else(|e| e.into_inner()).get(rel).filter(|(at, _)| std::ptr::eq(at.as_ptr(), Arc::as_ptr(fi))).map(|(_, w)| w.clone());
+                // sur le disque (même date, même taille) : pas besoin de le relire s'ils ne
+                // contiennent aucun des noms. La date relevée avant la lecture : un fichier
+                // modifié pendant sera relu la fois suivante.
+                let Some(stamp) = std::fs::metadata(root.join(rel)).ok().and_then(|m| Stamp::of(&m)) else { return };
+                let words = cache.1.read().unwrap_or_else(|e| e.into_inner()).get(rel).filter(|(at, _)| *at == stamp).map(|(_, w)| w.clone());
                 if words.as_ref().is_some_and(|w| !any_name.maybe(w)) {
                     return;
                 }
                 let text = std::fs::read_to_string(root.join(rel)).ok();
                 if let (Some(t), None) = (&text, &words) {
-                    learned.lock().unwrap().push((rel.clone(), Arc::downgrade(fi), Arc::new(Words::of(t.as_bytes(), php))));
+                    learned.lock().unwrap().push((rel.clone(), stamp, Arc::new(Words::of(t.as_bytes(), php))));
                 }
                 text.filter(|t| any_name.any(t)).map(|_| (rel.clone(), None))
             }
@@ -910,6 +916,30 @@ mod tests {
         std::fs::write(root.join("a.php"), "<?php\nfunction zork() {}\nzork();\n").unwrap();
         let after = search(index.clone(), cache.clone(), root.clone(), target(), HashMap::new(), &[], &AtomicBool::new(false));
         assert_eq!(after.iter().map(|h| (h.line, h.text.as_str())).collect::<Vec<_>>(), vec![(2, "zork();")]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Un fichier qui ne citait pas le nom se met à le citer, modifié hors de Tenet (ou
+    /// enregistré, pas encore réindexé) : ses mots gardés ne le cachent pas, l'usage est trouvé
+    /// et compté. Les mots étaient gardés tant que l'analyse de l'index ne changeait pas.
+    #[test]
+    fn words_follow_the_disk() {
+        let root = std::env::temp_dir().join(format!("tenet-words-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nfunction zork() {}\n").unwrap();
+        std::fs::write(root.join("b.php"), "<?php\n$x = 1;\n").unwrap();
+        let index = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        let target = || Target { want: Want::Function { name: "zork".into() }, family: Family::Php, filter: None };
+        let cache = RefCache::default();
+        let n = |cache: &RefCache| count(index.clone(), cache.clone(), root.clone(), vec![Counted { key: (None, "zork".into()), target: target() }], &[], &AtomicBool::new(false))[&(None, "zork".to_string())];
+        assert_eq!(n(&cache), 0);
+        std::fs::write(root.join("b.php"), "<?php\nzork();\n").unwrap();
+        let f = std::fs::File::options().write(true).open(root.join("b.php")).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(n(&cache), 1);
+        let hits = search(index.clone(), cache.clone(), root.clone(), target(), HashMap::new(), &[], &AtomicBool::new(false));
+        assert_eq!(hits.iter().map(|h| (h.path.display().to_string(), h.line)).collect::<Vec<_>>(), vec![("b.php".to_string(), 1)]);
         std::fs::remove_dir_all(&root).ok();
     }
 

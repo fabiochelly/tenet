@@ -142,6 +142,18 @@ pub struct ProjectIndex {
     types_globals: Arc<HashMap<String, String>>,
     /// Date et taille de chaque fichier au moment de son analyse (cache sur disque).
     stamps: HashMap<PathBuf, Stamp>,
+    /// Le numéro de cette version de l'index, jamais deux fois le même : ce qui est calculé
+    /// pour une version (compteurs d'usages, marques, vérification d'un onglet) s'y rattache
+    /// par ce numéro. L'adresse de la version n'y suffisait pas : une version libérée, la
+    /// suivante peut naître à la même adresse, et un onglet resté en arrière-plan pendant deux
+    /// enregistrements gardait ses compteurs et ses diagnostics d'avant.
+    pub generation: u64,
+}
+
+/// Le numéro d'une nouvelle version de l'index ([`ProjectIndex::generation`]).
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl ProjectIndex {
@@ -173,6 +185,7 @@ impl ProjectIndex {
         self.types_classes = Arc::new(tc);
         self.types_fns = Arc::new(tf);
         self.types_globals = Arc::new(tg);
+        self.generation = next_generation();
     }
 
     /// Une nouvelle version de l'index : celle-ci avec ces fichiers (chemins relatifs)
@@ -236,7 +249,7 @@ impl ProjectIndex {
         let types_fns = patch_table(&self.types_fns, &changed, |f| f.phpt.functions.iter().map(|x| tenet_core::phptypes::key(&x.fqn)).collect());
         // Les fichiers changés empruntent `files` : libérés avant que `files` passe à l'index.
         drop((hier, changed));
-        ProjectIndex { files, stamps, symbols, names, sig_names, php_fns, php_classes, vendor: self.vendor.clone(), ms: self.ms, refs, hierarchy, norms, types_classes, types_fns, types_globals }
+        ProjectIndex { files, stamps, symbols, names, sig_names, php_fns, php_classes, vendor: self.vendor.clone(), ms: self.ms, refs, hierarchy, norms, types_classes, types_fns, types_globals, generation: next_generation() }
     }
 
     /// Type de retour d'une fonction libre du projet (pour l'inférence de types).
@@ -262,6 +275,14 @@ impl ProjectIndex {
     /// Fonctions PHP du projet de ce nom, sauf celles du fichier `skip` (relatif).
     pub fn php_functions(&self, key: &str, skip: Option<&Path>) -> Vec<&tenet_core::phpcheck::FnInfo> {
         self.php_fns.get(key).into_iter().flatten().filter(|(p, _)| Some(&**p) != skip).filter_map(|(p, i)| self.files.get(&**p)?.php.functions.get(*i as usize)).collect()
+    }
+
+    /// Combien des fonctions (`class` faux) ou des classes PHP de cette clé viennent de fichiers
+    /// rangés avant `rel` (hors `rel`) : la place des déclarations de `rel`, lues dans son texte
+    /// en cours d'édition, parmi celles de l'index (même ordre que pour le fichier enregistré).
+    pub fn php_rank(&self, class: bool, key: &str, rel: &Path) -> usize {
+        let table = if class { &self.php_classes } else { &self.php_fns };
+        table.get(key).map_or(0, |l| l.iter().filter(|(p, _)| &**p < rel).count())
     }
 
     /// Les fonctions PHP de cette clé avec le fichier (relatif) qui déclare chacune, dans l'ordre
@@ -657,8 +678,26 @@ pub struct Indexer {
     pub busy: Arc<Mutex<bool>>,
     /// L'interface à réveiller à la fin (absente tant que la fenêtre n'existe pas).
     wake: Arc<Mutex<Option<egui::Context>>>,
-    /// Fichiers enregistrés à réindexer : le fil qui s'en charge (créé à la première demande).
-    updates: Mutex<Option<std::sync::mpsc::Sender<(PathBuf, PathBuf)>>>,
+    /// Fichiers enregistrés à réindexer, relectures du disque : le fil qui s'en charge (créé à
+    /// la première demande).
+    updates: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
+}
+
+/// Une demande au fil des mises à jour de l'index.
+enum Job {
+    /// Un fichier enregistré : (racine, chemin relatif).
+    File(PathBuf, PathBuf),
+    /// Relire le disque (racine, réglages, dossiers exclus) : fichiers créés, modifiés ou
+    /// supprimés hors de Tenet.
+    Disk(PathBuf, Box<Settings>, Vec<PathBuf>),
+}
+
+impl Job {
+    fn root(&self) -> &Path {
+        match self {
+            Job::File(r, _) | Job::Disk(r, ..) => r,
+        }
+    }
 }
 
 impl Indexer {
@@ -831,14 +870,30 @@ impl Indexer {
         if !INDEXED.contains(&ext) || self.current().is_none() {
             return;
         }
-        let job = (root.to_path_buf(), rel.to_path_buf());
-        let mut tx = self.updates.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = tx.as_ref()
-            && t.send(job.clone()).is_ok()
-        {
+        self.send(Job::File(root.to_path_buf(), rel.to_path_buf()));
+    }
+
+    /// Relit le disque en arrière-plan : les fichiers créés, modifiés (date ou taille) ou
+    /// supprimés hors de Tenet (git, terminal, autre éditeur, corbeille) sont réindexés. Seuls
+    /// les fichiers sont listés et leurs dates relevées : appelé sur un événement (retour dans
+    /// la fenêtre, HEAD ou `git status` changés, fichiers supprimés), jamais en continu.
+    pub fn refresh(&self, root: &Path, settings: &Settings, excluded: &[PathBuf]) {
+        if self.current().is_none() || self.is_busy() {
             return;
         }
-        let (sender, rx) = std::sync::mpsc::channel::<(PathBuf, PathBuf)>();
+        self.send(Job::Disk(root.to_path_buf(), Box::new(settings.clone()), excluded.to_vec()));
+    }
+
+    fn send(&self, job: Job) {
+        let mut tx = self.updates.lock().unwrap_or_else(|e| e.into_inner());
+        let job = match tx.as_ref() {
+            Some(t) => match t.send(job) {
+                Ok(()) => return,
+                Err(e) => e.0,
+            },
+            None => job,
+        };
+        let (sender, rx) = std::sync::mpsc::channel::<Job>();
         let (slot, wake) = (self.index.clone(), self.wake.clone());
         let spawned = std::thread::Builder::new().name("tenet-index-update".into()).spawn(move || {
             while let Ok(first) = rx.recv() {
@@ -862,37 +917,26 @@ impl Indexer {
 /// l'index (les autres analyses sont partagées, pas copiées), mise à jour par
 /// [`ProjectIndex::with_files`] et non plus reconstruite. Un fichier disparu, ou devenu trop
 /// gros, en sort, comme d'une indexation complète.
-fn apply_updates(slot: &Mutex<Option<Arc<ProjectIndex>>>, mut jobs: Vec<(PathBuf, PathBuf)>) {
+fn apply_updates(slot: &Mutex<Option<Arc<ProjectIndex>>>, jobs: Vec<Job>) {
     let Some(current) = slot.lock().unwrap().clone() else { return };
-    let Some(root) = jobs.first().map(|j| j.0.clone()) else { return };
-    // Une classe de vendor (en stub) que le fichier enregistré se met à nommer : indexée avec lui.
-    let vendor = root.join(crate::deps::composer_vendor(&root));
-    let saved: Vec<PathBuf> = jobs.iter().filter(|j| j.0 == root && j.1.extension().is_some_and(|e| e == "php") && !root.join(&j.1).starts_with(&vendor)).map(|j| root.join(&j.1)).collect();
-    if !saved.is_empty() && vendor.is_dir() {
-        let mut loaded: std::collections::HashSet<PathBuf> = current.files.keys().map(|r| root.join(r)).filter(|p| p.starts_with(&vendor)).collect();
-        for p in crate::deps::reached_vendor(&root, &saved, &mut loaded) {
-            if let Ok(rel) = p.strip_prefix(&root) {
-                jobs.push((root.clone(), rel.to_path_buf()));
+    let Some(root) = jobs.first().map(|j| j.root().to_path_buf()) else { return };
+    // Un autre projet entre-temps : ses demandes sont écartées.
+    let mut rels: Vec<PathBuf> = Vec::new();
+    let mut disk = false;
+    for job in jobs.into_iter().filter(|j| j.root() == root) {
+        match job {
+            Job::File(_, rel) => rels.push(rel),
+            Job::Disk(_, settings, excluded) if !disk => {
+                disk = true;
+                rels.extend(disk_changes(&current, &root, &settings, &excluded));
             }
+            Job::Disk(..) => {}
         }
     }
-    let mut defines_changed = false;
-    let mut seen = std::collections::HashSet::new();
-    let mut changes = Vec::new();
-    for (r, rel) in jobs {
-        // Un autre projet entre-temps, ou le même fichier deux fois.
-        if r != root || !seen.insert(rel.clone()) {
-            continue;
-        }
-        let new = index_file(&root.join(&rel));
-        let old = current.files.get(&rel).map(|f| f.defines.len());
-        defines_changed |= match &new {
-            Some((_, idx)) => old != Some(idx.defines.len()) || !idx.defines.is_empty(),
-            None => old.is_some_and(|n| n > 0),
-        };
-        changes.push((rel, new));
+    if rels.is_empty() {
+        return;
     }
-    let next = current.with_files(changes);
+    let (next, defines_changed) = reindexed(&current, &root, rels);
     if defines_changed {
         write_phpstan_bootstrap(&root, &next);
     }
@@ -911,9 +955,64 @@ fn apply_updates(slot: &Mutex<Option<Arc<ProjectIndex>>>, mut jobs: Vec<(PathBuf
     }
 }
 
+/// Les fichiers (chemins relatifs) que le disque a changés depuis leur analyse : nouveaux,
+/// modifiés (date ou taille), disparus ou sortis du projet.
+fn disk_changes(current: &ProjectIndex, root: &Path, settings: &Settings, excluded: &[PathBuf]) -> Vec<PathBuf> {
+    let stamped = stamp_files(root, list_code_files_without(root, settings, excluded));
+    let listed: std::collections::HashSet<&PathBuf> = stamped.iter().map(|(p, _)| p).collect();
+    let mut rels: Vec<PathBuf> = stamped.iter().filter(|(p, s)| s.is_none() || current.stamp(p) != *s).map(|(p, _)| p.clone()).collect();
+    rels.extend(current.files.keys().filter(|p| !listed.contains(p)).cloned());
+    rels
+}
+
+/// L'index après relecture du disque ([`Indexer::refresh`]) ; None : rien n'a changé.
+#[cfg(test)]
+pub(crate) fn refreshed(current: &ProjectIndex, root: &Path, settings: &Settings, excluded: &[PathBuf]) -> Option<ProjectIndex> {
+    let rels = disk_changes(current, root, settings, excluded);
+    (!rels.is_empty()).then(|| reindexed(current, root, rels).0)
+}
+
+/// La nouvelle version de l'index après ces fichiers (chemins relatifs à `root`) enregistrés,
+/// créés ou supprimés, avec les fichiers de vendor (en stub) qu'ils se mettent à nommer ; et
+/// si leurs `define()` ont changé (l'amorce de PHPStan est à réécrire).
+pub(crate) fn reindexed(current: &ProjectIndex, root: &Path, mut rels: Vec<PathBuf>) -> (ProjectIndex, bool) {
+    // Une classe de vendor (en stub) que le fichier enregistré se met à nommer : indexée avec lui.
+    let vendor = root.join(crate::deps::composer_vendor(root));
+    let saved: Vec<PathBuf> = rels.iter().filter(|r| r.extension().is_some_and(|e| e == "php") && !root.join(r).starts_with(&vendor)).map(|r| root.join(r)).collect();
+    if !saved.is_empty() && vendor.is_dir() {
+        let mut loaded: std::collections::HashSet<PathBuf> = current.files.keys().map(|r| root.join(r)).filter(|p| p.starts_with(&vendor)).collect();
+        for p in crate::deps::reached_vendor(root, &saved, &mut loaded) {
+            if let Ok(rel) = p.strip_prefix(root) {
+                rels.push(rel.to_path_buf());
+            }
+        }
+    }
+    let mut defines_changed = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut changes = Vec::new();
+    for rel in rels {
+        // Le même fichier deux fois.
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        let new = index_file(&root.join(&rel));
+        let old = current.files.get(&rel).map(|f| f.defines.len());
+        defines_changed |= match &new {
+            Some((_, idx)) => old != Some(idx.defines.len()) || !idx.defines.is_empty(),
+            None => old.is_some_and(|n| n > 0),
+        };
+        changes.push((rel, new));
+    }
+    (current.with_files(changes), defines_changed)
+}
+
 /// Le fichier de cache de l'index d'un projet : `<état>/tenet/index/<empreinte de la racine>.bin`
 /// (~/.local/state sous Linux), jamais dans le projet.
 fn cache_file(root: &Path) -> Option<PathBuf> {
+    // Les tests n'écrivent jamais dans le dossier d'état de l'utilisateur.
+    if !crate::platform::disk_caches() {
+        return None;
+    }
     Some(index_cache::file_for(&crate::platform::state_dir()?.join("tenet").join("index"), root))
 }
 
@@ -1096,6 +1195,56 @@ fn write_if_changed(path: &Path, content: &[u8]) {
     let _ = std::fs::write(path, content);
 }
 
+/// Tout l'index, champ par champ (sauf la durée) : la première différence entre `a` et `b`
+/// (None : identiques). Les listes des tables sont comparées dans leur ordre.
+#[cfg(test)]
+pub(crate) fn index_diff(a: &ProjectIndex, b: &ProjectIndex) -> Option<String> {
+    fn ne<T: PartialEq + std::fmt::Debug>(what: &str, x: T, y: T) -> Option<String> {
+        (x != y).then(|| {
+            let (x, y) = (format!("{x:?}"), format!("{y:?}"));
+            let cut = |s: &str| s.chars().take(600).collect::<String>();
+            format!("{what} différents\n  mis à jour : {}\n  refait     : {}", cut(&x), cut(&y))
+        })
+    }
+    let mut pa: Vec<&PathBuf> = a.files.keys().collect();
+    let mut pb: Vec<&PathBuf> = b.files.keys().collect();
+    pa.sort();
+    pb.sort();
+    if let Some(d) = ne("fichiers", &pa, &pb) {
+        return Some(d);
+    }
+    for p in pa {
+        if index_cache::encoded(&*a.files[p]) != index_cache::encoded(&*b.files[p]) {
+            return Some(format!("analyse de {} différente", p.display()));
+        }
+    }
+    let sym = |ix: &ProjectIndex| ix.symbols.iter().map(|s| (s.name.clone(), s.kind, s.path.to_path_buf(), s.line, s.container.clone())).collect::<Vec<_>>();
+    let table = |t: &Table| {
+        let mut v: Vec<(String, Vec<(PathBuf, u32)>)> = t.iter().map(|(k, l)| (k.clone(), l.iter().map(|(p, i)| (p.to_path_buf(), *i)).collect())).collect();
+        v.sort();
+        v
+    };
+    let refs = |ix: &ProjectIndex| {
+        let mut v: Vec<(String, u32)> = ix.refs.iter().map(|(k, n)| (k.to_string(), *n)).collect();
+        v.sort();
+        v
+    };
+    ne("dates", &a.stamps, &b.stamps)
+        .or_else(|| ne("symboles", sym(a), sym(b)))
+        .or_else(|| ne("noms", &a.names.list, &b.names.list))
+        .or_else(|| ne("noms sans la casse", &a.names.by_lower, &b.names.by_lower))
+        .or_else(|| ne("sig_names", table(&a.sig_names), table(&b.sig_names)))
+        .or_else(|| ne("php_fns", table(&a.php_fns), table(&b.php_fns)))
+        .or_else(|| ne("php_classes", table(&a.php_classes), table(&b.php_classes)))
+        .or_else(|| ne("types_classes", table(&a.types_classes), table(&b.types_classes)))
+        .or_else(|| ne("types_fns", table(&a.types_fns), table(&b.types_fns)))
+        .or_else(|| ne("variables globales", &a.types_globals, &b.types_globals))
+        .or_else(|| ne("références", refs(a), refs(b)))
+        .or_else(|| ne("hiérarchie", &a.hierarchy, &b.hierarchy))
+        .or_else(|| ne("conventions", &a.norms, &b.norms))
+        .or_else(|| ne("vendor", &a.vendor, &b.vendor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,35 +1340,10 @@ mod tests {
         step("files (FileIndex)", &mut at);
     }
 
-    /// Tout l'index, champ par champ (sauf la durée) : `a` et `b` sont-ils identiques ? Les
-    /// listes des tables sont comparées dans leur ordre.
     fn assert_same(a: &ProjectIndex, b: &ProjectIndex, step: &str) {
-        let mut pa: Vec<&PathBuf> = a.files.keys().collect();
-        let mut pb: Vec<&PathBuf> = b.files.keys().collect();
-        pa.sort();
-        pb.sort();
-        assert_eq!(pa, pb, "{step} : fichiers");
-        for p in pa {
-            assert_eq!(index_cache::encoded(&*a.files[p]), index_cache::encoded(&*b.files[p]), "{step} : analyse de {}", p.display());
+        if let Some(d) = index_diff(a, b) {
+            panic!("{step} : {d}");
         }
-        assert_eq!(a.stamps, b.stamps, "{step} : dates");
-        let sym = |ix: &ProjectIndex| ix.symbols.iter().map(|s| (s.name.clone(), s.kind, s.path.to_path_buf(), s.line, s.container.clone())).collect::<Vec<_>>();
-        assert_eq!(sym(a), sym(b), "{step} : symboles");
-        assert_eq!(a.names.list, b.names.list, "{step} : noms");
-        assert_eq!(a.names.by_lower, b.names.by_lower, "{step} : noms sans la casse");
-        let table = |t: &Table| {
-            let mut v: Vec<(String, Vec<(PathBuf, u32)>)> = t.iter().map(|(k, l)| (k.clone(), l.iter().map(|(p, i)| (p.to_path_buf(), *i)).collect())).collect();
-            v.sort();
-            v
-        };
-        for (what, x, y) in [("sig_names", &a.sig_names, &b.sig_names), ("php_fns", &a.php_fns, &b.php_fns), ("php_classes", &a.php_classes, &b.php_classes), ("types_classes", &a.types_classes, &b.types_classes), ("types_fns", &a.types_fns, &b.types_fns)] {
-            assert_eq!(table(x), table(y), "{step} : {what}");
-        }
-        assert_eq!(a.types_globals, b.types_globals, "{step} : variables globales");
-        assert_eq!(a.refs, b.refs, "{step} : références");
-        assert_eq!(a.hierarchy, b.hierarchy, "{step} : hiérarchie");
-        assert_eq!(a.norms, b.norms, "{step} : conventions");
-        assert_eq!(a.vendor, b.vendor, "{step} : vendor");
     }
 
     /// Le texte de chaque variante d'un fichier du projet d'essai (None : fichier absent).
@@ -1339,6 +1463,55 @@ mod tests {
         // Un fichier signalé sans avoir changé : tout est partagé.
         let same = update(&ix, &["a.php"]);
         assert!(Arc::ptr_eq(&same.symbols, &ix.symbols) && Arc::ptr_eq(&same.hierarchy, &ix.hierarchy) && Arc::ptr_eq(&same.refs, &ix.refs) && Arc::ptr_eq(&same.names, &ix.names));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Fichiers créés, modifiés, déplacés, supprimés hors de Tenet : la relecture du disque
+    /// donne l'index reconstruit ; rien de changé, aucune nouvelle version.
+    #[test]
+    fn refresh_follows_external_changes() {
+        let root = std::env::temp_dir().join(format!("tenet-index-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nclass A { function m() {} }\n").unwrap();
+        std::fs::write(root.join("b.php"), "<?php\nfunction f() {}\n").unwrap();
+        let settings = Settings::default();
+        let ix = build(&root, &settings);
+        assert!(refreshed(&ix, &root, &settings, &[]).is_none());
+        std::fs::write(root.join("a.php"), "<?php\n\nclass A { function n() {} }\n").unwrap();
+        std::fs::rename(root.join("b.php"), root.join("sub/b.php")).unwrap();
+        std::fs::write(root.join("c.py"), "def g():\n    pass\n").unwrap();
+        let next = refreshed(&ix, &root, &settings, &[]).expect("changements");
+        assert_same(&next, &build(&root, &settings), "après relecture");
+        std::fs::remove_file(root.join("sub/b.php")).unwrap();
+        let next = refreshed(&next, &root, &settings, &[]).expect("suppression");
+        assert_same(&next, &build(&root, &settings), "après suppression");
+        assert!(refreshed(&next, &root, &settings, &[]).is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `Indexer::refresh` : la relecture du disque passe par le fil des mises à jour, après les
+    /// enregistrements déjà demandés.
+    #[test]
+    fn indexer_refresh_reaches_the_index() {
+        let root = std::env::temp_dir().join(format!("tenet-indexer-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nfunction f() {}\n").unwrap();
+        let settings = Settings::default();
+        let indexer = Indexer::default();
+        *indexer.index.lock().unwrap() = Some(Arc::new(build(&root, &settings)));
+        std::fs::write(root.join("b.php"), "<?php\nfunction g() {}\n").unwrap();
+        std::fs::remove_file(root.join("a.php")).unwrap();
+        indexer.refresh(&root, &settings, &[]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while indexer.current().is_some_and(|ix| ix.files.contains_key(Path::new("a.php"))) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ix = indexer.current().unwrap();
+        let mut files: Vec<&PathBuf> = ix.files.keys().collect();
+        files.sort();
+        assert_eq!(files, [Path::new("b.php")]);
         std::fs::remove_dir_all(&root).ok();
     }
 

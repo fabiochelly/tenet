@@ -336,6 +336,20 @@ impl Daemon {
         self.write(serde_json::json!({"path": path}));
     }
 
+    /// Fichier ou dossier supprimé : ses fichiers sortent de l'analyse, même ceux dont un onglet
+    /// avait envoyé le texte (le disque ne faisait plus foi pour eux).
+    pub fn delete(&mut self, path: &Path) {
+        self.sent.retain(|p, _| !p.starts_with(path));
+        if !self.ready {
+            return;
+        }
+        if let Some(w) = &self.stdin
+            && w.send(serde_json::json!({"delete": path})).is_err()
+        {
+            self.stdin = None;
+        }
+    }
+
     fn write(&mut self, v: Value) {
         if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
             eprintln!("magod → {} ready={} {}", v.get("path").and_then(Value::as_str).unwrap_or(""), self.ready, v.get("text").is_some());

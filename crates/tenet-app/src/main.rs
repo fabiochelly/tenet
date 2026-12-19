@@ -76,6 +76,8 @@ mod zipedit;
 mod search;
 mod usagesearch;
 #[cfg(test)]
+mod torture;
+#[cfg(test)]
 mod nav_bench;
 mod searchview;
 mod codelayout;

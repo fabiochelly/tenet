@@ -221,7 +221,7 @@ impl App {
     /// attendant.
     pub(super) fn update_inherit(&mut self, ctx: &egui::Context) {
         let Some(index) = self.indexer.current() else { return };
-        let ptr = Arc::as_ptr(&index) as usize;
+        let ptr = index.generation as usize;
         let root = self.root.clone();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { return };
         let arrived = t.nav.inherit_job.as_ref().and_then(|j| j.slot.lock().unwrap().take());
@@ -711,7 +711,7 @@ impl App {
         if t.nav.inherit_job.is_some() {
             return;
         }
-        let key = (Arc::as_ptr(&t.nav.chips.2) as usize, t.nav.chips.0, Arc::as_ptr(&t.nav.marks) as usize, Arc::as_ptr(&index) as usize);
+        let key = (Arc::as_ptr(&t.nav.chips.2) as usize, t.nav.chips.0, Arc::as_ptr(&t.nav.marks) as usize, index.generation as usize);
         if t.nav.unused_key == key {
             return;
         }
@@ -774,7 +774,7 @@ impl App {
     pub(super) fn update_usage_counts(&mut self, ctx: &egui::Context) {
         use tenet_core::usages::{MemberFilter, Want};
         let Some(index) = self.indexer.current() else { return };
-        let ptr = Arc::as_ptr(&index) as usize;
+        let ptr = index.generation as usize;
         // Un seul calcul à la fois, celui de l'onglet actif : les calculs encore en cours des
         // autres onglets s'arrêtent (repris, plus vite grâce aux références déjà gardées, quand
         // l'onglet revient au premier plan ; un résultat arrivé est gardé). Ouvrir dix onglets
