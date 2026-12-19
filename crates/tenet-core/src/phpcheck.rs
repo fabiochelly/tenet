@@ -1102,8 +1102,14 @@ pub fn check_flat(flat: &Flat, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
     }
     crate::phpsec::check_flat(flat, src, &mut cx.out);
     // Une donnée de la requête dans le SQL : l'injection suivie (avec son chemin) suffit, l'écart
-    // à la convention du projet au même endroit ne la répète pas.
-    let injected: Vec<Range<usize>> = cx.out.iter().filter(|f| f.code == "sql-injection").map(|f| f.range.clone()).collect();
+    // à la convention du projet au même endroit, ou sur son chemin (la chaîne SQL construite une
+    // ligne plus haut), ne la répète pas.
+    let injected: Vec<Range<usize>> = cx
+        .out
+        .iter()
+        .filter(|f| f.code == "sql-injection")
+        .flat_map(|f| std::iter::once(f.range.clone()).chain(f.notes.iter().filter_map(|n| if let Place::Here(r) = &n.at { Some(r.clone()) } else { None })))
+        .collect();
     cx.out.retain(|f| f.code != "learned-raw-sql" || !injected.iter().any(|r| r.start < f.range.end && f.range.start < r.end));
     cx.out.sort_by_key(|f| f.range.start);
     cx.out
@@ -1306,6 +1312,46 @@ pub(crate) mod tests {
         // L'espace global de `namespace { … }` : la classe y est atteinte par son nom.
         let r = run_with(braced, "<?php\nother::nope();\n");
         assert_eq!(r, vec![("unknown-method", Level::Error, "nope".to_string())]);
+    }
+
+    #[test]
+    fn raw_sql_against_the_norm_is_not_repeated_along_an_injection() {
+        struct Normed {
+            d: Decls,
+            norms: crate::beliefs::Norms,
+        }
+        impl Lookup for Normed {
+            fn functions(&self, k: &str) -> Vec<&FnInfo> {
+                self.d.functions.iter().filter(|f| key(&f.name) == k).collect()
+            }
+            fn classes(&self, k: &str) -> Vec<&ClassInfo> {
+                self.d.classes.iter().filter(|c| key(&c.name) == k).collect()
+            }
+            fn in_vendor(&self, _: &str) -> bool {
+                false
+            }
+            fn norms(&self) -> Option<&crate::beliefs::Norms> {
+                Some(&self.norms)
+            }
+        }
+        let mut learn = String::from("<?php\nclass A {\n");
+        for i in 0..20 {
+            learn.push_str(&format!("  #[ajax]\n  public function a{i}(array $args): array {{\n    $id = (int)$args['id'];\n    return db::rows(\"SELECT * FROM t WHERE id=$id\");\n  }}\n"));
+        }
+        learn.push_str("}\n");
+        // La chaîne SQL construite une ligne avant la requête : une seule alerte, l'injection.
+        let src = "<?php\nclass B {\n  #[ajax]\n  public function b(array $args): array {\n    $sql = \"SELECT * FROM t WHERE id IN ($args[ids])\";\n    return db::rows($sql);\n  }\n}\n";
+        let parse = |s: &str| {
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&crate::syntax::php_language()).unwrap();
+            parser.parse(s, None).unwrap()
+        };
+        let (tl, ts) = (parse(&learn), parse(src));
+        let all = [crate::beliefs::facts(tl.root_node(), learn.as_bytes()), crate::beliefs::facts(ts.root_node(), src.as_bytes())];
+        let norms = crate::beliefs::Norms::build(all.iter().enumerate().map(|(i, f)| (std::path::Path::new(["a.php", "b.php"][i]), f)));
+        let look = Normed { d: declarations(ts.root_node(), src.as_bytes()), norms };
+        let found: Vec<&str> = check(ts.root_node(), src.as_bytes(), &look).into_iter().map(|f| f.code).filter(|c| c.contains("sql")).collect();
+        assert_eq!(found, vec!["sql-injection"]);
     }
 
     #[test]
