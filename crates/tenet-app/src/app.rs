@@ -4110,14 +4110,24 @@ impl App {
             Cmd::DebugRunToCursor | Cmd::DebugEvaluate | Cmd::DebugAddWatch => self.debug_cmd(ctx, cmd, None),
             Cmd::ToggleDebug => self.debugger.panel = !self.debugger.panel,
             Cmd::DebugCheck => self.open_debug_check(ctx, None),
-            Cmd::ToggleSeparators => self.settings.method_separators = !self.settings.method_separators,
+            Cmd::ToggleSeparators => {
+                self.settings.method_separators = !self.settings.method_separators;
+                self.persist_setting("method_separators", self.settings.method_separators);
+            }
             Cmd::ToggleEmmet => {
                 self.settings.emmet = !self.settings.emmet;
+                self.persist_setting("emmet", self.settings.emmet);
                 crate::emmet::configure(&self.settings);
                 self.message = Some((if self.settings.emmet { t("Emmet activé") } else { t("Emmet désactivé") }.into(), false));
             }
-            Cmd::ToggleStickyScroll => self.settings.sticky_scroll = !self.settings.sticky_scroll,
-            Cmd::ToggleMinimap => self.settings.minimap = !self.settings.minimap,
+            Cmd::ToggleStickyScroll => {
+                self.settings.sticky_scroll = !self.settings.sticky_scroll;
+                self.persist_setting("sticky_scroll", self.settings.sticky_scroll);
+            }
+            Cmd::ToggleMinimap => {
+                self.settings.minimap = !self.settings.minimap;
+                self.persist_setting("minimap", self.settings.minimap);
+            }
             Cmd::ZoomIn => self.zoom(ctx, 1.0),
             Cmd::ZoomOut => self.zoom(ctx, -1.0),
             Cmd::ZoomReset => {

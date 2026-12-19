@@ -189,6 +189,32 @@ impl App {
         true
     }
 
+    /// Écrit dans settings.json un réglage changé depuis un menu (minimap, sticky scroll…), pour
+    /// qu'il tienne d'un lancement sur l'autre. Le reste du fichier est gardé tel quel ; les
+    /// réglages ne sont pas relus (le zoom en cours resterait sinon perdu).
+    pub(super) fn persist_setting(&mut self, key: &str, value: bool) {
+        let Some((file, before)) = self.level_file(false) else { return };
+        let Some(after) = crate::jsonedit::set(&before, &[key], Some(if value { "true" } else { "false" })) else { return };
+        if after == before {
+            return;
+        }
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&file, &after) {
+            self.message = Some((tr!("Réglages : {}", e), true));
+            return;
+        }
+        for tab in &mut self.tabs {
+            if let Tab::Editor(e) = tab
+                && e.doc.path.as_deref() == Some(file.as_path())
+            {
+                e.doc.reload_from(&after);
+                let _ = e.doc.save();
+            }
+        }
+    }
+
     /// Applique un choix de gravité.
     pub(super) fn set_inspection_level(&mut self, ctx: &egui::Context, p: &LevelPick) {
         let Some((file, before)) = self.level_file(p.project) else { return };
