@@ -6788,6 +6788,7 @@ dependencies = [
  "inotify",
  "mago-allocator",
  "mago-analyzer",
+ "mago-codex",
  "mago-database",
  "mago-orchestrator",
  "mago-php-version",
