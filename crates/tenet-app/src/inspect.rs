@@ -319,6 +319,7 @@ pub fn disk_scopes_of(p: &Path) -> Option<DiskScopes> {
 /// savoir ce qui a changé depuis.
 struct Swept {
     index: std::sync::Weak<ProjectIndex>,
+    generation: u64,
     files: HashMap<PathBuf, Arc<FileIndex>>,
     vendor: Arc<String>,
     /// L'empreinte des conventions apprises (voir `tenet_core::beliefs::Norms::print`).
@@ -573,7 +574,7 @@ pub struct Inspector {
     results: Arc<std::sync::Mutex<Results>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    /// Fichier vérifié : version du texte, et index (adresse) avec lequel il l'a été.
+    /// Fichier vérifié : version du texte, et index (son numéro, `ProjectIndex::generation`) avec lequel il l'a été.
     pub checked: HashMap<PathBuf, (u64, usize)>,
     pending: Option<(PathBuf, (u64, usize), Instant)>,
     file_running: bool,
@@ -609,7 +610,7 @@ impl Inspector {
         if self.file_running || self.sweep_running || self.swept.as_ref().is_none_or(|s| s.index.as_ptr() != Arc::as_ptr(ix)) {
             return false;
         }
-        active.is_none_or(|(p, v)| self.checked.get(p) == Some(&(v, Arc::as_ptr(ix) as usize)))
+        active.is_none_or(|(p, v)| self.checked.get(p) == Some(&(v, ix.generation as usize)))
     }
 
     /// À chaque image : résultats arrivés, balayage du projet si l'index a changé, et
@@ -651,9 +652,9 @@ impl Inspector {
                 && !doc.is_dirty()
                 && changed.len() == 1
                 && root.join(&changed[0]) == path
-                && self.checked.get(path) == Some(&(version, prev.index.as_ptr() as usize))
+                && self.checked.get(path) == Some(&(version, prev.generation as usize))
             {
-                self.checked.insert(path.to_path_buf(), (version, Arc::as_ptr(&ix) as usize));
+                self.checked.insert(path.to_path_buf(), (version, ix.generation as usize));
             }
             let first = self.swept.is_none();
             let (tx, ctx, root, results) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), self.results.clone());
@@ -667,7 +668,7 @@ impl Inspector {
                         crate::prof::log(&format!("inspections : {checked} fichiers vérifiés, {reused} repris ({}) en {:.0} ms", if only.is_some() { "modifiés" } else { "tout le projet" }, started.elapsed().as_secs_f64() * 1000.0));
                     }
                     let read = disk_scopes(&all);
-                    let swept = Swept { index: Arc::downgrade(&ix), files: ix.files.clone(), vendor: ix.vendor.clone(), norms: ix.norms.print };
+                    let swept = Swept { index: Arc::downgrade(&ix), generation: ix.generation, files: ix.files.clone(), vendor: ix.vendor.clone(), norms: ix.norms.print };
                     let _ = tx.send(Msg::Sweep(swept, all, read));
                     ctx.request_repaint();
                 })
@@ -678,7 +679,7 @@ impl Inspector {
             // Sans index du projet, toutes les classes paraîtraient inconnues : on l'attend. Un
             // nouvel index (fichier ajouté, indexation finie) fait revérifier le fichier.
             let Some(ix) = index.as_ref() else { return out };
-            let version = (version, Arc::as_ptr(ix) as usize);
+            let version = (version, ix.generation as usize);
             if self.checked.get(path) == Some(&version) || self.file_running {
                 return out;
             }
@@ -797,7 +798,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut ins = Inspector::default();
         let mut scopes = HashMap::new();
-        let key = |ix: &Arc<ProjectIndex>| (doc.version(), Arc::as_ptr(ix) as usize);
+        let key = |ix: &Arc<ProjectIndex>| (doc.version(), ix.generation as usize);
         let until = Instant::now() + Duration::from_secs(20);
         let mut found = Vec::new();
         while !(ins.project_done() && ins.checked.get(&path) == Some(&key(&v1))) && Instant::now() < until {
@@ -899,7 +900,7 @@ mod tests {
         };
         let (a, b) = (Arc::new(decl(3, 1)), Arc::new(FileIndex::default()));
         let v1 = version(&[("a.php", a.clone()), ("b.php", b.clone()), ("c.js", Arc::new(FileIndex::default()))]);
-        let prev = Swept { index: Arc::downgrade(&v1), files: v1.files.clone(), vendor: v1.vendor.clone(), norms: v1.norms.print };
+        let prev = Swept { index: Arc::downgrade(&v1), generation: v1.generation, files: v1.files.clone(), vendor: v1.vendor.clone(), norms: v1.norms.print };
         // a.php décalé d'une ligne, b.php enregistré, c.js supprimé : pas de déclaration changée.
         let v2 = version(&[("a.php", Arc::new(decl(4, 1))), ("b.php", Arc::new(FileIndex::default()))]);
         let (mut changed, gone) = changed_files(&prev, &v2).expect("seulement les fichiers modifiés");

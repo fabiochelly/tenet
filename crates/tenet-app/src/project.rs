@@ -142,6 +142,18 @@ pub struct ProjectIndex {
     types_globals: Arc<HashMap<String, String>>,
     /// Date et taille de chaque fichier au moment de son analyse (cache sur disque).
     stamps: HashMap<PathBuf, Stamp>,
+    /// Le numéro de cette version de l'index, jamais deux fois le même : ce qui est calculé
+    /// pour une version (compteurs d'usages, marques, vérification d'un onglet) s'y rattache
+    /// par ce numéro. L'adresse de la version n'y suffisait pas : une version libérée, la
+    /// suivante peut naître à la même adresse, et un onglet resté en arrière-plan pendant deux
+    /// enregistrements gardait ses compteurs et ses diagnostics d'avant.
+    pub generation: u64,
+}
+
+/// Le numéro d'une nouvelle version de l'index ([`ProjectIndex::generation`]).
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl ProjectIndex {
@@ -173,6 +185,7 @@ impl ProjectIndex {
         self.types_classes = Arc::new(tc);
         self.types_fns = Arc::new(tf);
         self.types_globals = Arc::new(tg);
+        self.generation = next_generation();
     }
 
     /// Une nouvelle version de l'index : celle-ci avec ces fichiers (chemins relatifs)
@@ -236,7 +249,7 @@ impl ProjectIndex {
         let types_fns = patch_table(&self.types_fns, &changed, |f| f.phpt.functions.iter().map(|x| tenet_core::phptypes::key(&x.fqn)).collect());
         // Les fichiers changés empruntent `files` : libérés avant que `files` passe à l'index.
         drop((hier, changed));
-        ProjectIndex { files, stamps, symbols, names, sig_names, php_fns, php_classes, vendor: self.vendor.clone(), ms: self.ms, refs, hierarchy, norms, types_classes, types_fns, types_globals }
+        ProjectIndex { files, stamps, symbols, names, sig_names, php_fns, php_classes, vendor: self.vendor.clone(), ms: self.ms, refs, hierarchy, norms, types_classes, types_fns, types_globals, generation: next_generation() }
     }
 
     /// Type de retour d'une fonction libre du projet (pour l'inférence de types).

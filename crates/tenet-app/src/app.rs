@@ -11064,7 +11064,7 @@ impl App {
                     Self::picker(ctx, t("Symboles du projet"), t("Indexation en cours…"), query, &[], selected, "", 760.0);
                     return;
                 };
-                let version = Arc::as_ptr(&index) as usize;
+                let version = index.generation as usize;
                 if cache.0 != *query || cache.3 != version {
                     let started = crate::prof::enabled().then(Instant::now);
                     let q = query.trim().to_string();
