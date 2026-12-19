@@ -1093,9 +1093,10 @@ pub fn extract_constant(lang: Language, root: Node, src: &[u8], lit: Range<usize
 
 /// La variable sous le curseur.
 fn variable_at<'a>(f: Fam, root: Node<'a>, src: &[u8], pos: usize) -> Option<Node<'a>> {
-    for p in [pos, pos.saturating_sub(1)] {
-        let n = root.descendant_for_byte_range(p, p)?;
-        let n = if f == Fam::Php && n.kind() == "name" && n.parent().is_some_and(|x| x.kind() == "variable_name") { n.parent()? } else { n };
+    // Le curseur dans le nom, juste avant (`|$x`, début d'une sélection) ou juste après.
+    for p in [pos, pos.saturating_sub(1), pos + 1] {
+        let Some(n) = root.descendant_for_byte_range(p, p) else { continue };
+        let n = if f == Fam::Php && matches!(n.kind(), "name" | "$") && n.parent().is_some_and(|x| x.kind() == "variable_name") { n.parent()? } else { n };
         if var_name(f, n, src).is_some() && access(f, n).is_some() {
             return Some(n);
         }

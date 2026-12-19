@@ -183,6 +183,12 @@ fn inline_variable_several_assignments() {
     assert_eq!(iv(P, &f("    $x| = 1;\n    while ($c) {\n        echo $x;\n        $x = 2;\n    }\n")), Err("La variable est réaffectée dans une boucle"));
     assert_eq!(iv(P, &f("    $x| = $x + 1;\n    return $x;\n")), Err("La valeur dépend de la variable elle-même"));
     assert_eq!(iv(P, &f("    echo $|x;\n    $x = 1;\n")), Err("La variable est lue avant son affectation"));
+    // Sur un usage : curseur avant le `$`, au milieu, à la fin, ou l'usage sélectionné.
+    let src = "    $t = $c + 1;\n    g(«$t»);\n    return $t;\n";
+    let want = f("    g($c + 1);\n    return $c + 1;\n");
+    for body in [src.to_string(), src.replace('«', "").replace('»', "").replacen("g($t)", "g(|$t)", 1), src.replace('«', "").replace('»', "").replacen("g($t)", "g($|t)", 1), src.replace('«', "").replace('»', "").replacen("return $t", "return $t|", 1), src.replace("«$t»", "$t").replacen("return $t", "return «$t»", 1)] {
+        assert_eq!(iv(P, &f(&body)).unwrap(), want, "{body}");
+    }
     // JavaScript et Python : même règle.
     assert_eq!(iv(PY, "def f(c):\n    x| = c + 1\n    print(x)\n    x = 2\n    return x\n").unwrap(), "def f(c):\n    print(c + 1)\n    x = 2\n    return x\n");
     assert_eq!(iv(J, "function f(c) {\n  let x| = c + 1;\n  g(x);\n  x = 2;\n  return x;\n}\n").unwrap(), "function f(c) {\n  g(c + 1);\n  x = 2;\n  return x;\n}\n");
