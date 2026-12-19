@@ -714,6 +714,7 @@ impl MultiTab {
                     diagnostics: &shown,
                     git_changes: &git,
                     separators: false,
+                    rainbow_brackets: false,
                     current_member: false,
                     semantic_marks: false,
                     sql_marker: false,

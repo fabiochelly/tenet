@@ -1251,6 +1251,14 @@ impl Document {
         }
     }
 
+    /// Rainbow brackets sur les tranches de `lines` données par [`Self::highlight_lines`] (voir
+    /// `Syntax::rainbow_brackets`) ; sans arbre (coloriage simple), rien ne change.
+    pub fn rainbow_brackets(&self, lines: Range<usize>, spans: &mut [Vec<(usize, usize, Highlight)>]) {
+        if let Some(s) = &self.syntax {
+            s.rainbow_brackets(&self.rope, lines, spans);
+        }
+    }
+
     /// Gros fichier : les lignes entières que couvre l'arbre de la fenêtre (voir `window`).
     fn covered_lines(&self) -> Range<usize> {
         match self.syntax.as_ref().and_then(|s| s.covered()) {
@@ -4487,5 +4495,30 @@ mod view_tests {
         d.set_wrap(None);
         d.set_wrap(Some(60));
         assert_eq!(d.visible_vrows(), rows);
+    }
+
+    #[test]
+    fn rainbow_brackets_follow_depth() {
+        use crate::syntax::Highlight as H;
+        let levels = |src: &str, lang: Language, line: usize| -> Vec<(char, H)> {
+            let doc = Document::new(src, lang);
+            let mut spans = doc.highlight_lines(line..line + 1);
+            doc.rainbow_brackets(line..line + 1, &mut spans);
+            let text = doc.line_text(line);
+            spans[0].iter().filter(|s| matches!(s.2, H::Bracket1 | H::Bracket2 | H::Bracket3 | H::Bracket4)).map(|s| (text.chars().nth(s.0).unwrap(), s.2)).collect()
+        };
+        // PHP : la fonction (1), son corps (1), l'appel (2), le tableau (3)… ; la chaîne non.
+        let src = "<?php\nfunction f($a) { g([1, h(2)], '(x)'); }\n";
+        assert_eq!(
+            levels(src, Language::Php, 1),
+            vec![('(', H::Bracket1), (')', H::Bracket1), ('{', H::Bracket1), ('(', H::Bracket2), ('[', H::Bracket3), ('(', H::Bracket4), (')', H::Bracket4), (']', H::Bracket3), (')', H::Bracket2), ('}', H::Bracket1)]
+        );
+        // Le cinquième niveau reprend la première couleur.
+        let deep = levels("x = ((((((1))))))\n", Language::Python, 0);
+        assert_eq!(deep[4], ('(', H::Bracket1));
+        assert_eq!(deep.len(), 12);
+        // JavaScript : `${…}` n'est pas une paire, son `}` reste sans couleur de profondeur.
+        let js = levels("const s = `a${(b)}`;\n", Language::JavaScript, 0);
+        assert_eq!(js, vec![('(', H::Bracket1), (')', H::Bracket1)]);
     }
 }

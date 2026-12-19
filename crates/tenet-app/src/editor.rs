@@ -123,6 +123,8 @@ impl Severity {
 #[derive(Clone, Copy)]
 pub struct ViewOptions<'a> {
     pub separators: bool,
+    /// Rainbow brackets : parenthèses, crochets et accolades colorés selon leur profondeur.
+    pub rainbow_brackets: bool,
     pub diagnostics: &'a [Diagnostic],
     /// Avertissements faibles et informations au même rang que les autres (niveau « all ») :
     /// pastille dans la gouttière, marque dans la barre de défilement. Sinon, un pointillé
@@ -561,6 +563,8 @@ pub struct EditorView {
     pub(crate) vbar: Rect,
     max_width: f32,
     highlights: (u64, HashMap<usize, Vec<(usize, usize, Highlight)>>),
+    /// Rainbow brackets dans `highlights` : la coloration est refaite quand l'option change.
+    rainbow: bool,
     /// Coloration des parties affichées des lignes très longues : (ligne, colonnes).
     long_highlights: (u64, HashMap<(usize, usize, usize), Vec<(usize, usize, Highlight)>>),
     /// (version, structure : voir Document::outline_stamp), lignes.
@@ -835,6 +839,7 @@ impl Default for EditorView {
             minimap_rect: Rect::NOTHING,
             max_width: 0.0,
             highlights: (u64::MAX, HashMap::new()),
+            rainbow: false,
             long_highlights: (u64::MAX, HashMap::new()),
             separators: ((u64::MAX, 0), 0..0, HashSet::new()),
             fold_marks: (u64::MAX, HashMap::new()),
@@ -1595,7 +1600,11 @@ impl EditorView {
                     b += 1;
                 }
                 if b > a {
-                    for (k, spans) in doc.highlight_lines(a..b).into_iter().enumerate() {
+                    let mut lines = doc.highlight_lines(a..b);
+                    if self.rainbow {
+                        doc.rainbow_brackets(a..b, &mut lines);
+                    }
+                    for (k, spans) in lines.into_iter().enumerate() {
                         self.highlights.1.entry(a + k).or_insert(spans);
                     }
                 }
@@ -2587,6 +2596,10 @@ impl EditorView {
         {
             doc.set_view_lines(a..b + 1);
             self.told_view = true;
+        }
+        if self.rainbow != opts.rainbow_brackets {
+            self.rainbow = opts.rainbow_brackets;
+            self.highlights = (u64::MAX, HashMap::new());
         }
         self.ensure_highlights(doc, &lines);
         // Coupures des lignes visibles, et fenêtre des lignes très longues (voir line_window) :

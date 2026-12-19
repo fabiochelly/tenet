@@ -65,17 +65,23 @@ pub enum Highlight {
     SqlParam,
     SqlComment,
     SqlPunct,
+    /// Parenthèse, crochet ou accolade colorés selon leur profondeur (rainbow brackets) : 1er,
+    /// 2e, 3e et 4e niveau, puis le cycle reprend.
+    Bracket1,
+    Bracket2,
+    Bracket3,
+    Bracket4,
 }
 
 impl Highlight {
     /// Une partie d'une requête SQL écrite dans une chaîne.
     pub fn is_sql(self) -> bool {
-        (self as u8) >= (Highlight::SqlKeyword as u8)
+        (Highlight::SqlKeyword as u8..=Highlight::SqlPunct as u8).contains(&(self as u8))
     }
 }
 
 impl Highlight {
-    const ALL: [Highlight; 40] = [
+    const ALL: [Highlight; 44] = [
         Self::Comment,
         Self::Keyword,
         Self::Modifier,
@@ -116,6 +122,10 @@ impl Highlight {
         Self::SqlParam,
         Self::SqlComment,
         Self::SqlPunct,
+        Self::Bracket1,
+        Self::Bracket2,
+        Self::Bracket3,
+        Self::Bracket4,
     ];
 
     pub(crate) fn from_u8(v: u8) -> Option<Self> {
@@ -1478,6 +1488,62 @@ impl Syntax {
         out
     }
 
+    /// Rainbow brackets : dans les tranches de `lines` (celles de `highlight_lines`), chaque
+    /// parenthèse, crochet ou accolade de la syntaxe (ni chaîne, ni commentaire) prend la
+    /// couleur de sa profondeur. Profondeur : les nœuds, de la racine au signe, qui s'ouvrent
+    /// par l'un d'eux ; le signe fermant a celle de son ouvrant. Un `}` qui ne ferme pas un `{`
+    /// (`${…}` en JavaScript) reste tel quel.
+    pub fn rainbow_brackets(&self, rope: &Rope, lines: Range<usize>, spans: &mut [Vec<(usize, usize, Highlight)>]) {
+        let Some(tree) = &self.tree else { return };
+        const LEVELS: [Highlight; 4] = [Highlight::Bracket1, Highlight::Bracket2, Highlight::Bracket3, Highlight::Bracket4];
+        let opens = |n: Node| (0..n.child_count().min(2)).filter_map(|i| n.child(i)).any(|c| matches!(c.kind(), "(" | "[" | "{") && c.child_count() == 0);
+        let deadline = std::time::Instant::now() + PAINT_BUDGET;
+        for (k, line_idx) in lines.enumerate() {
+            if line_idx >= rope.len_lines() || k >= spans.len() || std::time::Instant::now() > deadline {
+                break;
+            }
+            let mut byte = rope.line_to_byte(line_idx);
+            for (col, ch) in rope.line(line_idx).chars().enumerate() {
+                let b = byte;
+                byte += ch.len_utf8();
+                let open = match ch {
+                    '(' | '[' | '{' => true,
+                    ')' | ']' | '}' => false,
+                    _ => continue,
+                };
+                let Some(leaf) = tree.root_node().descendant_for_byte_range(b, b + 1) else { continue };
+                if leaf.child_count() != 0 || leaf.start_byte() != b || !leaf.kind().starts_with(ch) || leaf.kind().len() != 1 {
+                    continue;
+                }
+                if !open {
+                    let pair = match ch {
+                        ')' => "(",
+                        ']' => "[",
+                        _ => "{",
+                    };
+                    if !leaf.parent().is_some_and(|p| (0..p.child_count().min(2)).filter_map(|i| p.child(i)).any(|c| c.kind() == pair)) {
+                        continue;
+                    }
+                }
+                // De la racine au signe : les nœuds qui s'ouvrent par un signe.
+                let mut cursor = tree.root_node().walk();
+                let mut depth = usize::from(opens(cursor.node()));
+                let mut steps = 0;
+                while cursor.goto_first_child_for_byte(b).is_some() && steps < 4096 {
+                    steps += 1;
+                    let n = cursor.node();
+                    if n.start_byte() > b || n.id() == leaf.id() {
+                        break;
+                    }
+                    depth += usize::from(opens(n));
+                }
+                if depth > 0 {
+                    overlay(&mut spans[k], col, LEVELS[(depth - 1) % LEVELS.len()]);
+                }
+            }
+        }
+    }
+
     /// Coloration d'une partie d'une ligne (colonnes `cols`, en caractères) : pour une ligne
     /// très longue (minifié), seule la partie visible est analysée. Tranches en colonnes de la
     /// ligne.
@@ -2010,4 +2076,23 @@ mod tests {
 /// La grammaire PHP (pour analyser un fichier hors document, sur un autre fil).
 pub fn php_language() -> tree_sitter::Language {
     tree_sitter_php::LANGUAGE_PHP.into()
+}
+
+/// Donne la catégorie `hl` à la seule colonne `col` des tranches (triées, sans chevauchement).
+fn overlay(spans: &mut Vec<(usize, usize, Highlight)>, col: usize, hl: Highlight) {
+    let i = spans.partition_point(|s| s.1 <= col);
+    match spans.get(i).copied() {
+        Some((a, e, old)) if a <= col => {
+            let mut parts = Vec::with_capacity(3);
+            if a < col {
+                parts.push((a, col, old));
+            }
+            parts.push((col, col + 1, hl));
+            if col + 1 < e {
+                parts.push((col + 1, e, old));
+            }
+            spans.splice(i..i + 1, parts);
+        }
+        _ => spans.insert(i, (col, col + 1, hl)),
+    }
 }

@@ -53,6 +53,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Línea fina entre los métodos, como en IntelliJ.",
     ),
     (
+        "Rainbow brackets : parenthèses, crochets et accolades colorés selon leur profondeur (quatre couleurs du thème, en cycle), pour voir d'un coup d'œil quel signe ferme lequel. Ni ceux des chaînes ni ceux des commentaires.",
+        "Rainbow brackets: parentheses, brackets and braces colored by depth (four theme colors, in a cycle), to see at a glance which one closes which. Not those in strings or comments.",
+        "Rainbow brackets: paréntesis, corchetes y llaves coloreados según su profundidad (cuatro colores del tema, en ciclo), para ver de un vistazo cuál cierra cuál. Ni los de las cadenas ni los de los comentarios.",
+    ),
+    (
         "Retour à la ligne automatique : extensions des fichiers dont les longues lignes se coupent au bord de la fenêtre dès l'ouverture (ex. : [\"md\", \"txt\"]). Pour un onglet, Affichage › Retour à la ligne automatique l'active ou le désactive.",
         "Soft wrap: extensions of the files whose long lines wrap at the window edge when opened (e.g. [\"md\", \"txt\"]). For one tab, View › Soft Wrap turns it on or off.",
         "Ajuste de línea: extensiones de los archivos cuyas líneas largas se cortan en el borde de la ventana al abrirlos (p. ej. [\"md\", \"txt\"]). Para una pestaña, Ver › Ajuste de línea lo activa o desactiva.",

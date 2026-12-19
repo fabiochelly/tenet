@@ -28,6 +28,8 @@ pub struct Settings {
     pub line_height: f32,
     /// Fine ligne entre les méthodes, comme IntelliJ.
     pub method_separators: bool,
+    /// Rainbow brackets : parenthèses, crochets et accolades colorés selon leur profondeur (quatre couleurs du thème, en cycle), pour voir d'un coup d'œil quel signe ferme lequel. Ni ceux des chaînes ni ceux des commentaires.
+    pub rainbow_brackets: bool,
     /// Retour à la ligne automatique : extensions des fichiers dont les longues lignes se
     /// coupent au bord de la fenêtre dès l'ouverture (ex. : ["md", "txt"]). Pour un onglet,
     /// Affichage › Retour à la ligne automatique l'active ou le désactive.
@@ -248,6 +250,7 @@ impl Default for Settings {
             terminal_font_size: None,
             line_height: 1.55,
             method_separators: true,
+            rainbow_brackets: false,
             soft_wrap: vec!["md".into(), "txt".into()],
             smooth_scroll: true,
             wheel_lines: 5.0,

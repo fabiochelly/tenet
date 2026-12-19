@@ -8839,6 +8839,7 @@ impl App {
             blocked,
             git_changes: &git_changes,
             separators: self.settings.method_separators && !simple,
+            rainbow_brackets: self.settings.rainbow_brackets && !simple,
             diagnostics: &diags,
             loud_weak: self.diag_level() == crate::diagfilter::Level::All,
             smooth_scroll: self.settings.smooth_scroll,
