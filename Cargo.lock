@@ -3413,8 +3413,6 @@ dependencies = [
 [[package]]
 name = "mago-orchestrator"
 version = "1.65.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07b999daaa2c03415ffae9d7fca8e4eecd96f1eaae26a955eafdbada25d725ae"
 dependencies = [
  "foldhash 0.2.0",
  "indicatif",

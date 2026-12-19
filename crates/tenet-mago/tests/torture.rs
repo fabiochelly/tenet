@@ -7,7 +7,9 @@
 //!
 //! Version longue : `TENET_MAGO_TORTURE_SEEDS=40 cargo test --profile fast -p tenet-mago --test
 //! torture -- --ignored --nocapture` ; `TENET_MAGO_TORTURE_DUP=1` : classes et fonctions
-//! déclarées en double d'un fichier à l'autre.
+//! déclarées en double d'un fichier à l'autre, plus une constante déclarée par `const` et par
+//! `define()` de secours ; `TENET_MAGO_TORTURE_ORACLE=<tenet-mago>` : l'oracle est cet autre
+//! programme, qui suit les mêmes messages (comparer deux versions de la réanalyse).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -37,7 +39,11 @@ fn summary(list: &[Value]) -> Vec<String> {
 
 impl Daemon {
     fn start(root: &Path) -> Daemon {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tenet-mago")).arg(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        Self::start_bin(Path::new(env!("CARGO_BIN_EXE_tenet-mago")), root)
+    }
+
+    fn start_bin(bin: &Path, root: &Path) -> Daemon {
+        let mut child = Command::new(bin).arg(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = channel();
@@ -167,6 +173,12 @@ fn rand_text(r: &mut Rng) -> String {
         2 if in_class => format!("        $this->{}();\n", r.pick(METHODS)),
         _ => format!("        $x = {}{}::class;\n", r.pick(CLASSES), other(r)),
     };
+    // En double (`dup`) : une constante déclarée par `const` dans un fichier et, en secours, par
+    // `define()` dans le corps d'une méthode d'un autre (le motif `if (!defined('X'))`).
+    if dup && r.below(2) == 0 {
+        out.push_str(&format!("const LIMIT0 = {};\n", ["1", "'a'"][r.below(2)]));
+    }
+    let fallback = |r: &mut Rng| if dup && r.below(3) == 0 { format!("        if (!defined('LIMIT0')) define('LIMIT0', {});\n        $y = LIMIT0;\n", ["2", "'b'", "[]"][r.below(3)]) } else { String::new() };
     let mut classes: Vec<&str> = CLASSES.to_vec();
     for _ in 0..r.below(3) {
         let name = classes.remove(r.below(classes.len()));
@@ -178,6 +190,7 @@ fn rand_text(r: &mut Rng) -> String {
             let params: Vec<String> = (0..n).map(|i| format!("int $p{i}")).collect();
             let m = methods.remove(r.below(methods.len()));
             out.push_str(&format!("    public function {m}({}): int\n    {{\n", params.join(", ")));
+            out.push_str(&fallback(r));
             for _ in 0..r.below(3) {
                 out.push_str(&call(r, true));
             }
@@ -225,6 +238,17 @@ fn rand_step(r: &mut Rng, files: &BTreeMap<String, String>) -> Step {
             let cut = (0..=cut).rev().find(|&i| old.is_char_boundary(i)).unwrap_or(0);
             Step::Unreadable(path, format!("{}{{ (", &old[..cut]))
         }
+        // En double : une modification du seul corps d'une méthode (appel ajouté, valeur de secours
+        // d'une constante changée), sans toucher aux déclarations.
+        3 if r.dup && r.below(2) == 0 => {
+            let new = if r.below(2) == 0 {
+                old.replacen("        return 1;\n", &format!("        {}0(1);\n        return 1;\n", r.pick(FUNCS)), 1)
+            } else {
+                let to = ["2", "'b'", "[]", "3.5"][r.below(4)];
+                ["2", "'b'", "[]"].iter().fold(old.clone(), |t, from| t.replacen(&format!("define('LIMIT0', {from})"), &format!("define('LIMIT0', {to})"), 1))
+            };
+            Step::Editor(path, new)
+        }
         3 => Step::Editor(path, old.replacen("<?php\n", "<?php\n\n// ajouté\n", 1)),
         4 => {
             let (a, b) = (r.pick(METHODS), r.pick(METHODS));
@@ -266,6 +290,15 @@ fn run(start: &BTreeMap<String, String>, steps: &[Step], every: bool) -> Option<
     }
     let mut files = start.clone();
     let mut d = Daemon::start(&root);
+    // L'oracle : un autre tenet-mago qui suit les mêmes messages (TENET_MAGO_TORTURE_ORACLE),
+    // sinon un programme neuf lancé à chaque comparaison.
+    let mut oracle = std::env::var_os("TENET_MAGO_TORTURE_ORACLE").map(|bin| Daemon::start_bin(Path::new(&bin), &root));
+    let send = |d: &mut Daemon, oracle: &mut Option<Daemon>, v: Value| {
+        if let Some(o) = oracle {
+            o.send(v.clone());
+        }
+        d.send(v);
+    };
     let mut unreadable: HashMap<String, String> = HashMap::new();
     let mut out = None;
     for (i, step) in steps.iter().enumerate() {
@@ -274,21 +307,21 @@ fn run(start: &BTreeMap<String, String>, steps: &[Step], every: bool) -> Option<
                 write(p, t);
                 files.insert(p.clone(), t.clone());
                 unreadable.remove(p);
-                d.send(json!({ "path": root.join(p), "text": t }));
+                send(&mut d, &mut oracle, json!({ "path": root.join(p), "text": t }));
             }
             Step::Disk(p, t) => {
                 write(p, t);
                 files.insert(p.clone(), t.clone());
                 // Le disque fait foi de nouveau : le texte d'éditeur illisible est oublié.
                 unreadable.remove(p);
-                d.send(json!({ "path": root.join(p) }));
+                send(&mut d, &mut oracle, json!({ "path": root.join(p) }));
             }
             Step::Unreadable(p, t) => {
                 if !files.contains_key(p) {
                     continue;
                 }
                 unreadable.insert(p.clone(), t.clone());
-                d.send(json!({ "path": root.join(p), "text": t }));
+                send(&mut d, &mut oracle, json!({ "path": root.join(p), "text": t }));
             }
             Step::Delete(p) => {
                 if files.remove(p).is_none() {
@@ -296,7 +329,7 @@ fn run(start: &BTreeMap<String, String>, steps: &[Step], every: bool) -> Option<
                 }
                 unreadable.remove(p);
                 let _ = std::fs::remove_file(root.join(p));
-                d.send(json!({ "delete": root.join(p) }));
+                send(&mut d, &mut oracle, json!({ "delete": root.join(p) }));
             }
             Step::Move(from, to) => {
                 if files.contains_key(to) {
@@ -305,18 +338,32 @@ fn run(start: &BTreeMap<String, String>, steps: &[Step], every: bool) -> Option<
                 let Some(t) = files.remove(from) else { continue };
                 unreadable.remove(from);
                 let _ = std::fs::remove_file(root.join(from));
-                d.send(json!({ "delete": root.join(from) }));
+                send(&mut d, &mut oracle, json!({ "delete": root.join(from) }));
                 write(to, &t);
                 files.insert(to.clone(), t);
-                d.send(json!({ "path": root.join(to) }));
+                send(&mut d, &mut oracle, json!({ "path": root.join(to) }));
             }
+        }
+        // Face à un oracle qui suit les mêmes messages, la même erreur des deux côtés n'est pas
+        // un écart ; une erreur de l'oracle seul arrête la comparaison (son état ne vaut plus).
+        if let Some(o) = &mut oracle
+            && !o.errors.is_empty()
+        {
+            if o.errors != d.errors {
+                break;
+            }
+            o.errors.clear();
+            d.errors.clear();
         }
         if let Some(e) = d.errors.first() {
             out = Some((i + 1, format!("erreur d'analyse : {e}")));
             break;
         }
-        if unreadable.is_empty() && (every || i + 1 == steps.len()) {
-            let want = fresh(&root);
+        if (oracle.is_some() || unreadable.is_empty()) && (every || i + 1 == steps.len()) {
+            let want = match &oracle {
+                Some(o) => o.issues.clone(),
+                None => fresh(&root),
+            };
             if let Some(diff) = first_diff(&d.issues, &want, &root) {
                 out = Some((i + 1, diff));
                 break;
@@ -324,6 +371,7 @@ fn run(start: &BTreeMap<String, String>, steps: &[Step], every: bool) -> Option<
         }
     }
     drop(d);
+    drop(oracle);
     let _ = std::fs::remove_dir_all(&root);
     out
 }
