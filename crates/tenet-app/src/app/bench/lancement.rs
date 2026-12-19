@@ -115,7 +115,7 @@ fn bench_lancement() {
             inspect_ms = Some(ms);
         }
         // Les compteurs d'usages de l'onglet actif (avec l'index courant).
-        let ptr = h.app.indexer.current().map(|i| Arc::as_ptr(&i) as usize);
+        let ptr = h.app.indexer.current().map(|i| i.generation as usize);
         if counts_ms.is_none() && h.app.editor().is_some_and(|t| t.nav.counts_job.is_none() && Some(t.nav.counts.0) == ptr) {
             counts_ms = Some(ms);
         }

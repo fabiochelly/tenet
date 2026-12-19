@@ -235,7 +235,7 @@ fn bench_cpu() {
     let mut done_at = None;
     while Instant::now() < until {
         h.idle(Duration::from_millis(100));
-        let ptr = h.app.indexer.current().map(|i| std::sync::Arc::as_ptr(&i) as usize);
+        let ptr = h.app.indexer.current().map(|i| i.generation as usize);
         let done = h.app.indexer.current().is_some() && !h.app.indexer.is_busy() && h.app.inspector.project_done() && h.app.editor().is_some_and(|t| t.nav.counts_job.is_none() && Some(t.nav.counts.0) == ptr);
         if done && done_at.is_none() {
             done_at = Some(s0.at.elapsed());
