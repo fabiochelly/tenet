@@ -115,6 +115,10 @@ mod secaudit;
 mod secauditview;
 mod debug;
 mod deploy;
+mod deps;
+/// vendor réduit à ce que le projet atteint : partagé avec tenet-mago.
+#[path = "../../tenet-mago/src/reach.rs"]
+mod reach;
 mod remote;
 mod remoteview;
 mod deployview;

@@ -2516,7 +2516,11 @@ impl App {
         let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level || s.diagnostics_level_by_source != self.settings.diagnostics_level_by_source;
         let linters_changed = s.linters != self.settings.linters || s.html_validate != self.settings.html_validate;
         let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
+        let scan_changed = scan_choice(&s) != scan_choice(&self.settings);
         self.settings = s;
+        if scan_changed {
+            self.rescan_project(ctx);
+        }
         // keymap.json : libellés et raccourcis écrits dans la nouvelle langue.
         if lang_changed {
             self.refresh_keymap_file(false);
@@ -2545,6 +2549,15 @@ impl App {
         });
     }
 
+    /// Les dossiers parcourus ont changé (dépendances, dossiers lourds) : index, Mago et filtre
+    /// des constats repartent.
+    fn rescan_project(&mut self, ctx: &egui::Context) {
+        self.magod = Default::default();
+        self.diag_rules = None;
+        self.indexer.start(Some(ctx), &self.root, &self.settings, &self.excluded, true);
+        self.refilter_all();
+    }
+
     /// Applique des réglages en cours d'écriture, s'ils sont du JSON valide.
     fn apply_settings_text(&mut self, ctx: &egui::Context, text: &str) {
         match serde_json::from_str::<Settings>(text) {
@@ -2560,7 +2573,11 @@ impl App {
                 let disabled_changed = s.disabled_inspections != self.settings.disabled_inspections || s.inspection_levels != self.settings.inspection_levels || s.diagnostics_level != self.settings.diagnostics_level || s.diagnostics_level_by_source != self.settings.diagnostics_level_by_source;
                 let linters_changed = s.linters != self.settings.linters || s.html_validate != self.settings.html_validate;
                 let ai_changed = ai_choice(&s) != ai_choice(&self.settings);
+                let scan_changed = scan_choice(&s) != scan_choice(&self.settings);
                 self.settings = s;
+                if scan_changed {
+                    self.rescan_project(ctx);
+                }
                 if lang_changed {
                     self.refresh_keymap_file(false);
                 }
@@ -4019,6 +4036,12 @@ impl App {
                 None => self.message = Some((t("Aucun fichier à comparer").into(), false)),
             },
             Cmd::ToggleProblems => self.show_problems = !self.show_problems,
+            // Les problèmes de tous les fichiers, dans le panneau de gauche (comme « Tout le projet → »).
+            Cmd::ProjectProblems => {
+                self.db_mode = false;
+                self.side_view = SideView::Problems;
+                self.show_tree = true;
+            }
             Cmd::RunTestsFile => {
                 let file = match self.tabs.get(self.active) {
                     Some(Tab::Editor(t)) => t.doc.path.clone(),
@@ -6831,6 +6854,8 @@ impl App {
     /// Résultats d'un analyseur pour un fichier : gardés bruts, affichés sans les inspections
     /// désactivées.
     fn put_diags(&mut self, path: PathBuf, source: &'static str, list: Vec<Diagnostic>) {
+        // Un fichier d'un dossier de stubs (vendor…) n'est pas analysé : rien n'en est signalé.
+        let list = if !list.is_empty() && crate::deps::in_stubs(&self.root, &path, &self.settings) { Vec::new() } else { list };
         if list.is_empty() {
             // Sans entrée nouvelle ni copie du chemin : un balayage du projet en apporte des
             // dizaines de milliers d'un coup, presque tous vides.
@@ -6850,6 +6875,20 @@ impl App {
         }
         self.raw_diags.entry(path.clone()).or_default().insert(source, list);
         self.refilter(&path, Some(source));
+    }
+
+    /// Les fichiers supprimés (dans Tenet, par git, ailleurs) emportent leurs constats : seul
+    /// Mago les retirait, ceux de Tenet, PHPStan ou d'un serveur de langage restaient listés.
+    /// Seuls les fichiers qui ont des constats sont vérifiés.
+    fn prune_vanished_diags(&mut self) {
+        let gone: Vec<PathBuf> = self.tool_diags.keys().filter(|p| p.is_absolute() && !p.exists()).cloned().collect();
+        if gone.is_empty() {
+            return;
+        }
+        for p in &gone {
+            self.tool_diags.remove(p);
+            self.raw_diags.remove(p);
+        }
     }
 
     /// Réapplique les commentaires `@noinspection` et le réglage aux résultats d'un fichier
@@ -9365,7 +9404,7 @@ impl App {
         if self.docker_probe.as_ref().is_none_or(|(root, _)| *root != self.root) {
             self.docker_hint = None;
             let slot: Arc<Mutex<Option<crate::dockerview::Hint>>> = Default::default();
-            let (s2, root, skip, excluded, ctx) = (slot.clone(), self.root.clone(), self.settings.search_exclude.clone(), self.excluded.clone(), ctx.clone());
+            let (s2, root, skip, excluded, ctx) = (slot.clone(), self.root.clone(), crate::deps::skipped_names(&self.settings), self.excluded.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let hint = crate::dockerview::probe(&root, &skip, &excluded);
                 *s2.lock().unwrap() = Some(hint);
@@ -12392,6 +12431,7 @@ impl eframe::App for App {
         // (commit, checkout), les marques de la gouttière repartent de la nouvelle version.
         if self.git_checked.elapsed() > Duration::from_secs(5) {
             self.git_checked = Instant::now();
+            self.prune_vanished_diags();
             self.git_status = git_status(&ctx, &self.root, &self.git_status);
         }
         let head = self.git_status.lock().unwrap().as_ref().map(|g| g.head.clone());
@@ -12851,6 +12891,11 @@ impl eframe::App for App {
 /// Le curseur se prête-t-il à une proposition de l'IA : un seul curseur, sans sélection, et
 /// après lui sur la ligne seulement des espaces ou des fermetures.
 /// Ce qui décide de l'autocomplétion par l'IA : changé, elle repart (réserve de Claude comprise).
+/// Ce qui décide des dossiers parcourus.
+fn scan_choice(s: &Settings) -> (&[String], &[String]) {
+    (&s.stubs_only, &s.search_exclude)
+}
+
 fn ai_choice(s: &Settings) -> (String, String, String, String, String, String) {
     (s.ai_completion_provider.trim().to_lowercase(), s.gemini_completion_model.clone(), s.claude_completion_model.clone(), s.gemini_key.clone(), s.ai_server.clone(), s.ai_model.clone())
 }

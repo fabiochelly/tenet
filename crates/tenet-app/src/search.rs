@@ -148,7 +148,8 @@ fn walker(root: &Path, settings: &Settings) -> WalkBuilder {
 /// Le parcours, sans les dossiers exclus du projet (`skip`, chemins absolus).
 fn walker_without(root: &Path, settings: &Settings, skip: Vec<PathBuf>) -> WalkBuilder {
     let respect = !settings.search_ignored;
-    let exclude: Vec<String> = settings.search_exclude.clone();
+    // Les dossiers lourds, et les dépendances si on ne les parcourt pas.
+    let exclude: Vec<String> = crate::deps::skipped_names(settings);
     let mut w = WalkBuilder::new(root);
     w.hidden(false).ignore(respect).git_ignore(respect).git_exclude(respect).git_global(respect).parents(respect).require_git(false);
     w.filter_entry(move |e| e.file_name().to_str().is_none_or(|n| !exclude.iter().any(|x| x == n)) && !skip.iter().any(|d| e.path() == d));

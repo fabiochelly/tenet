@@ -99,6 +99,9 @@ pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Fin
             db_row(flat, &nodes, &kinds, src, out);
         }
         taint(flat, flat.node(scope), &nodes, &kinds, src, out);
+        if scope != 0 {
+            unused_locals(flat, scope, src, out);
+        }
     }
     flat.walk(0, |_, n, k| {
         match k {
@@ -109,6 +112,65 @@ pub fn check_flat(flat: &Flat, src: &[u8], row_may_fail: bool, out: &mut Vec<Fin
         }
         true
     });
+}
+
+// ---------------------------------------------------------------- variables jamais lues
+
+/// Variable locale qui reçoit une valeur (`$x = …`) que la fonction ne lit jamais. Prudent : toute
+/// mention de `$x` ailleurs dans la fonction compte comme une lecture (closures, `unset`,
+/// `$x[] = …`) ; rien n'est dit dans une fonction qui peut lire ses variables autrement
+/// (`compact`, `extract`, `get_defined_vars`, `$$`, `include`, `eval`), ni des variables
+/// `global`, `static` ou prises par référence. Les paramètres sont l'affaire de Mago.
+fn unused_locals(flat: &Flat, scope: usize, src: &[u8], out: &mut Vec<Finding>) {
+    let body = flat.node(scope);
+    let lower = text(body, src).to_ascii_lowercase();
+    let dynamic = ["compact(", "extract(", "get_defined_vars(", "$$", "${", "eval(", "include", "require", "func_get_args("];
+    if dynamic.iter().any(|d| lower.contains(d)) {
+        return;
+    }
+    let mut writes: Vec<(String, Node)> = Vec::new();
+    let mut reads: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Les fonctions imbriquées ont leur propre passage : leurs écritures ne comptent pas ici,
+    // leurs lectures si (prudence).
+    let mut nested: Vec<std::ops::Range<usize>> = Vec::new();
+    flat.walk(scope, |i, n, k| {
+        match k {
+            _ if i != scope && is_function_kind(k) => nested.push(n.byte_range()),
+            "global_declaration" | "function_static_declaration" | "by_ref" | "reference_modifier" => {
+                let mut vars = Vec::new();
+                vars_in(n, src, &mut vars);
+                skipped.extend(vars.into_iter().map(str::to_string));
+            }
+            "assignment_expression" if text(n, src).contains("= &") || text(n, src).contains("=&") => {
+                let mut vars = Vec::new();
+                vars_in(n, src, &mut vars);
+                skipped.extend(vars.into_iter().map(str::to_string));
+            }
+            "variable_name" => {
+                let name = text(n, src).to_string();
+                let parent = flat.parent(n);
+                let written = parent.is_some_and(|p| p.kind() == "assignment_expression" && crate::flat::field(p, "left").is_some_and(|l| l.id() == n.id()));
+                if written {
+                    if !nested.iter().any(|r| r.contains(&n.start_byte())) {
+                        writes.push((name, n));
+                    }
+                } else if !parent.is_some_and(|p| p.kind() == "simple_parameter" || p.kind() == "variadic_parameter" || p.kind() == "property_promotion_parameter") {
+                    reads.insert(name);
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    let mut seen = std::collections::HashSet::new();
+    for (name, n) in writes {
+        // `$this` et les superglobales (`$_SESSION = …` est lu ailleurs).
+        if name == "$this" || name == "$GLOBALS" || name.starts_with("$_") && name[2..].chars().all(|c| c.is_ascii_uppercase()) || reads.contains(&name) || skipped.contains(&name) || !seen.insert(name.clone()) {
+            continue;
+        }
+        out.push(Finding { range: n.byte_range(), level: Level::Weak, code: "unused-variable", args: vec![name], notes: Vec::new() });
+    }
 }
 
 // ---------------------------------------------------------------- db::row non vérifié
@@ -1116,5 +1178,14 @@ extract($row);
         let src = format!("<?php\n$x = $_GET['a']{};\necho $x;\n$y = $_GET['b'];\nif ({}is_numeric($y){}) {{ echo $y; }}\n", " . 'b'".repeat(N), "(".repeat(N), ")".repeat(N));
         let xss = std::thread::Builder::new().stack_size(256 << 10).spawn(move || hits(&src, "xss")).unwrap().join().unwrap();
         assert_eq!(xss, vec!["$x"]);
+    }
+
+    #[test]
+    fn unused_local_variables() {
+        let src = "<?php\nfunction f($p) {\n    $go = function () { $inner = 1; };\n    $go();\n    $dead = compute();\n    $used = 1;\n    $list = [];\n    $list[] = 2;\n    $cb = function () use ($captured) { return 1; };\n    $captured = 3;\n    $arrow = fn() => $used;\n    return $arrow;\n}\nfunction g() {\n    $x = 1;\n    return compact('x');\n}\nfunction h() {\n    static $count = 0;\n    global $cfg;\n    $cfg = 2;\n    $count = 1;\n}\n$top = 1;\nfunction s() {\n    $_SESSION = [];\n}\n";
+        let mut found = hits(src, "unused-variable");
+        found.sort();
+        // `$inner` : signalé une fois, par le passage de sa closure.
+        assert_eq!(found, vec!["$cb", "$dead", "$inner"]);
     }
 }

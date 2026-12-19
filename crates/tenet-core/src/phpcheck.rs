@@ -446,7 +446,13 @@ impl<'a> Ctx<'a> {
             if !seen.insert(k.clone()) || seen.len() > 64 {
                 continue;
             }
-            let defs = self.look.classes(&k);
+            let mut defs = self.look.classes(&k);
+            // Hors espace de noms, un nom court non importé désigne `\k` : pas une classe de même
+            // nom déclarée dans un espace de noms (`NumberFormatter` est celle d'intl, pas
+            // `PhpOffice\…\NumberFormatter`).
+            if out.is_empty() && !self.namespaced && !self.imported.contains(&k) {
+                defs.retain(|d| !d.namespaced);
+            }
             if defs.is_empty() {
                 return None; // ancêtre natif, de vendor ou introuvable
             }
@@ -1217,6 +1223,17 @@ pub(crate) mod tests {
         d.classes.extend(declarations(tree.root_node(), code.as_bytes()).classes);
         let look = Mem { d };
         check(tree.root_node(), code.as_bytes(), &look).into_iter().map(|f| (f.code, f.level, code[f.range].to_string())).collect()
+    }
+
+    #[test]
+    fn native_class_is_not_its_namespaced_homonym() {
+        // `NumberFormatter` hors espace de noms : celle d'intl, pas celle de PhpSpreadsheet.
+        let lib = "<?php\nnamespace PhpOffice\\Sheet;\nclass NumberFormatter { const OTHER = 1; public static function format() {} }\n";
+        let r = run_with(lib, "<?php\nNumberFormatter::SPELLOUT;\nNumberFormatter::create('fr', 5);\n");
+        assert_eq!(r, vec![]);
+        // Importée : c'est bien elle.
+        let r = run_with(lib, "<?php\nuse PhpOffice\\Sheet\\NumberFormatter;\nNumberFormatter::SPELLOUT;\n");
+        assert_eq!(r, vec![("unknown-constant", Level::Error, "SPELLOUT".to_string())]);
     }
 
     #[test]

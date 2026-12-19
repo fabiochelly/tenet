@@ -102,8 +102,8 @@ impl ToolsView {
                         found.insert(id, v);
                     }
                 }
-                if let Some(v) = tools::npm_version("intelephense") {
-                    found.insert("lsp-servers", format!("intelephense {v}"));
+                if let Some(v) = tools::npm_version("typescript-language-server") {
+                    found.insert("lsp-servers", format!("typescript-language-server {v}"));
                 }
                 if let Ok(mut m) = versions.lock() {
                     *m = found;

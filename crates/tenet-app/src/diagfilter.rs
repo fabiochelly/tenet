@@ -135,6 +135,8 @@ const PHP_FOREGROUND: &[&str] = &[
     "non-existent-class", "non-existent-class-like", "non-existent-method", "non-existent-function", "non-existent-property",
     "non-existent-class-constant", "non-existent-constant", "non-existent-attribute-class", "undefined-variable",
     "too-few-arguments", "too-many-arguments", "missing-return-statement",
+    // Docblock contredit par la signature : l'un des deux ment, aux lecteurs comme aux analyseurs.
+    "docblock-type-mismatch",
     "abstract-instantiation", "interface-instantiation", "non-static-method-call", "invalid-named-argument", "invalid-static-method-call",
     "duplicate-named-argument", "named-argument-not-allowed", "invalid-callable",
     "class.notfound", "interface.notfound", "attribute.notfound", "method.notfound", "staticmethod.notfound", "function.notfound",
@@ -175,6 +177,40 @@ const PHP_OFF_BY_DEFAULT: &[&str] = &["invalid-operand", "p1132", "method.unused
 /// Un analyseur PHP dont la gravité est revue par [`PHP_FOREGROUND`].
 fn php_source(source: &str) -> bool {
     matches!(source, "Mago" | "PHPStan" | "intelephense")
+}
+
+/// Docblock contre signature : les deux types ne peuvent jamais coïncider (`string` contre
+/// `float`), l'un des deux ment. Un docblock seulement plus vague ou plus précis (`mixed`,
+/// `bool` pour `false`, une classe, un tableau détaillé) n'est pas une contradiction.
+fn docblock_disjoint(first: &str) -> bool {
+    let types: Vec<&str> = first.split('`').skip(1).step_by(2).filter(|t| !t.starts_with('$')).collect();
+    let (Some(doc), Some(native)) = (types.first(), types.last()) else { return false };
+    if types.len() < 2 {
+        return false;
+    }
+    let atoms = |t: &str| -> Option<Vec<&'static str>> {
+        let mut out = Vec::new();
+        for a in t.split('|') {
+            let a = a.trim();
+            if a.starts_with('?') {
+                out.push("null");
+            }
+            let a = a.trim_start_matches('?');
+            let base = a.split(['<', '{']).next().unwrap_or(a).to_ascii_lowercase();
+            out.push(match base.as_str() {
+                "string" | "non-empty-string" | "numeric-string" | "class-string" | "lowercase-string" | "literal-string" => "string",
+                "int" | "positive-int" | "negative-int" | "non-negative-int" | "non-positive-int" | "non-zero-int" => "int",
+                "float" => "float",
+                "bool" | "true" | "false" => "bool",
+                "null" | "void" => "null",
+                "array" | "list" | "non-empty-array" | "non-empty-list" => "array",
+                _ => return None,
+            });
+        }
+        Some(out)
+    };
+    let (Some(a), Some(b)) = (atoms(doc), atoms(native)) else { return false };
+    !a.iter().any(|x| b.contains(x))
 }
 
 /// Le message oppose un tableau ou un objet à un scalaire (type attendu contre type reçu),
@@ -252,19 +288,22 @@ fn default_weak(code: &str, first_line: &str) -> bool {
     WEAK_BY_DEFAULT.contains(&code) || (WEAK_ON_UNION.contains(&code) && names_union(first_line)) || first_line.contains("`never`")
 }
 
-/// Les paquets de composer.lock absents de vendor/ (dépendances installées ailleurs, dans un
-/// conteneur) : les préfixes d'espaces de noms de leurs classes, en minuscules, et les noms
-/// de fichiers de leurs `classmap` (TCPDF…).
-fn missing_vendor(root: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(root.join("composer.lock")) else { return Vec::new() };
-    let Ok(lock) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
-    let mut out = Vec::new();
-    let dev = lock.get("packages-dev").and_then(|v| v.as_array()).into_iter().flatten();
-    for p in lock.get("packages").and_then(|v| v.as_array()).into_iter().flatten().chain(dev) {
+/// Les préfixes d'espaces de noms des classes de paquets Composer, en minuscules, et les noms de
+/// fichiers de leurs `classmap` (TCPDF…) : ceux des paquets de composer.lock absents de vendor/
+/// (installés ailleurs, dans un conteneur), puis ceux des paquets installés quand vendor/ n'est
+/// qu'un stub (`stubs_only`) : Mago n'en charge que ce que le projet atteint.
+fn vendor_prefixes(root: &Path, unloaded: bool) -> (Vec<String>, Vec<String>) {
+    let vendor = root.join(crate::deps::composer_vendor(root));
+    let (mut missing, mut present) = (Vec::new(), Vec::new());
+    for p in crate::deps::composer_packages(root) {
         let Some(name) = p.get("name").and_then(|v| v.as_str()) else { continue };
-        if root.join("vendor").join(name).is_dir() {
+        let out = if !vendor.join(name).is_dir() {
+            &mut missing
+        } else if unloaded {
+            &mut present
+        } else {
             continue;
-        }
+        };
         let auto = p.get("autoload");
         for kind in ["psr-4", "psr-0"] {
             for prefix in auto.and_then(|a| a.get(kind)).and_then(|v| v.as_object()).into_iter().flat_map(|o| o.keys()) {
@@ -285,7 +324,7 @@ fn missing_vendor(root: &Path) -> Vec<String> {
             }
         }
     }
-    out
+    (missing, present)
 }
 
 /// Codes de Mago qui disent qu'un nom est inconnu, ou qui en découlent.
@@ -326,8 +365,11 @@ fn quoted(line: &str) -> impl Iterator<Item = &str> {
 pub struct Rules {
     pub level: Option<Level>,
     pub overrides: HashMap<String, Option<Severity>>,
-    /// Classes des paquets de composer.lock absents de vendor/ (voir `missing_vendor`).
+    /// Classes des paquets de composer.lock absents de vendor/ (voir `vendor_prefixes`).
     pub missing_vendor: Vec<String>,
+    /// Classes des paquets installés quand vendor/ n'est qu'un stub : celles que Mago n'a pas
+    /// chargées (nommées autrement que le projet ne le laisse voir) existent pourtant.
+    pub unloaded_vendor: Vec<String>,
     /// Seuil propre à un analyseur (source en minuscules : « mago », « tenet »…).
     pub by_source: HashMap<String, Level>,
 }
@@ -363,7 +405,7 @@ impl Rules {
     /// Les réglages, puis le fichier du projet par-dessus.
     pub fn new(settings: &crate::settings::Settings, root: Option<&Path>) -> Self {
         let mut r = Rules::light(settings);
-        r.missing_vendor = root.map(missing_vendor).unwrap_or_default();
+        (r.missing_vendor, r.unloaded_vendor) = root.map(|r| vendor_prefixes(r, crate::deps::vendor_stubs(r, settings))).unwrap_or_default();
         r.add(&settings.inspection_levels, &[]);
         if let Some(text) = root.and_then(|root| std::fs::read_to_string(project_file(root)).ok())
             && let Ok(p) = serde_json::from_str::<ProjectFile>(&text)
@@ -423,13 +465,20 @@ impl Rules {
 
     /// Le message cite-t-il une classe d'un paquet absent de vendor/ ?
     fn from_missing_vendor(&self, first_line: &str) -> bool {
-        !self.missing_vendor.is_empty()
+        cites(&self.missing_vendor, first_line)
+    }
+}
+
+/// Le message cite-t-il une classe dont l'espace de noms (ou le nom de fichier) est dans `prefixes` ?
+fn cites(prefixes: &[String], first_line: &str) -> bool {
+        !prefixes.is_empty()
             && quoted(first_line).chain(first_line.split_whitespace().filter(|w| w.contains('\\')).map(|w| w.trim_matches(|c: char| ".,;:()".contains(c)))).any(|t| {
                 let t = t.trim_start_matches('\\').trim_end_matches("()").to_lowercase();
-                self.missing_vendor.iter().any(|p| if p.ends_with('\\') { t.starts_with(p.as_str()) } else { t == *p })
+                prefixes.iter().any(|p| if p.ends_with('\\') { t.starts_with(p.as_str()) } else { t == *p })
             })
-    }
+}
 
+impl Rules {
     pub fn level(&self) -> Level {
         self.level.unwrap_or(Level::All)
     }
@@ -471,15 +520,23 @@ impl Rules {
                             if PHP_OFF_BY_DEFAULT.contains(&code) {
                                 return None;
                             }
-                            let keep = PHP_FOREGROUND.contains(&code) || php_certain_by_message(code, first) || (PHP_TYPE_CERTAIN.contains(&code) && opposes_array_or_object(first)) || false_where_object_needed(code, first);
+                            // strict_types=1 : un écart de type lève une TypeError, conversion ou non.
+                            let strict = d.message.contains("strict_types=1") && matches!(code, "invalid-return-statement" | "invalid-argument" | "null-argument" | "invalid-property-assignment-value");
+                            let keep = strict || PHP_FOREGROUND.contains(&code) || php_certain_by_message(code, first) || (PHP_TYPE_CERTAIN.contains(&code) && opposes_array_or_object(first)) || false_where_object_needed(code, first);
                             // Mago dit « `null` ne s'appelle pas » pour la part `null` d'un `?Closure` :
                             // un « peut-être », comme les autres valeurs peut-être null.
                             let maybe = (code == "invalid-callable" && first.contains("`null`"))
+                                || (code == "docblock-type-mismatch" && !docblock_disjoint(first))
                                 || (code == "variable.undefined" && (first.contains("might not") || first.contains("peut-être")))
                                 || (matches!(code, "non-existent-class-like" | "class.notfound" | "p1009") && quoted(first).any(template_name));
                             if !keep || maybe {
                                 d.severity = Severity::Weak;
                             }
+                        }
+                        // Une classe d'un paquet installé que Mago n'a pas chargée (vendor/ en
+                        // stub) : il ne la connaît pas, elle existe.
+                        if d.source == crate::magod::SOURCE && (UNKNOWN_NAME.contains(&code) || UNKNOWN_FUNCTION.contains(&code)) && cites(&self.unloaded_vendor, first) {
+                            return None;
                         }
                         // Une classe d'un paquet non installé ici : pas une faute du code.
                         if d.severity >= Severity::Warning && (UNKNOWN_NAME.contains(&code) || UNKNOWN_FUNCTION.contains(&code)) && self.from_missing_vendor(first) {
@@ -534,7 +591,7 @@ pub fn corroborate(list: &mut [Diagnostic]) {
 }
 
 /// La famille d'un problème, commune aux analyseurs : un même nom inconnu, un même appel au
-/// mauvais nombre d'arguments… (codes de tenet, Mago, PHPStan, intelephense).
+/// mauvais nombre d'arguments… (codes de tenet, Mago, PHPStan, intelephense s'il est configuré).
 fn family(d: &Diagnostic) -> Option<&'static str> {
     let code = code_of(d)?;
     Some(match code {
@@ -551,6 +608,8 @@ fn family(d: &Diagnostic) -> Option<&'static str> {
         "too-many-args" | "too-many-arguments" | "P1119" => "arity",
         "static-call-instance" | "non-static-method-call" | "method.staticCall" => "static",
         "deprecated" | "deprecated-function" | "deprecated-method" | "deprecated-class" | "P1007" => "deprecated",
+        // Méthode ou propriété privée inutilisée : tenet et Mago.
+        "unused-private" | "unused-method" | "unused-property" | "method.unused" | "property.unused" => "unused-member",
         "instantiate-abstract" | "abstract-instantiation" | "interface-instantiation" | "P1001" => "abstract",
         "unreachable" | "unreachable-code" | "deadCode.unreachable" | "eslint(no-unreachable)" | "7027" => "unreachable",
         "eslint(no-undef)" | "2304" | "2552" | "2570" => "name",
@@ -1018,5 +1077,14 @@ mod tests {
         s.inspection_levels.insert("syntax".into(), "off".into());
         let out = Rules::new(&s, None).classify(vec![d(1, Severity::Error, "syntax", "Mago")]);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn docblock_contradiction_only_when_types_never_meet() {
+        assert!(docblock_disjoint("Le docblock annonce `string` (@return), la signature `float` : mettez-les d'accord [docblock-type-mismatch]"));
+        assert!(docblock_disjoint("Le docblock annonce `int` pour `$n` (@param), la signature `?string` : mettez-les d'accord [docblock-type-mismatch]"));
+        for vague in ["`mixed` (@return), la signature `bool`", "`bool|string` pour `$r` (@param), la signature `false|string`", "`Foo` (@return), la signature `string`", "`array<int, string>` (@return), la signature `array`"] {
+            assert!(!docblock_disjoint(&format!("Le docblock annonce {vague} : mettez-les d'accord")), "{vague}");
+        }
     }
 }

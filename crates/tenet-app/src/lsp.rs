@@ -1,5 +1,6 @@
-//! Client LSP : un serveur de langage par famille (intelephense ou phpactor pour PHP,
-//! typescript-language-server pour JS / TS, pyright pour Python, rust-analyzer), lancé dès
+//! Client LSP : un serveur de langage par famille (phpactor pour PHP s'il est installé : Tenet
+//! et Mago font le reste ; typescript-language-server pour JS / TS, pyright pour Python,
+//! rust-analyzer), lancé dès
 //! qu'un fichier de ce langage est ouvert, s'il est installé. Il complète l'index maison :
 //! diagnostics, complétion, documentation au survol, aller à la déclaration.
 //!
@@ -55,7 +56,9 @@ impl Family {
     /// Les serveurs connus, dans l'ordre de préférence.
     fn candidates(self) -> &'static [(&'static str, &'static [&'static str])] {
         match self {
-            Self::Php => &[("intelephense", &["--stdio"]), ("phpactor", &["language-server"])],
+            // intelephense n'est plus proposé : 250 Mo pour ce que l'index de Tenet et Mago font
+            // déjà (déclarations, complétion, inutilisés). Le réglage `lsp` peut toujours le nommer.
+            Self::Php => &[("phpactor", &["language-server"])],
             Self::Script => &[("typescript-language-server", &["--stdio"])],
             Self::Python => &[("basedpyright-langserver", &["--stdio"]), ("pyright-langserver", &["--stdio"]), ("pylsp", &[])],
             Self::Rust => &[("rust-analyzer", &[])],
@@ -1022,7 +1025,7 @@ impl Lsp {
 
 /// Les serveurs installables par npm, dans le dossier de tenet (sans droits administrateur) ;
 /// installés par la fenêtre des outils (tools.rs), avec Node.js s'il manque.
-pub const NPM_PACKAGES: &[&str] = &["intelephense", "typescript@5", "typescript-language-server", "basedpyright"];
+pub const NPM_PACKAGES: &[&str] = &["typescript@5", "typescript-language-server", "basedpyright"];
 
 /// Les entités HTML que les serveurs laissent dans leur markdown (basedpyright indente ses
 /// paramètres avec `&nbsp;`).
@@ -1238,56 +1241,6 @@ mod tests {
         assert_eq!(from_lsp_col(l, 2, true), 2);
     }
 
-    /// Avec un vrai serveur : `TENET_LSP_PATH=…/node_modules/.bin cargo test -- --ignored lsp_end_to_end`
-    #[test]
-    #[ignore]
-    fn lsp_end_to_end() {
-        let Some(bin) = std::env::var_os("TENET_LSP_PATH") else { return };
-        let dir = std::env::temp_dir().join(format!("tenet-lsp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("Foo.php"), "<?php\nclass Foo {\n    /** Dit bonjour. */\n    public function bar(int $x): string { return ''; }\n}\n").unwrap();
-        let main = dir.join("main.php");
-        let text = "<?php\nrequire 'Foo.php';\n$f = new Foo();\n$f->bar(1);\n$f->\nundefined_fn();\n";
-        std::fs::write(&main, text).unwrap();
-        let mut doc = Document::new(text, Language::Php);
-        doc.path = Some(main.clone());
-        let ctx = egui::Context::default();
-        let mut overrides = BTreeMap::new();
-        overrides.insert("php".to_string(), vec![PathBuf::from(bin).join("intelephense").to_string_lossy().into_owned(), "--stdio".into()]);
-        let mut lsp = Lsp::new(&dir, &overrides);
-        lsp.sync(&ctx, &[(&main, &doc)]);
-        let wait = |lsp: &mut Lsp, pred: &dyn Fn(&Event) -> bool| -> Option<Event> {
-            let until = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < until {
-                for e in lsp.poll() {
-                    if pred(&e) {
-                        return Some(e);
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            None
-        };
-        // Diagnostics : la fonction inconnue.
-        let d = wait(&mut lsp, &|e| matches!(e, Event::Diagnostics { list, .. } if !list.is_empty()));
-        assert!(d.is_some(), "pas de diagnostic");
-        // Après « $f-> » : bar.
-        let after_arrow = doc.pos(4, 4);
-        assert!(lsp.completion(&ctx, &main, &doc, after_arrow, Some('>')));
-        let Some(Event::Completion { items, .. }) = wait(&mut lsp, &|e| matches!(e, Event::Completion { .. })) else { panic!("pas de complétion") };
-        assert!(items.iter().any(|i| i.label == "bar"), "{items:?}");
-        // Survol de bar.
-        assert!(lsp.hover(&ctx, &main, &doc, doc.pos(3, 6)));
-        let Some(Event::Hover { text, .. }) = wait(&mut lsp, &|e| matches!(e, Event::Hover { .. })) else { panic!("pas de survol") };
-        assert!(text.contains("bar"), "{text}");
-        // Déclaration de bar : dans Foo.php, ligne 3.
-        assert!(lsp.definition(&ctx, &main, &doc, doc.pos(3, 6), "bar"));
-        let Some(Event::Definition { targets, .. }) = wait(&mut lsp, &|e| matches!(e, Event::Definition { .. })) else { panic!("pas de déclaration") };
-        assert_eq!(targets.first().map(|t| (t.0.file_name().unwrap().to_string_lossy().into_owned(), t.1)), Some(("Foo.php".to_string(), 3)));
-        drop(lsp);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// Applique une modification partielle comme le ferait le serveur (positions LSP).
     fn apply_change(text: &str, change: &Value, utf32: bool) -> String {
         let offset = |p: &Value| {
@@ -1354,7 +1307,7 @@ mod tests {
         assert_eq!(v["analysis"]["autoImportCompletions"], false);
         // Sans venv : l'interpréteur par défaut ; les autres sections ne sont pas les nôtres.
         assert!(python_configuration("python", &plain.join("x.py"), &plain).is_null());
-        assert!(python_configuration("intelephense", &plain.join("x.py"), &plain).is_null());
+        assert!(python_configuration("phpactor", &plain.join("x.py"), &plain).is_null());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

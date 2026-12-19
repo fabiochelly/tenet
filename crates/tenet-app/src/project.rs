@@ -713,7 +713,7 @@ impl Indexer {
                 // À réécrire : des fichiers analysés, ou supprimés depuis.
                 let changed = !had_cache || !files.is_empty() || reused.len() != cached_len;
                 let results = analyse_files(&root, &files, true);
-                let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
+                let vendor = Arc::new(crate::deps::composer_text(&root));
                 let mut index = ProjectIndex { vendor, ..Default::default() };
                 for (rel, stamp, idx) in reused.into_iter().chain(results) {
                     index.stamps.insert(rel.clone(), stamp);
@@ -805,7 +805,7 @@ pub fn build(root: &Path, settings: &Settings) -> ProjectIndex {
 pub fn build_without(root: &Path, settings: &Settings, excluded: &[PathBuf]) -> ProjectIndex {
     let started = Instant::now();
     let files = list_code_files_without(root, settings, excluded);
-    let vendor = Arc::new(std::fs::read_to_string(root.join("composer.lock")).unwrap_or_default().to_ascii_lowercase());
+    let vendor = Arc::new(crate::deps::composer_text(&root));
     let mut index = ProjectIndex { vendor, ..Default::default() };
     for (rel, stamp, idx) in analyse_files(root, &files, false) {
         index.stamps.insert(rel.clone(), stamp);
@@ -862,9 +862,20 @@ impl Indexer {
 /// l'index (les autres analyses sont partagées, pas copiées), mise à jour par
 /// [`ProjectIndex::with_files`] et non plus reconstruite. Un fichier disparu, ou devenu trop
 /// gros, en sort, comme d'une indexation complète.
-fn apply_updates(slot: &Mutex<Option<Arc<ProjectIndex>>>, jobs: Vec<(PathBuf, PathBuf)>) {
+fn apply_updates(slot: &Mutex<Option<Arc<ProjectIndex>>>, mut jobs: Vec<(PathBuf, PathBuf)>) {
     let Some(current) = slot.lock().unwrap().clone() else { return };
     let Some(root) = jobs.first().map(|j| j.0.clone()) else { return };
+    // Une classe de vendor (en stub) que le fichier enregistré se met à nommer : indexée avec lui.
+    let vendor = root.join(crate::deps::composer_vendor(&root));
+    let saved: Vec<PathBuf> = jobs.iter().filter(|j| j.0 == root && j.1.extension().is_some_and(|e| e == "php") && !root.join(&j.1).starts_with(&vendor)).map(|j| root.join(&j.1)).collect();
+    if !saved.is_empty() && vendor.is_dir() {
+        let mut loaded: std::collections::HashSet<PathBuf> = current.files.keys().map(|r| root.join(r)).filter(|p| p.starts_with(&vendor)).collect();
+        for p in crate::deps::reached_vendor(&root, &saved, &mut loaded) {
+            if let Ok(rel) = p.strip_prefix(&root) {
+                jobs.push((root.clone(), rel.to_path_buf()));
+            }
+        }
+    }
     let mut defines_changed = false;
     let mut seen = std::collections::HashSet::new();
     let mut changes = Vec::new();
@@ -966,6 +977,12 @@ fn list_code_files(root: &Path, settings: &Settings) -> Vec<PathBuf> {
 /// bundles générés, copies, bibliothèques recopiées…), comme le fait IntelliJ.
 fn list_code_files_without(root: &Path, settings: &Settings, excluded: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = crate::search::code_files_without(root, settings, INDEXED, excluded);
+    // vendor en stub : seuls ses fichiers que le projet atteint, et ses fonctions chargées
+    // d'office (env(), collect()…).
+    if crate::deps::vendor_stubs(root, settings) {
+        let reached = crate::deps::reached_vendor(root, &files, &mut Default::default());
+        files.extend(reached);
+    }
     // Chemins relatifs, comme le reste de l'index.
     for f in &mut files {
         if let Ok(r) = f.strip_prefix(root) {

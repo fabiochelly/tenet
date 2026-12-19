@@ -1,8 +1,12 @@
 //! Analyse PHP de Mago gardée en mémoire pour un projet.
 //!
-//! Lancement : `tenet-mago <racine> [--ignore code,…] [--exclude dossier]… [--php 8.4]`. Les fichiers ignorés par git
-//! sont exclus d'office. Le projet entier (avec `vendor/`) est chargé
-//! une fois, puis chaque fichier modifié n'est réanalysé qu'avec ce qui en dépend.
+//! Lancement : `tenet-mago <racine> [--ignore code,…] [--exclude dossier]… [--php 8.4]
+//! [--vendor dossier] [--vendor-reach 1]`. Les fichiers ignorés par git sont exclus d'office.
+//! Le projet est chargé une fois, puis chaque fichier modifié n'est réanalysé qu'avec ce qui en
+//! dépend. Le dossier vendor (`--vendor`, relatif, « vendor » par défaut) ne sert qu'à connaître
+//! classes et signatures : il n'est jamais analysé. Avec `--vendor-reach 1`, seuls ses fichiers
+//! que le projet atteint sont chargés (voir `reach`), et ceux qu'un fichier modifié se met à
+//! nommer le sont au fil de l'eau.
 //! Un texte d'éditeur qui ne se lit plus (frappe en cours) n'est pas analysé : ses constats sont ceux
 //! de la dernière version lisible, déplacés autour de la zone modifiée, avec ses erreurs de syntaxe,
 //! jusqu'à ce qu'il se relise.
@@ -28,6 +32,8 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use mago_database::file::{File, FileId, FileType};
+
+mod reach;
 use mago_analyzer::plugin::{HookResult, IssueFilterDecision, IssueFilterHook, Provider, ProviderMeta};
 use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::symbol::SymbolKind;
@@ -78,9 +84,15 @@ fn release_memory() {
 /// mesuré sans effet sur les constats ni sur le temps.)
 struct Hidden(Arc<HashSet<String>>);
 
+/// Les inutilisés gardés : paramètre, méthode ou propriété privée jamais utilisés, propriété
+/// écrite mais jamais lue. Ce qu'un serveur de langage (intelephense) signalait en plus.
+const UNUSED: &[&str] = &["unused-parameter", "unused-method", "unused-property", "write-only-property"];
+
 impl Hidden {
     fn hides(&self, i: &Issue) -> bool {
-        matches!(i.level, Level::Note | Level::Help) || i.code.as_deref().is_some_and(|c| self.0.contains(c))
+        // Les inutilisés sont des « aides » de Mago : gardés (Tenet les montre en faible).
+        let unused = i.code.as_deref().is_some_and(|c| UNUSED.contains(&c));
+        (matches!(i.level, Level::Note | Level::Help) && !unused) || i.code.as_deref().is_some_and(|c| self.0.contains(c))
     }
 }
 
@@ -422,6 +434,28 @@ enum Review {
     Replace(Issue),
 }
 
+/// Note ajoutée aux écarts de type d'un fichier en `declare(strict_types=1)` (lue par Tenet).
+const STRICT_NOTE: &str = "strict_types=1";
+
+/// Le fichier déclare-t-il `declare(strict_types=1)` ?
+fn strict_types(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let Some(i) = rest.windows(12).position(|w| w == b"strict_types") {
+        let after = rest[i + 12..].trim_ascii_start();
+        if let Some(v) = after.strip_prefix(b"=") {
+            return v.trim_ascii_start().starts_with(b"1");
+        }
+        rest = &rest[i + 12..];
+    }
+    false
+}
+
+/// Le texte déclare-t-il une fonction (une autre fonction commence entre deux points) ?
+fn declares_function(text: &[u8]) -> bool {
+    let word = |w: &[u8]| text.windows(w.len()).enumerate().any(|(i, x)| x == w && (i == 0 || !(text[i - 1].is_ascii_alphanumeric() || text[i - 1] == b'_')) && text.get(i + w.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_')));
+    word(b"function") || word(b"fn")
+}
+
 /// Le texte d'une zone de son fichier.
 fn span_text(file: &File, span: Span) -> &[u8] {
     file.contents.get(span.start.offset as usize..span.end.offset as usize).unwrap_or_default()
@@ -464,6 +498,28 @@ fn review<'f>(codebase: &CodebaseMetadata, files: impl Fn(FileId) -> Option<&'f 
             });
             if guard && after.strip_prefix(b"::").is_some_and(|a| a.trim_ascii_start().get(..5).is_some_and(|k| k.eq_ignore_ascii_case(b"class"))) {
                 return Review::Drop;
+            }
+            Review::Keep
+        }
+        "invalid-return-statement" | "invalid-argument" | "null-argument" | "invalid-property-assignment-value" => {
+            let Some(file) = files(at.span.file_id) else { return Review::Keep };
+            let text = file.contents.as_ref();
+            // Le type attendu vient d'un docblock que la signature contredit : la cause est
+            // signalée là-haut (`docblock-type-mismatch`), pas chacun de ses return.
+            if code == "invalid-return-statement" {
+                let here = at.span.start.offset as usize;
+                let from_docblock = group.iter().any(|o| {
+                    o.code.as_deref() == Some("docblock-type-mismatch")
+                        && o.message.starts_with("Docblock return type")
+                        && primary(o).is_some_and(|a| a.span.file_id == at.span.file_id && (a.span.end.offset as usize) <= here && !declares_function(text.get(a.span.end.offset as usize..here).unwrap_or_default()))
+                });
+                if from_docblock {
+                    return Review::Drop;
+                }
+            }
+            // `declare(strict_types=1)` : PHP ne convertit plus, l'écart lève une TypeError.
+            if strict_types(text) {
+                return Review::Replace(i.clone().with_note(STRICT_NOTE));
             }
             Review::Keep
         }
@@ -591,6 +647,12 @@ fn git_ignored(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Un fichier de vendor dans la base : connu de l'analyse, jamais analysé ni signalé.
+fn add_vendored(db: &mut mago_database::Database<'_>, root: &Path, path: PathBuf, bytes: Vec<u8>) -> FileId {
+    let name = path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes().to_owned();
+    db.add(File::new(Cow::Owned(name), FileType::Vendored, Some(path), Cow::Owned(bytes)))
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(root) = args.next() else {
@@ -607,12 +669,16 @@ fn main() {
     let mut ignored: HashSet<String> = HashSet::new();
     let mut php = PHPVersion::LATEST;
     let mut excludes: Vec<String> = ["node_modules", ".git", ".venv", ".tenet"].map(String::from).to_vec();
+    let mut vendor_dir = "vendor".to_string();
+    let mut vendor_reach = false;
     while let Some(a) = args.next() {
         let v = args.next().unwrap_or_default();
         match a.as_str() {
             "--ignore" => ignored.extend(v.split(',').filter(|s| !s.is_empty()).map(str::to_owned)),
             "--exclude" => excludes.push(v),
             "--php" => php = v.parse().unwrap_or(php),
+            "--vendor" => vendor_dir = v,
+            "--vendor-reach" => vendor_reach = v == "1",
             _ => {}
         }
     }
@@ -642,14 +708,35 @@ fn main() {
 
     let started = Instant::now();
     let mut settings = mago_analyzer::settings::Settings::new(php);
-    settings.find_unused_definitions = false;
-    settings.find_unused_parameters = false;
+    // Inutilisés : définitions et paramètres (voir `UNUSED`) ; pas les expressions sans effet.
+    settings.find_unused_definitions = true;
+    settings.find_unused_parameters = true;
     settings.find_unused_expressions = false;
     settings.use_colors = false;
+    // vendor en chemin absolu : relatif, Mago ne le reconnaissait pas et l'analysait comme le
+    // projet (constats sur des milliers de fichiers, mémoire et temps multipliés). Atteint
+    // seulement : le projet est donné dossier par dossier, vendor mis à part ; ses fichiers
+    // utiles sont ajoutés ensuite (`reach`), les fonctions chargées d'office tout de suite.
+    let vendor = root.join(&vendor_dir);
+    let mut composer = if vendor_reach { reach::Composer::load(root, &vendor) } else { None };
+    let (paths, includes) = match &composer {
+        None => (vec![root.to_string_lossy().into_owned()], vec![vendor.to_string_lossy().into_owned()]),
+        Some(c) => {
+            let paths = std::fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| *p != vendor && (p.is_dir() || p.extension().is_some_and(|x| x == "php")))
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            (paths, c.files.iter().map(|p| p.to_string_lossy().into_owned()).collect())
+        }
+    };
     let config = OrchestratorConfiguration {
         php_version: php,
-        paths: vec![root.to_string_lossy().into_owned()],
-        includes: vec!["vendor".into()],
+        paths,
+        includes,
         patches: vec![],
         excludes,
         extensions: vec!["php"],
@@ -673,6 +760,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Les fichiers de vendor que le projet atteint, de proche en proche.
+    let mut reached: HashSet<PathBuf> = composer.as_ref().map(|c| c.files.iter().cloned().collect()).unwrap_or_default();
+    if let Some(c) = &mut composer {
+        let texts: Vec<Vec<u8>> = db.files().filter(|f| f.file_type == FileType::Host).map(|f| f.contents.to_vec()).collect();
+        for (path, bytes) in c.closure(texts.iter().map(Vec::as_slice), &mut reached) {
+            add_vendored(&mut db, root, path, bytes);
+        }
+    }
     if std::env::var_os("TENET_MAGO_DEBUG").is_some() {
         for f in db.files().filter(|f| f.file_type == FileType::Host).take(3) {
             eprintln!("{:?} {:?}", String::from_utf8_lossy(&f.name), f.path);
@@ -872,6 +967,17 @@ fn main() {
                             Err(_) => continue,
                         },
                     };
+                    // Une classe de vendor que le fichier se met à nommer : chargée avant l'analyse.
+                    if let Some(c) = &mut composer
+                        && !path.starts_with(&vendor)
+                    {
+                        for (p, bytes) in c.closure([contents.as_slice()], &mut reached) {
+                            let id = add_vendored(&mut db, root, p, bytes);
+                            if listed.insert(id) {
+                                changed.push(id);
+                            }
+                        }
+                    }
                     let id = match db.get_by_path(&path) {
                         Ok(f) => {
                             let mut contents = contents;

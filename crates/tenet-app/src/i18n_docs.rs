@@ -303,9 +303,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Ctrl-Mayús-N y Ctrl-Mayús-F buscan también en los archivos ignorados por git.",
     ),
     (
-        "Dossiers jamais parcourus par la recherche ni l'index (motifs fd / rg).",
-        "Folders never walked by search or the index (fd / rg patterns).",
-        "Carpetas que nunca recorren la búsqueda ni el índice (patrones fd / rg).",
+        "Dossiers lourds jamais parcourus par l'index, la recherche ni Mago (dépôts, caches, sorties de compilation), par nom.",
+        "Heavy folders never walked by the index, search or Mago (repositories, caches, build output), by name.",
+        "Carpetas pesadas que nunca recorren el índice, la búsqueda ni Mago (repositorios, cachés, salidas de compilación), por nombre.",
+    ),
+    (
+        "Dossiers qui ne servent que de stubs, par nom (dépendances : vendor, node_modules, .venv, site-packages…) : ni parcourus par l'index et la recherche, ni analysés ni signalés ; Mago n'y lit que les classes que le projet utilise. Un dossier retiré de la liste est analysé comme le projet.",
+        "Folders used only as stubs, by name (dependencies: vendor, node_modules, .venv, site-packages…): not walked by the index or search, never analyzed or reported; Mago reads only the classes the project uses. A folder removed from the list is analyzed like the project.",
+        "Carpetas que solo sirven de stubs, por nombre (dependencias: vendor, node_modules, .venv, site-packages…): ni recorridas por el índice y la búsqueda, ni analizadas ni señaladas; Mago solo lee las clases que usa el proyecto. Una carpeta quitada de la lista se analiza como el proyecto.",
     ),
     (
         "Analyseurs actifs : mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Les erreurs de syntaxe (tous langages) sont toujours signalées.",

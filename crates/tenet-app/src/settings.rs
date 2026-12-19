@@ -208,8 +208,10 @@ pub struct Settings {
     pub method_border: String,
     /// Ctrl-Maj-N et Ctrl-Maj-F cherchent aussi dans les fichiers ignorés par git.
     pub search_ignored: bool,
-    /// Dossiers jamais parcourus par la recherche ni l'index (motifs fd / rg).
+    /// Dossiers lourds jamais parcourus par l'index, la recherche ni Mago (dépôts, caches, sorties de compilation), par nom.
     pub search_exclude: Vec<String>,
+    /// Dossiers qui ne servent que de stubs, par nom (dépendances : vendor, node_modules, .venv, site-packages…) : ni parcourus par l'index et la recherche, ni analysés ni signalés ; Mago n'y lit que les classes que le projet utilise. Un dossier retiré de la liste est analysé comme le projet.
+    pub stubs_only: Vec<String>,
     /// Réappliquer une mise de côté (shelf) en retire les fichiers réappliqués, comme IntelliJ ; false : elle reste entière dans la liste.
     pub shelf_remove_applied: bool,
     /// Analyseurs actifs : mago, phpstan (PHP), ruff, ty, basedpyright (Python), oxlint (JS / TS). Les erreurs de syntaxe (tous langages)
@@ -308,7 +310,8 @@ impl Default for Settings {
             method_border: "thin".into(),
             search_ignored: true,
             shelf_remove_applied: true,
-            search_exclude: vec![".git".into(), "node_modules".into(), ".venv".into(), "__pycache__".into(), ".idea".into(), "target".into(), ".tenet".into()],
+            search_exclude: crate::deps::HEAVY_DIRS.iter().map(|d| d.to_string()).collect(),
+            stubs_only: crate::deps::DEPENDENCY_DIRS.iter().map(|d| d.to_string()).collect(),
             linters: vec!["mago".into(), "phpstan".into(), "ruff".into(), "ty".into(), "oxlint".into()],
             html_validate: true,
             lsp: BTreeMap::new(),

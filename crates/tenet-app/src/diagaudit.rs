@@ -9,8 +9,10 @@
 //! - TENET_AUDIT_PHP : dossiers PHP, relatifs à la racine, séparés par des virgules (défaut : classes) ;
 //! - TENET_AUDIT_JS : dossier JavaScript (défaut : assets/src ; sans les .min.js ni bootstrap*) ;
 //! - TENET_MAGO_BIN : le programme tenet-mago (défaut : cherché dans target/) ;
-//! - TENET_AUDIT_LSP=1 : aussi intelephense et typescript-language-server (lents), pris dans
-//!   TENET_LSP_PATH (défaut : ~/.local/share/tenet/servers/node_modules/.bin) ;
+//! - TENET_AUDIT_LSP=1 : aussi typescript-language-server (lent), pris dans
+//!   TENET_LSP_PATH (défaut : ~/.local/share/tenet/servers/node_modules/.bin) ; pour `devs_audit`,
+//!   sur les TENET_AUDIT_LSP_FILES (30) plus gros fichiers PHP de chaque projet ;
+//! - TENET_AUDIT_PHP_ONLY=1 (`devs_audit`) : sans les fichiers Python ;
 //! - TENET_AUDIT_DISABLED : codes désactivés (comme le réglage `disabled_inspections`) ;
 //! - TENET_AUDIT_LEVEL : niveau d'affichage mesuré (errors, important, all ; défaut important) ;
 //! - TENET_AUDIT_OUT : fichier où écrire chaque constat (une ligne, avec le code source visé) ;
@@ -22,7 +24,7 @@
 //! repère : bien visible (erreur, avertissement), faible (pointillé, information) ou manqué ;
 //! puis le bruit (constats montrés loin de tout repère).
 //!   cargo test --profile fast -p tenet-app bug_zoo -- --ignored --nocapture
-//! (TENET_AUDIT_LSP=1 pour y ajouter intelephense et typescript-language-server.)
+//! (TENET_AUDIT_LSP=1 pour y ajouter typescript-language-server.)
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -102,13 +104,12 @@ pub(crate) fn mago(root: &Path) -> Result<Vec<(PathBuf, Vec<Diagnostic>)>, Strin
     Ok(out)
 }
 
-/// Les serveurs de langage (intelephense, typescript-language-server) sur quelques fichiers.
+/// Les serveurs de langage (typescript-language-server) sur quelques fichiers.
 fn lsp(root: &Path, files: &[PathBuf], per: &mut PerFile) {
     let ctx = egui::Context::default();
     // Les tests n'ont pas le dossier de données de l'utilisateur : les serveurs sont nommés.
     let bin = std::env::var("TENET_LSP_PATH").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/tenet/servers/node_modules/.bin"));
     let mut overrides = BTreeMap::new();
-    overrides.insert("php".to_string(), vec![bin.join("intelephense").to_string_lossy().into_owned(), "--stdio".into()]);
     overrides.insert("typescript".to_string(), vec![bin.join("typescript-language-server").to_string_lossy().into_owned(), "--stdio".into()]);
     let mut lsp = crate::lsp::Lsp::new(root, &overrides);
     let docs: Vec<(PathBuf, Document)> = files
@@ -416,8 +417,14 @@ fn devs_audit() {
         let keep = |p: &PathBuf| !skip.iter().any(|s| p.strip_prefix(&root).is_ok_and(|r| r.starts_with(s)));
         php.retain(keep);
         py.retain(keep);
+        // TENET_AUDIT_LSP=1 : les serveurs de langage sur les TENET_AUDIT_LSP_FILES (30) plus gros fichiers ;
+        // TENET_AUDIT_PHP_ONLY=1 : sans Python.
+        if std::env::var_os("TENET_AUDIT_PHP_ONLY").is_some() {
+            py.clear();
+        }
+        let lsp_files = std::env::var("TENET_AUDIT_LSP_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
         let t = Instant::now();
-        let per = collect(&root, &php, &[], &py, &settings, 0);
+        let per = collect(&root, &php, &[], &py, &settings, lsp_files);
         let rules = diagfilter::Rules::new(&settings, Some(&root));
         let mut lines = Vec::new();
         let mut counts: BTreeMap<(String, String, &'static str), usize> = BTreeMap::new();

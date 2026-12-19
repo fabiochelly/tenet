@@ -84,3 +84,18 @@ fn exception_d_un_catch_inconnu_et_appel_statique_sur_classe_absente() {
     assert!(list.iter().any(|(l, c, m)| *l == 5 && c == "non-existent-class" && m.contains("Fournisseur\\Outil")), "{list:?}");
     assert!(!has(&list, 5, "non-existent-method"), "{list:?}");
 }
+
+#[test]
+fn docblock_contredit_par_la_signature_et_strict_types() {
+    let list = issues(
+        "docblock",
+        "<?php\nclass T {\n    /**\n     * @return string\n     */\n    public static function a(string $h): float {\n        return sqrt(hexdec($h));\n    }\n    public static function b(string $h): string {\n        return sqrt(hexdec($h));\n    }\n}\n",
+    );
+    // La cause (docblock contre signature) reste ; son return n'est plus signalé, celui d'une
+    // signature seule si.
+    assert!(has(&list, 5, "docblock-type-mismatch"), "{list:?}");
+    assert!(!has(&list, 6, "invalid-return-statement"), "{list:?}");
+    assert!(has(&list, 9, "invalid-return-statement"), "{list:?}");
+    let strict = issues("strict", "<?php\ndeclare(strict_types=1);\nfunction b(string $h): string {\n    return sqrt(hexdec($h));\n}\n");
+    assert!(strict.iter().any(|(l, c, _)| *l == 3 && c == "invalid-return-statement"), "{strict:?}");
+}

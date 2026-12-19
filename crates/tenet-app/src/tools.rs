@@ -190,11 +190,11 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         id: "lsp-servers",
-        name: "intelephense · typescript-language-server · basedpyright",
-        purpose: "Serveurs de langage PHP, JavaScript / TypeScript et Python (npm)",
+        name: "typescript-language-server · basedpyright",
+        purpose: "Serveurs de langage JavaScript / TypeScript et Python (npm)",
         group: "Serveurs de langage",
         version: "npm",
-        kind: Kind::Npm { packages: crate::lsp::NPM_PACKAGES, bins: &["intelephense", "typescript-language-server", "basedpyright-langserver", "basedpyright"] },
+        kind: Kind::Npm { packages: crate::lsp::NPM_PACKAGES, bins: &["typescript-language-server", "basedpyright-langserver", "basedpyright"] },
         assets: &[],
         homepage: "https://www.npmjs.com/",
     },
@@ -547,7 +547,7 @@ pub fn want(id: &str, why: &str) {
     }
 }
 
-/// Un programme manque (`ruff`, `intelephense`, `llama-server`…) : l'outil qui le fournit.
+/// Un programme manque (`ruff`, `basedpyright`, `llama-server`…) : l'outil qui le fournit.
 pub fn want_exe(exe: &str, why: &str) {
     if let Some(t) = TOOLS.iter().find(|t| t.provides(exe)) {
         want(t.id, why);
@@ -984,7 +984,7 @@ mod tests {
                 }
             }
         }
-        assert!(TOOLS.iter().any(|t| t.provides("intelephense")));
+        assert!(TOOLS.iter().any(|t| t.provides("typescript-language-server")));
         assert!(TOOLS.iter().any(|t| t.provides("llama-server")));
     }
 

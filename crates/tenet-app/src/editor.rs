@@ -3374,7 +3374,9 @@ impl EditorView {
             // Les étapes du chemin du problème sous le curseur : leur code teinté, et au bout de
             // la ligne leur numéro et ce qu'elles sont.
             let mut chip_x = tail_x + m.char_w * 2.0;
-            for (k, r, sev) in trace.iter().filter(|(_, r, _)| r.line <= line && line <= r.end_line.max(r.line)) {
+            // Une étape sur plusieurs lignes (« classe déclarée ici » : toute la classe) n'est
+            // teintée que sur sa première ligne, sinon chaque ligne du fichier serait encadrée.
+            for (k, r, sev) in trace.iter().filter(|(_, r, _)| r.line == line) {
                 let color = sev.color();
                 let whole = r.end_line == r.line && r.end_col <= r.col;
                 if !whole {

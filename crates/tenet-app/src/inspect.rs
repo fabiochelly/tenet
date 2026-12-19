@@ -118,6 +118,7 @@ pub fn message(f: &Finding) -> String {
         "unchecked-db-row" => tr!("`{}` vaut false quand db::row() ne trouve aucune ligne : `{}` est lu sans vérification (ajoutez `if (!{}) …` avant)", a(0), a(1), a(0)),
         "unreachable" => tr!("Code jamais exécuté : il suit un `{}`", a(0)),
         "unused-private" => tr!("`{}` est privée et la classe ne s'en sert jamais : à supprimer ?", a(0)),
+        "unused-variable" => tr!("`{}` reçoit une valeur que la fonction ne lit jamais", a(0)),
         "loose-numeric-string" => tr!("`{}` compare {} comme un nombre ('0123' == '123', '1e3' == '1000') : utilisez `===`", a(1), a(0)),
         "position-as-bool" => tr!("`{}()` renvoie 0 quand l'élément est en première position : lu comme un booléen, 0 passe pour « pas trouvé » (comparez à false avec `!== false`)", a(0)),
         "learned-unchecked-return" => tr!("Le projet vérifie le résultat de `{}()` avant de s'en servir ({} appels sur {}) : ici, il est lu sans vérification", a(0), a(1), a(2)),

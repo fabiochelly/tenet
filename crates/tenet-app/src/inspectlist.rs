@@ -148,6 +148,7 @@ pub const KNOWN: &[Known] = &[
     k("Tenet · PHP", "dom-xss", "warning", "JavaScript : donnée de l'adresse (location, URLSearchParams) écrite par innerHTML, document.write ou .html()."),
     k("Tenet · PHP", "message-origin", "warning", "JavaScript : écouteur « message » de la fenêtre qui ne vérifie jamais event.origin."),
     k("Tenet · PHP", "unused-private", "info", "Méthode ou propriété privée jamais utilisée."),
+    k("Tenet · PHP", "unused-variable", "weak", "Variable locale affectée mais jamais lue."),
     k("Tenet · PHP", "deprecated", "info", "Fonction ou méthode marquée @deprecated."),
     // tenet : SQL
     k("Tenet · SQL", "sql-syntax", "error", "Requête SQL mal écrite."),

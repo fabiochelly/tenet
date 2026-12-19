@@ -181,6 +181,10 @@ fn mago_rules() -> Vec<(&'static str, &'static str)> {
         (r"^Undefined list index `(\d+)` accessed on `(.+)`\.$", t("Index {1} absent de cette liste ({2})")),
         (r"^Cannot apply `unset` to an offset of non-array type `(.+)`\.$", t("unset() d'une clé sur une valeur qui peut être `{}` et non un tableau")),
         // Types
+        (r"^Docblock return type `(.+)` is incompatible with native return type `(.+)`\.$", t("Le docblock annonce `{1}` (@return), la signature `{2}` : mettez-les d'accord")),
+        (r"^Docblock type `(.+)` for parameter `(\$\w+)` is incompatible with native type `(.+)`\.$", t("Le docblock annonce `{1}` pour `{2}` (@param), la signature `{3}` : mettez-les d'accord")),
+        (r"^Docblock type `(.+)` is incompatible with native parameter type `(.+)`\.$", t("Le docblock annonce `{1}` (@param), la signature `{2}` : mettez-les d'accord")),
+        (r"^Docblock type `(.+)` for property `([^`]+)` is incompatible with native type `(.+)`\.$", t("Le docblock annonce `{1}` pour `{2}` (@var), la déclaration `{3}` : mettez-les d'accord")),
         (r"^Invalid return type for function `([^`]+)`: expected `(.+)`, but found `(.+)`\.$", t("`{1}()` doit renvoyer `{2}`, renvoie ici `{3}`")),
         (r"^Function `([^`]+)` is declared to return `(.+)` but possibly returns 'false' \(inferred as `(.+)`\)\.$", t("`{1}()` doit renvoyer `{2}` mais peut renvoyer false")),
         (r"^Function `([^`]+)` is declared to return `(.+)` but possibly returns a nullable value \(inferred as `(.+)`\)\.$", t("`{1}()` doit renvoyer `{2}` mais peut renvoyer null")),
@@ -237,7 +241,7 @@ pub const MAGO_NOISE: &[&str] = &[
     "ambiguous-object-property-access", "ambiguous-object-method-access", "ambiguous-instantiation-target", "string-member-selector", "unknown-class-instantiation",
     "implicit-to-string-cast", "redundant-condition-given-docblock-type", "docblock-type-contradiction", "property-type-coercion", "impossible-assignment", "no-value",
     "never-return", "avoid-catching-error", "mismatched-array-index", "non-iterable-object-iteration", "generic-object-iteration", "invalid-member-selector",
-    "unknown-iterator-type", "non-documented-constant", "reference-constraint-violation", "invalid-param-tag", "docblock-type-mismatch",
+    "unknown-iterator-type", "non-documented-constant", "reference-constraint-violation", "invalid-param-tag",
 ];
 
 /// Codes rétrogradés en remarque : rarement un bug (false devient '' dans une chaîne…).

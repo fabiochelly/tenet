@@ -148,6 +148,16 @@ pub(crate) fn diagnostics(issues: &[Value]) -> Vec<Diagnostic> {
             Some(Diagnostic { line: n("line"), col: n("col"), end_line: n("end_line"), end_col: n("end_col"), severity, message, source: LABEL, related: related(d) })
         })
         .collect();
+    // Docblock contre signature : les deux types soulignés, celui du docblock aussi.
+    let twins: Vec<Diagnostic> = out
+        .iter()
+        .filter(|d| d.message.lines().next().is_some_and(|l| l.ends_with("[docblock-type-mismatch]")))
+        .filter_map(|d| {
+            let r = d.related.first()?;
+            (r.path.is_none() && r.line != d.line).then(|| Diagnostic { line: r.line, col: r.col, end_line: r.end_line, end_col: r.end_col, related: Vec::new(), ..d.clone() })
+        })
+        .collect();
+    out.extend(twins);
     crate::phpmsg::mago_dedupe(&mut out);
     out
 }
@@ -172,16 +182,21 @@ pub fn message(d: &Value, code: &str, sure_error: bool) -> Option<(Severity, Str
     let original = d.get("message").and_then(Value::as_str).unwrap_or("");
     let crate::phpmsg::MagoVerdict::Keep { clear, info } = crate::phpmsg::mago(code, original) else { return None };
     let severity = match d.get("level").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+        // Inutilisés : du ménage, pas un bogue.
+        _ if matches!(code, "unused-parameter" | "unused-method" | "unused-property" | "write-only-property") => Severity::Weak,
         _ if info => Severity::Info,
         Some("error") if sure_error => Severity::Error,
         Some("error" | "warning") => Severity::Warning,
         _ => Severity::Info,
     };
+    // Fichier en strict_types=1 (note de tenet-mago) : l'écart de type lève une TypeError.
+    let strict = d.get("notes").and_then(Value::as_array).is_some_and(|n| n.iter().any(|n| n.as_str() == Some("strict_types=1")));
+    let strict_note = if strict { format!("\n→ {}", crate::i18n::t("declare(strict_types=1) : PHP ne convertit pas, il lève une TypeError ici")) } else { String::new() };
     if let Some(c) = clear {
-        return Some((severity, format!("{c} [{code}]\n→ Mago : {original}")));
+        return Some((severity, format!("{c} [{code}]{strict_note}\n→ Mago : {original}")));
     }
-    let mut message = format!("{original} [{code}]");
-    for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(2) {
+    let mut message = format!("{original} [{code}]{strict_note}");
+    for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|n| *n != "strict_types=1").take(2) {
         message = format!("{message}\n→ {n}");
     }
     if let Some(h) = d.get("help").and_then(Value::as_str) {
@@ -210,6 +225,12 @@ impl Daemon {
         };
         let mut cmd = crate::platform::tied_command(bin);
         cmd.arg(root).args(["--ignore", &crate::lint::MAGO_IGNORED.join(",")]).args(project_args(root));
+        // vendor/ ne sert qu'à connaître classes et signatures ; en stub (`stubs_only`) : seuls
+        // ses fichiers que le projet atteint sont chargés (des centaines de Mo de moins).
+        cmd.args(["--vendor", &crate::deps::composer_vendor(root)]);
+        if crate::deps::vendor_stubs(root, settings) {
+            cmd.args(["--vendor-reach", "1"]);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let Ok(mut child) = cmd.spawn() else {
             self.failed = true;

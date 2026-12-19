@@ -31,7 +31,7 @@ pub(super) fn group_of(key: &str) -> usize {
     const EDIT: &[&str] = &["soft_wrap", "surround_selection", "emmet", "emmet_languages", "parameter_hints", "hover_docs", "debug_hover_values", "inlay_hints", "highlight_usages", "semantic_marks", "sql_marker", "usage_counts"];
     const SCROLL: &[&str] = &["smooth_scroll", "wheel_lines", "trackpad_speed", "trackpad_inertia", "sticky_scroll", "sticky_scroll_max_lines", "minimap", "minimap_width", "minimap_render"];
     const ANALYSIS: &[&str] = &["inspections", "disabled_inspections", "diagnostics_level", "inspection_levels", "linters", "html_validate", "lsp", "phpstan_memory", "tools", "test_command", "runtime_errors", "runtime_log", "dependency_advisories"];
-    const SEARCH: &[&str] = &["search_ignored", "search_exclude"];
+    const SEARCH: &[&str] = &["search_ignored", "search_exclude", "stubs_only"];
     if LOOK.contains(&key) {
         0
     } else if EDIT.contains(&key) {

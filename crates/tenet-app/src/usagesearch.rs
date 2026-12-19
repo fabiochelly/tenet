@@ -268,6 +268,14 @@ impl Refs {
     }
 }
 
+/// Le fichier sur disque est celui que l'index a lu (même taille, même date) : ses références
+/// calculées sur cette version valent pour son texte actuel. Faux juste après un
+/// enregistrement, avant la réindexation : les lignes auraient bougé.
+fn on_disk(index: &ProjectIndex, root: &Path, rel: &Path) -> bool {
+    let now = std::fs::metadata(root.join(rel)).ok().and_then(|m| tenet_core::index_cache::Stamp::of(&m));
+    now.is_some() && now == index.stamp(rel)
+}
+
 /// Le texte d'un fichier et ses références.
 pub struct Parsed {
     pub text: Arc<str>,
@@ -285,7 +293,7 @@ impl RefCache {
         g.load_disk(index, root);
         let (mut known, mut other) = (Vec::new(), Vec::new());
         for e in files {
-            match g.refs.get(e.0).filter(|_| known_ok(e.0)) {
+            match g.refs.get(e.0).filter(|_| known_ok(e.0) && on_disk(index, root, e.0)) {
                 Some(r) => known.push((e.0, r.clone())),
                 None => other.push(e),
             }
@@ -349,7 +357,10 @@ impl RefCache {
             Some(t) => t.into(),
             None => std::fs::read_to_string(root.join(rel)).ok()?.into(),
         };
-        if text.is_none() {
+        // Enregistré depuis la dernière indexation : les positions connues ne collent plus au
+        // texte, on relit sans garder.
+        let fresh = text.is_none() && on_disk(index, root, rel);
+        if fresh {
             let mut g = self.0.lock().unwrap();
             g.follow(index);
             if let Some(r) = g.refs.get(rel) {
@@ -366,7 +377,7 @@ impl RefCache {
             let types = ProjectTypes { h: &index.hierarchy, family, fn_ret: &fns };
             Arc::new(file_refs(lang, tree.root_node(), owned.as_bytes(), &types))
         };
-        if text.is_none() {
+        if fresh {
             let mut g = self.0.lock().unwrap();
             // Une version plus récente de l'index a pu arriver pendant l'analyse : ces
             // références ne valent alors plus rien.
@@ -838,7 +849,9 @@ mod tests {
         std::fs::create_dir_all(root.join("vendor/lib")).unwrap();
         std::fs::write(root.join("a.php"), "<?php\nfunction zork() {}\nzork();\n").unwrap();
         std::fs::write(root.join("vendor/lib/b.php"), "<?php\nzork(); zork();\n").unwrap();
-        let index = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        // vendor analysé comme le projet : seule l'exclusion du dossier l'écarte.
+        let settings = crate::settings::Settings { stubs_only: Vec::new(), ..Default::default() };
+        let index = Arc::new(crate::project::build(&root, &settings));
         let target = || Target { want: Want::Function { name: "zork".into() }, family: Family::Php, filter: None };
         let cache = RefCache::default();
         let skip = [PathBuf::from("vendor")];
@@ -878,6 +891,25 @@ mod tests {
         assert_eq!(cold, warm);
         assert_eq!(cold[&(None, "zork".to_string())], 2);
         assert_eq!(cold[&(None, "A".to_string())], 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Code supprimé puis enregistré, l'index pas encore à jour : les usages pointent les
+    /// lignes du texte actuel, pas celles d'avant la suppression.
+    #[test]
+    fn saved_before_reindex_gives_current_lines() {
+        let root = std::env::temp_dir().join(format!("tenet-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.php"), "<?php\nfunction zork() {}\n$a = 1;\n$b = 2;\n$c = 3;\nzork();\n").unwrap();
+        let index = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        let target = || Target { want: Want::Function { name: "zork".into() }, family: Family::Php, filter: None };
+        let cache = RefCache::default();
+        let before = search(index.clone(), cache.clone(), root.clone(), target(), HashMap::new(), &[], &AtomicBool::new(false));
+        assert_eq!(before.iter().map(|h| h.line).collect::<Vec<_>>(), vec![5]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("a.php"), "<?php\nfunction zork() {}\nzork();\n").unwrap();
+        let after = search(index.clone(), cache.clone(), root.clone(), target(), HashMap::new(), &[], &AtomicBool::new(false));
+        assert_eq!(after.iter().map(|h| (h.line, h.text.as_str())).collect::<Vec<_>>(), vec![(2, "zork();")]);
         std::fs::remove_dir_all(&root).ok();
     }
 

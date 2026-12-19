@@ -279,7 +279,7 @@ pub const MAGO_IGNORED: &[&str] = &[
     "possibly-invalid-array-access", "possibly-invalid-clone", "possibly-invalid-iterator", "possibly-invalid-operand", "possibly-invalid-property-write",
     "redundant-cast", "redundant-comparison", "redundant-condition", "redundant-docblock-type", "redundant-isset-check", "redundant-key-check",
     "redundant-logical-operation", "redundant-nonnull-entry-check", "redundant-nonnull-type-comparison", "redundant-null-coalesce", "redundant-nullsafe-operator",
-    "redundant-type-comparison", "unused-method", "unused-parameter", "unused-property", "unused-template-parameter", "missing-api-or-internal",
+    "redundant-type-comparison", "unused-template-parameter", "missing-api-or-internal",
     "missing-constant-type", "missing-override-attribute", "missing-parameter-type", "missing-property-type", "missing-return-type", "missing-template-parameter",
     "invalid-type-cast", "template-constraint-violation", "duplicate-definition",
 ];
