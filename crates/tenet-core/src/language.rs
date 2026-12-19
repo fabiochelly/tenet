@@ -91,6 +91,32 @@ impl Language {
         }
     }
 
+    /// Le langage d'un fichier dont on a le texte : celui du nom, précisé par le contenu là où
+    /// l'extension est partagée par plusieurs formats.
+    /// - `.map` : une source map est un objet JSON ; les autres (tables de caractères, cartes
+    ///   d'un éditeur de liens) sont du texte.
+    /// - `.cfg` : un INI commence par une section `[…]` (ou une clé `nom = valeur`) ; sinon,
+    ///   c'est une configuration d'un autre format (HAProxy, options de compilateur…).
+    pub fn from_path_text(path: &Path, text: &str) -> Self {
+        let lang = Self::from_path(path);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let first = text.trim_start_matches('\u{feff}').trim_start();
+        match (lang, ext.as_str()) {
+            (Self::Json, "map") if !first.starts_with('{') => Self::Plain,
+            (Self::Ini, "cfg") if !looks_like_ini(text) => Self::Conf,
+            _ => lang,
+        }
+    }
+
+    /// La grammaire de ce langage ne décrit pas ce fichier, d'un format voisin : elle sert à
+    /// la coloration, ses erreurs de syntaxe n'en sont pas.
+    /// - `.dfm`, `.lfm` : fiches de Delphi et de Lazarus (objets et propriétés), pas du Pascal ;
+    /// - `.luau` : Luau ajoute à Lua les types, les expressions `if`, `continue`, `+=`…
+    pub fn syntax_unchecked(path: &Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        matches!(ext.as_str(), "dfm" | "lfm" | "luau")
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Php => "PHP",
@@ -153,5 +179,49 @@ impl Language {
             Self::Plain | Self::Markdown | Self::Ini | Self::Properties | Self::Conf | Self::Dockerfile => false,
             _ => matches!(last, Some('{' | '(' | '[')),
         }
+    }
+}
+
+/// Un texte de format INI : sa première ligne utile est une section `[…]` ou une clé
+/// `nom = valeur` (commentaires `;` et `#` sautés).
+fn looks_like_ini(text: &str) -> bool {
+    let Some(line) = text.lines().map(|l| l.trim().trim_start_matches('\u{feff}')).find(|l| !l.is_empty() && !l.starts_with([';', '#'])) else { return true };
+    if line.starts_with('[') {
+        return line.ends_with(']');
+    }
+    line.split_once('=').is_some_and(|(k, _)| {
+        let k = k.trim();
+        !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Language;
+    use std::path::Path;
+
+    #[test]
+    fn content_decides_for_shared_extensions() {
+        let lang = |p: &str, t: &str| Language::from_path_text(Path::new(p), t);
+        // .map : source map JSON, ou table de caractères / carte d'éditeur de liens.
+        assert_eq!(lang("app.js.map", "{\"version\":3,\"sources\":[]}"), Language::Json);
+        assert_eq!(lang("cp1252.map", "!00 U+0000 .notdef\n!01 U+0001 .notdef\n"), Language::Plain);
+        assert_eq!(lang("projet.map", "\n Start         Length     Name                   Class\n"), Language::Plain);
+        // .cfg : INI, ou un autre format.
+        assert_eq!(lang("setup.cfg", "[metadata]\nname = x\n"), Language::Ini);
+        assert_eq!(lang("a.cfg", "; réglages\nport = 80\n"), Language::Ini);
+        assert_eq!(lang("haproxy.cfg", "global\n    maxconn 100\n"), Language::Conf);
+        assert_eq!(lang("projet.cfg", "-$A8\n-$B-\n"), Language::Conf);
+        // Les autres : le nom seul.
+        assert_eq!(lang("a.json", "x"), Language::Json);
+        assert_eq!(lang("a.ini", "global\n"), Language::Ini);
+    }
+
+    #[test]
+    fn grammar_of_a_neighbour_format() {
+        assert!(Language::syntax_unchecked(Path::new("Fiche.dfm")));
+        assert!(Language::syntax_unchecked(Path::new("a/b.luau")));
+        assert!(!Language::syntax_unchecked(Path::new("Unit1.pas")));
+        assert!(!Language::syntax_unchecked(Path::new("init.lua")));
     }
 }

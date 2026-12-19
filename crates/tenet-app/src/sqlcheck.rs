@@ -16,6 +16,7 @@ use tenet_sql::sql::lexer::{Kind, Token, significant, unquote};
 use tenet_sql::sql::{lint, split};
 #[cfg(test)]
 use tenet_core::document::Document;
+use tenet_core::Language;
 use tenet_core::document::Snapshot;
 
 use crate::editor::{Diagnostic, Severity, SqlState};
@@ -141,7 +142,20 @@ fn check_names(src: &str, cat: &Catalog, db: &str, partial: bool) -> Vec<(Range<
 #[cfg(test)]
 pub fn diagnostics(doc: &Document, catalog: Option<(&Catalog, &str)>) -> Vec<Diagnostic> {
     let snap = doc.snapshot();
-    check_found(&snap, snap.sql_strings(), catalog)
+    let catalog = catalog.filter(|_| snap.language != Language::Sql);
+    check_found(&snap, queries(&snap), catalog)
+}
+
+/// Ce qui est à vérifier dans un document : ses chaînes SQL, ou tout le texte d'un fichier
+/// .sql. Celui-ci est jugé comme une chaîne, par instruction : la grammaire Tree-sitter du SQL
+/// ne connaît pas assez MySQL (options d'ALTER TABLE, GRANT, PREPARE, DELETE sur plusieurs
+/// tables…) pour que ses erreurs soient montrées. Sans catalogue : un script crée ou modifie
+/// les tables qu'il emploie.
+fn queries(doc: &Snapshot) -> Vec<tenet_core::syntax::SqlString> {
+    if doc.language == Language::Sql {
+        return vec![tenet_core::syntax::SqlString { content: 0..doc.rope.len_bytes(), holes: Vec::new(), partial: false }];
+    }
+    doc.sql_strings()
 }
 
 /// Les diagnostics des chaînes SQL trouvées dans une version figée d'un document (calculés
@@ -312,10 +326,10 @@ impl SqlDb {
     pub fn check_in_background(db: Option<&SqlDb>, ctx: &egui::Context, doc: Snapshot) -> Arc<Mutex<Option<Vec<Diagnostic>>>> {
         let slot: Arc<Mutex<Option<Vec<Diagnostic>>>> = Default::default();
         let (out, ctx) = (slot.clone(), ctx.clone());
-        let db = db.map(|d| (d.shared.clone(), d.database.clone()));
+        let db = db.filter(|_| doc.language != Language::Sql).map(|d| (d.shared.clone(), d.database.clone()));
         std::thread::spawn(move || {
             // Le parcours de l'arbre d'abord, sans tenir le verrou du catalogue.
-            let found = doc.sql_strings();
+            let found = queries(&doc);
             let diags = match &db {
                 Some((shared, database)) => {
                     let s = shared.lock();
@@ -380,5 +394,22 @@ mod tests {
         // Sans catalogue : seulement ce qui se voit sans serveur.
         let d = diagnostics(&doc, None);
         assert!(d.iter().all(|x| !x.message.contains("inconnue")));
+    }
+
+    /// Un fichier .sql est vérifié comme le SQL des chaînes, instruction par instruction : les
+    /// formes de MySQL que la grammaire Tree-sitter ne connaît pas ne sont plus des erreurs, les
+    /// vraies le restent ; pas de catalogue (un script crée les tables qu'il emploie).
+    #[test]
+    fn a_sql_file_is_checked_statement_by_statement() {
+        let ok = "START TRANSACTION;\nALTER TABLE `t` ADD INDEX `i` (`c`), ALGORITHM=INPLACE, LOCK=NONE;\nCREATE TABLE x (\n  id INT NOT NULL,\n  FULLTEXT KEY `ft` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\nGRANT ALL PRIVILEGES ON *.* TO 'u'@'%';\nSET @n = 1;\nPREPARE s FROM @q;\nDROP TEMPORARY TABLE IF EXISTS tmp;\nDELETE l FROM logs l JOIN t ON t.id = l.tid WHERE t.x = 1;\nSELECT nouveau FROM clients;\nCOMMIT;\n";
+        let doc = Document::new(ok, Language::Sql);
+        assert!(doc.syntax_errors().is_empty());
+        let c = cat();
+        let d = diagnostics(&doc, Some((&c, "crm")));
+        assert!(d.is_empty(), "{d:#?}");
+        let bad = "SELECT a FROM WHERE b = 1;\nINSERT INTO t (a, b) VALUES (1;\nSELECT 'abc;\n";
+        let d = diagnostics(&Document::new(bad, Language::Sql), None);
+        let lines: Vec<usize> = d.iter().filter(|x| x.severity == Severity::Error).map(|x| x.line).collect();
+        assert!(lines.contains(&0) && lines.contains(&1) && lines.contains(&2), "{d:#?}");
     }
 }

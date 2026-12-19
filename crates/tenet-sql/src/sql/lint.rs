@@ -22,7 +22,19 @@ pub fn check(text: &str, statements: &[Range<usize>]) -> Vec<Diag> {
         let at = |x: Range<usize>| x.start + r.start..x.end + r.start;
         let mut open: Vec<Range<usize>> = Vec::new();
         let mut words: Vec<String> = Vec::new();
+        // Pour « UPDATE / DELETE sans WHERE » : le premier mot, et ce qui limite les lignes
+        // touchées où qu'il soit dans l'instruction (WHERE, LIMIT, jointure interne).
+        let mut first_word: Option<Range<usize>> = None;
+        let (mut limited, mut prev) = (false, String::new());
         scan(src, |t| {
+            if matches!(t.kind, Kind::Keyword | Kind::Ident | Kind::Function) {
+                let w = src[t.start..t.end].to_ascii_uppercase();
+                first_word.get_or_insert(t.start..t.end);
+                // `UPDATE a JOIN b ON …` ne touche que les lignes jointes ; pas `LEFT JOIN`.
+                limited |= matches!(w.as_str(), "WHERE" | "LIMIT")
+                    || (w == "JOIN" && !matches!(prev.as_str(), "LEFT" | "RIGHT" | "OUTER" | "FULL" | "CROSS" | "NATURAL"));
+                prev = w;
+            }
             let s = &src[t.start..t.end];
             match t.kind {
                 Kind::Punct if s == "(" => open.push(t.start..t.end),
@@ -52,6 +64,7 @@ pub fn check(text: &str, statements: &[Range<usize>]) -> Vec<Diag> {
         }
         // Nothing simpler found: the full grammar, for the statements it knows well.
         if !out.iter().any(|d| d.error && d.range.start >= r.start && d.range.end <= r.end)
+            && src.len() <= GRAMMAR_MAX
             && let Some(d) = grammar(src)
         {
             out.push(Diag { range: at(d.range), message: d.message, error: true });
@@ -68,14 +81,19 @@ pub fn check(text: &str, statements: &[Range<usize>]) -> Vec<Diag> {
         }
         // UPDATE / DELETE without WHERE: every row.
         let first = words.first().map(String::as_str);
-        if matches!(first, Some("UPDATE" | "DELETE")) && !words.iter().any(|w| w == "WHERE") && !words.iter().any(|w| w == "LIMIT") {
-            let head = src.len() - src.trim_start().len();
-            let len = src.trim_start().find(char::is_whitespace).unwrap_or(src.trim_start().len());
-            out.push(Diag { range: at(head..head + len), message: format!("{} sans WHERE : toutes les lignes de la table", first.unwrap()), error: false });
+        if matches!(first, Some("UPDATE" | "DELETE")) && !limited
+            && let Some(w) = first_word
+        {
+            out.push(Diag { range: at(w), message: format!("{} sans WHERE : toutes les lignes de la table", first.unwrap()), error: false });
         }
     }
     out
 }
+
+/// Au-delà, une instruction (un INSERT de données d'un export) n'est pas confiée au parseur
+/// complet : des centaines de ms par Mo, à chaque frappe pour un fichier .sql ouvert. Les
+/// vérifications lexicales (parenthèses, chaînes, commentaires) restent.
+const GRAMMAR_MAX: usize = 64 * 1024;
 
 /// Statements the parser reads as MySQL does. Others (DDL, SHOW, SET, procedures…) have
 /// variants it does not know: checked there, they would be flagged while valid.
@@ -230,5 +248,16 @@ mod tests {
         assert!(d.iter().any(|d| !d.error && d.message.contains("sans WHERE")));
         assert!(diags("DELETE FROM t WHERE id = 1").is_empty());
         assert!(diags("UPDATE t SET a = (1)").iter().any(|d| d.message.contains("UPDATE sans WHERE")));
+        // Une jointure interne limite les lignes touchées ; pas une jointure externe.
+        assert!(diags("UPDATE a JOIN b ON b.id = a.id SET a.x = b.x").is_empty());
+        assert!(diags("DELETE l FROM logs l INNER JOIN t ON t.id = l.tid").is_empty());
+        assert!(diags("UPDATE a LEFT JOIN b ON b.id = a.id SET a.x = 1").iter().any(|d| d.message.contains("sans WHERE")));
+        // Le WHERE loin dans une longue instruction compte ; le mot souligné est UPDATE, pas le
+        // commentaire qui le précède.
+        let long = format!("-- note\nUPDATE t SET {} WHERE id = 1", (0..80).map(|i| format!("c{i} = {i}")).collect::<Vec<_>>().join(", "));
+        assert!(diags(&long).is_empty());
+        let sql = "-- note\nUPDATE t SET a = 1";
+        let d = diags(sql);
+        assert_eq!(&sql[d[0].range.clone()], "UPDATE");
     }
 }
