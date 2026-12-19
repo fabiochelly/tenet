@@ -32,5 +32,11 @@ debug = false
 # - tree-sitter-css 0.25.0 : `url(../a.png)` sans guillemets lu comme un seul jeton (grammar.js,
 #   url_arguments), et le scanner saute les chaînes quand il cherche `{` (`content: "{";` ne
 #   fait plus d'un réglage un sélecteur, ni du reste du fichier une suite d'erreurs).
+# Mago corrigé :
+# - mago-orchestrator 1.65.1 : un fichier dont la constante perd face à celle d'un autre fichier
+#   (`if (!defined('X')) define('X', …)` à côté d'un `const X`) n'impose plus une réanalyse
+#   complète du projet à chaque modification de son corps (marques « Tenet » dans
+#   src/service/incremental_analysis.rs).
 [patch.crates-io]
 tree-sitter-css = { path = "vendor/tree-sitter-css" }
+mago-orchestrator = { path = "vendor/mago-orchestrator" }

@@ -839,23 +839,34 @@ impl IncrementalAnalysisService {
                 .map_err(mago_analyzer::error::AnalysisError::from)?;
         }
 
+        // Tenet: names the changed files declare but another file owns.
+        let mut foreign_names = WordSet::default();
         let mut diff = {
             let mut diff = CodebaseDiff::new();
             let mut old_sigs = CodebaseMetadata::new();
             let mut new_sigs = CodebaseMetadata::new();
 
             for (file_id, metadata) in &new_file_scans {
-                if self.file_has_other_reference_owner(*file_id)
-                    || metadata
-                        .class_likes
-                        .keys()
-                        .chain(metadata.constants.keys())
-                        .chain(
-                            metadata.function_likes.keys().filter(|(owner, _)| owner.is_empty()).map(|(_, name)| name),
-                        )
-                        .any(|&name| Self::reference_origin_has_other_owner(&self.codebase, name, *file_id))
-                {
+                if self.file_has_other_reference_owner(*file_id) {
                     return Ok(None);
+                }
+
+                // Tenet: a constant that loses to another file's (`if (!defined('X')) define('X', …)`
+                // next to a `const X`) no longer forces a full reanalysis, as long as it changes
+                // nothing in the merged codebase (see `losing_declaration_is_inert`) and the edit
+                // is body-only (checked below).
+                for &name in metadata
+                    .class_likes
+                    .keys()
+                    .chain(metadata.constants.keys())
+                    .chain(metadata.function_likes.keys().filter(|(owner, _)| owner.is_empty()).map(|(_, name)| name))
+                {
+                    if Self::reference_origin_has_other_owner(&self.codebase, name, *file_id) {
+                        if !Self::losing_declaration_is_inert(&self.codebase, metadata, name) {
+                            return Ok(None);
+                        }
+                        foreign_names.insert(name);
+                    }
                 }
 
                 if let Some(old_sig) = self.codebase.get_file_signature(file_id) {
@@ -903,6 +914,9 @@ impl IncrementalAnalysisService {
         }
 
         let body_only = diff.get_changed().is_empty() && deleted_count == 0;
+        if !body_only && !foreign_names.is_empty() {
+            return Ok(None);
+        }
         let mut changed_symbols = HashSet::default();
         let mut changed_class_like_names = WordSet::default();
         for (_, metadata) in &new_file_scans {
@@ -958,6 +972,9 @@ impl IncrementalAnalysisService {
             let reference_symbols = changed_symbols
                 .iter()
                 .map(|&key| if key.0.is_empty() { (key.1, mago_word::empty_word()) } else { key })
+                // Tenet: the references of a symbol another file owns come from that file, which
+                // is not reanalyzed: kept.
+                .filter(|key: &(mago_word::Word, mago_word::Word)| !foreign_names.contains(&key.0))
                 .collect();
 
             symbol_references.remove_body_references_for_symbols(&reference_symbols, &changed_file_names);
@@ -1345,6 +1362,69 @@ impl IncrementalAnalysisService {
                 .get(&(mago_word::empty_word(), name))
                 .is_some_and(|metadata| metadata.span.file_id != file_id)
             || codebase.constants.get(&name).is_some_and(|metadata| metadata.span.file_id != file_id)
+    }
+
+    /// Tenet: merging this file's declaration of `name` into the codebase changes nothing that
+    /// another file owns. Only constants qualify: the declaration still loses to the current one
+    /// (same rule as `CodebaseMetadata::extend`) and its types are already in the merged type. A
+    /// class or a function declared in two files never does: their incremental merge drifts from
+    /// a full analysis (Tenet's tenet-mago torture test, `TENET_MAGO_TORTURE_DUP`), and only the
+    /// full reanalysis puts it right.
+    fn losing_declaration_is_inert(codebase: &CodebaseMetadata, scan: &CodebaseMetadata, name: mago_word::Word) -> bool {
+        use mago_codex::metadata::flags::MetadataFlags;
+        use mago_span::Span;
+
+        fn replaces(existing_flags: MetadataFlags, existing_span: Span, new_flags: MetadataFlags, new_span: Span) -> bool {
+            if new_flags.is_user_defined() != existing_flags.is_user_defined() {
+                return new_flags.is_user_defined();
+            }
+            if new_flags.is_patch() != existing_flags.is_patch() {
+                return new_flags.is_patch();
+            }
+            if new_flags.is_external() != existing_flags.is_external() {
+                return new_flags.is_external();
+            }
+            if new_flags.is_built_in() != existing_flags.is_built_in() {
+                return new_flags.is_built_in();
+            }
+            if new_flags.is_polyfill() != existing_flags.is_polyfill() {
+                return !new_flags.is_polyfill();
+            }
+            new_span < existing_span
+        }
+
+        let foreign = |span: Span, existing: Span| span.file_id != existing.file_id;
+        if let Some(new) = scan.class_likes.get(&name)
+            && codebase.class_likes.get(&name).is_none_or(|old| foreign(new.span, old.span))
+        {
+            return false;
+        }
+        let key = (mago_word::empty_word(), name);
+        if let Some(new) = scan.function_likes.get(&key)
+            && codebase.function_likes.get(&key).is_none_or(|old| foreign(new.span, old.span))
+        {
+            return false;
+        }
+        if let Some(new) = scan.constants.get(&name) {
+            let Some(old) = codebase.constants.get(&name) else { return false };
+            if foreign(new.span, old.span) {
+                if replaces(old.flags, old.span, new.flags, new.span) {
+                    return false;
+                }
+                let widens = !old.flags.is_built_in()
+                    && !new.flags.is_built_in()
+                    && match (&old.inferred_type, &new.inferred_type) {
+                        (Some(old_type), Some(new_type)) => {
+                            new_type.types.iter().any(|atomic| !old_type.types.contains(atomic))
+                        }
+                        _ => false,
+                    };
+                if widens {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn clear_invalidated_host_bodies(
@@ -2604,6 +2684,46 @@ mod tests {
         let incremental = service.analyze_incremental(None).expect("Incremental analysis failed.");
 
         assert_eq!(initial.issues.len(), incremental.issues.len());
+    }
+
+    /// Tenet: a body edit in the file whose `define()` loses to another file's `const` stays
+    /// incremental (the owner keeps its issues as they were) and matches a full analysis; a
+    /// fallback value of a new type still reanalyzes everything.
+    #[test]
+    fn losing_define_body_edit_stays_incremental() {
+        let fallback = |extra: &str, value: &str| {
+            format!(
+                "<?php\nclass Fallback {{\n    public function run(): array {{\n        if (!defined('LIMIT')) define('LIMIT', {value});\n{extra}        return LIMIT;\n    }}\n}}\n"
+            )
+        };
+        let (owner, loser) = (FileId::new(b"src/a.php"), FileId::new(b"src/b.php"));
+        let mut db = make_database(vec![
+            ("src/a.php", "<?php\nconst LIMIT = [1];\nfunction owner_use(): array { return LIMIT; }\n"),
+            ("src/b.php", &fallback("", "[2]")),
+        ]);
+        let mut service = make_service(&db);
+        service.analyze().expect("Initial analysis failed.");
+        // The smaller span wins, file id first: src/a.php owns LIMIT.
+        assert_eq!(service.codebase().constants.get(&mago_word::word("LIMIT")).expect("LIMIT").span.file_id, owner);
+        let owner_issues = |service: &IncrementalAnalysisService| {
+            service.shared_issue_collections().find(|(f, codebase, _)| *f == Some(owner) && !codebase).map(|(_, _, i)| Arc::clone(i)).unwrap()
+        };
+
+        let before = owner_issues(&service);
+        db.update(loser, Cow::Owned(fallback("        strlen('x');\n", "[2]").into_bytes()));
+        service.update_database(db.read_only());
+        let incremental = service.analyze_incremental(None).expect("Incremental analysis failed.");
+        let full = make_service(&db).analyze().expect("Full analysis failed.");
+        assert_eq!(diff_issues(&incremental.issues, &full.issues), (vec![], vec![]));
+        assert!(Arc::ptr_eq(&before, &owner_issues(&service)), "full reanalysis");
+
+        // A fallback of another type widens the constant: everything is reanalyzed.
+        db.update(loser, Cow::Owned(fallback("        strlen('x');\n", "'text'").into_bytes()));
+        service.update_database(db.read_only());
+        let incremental = service.analyze_incremental(None).expect("Incremental analysis failed.");
+        let full = make_service(&db).analyze().expect("Full analysis failed.");
+        assert_eq!(diff_issues(&incremental.issues, &full.issues), (vec![], vec![]));
+        assert!(!Arc::ptr_eq(&before, &owner_issues(&service)), "incremental despite a wider constant");
     }
 
     #[test]
