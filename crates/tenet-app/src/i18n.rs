@@ -1083,6 +1083,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Le docblock annonce `{1}` pour `{2}` (@param), la signature `{3}` : mettez-les d'accord", "The docblock says `{1}` for `{2}` (@param), the signature `{3}`: make them agree", "El docblock anuncia `{1}` para `{2}` (@param), la firma `{3}`: póngalos de acuerdo"),
     ("Le docblock annonce `{1}` (@param), la signature `{2}` : mettez-les d'accord", "The docblock says `{1}` (@param), the signature `{2}`: make them agree", "El docblock anuncia `{1}` (@param), la firma `{2}`: póngalos de acuerdo"),
     ("Le docblock annonce `{1}` pour `{2}` (@var), la déclaration `{3}` : mettez-les d'accord", "The docblock says `{1}` for `{2}` (@var), the declaration `{3}`: make them agree", "El docblock anuncia `{1}` para `{2}` (@var), la declaración `{3}`: póngalos de acuerdo"),
+    ("déclaré seulement par un sous-type :", "declared only by a subtype:", "declarado solo por un subtipo:"),
     ("declare(strict_types=1) : PHP ne convertit pas, il lève une TypeError ici", "declare(strict_types=1): PHP does not convert, it throws a TypeError here", "declare(strict_types=1): PHP no convierte, lanza un TypeError aquí"),
     ("`{1}()` est void mais renvoie `{2}`", "`{1}()` is void but returns `{2}`", "`{1}()` es void pero devuelve `{2}`"),
     ("`{1}()` : type de retour non déclaré", "`{1}()`: no return type declared", "`{1}()`: tipo de retorno no declarado"),

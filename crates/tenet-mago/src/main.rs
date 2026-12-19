@@ -470,8 +470,9 @@ fn missing_member(message: &str) -> Option<(&str, &str)> {
 }
 
 /// Les constats de Mago revus avant l'envoi, là où il se trompe sur du code valide :
-/// - un nom de classe passé à `class_exists()` (et `interface_`, `trait_`, `enum_exists`) : le
-///   code teste justement qu'elle existe, `X::class` ne la charge pas ;
+/// - un nom de classe passé à `class_exists()` (et `interface_`, `trait_`, `enum_exists`,
+///   `method_exists`, `property_exists`) : le code teste justement qu'elle existe (ou qu'elle a
+///   ce membre : false sans la classe), `X::class` ne la charge pas ;
 /// - une méthode ou une propriété choisie par une chaîne qui n'est pas une constante
 ///   (`$this->$name()`) : Mago en signale le préfixe littéral (`'_parse' . $type` donne « _parse »
 ///   inconnue) alors qu'il dit lui-même ne pas pouvoir connaître le nom (`string-member-selector`) ;
@@ -493,7 +494,7 @@ fn review<'f>(codebase: &CodebaseMetadata, files: impl Fn(FileId) -> Option<&'f 
             let before = text.get(..start).unwrap_or_default().trim_ascii_end();
             let before = before.strip_suffix(b"(").unwrap_or_default().trim_ascii_end();
             let after = text.get(end..).unwrap_or_default().trim_ascii_start();
-            let guard = [&b"class_exists"[..], b"interface_exists", b"trait_exists", b"enum_exists"].iter().any(|f| {
+            let guard = [&b"class_exists"[..], b"interface_exists", b"trait_exists", b"enum_exists", b"method_exists", b"property_exists"].iter().any(|f| {
                 before.strip_suffix(*f).is_some_and(|b| !b.last().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$' || *c == b'>' || *c == b':'))
             });
             if guard && after.strip_prefix(b"::").is_some_and(|a| a.trim_ascii_start().get(..5).is_some_and(|k| k.eq_ignore_ascii_case(b"class"))) {
@@ -541,6 +542,21 @@ fn review<'f>(codebase: &CodebaseMetadata, files: impl Fn(FileId) -> Option<&'f 
                 fixed.level = i.level;
                 return Review::Replace(fixed);
             }
+            // Absent du type déclaré (interface, classe mère), mais déclaré par un sous-type :
+            // l'appel marche quand l'objet est de ce sous-type (fabrique qui renvoie une
+            // interface, `appendChild()` qui renvoie le `DOMElement` reçu) ; un doute, pas une
+            // erreur sûre. Note lue par Tenet.
+            if !codebase.trait_exists(class.as_bytes())
+                && let Some(sub) = subtype_with(codebase, class, member, method)
+            {
+                return Review::Replace(i.clone().with_note(format!("{SUBTYPE_NOTE}{sub}")));
+            }
+            // `$v` restreint à une autre classe par une assertion de PHPUnit plus haut.
+            if let Some(file) = files(at.span.file_id)
+                && asserted_elsewhere(file.contents.as_ref(), at.span.start.offset as usize, class)
+            {
+                return Review::Drop;
+            }
             if codebase.trait_exists(class.as_bytes()) {
                 let has = |c: &[u8]| {
                     let Some(meta) = codebase.get_class_like(c) else { return false };
@@ -584,8 +600,144 @@ fn review<'f>(codebase: &CodebaseMetadata, files: impl Fn(FileId) -> Option<&'f 
             }
             Review::Keep
         }
+        // La fonction finit par `$this->markTestSkipped(…)` (ou `fail`, `markTestIncomplete`) :
+        // `never` dans PHPUnit, que Mago ne voit pas quand PHPUnit n'est pas installé.
+        "missing-return-statement" if !codebase.class_like_exists(b"PHPUnit\\Framework\\TestCase") => {
+            let Some(file) = files(at.span.file_id) else { return Review::Keep };
+            if ends_with_phpunit_never(file.contents.as_ref(), at.span.end.offset as usize) { Review::Drop } else { Review::Keep }
+        }
         _ => Review::Keep,
     }
+}
+
+/// Note d'un membre absent du type déclaré mais déclaré par un sous-type (suivie de son nom).
+const SUBTYPE_NOTE: &str = "declared-by-subtype:";
+
+/// Une classe descendante de `class` (qui l'étend ou l'implémente) qui déclare ce membre.
+fn subtype_with(codebase: &CodebaseMetadata, class: &str, member: &str, method: bool) -> Option<String> {
+    let p = format!("${member}");
+    codebase
+        .get_all_descendants(class.as_bytes())
+        .iter()
+        .filter_map(|d| codebase.get_class_like(d.as_bytes()))
+        .find(|m| if method { codebase.method_exists(m.original_name.as_bytes(), member.as_bytes()) } else { codebase.property_exists(m.original_name.as_bytes(), p.as_bytes()) })
+        .map(|m| m.original_name.to_string())
+}
+
+/// Méthodes de PHPUnit qui ne reviennent jamais (elles lèvent une exception).
+const PHPUNIT_NEVER: &[&[u8]] = &[b"marktestskipped", b"marktestincomplete", b"fail"];
+
+/// Le corps de la fonction qui commence après `from` (son premier `{` qui suit) finit-il par un
+/// appel à une méthode de PHPUnit qui ne revient jamais (`$this->fail(…)`, `self::…`, `static::…`) ?
+fn ends_with_phpunit_never(text: &[u8], from: usize) -> bool {
+    let Some(open) = text.get(from..).and_then(|t| t.iter().position(|b| *b == b'{')).map(|i| from + i) else { return false };
+    // L'accolade fermante, chaînes et commentaires sautés.
+    let (mut depth, mut i, mut close) = (0usize, open, None);
+    while i < text.len() {
+        match text[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < text.len() && text[i] != q {
+                    if text[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if text.get(i + 1) == Some(&b'/') => {
+                while i < text.len() && text[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' if text.get(i + 1) != Some(&b'[') => {
+                while i < text.len() && text[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if text.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < text.len() && &text[i..i + 2] != b"*/" {
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(close) = close else { return false };
+    let body = text[open + 1..close].trim_ascii_end();
+    let Some(body) = body.strip_suffix(b";") else { return false };
+    // La dernière instruction : après le dernier `;` ou `}` de premier niveau.
+    let start = body.iter().rposition(|b| *b == b';' || *b == b'}' || *b == b'{').map_or(0, |p| p + 1);
+    let last = body[start..].trim_ascii();
+    let call = last.strip_prefix(b"$this->").or_else(|| last.strip_prefix(b"self::")).or_else(|| last.strip_prefix(b"static::"));
+    call.and_then(|c| c.iter().position(|b| *b == b'(').map(|p| c[..p].trim_ascii().to_ascii_lowercase())).is_some_and(|name| PHPUNIT_NEVER.contains(&name.as_slice()))
+}
+
+/// La variable visée par un accès qui commence à `at` (`$v->m`, `$v?->m`) : `$v` sans le `$`.
+fn receiver(text: &[u8], at: usize) -> Option<&[u8]> {
+    let before = text.get(..at)?;
+    let before = before.strip_suffix(b"->")?;
+    let before = before.strip_suffix(b"?").unwrap_or(before);
+    let n = before.iter().rev().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b >= 0x80).count();
+    let name = &before[before.len() - n..];
+    (n > 0 && before[..before.len() - n].ends_with(b"$") && name != b"this").then_some(name)
+}
+
+/// Avant `at`, dans la même fonction, `assertInstanceOf(X::class, $v)` restreint la variable
+/// de l'accès à une classe `X` autre que `class` (sans réaffectation de `$v` entre les deux) :
+/// PHPUnit, que Mago ne connaît pas toujours, garantit le type à partir de là.
+fn asserted_elsewhere(text: &[u8], at: usize, class: &str) -> bool {
+    let Some(var) = receiver(text, at) else { return false };
+    let before = &text[..at];
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // Le début de la fonction : le dernier mot `function` (ou `fn`) avant l'accès.
+    let start = (0..before.len().saturating_sub(8))
+        .rev()
+        .find(|&i| &before[i..i + 8] == b"function" && (i == 0 || !is_word(before[i - 1])) && !before.get(i + 8).is_some_and(|b| is_word(*b)))
+        .unwrap_or(0);
+    let scope = &before[start..];
+    let short = |n: &[u8]| n.rsplit(|b| *b == b'\\').next().map(<[u8]>::to_ascii_lowercase).unwrap_or_default();
+    let reported = short(class.as_bytes());
+    let (mut narrowed, mut from) = (false, 0);
+    let mut i = 0;
+    while let Some(p) = scope[i..].windows(16).position(|w| w.eq_ignore_ascii_case(b"assertinstanceof")) {
+        let call = i + p;
+        i = call + 16;
+        let args = scope[i..].trim_ascii_start();
+        let Some(args) = args.strip_prefix(b"(") else { continue };
+        let Some(comma) = args.iter().position(|b| *b == b',') else { continue };
+        let Some(name) = args[..comma].trim_ascii().strip_suffix(b"::class") else { continue };
+        let rest = args[comma + 1..].trim_ascii_start();
+        let Some(v) = rest.strip_prefix(b"$").and_then(|r| r.strip_prefix(var)) else { continue };
+        if v.first().is_some_and(|b| is_word(*b)) || !v.trim_ascii_start().starts_with(b")") {
+            continue;
+        }
+        narrowed = short(name.trim_ascii()) != reported;
+        from = i;
+    }
+    if !narrowed {
+        return false;
+    }
+    // Réaffectée après l'assertion : le type n'est plus garanti.
+    let mut assign = b"$".to_vec();
+    assign.extend_from_slice(var);
+    let after = &scope[from..];
+    !after.windows(assign.len()).enumerate().any(|(k, w)| {
+        w == assign.as_slice() && !after.get(k + assign.len()).is_some_and(|b| is_word(*b)) && {
+            let r = after[k + assign.len()..].trim_ascii_start();
+            r.starts_with(b"=") && !r.starts_with(b"==") && !r.starts_with(b"=>")
+        }
+    })
 }
 
 /// Les classes qui utilisent ce trait, directement ou par un autre trait.

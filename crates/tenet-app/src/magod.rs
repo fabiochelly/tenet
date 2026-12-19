@@ -178,6 +178,9 @@ fn related(d: &Value) -> Vec<Related> {
 
 /// Gravité et texte d'un constat de Mago (`None` : bruit écarté). La phrase claire remplace le
 /// message anglais et ses notes, gardé en dernière note.
+/// Note de tenet-mago : membre déclaré seulement par un sous-type (suivie de son nom).
+const SUBTYPE_NOTE: &str = "declared-by-subtype:";
+
 pub fn message(d: &Value, code: &str, sure_error: bool) -> Option<(Severity, String)> {
     let original = d.get("message").and_then(Value::as_str).unwrap_or("");
     let crate::phpmsg::MagoVerdict::Keep { clear, info } = crate::phpmsg::mago(code, original) else { return None };
@@ -191,12 +194,21 @@ pub fn message(d: &Value, code: &str, sure_error: bool) -> Option<(Severity, Str
     };
     // Fichier en strict_types=1 (note de tenet-mago) : l'écart de type lève une TypeError.
     let strict = d.get("notes").and_then(Value::as_array).is_some_and(|n| n.iter().any(|n| n.as_str() == Some("strict_types=1")));
-    let strict_note = if strict { format!("\n→ {}", crate::i18n::t("declare(strict_types=1) : PHP ne convertit pas, il lève une TypeError ici")) } else { String::new() };
+    let mut strict_note = if strict { format!("\n→ {}", crate::i18n::t("declare(strict_types=1) : PHP ne convertit pas, il lève une TypeError ici")) } else { String::new() };
+    // Membre absent du type déclaré mais déclaré par un sous-type (note de tenet-mago) : l'appel
+    // marche quand l'objet est de ce sous-type ; un doute, faible.
+    let subtype = d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find_map(|n| n.strip_prefix(SUBTYPE_NOTE));
+    let severity = if let Some(sub) = subtype {
+        strict_note.push_str(&format!("\n→ {} `{sub}`", crate::i18n::t("déclaré seulement par un sous-type :")));
+        severity.min(Severity::Weak)
+    } else {
+        severity
+    };
     if let Some(c) = clear {
         return Some((severity, format!("{c} [{code}]{strict_note}\n→ Mago : {original}")));
     }
     let mut message = format!("{original} [{code}]{strict_note}");
-    for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|n| *n != "strict_types=1").take(2) {
+    for n in d.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|n| *n != "strict_types=1" && !n.starts_with(SUBTYPE_NOTE)).take(2) {
         message = format!("{message}\n→ {n}");
     }
     if let Some(h) = d.get("help").and_then(Value::as_str) {
@@ -389,4 +401,20 @@ impl Daemon {
 
 fn path_is_php(v: &Value) -> bool {
     v.get("path").and_then(Value::as_str).is_some_and(|p| p.ends_with(".php"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_declared_by_a_subtype_is_weak() {
+        let d = serde_json::json!({"level": "error", "message": "Method `body` does not exist on type `App\\Result`.", "notes": ["declared-by-subtype:App\\Raw"]});
+        let (sev, msg) = message(&d, "non-existent-method", true).unwrap();
+        assert_eq!(sev, Severity::Weak);
+        assert!(msg.contains("`App\\Raw`") && !msg.contains("declared-by-subtype"), "{msg}");
+        // Sans la note : l'erreur sûre.
+        let d = serde_json::json!({"level": "error", "message": "Method `body` does not exist on type `App\\Result`."});
+        assert_eq!(message(&d, "non-existent-method", true).unwrap().0, Severity::Error);
+    }
 }

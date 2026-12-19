@@ -22,7 +22,8 @@ fn issues(name: &str, php: &str) -> Vec<(u64, String, String)> {
             stdin.flush().unwrap();
         } else if let Some(list) = v.get("issues").and_then(|l| l.as_array()) {
             for i in list {
-                out.push((i["line"].as_u64().unwrap(), i["code"].as_str().unwrap_or("").to_string(), i["message"].as_str().unwrap_or("").to_string()));
+                let notes: Vec<&str> = i["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
+                out.push((i["line"].as_u64().unwrap(), i["code"].as_str().unwrap_or("").to_string(), format!("{} {}", i["message"].as_str().unwrap_or(""), notes.join(" "))));
             }
         } else {
             break;
@@ -41,10 +42,12 @@ fn has(list: &[(u64, String, String)], line: u64, code: &str) -> bool {
 fn classe_testee_par_class_exists_n_est_pas_une_faute() {
     let list = issues(
         "exists",
-        "<?php\nfunction f(): bool {\n    $a = class_exists(\\Absente1::class);\n    $b = \\interface_exists(Absente2::class, false);\n    $c = \\Absente3::class;\n    return $a && $b && $c !== '';\n}\n",
+        "<?php\nfunction f(): bool {\n    $a = class_exists(\\Absente1::class);\n    $b = \\interface_exists(Absente2::class, false);\n    $c = \\Absente3::class;\n    $d = \\method_exists(\\Absente4::class, 'm') || property_exists(Absente5::class, 'p');\n    return $a && $b && $c !== '' && $d;\n}\n",
     );
     assert!(!has(&list, 2, "non-existent-class-like"), "{list:?}");
     assert!(!has(&list, 3, "non-existent-class-like"), "{list:?}");
+    // method_exists() et property_exists() : false sans la classe, aucune erreur.
+    assert!(!has(&list, 5, "non-existent-class-like"), "{list:?}");
     // Hors d'un test d'existence, la classe inconnue reste signalée.
     assert!(has(&list, 4, "non-existent-class-like"), "{list:?}");
 }
@@ -98,4 +101,31 @@ fn docblock_contredit_par_la_signature_et_strict_types() {
     assert!(has(&list, 9, "invalid-return-statement"), "{list:?}");
     let strict = issues("strict", "<?php\ndeclare(strict_types=1);\nfunction b(string $h): string {\n    return sqrt(hexdec($h));\n}\n");
     assert!(strict.iter().any(|(l, c, _)| *l == 3 && c == "invalid-return-statement"), "{strict:?}");
+}
+
+#[test]
+fn assertions_de_phpunit_sans_phpunit_installe() {
+    let list = issues(
+        "phpunit",
+        "<?php\nclass A { public int $a = 1; }\nclass B { public int $b = 2; }\nfunction mk(): A|B { return new A(); }\nclass T extends \\PHPUnit\\Framework\\TestCase {\n    public function test1(): void {\n        $o = mk();\n        self::assertInstanceOf(A::class, $o);\n        echo $o->a;\n        $o = mk();\n        echo $o->a;\n    }\n    private function app(): string {\n        if (getenv('X')) return 'x';\n        $this->markTestSkipped('pas de X');\n    }\n    private function other(): string {\n        if (getenv('X')) return 'x';\n        $this->log('pas de X');\n    }\n}\n",
+    );
+    // Restreinte à A par l'assertion : `->a` existe.
+    assert!(!has(&list, 8, "non-existent-property"), "{list:?}");
+    // Réaffectée : de nouveau A|B, B n'a pas `a`.
+    assert!(has(&list, 10, "non-existent-property"), "{list:?}");
+    // markTestSkipped() ne revient jamais ; un autre appel ne termine pas la fonction.
+    assert!(!has(&list, 12, "missing-return-statement"), "{list:?}");
+    assert!(has(&list, 16, "missing-return-statement"), "{list:?}");
+}
+
+#[test]
+fn membre_declare_par_un_sous_type() {
+    let list = issues(
+        "subtype",
+        "<?php\ninterface R { public function status(): int; }\nfinal class Raw implements R { public function status(): int { return 1; } public function body(): string { return ''; } }\nfunction mk(): R { return new Raw(); }\nfunction f(): string { return mk()->body(); }\nfunction g(): string { return mk()->nope(); }\n",
+    );
+    // Déclarée par `Raw` : le constat reste, avec la note du sous-type (Tenet le rend faible).
+    assert!(list.iter().any(|(l, c, m)| *l == 4 && c == "non-existent-method" && m.contains("declared-by-subtype:Raw")), "{list:?}");
+    // Déclarée par personne : sans la note.
+    assert!(list.iter().any(|(l, c, m)| *l == 5 && c == "non-existent-method" && !m.contains("declared-by-subtype")), "{list:?}");
 }
