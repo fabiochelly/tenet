@@ -298,9 +298,37 @@ fn sql_start() -> &'static regex::Regex {
 /// schedule ») : verbe écrit comme un mot de phrase (majuscule puis minuscules) et rien
 /// d'autre que des mots et une ponctuation de phrase, aucun signe du SQL (`*`, `(`, `=`, `,`,
 /// `?`, guillemets inverses…). Une requête écrite ainsi (« Select id from t ») n'est pas lue.
+///
+/// Un SELECT dont la liste commence par trois mots nus (« Select result of rules… »), ou en
+/// aligne trois sans FROM (« Select records that has ids (id => value) »), ou « SELECT … »
+/// est aussi une phrase : dans une requête, les expressions sont séparées par des virgules
+/// ou des opérateurs.
 fn prose(text: &str) -> bool {
     let Some(v) = sql_start().captures(text).and_then(|c| c.name("verb")) else { return false };
     let word: &str = v.as_str().split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+    if word.eq_ignore_ascii_case("SELECT") {
+        static FROM: OnceLock<regex::Regex> = OnceLock::new();
+        let (_, cb) = string_content(text);
+        let list = text[v.start() + word.len()..cb.max(v.start() + word.len())].trim_start();
+        if list.starts_with('…') || list.starts_with("...") {
+            return true;
+        }
+        const KEYWORDS: &[&str] = &["FROM", "AS", "IS", "NOT", "NULL", "AND", "OR", "XOR", "DISTINCT", "ALL", "CASE", "WHEN", "THEN", "ELSE", "END", "IN", "LIKE", "BETWEEN", "TRUE", "FALSE", "UNKNOWN", "DIV", "MOD", "REGEXP", "COLLATE", "BINARY", "INTERVAL", "EXISTS"];
+        let bare = |w: &str| w.chars().all(char::is_alphabetic) && !KEYWORDS.iter().any(|k| w.eq_ignore_ascii_case(k));
+        // Trois mots nus en tête de liste ; sans FROM, n'importe où.
+        if list.split_whitespace().take(3).filter(|w| bare(w)).count() == 3 {
+            return true;
+        }
+        if !FROM.get_or_init(|| regex::Regex::new(r"(?i)\bFROM\b").unwrap()).is_match(list) {
+            let mut run = 0;
+            for w in list.split_whitespace() {
+                run = if bare(w) { run + 1 } else { 0 };
+                if run >= 3 {
+                    return true;
+                }
+            }
+        }
+    }
     let mut chars = word.chars();
     if !chars.next().is_some_and(char::is_uppercase) || !chars.all(char::is_lowercase) {
         return false;
@@ -321,6 +349,14 @@ fn dangling(content: &str) -> bool {
     let t = content.trim_end();
     if t.ends_with(['(', ',', '=', '<', '>', '+', '-', '.']) {
         return true;
+    }
+    // `INSERT INTO t (a, b)` : les colonnes seules, les valeurs viennent ensuite.
+    let head = t.trim_start().get(..7).unwrap_or("");
+    if t.ends_with(')') && (head.eq_ignore_ascii_case("INSERT ") || head.eq_ignore_ascii_case("REPLACE")) {
+        static ROWS: OnceLock<regex::Regex> = OnceLock::new();
+        if !ROWS.get_or_init(|| regex::Regex::new(r"(?i)\b(?:VALUES?|SELECT|SET)\b").unwrap()).is_match(t) {
+            return true;
+        }
     }
     let last = t.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
     const OPEN: &[&str] = &[
@@ -1794,6 +1830,11 @@ mod tests {
             "'Delete from schedule'",
             "'Select at least 2 columns for an update'",
             "'Alter the settings'",
+            "\"Select records that has ids (id => value)\"",
+            "'Select mode for config (FAST, NORMAL)'",
+            "'Select at least one departure point (A) and one arrival point (B)'",
+            "\"\"\" Select result of rules that minimizes objective\n\n    taken from the list (a, b)\"\"\"",
+            "'SELECT … or :command'",
         ] {
             assert!(!is_sql_string(no), "{no}");
         }
@@ -1808,6 +1849,9 @@ mod tests {
             "'Select * from t'",
             "'SELECT id FROM users'",
             "'select the_file from imports'",
+            "'SELECT 1 AS one'",
+            "'SELECT a IS NOT NULL'",
+            "'SELECT NOW(), LAST_INSERT_ID()'",
         ] {
             assert!(is_sql_string(yes), "{yes}");
         }
@@ -1835,6 +1879,8 @@ mod tests {
         assert!(one(Language::Php, "<?php $p = 'SELECT a FROM t WHERE';").2);
         assert!(one(Language::Php, "<?php $p = 'UPDATE ';").2);
         assert!(!one(Language::Php, "<?php $p = 'SELECT a FROM t FOR UPDATE';").2);
+        assert!(one(Language::Php, "<?php $p = 'INSERT INTO t (a, b)';").2);
+        assert!(!one(Language::Php, "<?php $p = 'INSERT INTO t (a, b) VALUES (1, 2)';").2);
         // Le texte d'une chaîne interpolée n'est pas lu à part.
         assert!(Document::new("<?php $m = \"$n SELECT * (x $y)\";", Language::Php).sql_strings().is_empty());
     }
