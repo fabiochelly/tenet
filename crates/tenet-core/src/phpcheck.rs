@@ -88,6 +88,9 @@ pub struct ClassInfo {
     pub magic_call: bool,
     pub magic_static: bool,
     pub line: usize,
+    /// Déclarée dans un espace de noms : un fichier hors espace de noms ne l'atteint par son
+    /// nom court qu'en l'important (`use`).
+    pub namespaced: bool,
 }
 
 /// Ce qu'un fichier PHP déclare.
@@ -208,6 +211,7 @@ pub fn declarations(root: Node, src: &[u8]) -> Decls {
 /// [`declarations`] sur les nœuds déjà relevés du fichier.
 pub fn declarations_flat(flat: &Flat, src: &[u8]) -> Decls {
     let mut d = Decls::default();
+    let spaces = namespaced_spans(flat.root());
     flat.walk(0, |_, n, k| {
         match k {
             "function_definition" => {
@@ -216,7 +220,8 @@ pub fn declarations_flat(flat: &Flat, src: &[u8]) -> Decls {
                 }
             }
             k if k.ends_with("_declaration") && k != "method_declaration" => {
-                if let Some(c) = class_info(n, src) {
+                if let Some(mut c) = class_info(n, src) {
+                    c.namespaced = spaces.iter().any(|r| r.contains(&n.start_byte()));
                     d.classes.push(c);
                 }
             }
@@ -225,6 +230,24 @@ pub fn declarations_flat(flat: &Flat, src: &[u8]) -> Decls {
         true
     });
     d
+}
+
+/// Les étendues d'un fichier sous un espace de noms nommé : le bloc de `namespace A { … }`, ou
+/// ce qui suit `namespace A;` jusqu'à la déclaration suivante.
+fn namespaced_spans(root: Node) -> Vec<Range<usize>> {
+    let mut c = root.walk();
+    let defs: Vec<Node> = root.named_children(&mut c).filter(|n| kind(n) == "namespace_definition").collect();
+    let mut out = Vec::new();
+    for (i, n) in defs.iter().enumerate() {
+        if field(*n, "name").is_none() {
+            continue; // `namespace { … }` : l'espace global
+        }
+        match field(*n, "body") {
+            Some(b) => out.push(b.byte_range()),
+            None => out.push(n.end_byte()..defs.get(i + 1).map_or(usize::MAX, |x| x.start_byte())),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- noms natifs
@@ -348,6 +371,69 @@ impl<'a> Ctx<'a> {
 
     fn class_exists(&self, k: &str) -> bool {
         self.namespaced || self.guarded("class_exists", k) || !self.look.classes(k).is_empty() || natives().classes.contains(k) || self.look.in_vendor(k) || self.imported.contains(k)
+    }
+
+    /// Le nom court `k`, écrit dans un fichier hors espace de noms sans être importé, ne désigne
+    /// que des classes déclarées dans un espace de noms : PHP cherche `\k`, que le projet ne
+    /// déclare pas. Un `class_alias()` peut pourtant la fournir : on ne sait pas laquelle c'est.
+    fn only_namespaced(&self, k: &str) -> bool {
+        let defs = self.look.classes(k);
+        !defs.is_empty()
+            && defs.iter().all(|c| c.namespaced)
+            && !self.imported.contains(k)
+            && !natives().classes.contains(k)
+            && !self.look.in_vendor(k)
+            && !self.guarded("class_exists", k)
+    }
+
+    /// L'appel `call` (fonction, `A::m()`, `$this->m()`) vise une fonction ou une méthode du
+    /// projet déclarée `: never` : il ne rend jamais la main. Recherche par nom court, comme les
+    /// fichiers d'un espace de noms importent ce qu'ils appellent.
+    fn never_returns(&self, call: Node) -> bool {
+        let src = self.src;
+        let never = |f: &FnInfo| f.returns.as_deref().is_some_and(|r| r.trim().eq_ignore_ascii_case("never"));
+        let (class, m) = match kind(call) {
+            "function_call_expression" => {
+                let Some(f) = field(call, "function").filter(|f| matches!(kind(f), "name" | "qualified_name")) else { return false };
+                let defs = self.look.functions(&key(text(f, src)));
+                return !defs.is_empty() && defs.iter().all(|d| never(d));
+            }
+            "scoped_call_expression" => {
+                let (Some(scope), Some(m)) = (field(call, "scope"), field(call, "name")) else { return false };
+                let raw = text(scope, src).trim();
+                let class = match raw.to_ascii_lowercase().as_str() {
+                    "self" | "static" => enclosing_class(self.flat, call).and_then(|c| field(c, "name")).map(|n| key(text(n, src))),
+                    "parent" => return false,
+                    _ if matches!(kind(scope), "name" | "qualified_name") => Some(key(raw)),
+                    _ => None,
+                };
+                (class, m)
+            }
+            "member_call_expression" => {
+                let (Some(obj), Some(m)) = (field(call, "object"), field(call, "name")) else { return false };
+                if text(obj, src) != "$this" {
+                    return false;
+                }
+                (enclosing_class(self.flat, call).and_then(|c| field(c, "name")).map(|n| key(text(n, src))), m)
+            }
+            _ => return false,
+        };
+        let (Some(class), m) = (class, text(m, src)) else { return false };
+        // La classe, puis ses ancêtres connus : la première qui déclare la méthode décide.
+        let mut todo = vec![class];
+        let mut seen = HashSet::new();
+        while let Some(k) = todo.pop() {
+            if !seen.insert(k.clone()) || seen.len() > 64 {
+                break;
+            }
+            let defs = self.look.classes(&k);
+            let hits: Vec<&MethodInfo> = defs.iter().flat_map(|c| c.methods.iter().filter(|x| x.f.name.eq_ignore_ascii_case(m))).collect();
+            if !hits.is_empty() {
+                return hits.iter().all(|h| never(&h.f));
+            }
+            todo.extend(defs.iter().filter_map(|c| c.parent.as_deref().map(key)));
+        }
+        false
     }
 
     /// Les déclarations de la classe et de tous ses ancêtres et traits ; `None` si une partie
@@ -684,6 +770,10 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
                 cx.push(scope.byte_range(), Level::Warning, "unknown-class", vec![text(scope, src).to_string()]);
                 return;
             }
+            if explicit && cx.only_namespaced(&ck) {
+                cx.push(scope.byte_range(), Level::Weak, "unknown-class", vec![text(scope, src).to_string()]);
+                return;
+            }
             let m = text(mname, src);
             let label = format!("{}::{m}()", text(scope, src));
             match cx.method(&ck, m, true) {
@@ -752,6 +842,10 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
                 cx.push(scope.byte_range(), Level::Warning, "unknown-class", vec![text(scope, src).to_string()]);
                 return;
             }
+            if explicit && cx.only_namespaced(&ck) {
+                cx.push(scope.byte_range(), Level::Weak, "unknown-class", vec![text(scope, src).to_string()]);
+                return;
+            }
             if cx.has_const(&ck, c) == Some(false) {
                 cx.push(cname.byte_range(), Level::Error, "unknown-constant", vec![c.to_string(), text(scope, src).to_string()]);
             }
@@ -771,6 +865,10 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
             };
             if explicit && !cx.class_exists(&ck) && !reserved(&ck) && !n.has_error() {
                 cx.push(cls.byte_range(), Level::Warning, "unknown-class", vec![raw.to_string()]);
+                return;
+            }
+            if explicit && cx.only_namespaced(&ck) {
+                cx.push(cls.byte_range(), Level::Weak, "unknown-class", vec![raw.to_string()]);
                 return;
             }
             let defs = cx.look.classes(&ck);
@@ -942,7 +1040,9 @@ pub fn check_flat(flat: &Flat, src: &[u8], look: &dyn Lookup) -> Vec<Finding> {
         _ => true,
     };
     crate::phpflow::check_flat(flat, src, row_may_fail, &mut cx.out);
-    crate::phplogic::check_flat(flat, src, &mut cx.out);
+    let mut logic = Vec::new();
+    crate::phplogic::check_flat_with(flat, src, &|call| cx.never_returns(call), &mut logic);
+    cx.out.extend(logic);
     crate::apiknow::check_flat(flat, src, &mut cx.out);
     if let Some(n) = look.norms() {
         crate::beliefs::check_flat(flat, src, n, &mut cx.out);
@@ -1105,6 +1205,43 @@ pub(crate) mod tests {
                 (n.what, at, n.arg)
             })
             .collect()
+    }
+
+    /// `code` vérifié avec, en plus de ses déclarations, celles d'un autre fichier `other`.
+    fn run_with(other: &str, code: &str) -> Vec<(&'static str, Level, String)> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::syntax::php_language()).unwrap();
+        let lib = parser.parse(other, None).unwrap();
+        let tree = parser.parse(code, None).unwrap();
+        let mut d = declarations(lib.root_node(), other.as_bytes());
+        d.classes.extend(declarations(tree.root_node(), code.as_bytes()).classes);
+        let look = Mem { d };
+        check(tree.root_node(), code.as_bytes(), &look).into_iter().map(|f| (f.code, f.level, code[f.range].to_string())).collect()
+    }
+
+    #[test]
+    fn global_name_does_not_reach_a_namespaced_class() {
+        let lib = "<?php\nnamespace App\\Core;\nfinal class Db { public function run(int $x) {} }\n";
+        let braced = "<?php\nnamespace App\\Core { class Db { public function run(int $x) {} } }\nnamespace { class Other {} }\n";
+        // Hors espace de noms, `db` est `\db` : pas la classe `App\Core\Db`. Ni « méthode
+        // inconnue », ni « pas statique », ni arité : la classe elle-même manque (un alias peut
+        // la fournir : faible).
+        let code = "<?php\ndb::rows('x');\ndb::run();\nnew Db();\ndb::X;\n";
+        for l in [lib, braced] {
+            let r = run_with(l, code);
+            assert_eq!(r, vec![
+                ("unknown-class", Level::Weak, "db".to_string()),
+                ("unknown-class", Level::Weak, "db".to_string()),
+                ("unknown-class", Level::Weak, "Db".to_string()),
+                ("unknown-class", Level::Weak, "db".to_string()),
+            ]);
+        }
+        // Importée : c'est bien elle.
+        let r = run_with(lib, "<?php\nuse App\\Core\\Db;\ndb::rows('x');\n");
+        assert_eq!(r, vec![("unknown-method", Level::Error, "rows".to_string())]);
+        // L'espace global de `namespace { … }` : la classe y est atteinte par son nom.
+        let r = run_with(braced, "<?php\nother::nope();\n");
+        assert_eq!(r, vec![("unknown-method", Level::Error, "nope".to_string())]);
     }
 
     #[test]
