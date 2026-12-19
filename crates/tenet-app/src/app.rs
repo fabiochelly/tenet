@@ -2480,7 +2480,10 @@ impl App {
             self.tree.expanded.retain(|e| !e.starts_with(r) || e.exists());
         }
         self.tree_sel.clear();
-        // L'index, ses usages et ses inspections oublient les fichiers supprimés.
+        // L'index, ses usages, ses inspections et Mago oublient les fichiers supprimés.
+        for r in roots.iter().filter(|r| !r.exists()) {
+            self.magod.delete(r);
+        }
         self.indexer.refresh(&self.root, &self.settings, &self.excluded);
         self.prune_vanished_diags();
         self.message = Some(if errors.is_empty() {

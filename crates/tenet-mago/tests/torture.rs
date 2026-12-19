@@ -412,6 +412,33 @@ fn fichier_deplace_hors_de_tenet() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Un fichier dont un onglet avait envoyé le texte, supprimé puis relu (`{"path"}`), et un
+/// dossier supprimé d'un seul message (`{"delete"}`) : leurs fichiers sortent de l'analyse
+/// (le texte d'éditeur ne les garde pas en vie), comme pour un programme neuf.
+#[test]
+fn fichier_et_dossier_supprimes() {
+    let root = std::env::temp_dir().join(format!("tenet-mago-deleted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("a.php"), "<?php\nfunction f(): int { return (new B())->n() + (new C())->n(); }\n").unwrap();
+    std::fs::write(root.join("b.php"), "<?php\nclass B { public function n(): int { return 1; } }\n").unwrap();
+    std::fs::write(root.join("sub/deep/c.php"), "<?php\nclass C { public function n(): int { return 1; } }\n").unwrap();
+    let mut d = Daemon::start(&root);
+    d.send(json!({ "path": root.join("b.php"), "text": "<?php\nclass B { public function n(): int { return 2; } }\n" }));
+    std::fs::remove_file(root.join("b.php")).unwrap();
+    d.send(json!({ "path": root.join("b.php") }));
+    std::fs::remove_dir_all(root.join("sub")).unwrap();
+    d.send(json!({ "delete": root.join("sub") }));
+    let a = root.join("a.php");
+    let missing = d.issues.get(&a).map_or(0, |l| l.iter().filter(|x| x.contains("non-existent-class")).count());
+    assert_eq!(missing, 2, "{:?}", d.issues);
+    let got = d.issues.clone();
+    drop(d);
+    assert_eq!(got, fresh(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn torture_courte() {
     for seed in 1..=2 {

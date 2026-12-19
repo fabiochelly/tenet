@@ -14,7 +14,7 @@
 //! Entrée, une ligne JSON par message :
 //! - `{"path": "/abs/x.php", "text": "…"}` : contenu d'un éditeur, même non enregistré ;
 //! - `{"path": "/abs/x.php"}` : relire le fichier sur le disque ;
-//! - `{"delete": "/abs/x.php"}`.
+//! - `{"delete": "/abs/x.php"}` (ou un dossier : tous ses fichiers).
 //!
 //! Sortie, une ligne JSON par message :
 //! - `{"ready": fichiers, "ms": durée}` après la première analyse, avant ses constats ;
@@ -974,6 +974,12 @@ fn main() {
         let mut listed: HashSet<FileId> = HashSet::new();
         let mut touched: HashSet<FileId> = HashSet::new();
         for msg in first.into_iter().chain(rx.try_iter()) {
+            // Relire un fichier qui n'existe plus : il est supprimé (même s'il avait un texte
+            // d'éditeur, que le disque ne remplaçait plus).
+            let msg = match msg {
+                Msg::Text(p, None) if std::fs::symlink_metadata(&p).is_err() => Msg::Delete(p),
+                m => m,
+            };
             match msg {
                 Msg::Text(path, text) => {
                     let from_editor = text.is_some();
@@ -1048,16 +1054,23 @@ fn main() {
                     }
                 }
                 Msg::Delete(path) => {
+                    // Un fichier, ou tout un dossier (supprimé dans l'explorateur de Tenet).
+                    let gone: Vec<(FileId, PathBuf)> = match db.get_by_path(&path) {
+                        Ok(f) => vec![(f.id, path.clone())],
+                        Err(_) => db.files().filter(|f| f.file_type == FileType::Host).filter_map(|f| f.path.as_ref().filter(|p| p.starts_with(&path)).map(|p| (f.id, p.clone()))).collect(),
+                    };
                     stamps.remove(&path);
                     edited.remove(&path);
-                    if let Ok(f) = db.get_by_path(&path) {
-                        db.delete(f.id);
-                        readable.remove(&f.id);
-                        if unreadable.remove(&f.id).is_some() {
-                            touched.insert(f.id);
+                    for (id, p) in gone {
+                        stamps.remove(&p);
+                        edited.remove(&p);
+                        db.delete(id);
+                        readable.remove(&id);
+                        if unreadable.remove(&id).is_some() {
+                            touched.insert(id);
                         }
-                        if listed.insert(f.id) {
-                            changed.push(f.id);
+                        if listed.insert(id) {
+                            changed.push(id);
                         }
                     }
                 }
