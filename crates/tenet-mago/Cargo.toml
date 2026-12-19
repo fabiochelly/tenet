@@ -15,6 +15,7 @@ mago-php-version = "=1.65.1"
 mago-syntax = "=1.65.1"
 mago-allocator = "=1.65.1"
 mago-span = "=1.65.1"
+mago-codex = "=1.65.1"
 serde_json = "1.0.157"
 zstd = "0.13"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

@@ -29,6 +29,8 @@ use std::time::Instant;
 
 use mago_database::file::{File, FileId, FileType};
 use mago_analyzer::plugin::{HookResult, IssueFilterDecision, IssueFilterHook, Provider, ProviderMeta};
+use mago_codex::metadata::CodebaseMetadata;
+use mago_codex::symbol::SymbolKind;
 use mago_database::DatabaseReader;
 use mago_orchestrator::config::OrchestratorConfiguration;
 use mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService;
@@ -251,11 +253,19 @@ impl Unreadable {
 
     /// Ses constats, convertis : erreurs de syntaxe, puis ceux de la version analysée qui le
     /// désignent (`collections` : tous ceux du projet).
-    fn issues<'a>(&self, db: &mago_database::ReadDatabase, collections: impl Iterator<Item = &'a IssueCollection>, hidden: &Hidden) -> Vec<Ready> {
+    fn issues<'a>(&self, codebase: &CodebaseMetadata, db: &mago_database::ReadDatabase, collections: impl Iterator<Item = &'a IssueCollection>, hidden: &Hidden) -> Vec<Ready> {
         let files = |id: FileId| if id == self.file.id { Some(&self.file) } else { db.get_ref(&id).ok() };
+        // Les constats sont revus sur le texte analysé (positions d'origine), puis déplacés.
+        let analysed_files = |id: FileId| db.get_ref(&id).ok();
         let mut out: Vec<Ready> = self.errors.iter().filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(files, i, Some)).collect();
-        let analysed = collections.flat_map(IssueCollection::iter).filter(|i| primary(i).is_some_and(|a| a.span.file_id == self.file.id));
-        out.extend(analysed.filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(files, i, |s| self.map(s))));
+        for group in collections {
+            let mine = |i: &Issue| primary(i).is_some_and(|a| a.span.file_id == self.file.id);
+            out.extend(group.iter().filter(|i| mine(i) && !hidden.hides(i)).filter_map(|i| match review(codebase, analysed_files, group, i) {
+                Review::Keep => issue_json(files, i, |s| self.map(s)),
+                Review::Drop => None,
+                Review::Replace(fixed) => issue_json(files, &fixed, |s| self.map(s)),
+            }));
+        }
         out
     }
 }
@@ -405,6 +415,160 @@ fn issue_json<'f>(files: impl Fn(FileId) -> Option<&'f File>, i: &Issue, map: im
     Some(Ready { file: s.file_id, at: (line, col), json: out.into_boxed_str() })
 }
 
+/// Ce que tenet fait d'un constat de Mago (voir `review`).
+enum Review {
+    Keep,
+    Drop,
+    Replace(Issue),
+}
+
+/// Le texte d'une zone de son fichier.
+fn span_text(file: &File, span: Span) -> &[u8] {
+    file.contents.get(span.start.offset as usize..span.end.offset as usize).unwrap_or_default()
+}
+
+/// Le membre (méthode, propriété) et le type d'un constat « n'existe pas » : `Method `m` does not
+/// exist on type `T``, `Property `$p` does not exist on class `T``, `Static property…`.
+fn missing_member(message: &str) -> Option<(&str, &str)> {
+    let member = message.split('`').nth(1)?.trim_start_matches('$');
+    let on = message.split_once(" does not exist on ")?.1;
+    Some((member, on.split('`').nth(1)?))
+}
+
+/// Les constats de Mago revus avant l'envoi, là où il se trompe sur du code valide :
+/// - un nom de classe passé à `class_exists()` (et `interface_`, `trait_`, `enum_exists`) : le
+///   code teste justement qu'elle existe, `X::class` ne la charge pas ;
+/// - une méthode ou une propriété choisie par une chaîne qui n'est pas une constante
+///   (`$this->$name()`) : Mago en signale le préfixe littéral (`'_parse' . $type` donne « _parse »
+///   inconnue) alors qu'il dit lui-même ne pas pouvoir connaître le nom (`string-member-selector`) ;
+/// - `$this->m()` dans un trait : Mago cherche `m` dans le trait seul ; PHP l'appelle sur la
+///   classe qui l'utilise. Il est tu quand toutes les classes qui utilisent le trait l'ont (ou une
+///   ascendance inconnue, comme Mago pour une classe) ; sans utilisatrice, il reste ;
+/// - membre d'une exception attrapée par un `catch` de type inconnu, que Mago prend pour
+///   `Throwable` : la cause, le type inconnu, est déjà signalée sur le `catch` ;
+/// - `X::m()` où la classe `X` n'existe pas : Mago dit la méthode inconnue, c'est la classe qui
+///   manque ; le constat le dit, sur le nom de la classe.
+fn review<'f>(codebase: &CodebaseMetadata, files: impl Fn(FileId) -> Option<&'f File>, group: &IssueCollection, i: &Issue) -> Review {
+    let Some(code) = i.code.as_deref() else { return Review::Keep };
+    let Some(at) = primary(i) else { return Review::Keep };
+    match code {
+        "non-existent-class-like" => {
+            let Some(file) = files(at.span.file_id) else { return Review::Keep };
+            let text = file.contents.as_ref();
+            let (start, end) = (at.span.start.offset as usize, at.span.end.offset as usize);
+            let before = text.get(..start).unwrap_or_default().trim_ascii_end();
+            let before = before.strip_suffix(b"(").unwrap_or_default().trim_ascii_end();
+            let after = text.get(end..).unwrap_or_default().trim_ascii_start();
+            let guard = [&b"class_exists"[..], b"interface_exists", b"trait_exists", b"enum_exists"].iter().any(|f| {
+                before.strip_suffix(*f).is_some_and(|b| !b.last().is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$' || *c == b'>' || *c == b':'))
+            });
+            if guard && after.strip_prefix(b"::").is_some_and(|a| a.trim_ascii_start().get(..5).is_some_and(|k| k.eq_ignore_ascii_case(b"class"))) {
+                return Review::Drop;
+            }
+            Review::Keep
+        }
+        "non-existent-method" | "non-existent-property" => {
+            // Nom choisi par une chaîne non constante.
+            if group.iter().any(|o| o.code.as_deref() == Some("string-member-selector") && primary(o).is_some_and(|a| a.span == at.span)) {
+                return Review::Drop;
+            }
+            let Some((member, class)) = missing_member(&i.message) else { return Review::Keep };
+            let method = code == "non-existent-method";
+            if !codebase.class_like_exists(class.as_bytes()) {
+                if !method {
+                    return Review::Keep;
+                }
+                let span = i.annotations.iter().find(|a| !a.is_primary()).map_or(at.span, |a| a.span);
+                let mut fixed = Issue::error(format!("Class `{class}` not found."))
+                    .with_code("non-existent-class")
+                    .with_annotation(mago_reporting::Annotation::primary(span));
+                fixed.level = i.level;
+                return Review::Replace(fixed);
+            }
+            if codebase.trait_exists(class.as_bytes()) {
+                let has = |c: &[u8]| {
+                    let Some(meta) = codebase.get_class_like(c) else { return false };
+                    if meta.has_incomplete_hierarchy() {
+                        return true;
+                    }
+                    if method {
+                        codebase.method_exists(c, member.as_bytes()) || codebase.method_exists(c, b"__call") || codebase.method_exists(c, b"__callStatic")
+                    } else {
+                        // Les propriétés sont rangées avec leur `$`.
+                        let p = format!("${member}");
+                        codebase.property_exists(c, p.as_bytes()) || codebase.magic_property_exists(c, p.as_bytes()) || codebase.method_exists(c, b"__get")
+                    }
+                };
+                let users = trait_users(codebase, class.as_bytes());
+                if !users.is_empty() && users.iter().all(|c| has(c)) {
+                    return Review::Drop;
+                }
+                return Review::Keep;
+            }
+            // Exception d'un `catch` au type inconnu, prise pour `Throwable`.
+            if class == "Throwable"
+                && let Some(obj) = i.annotations.iter().find(|a| !a.is_primary())
+                && let Some(file) = files(obj.span.file_id)
+                && let var = span_text(file, obj.span)
+                && var.starts_with(b"$")
+            {
+                let catch = group
+                    .iter()
+                    .filter(|o| o.code.as_deref() == Some("non-existent-catch-type"))
+                    .filter_map(primary)
+                    .filter(|a| a.span.file_id == obj.span.file_id && a.span.end.offset <= obj.span.start.offset)
+                    .max_by_key(|a| a.span.end.offset);
+                if let Some(c) = catch {
+                    let rest = file.contents.get(c.span.end.offset as usize..).unwrap_or_default();
+                    let head = &rest[..rest.iter().position(|b| *b == b')').unwrap_or(rest.len())];
+                    if head.trim_ascii_end().ends_with(var) {
+                        return Review::Drop;
+                    }
+                }
+            }
+            Review::Keep
+        }
+        _ => Review::Keep,
+    }
+}
+
+/// Les classes qui utilisent ce trait, directement ou par un autre trait.
+fn trait_users(codebase: &CodebaseMetadata, name: &[u8]) -> Vec<Vec<u8>> {
+    let mut traits = vec![name.to_ascii_lowercase()];
+    let mut users = Vec::new();
+    let mut k = 0;
+    while k < traits.len() {
+        let t = traits[k].clone();
+        k += 1;
+        for meta in codebase.class_likes.values() {
+            if meta.used_traits.iter().any(|u| u.as_bytes().eq_ignore_ascii_case(&t)) {
+                let n = meta.name.as_bytes().to_ascii_lowercase();
+                if meta.kind == SymbolKind::Trait {
+                    if !traits.contains(&n) {
+                        traits.push(n);
+                    }
+                } else if !users.contains(&n) {
+                    users.push(n);
+                }
+            }
+        }
+    }
+    users
+}
+
+/// Les constats d'un groupe, revus (`review`) et convertis.
+fn convert_group<'f>(codebase: &CodebaseMetadata, files: impl Fn(FileId) -> Option<&'f File> + Copy, group: &IssueCollection, hidden: &Hidden, map: impl Fn(Span) -> Option<Span> + Copy) -> Vec<Ready> {
+    group
+        .iter()
+        .filter(|i| !hidden.hides(i))
+        .filter_map(|i| match review(codebase, files, group, i) {
+            Review::Keep => issue_json(files, i, map),
+            Review::Drop => None,
+            Review::Replace(fixed) => issue_json(files, &fixed, map),
+        })
+        .collect()
+}
+
 /// Dossiers et fichiers ignorés par git (journaux, caches, copies locales), chemins relatifs à la racine.
 fn git_ignored(root: &Path) -> Vec<String> {
     let Ok(out) = std::process::Command::new("git")
@@ -544,7 +708,8 @@ fn main() {
                     fresh.push((key, issues));
                 }
             }
-            let convert = |key, issues: &Arc<IssueCollection>| (key, Group::new(Arc::clone(issues), issues.iter().filter(|i| !hidden.hides(i)).filter_map(|i| issue_json(|id| db.get_ref(&id).ok(), i, Some)).collect()));
+            let codebase = service.codebase();
+            let convert = |key, issues: &Arc<IssueCollection>| (key, Group::new(Arc::clone(issues), convert_group(codebase, |id| db.get_ref(&id).ok(), issues, &hidden, Some)));
             let converted: Vec<_> = if fresh.iter().filter(|(_, i)| !i.is_empty()).nth(1).is_some() {
                 fresh.into_par_iter().map(|(key, issues)| convert(key, issues)).collect()
             } else {
@@ -571,7 +736,7 @@ fn main() {
         let shifted: Vec<(FileId, Vec<Ready>)> = unreadable
             .iter()
             .filter(|(id, _)| touched.contains(id))
-            .map(|(id, u)| (*id, u.issues(db, groups.values().filter(|g| g.files.contains(id)).map(|g| &*g.issues), &hidden)))
+            .map(|(id, u)| (*id, u.issues(service.codebase(), db, groups.values().filter(|g| g.files.contains(id)).map(|g| &*g.issues), &hidden)))
             .collect();
         let mut now: HashMap<FileId, Vec<&Ready>> = HashMap::new();
         for g in groups.values().filter(|g| g.files.iter().any(|f| touched.contains(f))) {
@@ -588,6 +753,8 @@ fn main() {
             let mut new = now.remove(&id).unwrap_or_default();
             // Ordre fixe (position, puis texte) : l'empreinte ne change pas avec l'ordre des groupes.
             new.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.json.cmp(&b.json)));
+            // Mago signale parfois deux fois le même constat (appel statique dans une expression).
+            new.dedup_by(|a, b| a.json == b.json);
             let issues = new.iter().map(|r| &*r.json).collect::<Vec<_>>().join(",");
             let print = xxhash_rust::xxh3::xxh3_128(issues.as_bytes());
             if sent.get(&id).map_or(new.is_empty(), |(_, old)| *old == print) {
