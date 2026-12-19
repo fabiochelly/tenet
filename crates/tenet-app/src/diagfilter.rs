@@ -253,6 +253,18 @@ fn false_where_object_needed(code: &str, first: &str) -> bool {
     code == "false-argument" && first.split('`').skip(1).step_by(2).last().is_some_and(|t| !t.contains('|') && matches!(type_kind(t), Some('a' | 'o')))
 }
 
+/// `match` sans `default` sur un sujet ouvert (`string`, `int`, `mixed`) : aucun ensemble de cas
+/// ne peut l'épuiser, l'`UnhandledMatchError` des autres valeurs est voulue (une action inconnue
+/// refusée). Une énumération, un booléen ou une union de littéraux, eux, s'épuisent : un cas
+/// oublié y est un vrai bogue.
+fn open_match_subject(first: &str) -> bool {
+    let Some(t) = first.split_once("of type `").and_then(|(_, r)| r.split_once('`')).map(|(t, _)| t.trim()) else { return false };
+    if t.contains('|') || t.contains('(') || t.contains('\'') || t.contains('"') || matches!(t, "bool" | "true" | "false") {
+        return false;
+    }
+    t == "mixed" || type_kind(t) == Some('s')
+}
+
 /// Un paramètre de gabarit de docblock (`TKey`, `T`) pris pour une classe.
 fn template_name(t: &str) -> bool {
     !t.contains('\\') && ((t.len() == 1 && t.chars().all(|c| c.is_ascii_uppercase())) || (t.len() > 1 && t.starts_with('T') && t[1..].starts_with(|c: char| c.is_ascii_uppercase()) && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
@@ -528,7 +540,8 @@ impl Rules {
                             let maybe = (code == "invalid-callable" && first.contains("`null`"))
                                 || (code == "docblock-type-mismatch" && !docblock_disjoint(first))
                                 || (code == "variable.undefined" && (first.contains("might not") || first.contains("peut-être")))
-                                || (matches!(code, "non-existent-class-like" | "class.notfound" | "p1009") && quoted(first).any(template_name));
+                                || (matches!(code, "non-existent-class-like" | "class.notfound" | "p1009") && quoted(first).any(template_name))
+                                || (code == "match-not-exhaustive" && open_match_subject(first));
                             if !keep || maybe {
                                 d.severity = Severity::Weak;
                             }
@@ -978,6 +991,15 @@ mod tests {
         assert_eq!(sev(msg(1, Severity::Error, "Class `App\\Repo` does not implement the abstract method `all`. [unimplemented-abstract-method]", "Mago")), Some(Severity::Error));
         assert_eq!(sev(msg(1, Severity::Error, "'App\\Repo' does not implement method 'all' [P1037]", "intelephense")), Some(Severity::Error));
         assert_eq!(sev(msg(1, Severity::Warning, "Non-exhaustive `match` expression: subject of type `enum(App\\Status)` is not fully handled. [match-not-exhaustive]", "Mago")), Some(Severity::Warning));
+        // Sujet ouvert (une chaîne, un entier) : aucun ensemble de cas ne l'épuise, l'erreur des
+        // autres valeurs est voulue.
+        for t in ["string", "int", "mixed", "non-empty-string"] {
+            let m = format!("Non-exhaustive `match` expression: subject of type `{t}` is not fully handled. [match-not-exhaustive]");
+            assert_eq!(sev(msg(1, Severity::Warning, &m, "Mago")), Some(Severity::Weak), "{t}");
+        }
+        // Union de littéraux ou booléen : épuisable, un cas oublié reste signalé.
+        assert_eq!(sev(msg(1, Severity::Warning, "Non-exhaustive `match` expression: subject of type `'a'|'b'` is not fully handled. [match-not-exhaustive]", "Mago")), Some(Severity::Warning));
+        assert_eq!(sev(msg(1, Severity::Warning, "Non-exhaustive `match` expression: subject of type `bool` is not fully handled. [match-not-exhaustive]", "Mago")), Some(Severity::Warning));
         // Le null « certain » de Mago, seul : faible (faux sur des bibliothèques, voir plus haut).
         assert_eq!(sev(msg(1, Severity::Warning, "Accès à une propriété d'une valeur toujours null [null-property-access]", "Mago")), Some(Severity::Weak));
         assert_eq!(sev(msg(1, Severity::Error, "Attempting to catch an undefined class or interface: `App\\Nope`. [non-existent-catch-type]", "Mago")), Some(Severity::Error));
