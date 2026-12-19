@@ -76,6 +76,9 @@ impl Pool {
         }
         let (project, venv) = match crate::lint::python_env(path, root) {
             Some((p, v)) => (p, Some(v)),
+            // Un venv d'un autre système : le serveur le trouverait seul et n'analyserait rien ;
+            // ligne de commande, avec le Python installé ici.
+            None if crate::lint::foreign_venv(path, root).is_some() => return None,
             None => (root.to_path_buf(), None),
         };
         // Hors du projet (fichier ouvert d'ailleurs, copie d'un fichier distant) : ligne de commande.

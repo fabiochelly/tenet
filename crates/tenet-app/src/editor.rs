@@ -94,7 +94,8 @@ impl Diagnostic {
     /// Erreur de syntaxe : le fichier ne peut pas être chargé du tout.
     pub fn breaks_syntax(&self) -> bool {
         self.severity == Severity::Error
-            // PHPStan ne classe en erreur que la syntaxe ; ruff la signale sans code.
+            // PHPStan ne classe en erreur que la syntaxe ; ruff la signale `invalid-syntax`
+            // (sans code dans ses anciennes versions).
             && (self.source == "PHPStan" || ["[]", "[syntax]", "[parse]", "[invalid-syntax]", "[syntax-error]", "[E999]", "[phpstan.parse]"].iter().any(|c| self.message.lines().next().is_some_and(|l| l.ends_with(c))))
     }
 }

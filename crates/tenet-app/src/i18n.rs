@@ -1846,6 +1846,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("`{1}()` : {3} arguments donnés, {2} attendus", "`{1}()`: {3} arguments given, {2} expected", "`{1}()`: {3} argumentos dados, {2} esperados"),
     ("`{1}` peut ne pas exister sur `{2}`", "`{1}` may not exist on `{2}`", "`{1}` puede no existir en `{2}`"),
     ("`{}` est importé mais jamais utilisé", "`{}` is imported but never used", "`{}` se importa pero nunca se usa"),
+    ("Fichier qui n'est pas en UTF-8 et ne déclare pas son encodage : Python 3 refuse de le lire. Convertissez-le en UTF-8 ou déclarez l'encodage en tête (# -*- coding: latin-1 -*-)", "File is not UTF-8 and declares no encoding: Python 3 refuses to read it. Convert it to UTF-8 or declare the encoding at the top (# -*- coding: latin-1 -*-)", "Archivo que no está en UTF-8 y no declara su codificación: Python 3 se niega a leerlo. Conviértalo a UTF-8 o declare la codificación al inicio (# -*- coding: latin-1 -*-)"),
     ("La variable `{}` reçoit une valeur jamais lue", "Variable `{}` gets a value that is never read", "La variable `{}` recibe un valor que nunca se lee"),
     ("`{}` n'est pas défini : NameError à l'exécution", "`{}` is not defined: NameError at runtime", "`{}` no está definido: NameError al ejecutar"),
     ("`{}` est redéfini avant d'avoir servi", "`{}` is redefined before being used", "`{}` se redefine antes de usarse"),

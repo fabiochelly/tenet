@@ -340,13 +340,28 @@ fn html_validate_config(root: &Path) -> PathBuf {
 
 /// L'environnement Python d'un fichier : le `.venv` (ou `venv`) le plus proche en remontant
 /// vers la racine du projet, sinon celui de `VIRTUAL_ENV`. Rend (dossier du projet, venv).
+/// Un venv inutilisable ici (voir [`venv_usable`]) est passé.
 pub fn python_env(file: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    if let Some((d, v)) = nearest_venv(file, root).filter(|(_, v)| venv_usable(v)) {
+        return Some((d, v));
+    }
+    let v = PathBuf::from(std::env::var_os("VIRTUAL_ENV")?);
+    (v.join("pyvenv.cfg").is_file() && venv_usable(&v)).then(|| (root.to_path_buf(), v))
+}
+
+/// Les venv (`.venv`, `venv`) en remontant du fichier vers la racine du projet : le premier
+/// utilisable, sinon le plus proche. Rend (dossier du projet, venv).
+fn nearest_venv(file: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut first = None;
     let mut dir = file.parent();
     while let Some(d) = dir {
         for name in [".venv", "venv"] {
             let v = d.join(name);
             if v.join("pyvenv.cfg").is_file() {
-                return Some((d.to_path_buf(), v));
+                if venv_usable(&v) {
+                    return Some((d.to_path_buf(), v));
+                }
+                first.get_or_insert((d.to_path_buf(), v));
             }
         }
         if d == root || !d.starts_with(root) {
@@ -354,8 +369,28 @@ pub fn python_env(file: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
         }
         dir = d.parent();
     }
-    let v = PathBuf::from(std::env::var_os("VIRTUAL_ENV")?);
-    v.join("pyvenv.cfg").is_file().then(|| (root.to_path_buf(), v))
+    first
+}
+
+/// Les paquets du venv sont là où Python les cherche sur ce système. Un venv créé sous
+/// Windows (`Lib\site-packages`, `Scripts\`) puis synchronisé vers Linux ou macOS n'a pas de
+/// `lib/pythonX.Y/site-packages` : ty refuse alors d'analyser tout le projet.
+pub fn venv_usable(venv: &Path) -> bool {
+    if cfg!(windows) {
+        return venv.join("Lib/site-packages").is_dir();
+    }
+    ["lib", "lib64"].iter().any(|l| {
+        std::fs::read_dir(venv.join(l)).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("python") && e.path().join("site-packages").is_dir()))
+    })
+}
+
+/// Le dossier du projet d'un fichier dont le venv est inutilisable ici (et aucun autre ne
+/// sert) : ty le trouverait seul et refuserait tout le projet.
+pub fn foreign_venv(file: &Path, root: &Path) -> Option<PathBuf> {
+    if python_env(file, root).is_some() {
+        return None;
+    }
+    nearest_venv(file, root).map(|(d, _)| d)
 }
 
 /// L'interpréteur d'un venv.
@@ -399,6 +434,12 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
             // Le venv du script (uv, python -m venv) : sinon, tous ses imports sont « introuvables ».
             if let Some((project, venv)) = python_env(path, root) {
                 cmd.current_dir(&project).arg("--project").arg(&project).arg("--python").arg(&venv);
+            } else if let Some(project) = foreign_venv(path, root) {
+                // Un venv d'un autre système : le Python installé ici à la place (sans les
+                // paquets du venv, mais le fichier est analysé).
+                if let Some(python) = crate::platform::which("python3").or_else(|| crate::platform::which("python")) {
+                    cmd.current_dir(&project).arg("--project").arg(&project).arg("--python").arg(python);
+                }
             }
             // Variables et attributs peut-être absents : désactivés par défaut, des bugs fréquents
             // (les mêmes règles que pour ty résident).
@@ -448,7 +489,12 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
     })?;
     Ok(match tool {
         "phpstan" => parse_phpstan(&value),
-        "ruff" => parse_ruff(&value),
+        "ruff" => {
+            let mut list = parse_ruff(&value);
+            let disk = if text.is_none() { std::fs::read_to_string(path).ok() } else { None };
+            crate::pypolicy::ruff(&mut list, path, text.or(disk.as_deref()).unwrap_or(""));
+            list
+        }
         "ty" => finish_ty(&value, path, root, text),
         "mago" => parse_mago(&value, text.unwrap_or("")),
         "html-validate" => {
@@ -580,6 +626,8 @@ fn parse_mago(v: &Value, text: &str) -> Vec<Diagnostic> {
 fn finish_ty(value: &Value, path: &Path, root: &Path, text: Option<&str>) -> Vec<Diagnostic> {
     let mut list = parse_ty(value);
     py_filter(&mut list, path, root, text);
+    let disk = if text.is_none() { std::fs::read_to_string(path).ok() } else { None };
+    crate::pypolicy::ty_on_disk(&mut list, path, text.or(disk.as_deref()).unwrap_or(""));
     list
 }
 
@@ -757,6 +805,28 @@ mod tests {
         let list = parse_ty(&v);
         assert_eq!(list.len(), 1);
         assert!(list[0].message.contains("unresolved-reference"));
+    }
+
+    /// Un venv créé sous Windows dans un dossier synchronisé : inutilisable ici, il n'est pas
+    /// donné à ty (qui refuserait tout le projet) ; un venv d'ici l'est.
+    #[test]
+    fn venv_from_another_system_is_set_aside() {
+        // Un venv activé passerait devant.
+        if std::env::var_os("VIRTUAL_ENV").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tenet-venv-{}", std::process::id()));
+        let file = dir.join("src/app.py");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".venv/Lib/site-packages")).unwrap();
+        std::fs::create_dir_all(dir.join(".venv/Scripts")).unwrap();
+        std::fs::write(dir.join(".venv/pyvenv.cfg"), "home = C:\\Python312\n").unwrap();
+        assert_eq!(python_env(&file, &dir), None);
+        assert_eq!(foreign_venv(&file, &dir), Some(dir.clone()));
+        std::fs::create_dir_all(dir.join(".venv/lib/python3.12/site-packages")).unwrap();
+        assert_eq!(python_env(&file, &dir), Some((dir.clone(), dir.join(".venv"))));
+        assert_eq!(foreign_venv(&file, &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

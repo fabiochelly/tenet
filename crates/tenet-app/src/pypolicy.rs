@@ -240,6 +240,125 @@ pub fn apply(list: &mut Vec<Diagnostic>, text: &str, configured: bool) {
     }
 }
 
+/// L'indentation d'une ligne (espaces et tabulations).
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+/// Une expression seule évaluée pour l'exception qu'elle lève : dans le corps d'un `try:` qui
+/// a un `except` (`try: intern` / `except NameError:`), ou d'un `with` qui attend une exception
+/// (`pytest.raises`, `assertRaises`, `contextlib.suppress`).
+fn probes_exception(lines: &[&str], at: usize) -> bool {
+    let Some(own) = lines.get(at).map(|l| indent(l)) else { return false };
+    let code = |l: &&str| !l.trim().is_empty() && !l.trim_start().starts_with('#');
+    let Some((h, header)) = lines[..at].iter().enumerate().rev().find(|(_, l)| code(l) && indent(l) < own) else { return false };
+    let head = header.trim();
+    if head.starts_with("with ") || head.starts_with("async with ") {
+        let h = head.to_ascii_lowercase();
+        return h.contains("raises(") || h.contains("raisesregex(") || h.contains("suppress(");
+    }
+    if head == "try:" {
+        let level = indent(header);
+        return lines[h + 1..].iter().find(|l| code(l) && indent(l) <= level).is_some_and(|l| indent(l) == level && l.trim_start().starts_with("except"));
+    }
+    false
+}
+
+/// ruff : ce que le texte et l'emplacement du fichier disent de certains constats.
+/// - une expression sans effet qui sert à provoquer une exception (B018) : discrète ;
+/// - un import relatif inutilisé dans un `__init__.py` (F401) : c'est ce que le paquet expose
+///   (`from .module import nom`), discret.
+pub fn ruff(list: &mut [Diagnostic], path: &Path, text: &str) {
+    let init = path.file_name().is_some_and(|n| n == "__init__.py");
+    let mut lines: Option<Vec<&str>> = None;
+    for d in list.iter_mut() {
+        match rule_of(&d.message) {
+            "B018" => {
+                let lines = lines.get_or_insert_with(|| text.lines().collect());
+                if probes_exception(lines, d.line) {
+                    d.severity = Severity::Info;
+                }
+            }
+            "F401" if init && quoted(d.message.lines().next().unwrap_or("")).first().is_some_and(|m| m.starts_with('.')) => d.severity = Severity::Info,
+            _ => {}
+        }
+    }
+}
+
+/// Le fichier déclare un encodage autre que l'UTF-8 sur sa première ou sa deuxième ligne
+/// (PEP 263 : `# -*- coding: latin-1 -*-`) : Python le lit.
+fn declares_encoding(head: &[u8]) -> bool {
+    let mut lines = head.split(|&b| b == b'\n').map(String::from_utf8_lossy);
+    let cookie = |l: &str| -> Option<String> {
+        let t = l.trim_start_matches([' ', '\t', '\x0c']);
+        if !t.starts_with('#') {
+            return None;
+        }
+        let (i, _) = t.match_indices("coding").find(|(i, _)| t[i + 6..].starts_with([':', '=']))?;
+        let name: String = t[i + 7..].trim_start_matches([' ', '\t']).chars().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+        (!name.is_empty()).then_some(name)
+    };
+    let first = lines.next().unwrap_or_default();
+    let found = cookie(&first).or_else(|| {
+        // La deuxième ligne ne compte que si la première est un commentaire ou vide.
+        let t = first.trim();
+        if t.is_empty() || t.starts_with('#') { lines.next().and_then(|l| cookie(&l)) } else { None }
+    });
+    found.is_some_and(|n| !matches!(n.to_ascii_lowercase().replace('_', "-").as_str(), "utf-8" | "utf8"))
+}
+
+/// Un module relatif (`.text`, `..pkg.mod`, `.`) importé par `file` existe sur le disque. ty ne
+/// sait pas placer un paquet rangé sous un dossier qui n'est pas un nom de module
+/// (`tools/import-analyzer/analyzer/`) : il le dit introuvable alors que Python l'importe.
+fn relative_exists(file: &Path, module: &str, line: &str) -> bool {
+    let rest = module.trim_start_matches('.');
+    let mut base = file.parent();
+    for _ in 1..module.len() - rest.len() {
+        base = base.and_then(Path::parent);
+    }
+    let Some(base) = base else { return false };
+    let found = |p: &Path| p.with_extension("py").is_file() || p.with_extension("pyi").is_file() || p.is_dir();
+    if !rest.is_empty() {
+        return found(&base.join(rest.replace('.', "/")));
+    }
+    // `from . import a, b` : chaque nom est un module du paquet ou figure dans son __init__.py.
+    let init = std::fs::read_to_string(base.join("__init__.py")).unwrap_or_default();
+    let init = Text::new(&init);
+    let Some((_, names)) = line.split_once(" import ") else { return false };
+    let names: Vec<&str> = names.split(',').map(|n| n.split(" as ").next().unwrap_or("").trim_matches(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == '\\')).collect();
+    !names.is_empty() && names.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_') && (found(&base.join(n)) || init.count.contains_key(n)))
+}
+
+/// ty : ce que le disque dit de certains constats (après [`apply`]).
+/// - « fichier illisible » (pas de l'UTF-8) : retiré si le fichier déclare son encodage (ty ne
+///   lit que l'UTF-8, Python lit l'encodage déclaré) ; sinon Python 3 refuse aussi de le lire :
+///   expliqué, au premier plan ;
+/// - un module relatif dit introuvable mais présent sur le disque : retiré.
+pub fn ty_on_disk(list: &mut Vec<Diagnostic>, path: &Path, text: &str) {
+    if !list.iter().any(|d| matches!(rule_of(&d.message), "io" | "import-not-found")) {
+        return;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    list.retain_mut(|d| match rule_of(&d.message) {
+        "io" if d.message.contains("UTF-8") => {
+            let mut head = [0u8; 1024];
+            let n = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+            if declares_encoding(&head[..n]) {
+                return false;
+            }
+            let raw = original(&d.message).trim_end_matches(" [io]").to_string();
+            d.message = format!("{} [io]\n→ ty : {raw}", crate::i18n::t("Fichier qui n'est pas en UTF-8 et ne déclare pas son encodage : Python 3 refuse de le lire. Convertissez-le en UTF-8 ou déclarez l'encodage en tête (# -*- coding: latin-1 -*-)"));
+            d.severity = d.severity.max(Severity::Warning);
+            true
+        }
+        "import-not-found" => {
+            let module = quoted(original(&d.message)).first().copied().unwrap_or("");
+            !(module.starts_with('.') && relative_exists(path, module, lines.get(d.line).copied().unwrap_or("")))
+        }
+        _ => true,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +424,75 @@ mod tests {
         assert_eq!(l[0].severity, Severity::Error);
         assert_eq!(rule_of("x: list[int] is wrong"), "");
         assert_eq!(rule_of("Expected expression"), "");
+    }
+
+    fn ruff_diag(line: usize, sev: Severity, message: &str) -> Diagnostic {
+        Diagnostic { source: "ruff", severity: sev, ..diag(line, message) }
+    }
+
+    /// Une expression évaluée pour l'exception qu'elle lève n'est pas « sans effet » ; une
+    /// vraie expression oubliée reste.
+    #[test]
+    fn ruff_useless_expression_that_probes_an_exception() {
+        let text = "try:\n    unicode\nexcept NameError:\n    unicode = str\n\ndef test(p):\n    with pytest.raises(ValueError):\n        p.size\n    with self.assertRaises(KeyError):\n        d['k']\n    p.size\n    try:\n        p.size\n    finally:\n        pass\n";
+        let mut l: Vec<Diagnostic> = [1, 7, 9, 10, 12].iter().map(|&i| ruff_diag(i, Severity::Warning, "Found useless expression. [B018]")).collect();
+        ruff(&mut l, Path::new("a.py"), text);
+        let sev: Vec<Severity> = l.iter().map(|d| d.severity).collect();
+        assert_eq!(sev, [Severity::Info, Severity::Info, Severity::Info, Severity::Warning, Severity::Warning]);
+    }
+
+    /// Un `__init__.py` expose ses modules : `from .mod import nom` n'y est pas un import oublié ;
+    /// un module tiers importé pour rien, si.
+    #[test]
+    fn ruff_reexports_in_package_init() {
+        let mut l = vec![ruff_diag(0, Severity::Weak, "`.core.run` est importé mais jamais utilisé [F401]\n→ ruff : `.core.run` imported but unused"), ruff_diag(1, Severity::Weak, "`os` est importé mais jamais utilisé [F401]\n→ ruff : `os` imported but unused")];
+        let text = "from .core import run\nimport os\n";
+        let mut other = l.clone();
+        ruff(&mut l, Path::new("pkg/__init__.py"), text);
+        assert_eq!((l[0].severity, l[1].severity), (Severity::Info, Severity::Weak));
+        ruff(&mut other, Path::new("pkg/main.py"), text);
+        assert_eq!(other[0].severity, Severity::Weak);
+    }
+
+    #[test]
+    fn encoding_declarations() {
+        assert!(declares_encoding(b"# -*- coding: latin-1 -*-\nx = 1\n"));
+        assert!(declares_encoding(b"#!/usr/bin/env python\n# vim: set fileencoding=cp1252 :\n"));
+        // Ni `coding = …` (espace avant le signe), ni sur la deuxième ligne après du code, ni UTF-8.
+        assert!(!declares_encoding(b"#coding = iso-8859-1\n"));
+        assert!(!declares_encoding(b"x = 1\n# coding: latin-1\n"));
+        assert!(!declares_encoding(b"# coding: utf-8\n"));
+        assert!(!declares_encoding(b"x = 1\n"));
+    }
+
+    #[test]
+    fn ty_on_disk_checks_encoding_and_relative_modules() {
+        let dir = std::env::temp_dir().join(format!("tenet-ty-disk-{}", std::process::id()));
+        let pkg = dir.join("tools/my-tool/pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("__init__.py"), "VERSION = 1\n").unwrap();
+        std::fs::write(pkg.join("text.py"), "X = 1\n").unwrap();
+        let file = pkg.join("m.py");
+        let text = "from .text import X\nfrom . import text, VERSION\nfrom .nope import Y\nfrom . import missing\n";
+        std::fs::write(&file, text).unwrap();
+        let nf = |line: usize, m: &str| Diagnostic { source: "ty", severity: Severity::Weak, ..diag(line, &format!("Module `{m}` introuvable [import-not-found]\n→ ty : Cannot resolve imported module `{m}`")) };
+        let mut l = vec![nf(0, ".text"), nf(1, "."), nf(2, ".nope"), nf(3, ".")];
+        ty_on_disk(&mut l, &file, text);
+        assert_eq!(l.iter().map(|d| d.line).collect::<Vec<_>>(), [2, 3], "seuls les modules absents restent");
+
+        let io = || vec![Diagnostic { source: "ty", severity: Severity::Weak, ..diag(0, "Failed to read file: stream did not contain valid UTF-8 [io]") }];
+        let latin = dir.join("l.py");
+        std::fs::write(&latin, b"# -*- coding: latin-1 -*-\ns = '\xe9t\xe9'\n").unwrap();
+        let mut l = io();
+        ty_on_disk(&mut l, &latin, "");
+        assert!(l.is_empty(), "encodage déclaré : Python le lit");
+        std::fs::write(&latin, b"s = '\xe9t\xe9'\n").unwrap();
+        let mut l = io();
+        ty_on_disk(&mut l, &latin, "");
+        assert_eq!(l[0].severity, Severity::Warning);
+        assert!(l[0].message.ends_with("[io]\n→ ty : Failed to read file: stream did not contain valid UTF-8"), "{}", l[0].message);
+        assert_eq!(rule_of(&l[0].message), "io");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -401,7 +401,8 @@ pub fn ruff_level(code: &str) -> RuffLevel {
         "F601", "F602", "F621", "F622", "F631", "F632", "F633", "F701", "F702", "F707", "F811", "F901",
         "B002", "B003", "B015", "B018", "B025", "B033", "PLE",
     ];
-    if code.is_empty() || code.starts_with("E9") || matches!(code, "F821" | "F822" | "F823" | "F704" | "F706") {
+    // Syntaxe : sans code dans les anciennes versions de ruff, `invalid-syntax` depuis.
+    if code.is_empty() || code == "invalid-syntax" || code.starts_with("E9") || matches!(code, "F821" | "F822" | "F823" | "F704" | "F706") {
         RuffLevel::Error
     } else if sure.iter().any(|s| code.starts_with(s)) {
         RuffLevel::Warning
@@ -515,6 +516,7 @@ mod tests {
         assert_eq!(ruff_level("B018"), RuffLevel::Warning);
         assert_eq!(ruff_level("PLE1142"), RuffLevel::Warning);
         assert_eq!(ruff_level("F821"), RuffLevel::Error);
+        assert_eq!(ruff_level("invalid-syntax"), RuffLevel::Error);
     }
 
     /// Bilan sur une sortie de tenet-mago (une ligne JSON par fichier) :

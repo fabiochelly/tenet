@@ -541,6 +541,10 @@ fn family(d: &Diagnostic) -> Option<&'static str> {
         "eslint(no-undef)" | "2304" | "2552" | "2570" => "name",
         "eslint(no-func-assign)" | "2630" => "assign-fn",
         "2554" => "arity",
+        // Python : ruff et ty lisent avec le même analyseur syntaxique et voient les mêmes noms
+        // inconnus.
+        "F821" | "unresolved-reference" => "py-name",
+        "invalid-syntax" | "E999" => "py-syntax",
         _ => return None,
     })
 }
@@ -742,6 +746,10 @@ mod tests {
         // Le plus grave l'emporte sur le plus clair.
         let out = shown(vec![d(1, Severity::Warning, "unknown-class", crate::inspect::SOURCE), d(1, Severity::Error, "non-existent-class", "Mago")], Level::All);
         assert_eq!((out.len(), out[0].source), (1, "Mago"));
+        // Python : ruff et ty sur le même nom inconnu, la même erreur de syntaxe.
+        let out = shown(vec![d(2, Severity::Error, "F821", "ruff"), d(2, Severity::Error, "unresolved-reference", "ty"), d(5, Severity::Error, "invalid-syntax", "ty"), d(5, Severity::Error, "invalid-syntax", "ruff")], Level::All);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out.iter().all(|x| x.source == "ruff" && x.message.contains("ty")), "{out:?}");
     }
 
     #[test]
