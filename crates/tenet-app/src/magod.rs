@@ -176,11 +176,11 @@ fn related(d: &Value) -> Vec<Related> {
         .collect()
 }
 
-/// Gravité et texte d'un constat de Mago (`None` : bruit écarté). La phrase claire remplace le
-/// message anglais et ses notes, gardé en dernière note.
 /// Note de tenet-mago : membre déclaré seulement par un sous-type (suivie de son nom).
 const SUBTYPE_NOTE: &str = "declared-by-subtype:";
 
+/// Gravité et texte d'un constat de Mago (`None` : bruit écarté). La phrase claire remplace le
+/// message anglais et ses notes, gardé en dernière note.
 pub fn message(d: &Value, code: &str, sure_error: bool) -> Option<(Severity, String)> {
     let original = d.get("message").and_then(Value::as_str).unwrap_or("");
     let crate::phpmsg::MagoVerdict::Keep { clear, info } = crate::phpmsg::mago(code, original) else { return None };
