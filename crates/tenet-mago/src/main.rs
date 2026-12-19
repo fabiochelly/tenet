@@ -647,6 +647,28 @@ fn git_ignored(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Les fichiers PHP du projet en `p` (un fichier, ou un dossier parcouru), hors de vendor et des
+/// dossiers exclus (`excludes` : chemins relatifs à la racine, ou noms de dossier).
+fn new_files(root: &Path, vendor: &Path, excludes: &[&str], p: &Path) -> Vec<PathBuf> {
+    let Ok(rel) = p.strip_prefix(root) else { return Vec::new() };
+    let excluded = |rel: &Path| p.starts_with(vendor) || excludes.iter().any(|e| rel.starts_with(e) || (!e.contains('/') && rel.components().any(|c| c.as_os_str() == *e)));
+    if excluded(rel) {
+        return Vec::new();
+    }
+    let Ok(meta) = std::fs::symlink_metadata(p) else { return Vec::new() };
+    if meta.is_file() {
+        return if p.extension().is_some_and(|e| e == "php") { vec![p.to_path_buf()] } else { Vec::new() };
+    }
+    if !meta.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+        out.extend(new_files(root, vendor, excludes, &e.path()));
+    }
+    out
+}
+
 /// Un fichier de vendor dans la base : connu de l'analyse, jamais analysé ni signalé.
 fn add_vendored(db: &mut mago_database::Database<'_>, root: &Path, path: PathBuf, bytes: Vec<u8>) -> FileId {
     let name = path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes().to_owned();
@@ -738,7 +760,7 @@ fn main() {
         paths,
         includes,
         patches: vec![],
-        excludes,
+        excludes: excludes.clone(),
         extensions: vec!["php"],
         glob: Default::default(),
         parser_settings: Default::default(),
@@ -920,7 +942,7 @@ fn main() {
             // Seuls les fichiers signalés par le système sont relus, tous sans surveillance.
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let only = watch.as_ref().and_then(DiskWatch::changed);
-                stamps
+                let mut found: Vec<Msg> = stamps
                     .iter_mut()
                     .filter(|(p, _)| !edited.contains(*p) && only.as_ref().is_none_or(|o| o.contains(*p)))
                     .filter_map(|(p, t)| match stamp(p) {
@@ -931,7 +953,15 @@ fn main() {
                         Some(_) => None,
                         None => Some(Msg::Delete(p.clone())),
                     })
-                    .collect()
+                    .collect();
+                // Fichiers apparus dans un dossier surveillé (git, copie, fichier déplacé ou
+                // renommé), ou dans un dossier créé : nouveaux pour l'analyse. Sans cela, une
+                // classe déplacée hors de Tenet disparaissait du projet pour Mago, et ses usages
+                // étaient signalés comme classe inexistante jusqu'au prochain lancement.
+                for p in only.iter().flatten().filter(|p| !stamps.contains_key(*p) && !edited.contains(*p)) {
+                    found.extend(new_files(root, &vendor, &excludes, p).into_iter().filter(|f| !stamps.contains_key(f)).map(|f| Msg::Text(f, None)));
+                }
+                found
             }
         };
         if first.is_empty() {
