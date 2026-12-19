@@ -34,7 +34,7 @@ struct View<'a> {
 impl<'a> View<'a> {
     fn new(index: Option<&'a ProjectIndex>, skip: Option<&'a Path>, live: Option<&'a Decls>) -> Self {
         let (mut live_functions, mut live_classes): (HashMap<String, Vec<&FnInfo>>, HashMap<String, Vec<&ClassInfo>>) = Default::default();
-        for d in live {
+        if let Some(d) = live {
             for f in &d.functions {
                 live_functions.entry(key(&f.name)).or_default().push(f);
             }
@@ -47,14 +47,24 @@ impl<'a> View<'a> {
 }
 
 impl Lookup for View<'_> {
+    // Les déclarations du texte en cours d'édition prennent la place de celles du fichier dans
+    // l'index (rangées par chemin) : avec des homonymes dans d'autres fichiers, la première
+    // trouvée (citée par les étapes « déclarée ici ») est la même qu'au balayage du fichier
+    // enregistré.
     fn functions(&self, k: &str) -> Vec<&FnInfo> {
         let mut v = self.index.map(|i| i.php_functions(k, self.skip)).unwrap_or_default();
-        v.extend(self.live_functions.get(k).into_iter().flatten().copied());
+        if let Some(live) = self.live_functions.get(k) {
+            let at = self.index.zip(self.skip).map_or(v.len(), |(i, rel)| i.php_rank(false, k, rel));
+            v.splice(at..at, live.iter().copied());
+        }
         v
     }
     fn classes(&self, k: &str) -> Vec<&ClassInfo> {
         let mut v = self.index.map(|i| i.php_classes(k, self.skip)).unwrap_or_default();
-        v.extend(self.live_classes.get(k).into_iter().flatten().copied());
+        if let Some(live) = self.live_classes.get(k) {
+            let at = self.index.zip(self.skip).map_or(v.len(), |(i, rel)| i.php_rank(true, k, rel));
+            v.splice(at..at, live.iter().copied());
+        }
         v
     }
     fn in_vendor(&self, k: &str) -> bool {
@@ -234,8 +244,20 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
     let mut reused: Vec<(PathBuf, Vec<Diagnostic>)> = Vec::new();
     // `dropped` : des résultats connus n'ont pas été repris (fichiers disparus, environnement
     // changé) ; avec les fichiers vérifiés, ce qui oblige à réécrire les résultats sur disque.
-    let (rels, gone, dropped): (Vec<&PathBuf>, Vec<PathBuf>, bool) = match only {
-        Some((changed, gone)) => (changed.iter().collect(), gone.clone(), false),
+    let (rels, gone, dropped): (Vec<PathBuf>, Vec<PathBuf>, bool) = match only {
+        Some((changed, gone)) => {
+            // Les déclarations n'ont changé que de lignes : les résultats qui en citent (étapes
+            // « déclarée ici » dans un autre fichier) ou qui citent les conventions apprises sont
+            // revus si ce qu'ils citent a bougé.
+            let r = results.lock().unwrap();
+            let mut todo = changed.clone();
+            for (p, (_, (_, deps))) in r.files.iter() {
+                if (deps.lines.is_some() || deps.norms.is_some()) && !changed.contains(p) && ix.files.contains_key(p) && !prints.fresh(deps) {
+                    todo.push(p.clone());
+                }
+            }
+            (todo, gone.clone(), false)
+        }
         None => {
             let mut r = results.lock().unwrap();
             let mut known = std::mem::take(&mut r.files);
@@ -254,12 +276,13 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
                         reused.push((root.join(p), from_disk(&saved.0)));
                         r.files.insert(p.clone(), (now, saved));
                     }
-                    _ => todo.push(p),
+                    _ => todo.push(p.clone()),
                 }
             }
-            // Ceux qui restent ne sont plus dans le projet (ou plus en PHP).
+            // Ceux qui restent ne sont plus dans le projet (ou plus en PHP) : leurs résultats
+            // s'effacent (dossier exclu, fichier renommé, supprimé).
             dropped |= !known.is_empty();
-            (todo, Vec::new(), dropped)
+            (todo, known.into_keys().collect(), dropped)
         }
     };
     let abs: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
@@ -272,8 +295,8 @@ fn sweep(ix: &ProjectIndex, root: &Path, results: &std::sync::Mutex<Results>, on
         let (f, asked) = by.remove(&i).unwrap_or_default();
         let d = if f.is_empty() { Vec::new() } else { diagnostics(&f, &std::fs::read_to_string(p).unwrap_or_default(), root, p) };
         match ix.stamp(rel) {
-            Some(stamp) => r.files.insert((*rel).clone(), (stamp, (to_disk(&d), prints.deps(asked, &f)))),
-            None => r.files.remove(*rel),
+            Some(stamp) => r.files.insert(rel.clone(), (stamp, (to_disk(&d), prints.deps(asked, &f)))),
+            None => r.files.remove(rel),
         };
         checked.push((p.clone(), d));
     }
@@ -777,6 +800,56 @@ pub(crate) fn check_files(ix: &ProjectIndex, files: &[PathBuf]) -> Vec<(PathBuf,
     files.iter().enumerate().map(|(i, p)| (p.clone(), diagnostics(&by.remove(&i).unwrap_or_default(), &std::fs::read_to_string(p).unwrap_or_default(), Path::new(""), p))).collect()
 }
 
+/// Le balayage tel que l'app le vit (essai de torture) : les résultats gardés d'un balayage à
+/// l'autre, l'index balayé, et les diagnostics que l'app en a reçus, fichier par fichier.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SweepSim {
+    results: std::sync::Mutex<Results>,
+    swept: Option<Swept>,
+    pub diags: HashMap<PathBuf, Vec<Diagnostic>>,
+}
+
+#[cfg(test)]
+impl SweepSim {
+    /// Un nouvel index : le balayage que lancerait `Inspector::poll`, ses résultats rangés comme
+    /// le fait l'app (une liste vide efface ceux du fichier).
+    pub(crate) fn step(&mut self, ix: &Arc<ProjectIndex>, root: &Path) {
+        let only = self.swept.as_ref().and_then(|prev| changed_files(prev, ix));
+        let first = self.swept.is_none();
+        let (all, _, _) = sweep(ix, root, &self.results, only.as_ref(), first);
+        for (p, d) in all {
+            if d.is_empty() {
+                self.diags.remove(&p);
+            } else {
+                self.diags.insert(p, d);
+            }
+        }
+        self.swept = Some(Swept { index: Arc::downgrade(ix), generation: ix.generation, files: ix.files.clone(), vendor: ix.vendor.clone(), norms: ix.norms.print });
+    }
+}
+
+/// Le balayage complet d'un index, sans rien de gardé : l'oracle des essais.
+#[cfg(test)]
+pub(crate) fn fresh_sweep(ix: &ProjectIndex, root: &Path) -> HashMap<PathBuf, Vec<Diagnostic>> {
+    let results = std::sync::Mutex::new(Results::default());
+    sweep(ix, root, &results, None, false).0.into_iter().filter(|(_, d)| !d.is_empty()).collect()
+}
+
+/// La vérification du fichier affiché (`Inspector::poll`) sur ce texte, avec cet index.
+#[cfg(test)]
+pub(crate) fn check_live(ix: &ProjectIndex, root: &Path, path: &Path, text: &str) -> Vec<Diagnostic> {
+    let rel = path.strip_prefix(root).unwrap_or(path).to_path_buf();
+    let rope = tenet_core::Rope::from_str(text);
+    let Some(syntax) = tenet_core::syntax::Syntax::new(tenet_core::Language::Php, &rope) else { return Vec::new() };
+    let Some(tree) = syntax.tree() else { return Vec::new() };
+    let flat = tenet_core::flat::Flat::new(tree.root_node());
+    let live = phpcheck::declarations_flat(&flat, text.as_bytes());
+    let view = View::new(Some(ix), Some(&rel), Some(&live));
+    let found = phpcheck::check_flat(&flat, text.as_bytes(), &view);
+    diagnostics(&found, text, root, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +986,107 @@ mod tests {
         // Un nouveau fichier qui déclare : tout le projet.
         let v4 = version(&[("a.php", a), ("b.php", b), ("d.php", Arc::new(decl(1, 0)))]);
         assert!(changed_files(&prev, &v4).is_none());
+    }
+
+    /// Un projet d'essai : (chemin relatif, texte) ; rend sa racine.
+    fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("tenet-inspect-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, text) in files {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        root.canonicalize().unwrap()
+    }
+
+    fn lines_of(d: &HashMap<PathBuf, Vec<Diagnostic>>, p: &Path) -> Vec<(usize, Vec<usize>)> {
+        d.get(p).into_iter().flatten().map(|d| (d.line, d.related.iter().map(|r| r.line).collect())).collect()
+    }
+
+    /// Une ligne ajoutée au-dessus d'une fonction (rien d'autre ne change) : l'étape « déclarée
+    /// ici » d'un appel erroné dans un autre fichier suit la déclaration. Seul le fichier
+    /// modifié était revu : l'étape pointait l'ancienne ligne.
+    #[test]
+    fn declared_here_follows_lines_of_another_file() {
+        let root = project("lines", &[("a.php", "<?php\nfunction f($a, $b) {}\n"), ("b.php", "<?php\nf(1);\n")]);
+        let settings = crate::settings::Settings::default();
+        let mut sim = SweepSim::default();
+        let v1 = Arc::new(crate::project::build(&root, &settings));
+        sim.step(&v1, &root);
+        assert_eq!(lines_of(&sim.diags, &root.join("b.php")), vec![(1, vec![1])]);
+        std::fs::write(root.join("a.php"), "<?php\n\n\nfunction f($a, $b) {}\n").unwrap();
+        let v2 = Arc::new(crate::project::reindexed(&v1, &root, vec![PathBuf::from("a.php")]).0);
+        sim.step(&v2, &root);
+        assert_eq!(lines_of(&sim.diags, &root.join("b.php")), vec![(1, vec![3])]);
+        assert_eq!(lines_of(&sim.diags, &root.join("b.php")), lines_of(&fresh_sweep(&v2, &root), &root.join("b.php")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Un fichier sorti du projet (dossier exclu) emporte ses diagnostics, même quand tout le
+    /// projet est revu (il déclarait une fonction).
+    #[test]
+    fn file_leaving_the_index_loses_its_diagnostics() {
+        let root = project("leaves", &[("a.php", "<?php\nfunction f() { nope(); }\n"), ("gen/b.php", "<?php\nfunction g() { nope(); }\n")]);
+        let settings = crate::settings::Settings::default();
+        let mut sim = SweepSim::default();
+        let v1 = Arc::new(crate::project::build(&root, &settings));
+        sim.step(&v1, &root);
+        assert!(sim.diags.contains_key(&root.join("gen/b.php")));
+        let v2 = Arc::new(crate::project::build_without(&root, &settings, &[root.join("gen")]));
+        sim.step(&v2, &root);
+        assert!(!sim.diags.contains_key(&root.join("gen/b.php")), "{:?}", sim.diags.keys().collect::<Vec<_>>());
+        assert!(sim.diags.contains_key(&root.join("a.php")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Avec des homonymes dans d'autres fichiers, la vérification du fichier affiché cite la
+    /// même déclaration que le balayage du fichier enregistré (les déclarations du texte en
+    /// cours prennent la place du fichier parmi celles de l'index, pas la dernière).
+    #[test]
+    fn live_check_same_as_sweep_with_homonyms() {
+        let root = project("homonyms", &[("a.php", "<?php\nclass A { function m() {} }\nA::m(1);\n"), ("z.php", "<?php\nclass A { function m() {} }\n")]);
+        let ix = crate::project::build(&root, &crate::settings::Settings::default());
+        let path = root.join("a.php");
+        let swept = fresh_sweep(&ix, &root);
+        let live: HashMap<PathBuf, Vec<Diagnostic>> = [(path.clone(), check_live(&ix, &root, &path, &std::fs::read_to_string(&path).unwrap()))].into();
+        assert!(!lines_of(&swept, &path).is_empty());
+        assert_eq!(format!("{:?}", live[&path]), format!("{:?}", swept[&path]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Deux versions de l'index passées pendant que le fichier n'était pas affiché, la
+    /// précédente libérée : la nouvelle peut naître à son adresse. Le fichier vérifié avec la
+    /// première est revérifié avec la troisième (numéro de version, pas adresse).
+    #[test]
+    fn index_versions_never_mistaken_for_older_ones() {
+        let root = project("aba", &[("a.php", "<?php\nfunction f() { g(); }\n"), ("b.php", "<?php\nfunction g() {}\n")]);
+        let path = root.join("a.php");
+        let doc = tenet_core::Document::open(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut ins = Inspector::default();
+        let mut scopes = HashMap::new();
+        let v1 = Arc::new(crate::project::build(&root, &crate::settings::Settings::default()));
+        let until = Instant::now() + Duration::from_secs(20);
+        while !ins.settled(Some(&v1), Some((&path, doc.version()))) && Instant::now() < until {
+            ins.poll(&ctx, &root, Some(v1.clone()), Some((&path, doc.version(), &doc)), &mut scopes);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut seen = vec![v1.generation];
+        let mut ix = v1;
+        let mut reused = 0;
+        for _ in 0..20 {
+            let before = Arc::as_ptr(&ix);
+            let next = Arc::new(ix.with_files(vec![(PathBuf::from("b.php"), None)]));
+            let next = Arc::new(next.with_files(vec![(PathBuf::from("b.php"), None)]));
+            reused += usize::from(Arc::as_ptr(&next) == before);
+            assert!(!seen.contains(&next.generation));
+            seen.push(next.generation);
+            ix = next;
+        }
+        // La version courante n'a jamais servi à vérifier le fichier.
+        assert!(ins.checked.get(&path).is_some_and(|c| c.1 != ix.generation as usize));
+        eprintln!("adresses réutilisées : {reused} sur 20");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

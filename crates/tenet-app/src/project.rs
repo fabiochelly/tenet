@@ -277,6 +277,14 @@ impl ProjectIndex {
         self.php_fns.get(key).into_iter().flatten().filter(|(p, _)| Some(&**p) != skip).filter_map(|(p, i)| self.files.get(&**p)?.php.functions.get(*i as usize)).collect()
     }
 
+    /// Combien des fonctions (`class` faux) ou des classes PHP de cette clé viennent de fichiers
+    /// rangés avant `rel` (hors `rel`) : la place des déclarations de `rel`, lues dans son texte
+    /// en cours d'édition, parmi celles de l'index (même ordre que pour le fichier enregistré).
+    pub fn php_rank(&self, class: bool, key: &str, rel: &Path) -> usize {
+        let table = if class { &self.php_classes } else { &self.php_fns };
+        table.get(key).map_or(0, |l| l.iter().filter(|(p, _)| &**p < rel).count())
+    }
+
     /// Les fonctions PHP de cette clé avec le fichier (relatif) qui déclare chacune, dans l'ordre
     /// de [`Self::php_functions`].
     pub fn php_function_decls(&self, key: &str) -> impl Iterator<Item = (&PathBuf, &tenet_core::phpcheck::FnInfo)> {
