@@ -83,13 +83,67 @@ pub fn in_stubs(root: &Path, path: &Path, settings: &Settings) -> bool {
 }
 
 /// Le dossier vendor de Composer, relatif à la racine : `config.vendor-dir`, sinon « vendor ».
+/// Sans vendor/ dans le projet, celui d'un dossier parent ou grand-parent que le projet charge
+/// (voir [`parent_vendor`]), en chemin absolu (`root.join` le garde tel quel).
 pub fn composer_vendor(root: &Path) -> String {
-    std::fs::read_to_string(root.join("composer.json"))
+    if let Some(dir) = std::fs::read_to_string(root.join("composer.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v.pointer("/config/vendor-dir").and_then(|x| x.as_str()).map(|s| s.trim_end_matches('/').to_string()))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "vendor".into())
+    {
+        return dir;
+    }
+    if root.join("vendor").exists() {
+        return "vendor".into();
+    }
+    parent_vendor(root).map_or_else(|| "vendor".into(), |p| p.to_string_lossy().into_owned())
+}
+
+/// Le vendor/ d'un dossier parent (le plus proche, deux niveaux au plus) quand le projet n'en a
+/// pas et qu'un de ses fichiers PHP charge `vendor/autoload.php` : plusieurs projets voisins
+/// partagent alors un seul vendor (`__DIR__ . '/../../vendor/autoload.php'`). Sans ce
+/// chargement, un vendor parent ne dit rien du projet : ignoré. Gardé pour la durée du lancement
+/// (le projet est parcouru jusqu'au premier fichier qui le charge).
+fn parent_vendor(root: &Path) -> Option<PathBuf> {
+    static SEEN: std::sync::Mutex<Vec<(PathBuf, Option<PathBuf>)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, v)) = SEEN.lock().ok()?.iter().find(|(r, _)| r == root) {
+        return v.clone();
+    }
+    let found = root
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .map(|d| d.join("vendor"))
+        .find(|v| v.join("autoload.php").is_file())
+        .filter(|_| loads_autoload(root));
+    SEEN.lock().ok()?.push((root.to_path_buf(), found.clone()));
+    found
+}
+
+/// Un fichier PHP du projet (hors dossiers cachés et de dépendances) nomme-t-il `vendor/autoload.php` ?
+fn loads_autoload(root: &Path) -> bool {
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() {
+                if !name.starts_with('.') && !DEPENDENCY_DIRS.contains(&&*name) {
+                    todo.push(e.path());
+                }
+            } else if t.is_file()
+                && name.ends_with(".php")
+                && e.metadata().is_ok_and(|m| m.len() < 2 << 20)
+                && std::fs::read(e.path()).is_ok_and(|b| b.windows(19).any(|w| w == b"vendor/autoload.php"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Les paquets Composer du projet : ceux de composer.lock, sinon ceux installés
@@ -134,6 +188,36 @@ pub fn reached_vendor(root: &Path, files: &[PathBuf], loaded: &mut std::collecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_vendor_only_when_the_project_loads_it() {
+        let base = std::env::temp_dir().join(format!("tenet-deps-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("vendor")).unwrap();
+        std::fs::write(base.join("vendor/autoload.php"), "<?php").unwrap();
+        // Charge ../vendor depuis un sous-dossier : le vendor parent est le sien.
+        let a = base.join("a");
+        std::fs::create_dir_all(a.join("classes")).unwrap();
+        std::fs::write(a.join("classes/quiz.php"), "<?php require_once __DIR__ . '/../../vendor/autoload.php';").unwrap();
+        assert_eq!(composer_vendor(&a), base.join("vendor").to_string_lossy());
+        assert_eq!(a.join(composer_vendor(&a)), base.join("vendor"));
+        // Grand-parent aussi.
+        let c = base.join("g/c");
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("index.php"), "<?php $p = \"$dir/vendor/autoload.php\";").unwrap();
+        assert_eq!(composer_vendor(&c), base.join("vendor").to_string_lossy());
+        // Ne charge rien : le vendor voisin ne le concerne pas.
+        let b = base.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("index.php"), "<?php echo 1;").unwrap();
+        assert_eq!(composer_vendor(&b), "vendor");
+        // Son propre vendor/ passe avant.
+        let d = base.join("d");
+        std::fs::create_dir_all(d.join("vendor")).unwrap();
+        std::fs::write(d.join("index.php"), "<?php require 'vendor/autoload.php';").unwrap();
+        assert_eq!(composer_vendor(&d), "vendor");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn reached_vendor_follows_project_and_helpers() {

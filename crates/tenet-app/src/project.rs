@@ -1079,8 +1079,10 @@ fn list_code_files_without(root: &Path, settings: &Settings, excluded: &[PathBuf
     // vendor en stub : seuls ses fichiers que le projet atteint, et ses fonctions chargées
     // d'office (env(), collect()…).
     if crate::deps::vendor_stubs(root, settings) {
+        // Un vendor hors du projet (dossier parent partagé) reste à Mago : l'index ne garde que
+        // des chemins du projet.
         let reached = crate::deps::reached_vendor(root, &files, &mut Default::default());
-        files.extend(reached);
+        files.extend(reached.into_iter().filter(|p| p.starts_with(root)));
     }
     // Chemins relatifs, comme le reste de l'index.
     for f in &mut files {

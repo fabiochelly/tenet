@@ -72,6 +72,8 @@ pub(crate) fn mago(root: &Path) -> Result<Vec<(PathBuf, Vec<Diagnostic>)>, Strin
         .arg(root)
         .args(["--ignore", &crate::lint::MAGO_IGNORED.join(",")])
         .args(crate::magod::project_args(root))
+        .args(["--vendor", &crate::deps::composer_vendor(root)])
+        .args(crate::deps::vendor_stubs(root, &crate::settings::Settings::default()).then_some(["--vendor-reach", "1"]).into_iter().flatten())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
