@@ -197,7 +197,7 @@ pub fn diagnostics(doc: &Document, catalog: Option<(&Catalog, &str)>) -> Vec<Dia
 /// les tables qu'il emploie.
 fn queries(doc: &Snapshot) -> Vec<tenet_core::syntax::SqlString> {
     if doc.language == Language::Sql {
-        return vec![tenet_core::syntax::SqlString { content: 0..doc.rope.len_bytes(), holes: Vec::new(), partial: false }];
+        return vec![tenet_core::syntax::SqlString { content: 0..doc.rope.len_bytes(), holes: Vec::new(), escapes: Vec::new(), partial: false }];
     }
     doc.sql_strings()
 }
