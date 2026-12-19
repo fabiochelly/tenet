@@ -580,11 +580,27 @@ fn pairs(flat: &Flat, f: Node, nodes: &[Node], kinds: &[&str], src: &[u8], want:
         if !verb.is_empty() && own.contains(verb) {
             continue;
         }
-        // Le résultat (une ressource) part ailleurs : rendu, rangé dans une propriété.
+        // Le résultat (une ressource) part ailleurs : rendu, rangé dans une propriété, ou passé
+        // tel quel à un appel (sans variable, rien ne pourrait le refermer ici ; PHP libère la
+        // ressource à la fin de l'appel).
         if let Some(p) = flat.parent(n)
-            && (kind(p) == "return_statement" || (kind(p) == "assignment_expression" && field(p, "left").is_some_and(|l| kind(l) != "variable_name")))
+            && (matches!(kind(p), "return_statement" | "argument") || (kind(p) == "assignment_expression" && field(p, "left").is_some_and(|l| kind(l) != "variable_name")))
         {
             continue;
+        }
+        // Rangée d'abord dans une variable, puis rendue ou confiée à une propriété :
+        // `$s = fopen(…); … $this->stream = $s;`.
+        if let Some(p) = flat.parent(n).filter(|p| kind(p) == "assignment_expression")
+            && let Some(v) = field(p, "left").filter(|l| kind(l) == "variable_name").map(|l| text(l, src))
+        {
+            let handed = nodes.iter().zip(kinds).any(|(x, k)| match *k {
+                "return_statement" => x.named_child(0).is_some_and(|e| text(e, src) == v),
+                "assignment_expression" => field(*x, "right").is_some_and(|r| text(r, src) == v) && field(*x, "left").is_some_and(|l| kind(l) != "variable_name"),
+                _ => false,
+            });
+            if handed {
+                continue;
+            }
         }
         let closed = names.iter().any(|(_, m)| ends.contains(m));
         out.push(Obs::Pair { opener: name.clone(), closed, at: n.byte_range() });
@@ -1148,6 +1164,10 @@ mod tests {
         let learn = many("function f#() { db::begin(); db::query('x'); db::commit(); }\n", 10);
         let src = "<?php\nfunction g() { db::begin(); db::query('x'); }\nfunction h() { ob_start(); echo 1; }\nfunction begin_all() { db::begin(); }\n";
         assert_eq!(run(&[&learn], src), vec![("learned-unclosed", "db::begin()".to_string())]);
+        // La ressource confiée ailleurs (propriété, rendue, passée à un appel) : pas à fermer ici.
+        let learn = many("function f#($p) { $h = fopen($p, 'r'); fread($h, 1); fclose($h); }\n", 10);
+        let src = "<?php\nclass Z {\n  function a() { $s = fopen('php://memory', 'w+b'); $this->stream = $s; }\n  function b() { $s = fopen('x', 'r'); return $s; }\n  function c($t) { file_put_contents($t, fopen('php://input', 'rb')); }\n  function d() { $h = fopen('y', 'r'); fread($h, 1); }\n}\n";
+        assert_eq!(run(&[&learn], src), vec![("learned-unclosed", "fopen('y', 'r')".to_string())]);
         assert!(closers("ob_start").unwrap().contains(&"ob_get_clean".to_string()));
         assert!(closers("fopen").unwrap().contains(&"fclose".to_string()));
         assert!(closers("opening").is_none());

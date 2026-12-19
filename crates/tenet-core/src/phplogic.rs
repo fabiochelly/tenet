@@ -64,6 +64,12 @@ pub fn check(root: Node, src: &[u8], out: &mut Vec<Finding>) {
 
 /// [`check`] sur les nœuds déjà relevés du fichier.
 pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) {
+    check_flat_with(flat, src, &|_| false, out);
+}
+
+/// [`check_flat`], qui sait en plus quels appels ne rendent jamais la main (`never` : fonction
+/// ou méthode du projet déclarée `: never`), d'après l'index du projet.
+pub fn check_flat_with<'t>(flat: &crate::flat::Flat<'t>, src: &[u8], never: &dyn Fn(Node<'t>) -> bool, out: &mut Vec<Finding>) {
     flat.walk(0, |i, n, k| {
         if flat.broken(i) {
             return false;
@@ -82,7 +88,7 @@ pub fn check_flat(flat: &crate::flat::Flat, src: &[u8], out: &mut Vec<Finding>) 
                 division_by_zero(n, field(n, "right"), o.trim_end_matches('='), src, out);
             }
             "for_statement" => loop_off_by_one(n, src, out),
-            "switch_block" => fallthrough(n, src, out),
+            "switch_block" => fallthrough(n, src, never, out),
             _ => {}
         }
         true
@@ -118,7 +124,8 @@ fn position_as_bool(call: Node, src: &[u8], out: &mut Vec<Finding>) {
         "if_statement" | "while_statement" | "else_if_clause" | "do_statement" => field(p, "condition").is_some_and(|c| c.id() == child.id()),
         "unary_op_expression" => p.child(0).is_some_and(|o| text(o, src) == "!"),
         "binary_expression" => matches!(op(p, src).to_ascii_lowercase().as_str(), "&&" | "||" | "and" | "or" | "xor"),
-        "conditional_expression" => field(p, "condition").is_some_and(|c| c.id() == child.id()),
+        // `array_search(…) ?: 0` : la clé 0 et « pas trouvé » donnent 0 tous les deux.
+        "conditional_expression" => field(p, "condition").is_some_and(|c| c.id() == child.id()) && !(field(p, "body").is_none() && field(p, "alternative").is_some_and(|a| kind(a) == "integer" && text(a, src).trim() == "0")),
         _ => false,
     };
     if as_bool {
@@ -263,7 +270,7 @@ fn says_fallthrough(t: &str) -> bool {
     squeezed.contains("fallthrough") || squeezed.contains("fallsthrough") || ["no break", "pas de break", "sans break"].iter().any(|k| t.contains(k))
 }
 
-fn fallthrough(block: Node, src: &[u8], out: &mut Vec<Finding>) {
+fn fallthrough<'t>(block: Node<'t>, src: &[u8], never: &dyn Fn(Node<'t>) -> bool, out: &mut Vec<Finding>) {
     let mut c = block.walk();
     let cases: Vec<Node> = block.named_children(&mut c).filter(|n| matches!(kind(n), "case_statement" | "default_statement")).collect();
     for w in cases.windows(2) {
@@ -275,6 +282,10 @@ fn fallthrough(block: Node, src: &[u8], out: &mut Vec<Finding>) {
         // Seulement des instructions simples : un if, une boucle ou un bloc qui finissent
         // peut-être tous par une sortie, on ne sait pas.
         if terminates(*last, src) || !matches!(kind(last), "expression_statement" | "echo_statement" | "unset_statement" | "global_declaration") {
+            continue;
+        }
+        // Un appel qui ne rend jamais la main (`: never`) termine le case comme un `exit`.
+        if kind(last) == "expression_statement" && last.named_child(0).is_some_and(|e| matches!(kind(e), "function_call_expression" | "scoped_call_expression" | "member_call_expression") && never(e)) {
             continue;
         }
         // Un commentaire entre la dernière instruction et le case suivant (ou dans le case).
@@ -468,8 +479,10 @@ if ($p !== false) {}
 $q = strpos($s, ';');
 $q = 3;
 if (!$q) {}
+$t = (int)(array_search($c, $cities, true) ?: 0);
+$u = array_search($c, $cities) ?: null;
 ";
-        assert_eq!(hits(src, "position-as-bool"), vec!["strpos($a, 'x')", "array_search($v, $l)", "stripos($a, 'b')", "mb_strpos($a, 'c')", "strpos($a, '/')", "(!$k)"]);
+        assert_eq!(hits(src, "position-as-bool"), vec!["strpos($a, 'x')", "array_search($v, $l)", "stripos($a, 'b')", "mb_strpos($a, 'c')", "strpos($a, '/')", "(!$k)", "array_search($c, $cities)"]);
     }
 
     #[test]
@@ -519,6 +532,30 @@ switch ($k) {
 }
 ";
         assert_eq!(hits(src, "switch-fallthrough"), vec!["$r = 'one';", "baz();"]);
+    }
+
+    /// Un appel à une fonction ou une méthode déclarée `: never` termine le case.
+    #[test]
+    fn never_returning_call_ends_a_case() {
+        let src = "<?php
+function stop(): never { exit; }
+function go(): void {}
+class Out {
+    public static function quit(string $m): never { throw new E($m); }
+    private function halt(): never { exit(1); }
+    function route($k) {
+        switch ($k) {
+            case 1: stop();
+            case 2: Out::quit('x');
+            case 3: self::quit('y');
+            case 4: $this->halt();
+            case 5: go();
+            case 6: return 1;
+        }
+    }
+}
+";
+        assert_eq!(hits(src, "switch-fallthrough"), vec!["go();"]);
     }
 
     #[test]

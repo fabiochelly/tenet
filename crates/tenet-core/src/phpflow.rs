@@ -369,6 +369,10 @@ struct Taint<'s> {
     clean: HashSet<(String, String)>,
     /// Variables copiées d'une clé d'entrée (`$t = $args['t']`) → cette clé.
     alias: HashMap<String, (String, String)>,
+    /// Variables dont la valeur commence par une adresse dont le site est écrit en clair
+    /// (`'https://site.fr/api' . $x`, `'/page?id=' . $x`) : une redirection vers elles reste
+    /// sur ce site.
+    pinned: HashSet<String>,
 }
 
 /// Les paramètres d'un point d'entrée (méthode publique marquée d'un attribut comme `#[ajax]`
@@ -626,7 +630,7 @@ fn vars_in_flat<'s>(flat: Option<&Flat>, n: Node, src: &'s [u8], out: &mut Vec<&
 }
 
 fn taint(flat: &Flat, scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], out: &mut Vec<Finding>) {
-    let mut t = Taint { src, vars: HashMap::new(), params: entry_params(scope, src), clean: HashSet::new(), alias: HashMap::new() };
+    let mut t = Taint { src, vars: HashMap::new(), params: entry_params(scope, src), clean: HashSet::new(), alias: HashMap::new(), pinned: HashSet::new() };
     // Rien à suivre dans une portée qui ne lit pas la requête.
     if t.params.is_empty() && !nodes.iter().zip(kinds).any(|(n, k)| *k == "variable_name" && (SOURCES.contains(&text(*n, src)) || text(*n, src) == "$_SERVER")) {
         return;
@@ -696,6 +700,13 @@ fn taint(flat: &Flat, scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], o
                 }
                 let name = text(l, src).to_string();
                 t.alias.remove(&name);
+                if kind(n) == "assignment_expression" {
+                    if pins_site(r, src) {
+                        t.pinned.insert(name.clone());
+                    } else {
+                        t.pinned.remove(&name);
+                    }
+                }
                 if let Some((_, steps)) = t.of(r) {
                     if let Some((v, k)) = keyed(r, src).filter(|(v, _)| entry(v, &t)) {
                         t.alias.insert(name.clone(), (v.to_string(), k.to_string()));
@@ -800,7 +811,7 @@ fn taint(flat: &Flat, scope: Node, nodes: &[Node], kinds: &[&str], src: &[u8], o
                     "curl_setopt" if arg_text(1).eq_ignore_ascii_case("CURLOPT_URL") => ("ssrf", 2),
                     // Redirection vers une adresse venue de la requête : seulement si elle suit
                     // directement « Location: » (`/page?id=…` reste sur le site).
-                    "header" if redirect_target(arg_text(0)) => ("open-redirect", 0),
+                    "header" if redirect_target(arg_text(0)) && !redirect_var(arg_text(0)).is_some_and(|v| t.pinned.contains(v)) => ("open-redirect", 0),
                     "mail" => ("header-injection", 3),
                     _ => continue,
                 };
@@ -831,11 +842,68 @@ fn redirect_target(arg: &str) -> bool {
     rest.starts_with(['\'', '"', '$', '{'])
 }
 
+/// La variable qui forme toute la cible de `header("Location: $url")` ou
+/// `header('Location: ' . $url)`.
+fn redirect_var(arg: &str) -> Option<&str> {
+    let i = arg.to_ascii_lowercase().find("location:")?;
+    let rest = arg[i + "location:".len()..].trim_start_matches(' ');
+    let rest = rest.strip_prefix(['\'', '"']).map_or(rest, |r| r.trim_start().trim_start_matches('.').trim_start());
+    let rest = rest.strip_prefix('{').unwrap_or(rest);
+    let end = rest.char_indices().skip(1).find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_')).map_or(rest.len(), |(i, _)| i);
+    let (v, after) = rest.split_at(end);
+    let after = after.trim_start_matches('}').trim();
+    (v.starts_with('$') && v.len() > 1 && (after.is_empty() || after == "\"")).then_some(v)
+}
+
+/// L'expression commence par un texte qui fixe le site : un chemin du site (`/page`, pas
+/// `//autre`), ou une adresse complète dont l'hôte est suivi d'un `/`.
+fn pins_site(n: Node, src: &[u8]) -> bool {
+    let mut n = n;
+    while kind(n) == "binary_expression" && field(n, "operator").is_some_and(|o| text(o, src) == ".") {
+        let Some(l) = field(n, "left") else { return false };
+        n = l;
+    }
+    if !matches!(kind(n), "string" | "encapsed_string") {
+        return false;
+    }
+    let t = text(n, src);
+    let t = t.get(1..).unwrap_or("");
+    let lit = &t[..t.find(['$', '{', '\'', '"']).unwrap_or(t.len())];
+    if let Some(p) = lit.strip_prefix('/') {
+        return !p.is_empty() && !p.starts_with(['/', '\\']);
+    }
+    let Some((scheme, rest)) = lit.split_once("://") else { return false };
+    !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic()) && rest.find('/').is_some_and(|i| i > 0 && !rest[..i].contains(['@', '\\']))
+}
+
 /// Un appel de client HTTP sur un objet nommé comme tel (`$client`, `$http`, `$guzzle`) :
 /// l'indice de l'argument qui porte l'adresse.
 fn http_client_call(n: Node, src: &[u8]) -> Option<usize> {
-    let obj = field(n, "object").map(|o| text(o, src).to_ascii_lowercase())?;
-    if !["client", "http", "guzzle", "curl"].iter().any(|w| obj.contains(w)) {
+    let obj = field(n, "object").map(|o| text(o, src))?;
+    // Le dernier mot du nom (`$httpClient`, `$this->client`, `new Client()`) : un client ;
+    // `http`, `guzzle`, `curl` n'importe où. Pas `new ClientDelete()`, `$clientRepo`, `$clients`.
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in obj.chars() {
+        if c.is_ascii_alphanumeric() {
+            if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            cur.push(c.to_ascii_lowercase());
+        } else {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let named = words.last().is_some_and(|w| matches!(w.as_str(), "client" | "http" | "guzzle" | "curl" | "httpclient")) || words.iter().any(|w| matches!(w.as_str(), "http" | "guzzle" | "curl"));
+    if !named {
         return None;
     }
     match field(n, "name").map(|m| text(m, src).to_ascii_lowercase())?.as_str() {
@@ -961,6 +1029,10 @@ if (in_array($p, ['a', 'b'], true)) { include \"pages/$p.php\"; }
 header('Location: ' . $_GET['next']);
 header('Location: /fiche.php?id=' . $_GET['id']);
 header(\"Location: {$_POST['url']}\");
+$back = 'https://site.example/api' . $_SERVER['REQUEST_URI'] . $_GET['q'];
+header(\"Location: $back\");
+$there = 'https://' . $_GET['host'] . '/x';
+header('Location: ' . $there);
 $u = $_GET['url'];
 $ch = curl_init($u);
 curl_setopt($ch, CURLOPT_URL, $_POST['target']);
@@ -969,6 +1041,9 @@ $html = file_get_contents('https://api.example.com/?q=' . $_GET['q']);
 $r = $client->get($_GET['feed']);
 $r = $http->request('GET', $_POST['endpoint']);
 $r = $repo->get($_GET['id']);
+$r = (new ClientDelete())->delete($_GET['id']);
+$r = $clientRepo->get($_GET['id']);
+$r = $this->httpClient->post($_POST['hook']);
 mail('a@b.c', 'Sujet', 'Corps', 'From: ' . $_POST['email']);
 eval('return ' . $_GET['expr'] . ';');
 extract($_POST);
@@ -981,11 +1056,13 @@ extract($row);
             "file-inclusion:$_GET['page'] . '.php'",
             "open-redirect:'Location: ' . $_GET['next']",
             "open-redirect:\"Location: {$_POST['url']}\"",
+            "open-redirect:'Location: ' . $there",
             "ssrf:$u",
             "ssrf:$_POST['target']",
             "ssrf:'https://api.example.com/?q=' . $_GET['q']",
             "ssrf:$_GET['feed']",
             "ssrf:$_POST['endpoint']",
+            "ssrf:$_POST['hook']",
             "header-injection:'From: ' . $_POST['email']",
             "code-injection:'return ' . $_GET['expr'] . ';'",
             "mass-assignment:$_POST",

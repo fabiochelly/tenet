@@ -135,6 +135,8 @@ fn has_word(s: &str, list: &[&str]) -> bool {
 
 /// Ce qui dit qu'une valeur est un hash, un jeton ou une signature (comparaison).
 const HASH_WORDS: &[&str] = &["hash", "token", "signature", "hmac", "csrf", "nonce", "digest", "md5", "sha1", "sha256", "sha512", "apikey", "secret"];
+/// Ce qui dit qu'un nom désigne une sorte (de jeton, de hash), pas sa valeur.
+const KIND_WORDS: &[&str] = &["type", "kind", "types", "kinds"];
 /// Ce qui dit qu'une valeur doit être imprévisible (hasard).
 const RANDOM_WORDS: &[&str] = &["token", "password", "passwd", "pwd", "secret", "salt", "nonce", "otp", "csrf", "apikey", "mdp", "motdepasse"];
 /// Un mot de passe.
@@ -248,7 +250,12 @@ fn loose_hash(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     if numeric(l) || numeric(r) {
         return;
     }
-    if has_word(text(l, src), HASH_WORDS) || has_word(text(r, src), HASH_WORDS) {
+    // `PDF_TYPE_TOKEN`, `$tokenKind` : la sorte d'un jeton (un nombre, un nom), pas un jeton.
+    let hashy = |x: Node| {
+        let t = text(x, src);
+        has_word(t, HASH_WORDS) && !has_word(t, KIND_WORDS)
+    };
+    if hashy(l) || hashy(r) {
         out.push(Finding { range: n.byte_range(), level: Level::Warning, code: "loose-hash-compare", args: vec![op.to_string()], notes: Vec::new() });
     }
 }
@@ -399,7 +406,8 @@ fn literal_value(v: Node, src: &[u8]) -> Option<String> {
 /// Ressemble à un vrai secret : assez long, sans espace, mélange de sortes de caractères, et
 /// pas un exemple, un nom de champ ni un chemin.
 fn looks_secret(v: &str) -> bool {
-    if v.len() < 10 || v.chars().any(char::is_whitespace) || v.starts_with("http") || v.starts_with('/') || v.contains("://") {
+    // Une lettre accentuée : du texte (une traduction, un libellé), pas une clé générée.
+    if v.len() < 10 || !v.is_ascii() || v.chars().any(char::is_whitespace) || v.starts_with("http") || v.starts_with('/') || v.contains("://") {
         return false;
     }
     let low = v.to_ascii_lowercase();
@@ -435,7 +443,11 @@ static KNOWN: LazyLock<Regex> = LazyLock::new(|| {
 
 fn known_token(n: Node, src: &[u8], out: &mut Vec<Finding>) {
     let t = text(n, src);
-    if let Some(m) = KNOWN.find(t).filter(|m| !m.as_str().to_ascii_lowercase().contains("example"))
+    // Le jeton doit être entier : pas quatre lettres prises au milieu d'un long base64
+    // (`…xAKIA…` dans un fichier encodé), où toutes les suites finissent par apparaître.
+    let b = t.as_bytes();
+    let whole = |m: &regex::Match| !b[..m.start()].last().is_some_and(u8::is_ascii_alphanumeric) && !b.get(m.end()).is_some_and(u8::is_ascii_alphanumeric);
+    if let Some(m) = KNOWN.find_iter(t).find(|m| whole(m) && !m.as_str().to_ascii_lowercase().contains("example"))
         && !out.iter().any(|f| f.code == "hardcoded-secret" && f.range == n.byte_range())
     {
         let kind = match &m.as_str()[..3] {
@@ -486,6 +498,8 @@ if (strlen($token) == $n) {}
 if (hash_equals($a, $b)) {}
 if ($a == $b) {}
 if ($token === $other) {}
+if ($v[0] == PDF_TYPE_TOKEN) {}
+if ($hashKind != $expected) {}
 ";
         assert_eq!(hits(src, "loose-hash-compare"), vec!["$row['token'] == $_GET['token']", "md5($pass) != $user->password_hash"]);
     }
@@ -559,6 +573,8 @@ $apiKey = getenv('API_KEY');
 $password = 'changeme123';
 $pwd = '';
 $token = $request->token;
+$tr = ['Password :' => 'Contraseña:', 'Mot de passe' => 'Passwört#12'];
+$blob = 'UEsDBAAAx9AKIAJ3K4L5M6N7P8Q9R2Zq8w';
 ";
         assert_eq!(hits(src, "hardcoded-secret"), vec!["'k3J9xQ2mP8vL4rT7wZ1n'", "'Sup3r-Secr3t!x'", "'a8F3kL9pQ2xZ7mN4'", "'Xy7#pL2qR9'", "'AKIAJ3K4L5M6N7P8Q9R2'"]);
     }
