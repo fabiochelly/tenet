@@ -257,7 +257,7 @@ pub fn with_keys(label: &str, cmd: Cmd) -> String {
 }
 
 pub const ENTRIES: &[Entry] = &[
-    e(Cmd::NewFile, "new_file", "Nouveau fichier", "Ctrl-Alt-N", App),
+    e(Cmd::NewFile, "new_file", "Nouveau fichier", "Ctrl-Alt-Maj-N", App),
     e(Cmd::OpenFile, "open_file", "Ouvrir un fichier…", "Ctrl-O", App),
     e(Cmd::OpenProject, "open_project", "Ouvrir un projet…", "Ctrl-Maj-O", App),
     e(Cmd::ProjectIcon, "project_icon", "Icône du projet…", "", App),
@@ -348,7 +348,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ExtractVariable, "extract_variable", "Extraire une variable…", "Ctrl-Alt-V", App),
     e(Cmd::ExtractConstant, "extract_constant", "Extraire une constante…", "Ctrl-Alt-C", App),
     e(Cmd::ExtractMethod, "extract_method", "Extraire une méthode…", "Ctrl-Alt-M", App),
-    e(Cmd::InlineVariable, "inline_variable", "Intégrer la variable", "Ctrl-Alt-Maj-N", App),
+    e(Cmd::InlineVariable, "inline_variable", "Intégrer la variable", "Ctrl-Alt-N", App),
     e(Cmd::ChangeSignature, "change_signature", "Changer la signature…", "Ctrl-F6", App),
     e(Cmd::MoveClass, "move_class", "Déplacer la classe dans son fichier…", "F6", App),
     e(Cmd::InlineMethod, "inline_method", "Intégrer la méthode…", "", App),

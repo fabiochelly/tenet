@@ -1,4 +1,4 @@
-//! Refactorisations (Ctrl-Alt-V, Ctrl-Alt-C, Ctrl-Alt-M, Ctrl-Alt-Maj-N, Ctrl-F6, F6 ; les autres
+//! Refactorisations (Ctrl-Alt-V, Ctrl-Alt-C, Ctrl-Alt-M, Ctrl-Alt-N, Ctrl-F6, F6 ; les autres
 //! dans `refactor_more`) : les
 //! fenêtres (nom, choix de l'expression, signature, déplacement) et l'application des
 //! remplacements, annulables par fichier. La logique est dans `tenet_core::refactor`.
@@ -239,7 +239,8 @@ impl App {
             }
             Cmd::InlineVariable => match rf::inline_variable(lang, root, b, sel.start) {
                 Ok(it) => {
-                    let n = it.edits.len().saturating_sub(1);
+                    // Les remplacements (l'affectation retirée n'en est pas un).
+                    let n = it.edits.iter().filter(|e| !e.1.is_empty()).count();
                     if self.refactor_apply(ctx, it, version) {
                         self.message = Some((tr!("Variable intégrée ({} usage(s))", n), false));
                     }

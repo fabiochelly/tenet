@@ -754,6 +754,19 @@ fn same_expressions<'a>(f: Fam, root: Node<'a>, src: &[u8], expr: Range<usize>) 
         }
     }
     out.sort_by_key(|n| n.start_byte());
+    // Comme IntelliJ : seules les occurrences qui valent la même chose que la sélection, sans
+    // affectation d'une de ses variables entre elles (`$a[$i]` avant et après `$i++`).
+    let vars = variables(f, scope, src);
+    let changes: Vec<usize> = vars
+        .values()
+        .filter(|list| list.iter().any(|o| target.byte_range().contains(&o.node.start_byte())))
+        .flat_map(|list| list.iter().filter(|o| o.access != Access::Read).map(|o| o.when()))
+        .collect();
+    let here = target.start_byte();
+    out.retain(|o| {
+        let (a, b) = (o.start_byte().min(here), o.start_byte().max(here));
+        !changes.iter().any(|&w| a < w && w <= b)
+    });
     out
 }
 
@@ -1160,9 +1173,14 @@ fn statement_lines(src: &[u8], stmt: Node) -> Range<usize> {
     a..b
 }
 
-/// Intègre la variable sous le curseur : chaque lecture reçoit l'expression affectée
-/// (entre parenthèses s'il le faut), et l'affectation disparaît. Refuse une variable
-/// réaffectée.
+fn is_loop(kind: &str) -> bool {
+    matches!(kind, "while_statement" | "do_statement" | "for_statement" | "foreach_statement" | "for_in_statement")
+}
+
+/// Intègre la variable sous le curseur, comme « Inline » d'IntelliJ : l'affectation sous le
+/// curseur (ou, sur une lecture, la dernière affectation qui la précède) donne sa valeur aux
+/// lectures qu'elle atteint, jusqu'à la réaffectation suivante ; chacune reçoit l'expression
+/// (entre parenthèses s'il le faut). L'affectation disparaît quand plus rien ne peut la lire.
 pub fn inline_variable(lang: Language, root: Node, src: &[u8], pos: usize) -> Res<Intention> {
     let f = fam(lang).ok_or("Langage non pris en charge")?;
     let var = variable_at(f, root, src, pos).ok_or("Placez le curseur sur une variable")?;
@@ -1171,9 +1189,19 @@ pub fn inline_variable(lang: Language, root: Node, src: &[u8], pos: usize) -> Re
     let vars = variables(f, scope, src);
     let occs = vars.get(name).ok_or("Placez le curseur sur une variable")?;
     let writes: Vec<&Occ> = occs.iter().filter(|o| o.access != Access::Read).collect();
-    let [w] = writes.as_slice() else {
-        return Err(if writes.is_empty() { "La variable n'est jamais affectée ici" } else { "La variable est affectée plusieurs fois" });
+    if writes.is_empty() {
+        return Err("La variable n'est jamais affectée ici");
+    }
+    // L'affectation choisie : celle sous le curseur, sinon la dernière avant la lecture.
+    let here = occs.iter().find(|o| o.node.id() == var.id()).ok_or("Placez le curseur sur une variable")?;
+    let w = if here.access != Access::Read {
+        here
+    } else {
+        *writes.iter().rev().find(|w| w.when() <= var.start_byte()).ok_or("La variable est lue avant son affectation")?
     };
+    if w.access == Access::ReadWrite {
+        return Err("La variable n'est pas affectée par « = »");
+    }
     let (value, stmt) = match f {
         Fam::Php => {
             let a = w.node.parent().filter(|p| p.kind() == "assignment_expression" && w.access == Access::Write).ok_or("La variable n'est pas affectée par « = »")?;
@@ -1197,9 +1225,29 @@ pub fn inline_variable(lang: Language, root: Node, src: &[u8], pos: usize) -> Re
     if value.kind() == "assignment_expression" || value.kind() == "assignment" {
         return Err("Affectation en chaîne");
     }
-    let reads: Vec<&Occ> = occs.iter().filter(|o| o.access == Access::Read).collect();
-    if reads.iter().any(|r| r.node.start_byte() < stmt.end_byte()) {
-        return Err("La variable est lue avant son affectation");
+    // `$x = $x + 1` : ailleurs, l'expression ne vaudrait plus la même chose.
+    if occs.iter().any(|o| value.byte_range().contains(&o.node.start_byte())) {
+        return Err("La valeur dépend de la variable elle-même");
+    }
+    let block = stmt.parent().filter(|b| is_block(f, b.kind())).ok_or("L'affectation n'est pas une instruction")?;
+    // La réaffectation suivante borne les lectures atteintes.
+    let next = writes.iter().filter(|o| o.node.start_byte() >= stmt.end_byte()).min_by_key(|o| o.node.start_byte()).copied();
+    let bound = next.map_or(usize::MAX, |n| n.node.start_byte());
+    // Seules les lectures toujours précédées de l'affectation (dans son bloc, après elle)
+    // la reçoivent ; une lecture après le bloc (`if` sans `else`…) garde la variable.
+    let (reads, elsewhere): (Vec<&Occ>, Vec<&Occ>) = occs
+        .iter()
+        .filter(|o| o.access == Access::Read && o.node.start_byte() >= stmt.end_byte() && o.node.start_byte() < bound)
+        .partition(|o| block.byte_range().contains(&o.node.start_byte()));
+    if reads.is_empty() {
+        return Err("La variable n'est pas lue après cette affectation");
+    }
+    for r in &reads {
+        // Dans une boucle qui réaffecte la variable : un tour suivant lirait une autre valeur.
+        let looped = ancestors_in(root, r.node).take_while(|a| a.id() != block.id()).filter(|a| is_loop(a.kind())).any(|l| writes.iter().any(|o| o.node.id() != w.node.id() && l.byte_range().contains(&o.node.start_byte())));
+        if looped {
+            return Err("La variable est réaffectée dans une boucle");
+        }
     }
     if reads.iter().any(|r| mutated_through(r.node)) {
         return Err("La variable est modifiée après son affectation");
@@ -1213,6 +1261,14 @@ pub fn inline_variable(lang: Language, root: Node, src: &[u8], pos: usize) -> Re
             }
         }
     }
+    // L'affectation reste si une autre lecture peut encore la voir : hors de son bloc, après
+    // une réaffectation qui n'écrase pas toujours (conditionnelle, `.=`, `++`), ou au tour
+    // suivant d'une boucle.
+    let reader = |o: &&Occ| o.access != Access::Write && o.access != Access::Declare;
+    let kills = next.is_none_or(|n| n.access == Access::Write && statement_of(f, n.node).is_some_and(|(_, b)| b.id() == block.id()));
+    let after = !kills && occs.iter().filter(reader).any(|o| o.node.start_byte() >= bound);
+    let looped = ancestors_in(root, stmt).skip(1).take_while(|a| a.id() != scope.id()).find(|a| is_loop(a.kind())).is_some_and(|l| occs.iter().filter(reader).any(|o| l.byte_range().contains(&o.node.start_byte()) && o.node.start_byte() < stmt.start_byte()));
+    let keep = !elsewhere.is_empty() || after || looped;
     let vtext = text(value, src);
     let mut edits: Edits = Vec::new();
     for r in &reads {
@@ -1248,7 +1304,9 @@ pub fn inline_variable(lang: Language, root: Node, src: &[u8], pos: usize) -> Re
         };
         edits.push((r.node.byte_range(), replacement));
     }
-    edits.push((statement_lines(src, stmt), String::new()));
+    if !keep {
+        edits.push((statement_lines(src, stmt), String::new()));
+    }
     Ok(intention("Intégrer la variable", edits, None))
 }
 

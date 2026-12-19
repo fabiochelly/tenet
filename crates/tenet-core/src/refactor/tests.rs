@@ -101,6 +101,13 @@ fn extract_variable_js_python() {
     assert_eq!(ev(PY, "def f(a):\n    print(«a * 2»)\n    print(a * 2)\n", "d", true).unwrap(), "def f(a):\n    d = a * 2\n    print(d)\n    print(d)\n");
 }
 
+/// Toutes les occurrences : pas au-delà d'une affectation d'une variable de l'expression.
+#[test]
+fn extract_variable_all_stops_at_reassignment() {
+    let src = "<?php\nfunction f($a, $i) {\n    echo «$a[$i]»;\n    g($a[$i]);\n    $i++;\n    return $a[$i];\n}\n";
+    assert_eq!(ev(P, src, "v", true).unwrap(), "<?php\nfunction f($a, $i) {\n    $v = $a[$i];\n    echo $v;\n    g($v);\n    $i++;\n    return $a[$i];\n}\n");
+}
+
 // ------------------------------------------------------------------ extraire une constante
 
 fn ec(lang: Language, src: &str, name: &str, all: bool) -> Res<String> {
@@ -148,12 +155,37 @@ fn inline_variable_php() {
     assert_eq!(iv(P, src).unwrap(), "<?php\nfunction f($a) {\n    echo ($a + 1) * 2;\n    g($a + 1);\n}\n");
     let src = "<?php\nfunction f($u) {\n    $name = $u->name;\n    return \"Bonjour $na|me\";\n}\n";
     assert_eq!(iv(P, src).unwrap(), "<?php\nfunction f($u) {\n    return \"Bonjour {$u->name}\";\n}\n");
-    assert_eq!(iv(P, "<?php\nfunction f() {\n    $x| = 1;\n    $x = 2;\n    return $x;\n}\n"), Err("La variable est affectée plusieurs fois"));
-    assert_eq!(iv(P, "<?php\nfunction f() {\n    $x| = 1;\n    $x++;\n}\n"), Err("La variable est affectée plusieurs fois"));
+    assert_eq!(iv(P, "<?php\nfunction f() {\n    $x| = 1;\n    $x = 2;\n    return $x;\n}\n"), Err("La variable n'est pas lue après cette affectation"));
+    assert_eq!(iv(P, "<?php\nfunction f() {\n    $x| = 1;\n    $x++;\n}\n"), Err("La variable n'est pas lue après cette affectation"));
     assert!(iv(P, "<?php\nfunction f($x|) { return $x; }\n").is_err());
     assert!(iv(P, "<?php\nfunction f($d) {\n    $s| = $d['s'] ?? [];\n    if (isset($s[0])) echo \"{$s[0]['n']}\";\n}\n").is_err());
     assert!(iv(P, "<?php\nfunction f($d) {\n    $r| = db::row('x');\n    echo \"Doc $r[name]\";\n}\n").is_err());
     assert_eq!(iv(P, "<?php\nfunction f($k) {\n    $c| = $list[$k];\n    $k = 2;\n    return $c;\n}\n"), Err("Une variable de l'expression change avant un usage"));
+}
+
+/// Plusieurs affectations, comme IntelliJ : celle choisie remplace les lectures qu'elle atteint.
+#[test]
+fn inline_variable_several_assignments() {
+    let f = |body: &str| format!("<?php\nfunction f($c, $l) {{\n{body}}}\n");
+    // Curseur sur la première : jusqu'à la réaffectation, qui écrase toujours.
+    assert_eq!(iv(P, &f("    $x| = a();\n    echo $x;\n    $x = 2;\n    return $x;\n")).unwrap(), f("    echo a();\n    $x = 2;\n    return $x;\n"));
+    // Sur la seconde, ou sur une lecture qu'elle atteint.
+    assert_eq!(iv(P, &f("    $x = 1;\n    echo $x;\n    $x| = 2;\n    return $x;\n")).unwrap(), f("    $x = 1;\n    echo $x;\n    return 2;\n"));
+    assert_eq!(iv(P, &f("    $x = 1;\n    echo $x;\n    $x = 2;\n    return $|x;\n")).unwrap(), f("    $x = 1;\n    echo $x;\n    return 2;\n"));
+    // Réaffectation conditionnelle ou `.=` : la suite peut encore lire la valeur, l'affectation reste.
+    assert_eq!(iv(P, &f("    $x| = 1;\n    echo $x;\n    if ($c) {\n        $x = 2;\n    }\n    return $x;\n")).unwrap(), f("    $x = 1;\n    echo 1;\n    if ($c) {\n        $x = 2;\n    }\n    return $x;\n"));
+    assert_eq!(iv(P, &f("    $s| = 'a';\n    echo $s;\n    $s .= 'b';\n    return $s;\n")).unwrap(), f("    $s = 'a';\n    echo 'a';\n    $s .= 'b';\n    return $s;\n"));
+    // Une lecture après le bloc de l'affectation n'est pas toujours précédée d'elle.
+    assert_eq!(iv(P, &f("    if ($c) {\n        $x| = 1;\n        echo $x;\n    }\n    return $x;\n")).unwrap(), f("    if ($c) {\n        $x = 1;\n        echo 1;\n    }\n    return $x;\n"));
+    // Boucles : dans le corps, la lecture qui précède voit le tour d'avant.
+    assert_eq!(iv(P, &f("    foreach ($l as $v) {\n        $x| = $v * 2;\n        echo $x;\n    }\n")).unwrap(), f("    foreach ($l as $v) {\n        echo $v * 2;\n    }\n"));
+    assert_eq!(iv(P, &f("    foreach ($l as $v) {\n        echo $x;\n        $x| = $v;\n        g($x);\n    }\n")).unwrap(), f("    foreach ($l as $v) {\n        echo $x;\n        $x = $v;\n        g($v);\n    }\n"));
+    assert_eq!(iv(P, &f("    $x| = 1;\n    while ($c) {\n        echo $x;\n        $x = 2;\n    }\n")), Err("La variable est réaffectée dans une boucle"));
+    assert_eq!(iv(P, &f("    $x| = $x + 1;\n    return $x;\n")), Err("La valeur dépend de la variable elle-même"));
+    assert_eq!(iv(P, &f("    echo $|x;\n    $x = 1;\n")), Err("La variable est lue avant son affectation"));
+    // JavaScript et Python : même règle.
+    assert_eq!(iv(PY, "def f(c):\n    x| = c + 1\n    print(x)\n    x = 2\n    return x\n").unwrap(), "def f(c):\n    print(c + 1)\n    x = 2\n    return x\n");
+    assert_eq!(iv(J, "function f(c) {\n  let x| = c + 1;\n  g(x);\n  x = 2;\n  return x;\n}\n").unwrap(), "function f(c) {\n  g(c + 1);\n  x = 2;\n  return x;\n}\n");
 }
 
 #[test]
