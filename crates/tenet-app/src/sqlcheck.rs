@@ -54,7 +54,7 @@ fn masked(src: &str, content: &Range<usize>, holes: &[Range<usize>], escapes: &[
     let mut out = String::with_capacity(content.len());
     let mut map = Vec::with_capacity(content.len() + 1);
     let mut at = content.start;
-    let mut push = |out: &mut String, map: &mut Vec<usize>, s: &str, from: usize| {
+    let push = |out: &mut String, map: &mut Vec<usize>, s: &str, from: usize| {
         out.push_str(s);
         map.extend(std::iter::repeat_n(from - content.start, s.len()));
     };

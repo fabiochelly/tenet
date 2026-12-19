@@ -472,13 +472,21 @@ pub(crate) fn run_tool(tool: &str, exe: &Path, root: &Path, path: &Path, text: O
     } else {
         None
     };
-    let mut child = cmd.spawn().map_err(|e| format!("{tool} : {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Some(t) = masked.as_deref().or(text) {
-            let _ = stdin.write_all(t.as_bytes());
-        }
+    // Seuls ruff, mago et html-validate lisent le texte sur l'entrée standard. Les autres ne la
+    // lisent jamais : leur écrire un gros fichier remplissait le tube pendant qu'ils
+    // remplissaient le leur (beaucoup de constats), et chacun attendait l'autre pour toujours.
+    let input = if matches!(tool, "ruff" | "mago" | "html-validate") { masked.or_else(|| text.map(str::to_string)) } else { None };
+    if input.is_none() {
+        cmd.stdin(Stdio::null());
     }
+    let mut child = cmd.spawn().map_err(|e| format!("{tool} : {e}"))?;
+    // Écrit sur un autre fil : la sortie est lue en même temps (un outil peut répondre avant
+    // d'avoir tout lu).
+    let writer = child.stdin.take().zip(input).map(|(mut stdin, t)| std::thread::spawn(move || drop(stdin.write_all(t.as_bytes()))));
     let out = child.wait_with_output().map_err(|e| format!("{tool} : {e}"))?;
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     // PHPStan peut écrire des avertissements avant son JSON.
     let json_start = stdout.find(['{', '[']).unwrap_or(0);
