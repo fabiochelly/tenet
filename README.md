@@ -59,15 +59,13 @@ le lancement, et temps de processeur consommé pendant ces 3 minutes :
 
 | Éditeur | Mémoire | Pic | Processeur | Ce qu'il a fait du projet |
 |---|---|---|---|---|
-| **Tenet** 0.4.0 | **605 Mo** | ≤ 770 Mo | **4 s** | tout le projet indexé, et analysé par Mago en continu (434 Mo, 3,5 s) |
+| **Tenet** 0.4.0 | **171 Mo** | **171 Mo** | **0,5 s** | tout le projet indexé (index repris de son cache) |
 | Zed 1.32 (extension PHP) | 460 Mo | 638 Mo | 5 s | projet approuvé, extension PHP |
 | VS Code 1.151 | 938 Mo | 1 346 Mo | 19 s | aucune extension PHP (profil vierge) |
 | IntelliJ IDEA 2026.3 | 3 853 Mo | 3 853 Mo | — | projet indexé, aucun fichier ouvert, après 60 s (mesure plus ancienne) |
 
 <sub>Lancement habituel : l'index de Tenet est repris de son cache, comme à chaque ouverture après la
-première. Mago, qui garde l'analyse de tout le projet pour signaler les erreurs de tous les fichiers,
-pas seulement de ceux ouverts, compte pour 434 Mo ; sans lui, Tenet occupe 171 Mo. Son processeur est
-dépensé au lancement (environ 1 s réelle, sur plusieurs cœurs), puis rien au repos.</sub>
+première. Le processus Tenet seul.</sub>
 
 ## Très gros fichiers
 
