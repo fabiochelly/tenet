@@ -23,20 +23,64 @@ use crate::i18n::tr;
 
 pub const SOURCE: &str = "SQL";
 
-/// Le texte de la requête, interpolations masquées : `$x` devient `?` suivi d'espaces, à la
-/// même place (les positions restent celles du document).
-fn masked(src: &str, content: &Range<usize>, holes: &[Range<usize>]) -> String {
-    let mut bytes = src.as_bytes()[content.clone()].to_vec();
-    for h in holes {
-        let (a, b) = (h.start.max(content.start) - content.start, h.end.min(content.end).saturating_sub(content.start));
-        if a < b {
-            bytes[a..b].fill(b' ');
-            bytes[a] = b'?';
-        }
+/// Le caractère que donne une séquence d'échappement (`\n`, `\'`, `\x41`, `\u{e9}`, `\101`) ;
+/// rien pour une fin de ligne échappée.
+fn unescape(seq: &str) -> String {
+    let body = &seq[1.min(seq.len())..];
+    let code = |digits: &str, radix: u32| u32::from_str_radix(digits, radix).ok().and_then(char::from_u32).map(String::from);
+    let mut chars = body.chars();
+    match chars.next() {
+        None => String::new(),
+        Some('n') => "\n".into(),
+        Some('t') => "\t".into(),
+        Some('r') => "\r".into(),
+        Some('\n' | '\r') => String::new(),
+        Some('x') => code(&body[1..], 16).unwrap_or_else(|| "?".into()),
+        Some('u' | 'U') => code(body[1..].trim_matches(['{', '}']), 16).unwrap_or_else(|| "?".into()),
+        Some('0'..='7') if body.len() > 1 => code(body, 8).unwrap_or_else(|| "?".into()),
+        Some('N') => "?".into(),
+        Some(c) if c.is_ascii_alphanumeric() => " ".into(),
+        Some(c) => c.to_string(),
     }
-    // Les caractères multioctets coupés par un trou ne peuvent pas exister (trous sur des
-    // nœuds entiers) ; au pire, remplacement.
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Le texte de la requête tel que le programme le passe : interpolations masquées (`$x`
+/// devient `?`), échappements du langage hôte lus (`\'` devient `'`). Avec, pour chaque
+/// octet du texte (et sa fin), sa position dans le document à partir du début du contenu.
+fn masked(src: &str, content: &Range<usize>, holes: &[Range<usize>], escapes: &[Range<usize>]) -> (String, Vec<usize>) {
+    let mut zones: Vec<(Range<usize>, bool)> = holes.iter().map(|h| (h.clone(), true)).chain(escapes.iter().map(|e| (e.clone(), false))).collect();
+    zones.sort_by_key(|z| z.0.start);
+    let mut out = String::with_capacity(content.len());
+    let mut map = Vec::with_capacity(content.len() + 1);
+    let mut at = content.start;
+    let mut push = |out: &mut String, map: &mut Vec<usize>, s: &str, from: usize| {
+        out.push_str(s);
+        map.extend(std::iter::repeat_n(from - content.start, s.len()));
+    };
+    for (z, hole) in zones {
+        let (a, b) = (z.start.max(at), z.end.min(content.end));
+        if a >= b || !src.is_char_boundary(a) || !src.is_char_boundary(b) {
+            continue;
+        }
+        for (i, c) in src[at..a].char_indices() {
+            push(&mut out, &mut map, c.encode_utf8(&mut [0; 4]), at + i);
+        }
+        if hole {
+            // Le trou garde sa largeur : `?` puis des espaces.
+            push(&mut out, &mut map, "?", a);
+            for i in a + 1..b {
+                push(&mut out, &mut map, " ", i);
+            }
+        } else {
+            push(&mut out, &mut map, &unescape(&src[a..b]), a);
+        }
+        at = b;
+    }
+    for (i, c) in src[at..content.end].char_indices() {
+        push(&mut out, &mut map, c.encode_utf8(&mut [0; 4]), at + i);
+    }
+    map.push(content.end - content.start);
+    (out, map)
 }
 
 /// Les problèmes trouvés dans une requête : (zone en octets dans `text`, message, erreur).
@@ -159,10 +203,11 @@ fn check_found(doc: &Snapshot, found: Vec<tenet_core::syntax::SqlString>, catalo
     let mut out = Vec::new();
     for q in found {
         let content = q.content;
-        let text = masked(&src, &content, &q.holes);
+        let (text, map) = masked(&src, &content, &q.holes, &q.escapes);
+        let at = |i: usize| content.start + map[i.min(map.len() - 1)];
         for (r, message, error) in check_text(&text, catalog, q.partial) {
-            let (line, col) = pos(content.start + r.start);
-            let (end_line, end_col) = pos(content.start + r.end.max(r.start + 1));
+            let (line, col) = pos(at(r.start));
+            let (end_line, end_col) = pos(at(r.end.max(r.start + 1)).max(at(r.start) + 1));
             out.push(Diagnostic { line, col, end_line, end_col, severity: if error { Severity::Error } else { Severity::Warning }, message, source: SOURCE, related: Vec::new() });
         }
     }
@@ -380,5 +425,21 @@ mod tests {
         // Sans catalogue : seulement ce qui se voit sans serveur.
         let d = diagnostics(&doc, None);
         assert!(d.iter().all(|x| !x.message.contains("inconnue")));
+    }
+
+    #[test]
+    fn host_escapes_are_read_before_checking() {
+        let errs = |lang: Language, src: &str| diagnostics(&Document::new(src, lang), None).into_iter().map(|d| (d.line, d.col, d.message)).collect::<Vec<_>>();
+        // `\'` et `\\` du PHP, `\"` et `\n` des guillemets, échappements du Python et du JS : valides.
+        assert!(errs(Language::Php, "<?php\n$a = 'SELECT a FROM t WHERE b <> \\'\\' AND c = 1';\n").is_empty());
+        assert!(errs(Language::Php, "<?php\n$a = \"SELECT a, \\\"b\\\" FROM t WHERE c = 'it\\\\'s'\\nAND d = 1\";\n").is_empty());
+        assert!(errs(Language::Python, "a = 'SELECT a FROM t WHERE b = \\'x\\''\n").is_empty());
+        assert!(errs(Language::JavaScript, "const a = 'SELECT a FROM t WHERE b = \\'x\\'';\n").is_empty());
+        // Une vraie faute reste, à sa place dans le document malgré les échappements avant elle.
+        let e = errs(Language::Php, "<?php\n$a = 'SELECT a FROM t WHERE b <> \\'\\' AND (c = 1';\n");
+        assert_eq!(e.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), vec![(1, 42)], "{e:?}");
+        assert!(!errs(Language::JavaScript, "const a = 'SELECT a FROM t WHERE (b = 1';\n").is_empty());
+        // Un modèle à {variables} n'est pas du SQL : signalé.
+        assert!(!errs(Language::Php, "<?php\n$a = \"SELECT a FROM t WHERE {where}\";\n").is_empty());
     }
 }

@@ -66,9 +66,13 @@ pub fn check(text: &str, statements: &[Range<usize>]) -> Vec<Diag> {
                 }
             }
         }
-        // UPDATE / DELETE without WHERE: every row.
+        // UPDATE / DELETE without WHERE: every row. An inner join (`UPDATE a JOIN b ON …`)
+        // filters the rows as a WHERE would; an outer one (LEFT, RIGHT) does not.
         let first = words.first().map(String::as_str);
-        if matches!(first, Some("UPDATE" | "DELETE")) && !words.iter().any(|w| w == "WHERE") && !words.iter().any(|w| w == "LIMIT") {
+        let inner_join = words.iter().enumerate().any(|(i, w)| {
+            w == "JOIN" && !(i > 0 && matches!(words[i - 1].as_str(), "LEFT" | "RIGHT" | "OUTER" | "FULL" | "CROSS" | "NATURAL")) && words[i..].iter().any(|w| w == "ON" || w == "USING")
+        });
+        if matches!(first, Some("UPDATE" | "DELETE")) && !inner_join && !words.iter().any(|w| w == "WHERE") && !words.iter().any(|w| w == "LIMIT") {
             let head = src.len() - src.trim_start().len();
             let len = src.trim_start().find(char::is_whitespace).unwrap_or(src.trim_start().len());
             out.push(Diag { range: at(head..head + len), message: format!("{} sans WHERE : toutes les lignes de la table", first.unwrap()), error: false });
@@ -229,6 +233,11 @@ mod tests {
         let d = diags("DELETE FROM t");
         assert!(d.iter().any(|d| !d.error && d.message.contains("sans WHERE")));
         assert!(diags("DELETE FROM t WHERE id = 1").is_empty());
+        // Une jointure interne filtre les lignes ; une externe, non.
+        assert!(diags("UPDATE t JOIN u ON u.id = t.id SET t.a = u.a").is_empty());
+        assert!(diags("UPDATE t INNER JOIN u ON u.id = t.id SET t.a = 1").is_empty());
+        assert!(diags("UPDATE t LEFT JOIN u ON u.id = t.id SET t.a = 1").iter().any(|d| d.message.contains("sans WHERE")));
+        assert!(diags("UPDATE t, u SET t.a = u.a").iter().any(|d| d.message.contains("sans WHERE")));
         assert!(diags("UPDATE t SET a = (1)").iter().any(|d| d.message.contains("UPDATE sans WHERE")));
     }
 }

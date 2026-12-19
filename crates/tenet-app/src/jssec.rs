@@ -27,6 +27,7 @@ static LISTENER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:\bwindow\.|
 /// Un écouteur passé par son nom (`addEventListener('message', onMessage)`).
 static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[A-Za-z_$][\w$.]*\s*[),;]").unwrap());
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|\s)//.*$|/\*[\s\S]*?\*/").unwrap());
+static SOURCE_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.source\s*[!=]==?|[!=]==?\s*[\w$.]*\.source\b").unwrap());
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*""#).unwrap());
 
 /// Une fonction de nettoyage ou une écriture en texte : la valeur n'est plus du HTML dangereux.
@@ -115,7 +116,10 @@ pub fn check(text: &str) -> Vec<Diagnostic> {
                     _ => {}
                 }
             }
-            if !COMMENT.replace_all(&rest[h..end], "").contains("origin") {
+            // `event.origin` lu, ou l'expéditeur comparé (`e.source !== window`) : un autre site
+            // n'a pas la même fenêtre, ses messages sont écartés.
+            let body = COMMENT.replace_all(&rest[h..end], "");
+            if !body.contains("origin") && !SOURCE_CHECK.is_match(&body) {
                 let start = m.start() + m.as_str().find(|c: char| c.is_alphabetic()).unwrap_or(0);
                 out.push(diag(text, start, m.end() - start, format!("{} [message-origin]", crate::i18n::t("Écouteur « message » sans contrôle de `event.origin` : n'importe quel site qui ouvre cette page peut lui envoyer des ordres"))));
             }
@@ -158,10 +162,16 @@ window.addEventListener('message', function (e) {
   if (e.origin !== 'https://crm.example') return;
   run(e.data);
 });
+window.addEventListener('message', (e) => {
+  if (e.source !== window) return;
+  run(e.data);
+});
+window.addEventListener('message', (e) => { if (frame.contentWindow === e.source) run(e.data); });
+window.addEventListener('message', (e) => { log(e.source); run(e.data); });
 window.addEventListener('message', onMessage);
 worker.onmessage = (e) => { show(e.data); };
 ";
-        assert_eq!(codes(src), vec![(0, "message-origin".to_string()), (3, "message-origin".to_string())]);
+        assert_eq!(codes(src), vec![(0, "message-origin".to_string()), (3, "message-origin".to_string()), (15, "message-origin".to_string())]);
     }
 
     #[test]

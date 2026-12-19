@@ -136,15 +136,48 @@ pub fn oxlint(list: &mut Vec<Diagnostic>, path: &Path, text: &str) {
         let code = code_of(&d.message);
         !OXLINT_OFF.contains(&code) && (js || code != "eslint(no-undef)")
     });
+    // Un fichier minifié (bundle généré) : rien à y corriger à la main.
+    if path.to_str().is_some_and(|p| p.ends_with(".min.js")) || crate::usagesearch::minified(text) {
+        list.clear();
+        return;
+    }
     let module = is_module(text);
-    for d in list.iter_mut() {
-        if code_of(&d.message) == "eslint(no-undef)" && d.severity >= Severity::Warning {
+    let line_after = |d: &Diagnostic| text.lines().nth(d.line).and_then(|l| l.get(d.col..)).unwrap_or("");
+    list.retain_mut(|d| {
+        let code = code_of(&d.message);
+        if code == "eslint(no-undef)" && d.severity >= Severity::Warning {
             let first = d.message.lines().next().unwrap_or("");
             let name = quoted(first).first().copied().unwrap_or("");
-            d.severity = if module || looks_like_typo(name, text) { Severity::Warning } else { Severity::Weak };
+            // Un nom dont le code teste l'existence (`typeof define === 'function'`, en-tête
+            // UMD) est un global facultatif voulu.
+            let guarded = !name.is_empty() && Regex::new(&format!(r"\btypeof\s*\(?\s*{}\b", regex::escape(name))).is_ok_and(|r| r.is_match(text));
+            d.severity = if !guarded && (module || looks_like_typo(name, text)) { Severity::Warning } else { Severity::Weak };
+        } else if code == "eslint(no-cond-assign)" && d.severity >= Severity::Warning {
+            // `while (m = re.exec(s))`, `if (el = list[i])`, `while (n = n.parentNode)` : on
+            // garde la valeur calculée pour la tester, tournure voulue. Un nom ou une constante
+            // seuls (`if (a = b)`, `if (x = 0)`) sont la faute de frappe de `==`.
+            let rhs = line_after(d).strip_prefix('=').unwrap_or("").trim_start();
+            if !COND_PLAIN.is_match(rhs) {
+                d.severity = Severity::Weak;
+            }
+        } else if code == "unicorn(no-thenable)" {
+            // `then: 1`, `"then": "…"` (table de mots-clés) : une valeur qui n'est pas une fonction
+            // ne rend pas l'objet « thenable ».
+            let after = line_after(d);
+            let value = after.trim_start_matches(['"', '\'', '`']).strip_prefix("then").map(|v| v.trim_start_matches(['"', '\'', '`']).trim_start());
+            if value.and_then(|v| v.strip_prefix(':')).is_some_and(|v| NOT_CALLABLE.is_match(v.trim_start())) {
+                return false;
+            }
         }
-    }
+        true
+    });
 }
+
+/// La valeur affectée dans une condition : un nom ou une constante seuls, puis la fin de la
+/// condition.
+static COND_PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[A-Za-z_$][\w$]*|\d[\w.]*|'[^']*'|"[^"]*"|`[^`]*`)\s*(?:\)|&&|\|\||;|$)"#).unwrap());
+/// Une valeur littérale qu'on ne peut pas appeler.
+static NOT_CALLABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:-?\d|'|"|`|true\b|false\b|null\b|undefined\b|\[|\{)"#).unwrap());
 
 /// Un paquet installé à côté du package.json le plus proche : sans node_modules, les types
 /// des dépendances manquent et leurs erreurs sont des doutes.
@@ -346,6 +379,37 @@ mod tests {
         let mut l = vec![diag(Severity::Warning, "Unnecessary escape [eslint(no-useless-escape)]")];
         oxlint(&mut l, path, "");
         assert!(l.is_empty());
+        // Global facultatif testé par `typeof` (en-tête UMD) : discret, même dans un module.
+        let mut l = vec![diag(Severity::Warning, "'define' is not defined. [eslint(no-undef)]")];
+        oxlint(&mut l, path, "if (typeof define === 'function' && define.amd) define([], f);\nelse module.exports = f();\n");
+        assert_eq!(l[0].severity, Severity::Weak);
+        // Bundle minifié : rien.
+        let mut l = vec![diag(Severity::Warning, "'helper' is not defined. [eslint(no-undef)]")];
+        oxlint(&mut l, path, &"var a=1;".repeat(2000));
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn oxlint_assignment_in_condition_and_thenable() {
+        let path = Path::new("/p/main.js");
+        let at = |text: &str, code: &str, needle: &str| {
+            let line = text.lines().position(|l| l.contains(needle)).unwrap();
+            let col = text.lines().nth(line).unwrap().find(needle).unwrap();
+            let mut l = vec![Diagnostic { line, col, ..diag(Severity::Warning, &format!("x [{code}]")) }];
+            oxlint(&mut l, path, text);
+            l.first().map(|d| d.severity)
+        };
+        let cond = "eslint(no-cond-assign)";
+        assert_eq!(at("while (m = re.exec(s)) {}", cond, "= re"), Some(Severity::Weak));
+        assert_eq!(at("for (var i = 0, it; it = items[i]; i++) {}", cond, "= items"), Some(Severity::Weak));
+        assert_eq!(at("while (n = n.parentNode) {}", cond, "= n."), Some(Severity::Weak));
+        assert_eq!(at("if (a = b) { go(); }", cond, "= b"), Some(Severity::Warning));
+        assert_eq!(at("if (x = 0 && y) {}", cond, "= 0"), Some(Severity::Warning));
+        let then = "unicorn(no-thenable)";
+        assert_eq!(at("var kw = {\n  \"then\": 1,\n};", then, "\"then\""), None);
+        assert_eq!(at("var o = { then: 'x' };", then, "then"), None);
+        assert_eq!(at("var o = { then: function (r) { r(1); } };", then, "then"), Some(Severity::Warning));
+        assert_eq!(at("var o = { then: run };", then, "then"), Some(Severity::Warning));
     }
 
     #[test]

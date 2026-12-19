@@ -277,14 +277,59 @@ fn html_highlights() -> String {
     format!("{q}\n(entity) @constant\n\"=\" @html.delimiter\n")
 }
 
-/// Une chaîne qui commence par une requête SQL.
+/// Une chaîne qui commence par une requête SQL (voir aussi `prose`).
 fn sql_start() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // Le verbe doit être suivi d'un espace (un mot seul, « 'update' », n'est pas une requête) ;
         // UPDATE doit contenir un SET, sauf en morceau de requête concaténée (« "UPDATE " . $t »).
-        regex::Regex::new(r#"(?i)^[\s'"`]*(?:<<<\s*['"]?\w+['"]?\s*)?(?:(?:SELECT|INSERT\s+INTO|DELETE\s+FROM|REPLACE\s+INTO|WITH|CREATE|ALTER|DROP|TRUNCATE|SHOW|EXPLAIN)\s|UPDATE\s(?:\s*['"`]?\s*$|[\s\S]*\bSET\b))"#).unwrap()
+        // WITH, CREATE, ALTER, DROP et EXPLAIN sont aussi des mots de tous les jours (« With
+        // duplicates », « Create an instance… », « Drop files here ») : il leur faut la suite
+        // que la grammaire exige (`WITH nom AS (`, `CREATE TABLE`, `EXPLAIN SELECT`…).
+        const OBJECTS: &str = "TABLE|TEMPORARY|TEMP|VIEW|MATERIALIZED|INDEX|UNIQUE|FULLTEXT|SPATIAL|DATABASE|SCHEMA|TRIGGER|FUNCTION|PROCEDURE|SEQUENCE|TYPE|EXTENSION|USER|ROLE|EVENT|DOMAIN|OR\\s+REPLACE|IF\\s+(?:NOT\\s+)?EXISTS|DEFINER|ALGORITHM|SQL\\s+SECURITY|GLOBAL|LOCAL|UNLOGGED|VIRTUAL|POLICY|RULE|SERVER|TABLESPACE|COLLATION|AGGREGATE|PUBLICATION|SUBSCRIPTION|ONLINE|IGNORE|COLUMN|CONSTRAINT";
+        regex::Regex::new(&format!(
+            r#"(?i)^[\s'"`]*(?:<<<\s*['"]?\w+['"]?\s*)?(?P<verb>(?:SELECT|INSERT\s+INTO|DELETE\s+FROM|REPLACE\s+INTO|TRUNCATE|SHOW)\s|WITH\s+(?:RECURSIVE\s+)?\S+\s*(?:\([^)]*\)\s*)?AS\s*(?:(?:NOT\s+)?MATERIALIZED\s*)?\(|(?:CREATE|ALTER|DROP)\s+(?:{OBJECTS})\b|EXPLAIN\s+(?:SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE|ANALYZE|FORMAT|EXTENDED|PARTITIONS|VERBOSE|QUERY|\()|UPDATE\s(?:\s*['"`]?\s*$|[\s\S]*\bSET\b))"#
+        ))
+        .unwrap()
     })
+}
+
+/// Une phrase qui commence comme une requête (« Select the file to import », « Delete from
+/// schedule ») : verbe écrit comme un mot de phrase (majuscule puis minuscules) et rien
+/// d'autre que des mots et une ponctuation de phrase, aucun signe du SQL (`*`, `(`, `=`, `,`,
+/// `?`, guillemets inverses…). Une requête écrite ainsi (« Select id from t ») n'est pas lue.
+fn prose(text: &str) -> bool {
+    let Some(v) = sql_start().captures(text).and_then(|c| c.name("verb")) else { return false };
+    let word: &str = v.as_str().split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+    let mut chars = word.chars();
+    if !chars.next().is_some_and(char::is_uppercase) || !chars.all(char::is_lowercase) {
+        return false;
+    }
+    let (_, cb) = string_content(text);
+    let rest = &text[v.start()..cb.max(v.start())];
+    !rest.contains(|c: char| matches!(c, '*' | '(' | ')' | '=' | '<' | '>' | '?' | ',' | ';' | '@' | '`' | '%' | '$' | '{' | '}' | '[' | ']' | '|' | '+' | '#' | '\\'))
+}
+
+/// Une chaîne (texte complet, guillemets compris) qui contient une requête SQL.
+fn looks_like_sql(text: &str) -> bool {
+    sql_start().is_match(text) && !prose(text)
+}
+
+/// Un morceau de requête fait pour être complété (`'INSERT INTO t (a, b) VALUES '`,
+/// `'… WHERE'`, `'ALTER TABLE'`) : il finit sur un mot ou un signe qui appelle une suite.
+fn dangling(content: &str) -> bool {
+    let t = content.trim_end();
+    if t.ends_with(['(', ',', '=', '<', '>', '+', '-', '.']) {
+        return true;
+    }
+    let last = t.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+    const OPEN: &[&str] = &[
+        "SELECT", "SHOW", "INTO", "FROM", "TABLE", "INDEX", "VIEW", "WHERE", "SET", "VALUES", "AND", "OR", "JOIN", "ON", "BY", "IN", "NOT", "LIKE",
+        "HAVING", "LIMIT", "OFFSET", "UNION", "ALL", "DISTINCT", "AS", "CASE", "WHEN", "THEN", "ELSE", "BETWEEN", "IS", "EXISTS", "USING", "WITH", "EXPLAIN", "TRUNCATE", "CREATE", "ALTER",
+        "DROP", "ADD", "MODIFY", "CHANGE", "RENAME", "TO",
+    ];
+    // Un verbe seul (`'UPDATE '`) attend aussi sa suite ; `FOR UPDATE` finit une requête.
+    t.len() == last.len() || OPEN.iter().any(|k| last.eq_ignore_ascii_case(k))
 }
 
 /// Les nœuds qui contiennent l'octet `byte`, de la racine au plus profond, par une descente du
@@ -351,13 +396,16 @@ pub struct SqlString {
     pub content: Range<usize>,
     /// Les zones interpolées (`$x`, `{$x}`, `${x}`) : à masquer avant analyse.
     pub holes: Vec<Range<usize>>,
+    /// Les séquences d'échappement du langage hôte (`\'`, `\n`, `\\`…) : à lire comme le
+    /// caractère qu'elles donnent avant analyse.
+    pub escapes: Vec<Range<usize>>,
     /// Une partie seulement de la requête (interpolée, concaténée, modèle sprintf).
     pub partial: bool,
 }
 
 /// Une chaîne (texte complet, guillemets compris) qui contient une requête SQL.
 pub fn is_sql_string(text: &str) -> bool {
-    sql_start().is_match(text)
+    looks_like_sql(text)
 }
 
 /// La catégorie de couleur d'un jeton SQL (None : espace).
@@ -540,30 +588,53 @@ fn sql_strings_with(config: &LangConfig, query: &Query, tree: &Tree, rope: &Rope
     while let Some((m, index)) = captures.next() {
         let cap = m.captures()[*index];
         let r = cap.node.byte_range();
-        if config.capture_map[cap.index as usize] != Some(Highlight::String) || r.len() >= 64 * 1024 || (r.start < last_end && !out.is_empty()) {
+        // Un morceau d'une chaîne déjà vue (le texte d'une chaîne interpolée) n'est pas une
+        // chaîne à part : `"$n SELECT * …"` ne commence pas par une requête.
+        if config.capture_map[cap.index as usize] != Some(Highlight::String) || r.len() >= 64 * 1024 || r.start < last_end {
             continue;
         }
         last_end = r.end;
         let text = rope.byte_slice(r.clone()).to_string();
-        if !sql_start().is_match(&text) {
+        if !looks_like_sql(&text) {
             continue;
         }
         let (ca, cb) = string_content(&text);
         // Les enfants nommés qui ne sont pas du texte : interpolations.
         let mut holes = Vec::new();
+        let mut escapes = Vec::new();
         let mut walk = cap.node.walk();
+        let text_like = |k: &str| k.contains("content") || k.contains("fragment") || k == "string_value" || k.ends_with("_start") || k.ends_with("_end");
+        let mut sort = |c: Node<'_>| {
+            if c.kind().contains("escape") {
+                escapes.push(c.byte_range());
+            } else if !text_like(c.kind()) {
+                holes.push(c.byte_range());
+            }
+        };
         for child in cap.node.named_children(&mut walk) {
-            let kind = child.kind();
-            let text_like = |k: &str| k.contains("content") || k.contains("escape") || k == "string_value" || k.ends_with("_start") || k.ends_with("_end");
-            if kind.ends_with("_body") {
+            if child.kind().ends_with("_body") {
                 let mut w2 = child.walk();
                 for c in child.named_children(&mut w2) {
-                    if !text_like(c.kind()) {
-                        holes.push(c.byte_range());
-                    }
+                    sort(c);
                 }
-            } else if !text_like(kind) {
-                holes.push(child.byte_range());
+            } else {
+                sort(child);
+            }
+        }
+        // Chaîne entre apostrophes sans nœuds d'échappement (PHP) : `\'` et `\\` y sont
+        // pourtant des échappements. Une chaîne brute (r'…') les garde tels quels.
+        if escapes.is_empty() && text.as_bytes().get(ca.wrapping_sub(1)) == Some(&b'\'') && ca == 1 {
+            let b = &text.as_bytes()[ca..cb];
+            let mut i = 0;
+            while i + 1 < b.len() {
+                if b[i] == b'\\' {
+                    if matches!(b[i + 1], b'\'' | b'\\') {
+                        escapes.push(r.start + ca + i..r.start + ca + i + 2);
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
         }
         // Requête incomplète : interpolée, concaténée (`"… WHERE " . $cond`, `$sql .= …`),
@@ -574,8 +645,9 @@ fn sql_strings_with(config: &LangConfig, query: &Query, tree: &Tree, rope: &Rope
             || parent.contains("augmented")
             || parent.contains("concatenated")
             || parent.contains("compound")
-            || ["%s", "%d", "%1$"].iter().any(|m| text.contains(m));
-        out.push(SqlString { content: r.start + ca..r.start + cb, holes, partial });
+            || ["%s", "%d", "%1$"].iter().any(|m| text.contains(m))
+            || dangling(&text[ca..cb]);
+        out.push(SqlString { content: r.start + ca..r.start + cb, holes, escapes, partial });
     }
     out
 }
@@ -1453,7 +1525,7 @@ impl Syntax {
             let node = if node.kind() == "nowdoc_body" { node.parent().unwrap_or(node) } else { node };
             let (a, b) = (node.start_byte(), node.end_byte());
             let text = rope.byte_slice(a..b).to_string();
-            let injected = if sql_start().is_match(&text) {
+            let injected = if looks_like_sql(&text) {
                 Some(Language::Sql)
             } else {
                 // Gabarit JavaScript étiqueté : html`…`. (Seulement pour un gabarit : remonter au
@@ -1707,6 +1779,64 @@ mod tests {
         for yes in ["'UPDATE t SET a = 1'", "\"UPDATE \"", "'update `users` set x = 2 where id = 1'", "'SELECT * FROM t'", "'DELETE FROM t'", "'SHOW TABLES'", "<<<SQL\nUPDATE t\nSET a = 1\nSQL"] {
             assert!(is_sql_string(yes), "{yes}");
         }
+    }
+
+    #[test]
+    fn sql_string_is_not_a_sentence() {
+        // Des phrases qui commencent par un verbe du SQL.
+        for no in [
+            "'With duplicates'",
+            "'  with a comment'",
+            "\"\"\"Create an instance of the parser.\"\"\"",
+            "'Drop files here'",
+            "'Explain why'",
+            "'Select the file to import'",
+            "'Delete from schedule'",
+            "'Select at least 2 columns for an update'",
+            "'Alter the settings'",
+        ] {
+            assert!(!is_sql_string(no), "{no}");
+        }
+        for yes in [
+            "'WITH t AS (SELECT 1) SELECT * FROM t'",
+            "'with recursive r(n) as (select 1) select n from r'",
+            "'CREATE TABLE t (a INT)'",
+            "'create or replace view v as select 1'",
+            "'DROP TABLE IF EXISTS t'",
+            "'ALTER TABLE t ADD b INT'",
+            "'EXPLAIN SELECT 1'",
+            "'Select * from t'",
+            "'SELECT id FROM users'",
+            "'select the_file from imports'",
+        ] {
+            assert!(is_sql_string(yes), "{yes}");
+        }
+    }
+
+    #[test]
+    fn sql_strings_read_escapes_and_fragments() {
+        let one = |lang: Language, src: &str| {
+            let d = Document::new(src, lang);
+            let q = d.sql_strings();
+            assert_eq!(q.len(), 1, "{src}");
+            let q = q.into_iter().next().unwrap();
+            (q.escapes.iter().map(|e| src[e.clone()].to_string()).collect::<Vec<_>>(), q.holes.len(), q.partial)
+        };
+        // PHP entre apostrophes : `\'` et `\\` sont des échappements, `\n` non.
+        assert_eq!(one(Language::Php, "<?php $a = 'SELECT a FROM t WHERE b <> \\'\\' AND c = \\\\ AND d = \\n';"), (vec!["\\'".into(), "\\'".into(), "\\\\".into()], 0, false));
+        // PHP entre guillemets, Python, JavaScript : les nœuds de la grammaire.
+        assert_eq!(one(Language::Php, "<?php $a = \"SELECT a FROM t WHERE b = \\\"x\\\"\";").0.len(), 2);
+        assert_eq!(one(Language::Python, "a = 'SELECT a FROM t WHERE b = \\'x\\''\n").0.len(), 2);
+        // JavaScript : le texte d'une chaîne n'est pas un trou.
+        assert_eq!(one(Language::JavaScript, "const a = 'SELECT a FROM t WHERE b = \\'x\\'';\n"), (vec!["\\'".into(), "\\'".into()], 0, false));
+        assert_eq!(one(Language::JavaScript, "const a = `SELECT a FROM t WHERE b = ${x}`;\n").1, 1);
+        // Morceau à compléter : partiel.
+        assert!(one(Language::Php, "<?php $p = 'INSERT INTO t (a, b) VALUES ';").2);
+        assert!(one(Language::Php, "<?php $p = 'SELECT a FROM t WHERE';").2);
+        assert!(one(Language::Php, "<?php $p = 'UPDATE ';").2);
+        assert!(!one(Language::Php, "<?php $p = 'SELECT a FROM t FOR UPDATE';").2);
+        // Le texte d'une chaîne interpolée n'est pas lu à part.
+        assert!(Document::new("<?php $m = \"$n SELECT * (x $y)\";", Language::Php).sql_strings().is_empty());
     }
 
     /// La catégorie du caractère où commence `needle` (n-ième occurrence) à la ligne `line`.
