@@ -1195,6 +1195,56 @@ fn write_if_changed(path: &Path, content: &[u8]) {
     let _ = std::fs::write(path, content);
 }
 
+/// Tout l'index, champ par champ (sauf la durée) : la première différence entre `a` et `b`
+/// (None : identiques). Les listes des tables sont comparées dans leur ordre.
+#[cfg(test)]
+pub(crate) fn index_diff(a: &ProjectIndex, b: &ProjectIndex) -> Option<String> {
+    fn ne<T: PartialEq + std::fmt::Debug>(what: &str, x: T, y: T) -> Option<String> {
+        (x != y).then(|| {
+            let (x, y) = (format!("{x:?}"), format!("{y:?}"));
+            let cut = |s: &str| s.chars().take(600).collect::<String>();
+            format!("{what} différents\n  mis à jour : {}\n  refait     : {}", cut(&x), cut(&y))
+        })
+    }
+    let mut pa: Vec<&PathBuf> = a.files.keys().collect();
+    let mut pb: Vec<&PathBuf> = b.files.keys().collect();
+    pa.sort();
+    pb.sort();
+    if let Some(d) = ne("fichiers", &pa, &pb) {
+        return Some(d);
+    }
+    for p in pa {
+        if index_cache::encoded(&*a.files[p]) != index_cache::encoded(&*b.files[p]) {
+            return Some(format!("analyse de {} différente", p.display()));
+        }
+    }
+    let sym = |ix: &ProjectIndex| ix.symbols.iter().map(|s| (s.name.clone(), s.kind, s.path.to_path_buf(), s.line, s.container.clone())).collect::<Vec<_>>();
+    let table = |t: &Table| {
+        let mut v: Vec<(String, Vec<(PathBuf, u32)>)> = t.iter().map(|(k, l)| (k.clone(), l.iter().map(|(p, i)| (p.to_path_buf(), *i)).collect())).collect();
+        v.sort();
+        v
+    };
+    let refs = |ix: &ProjectIndex| {
+        let mut v: Vec<(String, u32)> = ix.refs.iter().map(|(k, n)| (k.to_string(), *n)).collect();
+        v.sort();
+        v
+    };
+    ne("dates", &a.stamps, &b.stamps)
+        .or_else(|| ne("symboles", sym(a), sym(b)))
+        .or_else(|| ne("noms", &a.names.list, &b.names.list))
+        .or_else(|| ne("noms sans la casse", &a.names.by_lower, &b.names.by_lower))
+        .or_else(|| ne("sig_names", table(&a.sig_names), table(&b.sig_names)))
+        .or_else(|| ne("php_fns", table(&a.php_fns), table(&b.php_fns)))
+        .or_else(|| ne("php_classes", table(&a.php_classes), table(&b.php_classes)))
+        .or_else(|| ne("types_classes", table(&a.types_classes), table(&b.types_classes)))
+        .or_else(|| ne("types_fns", table(&a.types_fns), table(&b.types_fns)))
+        .or_else(|| ne("variables globales", &a.types_globals, &b.types_globals))
+        .or_else(|| ne("références", refs(a), refs(b)))
+        .or_else(|| ne("hiérarchie", &a.hierarchy, &b.hierarchy))
+        .or_else(|| ne("conventions", &a.norms, &b.norms))
+        .or_else(|| ne("vendor", &a.vendor, &b.vendor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,35 +1340,10 @@ mod tests {
         step("files (FileIndex)", &mut at);
     }
 
-    /// Tout l'index, champ par champ (sauf la durée) : `a` et `b` sont-ils identiques ? Les
-    /// listes des tables sont comparées dans leur ordre.
     fn assert_same(a: &ProjectIndex, b: &ProjectIndex, step: &str) {
-        let mut pa: Vec<&PathBuf> = a.files.keys().collect();
-        let mut pb: Vec<&PathBuf> = b.files.keys().collect();
-        pa.sort();
-        pb.sort();
-        assert_eq!(pa, pb, "{step} : fichiers");
-        for p in pa {
-            assert_eq!(index_cache::encoded(&*a.files[p]), index_cache::encoded(&*b.files[p]), "{step} : analyse de {}", p.display());
+        if let Some(d) = index_diff(a, b) {
+            panic!("{step} : {d}");
         }
-        assert_eq!(a.stamps, b.stamps, "{step} : dates");
-        let sym = |ix: &ProjectIndex| ix.symbols.iter().map(|s| (s.name.clone(), s.kind, s.path.to_path_buf(), s.line, s.container.clone())).collect::<Vec<_>>();
-        assert_eq!(sym(a), sym(b), "{step} : symboles");
-        assert_eq!(a.names.list, b.names.list, "{step} : noms");
-        assert_eq!(a.names.by_lower, b.names.by_lower, "{step} : noms sans la casse");
-        let table = |t: &Table| {
-            let mut v: Vec<(String, Vec<(PathBuf, u32)>)> = t.iter().map(|(k, l)| (k.clone(), l.iter().map(|(p, i)| (p.to_path_buf(), *i)).collect())).collect();
-            v.sort();
-            v
-        };
-        for (what, x, y) in [("sig_names", &a.sig_names, &b.sig_names), ("php_fns", &a.php_fns, &b.php_fns), ("php_classes", &a.php_classes, &b.php_classes), ("types_classes", &a.types_classes, &b.types_classes), ("types_fns", &a.types_fns, &b.types_fns)] {
-            assert_eq!(table(x), table(y), "{step} : {what}");
-        }
-        assert_eq!(a.types_globals, b.types_globals, "{step} : variables globales");
-        assert_eq!(a.refs, b.refs, "{step} : références");
-        assert_eq!(a.hierarchy, b.hierarchy, "{step} : hiérarchie");
-        assert_eq!(a.norms, b.norms, "{step} : conventions");
-        assert_eq!(a.vendor, b.vendor, "{step} : vendor");
     }
 
     /// Le texte de chaque variante d'un fichier du projet d'essai (None : fichier absent).
