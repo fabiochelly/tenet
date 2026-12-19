@@ -172,10 +172,10 @@ fn small_threshold() {
     TEST_WINDOW_BYTES.with(|c| c.set(Some(2 << 20)));
 }
 
-/// Les erreurs de syntaxe de l'analyse complète, comme les donne `Document::syntax_errors`.
+/// Les erreurs de syntaxe de l'analyse complète d'un fichier PHP, comme les donne `Document::syntax_errors`.
 fn full_errors(rope: &Rope, full: &Tree) -> Vec<(Range<usize>, String)> {
     let len = rope.len_chars();
-    crate::fold::syntax_errors(full, 200)
+    crate::fold::syntax_errors(full, Language::Php, rope, 200)
         .into_iter()
         .map(|(r, m)| {
             let (a, b) = (rope.byte_to_char(r.start), rope.byte_to_char(r.end));

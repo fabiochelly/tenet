@@ -406,7 +406,7 @@ impl Document {
     /// coloration des seuls morceaux affichés ; rien d'autre (structure, replis, erreurs).
     /// Imbriqué à l'extrême ou énorme : texte brut, l'analyse elle-même coûterait trop.
     fn new_simplified(text: &str, path: &Path, why: Simplified, parse: bool) -> Self {
-        let lang = Language::from_path(path);
+        let lang = Language::from_path_text(path, text);
         let mut doc = Self::new(text, if why == Simplified::LongLines && parse { lang } else { Language::Plain });
         if why == Simplified::LongLines {
             doc.language = lang;
@@ -429,7 +429,7 @@ impl Document {
             doc.encoding = encoding;
             return Ok(doc);
         }
-        let mut doc = Self::new(&text, Language::from_path(path));
+        let mut doc = Self::new(&text, Language::from_path_text(path, &text));
         doc.path = Some(path.to_path_buf());
         doc.encoding = encoding;
         Ok(doc)
@@ -446,7 +446,7 @@ impl Document {
             return Ok(doc);
         }
         let mut doc = Self::new(&text, Language::Plain);
-        doc.language = Language::from_path(path);
+        doc.language = Language::from_path_text(path, &text);
         doc.path = Some(path.to_path_buf());
         doc.encoding = encoding;
         Ok(doc)
@@ -1136,7 +1136,9 @@ impl Document {
     }
 
     pub fn syntax_errors(&self) -> Vec<(Range<usize>, String)> {
-        if self.simplified.is_some() {
+        // SQL : vérifié par instruction comme le SQL des chaînes (tenet-sql), la grammaire
+        // Tree-sitter ne connaissant pas assez les dialectes courants (MySQL…) pour en juger.
+        if self.simplified.is_some() || self.language == Language::Sql || self.path.as_deref().is_some_and(Language::syntax_unchecked) {
             return Vec::new();
         }
         let Some(syntax) = self.syntax.as_ref() else {
@@ -1146,7 +1148,7 @@ impl Document {
         // ses bords, qui ne sont pas des erreurs).
         let errors = match (syntax.covered(), syntax.tree()) {
             (Some(_), _) => syntax.whole().map(|w| w.errors.clone()).unwrap_or_default(),
-            (None, Some(tree)) => crate::fold::syntax_errors(tree, 200),
+            (None, Some(tree)) => crate::fold::syntax_errors(tree, self.language, &self.rope, 200),
             (None, None) => return Vec::new(),
         };
         errors

@@ -3121,7 +3121,7 @@ impl App {
             DialogKind::SaveAs => {
                 if let Some(t) = self.editor() {
                     t.doc.path = Some(path.clone());
-                    t.doc.language = Language::from_path(&path);
+                    t.doc.language = Language::from_path_text(&path, &t.doc.rope.to_string());
                 }
                 let i = self.active;
                 self.save_tab(ctx, i);
@@ -6494,7 +6494,7 @@ impl App {
         let Some(path) = t.doc.path.clone() else { return };
         // Mode simplifié (fichier de données : une police en PHP de 1,5 Mo sur 17 lignes) : ni
         // analyse ni SQL ; la recherche des chaînes y parcourait tout l'arbre (150 à 230 ms).
-        if !matches!(t.doc.language, Language::Php | Language::JavaScript | Language::TypeScript | Language::Python) || t.doc.simplified.is_some() {
+        if !matches!(t.doc.language, Language::Php | Language::JavaScript | Language::TypeScript | Language::Python | Language::Sql) || t.doc.simplified.is_some() {
             return;
         }
         let version = t.doc.version();

@@ -757,7 +757,7 @@ fn harvest(p: &Piece, lang: Language, config: &crate::syntax::LangConfig, rope: 
     let (a, b) = (p.from.at, p.next.at);
     let (la, lb) = (rope.byte_to_line(a), if b >= rope.len_bytes() { usize::MAX } else { rope.byte_to_line(b) });
     let items = crate::outline::outline_keyed(config, lang, &p.tree, rope, &mut None).into_iter().filter(|(i, _)| i.line >= la && i.line < lb).collect();
-    let errors = crate::fold::syntax_errors(&p.tree, ERRORS).into_iter().filter(|(r, _)| r.start >= a && r.start < b).collect();
+    let errors = crate::fold::syntax_errors(&p.tree, lang, rope, ERRORS).into_iter().filter(|(r, _)| r.start >= a && r.start < b).collect();
     let closes = open_at(&p.tree, a)
         .into_iter()
         .filter(|n| n.end_byte() <= b && !ends_missing(*n))
@@ -862,7 +862,7 @@ pub(crate) fn whole_from_tree(lang: Language, tree: &Tree, rope: &Rope) -> Whole
         chunks.push(ChunkOut { from: from.clone(), next, seen: usize::MAX, items: Vec::new(), errors: Vec::new(), closes: Vec::new(), php: None });
     }
     let outline = crate::outline::outline_parts(config, lang, tree, rope, &mut None);
-    let errors = crate::fold::syntax_errors(tree, ERRORS);
+    let errors = crate::fold::syntax_errors(tree, lang, rope, ERRORS);
     let php = (lang == Language::Php).then(|| crate::phpcheck::declarations(tree.root_node(), rope.to_string().as_bytes()));
     Whole { chunks, outline, errors, closes, php }
 }
