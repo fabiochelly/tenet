@@ -163,3 +163,71 @@ fn kind_label(i: &Info) -> String {
         None => k.to_string(),
     }
 }
+
+impl App {
+    /// Le chemin PHP calculé à `pos` dans l'onglet actif (voir `phppaths`).
+    pub(super) fn php_path_at(&self, pos: usize) -> Option<crate::phppaths::PathAt> {
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return None };
+        if t.doc.language != Language::Php || t.doc.simplified.is_some() {
+            return None;
+        }
+        let file = t.doc.path.clone()?;
+        let tree = t.doc.tree()?;
+        let text = t.doc.rope.to_string();
+        let byte = t.doc.rope.char_to_byte(pos.min(t.doc.rope.len_chars()));
+        let index = self.indexer.current();
+        crate::phppaths::at(&file, &text, &tree, byte, index.as_deref(), &self.root)
+    }
+
+    /// Alt-Entrée sur un `require` introuvable dont le fichier a été trouvé ailleurs.
+    pub(super) fn php_path_fix(&self) -> Option<tenet_core::intentions::Intention> {
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return None };
+        if t.doc.language != Language::Php || t.doc.simplified.is_some() {
+            return None;
+        }
+        let file = t.doc.path.clone()?;
+        let tree = t.doc.tree()?;
+        let text = t.doc.rope.to_string();
+        let byte = t.doc.rope.char_to_byte(t.doc.primary().head);
+        let index = self.indexer.current();
+        crate::phppaths::fix_at(&file, &text, &tree, byte, index.as_deref(), &self.root)
+    }
+
+    /// Les `require` / `include` du fichier actif qui mènent à un fichier absent : vérifiés sur
+    /// un autre fil, 350 ms après la dernière frappe, et à chaque nouvel index (constantes).
+    pub(super) fn poll_paths(&mut self, ctx: &egui::Context) {
+        if let Some((path, key, slot)) = &self.path_job {
+            let Some(diags) = slot.lock().unwrap().take() else { return };
+            let (path, key) = (path.clone(), *key);
+            self.path_job = None;
+            self.path_checked.insert(path.clone(), key);
+            self.put_diags(path, crate::phppaths::SOURCE, diags);
+        }
+        let index = self.indexer.current();
+        let Some(Tab::Editor(t)) = self.tabs.get(self.active) else { return };
+        let Some(path) = t.doc.path.clone() else { return };
+        if t.doc.language != Language::Php || t.doc.simplified.is_some() {
+            return;
+        }
+        let key = (t.doc.version(), index.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize));
+        if self.path_checked.get(&path) == Some(&key) {
+            return;
+        }
+        let first = !self.path_checked.contains_key(&path);
+        let due = match &self.path_pending {
+            Some((p, k, since)) if *p == path && *k == key => since.elapsed() >= Duration::from_millis(350),
+            _ => {
+                self.path_pending = Some((path.clone(), key, Instant::now()));
+                first
+            }
+        };
+        if !due {
+            ctx.request_repaint_after(Duration::from_millis(360));
+            return;
+        }
+        self.path_pending = None;
+        let slot = crate::phppaths::check_in_background(path.clone(), t.doc.snapshot(), index, self.root.clone());
+        self.path_job = Some((path, key, slot));
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}

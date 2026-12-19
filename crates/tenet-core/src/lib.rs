@@ -29,6 +29,7 @@ pub mod locals;
 pub mod outline;
 pub mod phpcheck;
 pub mod phpflow;
+pub mod phppath;
 pub mod phplogic;
 pub mod apiknow;
 pub mod phpsec;

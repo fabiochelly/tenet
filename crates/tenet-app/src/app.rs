@@ -863,7 +863,14 @@ struct PickRow {
     main_color: Option<Color32>,
     /// Fichier : taille et date, en deux colonnes alignées à droite.
     file_meta: Option<(String, String)>,
+    /// La ligne peut être retirée de la liste (projet récent) : une croix au survol, et
+    /// Maj-Suppr sur la ligne choisie. Voir [`PICK_REMOVE`].
+    removable: bool,
 }
+
+/// La ligne qu'on a demandé de retirer de la liste du sélecteur (croix ou Maj-Suppr), rangée
+/// dans la mémoire d'egui pour l'appelant ; lue (et effacée) par [`App::picker_removed`].
+const PICK_REMOVE: &str = "picker-remove";
 
 /// Ce qu'on fait avec un déploiement.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1535,6 +1542,11 @@ pub struct App {
     sql_pending: Option<(PathBuf, u64, Instant)>,
     /// Vérification en cours sur un autre fil : (fichier, version, génération, résultat).
     sql_job: Option<SqlJob>,
+    /// Chemins des `require` (voir `phppaths`) : fichier vérifié (version, index), vérification
+    /// en attente, en cours.
+    path_checked: HashMap<PathBuf, (u64, usize)>,
+    path_pending: Option<(PathBuf, (u64, usize), Instant)>,
+    path_job: Option<(PathBuf, (u64, usize), crate::phppaths::Slot)>,
     /// Terminaux intégrés, celui affiché, et le panneau.
     terminals: Vec<crate::terminal::Terminal>,
     term_active: usize,
@@ -1751,6 +1763,9 @@ impl App {
             tpl_checked: HashMap::new(),
             sql_pending: None,
             sql_job: None,
+            path_checked: HashMap::new(),
+            path_pending: None,
+            path_job: None,
             indexer: early.indexer,
             smart: Default::default(),
             inspector: Default::default(),
@@ -2357,8 +2372,13 @@ impl App {
         // « Vérifier avec l'IA » : le constat jugeable de la ligne, et son verdict s'il est connu.
         let triage = self.triage_target(&here);
         let known = triage.as_ref().and_then(|(l, c, _)| self.triage_known(*l, c));
+        let path_fix = self.php_path_fix();
         if let Some(t) = self.editor() {
             let mut items = t.doc.intentions();
+            // Un `require` introuvable dont le fichier a été trouvé ailleurs : en tête.
+            if let Some(f) = path_fix {
+                items.insert(0, f);
+            }
             if let Some(d) = here.iter().find(|d| crate::suppress::code_of(d).is_some()) {
                 items.extend(type_intentions(&mut t.doc, d));
             }
@@ -3271,7 +3291,7 @@ impl App {
         t.param_stale = big && !force && t.doc.simplified.is_none() && t.sigs.0 != t.doc.version();
         let lang = t.doc.language;
         let entries = crate::docpop::for_call(lang, &call, &sigs, &Self::rel_path(root, t), index);
-        t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false, short: false, quick: None, url: None });
+        t.view.param_popup = (!entries.is_empty()).then_some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor: call.open, hover: false, short: false, quick: None, path: None, url: None });
         // Sans documentation intégrée, le serveur sait mieux (fonctions de la bibliothèque,
         // homonymes du projet) : sa réponse remplace ce que l'index a trouvé.
         (!crate::docpop::has_builtin_docs(lang)).then_some((head, call.open))
@@ -3356,11 +3376,20 @@ impl App {
     /// Documentation du nom à cette position (Ctrl-Q, ou survol ; `short` : Ctrl + survol).
     /// Une variable ou une constante montre son type et sa valeur.
     fn show_doc(&mut self, ctx: &egui::Context, pos: usize, hover: bool, short: bool) {
+        // Un chemin calculé (PHP) : où il mène.
+        if let Some(p) = self.php_path_at(pos) {
+            let view = crate::phppaths::PathView::new(&p, &self.root);
+            if let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) {
+                let lang = t.doc.language;
+                t.view.doc_popup = Some(crate::docpop::Popup { entries: Vec::new(), lang, arg: None, anchor: pos, hover, short, quick: None, path: Some(Box::new(view)), url: None });
+                return;
+            }
+        }
         if let Some(q) = self.quick_info(pos)
             && let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active)
         {
             let lang = t.doc.language;
-            t.view.doc_popup = Some(crate::docpop::Popup { entries: Vec::new(), lang, arg: None, anchor: pos, hover, short, quick: Some(Box::new(q)), url: None });
+            t.view.doc_popup = Some(crate::docpop::Popup { entries: Vec::new(), lang, arg: None, anchor: pos, hover, short, quick: Some(Box::new(q)), path: None, url: None });
             return;
         }
         let index = self.indexer.current();
@@ -3392,7 +3421,7 @@ impl App {
             }
             return;
         }
-        t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover, short, quick: None, url: None });
+        t.view.doc_popup = Some(crate::docpop::Popup { entries, lang, arg: None, anchor: pos, hover, short, quick: None, path: None, url: None });
     }
 
     /// Un outil vient d'être installé (fenêtre des outils) : ce qui en dépend repart.
@@ -3896,6 +3925,33 @@ impl App {
                 let top = self.git_top();
                 self.start_git(crate::git::pull(ctx, &top));
             }
+            // Le fichier ouvert, ou la sélection du panneau de gauche quand il a la main
+            // (explorateur, vue des modifications).
+            Cmd::GitAdd => {
+                let files = match self.side_upload_files() {
+                    Some(v) if !v.is_empty() => v,
+                    _ => match self.current_file() {
+                        Some(p) => {
+                            // Les modifications non enregistrées du fichier partent avec lui.
+                            if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_ref() == Some(&p) && e.doc.is_dirty())) {
+                                self.save_tab(ctx, i);
+                            }
+                            vec![p]
+                        }
+                        None => {
+                            self.message = Some((t("Ouvrez d'abord un fichier").into(), true));
+                            return;
+                        }
+                    },
+                };
+                let top = self.git_top();
+                let rels: Vec<PathBuf> = files.iter().filter_map(|p| p.strip_prefix(&top).ok().map(Path::to_path_buf)).collect();
+                if rels.is_empty() {
+                    self.message = Some((t("Hors du dépôt git").into(), true));
+                    return;
+                }
+                self.start_git(crate::git::add(ctx, &top, rels));
+            }
             Cmd::GitLog | Cmd::FileHistory => {
                 let top = self.git_top();
                 let file = if cmd == Cmd::FileHistory {
@@ -4235,6 +4291,25 @@ impl App {
     }
 
     fn goto_declaration_inner(&mut self, ctx: &egui::Context, pos: usize) {
+        // Un chemin calculé (PHP) qui mène à un fichier : l'ouvrir ; introuvable dans un
+        // `require`, le dire (et le fichier trouvé ailleurs).
+        if let Some(p) = self.php_path_at(pos) {
+            if p.exists && !p.is_dir {
+                self.open(ctx, &p.path, None);
+                return;
+            }
+            if !p.exists {
+                let path = crate::phppaths::shown(&p.path, &self.root);
+                self.message = Some((
+                    match &p.fix {
+                        Some((f, _)) => tr!("Fichier introuvable : {} ; trouvé : {} (Alt-Entrée pour corriger)", path, crate::phppaths::shown(f, &self.root)),
+                        None => tr!("Fichier introuvable : {}", path),
+                    },
+                    true,
+                ));
+                return;
+            }
+        }
         // Un membre dont la classe est connue (`search::where`, `A::CONST`, `A::$x`,
         // `$this->f`) : la classe nommée décide, avant tout homonyme du fichier courant.
         let member = self.qualified_member(pos);
@@ -7099,7 +7174,7 @@ impl App {
                     let lang = t.doc.language;
                     if sig.is_empty() && doc.is_empty() {
                         if !fallback.is_empty() {
-                            t.view.doc_popup = Some(crate::docpop::Popup { entries: fallback, lang, arg: None, anchor: pos, hover, short, quick: None, url: None });
+                            t.view.doc_popup = Some(crate::docpop::Popup { entries: fallback, lang, arg: None, anchor: pos, hover, short, quick: None, path: None, url: None });
                         } else if !hover {
                             self.message = Some((crate::i18n::t("Pas de documentation trouvée").into(), false));
                         }
@@ -7113,7 +7188,7 @@ impl App {
                         _ => String::new(),
                     };
                     let url = (lang == tenet_core::Language::Python && s.kind != tenet_core::signature::SigKind::Property).then(|| crate::docpop::python_url(&s.name, s.kind == tenet_core::signature::SigKind::Method));
-                    t.view.doc_popup = Some(crate::docpop::Popup { entries: vec![crate::docpop::Entry { sig: s, source }], lang, arg: None, anchor: pos, hover, short, quick: None, url });
+                    t.view.doc_popup = Some(crate::docpop::Popup { entries: vec![crate::docpop::Entry { sig: s, source }], lang, arg: None, anchor: pos, hover, short, quick: None, path: None, url });
                 }
                 crate::lsp::Event::Signature { path, anchor, sigs } => {
                     let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else { continue };
@@ -7129,7 +7204,7 @@ impl App {
                     let lang = t.doc.language;
                     let source = if lang == tenet_core::Language::Python { "Python".to_string() } else { String::new() };
                     let entries = sigs.into_iter().map(|sig| crate::docpop::Entry { sig, source: source.clone() }).collect();
-                    t.view.param_popup = Some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor, hover: false, short: false, quick: None, url: None });
+                    t.view.param_popup = Some(crate::docpop::Popup { entries, lang, arg: Some(call.arg), anchor, hover: false, short: false, quick: None, path: None, url: None });
                 }
                 crate::lsp::Event::Definition { path, pos, word, mut targets } => {
                     let excluded = &self.excluded;
@@ -7528,6 +7603,7 @@ impl App {
             item(ui, Cmd::GitPull, Some(&pull_label));
             item(ui, Cmd::GitPush, Some(&push_label));
             item(ui, Cmd::GitCommit, None);
+            item(ui, Cmd::GitAdd, None);
             widgets::sep(ui);
             item(ui, Cmd::GitLog, None);
             item(ui, Cmd::FileHistory, None);
@@ -10028,6 +10104,12 @@ impl App {
     /// [`Self::picker_at`] sur `n` lignes faites à la demande par `make_row` : seules les lignes
     /// visibles (13) le sont, à chaque image, au lieu de toutes celles de la liste.
     #[allow(clippy::too_many_arguments)]
+    /// La ligne qu'on vient de demander de retirer de la liste du sélecteur (voir
+    /// [`PickRow::removable`]), une seule fois.
+    fn picker_removed(ctx: &egui::Context) -> Option<usize> {
+        ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique(PICK_REMOVE)))
+    }
+
     fn picker_lazy(ctx: &egui::Context, title: &str, hint: &str, query: &mut String, n: usize, make_row: &dyn Fn(usize) -> PickRow, selected: &mut usize, footer: &str, width: f32, anchor: Option<egui::Pos2>, browse: Option<&str>) -> Option<(usize, bool)> {
         const ROW: f32 = 34.0;
         const SHOWN: usize = 13;
@@ -10042,6 +10124,11 @@ impl App {
                 i.consume_key(Modifiers::NONE, Key::PageDown),
             )
         });
+        // Maj-Suppr : retirer la ligne choisie, si elle peut l'être.
+        if n > 0 && *selected < n && make_row(*selected).removable && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Delete)) {
+            let at = *selected;
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PICK_REMOVE), at));
+        }
         if n > 0 {
             if down {
                 *selected = (*selected + 1).min(n - 1);
@@ -10204,8 +10291,24 @@ impl App {
                             pt.text(br.center(), egui::Align2::CENTER_CENTER, badge, widgets::semibold(11.0), color);
                             x += 28.0;
                         }
-                        // Droite : touches, groupe, texte.
+                        // Droite : la croix qui retire la ligne (au survol ou choisie), touches,
+                        // groupe, texte.
                         let mut rx = r.max.x - 12.0;
+                        if row.removable && (sel || ui.rect_contains_pointer(r)) {
+                            let xr = Rect::from_center_size(pos2(rx - 11.0, cy), vec2(22.0, 22.0));
+                            let x_resp = ui.interact(xr, egui::Id::unique(("picker-remove-x", i)), Sense::click());
+                            let xh = widgets::ease(ctx, x_resp.id, x_resp.hovered());
+                            let pt = ui.painter();
+                            if xh > 0.0 {
+                                pt.rect_filled(xr, 6.0, widgets::alpha(theme::RAISE_2, xh));
+                            }
+                            icons::paint(pt, Icon::Cross, Rect::from_center_size(xr.center(), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, xh));
+                            if x_resp.on_hover_text(t("Retirer de la liste  ·  Maj-Suppr")).clicked() {
+                                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PICK_REMOVE), i));
+                            }
+                            rx = xr.min.x - 8.0;
+                        }
+                        let pt = ui.painter();
                         if !row.keys.is_empty() {
                             rx = widgets::key_caps(pt, rx, cy, row.keys) - 10.0;
                         }
@@ -11269,6 +11372,8 @@ impl App {
                             // Les projets récents seulement (leurs icônes cherchées plus haut, sur un
                             // autre fil : une vingtaine d'accès au disque par dossier).
                             image: (i < recent).then(|| self.project_icons.get(p).cloned().flatten()).flatten(),
+                            // Un projet récent (pas celui de cette fenêtre) peut quitter la liste.
+                            removable: !typed_path && i < recent && *p != root,
                             ..Default::default()
                         }
                     })
@@ -11281,7 +11386,7 @@ impl App {
                 let footer = if typed_path {
                     t("Entrée : entrer dans le dossier  ·  première ligne : ouvrir ce dossier (Maj : nouvelle fenêtre)  ·  Ctrl-Entrée : ouvrir le dossier choisi  ·  Tab complète")
                 } else {
-                    t("Entrée : dans cette fenêtre  ·  Maj-Entrée : nouvelle fenêtre  ·  / ou ~ : chemin (Tab complète)  ·  Ctrl-O : parcourir…")
+                    t("Entrée : dans cette fenêtre  ·  Maj-Entrée : nouvelle fenêtre  ·  Maj-Suppr : retirer de la liste  ·  / ou ~ : chemin (Tab complète)  ·  Ctrl-O : parcourir…")
                 };
                 let open_chosen = typed_path && ctx.input(|i| i.modifiers.command && i.key_down(Key::Enter));
                 let anchor = *anchor;
@@ -11297,6 +11402,17 @@ impl App {
                         // système, qui ne montre pas les dossiers cachés).
                         None => browse_now = true,
                     }
+                }
+                // Un projet récent retiré de la liste (croix ou Maj-Suppr) : la liste reste ouverte.
+                if let Some(i) = Self::picker_removed(ctx)
+                    && let Some(&k) = filtered.get(i)
+                    && k < recent
+                {
+                    let gone = paths[k].clone();
+                    self.state.recent_projects.retain(|p| *p != gone);
+                    self.state.save();
+                    *selected = (*selected).min(filtered.len().saturating_sub(2));
+                    self.message = Some((tr!("« {} » retiré de la liste des projets", gone.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), false));
                 }
                 if browse || browse_now {
                     self.overlay = Overlay::Folders(Box::new({ let prefs = crate::settings::FolderPrefs::load(&self.state); crate::folderpick::FolderPick::new(&root, &self.state.recent_projects, prefs.bookmarks, prefs.git_only) }));
@@ -12266,6 +12382,7 @@ impl eframe::App for App {
         self.poll_lsp(&ctx);
         crate::prof::mark(&mut prof, "lsp");
         self.poll_sql(&ctx);
+        self.poll_paths(&ctx);
         self.poll_templates();
         crate::prof::mark(&mut prof, "sql");
         self.poll_inspect(&ctx);

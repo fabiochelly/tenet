@@ -34,6 +34,8 @@ pub struct Popup {
     pub short: bool,
     /// Une variable ou une constante : type et valeur, à la place des signatures.
     pub quick: Option<Box<Quick>>,
+    /// Un chemin calculé (PHP) : où il mène, s'il existe, le bon chemin s'il est introuvable.
+    pub path: Option<Box<crate::phppaths::PathView>>,
     /// La page de documentation en ligne, quand la bulle ne vient pas de la base intégrée
     /// (Python : docs.python.org).
     pub url: Option<String>,
@@ -354,6 +356,9 @@ pub fn draw(ui: &Ui, popup: &Popup, at: Pos2, above: bool, code_font: &FontId, b
     if let Some(q) = &popup.quick {
         return Drawn { rect: draw_quick(ui, popup.lang, q, popup.short, at, above, code_font, bounds), link: None, max_scroll: 0.0 };
     }
+    if let Some(p) = &popup.path {
+        return Drawn { rect: draw_path(ui, p, popup.short, at, above, code_font, bounds), link: None, max_scroll: 0.0 };
+    }
     let i = best(&popup.entries, popup.arg);
     let Some(e) = popup.entries.get(i) else { return Drawn { rect: Rect::NOTHING, link: None, max_scroll: 0.0 } };
     let compact = popup.arg.is_some();
@@ -518,6 +523,29 @@ fn draw_quick(ui: &Ui, lang: Language, q: &Quick, short: bool, at: Pos2, above: 
         galleys.push((ui.fonts_mut(|f| f.layout(q.kind.clone(), body, theme::MUTED, inner)), 8.0));
         if !q.source.is_empty() {
             galleys.push((ui.fonts_mut(|f| f.layout(q.source.clone(), FontId::proportional(11.5), theme::FAINT, inner)), 3.0));
+        }
+    }
+    frame(ui, galleys, at, above, bounds, 460.0, None, 0.0).0
+}
+
+/// La bulle d'un chemin calculé : le chemin, son état ; introuvable, le fichier trouvé
+/// ailleurs et l'expression qui y mène. Courte (Ctrl + survol) : le chemin seul.
+fn draw_path(ui: &Ui, p: &crate::phppaths::PathView, short: bool, at: Pos2, above: bool, code_font: &FontId, bounds: Rect) -> Rect {
+    let width = 620.0_f32.min(bounds.width() - 24.0).max(240.0);
+    let inner = width - 28.0;
+    let mono = FontId::monospace(code_font.size * 0.92);
+    let (string, _) = theme::syntax(Highlight::String);
+    let mut galleys = vec![(ui.fonts_mut(|f| f.layout(p.path.clone(), mono.clone(), string, inner)), 0.0)];
+    if !short {
+        let color = if p.missing { theme::WARNING } else { theme::MUTED };
+        galleys.push((ui.fonts_mut(|f| f.layout(p.status.clone(), FontId::proportional(12.5), color, inner)), 6.0));
+        if let Some((found, expr)) = &p.fix {
+            galleys.push((ui.fonts_mut(|f| f.layout(crate::i18n::tr!("Trouvé : {}", found), FontId::proportional(12.5), theme::TEXT, inner)), 8.0));
+            galleys.push((ui.fonts_mut(|f| f.layout(expr.clone(), mono.clone(), theme::code_text(), inner)), 3.0));
+            galleys.push((ui.fonts_mut(|f| f.layout(t("Alt-Entrée sur le require pour corriger").to_string(), FontId::proportional(11.5), theme::FAINT, inner)), 3.0));
+        }
+        if let Some(n) = &p.note {
+            galleys.push((ui.fonts_mut(|f| f.layout(n.clone(), FontId::proportional(11.5), theme::FAINT, inner)), 6.0));
         }
     }
     frame(ui, galleys, at, above, bounds, 460.0, None, 0.0).0

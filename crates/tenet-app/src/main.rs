@@ -88,6 +88,7 @@ mod pagetpl;
 mod sqlcheck;
 mod sheet;
 mod phpmsg;
+mod phppaths;
 mod jspolicy;
 mod jssec;
 mod pypolicy;
