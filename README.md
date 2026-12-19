@@ -43,7 +43,7 @@ Du lancement à l'apparition de la fenêtre du projet, sur le dépôt du framewo
 
 | Éditeur | Temps |
 |---|---|
-| **Tenet** 0.3.7 | **0,13 s** |
+| **Tenet** 0.4.0 | **0,13 s** |
 | Zed 1.32 (extension PHP) | 0,35 s |
 | VS Code 1.151 | 0,71 s |
 | IntelliJ IDEA 2026.3 | 9,6 s |
@@ -59,7 +59,7 @@ le lancement, et temps de processeur consommé pendant ces 3 minutes :
 
 | Éditeur | Mémoire | Pic | Processeur | Ce qu'il a fait du projet |
 |---|---|---|---|---|
-| **Tenet** 0.3.7 | **605 Mo** | ≤ 770 Mo | **4 s** | tout le projet indexé, et analysé par Mago en continu (434 Mo, 3,5 s) |
+| **Tenet** 0.4.0 | **605 Mo** | ≤ 770 Mo | **4 s** | tout le projet indexé, et analysé par Mago en continu (434 Mo, 3,5 s) |
 | Zed 1.32 (extension PHP) | 460 Mo | 638 Mo | 5 s | projet approuvé, extension PHP |
 | VS Code 1.151 | 938 Mo | 1 346 Mo | 19 s | aucune extension PHP (profil vierge) |
 | IntelliJ IDEA 2026.3 | 3 853 Mo | 3 853 Mo | — | projet indexé, aucun fichier ouvert, après 60 s (mesure plus ancienne) |
