@@ -142,6 +142,9 @@ pub(crate) fn stage(top: &Path, paths: &[String]) -> Result<(), String> {
         args.extend(&tracked);
         run(top, &args)?;
     }
+    // Inconnus de l'index et absents du disque : une suppression déjà indexée (`git rm`), que le
+    // commit prend tel quel ; `git add` refuserait ce chemin introuvable.
+    let new: Vec<&str> = new.into_iter().filter(|p| std::fs::symlink_metadata(top.join(p)).is_ok()).collect();
     if !new.is_empty() {
         let mut args = vec!["add", "-A", "--"];
         args.extend(new);
@@ -461,6 +464,26 @@ mod tests {
         let mut lines: Vec<&str> = st.lines().collect();
         lines.sort();
         assert_eq!(lines, vec!["A  .gitignore", "A  dir/new.txt", "D  gone.txt", "M  batches/m.py"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_deletion_already_staged_is_committed() {
+        // `git rm` fait avant : le fichier n'est plus ni sur le disque ni dans l'index.
+        let d = repo();
+        std::fs::write(d.join("gone.php"), "g\n").unwrap();
+        std::fs::write(d.join("kept.php"), "k\n").unwrap();
+        run(&d, &["add", "."]).unwrap();
+        run(&d, &["commit", "-qm", "init"]).unwrap();
+        run(&d, &["rm", "-q", "gone.php"]).unwrap();
+        std::fs::write(d.join("kept.php"), "k2\n").unwrap();
+        let paths = vec!["gone.php".to_string(), "kept.php".to_string()];
+        stage(&d, &paths).unwrap();
+        let mut args = vec!["commit", "-qm", "suppression", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        run(&d, &args).unwrap();
+        assert_eq!(run(&d, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(run(&d, &["ls-files"]).unwrap().trim(), "kept.php");
         let _ = std::fs::remove_dir_all(d);
     }
 
