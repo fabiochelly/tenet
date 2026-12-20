@@ -36,6 +36,9 @@ pub struct FnInfo {
     pub line: usize,
     /// Le type de retour déclaré (`array`, `?array`, `array|false`), s'il y en a un.
     pub returns: Option<String>,
+    /// Le type natif de chaque paramètre, tel qu'écrit (vide : sans type).
+    #[serde(default)]
+    pub ptypes: Vec<String>,
 }
 
 impl FnInfo {
@@ -62,6 +65,8 @@ pub struct MethodInfo {
     pub is_static: bool,
     pub is_abstract: bool,
     pub vis: Vis,
+    #[serde(default)]
+    pub is_final: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -91,6 +96,9 @@ pub struct ClassInfo {
     /// Déclarée dans un espace de noms : un fichier hors espace de noms ne l'atteint par son
     /// nom court qu'en l'important (`use`).
     pub namespaced: bool,
+    /// `final class` : aucune classe ne peut l'étendre.
+    #[serde(default)]
+    pub is_final: bool,
 }
 
 /// Ce qu'un fichier PHP déclare.
@@ -123,6 +131,10 @@ fn fn_info(n: Node, src: &[u8]) -> Option<FnInfo> {
         for (i, p) in ps.named_children(&mut c).filter(|p| kind(p).ends_with("parameter")).enumerate() {
             let pname = field(p, "name").map(|v| text(v, src).trim_start_matches('$').to_string()).unwrap_or_default();
             f.params.push(pname);
+            // `int $x = null` : nullable implicite (`?int`).
+            let ty = field(p, "type").map_or(String::new(), |t| text(t, src).to_string());
+            let null_default = field(p, "default_value").is_some_and(|d| kind(d) == "null");
+            f.ptypes.push(if null_default && !ty.is_empty() && !ty.starts_with('?') && !ty.to_ascii_lowercase().split('|').any(|x| x.trim() == "null") { format!("{ty}|null") } else { ty });
             if kind(p) == "variadic_parameter" {
                 variadic = true;
             } else if field(p, "default_value").is_none() {
@@ -156,6 +168,7 @@ fn class_info(n: Node, src: &[u8]) -> Option<ClassInfo> {
     };
     let mut ci = ClassInfo { name: text(field(n, "name")?, src).to_string(), kind: class_kind, line: n.start_position().row, ..Default::default() };
     ci.is_abstract = has_child(n, "abstract_modifier");
+    ci.is_final = has_child(n, "final_modifier");
     let mut c = n.walk();
     for ch in n.named_children(&mut c) {
         match kind(ch) {
@@ -195,7 +208,7 @@ fn class_info(n: Node, src: &[u8]) -> Option<ClassInfo> {
                     _ => Vis::Public,
                 });
                 let is_abstract = class_kind == ClassKind::Interface || has_child(m, "abstract_modifier");
-                ci.methods.push(MethodInfo { f, is_static: has_child(m, "static_modifier"), is_abstract, vis });
+                ci.methods.push(MethodInfo { f, is_static: has_child(m, "static_modifier"), is_abstract, vis, is_final: has_child(m, "final_modifier") });
             }
             _ => {}
         }
@@ -527,6 +540,220 @@ impl<'a> Ctx<'a> {
     }
 }
 
+// ---------------------------------------------------------------- erreurs au chargement
+//
+// Ce qui fait échouer PHP dès que le fichier est inclus, avant d'exécuter quoi que ce soit
+// (vérifié avec php 8.5) : une méthode qui redéfinit celle d'un parent ou d'une interface sans
+// accepter les mêmes appels (arguments, types natifs, statique, visibilité, `final`), une classe
+// qui étend une classe `final`, un membre déclaré deux fois, une valeur par défaut contraire au
+// type natif. Seuls les types natifs comptent : ceux des docblocs, PHP ne les lit pas.
+
+/// Les types natifs simples, en bits ; `mixed` les contient tous sauf `void`.
+const T_INT: u16 = 1;
+const T_FLOAT: u16 = 2;
+const T_STRING: u16 = 4;
+const T_FALSE: u16 = 8;
+const T_TRUE: u16 = 16;
+const T_ARRAY: u16 = 32;
+const T_NULL: u16 = 64;
+const T_VOID: u16 = 128;
+const T_OBJECT: u16 = 256;
+const T_MIXED: u16 = T_INT | T_FLOAT | T_STRING | T_FALSE | T_TRUE | T_ARRAY | T_NULL | T_OBJECT;
+
+/// Un type natif fait seulement de types simples (`int`, `?string`, `int|false`, `mixed`) ;
+/// `None` pour une classe, `self`, `iterable`, une intersection… : on n'en sait pas assez.
+fn builtin_type(t: &str) -> Option<u16> {
+    let t = t.trim().to_ascii_lowercase();
+    let (mut bits, t) = match t.strip_prefix('?') {
+        Some(rest) => (T_NULL, rest.trim().to_string()),
+        None => (0, t),
+    };
+    for part in t.split('|') {
+        bits |= match part.trim() {
+            "int" => T_INT,
+            "float" => T_FLOAT,
+            "string" => T_STRING,
+            "bool" => T_FALSE | T_TRUE,
+            "false" => T_FALSE,
+            "true" => T_TRUE,
+            "array" => T_ARRAY,
+            "null" => T_NULL,
+            "void" => T_VOID,
+            "mixed" => T_MIXED,
+            _ => return None,
+        };
+    }
+    Some(bits)
+}
+
+/// Le type d'une valeur par défaut littérale ; `None` pour une constante, une expression.
+fn literal_type(v: Node, src: &[u8]) -> Option<u16> {
+    Some(match kind(v) {
+        "integer" => T_INT,
+        "float" => T_FLOAT,
+        "string" | "encapsed_string" => T_STRING,
+        "boolean" => {
+            if text(v, src).eq_ignore_ascii_case("true") {
+                T_TRUE
+            } else {
+                T_FALSE
+            }
+        }
+        "null" => T_NULL,
+        "array_creation_expression" => T_ARRAY,
+        "unary_op_expression" if matches!(text(v, src).trim_start().chars().next(), Some('-' | '+')) => match field(v, "argument").map(kind) {
+            Some("integer") => T_INT,
+            Some("float") => T_FLOAT,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// `= "a"` pour un `int` : PHP refuse de compiler le fichier. Un entier vaut pour un `float` ;
+/// `null` pour un paramètre (nullable implicite, seulement déprécié), pas pour une propriété.
+fn default_mismatch(cx: &mut Ctx, ty: Node, value: Node, param: bool) {
+    let src = cx.src;
+    let (Some(t), Some(v)) = (builtin_type(text(ty, src)), literal_type(value, src)) else { return };
+    let ok = v & t == v || (v == T_INT && t & T_FLOAT != 0) || (param && v == T_NULL);
+    if !ok {
+        cx.push(value.byte_range(), Level::Error, "default-type-mismatch", vec![text(value, src).to_string(), text(ty, src).to_string()]);
+    }
+}
+
+/// Méthodes, constantes et propriétés déclarées deux fois dans la même classe.
+fn duplicate_members(cx: &mut Ctx, n: Node) {
+    let src = cx.src;
+    let Some(body) = field(n, "body") else { return };
+    let mut seen: HashMap<(u8, String), Range<usize>> = HashMap::new();
+    let mut c = body.walk();
+    for m in body.named_children(&mut c) {
+        let names: Vec<(u8, Node)> = match kind(m) {
+            "method_declaration" => field(m, "name").map(|x| (0, x)).into_iter().collect(),
+            "const_declaration" => {
+                let mut cc = m.walk();
+                m.named_children(&mut cc).filter(|e| kind(*e) == "const_element").filter_map(|e| e.named_child(0)).map(|x| (1, x)).collect()
+            }
+            "property_declaration" => {
+                let mut cc = m.walk();
+                m.named_children(&mut cc).filter(|e| kind(*e) == "property_element").filter_map(|e| field(e, "name")).map(|x| (2, x)).collect()
+            }
+            _ => Vec::new(),
+        };
+        for (what, x) in names {
+            // Les méthodes ne distinguent pas la casse ; constantes et propriétés, si.
+            let name = if what == 0 { text(x, src).to_ascii_lowercase() } else { text(x, src).to_string() };
+            match seen.get(&(what, name.clone())) {
+                Some(first) => {
+                    let notes = vec![Note::here(first.clone(), "first", text(x, src))];
+                    cx.push_notes(x.byte_range(), Level::Error, "duplicate-member", vec![text(x, src).to_string()], notes);
+                }
+                None => {
+                    seen.insert((what, name), x.byte_range());
+                }
+            }
+        }
+    }
+}
+
+/// Pourquoi une méthode ne peut pas redéfinir celle d'un ancêtre ; `None` : compatible, ou on
+/// n'en sait pas assez.
+fn override_problem(child: &MethodInfo, parent: &MethodInfo) -> Option<&'static str> {
+    if parent.is_final {
+        return Some("final");
+    }
+    if parent.is_static != child.is_static {
+        return Some("static");
+    }
+    let rank = |v: Vis| match v {
+        Vis::Public => 0,
+        Vis::Protected => 1,
+        Vis::Private => 2,
+    };
+    if rank(child.vis) > rank(parent.vis) {
+        return Some("visibility");
+    }
+    let (c, p) = (&child.f, &parent.f);
+    // Chaque appel valable pour le parent doit l'être pour l'enfant. `max` inconnu
+    // (`func_get_args()`) : on ne compare pas.
+    if c.min > p.min || matches!((c.max, p.max), (Some(cm), Some(pm)) if cm < pm) {
+        return Some("arity");
+    }
+    for i in 0..p.params.len().min(c.params.len()) {
+        let (pt, ct) = (p.ptypes.get(i).map_or("", String::as_str), c.ptypes.get(i).map_or("", String::as_str));
+        if ct.is_empty() {
+            continue; // sans type : accepte tout
+        }
+        let wider = match (builtin_type(if pt.is_empty() { "mixed" } else { pt }), builtin_type(ct)) {
+            (Some(pb), Some(cb)) => pb & !cb == 0,
+            // Le parent accepte tout, l'enfant une classe : plus étroit à coup sûr.
+            (Some(T_MIXED), None) => false,
+            _ => true,
+        };
+        if !wider {
+            return Some("param-type");
+        }
+    }
+    if let Some(pr) = p.returns.as_deref().filter(|r| !r.is_empty()) {
+        let narrower = match (&c.returns, builtin_type(pr)) {
+            (None, _) => false,
+            (Some(cr), Some(pb)) => builtin_type(cr).is_none_or(|cb| cb & !pb == 0),
+            (Some(_), None) => true,
+        };
+        if !narrower {
+            return Some("return-type");
+        }
+    }
+    None
+}
+
+/// Les méthodes de la classe face à celles de ses ancêtres et interfaces, et son parent `final`.
+fn check_overrides(cx: &mut Ctx, n: Node) {
+    let src = cx.src;
+    let Some(name) = field(n, "name") else { return };
+    let Some(me) = class_info(n, src) else { return };
+    let class = text(name, src).to_string();
+    let mut ancestors: Vec<&ClassInfo> = Vec::new();
+    for sup in me.parent.iter().chain(me.interfaces.iter()) {
+        // Une branche incomplète (vendor, magique) ne dit rien ; les autres, si.
+        if let Some(line) = cx.lineage(&key(sup), false) {
+            ancestors.extend(line.into_iter().filter(|c| c.kind != ClassKind::Trait));
+        }
+    }
+    if let Some(p) = &me.parent {
+        let defs = cx.look.classes(&key(p));
+        if !defs.is_empty() && defs.iter().all(|d| d.is_final) {
+            let notes = vec![Note { at: Place::Line(cx.look.class_file(defs[0]), defs[0].line), what: "declared", arg: defs[0].name.clone() }];
+            let at = n.named_children(&mut n.walk()).find(|c| kind(*c) == "base_clause").map_or(name.byte_range(), |b| b.byte_range());
+            cx.push_notes(at, Level::Error, "extends-final", vec![class.clone(), defs[0].name.clone()], notes);
+        }
+    }
+    let Some(body) = field(n, "body") else { return };
+    let mut c = body.walk();
+    let decls: Vec<Node> = body.named_children(&mut c).filter(|m| kind(*m) == "method_declaration").collect();
+    for node in decls {
+        let Some(m) = me.methods.iter().find(|m| m.f.line == node.start_position().row && field(node, "name").is_some_and(|x| text(x, src) == m.f.name)) else { continue };
+        let lname = m.f.name.to_ascii_lowercase();
+        let hits: Vec<(&ClassInfo, &MethodInfo)> = ancestors
+            .iter()
+            .flat_map(|a| a.methods.iter().filter(|x| x.f.name.eq_ignore_ascii_case(&lname)).map(move |x| (*a, x)))
+            // Une méthode privée ne s'hérite pas ; un constructeur ne se compare qu'à un
+            // constructeur abstrait ou d'interface.
+            .filter(|(a, x)| x.vis != Vis::Private && (lname != "__construct" || x.is_abstract || a.kind == ClassKind::Interface))
+            .collect();
+        // Le même nom déclaré plusieurs fois (fichiers en miroir) : seulement si aucune version
+        // ne convient.
+        let problems: Vec<_> = hits.iter().map(|(a, x)| (override_problem(m, x), *a, *x)).collect();
+        if problems.is_empty() || problems.iter().any(|(p, _, _)| p.is_none()) {
+            continue;
+        }
+        let (why, a, x) = problems[0];
+        let Some(at) = field(node, "name") else { continue };
+        let notes = vec![cx.method_decl(a, x, "declared", &format!("{}::{}()", a.name, x.f.name))];
+        cx.push_notes(at.byte_range(), Level::Error, "incompatible-override", vec![format!("{class}::{}()", m.f.name), format!("{}::{}()", a.name, x.f.name), why.unwrap_or_default().to_string()], notes);
+    }
+}
+
 // ---------------------------------------------------------------- résultats
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,6 +980,95 @@ fn check_arity(cx: &mut Ctx, call: Node, name_node: Node, label: &str, min: usiz
     }
 }
 
+/// Une chaîne numérique pour PHP (`"12"`, `" 1.5e3 "`) : acceptée par un paramètre `int` ou
+/// `float` ; une autre (`""`, `"12abc"`) lève une TypeError.
+fn numeric_string(s: &str) -> bool {
+    let t = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let (mant, exp) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], Some(&t[i + 1..])),
+        None => (t, None),
+    };
+    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    let mant_ok = match mant.split_once('.') {
+        Some((a, b)) => (a.is_empty() || digits(a)) && (b.is_empty() || digits(b)) && !(a.is_empty() && b.is_empty()),
+        None => digits(mant),
+    };
+    mant_ok && exp.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
+}
+
+/// Une valeur littérale passée à un paramètre de type natif qui la refuse : TypeError à coup sûr
+/// quand l'appel s'exécute (vérifié avec php 8.5). Sans `strict_types`, PHP convertit les
+/// scalaires entre eux ; il refuse `null` (type non nullable), un tableau pour un scalaire, un
+/// scalaire pour `array`, une chaîne non numérique pour `int` ou `float`. Avec `strict_types`,
+/// seul `int` pour `float` est converti. Plusieurs déclarations du même nom (fichiers en
+/// miroir) : seulement si toutes refusent.
+fn check_arg_types(cx: &mut Ctx, call: Node, label: &str, fs: &[&FnInfo], decl: Option<Note>) {
+    let src = cx.src;
+    if fs.is_empty() {
+        return;
+    }
+    let Some(args) = field(call, "arguments").or_else(|| {
+        let mut c = call.walk();
+        call.named_children(&mut c).find(|x| kind(x) == "arguments")
+    }) else {
+        return;
+    };
+    let strict = cx.lower.contains("strict_types=1") || cx.lower.contains("strict_types = 1");
+    let mut c = args.walk();
+    let list: Vec<Node> = args.named_children(&mut c).filter(|a| kind(*a) == "argument").collect();
+    if list.iter().any(|a| has_child(*a, "variadic_unpacking")) {
+        return;
+    }
+    for (i, a) in list.iter().enumerate() {
+        let Some(value) = a.named_children(&mut a.walk()).filter(|x| kind(*x) != "name").last() else { continue };
+        // Une chaîne qui interpole une variable : sa valeur n'est pas connue.
+        if kind(value) == "encapsed_string" && text(value, src).contains('$') {
+            continue;
+        }
+        let Some(lit) = literal_type(value, src) else { continue };
+        let named = field(*a, "name").map(|n| text(n, src).to_string());
+        let refused = |f: &FnInfo| -> Option<String> {
+            let idx = match &named {
+                Some(n) => f.params.iter().position(|p| p == n)?,
+                None => i,
+            };
+            // Au-delà des paramètres déclarés (variadique) : on ne sait pas.
+            let ty = f.ptypes.get(idx).filter(|t| !t.is_empty())?;
+            if f.max.is_none() && idx + 1 >= f.params.len() {
+                return None;
+            }
+            let t = builtin_type(ty)?;
+            let ok = if t & lit != 0 {
+                true
+            } else if strict {
+                lit == T_INT && t & T_FLOAT != 0
+            } else {
+                let scalar = T_INT | T_FLOAT | T_STRING | T_FALSE | T_TRUE;
+                match lit {
+                    T_NULL | T_ARRAY => false,
+                    // Une chaîne vers un type seulement numérique : il la faut numérique.
+                    T_STRING if t & (T_STRING | T_FALSE | T_TRUE) == 0 && t & (T_INT | T_FLOAT) != 0 => numeric_string(&string_value(value, src)),
+                    _ => t & scalar != 0,
+                }
+            };
+            (!ok).then(|| ty.clone())
+        };
+        let verdicts: Vec<Option<String>> = fs.iter().map(|f| refused(f)).collect();
+        if let Some(Some(ty)) = verdicts.first()
+            && verdicts.iter().all(Option::is_some)
+        {
+            cx.push_notes(value.byte_range(), Level::Error, "arg-type-mismatch", vec![label.to_string(), text(value, src).to_string(), ty.clone()], decl.clone().into_iter().collect());
+        }
+    }
+}
+
+/// Le contenu d'une chaîne littérale, sans ses guillemets.
+fn string_value(n: Node, src: &[u8]) -> String {
+    let t = text(n, src);
+    t.get(1..t.len().saturating_sub(1)).unwrap_or("").to_string()
+}
+
 /// Arité fusionnée de déclarations homonymes : la plus permissive.
 fn merged<'f>(fs: impl Iterator<Item = &'f FnInfo>) -> Option<(usize, Option<usize>, Vec<String>, bool)> {
     let mut out: Option<(usize, Option<usize>, Vec<String>, bool)> = None;
@@ -800,6 +1116,7 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
             let decl = defs.first().map(|d| cx.fn_decl(d, &format!("{name}()")));
             if let Some((min, max, params, dep)) = merged(defs.into_iter()) {
                 check_arity(cx, n, f, &format!("{name}()"), min, max, &params, false, decl.clone());
+                check_arg_types(cx, n, &format!("{name}()"), &cx.look.functions(&k), decl.clone());
                 if dep {
                     cx.push_notes(f.byte_range(), Level::Info, "deprecated", vec![format!("{name}()")], decl.into_iter().collect());
                 }
@@ -843,6 +1160,7 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
                     if let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f)) {
                         check_arity(cx, n, mname, &label, min, max, &params, false, decl(cx, &label).pop());
                     }
+                    check_arg_types(cx, n, &label, &hits.iter().map(|(_, h)| &h.f).collect::<Vec<_>>(), decl(cx, &label).pop());
                     let encl = enclosing_class(cx.flat, n).and_then(|c| field(c, "name")).map(|x| key(text(x, src)));
                     let related = |cx: &Ctx, owner: &str| encl.as_deref().is_some_and(|e| cx.inherits(e, owner) || cx.inherits(owner, e));
                     if explicit && hits.iter().all(|(_, h)| !h.is_static) && !hits.iter().any(|(c, _)| related(cx, &key(&c.name))) {
@@ -879,8 +1197,9 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
                 Found::Yes(hits) => {
                     let decl = hits.first().map(|(c, h)| cx.method_decl(c, h, "declared", &format!("{m}()")));
                     if let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f)) {
-                        check_arity(cx, n, mname, &format!("{m}()"), min, max, &params, false, decl);
+                        check_arity(cx, n, mname, &format!("{m}()"), min, max, &params, false, decl.clone());
                     }
+                    check_arg_types(cx, n, &format!("{m}()"), &hits.iter().map(|(_, h)| &h.f).collect::<Vec<_>>(), decl);
                 }
             }
         }
@@ -937,10 +1256,27 @@ fn visit(cx: &mut Ctx, n: Node, node_kind: &str) {
                 && let Some((min, max, params, _)) = merged(hits.iter().map(|(_, h)| &h.f))
             {
                 let decl = hits.first().map(|(c, h)| cx.method_decl(c, h, "declared", &format!("{}::__construct()", c.name)));
-                check_arity(cx, n, cls, &format!("new {raw}"), min, max, &params, false, decl);
+                check_arity(cx, n, cls, &format!("new {raw}"), min, max, &params, false, decl.clone());
+                check_arg_types(cx, n, &format!("new {raw}"), &hits.iter().map(|(_, h)| &h.f).collect::<Vec<_>>(), decl);
+            }
+        }
+        "interface_declaration" | "trait_declaration" | "enum_declaration" => duplicate_members(cx, n),
+        "simple_parameter" | "property_promotion_parameter" => {
+            if let (Some(t), Some(v)) = (field(n, "type"), field(n, "default_value")) {
+                // Le `null` implicite ne vaut que pour un paramètre simple, pas pour une propriété promue.
+                default_mismatch(cx, t, v, kind(n) == "simple_parameter");
+            }
+        }
+        "property_element" => {
+            if let (Some(t), Some(v)) = (n.parent().filter(|p| kind(*p) == "property_declaration").and_then(|p| field(p, "type")), field(n, "default_value")) {
+                default_mismatch(cx, t, v, false);
             }
         }
         "class_declaration" => {
+            duplicate_members(cx, n);
+            if !cx.namespaced {
+                check_overrides(cx, n);
+            }
             // Classe concrète : toutes les méthodes abstraites héritées doivent être écrites.
             if has_child(n, "abstract_modifier") {
                 return;
@@ -1467,6 +1803,82 @@ Base::inst(); Base::hidden(); Base::A; Base::Z; Base::class; Ghost::x();
             "unknown-constant:Z",
             "unknown-class:Ghost",
         ]);
+    }
+
+    /// Les erreurs que PHP lève en chargeant le fichier (chacune vérifiée avec php 8.5).
+    #[test]
+    fn errors_at_load() {
+        // Seulement les constats de chargement (les exemples déclenchent aussi `unused-private`…).
+        let codes = |c: &str| codes(c).into_iter().filter(|k| matches!(*k, "incompatible-override" | "extends-final" | "duplicate-member" | "default-type-mismatch")).collect::<Vec<_>>();
+        let bad = [
+            "class A { function f($a, $b) {} } class B extends A { function f(array $args) {} }",
+            "class A { function f($a) {} } class B extends A { function f($a, $b) {} }",
+            "class A { function f($a, $b) {} } class B extends A { function f($a) {} }",
+            "class A { function f(int $a) {} } class B extends A { function f(float $a) {} }",
+            "class A { function f($a) {} } class B extends A { function f(int $a) {} }",
+            "class A { function f(?int $a) {} } class B extends A { function f(int $a) {} }",
+            "class A { function f(): int {} } class B extends A { function f() {} }",
+            "class A { function f(): void {} } class B extends A { function f() {} }",
+            "class A { function f(): int {} } class B extends A { function f(): string {} }",
+            "class A { static function f() {} } class B extends A { function f() {} }",
+            "class A { function f() {} } class B extends A { private function f() {} }",
+            "class A { final function f() {} } class B extends A { function f() {} }",
+            "interface I { function f($a); } class B implements I { function f($a, $b) {} }",
+            "abstract class A { abstract function __construct($a); } class B extends A { function __construct($a, $b) {} }",
+        ];
+        for code in bad {
+            assert_eq!(codes(&format!("<?php\n{code}\n")), vec!["incompatible-override"], "{code}");
+        }
+        let good = [
+            "class A { function f(int $a) {} } class B extends A { function f($a) {} }",
+            "class A { function f() {} } class B extends A { function f(): int {} }",
+            "class A { function f($a) {} } class B extends A { function f($a, $b = 1) {} }",
+            "class A { function f() {} } class B extends A { function f(...$x) {} }",
+            "class A { function f(?int $a) {} } class B extends A { function f(mixed $a) {} }",
+            "class A { function f(int $a) {} } class B extends A { function f(int|string $a) {} }",
+            "class A { function f(): ?int {} } class B extends A { function f(): int {} }",
+            "class A { function __construct($a) {} } class B extends A { function __construct($a, $b) {} }",
+            "class A { private function f($a) {} } class B extends A { function f($a, $b) {} }",
+            "trait T { function f($a) {} } class A { use T; function f($a, $b) {} }",
+            // Docbloc ou classe : PHP ne compare que les types natifs connus.
+            "class A { function f(Foo $a) {} } class B extends A { function f(Bar $a) {} }",
+            "class A { /** @param int $a */ function f($a) {} } class B extends A { /** @param string $a */ function f($a) {} }",
+        ];
+        for code in good {
+            assert_eq!(codes(&format!("<?php\n{code}\n")), Vec::<&str>::new(), "{code}");
+        }
+        assert_eq!(codes("<?php\nfinal class A {} class B extends A {}\n"), vec!["extends-final"]);
+        assert_eq!(codes("<?php\nclass A { function f() {} function F() {} }\n"), vec!["duplicate-member"]);
+        assert_eq!(codes("<?php\nclass A { const X = 1; const X = 2; public $p; public $p; }\n"), vec!["duplicate-member", "duplicate-member"]);
+        for code in ["function f(int $x = \"a\") {}", "function f(bool $x = 0) {}", "function f(int|string $x = 1.5) {}", "class A { public string $x = null; }", "class A { public ?string $x = 1; }", "class A { function __construct(public string $x = null) {} }"] {
+            assert_eq!(codes(&format!("<?php\n{code}\n")), vec!["default-type-mismatch"], "{code}");
+        }
+        for code in ["function f(string $x = null) {}", "function f(float $x = 1) {}", "function f(int $x = -1, ?array $a = null, $u = 'x') {}", "function f(int $x = PHP_INT_MAX) {}", "class A { public ?string $x = null; public float $f = 2; }"] {
+            assert_eq!(codes(&format!("<?php\n{code}\n")), Vec::<&str>::new(), "{code}");
+        }
+        // L'ancêtre dans un autre fichier.
+        let r = run_with("<?php\nclass form { public function delete($id, $table) {} }\n", "<?php\nclass clients extends form {\n  public function delete(array $args) {}\n}\n");
+        assert_eq!(r, vec![("incompatible-override", Level::Error, "delete".to_string())]);
+    }
+
+    /// Une valeur littérale que le type natif du paramètre refuse : TypeError à l'appel (php 8.5).
+    #[test]
+    fn literal_argument_refused_by_the_parameter_type() {
+        let codes = |c: &str| codes(c).into_iter().filter(|k| *k == "arg-type-mismatch").count();
+        for call in ["f('')", "f('12abc')", "f(null)", "f([])", "g(1, 'x')", "h(null)", "h([])", "a('')", "a(1)", "f(x: 'abc')", "new C('')", "C::s([])"] {
+            let code = format!("<?php\nfunction f(int $x) {{}}\nfunction g($a, int $x) {{}}\nfunction h(string $s) {{}}\nfunction a(array $a) {{}}\nclass C {{ function __construct(int $i = 0) {{}} function m(string $s) {{}} static function s(string $s) {{}} }}\n{call};\n");
+            assert!(codes(&code) >= 1, "{call}");
+        }
+        for call in ["f('12')", "f(' 12')", "f(1.5)", "f(true)", "f('1e3')", "h(12)", "h(true)", "n(null)", "o(null)", "u(null)", "u('a')", "v(1, 2, 'x')", "f(\"$y\")", "f(PHP_INT_MAX)", "k('a')"] {
+            let code = format!("<?php\nfunction f(int $x) {{}}\nfunction h(string $s) {{}}\nfunction n(?int $x) {{}}\nfunction o(int $x = null) {{}}\nfunction u(int|string|null $x) {{}}\nfunction v(int ...$n) {{}}\nfunction k(bool $b) {{}}\n{call};\n");
+            assert_eq!(codes(&code), 0, "{call}");
+        }
+        assert_eq!(codes("<?php\nclass C { function m(string $s) { $this->m(null); } }\n"), 1);
+        // strict_types : int pour float seulement.
+        assert_eq!(codes("<?php\ndeclare(strict_types=1);\nfunction h(string $s) {}\nfunction g(float $f) {}\nh(12);\ng(1);\n"), 1);
+        // Déclarations homonymes : seulement si toutes refusent.
+        let r = run_with("<?php\nfunction f($x) {}\n", "<?php\nfunction f(int $x) {}\nf('a');\n");
+        assert!(r.iter().all(|(c, _, _)| *c != "arg-type-mismatch"), "{r:?}");
     }
 
     #[test]

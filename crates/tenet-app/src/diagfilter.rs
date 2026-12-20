@@ -98,8 +98,8 @@ pub const WEAK_BY_DEFAULT: &[&str] = &[
     "possibly-false-argument",
     "possibly-null-argument",
     "possibly-null-array-access",
-    "possibly-false-array-access",
     "possibly-undefined-string-array-index",
+    "possibly-false-array-access",
     "possibly-undefined-int-array-index",
     "possible-method-access-on-null",
     "possibly-null-property-access",
@@ -111,6 +111,14 @@ pub const WEAK_BY_DEFAULT: &[&str] = &[
     "eslint(no-unused-expressions)",
     "eslint(no-useless-escape)",
 ];
+
+/// Codes au moins « avertissement » (comptés dans Problèmes et F2), quoi qu'en disent les
+/// règles qui rendent faible : des défauts certains, quelle que soit la donnée (`null` passé tel
+/// quel, accès à une valeur toujours `null`, condition toujours vraie ou fausse). Tous vrais à la
+/// relecture une à une des alertes faibles de deux projets PHP (décembre 2026). Un défaut qui ne
+/// survient que si une valeur vaut false ou null (« peut-être ») reste faible : il dépend d'un
+/// cas qui n'arrivera peut-être jamais.
+const WARNING_FLOOR: &[&str] = &["null-argument", "null-array-access", "paradoxical-condition"];
 
 /// Codes de Mago dont le constat ne vaut que si le type est sûr : sur une union (`bool|dbx`,
 /// `Redis|bool|null`), c'est un « peut-être », faible comme les autres.
@@ -154,6 +162,29 @@ const PHP_FOREGROUND: &[&str] = &[
     "unimplemented-abstract-method", "unimplemented-abstract-property-hook", "p1037", "match-not-exhaustive",
     "non-existent-catch-type", "p1080", "p1056",
 ];
+
+/// Erreurs fatales dès que PHP charge le fichier (vérifiées avec php 8.5) : le fichier entier
+/// est cassé, comme par une erreur de syntaxe (rouge dans l'explorateur et sur l'onglet). Celles
+/// de tenet (`phpcheck`, types natifs seulement) ; de Mago, l'arité d'une redéfinition (ses
+/// types de redéfinition mêlent les docblocs, que PHP ne lit pas) et les méthodes abstraites
+/// non écrites ; d'intelephense, ces dernières.
+pub const LOAD_FATAL: &[&str] = &[
+    "abstract-missing",
+    "incompatible-override",
+    "extends-final",
+    "duplicate-member",
+    "default-type-mismatch",
+    "incompatible-parameter-count",
+    "unimplemented-abstract-method",
+    "unimplemented-abstract-property-hook",
+    "p1037",
+];
+
+/// Ce code (en minuscules) casse-t-il le chargement du fichier ? Pas le constructeur : PHP ne
+/// compare un constructeur qu'à un constructeur abstrait, ce que le message de Mago ne dit pas.
+pub fn load_fatal(code: &str, first_line: &str) -> bool {
+    LOAD_FATAL.contains(&code) && !(code == "incompatible-parameter-count" && first_line.contains("::__construct()"))
+}
 
 /// Codes de Mago au premier plan seulement quand le message dit l'erreur sûre : visibilité
 /// (« Cannot access private method… ») ou `readonly` ; sinon (valeur peut-être `false`, union)
@@ -545,6 +576,14 @@ impl Rules {
                             if !keep || maybe {
                                 d.severity = Severity::Weak;
                             }
+                            // Le fichier ne se chargerait pas : une erreur, quelle que soit la gravité de
+                            // l'analyseur.
+                            if load_fatal(code, first) {
+                                d.severity = Severity::Error;
+                            }
+                        }
+                        if WARNING_FLOOR.contains(&code) && d.severity < Severity::Warning && d.severity >= Severity::Weak {
+                            d.severity = Severity::Warning;
                         }
                         // Une classe d'un paquet installé que Mago n'a pas chargée (vendor/ en
                         // stub) : il ne la connaît pas, elle existe.
@@ -611,7 +650,9 @@ fn family(d: &Diagnostic) -> Option<&'static str> {
         "unknown-function" | "non-existent-function" | "function.notFound" | "P1010" => "function",
         "unknown-method" | "non-existent-method" | "method.notFound" | "staticMethod.notFound" | "P1013" | "non-documented-method" => "method",
         "unknown-class" | "non-existent-class" | "non-existent-class-like" | "class.notFound" | "P1009" | "non-existent-attribute-class" | "attribute.notFound" | "non-existent-catch-type" => "class",
-        "unimplemented-abstract-method" | "P1037" => "abstract-impl",
+        "unimplemented-abstract-method" | "P1037" | "abstract-missing" => "abstract-impl",
+        // Redéfinition incompatible avec le parent : tenet et Mago.
+        "incompatible-override" | "incompatible-parameter-count" | "incompatible-parameter-type" | "incompatible-return-type" => "override",
         "unknown-constant" | "non-existent-class-constant" | "classConstant.notFound" | "P1012" => "constant",
         "non-existent-constant" | "constant.notFound" | "P1011" => "global-constant",
         "non-existent-property" | "property.notFound" | "staticProperty.notFound" | "P1014" | "non-documented-property" => "property",

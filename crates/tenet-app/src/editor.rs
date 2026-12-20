@@ -92,6 +92,14 @@ impl Diagnostic {
     }
 
     /// Erreur de syntaxe : le fichier ne peut pas être chargé du tout.
+    /// Le fichier ne se charge pas du tout : syntaxe, ou erreur fatale de PHP dès l'inclusion
+    /// (redéfinition incompatible, méthode abstraite non écrite, membre en double…). Une erreur
+    /// qui ne survient qu'à l'appel d'une fonction ne casse que la fonction.
+    pub fn breaks_loading(&self) -> bool {
+        self.breaks_syntax()
+            || (self.severity == Severity::Error && crate::suppress::code_of(self).is_some_and(|c| crate::diagfilter::load_fatal(&c.to_ascii_lowercase(), self.message.lines().next().unwrap_or(""))))
+    }
+
     pub fn breaks_syntax(&self) -> bool {
         self.severity == Severity::Error
             // PHPStan ne classe en erreur que la syntaxe ; ruff la signale `invalid-syntax`

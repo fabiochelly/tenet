@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod emmet;
+mod heat;
 mod emoji;
 mod gemini;
 mod claude;

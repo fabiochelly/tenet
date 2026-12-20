@@ -1589,6 +1589,9 @@ pub struct App {
     tree_broken_tabs: Vec<PathBuf>,
     /// L'ordre du panneau des problèmes (gravité, puis position) pour la liste ci-dessus.
     problems_order: Option<(Arc<Vec<Diagnostic>>, Arc<Vec<usize>>)>,
+    /// Les fichiers souvent modifiés et corrigés (git, six mois) : en tête des Problèmes du
+    /// projet, à gravité égale.
+    heat: crate::heat::Heat,
     /// Les règles d'affichage des diagnostics (réglages et `.tenet/inspections.json`), refaites
     /// quand l'un d'eux change (None : à refaire).
     diag_rules: Option<Arc<crate::diagfilter::Rules>>,
@@ -1825,6 +1828,7 @@ impl App {
             active_diags: Default::default(),
             active_tool_diags: Default::default(),
             problems_order: None,
+            heat: Default::default(),
             tree_broken: (u64::MAX, HashMap::new()),
             tree_broken_tabs: Vec::new(),
             diag_rules: None,
@@ -7571,6 +7575,12 @@ impl App {
     /// Une ligne de liste du panneau : icône en couleurs, texte, détail discret, pastille à droite.
     #[allow(clippy::too_many_arguments)]
     fn side_row(ctx: &egui::Context, ui: &mut Ui, indent: f32, icon: Option<Icon>, text: &str, detail: &str, badge: Option<(&str, Color32)>, active: bool) -> egui::Response {
+        Self::side_row_ex(ctx, ui, indent, icon, text, detail, badge, active, false)
+    }
+
+    /// [`Self::side_row`], le nom en erreur (rouge, souligné d'une ondulation) si `error`.
+    #[allow(clippy::too_many_arguments)]
+    fn side_row_ex(ctx: &egui::Context, ui: &mut Ui, indent: f32, icon: Option<Icon>, text: &str, detail: &str, badge: Option<(&str, Color32)>, active: bool, error: bool) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
         if ui.is_rect_visible(rect) {
             let pt = ui.painter();
@@ -7594,17 +7604,21 @@ impl App {
                 pt.galley(pos2(right, widgets::snap(ctx, cy - g.size().y / 2.0)), g, c);
                 right -= 8.0;
             }
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                text.to_string(),
-                if active { widgets::medium(13.0) } else { FontId::proportional(13.0) },
-                theme::mix(theme::MUTED, theme::TEXT, 0.6 + 0.4 * h),
-            );
+            let font = if active { widgets::medium(13.0) } else { FontId::proportional(13.0) };
+            let color = if error { theme::DANGER } else { theme::mix(theme::MUTED, theme::TEXT, 0.6 + 0.4 * h) };
+            let name_w = error.then(|| pt.layout_no_wrap(text.to_string(), font.clone(), color).size().x);
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
             if !detail.is_empty() {
                 job.append(&format!("  {detail}"), 0.0, egui::text::TextFormat::simple(FontId::proportional(11.5), theme::FAINT));
             }
             job.wrap = egui::text::TextWrapping { max_width: (right - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             let g = pt.layout_job(job);
-            pt.galley(pos2(x, widgets::snap(ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+            let top = widgets::snap(ctx, cy - g.size().y / 2.0);
+            let bottom = top + g.size().y;
+            pt.galley(pos2(x, top), g, theme::TEXT);
+            if let Some(w) = name_w {
+                crate::editor::wavy(pt, x, (x + w).min(right), bottom + 1.0, theme::DANGER.gamma_multiply(0.8));
+            }
         }
         resp
     }
@@ -7978,6 +7992,10 @@ impl App {
 
     fn structure_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         Self::side_head(ctx, ui, t("Structure"), &[]);
+        // Les erreurs du fichier : chacune met en erreur l'élément le plus intérieur qui la
+        // contient (la méthode, pas le fichier entier, pour une erreur qui ne survient qu'à son
+        // appel).
+        let errors: Vec<(usize, String)> = self.active_diagnostics().iter().filter(|d| d.severity == Severity::Error).map(|d| (d.line, d.message.lines().next().unwrap_or("").to_string())).collect();
         let Some(Tab::Editor(t)) = self.tabs.get_mut(self.active) else {
             ui.label(RichText::new(t("   Aucun fichier")).color(theme::FAINT));
             return;
@@ -7985,6 +8003,14 @@ impl App {
         let cursor_line = t.doc.line_of(t.doc.primary().head);
         // Sans copie, et seules les rangées visibles dessinées (des milliers de méthodes).
         let items = t.doc.outline();
+        let mut in_error: HashMap<usize, (usize, String)> = HashMap::new();
+        for (line, msg) in &errors {
+            let inner = items.iter().enumerate().filter(|(_, it)| it.line.min(it.top_line) <= *line && *line <= it.end_line).max_by_key(|(_, it)| it.depth).map(|(k, _)| k);
+            if let Some(k) = inner {
+                let e = in_error.entry(k).or_insert((0, msg.clone()));
+                e.0 += 1;
+            }
+        }
         let current = items.iter().rposition(|i| i.line <= cursor_line);
         let mut goto = None;
         ui.spacing_mut().item_spacing.y = 1.0;
@@ -7998,7 +8024,12 @@ impl App {
                     ItemKind::Selector => Icon::IjCss,
                     ItemKind::AtRule => Icon::IjModule,
                 };
-                if Self::side_row(ctx, ui, it.depth as f32 * 16.0, Some(icon), &it.name, &format!("{}", it.line + 1), None, current == Some(k)).clicked() {
+                let err = in_error.get(&k);
+                let mut row = Self::side_row_ex(ctx, ui, it.depth as f32 * 16.0, Some(icon), &it.name, &format!("{}", it.line + 1), None, current == Some(k), err.is_some());
+                if let Some((n, first)) = err {
+                    row = row.on_hover_text(if *n > 1 { tr!("{} erreurs ; la première : {}", n, first) } else { first.clone() });
+                }
+                if row.clicked() {
                     goto = Some((it.line, it.name.clone()));
                 }
             }
@@ -8016,6 +8047,14 @@ impl App {
         }
     }
 
+    /// Les fichiers du panneau Problèmes du projet et ce que les réglages en montrent : les plus
+    /// graves d'abord, puis, à gravité égale, les fichiers chauds (voir `heat.rs`), puis par nom.
+    pub(super) fn problem_files<'a>(&'a self, rules: &crate::diagfilter::Rules, heat: &crate::heat::Map) -> Vec<(&'a PathBuf, Vec<&'a Diagnostic>)> {
+        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| rules.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
+        files.sort_by_cached_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), std::cmp::Reverse(heat.get(*p).map_or(0, |s| s.score())), (*p).clone()));
+        files
+    }
+
     fn problems_view(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let multi_tip = commands::with_keys(t("Ouvrir en multibuffer"), Cmd::MultibufferProblems);
         if Self::side_head(ctx, ui, t("Problèmes"), &[(Icon::Layers, &multi_tip)]) == Some(0) {
@@ -8023,8 +8062,8 @@ impl App {
             return;
         }
         let rules = self.diag_rules();
-        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> = self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| rules.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
-        files.sort_by_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), (*p).clone()));
+        let heat = self.heat.get(ctx, &self.root);
+        let files = self.problem_files(&rules, &heat);
         if files.is_empty() {
             ui.add_space(10.0);
             ui.label(RichText::new(t("   Aucun problème dans les fichiers analysés")).color(theme::FAINT));
@@ -8040,7 +8079,11 @@ impl App {
                 let dir = path.strip_prefix(&root).ok().and_then(|p| p.parent()).map(|d| d.display().to_string()).unwrap_or_default();
                 let errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
                 let badge = if errors > 0 { (errors.to_string(), theme::DANGER) } else { (diags.len().to_string(), theme::WARNING) };
-                if Self::side_row(ctx, ui, 0.0, Some(icons::file_icon(&name)), &name, &dir, Some((&badge.0, badge.1)), false).clicked() {
+                let mut row = Self::side_row(ctx, ui, 0.0, Some(icons::file_icon(&name)), &name, &dir, Some((&badge.0, badge.1)), false);
+                if let Some(hint) = heat.get(*path).copied().and_then(crate::heat::hint) {
+                    row = row.on_hover_text(hint);
+                }
+                if row.clicked() {
                     open = Some(((*path).clone(), None));
                 }
                 let mut sorted = diags.clone();
@@ -8298,7 +8341,7 @@ impl App {
         if let Some(b) = self.tree_broken.1.get(path) {
             return *b;
         }
-        let b = m.values().flatten().any(crate::editor::Diagnostic::breaks_syntax);
+        let b = m.values().flatten().any(crate::editor::Diagnostic::breaks_loading);
         self.tree_broken.1.insert(path.to_path_buf(), b);
         b
     }
@@ -8389,8 +8432,9 @@ impl App {
                 }
                 let cy = rect.center().y;
                 let x = rect.left() + 10.0 + depth as f32 * INDENT;
-                // Rouge seulement pour un fichier qui ne peut pas tourner du tout (syntaxe) : les
-                // erreurs supposées des analyseurs restent dans le code.
+                // Rouge seulement pour un fichier qui ne peut pas tourner du tout (syntaxe, ou
+                // erreur fatale de PHP dès son chargement) : les erreurs qui ne surviennent qu'à
+                // l'appel d'une fonction restent dans le code.
                 let errors = !is_dir && (self.tree_broken_tabs.contains(&path) || self.tree_broken(&path));
                 if is_dir {
                     let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
@@ -9190,9 +9234,13 @@ impl App {
                     pt.galley_with_override_text_color(pos2(x, widgets::snap(ctx, cy - g.size().y / 2.0)), g, name_c);
                     // Le nom légèrement souligné d'une ondulation rouge (un rond se confondait avec
                     // les modifications non enregistrées).
-                    // Seulement un fichier qui ne compile pas (erreur de syntaxe), comme IntelliJ : les
-                    // erreurs supposées des analyseurs (fonction inconnue…) restent dans le code.
-                    let broken = matches!(tab, Tab::Editor(t) if !t.syntax.1.is_empty());
+                    // Seulement un fichier qui ne se charge pas (erreur de syntaxe, ou erreur fatale de
+                    // PHP dès l'inclusion), comme IntelliJ : les erreurs qui ne surviennent qu'à
+                    // l'appel d'une fonction restent dans le code.
+                    let broken = match tab {
+                        Tab::Editor(t) => !t.syntax.1.is_empty() || t.doc.path.as_ref().and_then(|p| self.tool_diags.get(p)).is_some_and(|m| m.values().flatten().any(Diagnostic::breaks_loading)),
+                        _ => false,
+                    };
                     if broken {
                         crate::editor::wavy(pt, x, x + name_w, name_bottom + 1.0, theme::DANGER.gamma_multiply(0.8));
                     } else if style == TabStyle::Minimal && (active || h > 0.0) {
@@ -9477,7 +9525,8 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(RichText::new(format!("{done}/{total}")).size(11.5).color(theme::ACCENT_TEXT)).on_hover_text(t("Déploiement en cours"));
                 }
-                ui.add_space(10.0);
+                // Le trait à la même distance des icônes que l'écart entre leurs groupes (8 px,
+                // l'espacement des éléments), comme le bord gauche du pied.
                 let x = ui.cursor().min.x;
                 ui.painter().vline(x.round() + 0.5, (r.top() + 2.0)..=(r.bottom() - 2.0), Stroke::new(1.0, theme::BORDER));
                 ui.add_space(10.0);
@@ -12275,7 +12324,7 @@ impl eframe::App for App {
         crate::prof::mark(&mut prof, "raccourcis+fenêtres");
         Panel::top("top").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(8, 0))).exact_size(46.0).show_separator_line(true).show(ui, |ui| self.top_bar(ui));
         crate::prof::mark(&mut prof, "barre du haut");
-        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin::symmetric(16, 4))).exact_size(30.0).show_separator_line(false).show(ui, |ui| {
+        Panel::bottom("status").frame(Frame::new().fill(theme::FIELD).inner_margin(Margin { left: 8, right: 16, top: 6, bottom: 6 })).exact_size(36.0).show_separator_line(false).show(ui, |ui| {
             // Un onglet de données : son pied prend la place de celui de Tenet (une seule barre).
             if !self.db_mode && matches!(self.tabs.get(self.active), Some(Tab::Sheet(_))) {
                 self.sheet_status_ui(ui);

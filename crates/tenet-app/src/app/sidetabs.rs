@@ -7,7 +7,11 @@
 use super::*;
 
 /// Hauteur d'un groupe d'icônes du pied de page (de l'air au-dessus et en dessous).
-const GROUP_H: f32 = 19.0;
+const GROUP_H: f32 = 24.0;
+
+/// Largeur d'une icône d'un groupe, et marge du groupe de chaque côté.
+const CELL: f32 = 30.0;
+const PAD: f32 = 4.0;
 
 /// Hauteur de la rangée des onglets.
 pub(super) const HEIGHT: f32 = 38.0;
@@ -18,6 +22,10 @@ const HOVER: f32 = 0.75;
 
 /// Les couleurs des icônes du pied de page.
 const C_EXPLORER: Color32 = theme::ACCENT_TEXT;
+/// Allumés : l'explorateur en mauve vif, les modifications git en orange vif (saturés et
+/// lumineux ; leurs couleurs de repos éclaircies paraissaient éteintes).
+const C_EXPLORER_ON: Color32 = Color32::from_rgb(0xc0, 0x6b, 0xff);
+const C_GIT_ON: Color32 = Color32::from_rgb(0xff, 0x8a, 0x1f);
 /// Git : gris sans modification, orange quand il y en a.
 const C_GIT_CLEAN: Color32 = theme::TEXT;
 const C_GIT: Color32 = theme::ORANGE;
@@ -151,10 +159,10 @@ impl App {
         let ctx = ui.ctx().clone();
         let state = crate::agent::model_state();
         let running = self.agent.as_ref().is_some_and(|p| p.running());
-        let (r, _) = ui.allocate_exact_size(vec2(26.0 + 6.0, GROUP_H), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(CELL + PAD * 2.0, GROUP_H), Sense::hover());
         let bg = theme::mix(theme::FIELD, theme::RAISE, 0.7);
-        ui.painter().rect_filled(r, 6.0, bg);
-        let c = Rect::from_center_size(r.center(), vec2(26.0, GROUP_H));
+        ui.painter().rect_filled(r, 7.0, bg);
+        let c = Rect::from_center_size(r.center(), vec2(CELL, GROUP_H));
         crate::guide::anchor(&ctx, || "side:ai".into(), c);
         let resp = ui.interact(c, egui::Id::unique("foot-ai"), Sense::click());
         let h = widgets::ease(&ctx, resp.id, resp.hovered());
@@ -168,7 +176,7 @@ impl App {
             crate::aiglyph::spinner(ui.painter(), Rect::from_center_size(c.center(), vec2(17.0, 17.0)), now);
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if state == ModelState::Ready {
-            let p = pos2(c.right() - 5.0, c.top() + 4.0);
+            let p = pos2(c.right() - 7.0, c.top() + 5.0);
             ui.painter().circle_filled(p, 3.4, bg);
             ui.painter().circle_filled(p, 2.4, theme::SUCCESS);
         }
@@ -220,10 +228,10 @@ impl App {
 /// Un groupe d'icônes sur un fond arrondi commun ; l'indice de celle qu'on a cliquée.
 fn foot_group(ui: &mut Ui, items: &[Foot]) -> Option<usize> {
     let ctx = ui.ctx().clone();
-    let (cell, pad) = (26.0, 3.0);
+    let (cell, pad) = (CELL, PAD);
     let (r, _) = ui.allocate_exact_size(vec2(cell * items.len() as f32 + pad * 2.0, GROUP_H), Sense::hover());
     let bg = theme::mix(theme::FIELD, theme::RAISE, 0.7);
-    ui.painter().rect_filled(r, 6.0, bg);
+    ui.painter().rect_filled(r, 7.0, bg);
     let mut hit = None;
     for (i, f) in items.iter().enumerate() {
         let c = Rect::from_min_size(pos2(r.min.x + pad + i as f32 * cell, r.min.y), vec2(cell, GROUP_H));
@@ -232,16 +240,17 @@ fn foot_group(ui: &mut Ui, items: &[Foot]) -> Option<usize> {
         let h = widgets::ease(&ctx, resp.id, resp.hovered());
         let alpha = if f.on { 1.0 } else { IDLE + (HOVER - IDLE) * h };
         let ir = Rect::from_center_size(c.center(), vec2(14.0, 14.0));
-        // Active : un fond teinté de sa couleur, et l'icône plus vive (elle restait terne).
-        let color = if f.on {
-            ui.painter().rect_filled(c.shrink2(vec2(1.0, 3.0)), 5.0, theme::mix(bg, f.color, 0.28));
-            theme::mix(f.color, Color32::WHITE, 0.25)
-        } else {
-            f.color.gamma_multiply(alpha)
+        // Active : seule l'icône s'allume, plus vive, sans fond. L'explorateur et git ont leur
+        // couleur vive ; les autres sont un peu éclaircies.
+        let color = match (f.on, f.anchor) {
+            (true, "side:tree") => C_EXPLORER_ON,
+            (true, "side:changes") => C_GIT_ON,
+            (true, _) => theme::mix(f.color, Color32::WHITE, 0.25),
+            _ => f.color.gamma_multiply(alpha),
         };
         icons::paint(ui.painter(), f.icon, ir, color);
         if let Some(d) = f.dot {
-            let p = pos2(c.right() - 6.0, c.top() + 4.0);
+            let p = pos2(c.right() - 7.0, c.top() + 5.0);
             ui.painter().circle_filled(p, 3.4, bg);
             ui.painter().circle_filled(p, 2.4, d);
         }

@@ -84,7 +84,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 16.0;
             self.footer_groups(ui);
             let r = ui.min_rect();
-            ui.add_space(10.0);
+            // Le trait à 8 px des icônes, comme l'écart entre leurs groupes.
             let x = ui.cursor().min.x;
             ui.painter().vline(x.round() + 0.5, (r.top() + 2.0)..=(r.bottom() - 2.0), Stroke::new(1.0, theme::BORDER));
             ui.add_space(10.0);

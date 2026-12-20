@@ -183,9 +183,8 @@ impl App {
     /// Les problèmes du panneau Problèmes (ceux que les réglages montrent).
     pub(super) fn multibuffer_from_problems(&mut self) {
         let rules = self.diag_rules();
-        let mut files: Vec<(&PathBuf, Vec<&Diagnostic>)> =
-            self.tool_diags.iter().map(|(p, m)| (p, m.values().flatten().filter(|d| rules.counts(d)).collect::<Vec<_>>())).filter(|(_, d)| !d.is_empty()).collect();
-        files.sort_by_key(|(p, d)| (std::cmp::Reverse(d.iter().map(|x| x.severity).max()), (*p).clone()));
+        let heat = self.heat.current(&self.root);
+        let files = self.problem_files(&rules, &heat);
         let mut locs = Vec::new();
         for (path, mut diags) in files {
             diags.sort_by_key(|d| (d.line, d.col));

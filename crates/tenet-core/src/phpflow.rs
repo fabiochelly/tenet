@@ -137,6 +137,12 @@ fn unused_locals(flat: &Flat, scope: usize, src: &[u8], out: &mut Vec<Finding>) 
     flat.walk(scope, |i, n, k| {
         match k {
             _ if i != scope && is_function_kind(k) => nested.push(n.byte_range()),
+            // Un paramètre pris par référence (`&$cnt`) : l'appelant lit ce qu'on y écrit.
+            "simple_parameter" | "variadic_parameter" if field(n, "reference_modifier").is_some() => {
+                if let Some(v) = field(n, "name") {
+                    skipped.insert(text(v, src).to_string());
+                }
+            }
             "global_declaration" | "function_static_declaration" | "by_ref" | "reference_modifier" => {
                 let mut vars = Vec::new();
                 vars_in(n, src, &mut vars);
@@ -1182,7 +1188,7 @@ extract($row);
 
     #[test]
     fn unused_local_variables() {
-        let src = "<?php\nfunction f($p) {\n    $go = function () { $inner = 1; };\n    $go();\n    $dead = compute();\n    $used = 1;\n    $list = [];\n    $list[] = 2;\n    $cb = function () use ($captured) { return 1; };\n    $captured = 3;\n    $arrow = fn() => $used;\n    return $arrow;\n}\nfunction g() {\n    $x = 1;\n    return compact('x');\n}\nfunction h() {\n    static $count = 0;\n    global $cfg;\n    $cfg = 2;\n    $count = 1;\n}\n$top = 1;\nfunction s() {\n    $_SESSION = [];\n}\n";
+        let src = "<?php\nfunction f($p) {\n    $go = function () { $inner = 1; };\n    $go();\n    $dead = compute();\n    $used = 1;\n    $list = [];\n    $list[] = 2;\n    $cb = function () use ($captured) { return 1; };\n    $captured = 3;\n    $arrow = fn() => $used;\n    return $arrow;\n}\nfunction g() {\n    $x = 1;\n    return compact('x');\n}\nfunction h() {\n    static $count = 0;\n    global $cfg;\n    $cfg = 2;\n    $count = 1;\n}\n$top = 1;\nfunction s() {\n    $_SESSION = [];\n}\nfunction r(int &$cnt, array &...$more) {\n    $cnt = 3;\n    $more = [];\n}\n";
         let mut found = hits(src, "unused-variable");
         found.sort();
         // `$inner` : signalé une fois, par le passage de sa closure.
