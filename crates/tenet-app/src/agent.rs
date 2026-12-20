@@ -375,10 +375,11 @@ fn serve(w: &Work, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)>) 
         set(w, |s| s.phase = Phase::Loading);
         MODEL.store(1, Ordering::Relaxed);
         w.ctx.request_repaint();
-        // --no-mmap : le fichier est lu puis copié dans les tampons graphiques, sans rester
+        // Sans projection : le fichier est lu puis copié dans les tampons graphiques, sans rester
         // projeté en mémoire en plus (avec la projection, 18 Go de fichier + 18 Go de tampons
         // dans 31 Go de RAM : la machine swappait pendant le chargement).
-        let (child, addr) = match crate::ai::spawn_server_with(&w.model, CTX, &["--jinja", "--no-mmap"]) {
+        let args: Vec<&str> = std::iter::once("--jinja").chain(crate::ai::no_mmap_args().iter().copied()).collect();
+        let (child, addr) = match crate::ai::spawn_server_with(&w.model, CTX, &args) {
             Ok(x) => x,
             Err(e) => return finish(End::Error(e)),
         };

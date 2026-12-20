@@ -490,6 +490,21 @@ pub fn spawn_server(model: &std::path::Path, ctx_size: usize) -> Result<(Child, 
     spawn_server_with(model, ctx_size, &[])
 }
 
+/// L'option de llama-server qui lit le modèle sans le projeter en mémoire : `--load-mode none`
+/// depuis que `--no-mmap` a été retiré (un serveur plus ancien ne connaît que `--no-mmap`, et
+/// chacun s'arrête aussitôt sur l'option de l'autre). Lue une fois dans `llama-server --help`.
+pub fn no_mmap_args() -> &'static [&'static str] {
+    static ARGS: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+    ARGS.get_or_init(|| {
+        let help = crate::platform::command("llama-server").arg("--help").stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| o.stdout).unwrap_or_default();
+        load_mode_args(&String::from_utf8_lossy(&help))
+    })
+}
+
+fn load_mode_args(help: &str) -> &'static [&'static str] {
+    if help.contains("--load-mode") { &["--load-mode", "none"] } else { &["--no-mmap"] }
+}
+
 /// `spawn_server` avec des options en plus (`--jinja` pour les appels d'outils de l'agent).
 pub fn spawn_server_with(model: &std::path::Path, ctx_size: usize, extra: &[&str]) -> Result<(Child, SocketAddr), String> {
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
@@ -521,6 +536,13 @@ pub fn cut_lines(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un llama-server récent n'accepte plus --no-mmap ; un ancien ne connaît pas --load-mode.
+    #[test]
+    fn load_mode_follows_the_server_version() {
+        assert_eq!(load_mode_args("-lm,   --load-mode MODE   model loading mode (default: auto)"), &["--load-mode", "none"]);
+        assert_eq!(load_mode_args("--no-mmap   do not memory-map model"), &["--no-mmap"]);
+    }
 
     #[test]
     fn cut_to_lines() {
