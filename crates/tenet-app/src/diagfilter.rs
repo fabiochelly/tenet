@@ -198,6 +198,19 @@ fn php_certain_by_message(code: &str, first: &str) -> bool {
     }
 }
 
+/// Un nombre à virgule écrit en dur là où un entier est attendu (`sleep(0.1)`) : PHP le tronque
+/// (`sleep(0)`, aucune pause) et émet un Deprecated à chaque appel. Tous de vrais défauts à la
+/// relecture de trois projets (6 sur 6). `expected `int`, but found `float(0.1)``.
+fn float_literal_to_int(message: &str) -> bool {
+    let Some(at) = message.find("but found `float(") else { return false };
+    let lit = &message[at + "but found `float(".len()..];
+    let lit = &lit[..lit.find(')').unwrap_or(0)];
+    let fraction = lit.parse::<f64>().is_ok_and(|x| x.fract() != 0.0);
+    let expected = message[..at].rsplit("expected `").next().and_then(|e| e.split('`').next()).unwrap_or("");
+    let int_only = expected.contains("int") && !["float", "mixed", "string", "numeric", "scalar"].iter().any(|t| expected.contains(t));
+    fraction && int_only
+}
+
 /// PHP : erreurs de type au premier plan seulement quand un tableau ou un objet est opposé à
 /// un scalaire (une TypeError sûre, pas une coercition : arguments échangés, 39 sur 40).
 const PHP_TYPE_CERTAIN: &[&str] = &["invalid-argument", "argument.type", "p1006", "invalid-return-statement", "return.type"];
@@ -582,7 +595,7 @@ impl Rules {
                                 d.severity = Severity::Error;
                             }
                         }
-                        if WARNING_FLOOR.contains(&code) && d.severity < Severity::Warning && d.severity >= Severity::Weak {
+                        if (WARNING_FLOOR.contains(&code) || (matches!(code, "invalid-argument" | "argument.type") && float_literal_to_int(&d.message))) && d.severity < Severity::Warning && d.severity >= Severity::Weak {
                             d.severity = Severity::Warning;
                         }
                         // Une classe d'un paquet installé que Mago n'a pas chargée (vendor/ en
@@ -855,6 +868,14 @@ mod tests {
 
     fn d(line: usize, sev: Severity, code: &str, source: &'static str) -> Diagnostic {
         Diagnostic { line, col: 0, end_line: line, end_col: 3, severity: sev, message: format!("m [{code}]"), source, related: Vec::new() }
+    }
+
+    #[test]
+    fn a_float_literal_for_an_int_is_a_warning() {
+        assert!(float_literal_to_int("Invalid argument type for argument #1 of `sleep`: expected `non-negative-int`, but found `float(0.1)`."));
+        assert!(!float_literal_to_int("expected `int`, but found `float(2.0)`."));
+        assert!(!float_literal_to_int("expected `float|int`, but found `float(0.5)`."));
+        assert!(!float_literal_to_int("expected `int`, but found `float`."));
     }
 
     #[test]
