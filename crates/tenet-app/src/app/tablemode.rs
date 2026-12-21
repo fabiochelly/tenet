@@ -221,7 +221,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Une seule barre en bas : la grille descend jusqu'à la barre d'état de Tenet (30 px),
+    /// Une seule barre en bas : la grille descend jusqu'à la barre d'état de Tenet (36 px),
     /// qui montre le pied du tableau.
     #[test]
     fn one_status_bar_under_a_table() {
@@ -232,7 +232,7 @@ mod tests {
         h.frame(Vec::new());
         let screen = h.ctx.content_rect().max.y;
         let bottom = sheet(&mut h).tab.grid.bottom;
-        assert!((screen - 30.0 - bottom).abs() <= 1.0, "bas de la grille {bottom}, écran {screen}");
+        assert!((screen - 36.0 - bottom).abs() <= 1.0, "bas de la grille {bottom}, écran {screen}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
