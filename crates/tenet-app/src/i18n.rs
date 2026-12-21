@@ -585,7 +585,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("Modifier le dernier commit", "Amend last commit", "Modificar el último commit"),
     ("Valider", "Commit", "Confirmar"),
     ("Valider {} fichier(s)", "Commit {} file(s)", "Confirmar {} archivo(s)"),
-    ("Valider et pousser", "Commit and push", "Confirmar y hacer push"),
+    ("Valider et pousser", "C. & push", "Confirmar y hacer push"),
     ("Valider, puis envoyer la branche (push)", "Commit, then push the branch", "Confirmar y luego enviar la rama (push)"),
     ("Écrivez d'abord un message de commit", "Write a commit message first", "Escriba primero un mensaje de commit"),
     ("Cochez au moins un fichier à valider", "Check at least one file to commit", "Marque al menos un archivo"),
