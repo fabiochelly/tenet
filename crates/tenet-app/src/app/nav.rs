@@ -332,6 +332,9 @@ impl App {
     /// Ouvre la cible, ou propose la liste (sous `at`, sinon sous le curseur).
     pub(super) fn show_targets(&mut self, ctx: &egui::Context, title: String, mut items: Vec<Target>, at: Option<egui::Pos2>, none: &str) {
         items.dedup_by(|a, b| a.path == b.path && a.line == b.line);
+        if items.len() > 1 && self.peek_instead(items.iter().map(|i| (i.path.clone(), i.line, i.name.clone())).collect()) {
+            return;
+        }
         match items.len() {
             0 => self.message = Some((none.to_string(), false)),
             1 => {
@@ -676,7 +679,18 @@ impl App {
 
     /// Ouvre un onglet de résultats pour les usages de `target`.
     pub(super) fn start_usages(&mut self, ctx: &egui::Context, target: crate::usagesearch::Target, label: String) {
-        let Some(index) = self.indexer.current() else { return };
+        let name = target.name().to_string();
+        let Some(job) = self.usages_job(ctx, target) else { return };
+        let q = crate::search::Query { text: name, case: true, word: true, ..Default::default() };
+        let title = tr!("Usages de « {} »", label);
+        self.push_tab(Tab::Search(Box::new(SearchTab { query: label, job, selected: 0, replace: None, replaced: None, q, title: Some(title), auto_apply: false, view: Default::default() })));
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// La recherche des usages de `target`, sur d'autres fils ; None tant que l'index n'est pas
+    /// prêt.
+    pub(super) fn usages_job(&mut self, ctx: &egui::Context, target: crate::usagesearch::Target) -> Option<crate::search::Job<crate::search::Hit>> {
+        let index = self.indexer.current()?;
         let (cache, root) = (self.ref_cache.clone(), self.root.clone());
         let dirty: HashMap<PathBuf, String> = self
             .tabs
@@ -686,13 +700,8 @@ impl App {
                 _ => None,
             })
             .collect();
-        let name = target.name().to_string();
         let skip = self.excluded_rel();
-        let job = crate::search::job_all(ctx, move |cancel| crate::usagesearch::search(index, cache, root, target, dirty, &skip, cancel));
-        let q = crate::search::Query { text: name, case: true, word: true, ..Default::default() };
-        let title = tr!("Usages de « {} »", label);
-        self.push_tab(Tab::Search(Box::new(SearchTab { query: label, job, selected: 0, replace: None, replaced: None, q, title: Some(title), auto_apply: false, view: Default::default() })));
-        self.active = self.tabs.len() - 1;
+        Some(crate::search::job_all(ctx, move |cancel| crate::usagesearch::search(index, cache, root, target, dirty, &skip, cancel)))
     }
 
     /// Les méthodes et fonctions de l'onglet actif que rien n'utilise : leur nom grisé, comme

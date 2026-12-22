@@ -53,7 +53,7 @@ impl App {
                     HistoryState::Ready => format!("{} requête{}", s.history.len(), if s.history.len() > 1 { "s" } else { "" }),
                 };
                 ui.label(RichText::new(note).size(12.0).color(theme::TEXT_DIM));
-                ui.label(RichText::new("Entrée : dans l'éditeur · Ctrl+Entrée : exécuter · Suppr : oublier").size(11.5).color(theme::FAINT));
+                ui.label(RichText::new("Entrée : dans l'éditeur · Ctrl-Entrée : exécuter · Suppr : oublier").size(11.5).color(theme::FAINT));
             });
         });
         let key = (h.query.trim().to_string(), s.history.len(), s.conn.id.clone());

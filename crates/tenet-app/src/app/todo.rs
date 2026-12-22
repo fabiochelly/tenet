@@ -133,7 +133,7 @@ impl App {
                     let n = list.len().to_string();
                     let collapsed = self.todo.collapsed.contains(path);
                     let resp = Self::side_row(ctx, ui, 14.0, Some(icons::file_icon(&name)), &name, &dir, Some((&n, theme::MUTED)), false);
-                    icons::paint(ui.painter(), if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::from_center_size(pos2(resp.rect.min.x + 14.0, resp.rect.center().y), vec2(11.0, 11.0)), theme::FAINT);
+                    icons::paint(ui.painter(), if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::from_center_size(pos2(resp.rect.min.x + 14.0, resp.rect.center().y), vec2(11.0, 11.0)), theme::DECOR);
                     if resp.clicked() {
                         toggle = Some(path.clone());
                     }

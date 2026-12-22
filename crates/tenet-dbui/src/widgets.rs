@@ -38,11 +38,11 @@ pub fn labeled_button(ui: &mut Ui, icon: Icon, label: &str, primary: bool) -> Re
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter();
     let (fill, fg) = if primary {
-        (if resp.hovered() { theme::mix(theme::ACCENT, Color32::WHITE, 0.12) } else { theme::ACCENT }, theme::BG)
+        (if resp.hovered() { theme::mix(theme::ACCENT_FILL, theme::ACCENT, 0.4) } else { theme::ACCENT_FILL }, Color32::WHITE)
     } else {
         (if resp.hovered() { theme::HOVER } else { theme::RAISED }, theme::TEXT)
     };
-    painter.rect(rect, 7.0, fill, egui::Stroke::new(1.0, if primary { fill } else { theme::BORDER }), egui::StrokeKind::Inside);
+    painter.rect(rect, 7.0, fill, egui::Stroke::new(1.0, if primary { fill } else { theme::BORDER_STRONG }), egui::StrokeKind::Inside);
     icons::paint(painter, icon, icons::square(egui::pos2(rect.min.x + 18.0, rect.center().y), 15.0), fg);
     painter.galley(egui::pos2(rect.min.x + 32.0, rect.center().y - galley.size().y / 2.0), galley, fg);
     resp
@@ -102,68 +102,6 @@ pub fn human_duration(d: std::time::Duration) -> String {
         let s = d.as_secs();
         format!("{} min {:02} s", s / 60, s % 60)
     }
-}
-
-/// A soft elliptic light: bright at the centre, gone at the edge.
-pub fn glow(pt: &egui::Painter, c: egui::Pos2, rad: Vec2, col: Color32) {
-    let mut m = egui::Mesh::default();
-    let rings = [(0.35, 0.72), (0.65, 0.3), (1.0, 0.0)];
-    const SEG: u32 = 48;
-    m.colored_vertex(c, col);
-    for &(f, a) in &rings {
-        for k in 0..SEG {
-            let th = k as f32 / SEG as f32 * std::f32::consts::TAU;
-            m.colored_vertex(c + vec2(th.cos() * rad.x, th.sin() * rad.y) * f, col.gamma_multiply(a));
-        }
-    }
-    for k in 0..SEG {
-        let n = (k + 1) % SEG;
-        m.add_triangle(0, 1 + k, 1 + n);
-        for ring in 0..2u32 {
-            let (a, b) = (1 + ring * SEG, 1 + (ring + 1) * SEG);
-            m.add_triangle(a + k, a + n, b + k);
-            m.add_triangle(a + n, b + n, b + k);
-        }
-    }
-    pt.add(m);
-}
-
-/// A rounded square shaded from `from` (top left) to `to` (bottom right), with a light rim.
-pub fn gradient_tile(pt: &egui::Painter, r: egui::Rect, radius: f32, from: Color32, to: Color32) {
-    // A fan over the rounded outline, each point coloured by its diagonal position.
-    let mut mesh = egui::Mesh::default();
-    let pts = rounded_points(r, radius);
-    let span = (r.width() + r.height()).max(1.0);
-    let center = r.center();
-    let color_at = |p: egui::Pos2| theme::mix(from, to, ((p.x - r.min.x) + (p.y - r.min.y)) / span);
-    mesh.colored_vertex(center, color_at(center));
-    for p in &pts {
-        mesh.colored_vertex(*p, color_at(*p));
-    }
-    let n = pts.len() as u32;
-    for k in 0..n {
-        mesh.add_triangle(0, 1 + k, 1 + (k + 1) % n);
-    }
-    pt.add(mesh);
-    pt.rect_stroke(r, radius, egui::Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.18)), egui::StrokeKind::Inside);
-}
-
-fn rounded_points(r: egui::Rect, radius: f32) -> Vec<egui::Pos2> {
-    let rad = radius.min(r.width() / 2.0).min(r.height() / 2.0);
-    let corners = [
-        (pos2(r.max.x - rad, r.min.y + rad), -90.0f32),
-        (pos2(r.max.x - rad, r.max.y - rad), 0.0),
-        (pos2(r.min.x + rad, r.max.y - rad), 90.0),
-        (pos2(r.min.x + rad, r.min.y + rad), 180.0),
-    ];
-    let mut out = Vec::with_capacity(40);
-    for (c, start) in corners {
-        for k in 0..=8 {
-            let a = (start + k as f32 * 90.0 / 8.0).to_radians();
-            out.push(c + vec2(a.cos(), a.sin()) * rad);
-        }
-    }
-    out
 }
 
 #[derive(Clone, Default)]

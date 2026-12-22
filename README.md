@@ -188,6 +188,8 @@ Code et rendu côte à côte, défilement synchronisé (`Ctrl-Maj-V`).
   arrêt d'une requête longue, plan d'exécution (EXPLAIN) en arbre.
 - Export CSV, JSON, SQL, Markdown, Excel ; sauvegarde et restauration parallèles (zstd / gzip) ;
   comparaison de structures et génération des `ALTER`.
+- Stockage S3 et compatibles (AWS, Scaleway, OVH, R2, MinIO…) : parcours, recherche, transferts
+  parallèles, visibilité, liens publics, tailles et suppressions récursives.
 - Correction et explication d'une requête en erreur avec l'IA.
 - Déploiement SFTP : correspondances local / distant, envoi des fichiers non commités,
   comparaison avec la version du serveur.

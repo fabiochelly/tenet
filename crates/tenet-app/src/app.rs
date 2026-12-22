@@ -47,12 +47,17 @@ mod inspectlevel;
 mod gitadv;
 mod gotoany;
 mod multi;
+mod peek;
 mod split;
 mod tablemode;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
 mod debugtest;
+#[cfg(test)]
+mod focustest;
+#[cfg(test)]
+mod hovertest;
 
 /// Délai sans frappe avant d'afficher une erreur sur la ligne qu'on écrit.
 const TYPING_GRACE: Duration = Duration::from_millis(1000);
@@ -1555,6 +1560,10 @@ pub struct App {
     terminal_height: f32,
     /// Le terminal a le focus : les raccourcis de l'IDE lui laissent les touches.
     term_focused: bool,
+    /// Le focus d'avant un dialogue, à lui rendre quand il se ferme ; un dialogue est ouvert.
+    modal_back: (Option<egui::Id>, bool),
+    /// Le dernier déplacement du focus vient de Tab : l'anneau de focus se montre.
+    keyboard_nav: bool,
     term_focus_request: bool,
     /// État docker compose du fichier compose affiché.
     docker: Option<crate::docker::Watch>,
@@ -1680,6 +1689,8 @@ pub struct App {
     /// Le multibuffer dont les fichiers sont lus et analysés sur un autre fil (l'onglet s'ouvre
     /// à leur arrivée).
     multi_pending: Option<multi::PendingMulti>,
+    /// La définition ou les usages dans un encart, sous la ligne du curseur.
+    peeks: peek::Peeks,
     /// Le pavé tactile dans les listes (vitesse et élan, voir [`widgets::PadScroll`]).
     pad_scroll: widgets::PadScroll,
     /// Les fichiers de la session encore analysés par le fil du lancement ; en attendant, leurs
@@ -1815,6 +1826,8 @@ impl App {
             show_terminal: false,
             terminal_height: 280.0,
             term_focused: false,
+            modal_back: (None, false),
+            keyboard_nav: false,
             term_focus_request: false,
             docker: None,
             http: Default::default(),
@@ -1889,6 +1902,7 @@ impl App {
             test_search_done: false,
             preloaded: HashMap::new(),
             multi_pending: None,
+            peeks: Default::default(),
             pad_scroll: widgets::PadScroll::default(),
             early_docs: None,
             awaiting: HashSet::new(),
@@ -2691,6 +2705,11 @@ impl App {
 
     /// Alt-F7 : les usages du nom (mot entier) ; une variable PHP, dans son fichier seulement.
     fn find_usages(&mut self, ctx: &egui::Context, pos: usize) {
+        // Une définition demandée en encart depuis la déclaration elle-même : ses usages.
+        if let Some(from) = self.take_peek_from() {
+            self.peek_usages_of(ctx, from);
+            return;
+        }
         // Classe, méthode, fonction : par l'arbre de syntaxe, groupés et filtrés par type.
         if let Some((target, label)) = self.usage_target(pos) {
             self.start_usages(ctx, target, label);
@@ -3566,74 +3585,27 @@ impl App {
 
     /// Commandes d'édition, sur le document actif. Faux si la commande n'en est pas une.
     fn run_edit(&mut self, ctx: &egui::Context, cmd: Cmd) -> bool {
+        // Multibuffer : les occurrences passent d'un extrait à l'autre, et des curseurs réunis
+        // reçoivent chaque commande.
+        if let Some(m) = self.keyed_multi()
+            && let Some(done) = multi::shared_command(m, ctx, cmd)
+        {
+            return done;
+        }
         // L'éditeur actif, ou l'extrait de multibuffer qui a le clavier.
-        let (doc, view) = match self.tabs.get_mut(self.active) {
-            Some(Tab::Editor(t)) => (&mut t.doc, &mut t.view),
-            Some(Tab::Multi(m)) => match m.buf.focused() {
-                Some(i) => {
-                    let e = &mut m.buf.excerpts[i];
-                    (&mut e.doc, &mut e.view)
-                }
-                None => return false,
-            },
-            _ => return false,
+        let (doc, view) = if self.peek_has_keys() || matches!(self.tabs.get(self.active), Some(Tab::Multi(_))) {
+            let Some(m) = self.keyed_multi() else { return false };
+            let Some(i) = m.buf.focused() else { return false };
+            let e = &mut m.buf.excerpts[i];
+            (&mut e.doc, &mut e.view)
+        } else {
+            match self.tabs.get_mut(self.active) {
+                Some(Tab::Editor(t)) => (&mut t.doc, &mut t.view),
+                _ => return false,
+            }
         };
-        match cmd {
-            Cmd::Undo => {
-                doc.undo();
-            }
-            Cmd::Redo => {
-                doc.redo();
-            }
-            Cmd::Cut => {
-                let text = doc.cut();
-                ctx.copy_text(text);
-            }
-            Cmd::Copy => ctx.copy_text(doc.copy().0),
-            Cmd::Paste => {
-                if let Some(text) = crate::platform::clipboard_text() {
-                    doc.paste(&text);
-                }
-            }
-            Cmd::SelectAll => doc.select_all(),
-            Cmd::Duplicate => doc.duplicate(),
-            Cmd::JoinLines => doc.join_lines(),
-            Cmd::ToggleCase => doc.toggle_case(),
-            Cmd::ExpandSelection => {
-                let before = doc.sels.clone();
-                if doc.expand_selection() {
-                    view.sel_stack.push(before);
-                }
-            }
-            Cmd::ShrinkSelection => {
-                if let Some(prev) = view.sel_stack.pop() {
-                    doc.primary = doc.primary.min(prev.len().saturating_sub(1));
-                    doc.sels = prev;
-                }
-            }
-            Cmd::DeleteLine => doc.delete_lines(),
-            Cmd::ToggleComment => doc.toggle_comment(),
-            Cmd::NextOccurrence => doc.select_next_occurrence(),
-            Cmd::AllOccurrences => doc.select_all_occurrences(),
-            Cmd::CursorAbove => doc.add_cursor_vertical(false),
-            Cmd::CursorBelow => doc.add_cursor_vertical(true),
-            Cmd::ColumnMode => view.column_mode = !view.column_mode,
-            Cmd::SoftWrap => view.soft_wrap = !view.soft_wrap,
-            Cmd::MoveLineUp => doc.move_lines(false),
-            Cmd::MoveLineDown => doc.move_lines(true),
-            Cmd::Indent => doc.indent(false),
-            Cmd::Outdent => doc.indent(true),
-            Cmd::PrevMember => doc.goto_member(false),
-            Cmd::NextMember => doc.goto_member(true),
-            Cmd::Fold => doc.fold_at_cursor(),
-            Cmd::Unfold => doc.unfold_at_cursor(),
-            Cmd::FoldAll => doc.fold_all(),
-            Cmd::UnfoldAll => doc.unfold_all(),
-            Cmd::Complete => view.update_completion(doc, true),
-            Cmd::EmmetExpand => {
-                view.expand_emmet_at_cursor(doc);
-            }
-            _ => return false,
+        if !edit_command(ctx, doc, view, cmd) {
+            return false;
         }
         view.reveal();
         view.focus();
@@ -3752,6 +3724,8 @@ impl App {
                 }
                 self.save_all(ctx);
             }
+            Cmd::PeekDefinition => self.peek_definition(ctx),
+            Cmd::PeekUsages => self.peek_usages(ctx),
             Cmd::OpenMultibuffer => self.multibuffer_here(),
             Cmd::MultibufferProblems => self.multibuffer_from_problems(),
             Cmd::MultibufferChanges => self.multibuffer_from_changes(),
@@ -4316,6 +4290,12 @@ impl App {
     /// Le texte sélectionné (sur une ligne) de l'éditeur actif, ou de l'extrait du multibuffer
     /// qui a le clavier : il pré-remplit les recherches et les sélecteurs.
     fn selection_text(&mut self) -> Option<String> {
+        if self.peek_has_keys() {
+            let m = self.keyed_multi()?;
+            let doc = &m.buf.excerpts[m.buf.focused()?].doc;
+            let text = doc.rope.slice(doc.primary().range()).to_string();
+            return (!text.trim().is_empty() && !text.contains('\n')).then_some(text);
+        }
         let doc = match self.tabs.get(self.active)? {
             Tab::Editor(t) => &t.doc,
             Tab::Multi(m) => {
@@ -4337,6 +4317,7 @@ impl App {
     // ------------------------------------------------------------------ navigation
 
     fn goto_declaration(&mut self, ctx: &egui::Context, pos: usize) {
+        self.forget_peek_from();
         crate::prof::time("Ctrl-clic (partie synchrone)", || self.goto_declaration_inner(ctx, pos));
     }
 
@@ -4345,6 +4326,9 @@ impl App {
         // `require`, le dire (et le fichier trouvé ailleurs).
         if let Some(p) = self.php_path_at(pos) {
             if p.exists && !p.is_dir {
+                if self.peek_instead(vec![(p.path.clone(), 0, String::new())]) {
+                    return;
+                }
                 self.open(ctx, &p.path, None);
                 return;
             }
@@ -4397,6 +4381,11 @@ impl App {
             let first = t.doc.find_all(&word_regex(&word), usize::MAX).into_iter().find(|r| r.start >= from && r.end <= to);
             match first {
                 Some(r) if r.start < w.start => {
+                    let (path, line) = (t.doc.path.clone(), t.doc.line_of(r.start));
+                    if self.peek_instead(path.map(|p| (p, line, word)).into_iter().collect()) {
+                        return;
+                    }
+                    let Some(t) = self.editor() else { return };
                     t.doc.sels = vec![Selection::new(r.start, r.end)];
                     t.doc.primary = 0;
                     t.doc.reveal_cursors();
@@ -4413,6 +4402,11 @@ impl App {
             None => t.doc.outline_sync().iter().find(|i| i.name == word && i.line != here && !(free_call && i.kind == tenet_core::outline::ItemKind::Method)).map(|i| i.line),
         };
         if let Some(line) = local {
+            let path = t.doc.path.clone();
+            if self.peek_instead(path.map(|p| (p, line, word.clone())).into_iter().collect()) {
+                return;
+            }
+            let Some(t) = self.editor() else { return };
             let text = t.doc.line_text(line).into_owned();
             let col = text.find(&word).map_or(0, |b| text[..b].chars().count());
             let p = t.doc.pos(line, col);
@@ -4459,7 +4453,12 @@ impl App {
                 let (_, _, path, line) = found.into_iter().next().unwrap();
                 self.open_at_name(ctx, &path, line, word);
             }
-            _ => self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items: found, selected: 0 },
+            _ => {
+                if self.peek_instead(found.iter().map(|f| (f.2.clone(), f.3, word.to_string())).collect()) {
+                    return;
+                }
+                self.overlay = Overlay::Choose { title: tr!("Déclarations de « {} »", word), items: found, selected: 0 }
+            }
         }
     }
 
@@ -4537,20 +4536,29 @@ impl App {
     /// `line` vient de l'index, donc du fichier sur le disque : si le fichier est ouvert et modifié
     /// sans être enregistré (des lignes ajoutées plus haut), la ligne est recalée sur l'onglet.
     fn open_at_name(&mut self, ctx: &egui::Context, path: &Path, line: usize, name: &str) {
+        if self.peek_instead(vec![(path.to_path_buf(), line, name.to_string())]) {
+            return;
+        }
+        let at = self.resolve_name(path, line, name);
+        self.open(ctx, path, Some(at));
+    }
+
+    /// La ligne et la colonne de `name`, déclaré ligne `line` du fichier sur le disque, dans son
+    /// texte actuel.
+    fn resolve_name(&mut self, path: &Path, line: usize, name: &str) -> (usize, usize) {
         let disk = std::fs::read_to_string(path).ok();
         let live = self.tabs.iter_mut().find_map(|t| match t {
             Tab::Editor(e) if e.doc.path.as_deref() == Some(path) => Some(&mut e.doc),
             _ => None,
         });
-        let (line, col) = match live {
+        match live {
             Some(doc) => {
                 let line = relocate_line(doc, disk.as_deref(), line, name);
                 let text = doc.line_text(line);
                 (line, text.find(name).map_or(0, |b| text[..b].chars().count()))
             }
             None => (line, disk.as_deref().and_then(|t| t.lines().nth(line).and_then(|l| l.find(name).map(|b| l[..b].chars().count()))).unwrap_or(0)),
-        };
-        self.open(ctx, path, Some((line, col)));
+        }
     }
 
     /// Ce que montre l'image : onglet actif, nombre d'onglets, version et curseur de l'éditeur,
@@ -4627,12 +4635,13 @@ impl App {
         )
     }
 
-    fn view_key(&self) -> (usize, usize, u64, usize, std::mem::Discriminant<Overlay>, Option<(String, bool)>) {
-        let (version, head) = match self.tabs.get(self.active) {
-            Some(Tab::Editor(t)) => (t.doc.version(), t.doc.primary().head),
-            _ => (0, 0),
+    fn view_key(&self) -> (usize, usize, u64, usize, std::mem::Discriminant<Overlay>, Option<(String, bool)>, Option<usize>) {
+        // `doc` : la documentation au survol, prête après le dessin.
+        let (version, head, doc) = match self.tabs.get(self.active) {
+            Some(Tab::Editor(t)) => (t.doc.version(), t.doc.primary().head, t.view.doc_popup.as_ref().map(|d| d.anchor)),
+            _ => (0, 0, None),
         };
-        (self.active, self.tabs.len(), version, head, std::mem::discriminant(&self.overlay), self.message.clone())
+        (self.active, self.tabs.len(), version, head, std::mem::discriminant(&self.overlay), self.message.clone(), doc)
     }
 
     /// Les diagnostics de l'onglet actif, filtrés et triés : refaits seulement quand le texte,
@@ -5080,7 +5089,8 @@ impl App {
         let menu_rect = (!cfg!(target_os = "macos")).then(|| {
             let mr = at(bar.min.x, 32.0, 32.0);
             let id = egui::Id::unique("top-menu");
-            let open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&ui.interact(mr, id, Sense::hover())));
+            // Sans second `interact` sur ce bouton : il lui retirerait le focus, et Tab n'irait pas plus loin.
+            let open = egui::Popup::is_id_open(&ctx, id.with("popup"));
             let resp = widgets::icon_button(ui, mr, id, Icon::Hamburger, 18.0, open).on_hover_text(t("Menu"));
             crate::guide::anchor(&ctx, || crate::guide::MENU_ANCHOR.into(), mr);
             egui::Popup::menu(&resp).frame(widgets::menu_frame()).show(|ui| self.main_menu(ui, &mut chosen, &mut project));
@@ -5110,7 +5120,7 @@ impl App {
         let gw = g.size().x;
         pt.galley(pos2(px, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
         px += gw + 6.0;
-        icons::paint(&pt, Icon::ChevronDown, Rect::from_center_size(pos2(px + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, h));
+        icons::paint(&pt, Icon::ChevronDown, Rect::from_center_size(pos2(px + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::DECOR, theme::TEXT, h));
         self.projects_button = pr;
         if presp.clicked() {
             // Déjà déroulée : le bouton la referme, comme un menu.
@@ -5141,7 +5151,7 @@ impl App {
         crate::guide::anchor(&ctx, || crate::guide::SEARCH_ANCHOR.into(), sr);
         let h = widgets::ease(&ctx, sresp.id, sresp.hovered());
         pt.rect(sr, 8.0, theme::mix(theme::FIELD, theme::RAISE, h), Stroke::new(1.0, theme::mix(theme::BORDER, theme::BORDER_STRONG, h)), egui::StrokeKind::Inside);
-        icons::paint(&pt, Icon::Magnifier, Rect::from_min_size(pos2(sr.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::FAINT);
+        icons::paint(&pt, Icon::Magnifier, Rect::from_min_size(pos2(sr.min.x + 10.0, cy - 7.0), vec2(14.0, 14.0)), theme::DECOR);
         let palette_keys = commands::entry(Cmd::Palette).keys();
         let caps_left = if palette_keys.is_empty() { sr.max.x - 7.0 } else { widgets::key_caps(&pt, sr.max.x - 7.0, cy, palette_keys) };
         let hint = pt.layout_job({
@@ -5177,7 +5187,7 @@ impl App {
             pt.line_segment([pos2(x - 8.0, cy - 9.0), pos2(x - 8.0, cy + 9.0)], Stroke::new(1.0, theme::BORDER));
             icons::paint_color(&pt, icons::file_icon(&name), Rect::from_min_size(pos2(x + 2.0, cy - 8.0), vec2(16.0, 16.0)));
             let room = crumbs_max - x - 26.0;
-            let sep = pt.layout_no_wrap("›".to_string(), FontId::proportional(12.5), theme::FAINT);
+            let sep = pt.layout_no_wrap("›".to_string(), FontId::proportional(12.5), theme::DECOR);
             const GAP: f32 = 7.0;
             let layout = |parts: &[(String, PathBuf)], elided: bool| -> Vec<std::sync::Arc<egui::Galley>> {
                 let n = parts.len();
@@ -5208,7 +5218,7 @@ impl App {
             for (k, g) in gs.into_iter().enumerate() {
                 if k > 0 {
                     px += GAP;
-                    pt.galley(pos2(px, widgets::snap(&ctx, cy - sep.size().y / 2.0)), sep.clone(), theme::FAINT);
+                    pt.galley(pos2(px, widgets::snap(&ctx, cy - sep.size().y / 2.0)), sep.clone(), theme::DECOR);
                     px += sep.size().x + GAP;
                 }
                 let w = (g.size().x + 8.0).min(crumbs_max - px).max(0.0);
@@ -7277,6 +7287,9 @@ impl App {
                     if targets.iter().any(|t| !excluded.iter().any(|d| t.0.starts_with(d))) {
                         targets.retain(|t| !excluded.iter().any(|d| t.0.starts_with(d)));
                     }
+                    if !targets.is_empty() && self.peek_instead(targets.iter().map(|t| (t.0.clone(), t.1, word.clone())).collect()) {
+                        continue;
+                    }
                     match targets.len() {
                         0 => {
                             let here = self
@@ -7657,7 +7670,8 @@ impl App {
         let head = ui.min_rect();
         let mr = Rect::from_center_size(pos2(head.max.x - 16.0, head.top() + 15.0), vec2(24.0, 24.0));
         let mid = egui::Id::unique("changes-menu");
-        let open = egui::Popup::is_id_open(ctx, egui::Popup::default_response_id(&ui.interact(mr, mid, Sense::hover())));
+        // Sans second `interact` sur ce bouton : il lui retirerait le focus, et Tab n'irait pas plus loin.
+        let open = egui::Popup::is_id_open(ctx, mid.with("popup"));
         let resp = widgets::icon_button(ui, mr, mid, Icon::Hamburger, 14.0, open).on_hover_text(t("Menu"));
         // Pastilles « à pousser / à tirer » à gauche du bouton.
         for (k, (n, c)) in [(ahead, theme::ACCENT), (behind, theme::WARNING)].into_iter().filter(|(n, _)| *n > 0).enumerate() {
@@ -7902,7 +7916,7 @@ impl App {
                             if can {
                                 icons::paint_color(pt, who_icon, ir);
                             } else {
-                                icons::paint(pt, who_icon, ir, theme::FAINT);
+                                icons::paint(pt, who_icon, ir, theme::DECOR);
                             }
                             pt.galley(pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g, if can { theme::TEXT } else { theme::FAINT });
                             if resp.on_hover_text(tr!("{} résume les fichiers cochés, dans le style des derniers commits", who)).clicked() {
@@ -8438,7 +8452,7 @@ impl App {
                 let errors = !is_dir && (self.tree_broken_tabs.contains(&path) || self.tree_broken(&path));
                 if is_dir {
                     let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
-                    icons::paint(painter, chevron, Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, h));
+                    icons::paint(painter, chevron, Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0)), theme::mix(theme::DECOR, theme::TEXT, h));
                     let icon = if expanded { Icon::IjFolderOpen } else { Icon::IjFolder };
                     icons::paint_color(painter, icon, Rect::from_min_size(pos2(x + 16.0, cy - 8.0), vec2(16.0, 16.0)));
                 } else {
@@ -8883,10 +8897,15 @@ impl App {
         crate::prof::mark(prof, "marques de tests+scripts");
         let mut script_click: Option<crate::scripts::Script> = None;
         let mut multi_actions: Vec<crate::multibuffer::Action> = Vec::new();
+        let mut peek_actions: Vec<crate::multibuffer::Action> = Vec::new();
         let mut bp_click: Option<(PathBuf, usize, Option<egui::Pos2>)> = None;
         // Mode simplifié (fichier minifié, imbriqué à l'extrême, énorme) : texte brut, sans
         // les aides qui lisent la structure ou tout le texte.
         let simple = matches!(self.tabs.get(self.active), Some(Tab::Editor(t)) if t.doc.simplified.is_some());
+        // L'encart : sa place dans le texte, et Échap s'il n'a pas d'autre usage.
+        let editor_rect = ui.available_rect_before_wrap();
+        self.reserve_peek(metrics, editor_rect.height());
+        let peek_escape = !blocked && self.escape_closes_peek(&ctx);
         let opts = ViewOptions {
             tests: &test_states,
             revert_lines: &revert_lines,
@@ -9071,6 +9090,16 @@ impl App {
                 if let Some((i, at)) = click {
                     *git_popup = open_hunk(t, i, at).map(|h| Overlay::GitHunk(Box::new(h)));
                 }
+                if t.view.inset.is_some()
+                    && !peek_escape
+                    && let Some(p) = &mut self.peeks.open
+                {
+                    let full = t.view.inset_rect;
+                    let rules = self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)));
+                    let tool = &self.tool_diags;
+                    let diags_of = |p: &Path| rules.shown(tool.get(p).map(|m| m.values().flatten().cloned().collect()).unwrap_or_default());
+                    peek_actions = peek::draw(p, self.frame_nr, full, editor_rect, &mut self.tabs, &ctx, &self.root, metrics, &opts, &diags_of);
+                }
             }
             Some(Tab::Multi(_)) => {
                 // Les problèmes de chaque fichier, filtrés comme dans l'éditeur.
@@ -9115,6 +9144,7 @@ impl App {
         if let Some(s) = script_click {
             self.run_script(&ctx, &s);
         }
+        self.peek_actions(&ctx, peek_actions, peek_escape);
         self.multi_actions(&ctx, std::mem::take(&mut multi_actions));
         match bp_click {
             Some((path, line, None)) => self.toggle_breakpoint(&path, line),
@@ -9151,13 +9181,7 @@ impl App {
         let reveal = self.tabs_revealed != self.active;
         let scroll = egui::ScrollArea::horizontal().id_salt("tab-strip").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut strip, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = match style {
-                    TabStyle::Chrome => 0.0,
-                    TabStyle::GlassSmoke | TabStyle::GlassIce | TabStyle::GlassObsidian | TabStyle::Prism | TabStyle::Inset => 5.0,
-                    TabStyle::Segmented => 2.0,
-                    TabStyle::Minimal => 4.0,
-                    _ => 3.0,
-                };
+                ui.spacing_mut().item_spacing.x = style.gap();
                 ui.add_space(if style == TabStyle::Segmented { 10.0 } else { 6.0 });
                 // Contrôle segmenté : le rail derrière les onglets, posé une fois leur largeur connue.
                 let track = ui.painter().add(egui::Shape::Noop);
@@ -9187,18 +9211,9 @@ impl App {
                     let wide = layout(widgets::medium(12.5));
                     let g = if active { wide.clone() } else { layout(FontId::proportional(12.5)) };
                     let w = 10.0 + 14.0 + 8.0 + wide.size().x + 8.0 + 16.0 + 8.0;
-                    let tab_h = match style {
-                        TabStyle::Segmented => 30.0,
-                        TabStyle::Prism | TabStyle::Minimal | TabStyle::Inset => 32.0,
-                        TabStyle::GlassSmoke | TabStyle::GlassIce | TabStyle::GlassObsidian => 32.0,
-                        _ => 28.0,
-                    };
+                    let tab_h = style.height();
                     let (r, resp) = ui.allocate_exact_size(vec2(w, tab_h), Sense::click_and_drag());
-                    let r = match style {
-                        // Du haut de la barre jusqu'à l'éditeur : l'onglet actif s'y fond.
-                        TabStyle::Chrome => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
-                        _ => Rect::from_min_size(pos2(r.min.x, cy - tab_h / 2.0), r.size()),
-                    };
+                    let r = style.place(r, bar);
                     span = Some(span.map_or(r, |s| s.union(r)));
                     if active && reveal {
                         ui.scroll_to_rect(r.expand2(vec2(24.0, 0.0)), None);
@@ -9244,17 +9259,7 @@ impl App {
                     if broken {
                         crate::editor::wavy(pt, x, x + name_w, name_bottom + 1.0, theme::DANGER.gamma_multiply(0.8));
                     } else if style == TabStyle::Minimal && (active || h > 0.0) {
-                        // Texte seul : sous le nom, une barre arrondie en dégradé, posée sur sa
-                        // lueur ; au survol, la même, courte et pâle.
-                        // Un mini trait aux bouts arrondis, centré sous le nom, sur une lueur douce.
-                        let a = if active { 1.0 } else { 0.35 * h };
-                        // Un trait court qui s'estompe à gauche et à droite.
-                        let half = if active { 24.0 } else { 12.0 };
-                        // Au pied de la barre, comme neon.
-                        let (lx, y) = (x + name_w / 2.0, bar.bottom() - 2.0);
-                        let bar_r = Rect::from_min_max(pos2(lx - half, y), pos2(lx + half, y + 2.0));
-                        let c = theme::ACCENT_TEXT.gamma_multiply(a);
-                        widgets::gradient_bar(pt, bar_r, &[Color32::TRANSPARENT, c, c, Color32::TRANSPARENT]);
+                        paint_minimal_line(pt, x + name_w / 2.0, bar, if active { None } else { Some(h) });
                     }
                     // Croix (au survol ou onglet actif), sinon le point des modifications.
                     let xr = Rect::from_center_size(pos2(r.max.x - 16.0, cy), vec2(18.0, 18.0));
@@ -9340,28 +9345,8 @@ impl App {
                         Tab::Multi(m) => m.buf.paths().iter().map(|p| p.strip_prefix(&self.root).unwrap_or(p).display().to_string()).take(12).collect::<Vec<_>>().join("\n"),
                     });
                 }
-                // Onglet dessiné : une ligne de base de part et d'autre de l'onglet actif, qui
-                // s'ouvre seulement sous lui.
-                if style == TabStyle::Chrome {
-                    let y = bar.bottom() - 0.5;
-                    let line = Stroke::new(1.0, theme::BORDER_STRONG);
-                    let (left, right) = (ui.clip_rect().left(), ui.clip_rect().right().max(span.map_or(0.0, |s| s.right())));
-                    match active_rect {
-                        Some(a) => {
-                            let inset = 0.5;
-                            ui.painter().hline(left..=(a.left() + inset), y, line);
-                            ui.painter().hline((a.right() - inset)..=right, y, line);
-                        }
-                        None => {
-                            ui.painter().hline(left..=right, y, line);
-                        }
-                    }
-                }
-                if style == TabStyle::Segmented
-                    && let Some(s) = span
-                {
-                    let rail = s.expand2(vec2(3.0, 3.0));
-                    ui.painter().set(track, egui::epaint::RectShape::new(rail, 10.0, theme::BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside));
+                if let Some(s) = tabs_ground(style, span, active_rect, bar, ui.clip_rect()) {
+                    ui.painter().set(track, s);
                 }
             });
         });
@@ -9799,7 +9784,7 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(msg).monospace().size(12.0).color(theme::TEXT)).wrap().selectable(true));
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-                    icons::paint(ui.painter(), Icon::Copy, r.shrink(1.5), if resp.hovered() { theme::TEXT } else { theme::FAINT });
+                    icons::paint(ui.painter(), Icon::Copy, r.shrink(1.5), if resp.hovered() { theme::TEXT } else { theme::DECOR });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Copier")).clicked() {
                         ui.ctx().copy_text(msg.to_string());
                     }
@@ -10414,7 +10399,7 @@ impl App {
                             if xh > 0.0 {
                                 pt.rect_filled(xr, 6.0, widgets::alpha(theme::RAISE_2, xh));
                             }
-                            icons::paint(pt, Icon::Cross, Rect::from_center_size(xr.center(), vec2(12.0, 12.0)), theme::mix(theme::FAINT, theme::TEXT, xh));
+                            icons::paint(pt, Icon::Cross, Rect::from_center_size(xr.center(), vec2(12.0, 12.0)), theme::mix(theme::DECOR, theme::TEXT, xh));
                             if x_resp.on_hover_text(t("Retirer de la liste  ·  Maj-Suppr")).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PICK_REMOVE), i));
                             }
@@ -10501,6 +10486,27 @@ impl App {
             chosen = Some((*selected, shift_enter));
         }
         chosen
+    }
+
+    /// En tête d'image : le focus revient où il était quand un dialogue se ferme, et l'anneau de
+    /// focus suit Tab, jusqu'au prochain clic.
+    fn track_focus(&mut self, ctx: &egui::Context) {
+        let (focused, modal) = ctx.memory(|m| (m.focused(), m.top_modal_layer().is_some()));
+        if !modal {
+            if self.modal_back.1 && focused.is_none() && let Some(id) = self.modal_back.0 {
+                ctx.memory_mut(|m| m.request_focus(id));
+            } else {
+                self.modal_back.0 = focused;
+            }
+        }
+        self.modal_back.1 = modal;
+        ctx.input(|i| {
+            if i.key_pressed(Key::Tab) {
+                self.keyboard_nav = true;
+            } else if i.pointer.any_pressed() {
+                self.keyboard_nav = false;
+            }
+        });
     }
 
     fn overlay_ui(&mut self, ctx: &egui::Context) {
@@ -10733,12 +10739,14 @@ impl App {
                 crate::hunkview::HunkAction::Go(i) => action = Some(Action::GitGo(i)),
             },
             Overlay::ZipPut(link) => {
-                let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+                let free = widgets::enter_is_free(ctx);
+                let (enter, esc) = ctx.input_mut(|i| (free && i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
                 let (mut go, mut always, mut cancel) = (enter, false, esc);
                 let screen = ctx.content_rect();
                 let zip_name = link.zip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 egui::Area::new(egui::Id::unique("zip-put")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.2)).order(egui::Order::Foreground).show(ctx, |ui| {
                     overlay_frame().inner_margin(16).show(ui, |ui| {
+                        widgets::capture_input(ui);
                         ui.set_width(460.0);
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                         ui.horizontal(|ui| {
@@ -10776,13 +10784,15 @@ impl App {
                 }
             }
             Overlay::DeleteFiles { paths } => {
-                let (enter, esc) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+                let free = widgets::enter_is_free(ctx);
+                let (enter, esc) = ctx.input_mut(|i| (free && i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
                 let mut go = enter;
                 let mut cancel = esc;
                 let screen = ctx.content_rect();
                 let root = self.root.clone();
                 let resp = egui::Area::new(egui::Id::unique("delete-files")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.2)).order(egui::Order::Foreground).show(ctx, |ui| {
                     overlay_frame().inner_margin(16).show(ui, |ui| {
+                        widgets::capture_input(ui);
                         ui.set_width(440.0);
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                         ui.horizontal(|ui| {
@@ -11585,6 +11595,7 @@ impl App {
                     crate::findfiles::Outcome::Close => action = Some(Action::Close),
                     crate::findfiles::Outcome::Open(p, l, c) => action = Some(Action::OpenAt(p, l, c)),
                     crate::findfiles::Outcome::Tab { q, replace, scope, apply } => action = Some(Action::FindTab(q, replace, scope, apply)),
+                    crate::findfiles::Outcome::Multibuffer(text, hits) => action = Some(Action::FindMulti(text, hits)),
                 }
             }
             Overlay::Refactor(d) => {
@@ -11677,6 +11688,7 @@ impl App {
                     t.view.focus();
                 }
             }
+            Action::FindMulti(text, hits) => self.multibuffer_from_hits(format!("« {text} »"), &hits),
             Action::FindTab(q, replace, scope, apply) => {
                 self.start_search(ctx, q, replace, scope, None);
                 if let Some(Tab::Search(tab)) = self.tabs.last_mut() {
@@ -11840,6 +11852,7 @@ enum Action {
     /// Ouvre un fichier, curseur à cette position (caractères).
     OpenPos(PathBuf, usize),
     FindTab(crate::search::Query, Option<String>, Option<PathBuf>, bool),
+    FindMulti(String, Vec<crate::search::Hit>),
     Rename(String, String, Option<(usize, usize)>),
     Refactor(refactor::Done),
     Codegen(codegen::Done),
@@ -11884,6 +11897,68 @@ enum ZipDone {
 /// L'en-tête des vues du panneau de gauche, pour les modules voisins (remoteview).
 pub(crate) fn side_head_public(ctx: &egui::Context, ui: &mut Ui, title: &str, buttons: &[(Icon, &str)]) -> Option<usize> {
     App::side_head(ctx, ui, title, buttons)
+}
+
+/// Une commande d'édition sur un document et sa vue. Faux si la commande n'en est pas une.
+fn edit_command(ctx: &egui::Context, doc: &mut Document, view: &mut EditorView, cmd: Cmd) -> bool {
+    match cmd {
+        Cmd::Undo => {
+            doc.undo();
+        }
+        Cmd::Redo => {
+            doc.redo();
+        }
+        Cmd::Cut => {
+            let text = doc.cut();
+            ctx.copy_text(text);
+        }
+        Cmd::Copy => ctx.copy_text(doc.copy().0),
+        Cmd::Paste => {
+            if let Some(text) = crate::platform::clipboard_text() {
+                doc.paste(&text);
+            }
+        }
+        Cmd::SelectAll => doc.select_all(),
+        Cmd::Duplicate => doc.duplicate(),
+        Cmd::JoinLines => doc.join_lines(),
+        Cmd::ToggleCase => doc.toggle_case(),
+        Cmd::ExpandSelection => {
+            let before = doc.sels.clone();
+            if doc.expand_selection() {
+                view.sel_stack.push(before);
+            }
+        }
+        Cmd::ShrinkSelection => {
+            if let Some(prev) = view.sel_stack.pop() {
+                doc.primary = doc.primary.min(prev.len().saturating_sub(1));
+                doc.sels = prev;
+            }
+        }
+        Cmd::DeleteLine => doc.delete_lines(),
+        Cmd::ToggleComment => doc.toggle_comment(),
+        Cmd::NextOccurrence => doc.select_next_occurrence(),
+        Cmd::AllOccurrences => doc.select_all_occurrences(),
+        Cmd::CursorAbove => doc.add_cursor_vertical(false),
+        Cmd::CursorBelow => doc.add_cursor_vertical(true),
+        Cmd::ColumnMode => view.column_mode = !view.column_mode,
+        Cmd::SoftWrap => view.soft_wrap = !view.soft_wrap,
+        Cmd::MoveLineUp => doc.move_lines(false),
+        Cmd::MoveLineDown => doc.move_lines(true),
+        Cmd::Indent => doc.indent(false),
+        Cmd::Outdent => doc.indent(true),
+        Cmd::PrevMember => doc.goto_member(false),
+        Cmd::NextMember => doc.goto_member(true),
+        Cmd::Fold => doc.fold_at_cursor(),
+        Cmd::Unfold => doc.unfold_at_cursor(),
+        Cmd::FoldAll => doc.fold_all(),
+        Cmd::UnfoldAll => doc.unfold_all(),
+        Cmd::Complete => view.update_completion(doc, true),
+        Cmd::EmmetExpand => {
+            view.expand_emmet_at_cursor(doc);
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn overlay_frame() -> Frame {
@@ -12296,6 +12371,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.track_focus(&ctx);
         self.shortcuts(&ctx);
         self.overlay_ui(&ctx);
         self.refusal_ui(&ctx);
@@ -12403,7 +12479,11 @@ impl eframe::App for App {
         if self.db_mode
             && let Some(db) = self.db_ui.as_mut()
         {
+            crate::dbhost::set_tab_style(TabStyle::parse(self.tab_style_preview.as_deref().unwrap_or(&self.settings.tab_style)));
             egui::CentralPanel::default().frame(Frame::new().fill(theme::BG)).show(ui, |ui| db.show(ui));
+            if self.keyboard_nav {
+                widgets::focus_ring(&ctx);
+            }
             self.track_locations();
             self.frame_us = started.elapsed().as_micros() as u64;
             return;
@@ -12500,6 +12580,7 @@ impl eframe::App for App {
         self.poll_inspect(&ctx);
         crate::prof::mark(&mut prof, "inspections");
         self.poll_multibuffer(&ctx);
+        self.poll_peek(&ctx);
         // git status régulier (toutes les 5 s) : explorateur à jour, et si HEAD a changé
         // (commit, checkout), les marques de la gouttière repartent de la nouvelle version.
         if self.git_checked.elapsed() > Duration::from_secs(5) {
@@ -12774,6 +12855,13 @@ impl eframe::App for App {
         if let Some(pos) = goto {
             self.goto_declaration(&ctx, pos);
         }
+        let peek = match self.tabs.get_mut(self.active) {
+            Some(Tab::Editor(t)) => t.view.peek_request.take(),
+            _ => None,
+        };
+        if let Some(pos) = peek {
+            self.peek_click(&ctx, pos);
+        }
         crate::prof::mark(&mut prof, "déclaration");
         // Lien de l'aperçu Markdown vers un fichier du projet.
         if let Some((path, line)) = crate::mdview::take_open_request(&ctx) {
@@ -12795,6 +12883,9 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.guide_ui(&ctx);
+        if self.keyboard_nav {
+            widgets::focus_ring(&ctx);
+        }
         crate::prof::mark(&mut prof, "fin");
         self.frame_us = started.elapsed().as_micros() as u64;
         if frame_nr <= 80 && crate::prof::startup_enabled() {
@@ -12954,6 +13045,10 @@ impl eframe::App for App {
             db.save_state();
         }
         // Comme IntelliJ : rien n'est perdu en quittant, les fichiers modifiés sont enregistrés.
+        self.sync_multis();
+        for d in self.peeks.open.iter_mut().flat_map(|p| p.multi.own.values_mut()).filter(|d| d.is_dirty()) {
+            let _ = d.save();
+        }
         for tab in &mut self.tabs {
             if let Tab::Sheet(s) = tab {
                 s.save_on_exit();
@@ -13519,7 +13614,7 @@ fn palette_sample(ctx: &egui::Context, right_top: egui::Pos2, preview: bool) {
 
 /// Les looks des onglets (réglage `tab_style`).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TabStyle {
+pub(crate) enum TabStyle {
     Pill,
     Neon,
     Chrome,
@@ -13549,6 +13644,34 @@ impl TabStyle {
             "pill" => Self::Pill,
             // Défaut (et nom inconnu) : néon.
             _ => Self::Neon,
+        }
+    }
+
+    /// L'écart entre deux onglets.
+    pub(crate) fn gap(self) -> f32 {
+        match self {
+            Self::Chrome => 0.0,
+            Self::GlassSmoke | Self::GlassIce | Self::GlassObsidian | Self::Prism | Self::Inset => 5.0,
+            Self::Segmented => 2.0,
+            Self::Minimal => 4.0,
+            _ => 3.0,
+        }
+    }
+
+    pub(crate) fn height(self) -> f32 {
+        match self {
+            Self::Segmented => 30.0,
+            Self::Prism | Self::Minimal | Self::Inset | Self::GlassSmoke | Self::GlassIce | Self::GlassObsidian => 32.0,
+            _ => 28.0,
+        }
+    }
+
+    /// La place de l'onglet dans sa barre.
+    pub(crate) fn place(self, r: Rect, bar: Rect) -> Rect {
+        match self {
+            // Du haut de la barre jusqu'à l'éditeur : l'onglet actif s'y fond.
+            Self::Chrome => Rect::from_min_max(pos2(r.min.x, bar.top() + 6.0), pos2(r.max.x, bar.bottom())),
+            _ => Rect::from_min_size(pos2(r.min.x, bar.center().y.round() - self.height() / 2.0), vec2(r.width(), self.height())),
         }
     }
 }
@@ -13654,7 +13777,7 @@ fn paint_glass(pt: &egui::Painter, r: Rect, a: f32, active: bool, g: &GlassLook)
 }
 
 /// Le fond d'un onglet selon le look : `h` le survol (0 à 1), `prev_active` l'onglet d'avant.
-fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bool, h: f32, prev_active: bool) {
+pub(crate) fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bool, h: f32, prev_active: bool) {
     const PINK: Color32 = Color32::from_rgb(0xf2, 0x7a, 0xb8);
     match style {
         TabStyle::Pill => {
@@ -13774,6 +13897,33 @@ fn paint_tab(pt: &egui::Painter, style: TabStyle, r: Rect, bar: Rect, active: bo
                 widgets::gradient_bar(pt, line, &[Color32::TRANSPARENT, theme::mix(theme::ORANGE, Color32::from_rgb(0xff, 0x5a, 0x4a), 0.5).gamma_multiply(a), theme::ORANGE.gamma_multiply(a), theme::mix(theme::ORANGE, Color32::from_rgb(0xff, 0x5a, 0x4a), 0.5).gamma_multiply(a), Color32::TRANSPARENT]);
             }
         }
+    }
+}
+
+/// Le style « minimal » : au pied de la barre, sous le milieu du nom, un trait court qui s'estompe
+/// aux bouts ; au survol (`hover`, 0 à 1), le même, plus court et pâle.
+pub(crate) fn paint_minimal_line(pt: &egui::Painter, cx: f32, bar: Rect, hover: Option<f32>) {
+    let (half, a) = hover.map_or((24.0, 1.0), |h| (12.0, 0.35 * h));
+    let y = bar.bottom() - 2.0;
+    let c = theme::ACCENT_TEXT.gamma_multiply(a);
+    widgets::gradient_bar(pt, Rect::from_min_max(pos2(cx - half, y), pos2(cx + half, y + 2.0)), &[Color32::TRANSPARENT, c, c, Color32::TRANSPARENT]);
+}
+
+/// Ce que certains styles posent derrière tous les onglets : le rail du contrôle segmenté, ou la
+/// ligne de base de « chrome », ouverte seulement sous l'onglet actif.
+pub(crate) fn tabs_ground(style: TabStyle, span: Option<Rect>, active: Option<Rect>, bar: Rect, clip: Rect) -> Option<egui::Shape> {
+    match style {
+        TabStyle::Chrome => {
+            let y = bar.bottom() - 0.5;
+            let line = Stroke::new(1.0, theme::BORDER_STRONG);
+            let (left, right) = (clip.left(), clip.right().max(span.map_or(0.0, |s| s.right())));
+            Some(match active {
+                Some(a) => egui::Shape::Vec(vec![egui::Shape::hline(left..=(a.left() + 0.5), y, line), egui::Shape::hline((a.right() - 0.5)..=right, y, line)]),
+                None => egui::Shape::hline(left..=right, y, line),
+            })
+        }
+        TabStyle::Segmented => span.map(|s| egui::epaint::RectShape::new(s.expand2(vec2(3.0, 3.0)), 10.0, theme::BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside).into()),
+        _ => None,
     }
 }
 

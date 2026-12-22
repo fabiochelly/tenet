@@ -208,7 +208,7 @@ pub fn field_ex(ui: &mut Ui, id: Id, text: &mut String, hint: &str, icon: Icon, 
     let badge = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(22.0, 22.0));
     let on = focused || !text.is_empty();
     ui.painter().rect_filled(badge, 6.0, widgets::alpha(if error { theme::DANGER } else { tint }, if on { 0.22 } else { 0.10 }));
-    icons::paint(ui.painter(), icon, badge.shrink(4.0), if error { theme::DANGER } else if on { tint } else { theme::mix(theme::FAINT, tint, 0.5) });
+    icons::paint(ui.painter(), icon, badge.shrink(4.0), if error { theme::DANGER } else if on { tint } else { theme::mix(theme::DECOR, tint, 0.5) });
     // Les options, de droite à gauche.
     let mut help = false;
     let mut toggled = false;

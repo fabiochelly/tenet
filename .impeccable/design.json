@@ -1,0 +1,742 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-22T20:28:41+00:00",
+  "title": "Design System: Tenet",
+  "extensions": {
+    "colorMeta": {
+      "indigo": {
+        "role": "primary",
+        "displayName": "Indigo",
+        "canonical": "#7480ee",
+        "tonalRamp": [
+          "oklch(15% 0.073 276)",
+          "oklch(26% 0.114 276)",
+          "oklch(38% 0.147 276)",
+          "oklch(49% 0.163 276)",
+          "oklch(61% 0.163 276)",
+          "oklch(72% 0.139 276)",
+          "oklch(84% 0.090 276)",
+          "oklch(95% 0.041 276)"
+        ]
+      },
+      "indigo-text": {
+        "role": "primary",
+        "displayName": "Indigo clair",
+        "canonical": "#a3abff",
+        "tonalRamp": [
+          "oklch(15% 0.054 279)",
+          "oklch(26% 0.084 279)",
+          "oklch(38% 0.108 279)",
+          "oklch(49% 0.120 279)",
+          "oklch(61% 0.120 279)",
+          "oklch(72% 0.102 279)",
+          "oklch(84% 0.066 279)",
+          "oklch(95% 0.030 279)"
+        ]
+      },
+      "indigo-fill": {
+        "role": "primary",
+        "displayName": "Indigo plein",
+        "canonical": "#5e6ad2",
+        "tonalRamp": [
+          "oklch(15% 0.071 275)",
+          "oklch(26% 0.111 275)",
+          "oklch(38% 0.143 275)",
+          "oklch(49% 0.159 275)",
+          "oklch(61% 0.159 275)",
+          "oklch(72% 0.135 275)",
+          "oklch(84% 0.087 275)",
+          "oklch(95% 0.040 275)"
+        ]
+      },
+      "indigo-fill-hover": {
+        "role": "primary",
+        "displayName": "Indigo plein, survol",
+        "canonical": "#6773dd",
+        "tonalRamp": [
+          "oklch(15% 0.072 276)",
+          "oklch(26% 0.112 276)",
+          "oklch(38% 0.144 276)",
+          "oklch(49% 0.160 276)",
+          "oklch(61% 0.160 276)",
+          "oklch(72% 0.136 276)",
+          "oklch(84% 0.088 276)",
+          "oklch(95% 0.040 276)"
+        ]
+      },
+      "neon": {
+        "role": "secondary",
+        "displayName": "Néon",
+        "canonical": "#1fc8ff",
+        "tonalRamp": [
+          "oklch(15% 0.066 227)",
+          "oklch(26% 0.102 227)",
+          "oklch(38% 0.131 227)",
+          "oklch(49% 0.146 227)",
+          "oklch(61% 0.146 227)",
+          "oklch(72% 0.124 227)",
+          "oklch(84% 0.080 227)",
+          "oklch(95% 0.037 227)"
+        ]
+      },
+      "search-blue": {
+        "role": "secondary",
+        "displayName": "Bleu de recherche",
+        "canonical": "#7aa2f7",
+        "tonalRamp": [
+          "oklch(15% 0.059 264)",
+          "oklch(26% 0.093 264)",
+          "oklch(38% 0.119 264)",
+          "oklch(49% 0.132 264)",
+          "oklch(61% 0.132 264)",
+          "oklch(72% 0.112 264)",
+          "oklch(84% 0.073 264)",
+          "oklch(95% 0.033 264)"
+        ]
+      },
+      "search-violet": {
+        "role": "secondary",
+        "displayName": "Violet de recherche",
+        "canonical": "#bb9af7",
+        "tonalRamp": [
+          "oklch(15% 0.060 299)",
+          "oklch(26% 0.094 299)",
+          "oklch(38% 0.121 299)",
+          "oklch(49% 0.134 299)",
+          "oklch(61% 0.134 299)",
+          "oklch(72% 0.114 299)",
+          "oklch(84% 0.074 299)",
+          "oklch(95% 0.034 299)"
+        ]
+      },
+      "success": {
+        "role": "tertiary",
+        "displayName": "Vert d'état",
+        "canonical": "#4cc38a",
+        "tonalRamp": [
+          "oklch(15% 0.061 159)",
+          "oklch(26% 0.095 159)",
+          "oklch(38% 0.123 159)",
+          "oklch(49% 0.136 159)",
+          "oklch(61% 0.136 159)",
+          "oklch(72% 0.116 159)",
+          "oklch(84% 0.075 159)",
+          "oklch(95% 0.034 159)"
+        ]
+      },
+      "warning": {
+        "role": "tertiary",
+        "displayName": "Orange d'alerte",
+        "canonical": "#e49435",
+        "tonalRamp": [
+          "oklch(15% 0.064 66)",
+          "oklch(26% 0.100 66)",
+          "oklch(38% 0.128 66)",
+          "oklch(49% 0.143 66)",
+          "oklch(61% 0.143 66)",
+          "oklch(72% 0.121 66)",
+          "oklch(84% 0.078 66)",
+          "oklch(95% 0.036 66)"
+        ]
+      },
+      "danger": {
+        "role": "tertiary",
+        "displayName": "Rouge d'erreur",
+        "canonical": "#f06a6f",
+        "tonalRamp": [
+          "oklch(15% 0.074 20)",
+          "oklch(26% 0.116 20)",
+          "oklch(38% 0.149 20)",
+          "oklch(49% 0.166 20)",
+          "oklch(61% 0.166 20)",
+          "oklch(72% 0.141 20)",
+          "oklch(84% 0.091 20)",
+          "oklch(95% 0.041 20)"
+        ]
+      },
+      "danger-fill": {
+        "role": "tertiary",
+        "displayName": "Rouge sourd",
+        "canonical": "#924950",
+        "tonalRamp": [
+          "oklch(15% 0.044 15)",
+          "oklch(26% 0.069 15)",
+          "oklch(38% 0.089 15)",
+          "oklch(49% 0.098 15)",
+          "oklch(61% 0.098 15)",
+          "oklch(72% 0.084 15)",
+          "oklch(84% 0.054 15)",
+          "oklch(95% 0.025 15)"
+        ]
+      },
+      "danger-fill-hover": {
+        "role": "tertiary",
+        "displayName": "Rouge sourd, survol",
+        "canonical": "#ae5359",
+        "tonalRamp": [
+          "oklch(15% 0.054 18)",
+          "oklch(26% 0.083 18)",
+          "oklch(38% 0.107 18)",
+          "oklch(49% 0.119 18)",
+          "oklch(61% 0.119 18)",
+          "oklch(72% 0.101 18)",
+          "oklch(84% 0.065 18)",
+          "oklch(95% 0.030 18)"
+        ]
+      },
+      "orange": {
+        "role": "tertiary",
+        "displayName": "Orange",
+        "canonical": "#f0a45a",
+        "tonalRamp": [
+          "oklch(15% 0.057 63)",
+          "oklch(26% 0.089 63)",
+          "oklch(38% 0.115 63)",
+          "oklch(49% 0.127 63)",
+          "oklch(61% 0.127 63)",
+          "oklch(72% 0.108 63)",
+          "oklch(84% 0.070 63)",
+          "oklch(95% 0.032 63)"
+        ]
+      },
+      "caret": {
+        "role": "tertiary",
+        "displayName": "Jaune du curseur",
+        "canonical": "#f7d046",
+        "tonalRamp": [
+          "oklch(15% 0.070 93)",
+          "oklch(26% 0.109 93)",
+          "oklch(38% 0.140 93)",
+          "oklch(49% 0.155 93)",
+          "oklch(61% 0.155 93)",
+          "oklch(72% 0.132 93)",
+          "oklch(84% 0.085 93)",
+          "oklch(95% 0.039 93)"
+        ]
+      },
+      "gold": {
+        "role": "tertiary",
+        "displayName": "Or",
+        "canonical": "#e0af68",
+        "tonalRamp": [
+          "oklch(15% 0.048 75)",
+          "oklch(26% 0.074 75)",
+          "oklch(38% 0.095 75)",
+          "oklch(49% 0.106 75)",
+          "oklch(61% 0.106 75)",
+          "oklch(72% 0.090 75)",
+          "oklch(84% 0.058 75)",
+          "oklch(95% 0.026 75)"
+        ]
+      },
+      "git-added": {
+        "role": "tertiary",
+        "displayName": "Git ajouté",
+        "canonical": "#4f9e6c",
+        "tonalRamp": [
+          "oklch(15% 0.049 154)",
+          "oklch(26% 0.076 154)",
+          "oklch(38% 0.098 154)",
+          "oklch(49% 0.109 154)",
+          "oklch(61% 0.109 154)",
+          "oklch(72% 0.093 154)",
+          "oklch(84% 0.060 154)",
+          "oklch(95% 0.027 154)"
+        ]
+      },
+      "git-modified": {
+        "role": "tertiary",
+        "displayName": "Git modifié",
+        "canonical": "#5583c9",
+        "tonalRamp": [
+          "oklch(15% 0.053 259)",
+          "oklch(26% 0.083 259)",
+          "oklch(38% 0.107 259)",
+          "oklch(49% 0.118 259)",
+          "oklch(61% 0.118 259)",
+          "oklch(72% 0.101 259)",
+          "oklch(84% 0.065 259)",
+          "oklch(95% 0.030 259)"
+        ]
+      },
+      "git-deleted": {
+        "role": "tertiary",
+        "displayName": "Git supprimé",
+        "canonical": "#8b909c",
+        "tonalRamp": [
+          "oklch(15% 0.008 268)",
+          "oklch(26% 0.013 268)",
+          "oklch(38% 0.017 268)",
+          "oklch(49% 0.019 268)",
+          "oklch(61% 0.019 268)",
+          "oklch(72% 0.016 268)",
+          "oklch(84% 0.010 268)",
+          "oklch(95% 0.005 268)"
+        ]
+      },
+      "git-untracked": {
+        "role": "tertiary",
+        "displayName": "Git non suivi",
+        "canonical": "#d0835a",
+        "tonalRamp": [
+          "oklch(15% 0.050 48)",
+          "oklch(26% 0.077 48)",
+          "oklch(38% 0.099 48)",
+          "oklch(49% 0.110 48)",
+          "oklch(61% 0.110 48)",
+          "oklch(72% 0.094 48)",
+          "oklch(84% 0.061 48)",
+          "oklch(95% 0.028 48)"
+        ]
+      },
+      "graphite-bg": {
+        "role": "neutral",
+        "displayName": "Fond",
+        "canonical": "#111217",
+        "tonalRamp": [
+          "oklch(15% 0.005 276)",
+          "oklch(26% 0.007 276)",
+          "oklch(38% 0.009 276)",
+          "oklch(49% 0.010 276)",
+          "oklch(61% 0.010 276)",
+          "oklch(72% 0.009 276)",
+          "oklch(84% 0.006 276)",
+          "oklch(95% 0.003 276)"
+        ]
+      },
+      "graphite-field": {
+        "role": "neutral",
+        "displayName": "Champ",
+        "canonical": "#131419",
+        "tonalRamp": [
+          "oklch(15% 0.005 276)",
+          "oklch(26% 0.007 276)",
+          "oklch(38% 0.009 276)",
+          "oklch(49% 0.010 276)",
+          "oklch(61% 0.010 276)",
+          "oklch(72% 0.009 276)",
+          "oklch(84% 0.006 276)",
+          "oklch(95% 0.003 276)"
+        ]
+      },
+      "graphite-editor": {
+        "role": "neutral",
+        "displayName": "Éditeur",
+        "canonical": "#14161d",
+        "tonalRamp": [
+          "oklch(15% 0.006 273)",
+          "oklch(26% 0.010 273)",
+          "oklch(38% 0.013 273)",
+          "oklch(49% 0.014 273)",
+          "oklch(61% 0.014 273)",
+          "oklch(72% 0.012 273)",
+          "oklch(84% 0.008 273)",
+          "oklch(95% 0.004 273)"
+        ]
+      },
+      "graphite-solid": {
+        "role": "neutral",
+        "displayName": "Plein",
+        "canonical": "#181a21",
+        "tonalRamp": [
+          "oklch(15% 0.006 273)",
+          "oklch(26% 0.010 273)",
+          "oklch(38% 0.013 273)",
+          "oklch(49% 0.014 273)",
+          "oklch(61% 0.014 273)",
+          "oklch(72% 0.012 273)",
+          "oklch(84% 0.008 273)",
+          "oklch(95% 0.004 273)"
+        ]
+      },
+      "graphite-raise": {
+        "role": "neutral",
+        "displayName": "Relevé",
+        "canonical": "#1f2129",
+        "tonalRamp": [
+          "oklch(15% 0.007 274)",
+          "oklch(26% 0.011 274)",
+          "oklch(38% 0.014 274)",
+          "oklch(49% 0.015 274)",
+          "oklch(61% 0.015 274)",
+          "oklch(72% 0.013 274)",
+          "oklch(84% 0.008 274)",
+          "oklch(95% 0.004 274)"
+        ]
+      },
+      "graphite-raise-2": {
+        "role": "neutral",
+        "displayName": "Relevé 2",
+        "canonical": "#292c36",
+        "tonalRamp": [
+          "oklch(15% 0.008 272)",
+          "oklch(26% 0.013 272)",
+          "oklch(38% 0.017 272)",
+          "oklch(49% 0.019 272)",
+          "oklch(61% 0.019 272)",
+          "oklch(72% 0.016 272)",
+          "oklch(84% 0.010 272)",
+          "oklch(95% 0.005 272)"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Filet",
+        "canonical": "#272a33",
+        "tonalRamp": [
+          "oklch(15% 0.008 271)",
+          "oklch(26% 0.012 271)",
+          "oklch(38% 0.015 271)",
+          "oklch(49% 0.017 271)",
+          "oklch(61% 0.017 271)",
+          "oklch(72% 0.014 271)",
+          "oklch(84% 0.009 271)",
+          "oklch(95% 0.004 271)"
+        ]
+      },
+      "line-strong": {
+        "role": "neutral",
+        "displayName": "Filet fort",
+        "canonical": "#383c48",
+        "tonalRamp": [
+          "oklch(15% 0.010 271)",
+          "oklch(26% 0.015 271)",
+          "oklch(38% 0.019 271)",
+          "oklch(49% 0.021 271)",
+          "oklch(61% 0.021 271)",
+          "oklch(72% 0.018 271)",
+          "oklch(84% 0.012 271)",
+          "oklch(95% 0.005 271)"
+        ]
+      },
+      "text": {
+        "role": "neutral",
+        "displayName": "Texte",
+        "canonical": "#ededf0",
+        "tonalRamp": [
+          "oklch(15% 0.002 286)",
+          "oklch(26% 0.003 286)",
+          "oklch(38% 0.004 286)",
+          "oklch(49% 0.004 286)",
+          "oklch(61% 0.004 286)",
+          "oklch(72% 0.003 286)",
+          "oklch(84% 0.002 286)",
+          "oklch(95% 0.001 286)"
+        ]
+      },
+      "text-muted": {
+        "role": "neutral",
+        "displayName": "Texte atténué",
+        "canonical": "#9b9da6",
+        "tonalRamp": [
+          "oklch(15% 0.006 276)",
+          "oklch(26% 0.009 276)",
+          "oklch(38% 0.012 276)",
+          "oklch(49% 0.013 276)",
+          "oklch(61% 0.013 276)",
+          "oklch(72% 0.011 276)",
+          "oklch(84% 0.007 276)",
+          "oklch(95% 0.003 276)"
+        ]
+      },
+      "text-faint": {
+        "role": "neutral",
+        "displayName": "Texte effacé",
+        "canonical": "#7f828c",
+        "tonalRamp": [
+          "oklch(15% 0.007 271)",
+          "oklch(26% 0.010 271)",
+          "oklch(38% 0.013 271)",
+          "oklch(49% 0.015 271)",
+          "oklch(61% 0.015 271)",
+          "oklch(72% 0.012 271)",
+          "oklch(84% 0.008 271)",
+          "oklch(95% 0.004 271)"
+        ]
+      },
+      "on-accent": {
+        "role": "neutral",
+        "displayName": "Texte sur accent",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.000 90)",
+          "oklch(26% 0.000 90)",
+          "oklch(38% 0.000 90)",
+          "oklch(49% 0.000 90)",
+          "oklch(61% 0.000 90)",
+          "oklch(72% 0.000 90)",
+          "oklch(84% 0.000 90)",
+          "oklch(95% 0.000 90)"
+        ]
+      },
+      "current-line": {
+        "role": "neutral",
+        "displayName": "Ligne du curseur",
+        "canonical": "#07080a",
+        "tonalRamp": [
+          "oklch(15% 0.002 262)",
+          "oklch(26% 0.004 262)",
+          "oklch(38% 0.005 262)",
+          "oklch(49% 0.005 262)",
+          "oklch(61% 0.005 262)",
+          "oklch(72% 0.004 262)",
+          "oklch(84% 0.003 262)",
+          "oklch(95% 0.001 262)"
+        ]
+      },
+      "row-active": {
+        "role": "neutral",
+        "displayName": "Fichier actif",
+        "canonical": "#262a44",
+        "tonalRamp": [
+          "oklch(15% 0.021 276)",
+          "oklch(26% 0.033 276)",
+          "oklch(38% 0.043 276)",
+          "oklch(49% 0.048 276)",
+          "oklch(61% 0.048 276)",
+          "oklch(72% 0.041 276)",
+          "oklch(84% 0.026 276)",
+          "oklch(95% 0.012 276)"
+        ]
+      },
+      "row-chosen": {
+        "role": "neutral",
+        "displayName": "Ligne choisie",
+        "canonical": "#2a2e4a",
+        "tonalRamp": [
+          "oklch(15% 0.023 277)",
+          "oklch(26% 0.035 277)",
+          "oklch(38% 0.045 277)",
+          "oklch(49% 0.051 277)",
+          "oklch(61% 0.051 277)",
+          "oklch(72% 0.043 277)",
+          "oklch(84% 0.028 277)",
+          "oklch(95% 0.013 277)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "heading": {
+        "displayName": "Heading",
+        "purpose": "Titre par défaut d'egui, rare."
+      },
+      "query": {
+        "displayName": "Query",
+        "purpose": "Saisie de la palette de commandes."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Texte courant des fenêtres."
+      },
+      "row": {
+        "displayName": "Row",
+        "purpose": "Lignes de l'explorateur et des menus."
+      },
+      "control": {
+        "displayName": "Control",
+        "purpose": "Boutons et onglets."
+      },
+      "detail": {
+        "displayName": "Detail",
+        "purpose": "Chemins et précisions."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "Raccourcis et compteurs."
+      },
+      "section-label": {
+        "displayName": "Section label",
+        "purpose": "Titres de panneau en capitales."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Éditeur."
+      },
+      "key-cap": {
+        "displayName": "Key cap",
+        "purpose": "Touches dessinées."
+      }
+    },
+    "shadows": [
+      {
+        "name": "menu",
+        "value": "0 10px 30px rgba(0,0,0,0.50)",
+        "purpose": "Menus et listes ancrées."
+      },
+      {
+        "name": "window",
+        "value": "0 16px 40px rgba(0,0,0,0.75)",
+        "purpose": "Fenêtres egui."
+      },
+      {
+        "name": "palette",
+        "value": "0 28px 70px rgba(0,0,0,0.59)",
+        "purpose": "Palette de commandes et sélecteurs."
+      }
+    ],
+    "motion": [
+      {
+        "name": "hover",
+        "value": "90ms",
+        "purpose": "Survol : fond et couleur (widgets::ease)."
+      },
+      {
+        "name": "egui-default",
+        "value": "60ms",
+        "purpose": "animation_time d'egui ; 0 coupe les animations."
+      }
+    ],
+    "breakpoints": []
+  },
+  "components": [
+    {
+      "name": "Bouton principal",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "L'action principale d'une fenêtre.",
+      "html": "<button class=\"ds-btn-primary\">Remplacer</button>",
+      "css": ".ds-btn-primary { font-family: Inter, Roboto, 'Noto Sans', sans-serif; box-sizing: border-box; height: 28px; padding: 0 11px; font-size: 12.5px; font-weight: 500; color: #ffffff; background: #5e6ad2; border: none; border-radius: 6px; cursor: pointer; transition: background-color 90ms linear, color 90ms linear, border-color 90ms linear; } .ds-btn-primary:hover { background: #6773dd; } .ds-btn-primary:active { background: #5e6ad2; } .ds-btn-primary:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    },
+    {
+      "name": "Bouton secondaire",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Toute autre action.",
+      "html": "<button class=\"ds-btn-secondary\">Annuler</button>",
+      "css": ".ds-btn-secondary { font-family: Inter, Roboto, 'Noto Sans', sans-serif; box-sizing: border-box; height: 28px; padding: 0 11px; font-size: 12.5px; font-weight: 500; color: #ededf0; background: #1f2129; border: 1px solid #383c48; border-radius: 6px; cursor: pointer; transition: background-color 90ms linear, color 90ms linear, border-color 90ms linear; } .ds-btn-secondary:hover { background: #292c36; } .ds-btn-secondary:active { background: #292c36; } .ds-btn-secondary:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    },
+    {
+      "name": "Bouton danger",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Suppression, dans une fenêtre de confirmation.",
+      "html": "<button class=\"ds-btn-danger\">Supprimer</button>",
+      "css": ".ds-btn-danger { font-family: Inter, Roboto, 'Noto Sans', sans-serif; box-sizing: border-box; height: 32px; padding: 0 14px; font-size: 13px; font-weight: 500; color: #ffffff; background: #924950; border: none; border-radius: 7px; cursor: pointer; transition: background-color 90ms linear, color 90ms linear, border-color 90ms linear; } .ds-btn-danger:hover { background: #ae5359; } .ds-btn-danger:active { background: #924950; } .ds-btn-danger:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    },
+    {
+      "name": "Bouton d'icône",
+      "kind": "button",
+      "refersTo": "icon-button",
+      "description": "Action discrète en tête de panneau.",
+      "html": "<button class=\"ds-icon-btn\" aria-label=\"Fermer\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m6 6 12 12M18 6 6 18\"/></svg></button>",
+      "css": ".ds-icon-btn { width: 24px; height: 24px; padding: 0; display: inline-flex; align-items: center; justify-content: center; color: #9b9da6; background: transparent; border: none; border-radius: 7px; cursor: pointer; transition: background-color 90ms linear, color 90ms linear, border-color 90ms linear; } .ds-icon-btn:hover, .ds-icon-btn:active { background: #292c36; color: #ededf0; } .ds-icon-btn:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    },
+    {
+      "name": "Ligne de menu",
+      "kind": "nav",
+      "refersTo": "menu-item",
+      "description": "Icône, libellé, raccourci, dans le cadre des menus.",
+      "html": "<div class=\"ds-menu\"><button class=\"ds-menu-item\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M5 3h11l3 3v15H5z\"/><path d=\"M8 3v5h7V3M8 21v-7h8v7\"/></svg><span class=\"ds-menu-label\">Enregistrer</span><span class=\"ds-menu-keys\">Ctrl-S</span></button></div>",
+      "css": ".ds-menu { width: 280px; padding: 6px; background: #181a21; border: 1px solid #383c48; border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,0.50); } .ds-menu-item { font-family: Inter, Roboto, 'Noto Sans', sans-serif; width: 100%; height: 30px; padding: 0 10px; display: flex; align-items: center; gap: 10px; font-size: 13px; color: #ededf0; background: transparent; border: none; border-radius: 5px; text-align: left; transition: background-color 90ms linear, color 90ms linear, border-color 90ms linear; } .ds-menu-item svg { color: #9b9da6; } .ds-menu-label { flex: 1; } .ds-menu-keys { font-size: 11.5px; color: #7f828c; } .ds-menu-item:hover, .ds-menu-item:focus-visible, .ds-menu-item:active { background: #292c36; outline: none; }"
+    },
+    {
+      "name": "Onglet actif",
+      "kind": "nav",
+      "refersTo": "tab-active",
+      "description": "Style « neon », celui par défaut.",
+      "html": "<button class=\"ds-tab\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 3H6v18h12V7z\"/><path d=\"M14 3v4h4\"/></svg><span>Builder.php</span></button>",
+      "css": ".ds-tab { font-family: Inter, Roboto, 'Noto Sans', sans-serif; position: relative; height: 40px; padding: 0 10px; display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 500; color: #ededf0; background: radial-gradient(ellipse 32% 13px at 50% 100%, rgba(31,200,255,0.11), transparent); border: none; } .ds-tab svg { color: #a3abff; } .ds-tab::after { content: \"\"; position: absolute; left: 8%; right: 8%; bottom: 0; height: 1.5px; background: linear-gradient(90deg, transparent, #61baff, #1fc8ff, #61baff, transparent); } .ds-tab:hover, .ds-tab:active { color: #ededf0; } .ds-tab:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: -2px; }"
+    },
+    {
+      "name": "Ligne de l'explorateur",
+      "kind": "nav",
+      "refersTo": "tree-row-active",
+      "description": "Le fichier actif dans le projet.",
+      "html": "<button class=\"ds-tree-row\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 3H6v18h12V7z\"/><path d=\"M14 3v4h4\"/></svg><span>Builder.php</span></button>",
+      "css": ".ds-tree-row { font-family: Inter, Roboto, 'Noto Sans', sans-serif; width: 260px; height: 26px; padding: 0 10px; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: #ededf0; background: #262a44; border: none; border-radius: 6px; text-align: left; } .ds-tree-row svg { color: #9b9da6; } .ds-tree-row:hover, .ds-tree-row:active { background: #262a44; } .ds-tree-row:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    },
+    {
+      "name": "Case à cocher",
+      "kind": "input",
+      "refersTo": "checkbox-checked",
+      "description": "Réglage oui / non dans une liste.",
+      "html": "<label class=\"ds-check\"><input type=\"checkbox\" checked><span class=\"ds-check-box\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.8\" aria-hidden=\"true\"><path d=\"M4 8.2 6.8 11l5.4-5.8\"/></svg></span>Retour à la ligne</label>",
+      "css": ".ds-check { font-family: Inter, Roboto, 'Noto Sans', sans-serif; position: relative; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: #ededf0; cursor: pointer; } .ds-check input { position: absolute; opacity: 0; width: 16px; height: 16px; margin: 0; } .ds-check-box { box-sizing: border-box; width: 16px; height: 16px; background: #131419; border: 1px solid #383c48; border-radius: 4px; } .ds-check-box svg { display: block; margin: -1px; opacity: 0; } .ds-check:hover .ds-check-box { border-color: #5c65ac; } .ds-check input:checked + .ds-check-box { background: #7480ee; border-color: #7480ee; } .ds-check:active input:checked + .ds-check-box { background: #7480ee; } .ds-check input:checked + .ds-check-box svg { opacity: 1; } .ds-check input:focus-visible + .ds-check-box { outline: 1.5px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    },
+    {
+      "name": "Accès à la palette",
+      "kind": "input",
+      "refersTo": "search-trigger",
+      "description": "Dans la barre du haut ; ouvre la palette de commandes.",
+      "html": "<button class=\"ds-search\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"m20 20-4-4\"/></svg><span class=\"ds-search-hint\">Commandes, onglets, projets…</span><kbd>Ctrl</kbd><kbd>P</kbd></button>",
+      "css": ".ds-search { font-family: Inter, Roboto, 'Noto Sans', sans-serif; box-sizing: border-box; width: 300px; height: 30px; padding: 0 7px 0 10px; display: flex; align-items: center; gap: 3px; font-size: 12.5px; color: #7f828c; background: #131419; border: 1px solid #272a33; border-radius: 8px; cursor: pointer; transition: background-color 90ms linear, color 90ms linear, border-color 90ms linear; } .ds-search-hint { flex: 1; margin-left: 5px; text-align: left; } .ds-search kbd { font-family: MonoLisa, 'Cascadia Code', Monaco, 'JetBrains Mono', monospace; box-sizing: border-box; height: 18px; line-height: 16px; padding: 0 5px; font-size: 11px; color: #9b9da6; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.14); border-radius: 4px; } .ds-search:hover, .ds-search:active { background: #1f2129; border-color: #383c48; } .ds-search:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    },
+    {
+      "name": "Ligne choisie de la palette",
+      "kind": "custom",
+      "refersTo": "palette-row-chosen",
+      "description": "Le résultat que la touche Entrée ouvrira.",
+      "html": "<button class=\"ds-pick\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 3H6v18h12V7z\"/><path d=\"M14 3v4h4\"/></svg><span><b>HasMany</b>.php</span><span class=\"ds-pick-path\">src/Illuminate/Database</span></button>",
+      "css": ".ds-pick { font-family: Inter, Roboto, 'Noto Sans', sans-serif; position: relative; box-sizing: border-box; width: 420px; height: 34px; padding: 0 12px; display: flex; align-items: center; gap: 12px; font-size: 13.5px; color: #ededf0; background: #2a2e4a; border: 1px solid rgba(116,128,238,0.55); border-radius: 8px; text-align: left; } .ds-pick::before { content: \"\"; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 1.5px; background: #7480ee; } .ds-pick svg, .ds-pick b { color: #a3abff; font-weight: 600; } .ds-pick-path { font-size: 12px; color: #7f828c; } .ds-pick:hover, .ds-pick:active { background: #2a2e4a; } .ds-pick:focus-visible { outline: 2px solid rgba(116,128,238,0.45); outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "L'établi de graphite",
+    "overview": "Tenet est un plan de travail sombre et mat, où chaque outil a sa place. L'interface s'efface : seuls le code et l'outil en main ressortent. Les fonds sont des gris presque noirs, très proches les uns des autres ; la profondeur vient de petits écarts de ton et de filets d'un pixel.\n\nLa densité est celle d'un outil utilisé toute la journée : petites tailles, lignes serrées, libellés courts. Rien ne grossit ni ne se déplace au survol. La couleur porte une information (action, état, langage, git) ou n'est pas là.\n\nTenet est une application de bureau en Rust (egui), sans HTML ni CSS. Les « px » de ce document sont des points logiques egui. Les valeurs de référence sont dans `crates/tenet-app/src/theme.rs` et les composants communs dans `crates/tenet-app/src/widgets.rs`.",
+    "keyCharacteristics": [
+      "Thème sombre uniquement, gris neutres à peine bleutés.",
+      "Un seul accent d'interface, l'indigo.",
+      "Filets d'un pixel et écarts de ton ; ombres réservées à ce qui flotte.",
+      "Texte d'interface de 11 à 14 px, code à 15 px.",
+      "Transitions de survol de 90 ms, sans mouvement."
+    ],
+    "rules": [
+      {
+        "name": "The Un Seul Accent Rule",
+        "body": "L'indigo est le seul accent d'action de l'interface. Une autre couleur vive doit désigner un état, un langage, un service ou une recherche.",
+        "section": "colors"
+      },
+      {
+        "name": "The Graphite Partout Rule",
+        "body": "Graphite est la seule palette de l'interface, module Bases de données compris. Tokyo Night ne colore que le code (PHP, SQL…). `crates/tenet-dbui/src/theme.rs` recopie les valeurs de `crates/tenet-app/src/theme.rs` : les changer ensemble.",
+        "section": "colors"
+      },
+      {
+        "name": "The Texte Effacé Rule",
+        "body": "Le texte effacé (#7f828c) tient 4.5:1 sur le fond, les champs, les fenêtres et l'éditeur, mais pas sur les fonds relevés (#1f2129, #292c36) : là, prendre le texte atténué (#9b9da6). Le décor (#656871) n'atteint que 3:1. Un test de `theme.rs` vérifie ces seuils.",
+        "section": "colors"
+      },
+      {
+        "name": "The Taille de l'Utilisateur Rule",
+        "body": "Le réglage `ui_font_size` met à l'échelle toute l'interface (14 = 100 %) et `code_font_size` règle le code à part. Une surface nouvelle doit rester juste quand ces deux valeurs changent.",
+        "section": "typography"
+      },
+      {
+        "name": "The Largeur Stable Rule",
+        "body": "Passer un libellé en graisse 500 ne doit rien déplacer : réserver la largeur de la version grasse, comme le font les onglets.",
+        "section": "typography"
+      },
+      {
+        "name": "The Ancré donc Plat Rule",
+        "body": "Un panneau, une ligne ou un bouton posé dans la fenêtre n'a pas d'ombre. S'il en faut une pour le distinguer, c'est le ton ou le filet qui est mal choisi.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Lueur de l'Actif Rule",
+        "body": "Une lueur ou un dégradé fin marque uniquement l'élément actif : l'onglet ouvert (trait néon de 1.5px et halo discret), le champ de recherche (filet de 1.5px). Jamais en décoration ni sur plusieurs éléments à la fois.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do prendre les couleurs dans `crates/tenet-app/src/theme.rs` et les composants dans `widgets.rs` avant d'en écrire de nouveaux.",
+      "Do mettre le texte blanc sur l'indigo plein (#5e6ad2, 4.7:1) et non sur l'indigo (#7480ee, 3.5:1).",
+      "Do montrer le focus clavier sur chaque élément cliquable, comme la case à cocher (anneau indigo).",
+      "Do limiter les transitions au ton, en 90 ms, et les couper quand `animation_time` vaut 0.",
+      "Do écrire les raccourcis en touches dessinées dans la palette, en texte à droite dans les menus.",
+      "Do doubler la couleur d'un état par une icône, un nombre ou un texte."
+    ],
+    "donts": [
+      "Don't colorer l'interface avec Tokyo Night (#1a1b26, #7aa2f7) : il est réservé au code.",
+      "Don't ajouter une lueur ou un dégradé ailleurs que sur l'élément actif.",
+      "Don't écrire une information utile avec la couleur de décor (#656871).",
+      "Don't agrandir ni déplacer un élément au survol (`expansion` reste à 0).",
+      "Don't faire clignoter le curseur ni animer en continu une vue au repos : chaque image coûte de la batterie.",
+      "Don't employer le triangle plein d'egui dans les listes déroulantes : c'est un chevron."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "1c2b98c5e4a7351507806a98f4892952c106578382b0d2582c605a5192dfe53e"
+  }
+}

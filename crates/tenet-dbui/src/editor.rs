@@ -756,7 +756,7 @@ impl Editor {
                     }
                 });
                 p.reveal = false;
-                let hint = RichText::new("↵ / Tab insérer · Échap fermer · Ctrl+Espace ouvrir").size(font_size * 0.75).color(theme::FAINT);
+                let hint = RichText::new("↵ / Tab insérer · Échap fermer · Ctrl-Espace ouvrir").size(font_size * 0.75).color(theme::FAINT);
                 ui.add_space(2.0);
                 ui.label(hint);
             });

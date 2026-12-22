@@ -23,6 +23,7 @@ macro_rules! icons {
 }
 
 icons! {
+    Bucket = "bucket",
     Check = "check",
     ChevronDown = "chevron-down",
     ChevronLeft = "chevron-left",
@@ -42,15 +43,19 @@ icons! {
     FolderOpen = "folder-open",
     Function = "function",
     Funnel = "funnel",
+    Gauge = "gauge",
     Hamburger = "hamburger",
     History = "history",
     Import = "import",
     Info = "info",
     Key = "key",
     Layers = "layers",
+    Link = "link",
     List = "list",
     Lock = "lock",
     Magnifier = "magnifier",
+    Mariadb = "mariadb",
+    Mysql = "mysql",
     Plan = "plan",
     Play = "play",
     PlayAll = "play-all",
@@ -59,6 +64,7 @@ icons! {
     Power = "power",
     Quit = "quit",
     Reload = "reload",
+    S3 = "s3",
     Save = "save",
     Shield = "shield",
     Sliders = "sliders",
@@ -151,6 +157,16 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
 /// Left-pointing variant of an icon drawn pointing right.
 pub fn paint_mirrored(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
     draw(painter, icon, rect, color, true);
+}
+
+/// The logo and colour of a database's kind (MySQL: the dolphin from Devicon, MIT, thickened; MariaDB:
+/// Simple Icons, CC0); a storage's are `S3` and
+/// `theme::ORANGE`.
+pub fn engine(e: tenet_db::config::Engine) -> (Icon, Color32) {
+    match e {
+        tenet_db::config::Engine::Mysql => (Icon::Mysql, crate::theme::MYSQL),
+        tenet_db::config::Engine::Mariadb => (Icon::Mariadb, crate::theme::TEAL),
+    }
 }
 
 pub fn square(center: egui::Pos2, side: f32) -> Rect {

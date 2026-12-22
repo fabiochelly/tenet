@@ -410,7 +410,7 @@ fn rows(ctx: &egui::Context, ui: &mut Ui, n: &mut Node, depth: usize, index: &Ar
     let resp = App::side_row(ctx, ui, indent, Some(n.data.icon), &n.data.label, &n.data.detail, None, active);
     if !leaf {
         let c = pos2(resp.rect.min.x + indent + 2.0, resp.rect.center().y);
-        icons::paint(ui.painter(), if n.open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::from_center_size(c, vec2(11.0, 11.0)), theme::FAINT);
+        icons::paint(ui.painter(), if n.open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::from_center_size(c, vec2(11.0, 11.0)), theme::DECOR);
     }
     if n.job.is_some() {
         let tt = ui.input(|i| i.time) as f32;

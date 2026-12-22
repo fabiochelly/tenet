@@ -82,6 +82,11 @@ impl History {
         Some(t)
     }
 
+    /// Nombre d'étapes annulables.
+    pub fn depth(&self) -> usize {
+        self.undo.len()
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

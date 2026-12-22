@@ -431,7 +431,7 @@ impl Remote {
                 let x = rect.min.x + 10.0 + *depth as f32 * 14.0;
                 if is_dir {
                     let open = self.expanded.contains(path);
-                    icons::paint(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::from_center_size(pos2(x + 5.0, cy), vec2(11.0, 11.0)), theme::FAINT);
+                    icons::paint(ui.painter(), if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::from_center_size(pos2(x + 5.0, cy), vec2(11.0, 11.0)), theme::DECOR);
                     icons::paint_color(ui.painter(), if open { Icon::IjFolderOpen } else { Icon::IjFolder }, Rect::from_center_size(pos2(x + 20.0, cy), vec2(15.0, 15.0)));
                 } else {
                     let icon = icons::file_icon(&e.name);
@@ -623,7 +623,8 @@ impl Remote {
     pub fn dialogs(&mut self, ctx: &egui::Context, deploys: &mut Config) -> Vec<Action> {
         let mut out = Vec::new();
         let current = self.current.as_deref().and_then(|id| Self::deploy(deploys, id)).cloned();
-        let (enter, esc) = ctx.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        let free = widgets::enter_is_free(ctx);
+        let (enter, esc) = ctx.input(|i| (free && i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
         if let Some((path, mut buf)) = self.rename.take() {
             let mut keep = true;
             let mut go = false;
@@ -800,6 +801,7 @@ enum RowAct {
 fn dialog(ctx: &egui::Context, id: &str, title: &str, body: impl FnOnce(&mut Ui)) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::unique(id)).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.2)).order(egui::Order::Foreground).show(ctx, |ui| {
+        widgets::capture_input(ui);
         widgets::menu_frame().inner_margin(16).show(ui, |ui| {
             ui.set_width(460.0);
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);

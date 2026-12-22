@@ -13,6 +13,7 @@ pub mod icons;
 mod session;
 pub mod host;
 mod aifix;
+mod tabs;
 mod theme;
 mod view;
 mod widgets;

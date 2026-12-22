@@ -122,6 +122,9 @@ pub struct Document {
     /// Plages suivies à travers les modifications (champs d'un modèle de code) : un texte
     /// tapé au bord d'une plage l'agrandit.
     pub tracked: Vec<Range<usize>>,
+    /// Une position qui suit son texte à travers les modifications (l'encart ouvert sous une
+    /// ligne).
+    pub pin: Option<usize>,
     /// Retour à la ligne automatique : rangées de chaque ligne pour la largeur affichée
     /// (None : lignes non coupées, rien n'est calculé).
     wrap: Option<crate::wrap::WrapCache>,
@@ -361,6 +364,7 @@ impl Document {
             same_indents: (0, 0),
             surround: true,
             tracked: Vec::new(),
+            pin: None,
             wrap: None,
             simplified: None,
             encoding: crate::encoding::Encoding::Utf8,
@@ -558,6 +562,7 @@ impl Document {
         other.sels = std::mem::take(&mut self.sels);
         other.primary = self.primary;
         other.surround = self.surround;
+        other.pin = self.pin.map(|p| p.min(other.rope.len_chars()));
         other.views = std::mem::take(&mut self.views);
         // Un autre texte : les rangées des autres vues sont à recalculer.
         for v in &mut other.views {
@@ -1855,6 +1860,9 @@ impl Document {
     /// Reporte les plages suivies après le remplacement de `start..end` par un texte qui finit
     /// à `new_end`.
     fn map_tracked(&mut self, start: usize, end: usize, new_end: usize) {
+        if let Some(p) = self.pin.filter(|&p| start <= p) {
+            self.pin = Some(if end <= p { p - end + new_end } else { start });
+        }
         if self.tracked.is_empty() {
             return;
         }
@@ -2264,6 +2272,18 @@ impl Document {
         self.sels.push(Selection::cursor(pos));
         self.primary = self.sels.len() - 1;
         self.primary = selection::normalize(&mut self.sels, self.primary);
+    }
+
+    /// Ajoute une sélection, qui devient la principale.
+    pub fn add_selection(&mut self, range: Range<usize>) {
+        self.sels.push(Selection::new(range.start, range.end));
+        let last = self.sels.len() - 1;
+        self.primary = selection::normalize(&mut self.sels, last);
+    }
+
+    /// Nombre d'étapes annulables (l'annulation commune de plusieurs documents s'y repère).
+    pub fn undo_depth(&self) -> usize {
+        self.history.depth()
     }
 
     pub fn select_all(&mut self) {

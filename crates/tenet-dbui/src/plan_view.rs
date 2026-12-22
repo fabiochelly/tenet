@@ -123,7 +123,7 @@ impl App {
         let Some(s) = self.sessions.get(self.active) else { return };
         let Some(p) = &s.plan else {
             ui.add_space(20.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("Ctrl+Alt+E : plan d'exécution de la requête sous le curseur.").color(theme::FAINT)));
+            ui.vertical_centered(|ui| ui.label(RichText::new("Ctrl-Alt-E : plan d'exécution de la requête sous le curseur.").color(theme::FAINT)));
             return;
         };
         let mut again = None;
@@ -148,7 +148,7 @@ impl App {
                             }
                             crate::widgets::checkbox(ui, tick, RichText::new("exécuter réellement").size(12.0).color(theme::YELLOW)).on_hover_text("EXPLAIN ANALYZE lance la requête pour de bon : elle peut être longue.");
                         }
-                        if plain_button(ui, Icon::Reload, "Expliquer", true).on_hover_text("Ctrl+Alt+E").clicked() {
+                        if plain_button(ui, Icon::Reload, "Expliquer", true).on_hover_text("Ctrl-Alt-E").clicked() {
                             again = Some(false);
                         }
                     });

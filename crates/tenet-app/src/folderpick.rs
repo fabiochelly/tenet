@@ -536,7 +536,7 @@ impl FolderPick {
                         let x = egui::Rect::from_center_size(egui::pos2(r.rect.right() - 11.0, r.rect.center().y), vec2(16.0, 16.0));
                         let xr = ui.interact(x, r.id.with("unbookmark"), Sense::click());
                         if r.hovered() || xr.hovered() {
-                            icons::paint(ui.painter(), Icon::Cross, x.shrink(3.0), if xr.hovered() { theme::TEXT } else { theme::FAINT });
+                            icons::paint(ui.painter(), Icon::Cross, x.shrink(3.0), if xr.hovered() { theme::TEXT } else { theme::DECOR });
                         }
                         if xr.on_hover_text(t("Retirer des favoris")).clicked() {
                             remove = Some(p.clone());

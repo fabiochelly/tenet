@@ -19,7 +19,10 @@ pub const BORDER: Color32 = rgb(0x272a33);
 pub const BORDER_STRONG: Color32 = rgb(0x383c48);
 pub const TEXT: Color32 = rgb(0xededf0);
 pub const MUTED: Color32 = rgb(0x9b9da6);
-pub const FAINT: Color32 = rgb(0x62656e);
+/// Texte de troisième rang : encore lisible (4,5:1 au moins sur BG, FIELD, SOLID et l'éditeur).
+pub const FAINT: Color32 = rgb(0x7f828c);
+/// Décor sans texte : chevrons, séparateurs, icônes au repos (3:1 sur les mêmes fonds).
+pub const DECOR: Color32 = rgb(0x656871);
 pub const ACCENT: Color32 = rgb(0x7480ee);
 pub const ACCENT_TEXT: Color32 = rgb(0xa3abff);
 pub const ACCENT_FILL: Color32 = rgb(0x5e6ad2);
@@ -77,7 +80,7 @@ pub const MEMBER_RIM_BOTTOM: Color32 = Color32::from_black_alpha(60);
 /// Opacité du code atténué (variables inutilisées, code inatteignable).
 pub const FADE: f32 = 0.42;
 /// Indications en ligne (noms des paramètres) : texte discret sur une pastille.
-pub const INLAY_TEXT: Color32 = rgb(0x6b7299);
+pub const INLAY_TEXT: Color32 = rgb(0x7a81aa);
 pub const INLAY_BG: Color32 = Color32::from_rgba_premultiplied(18, 20, 32, 120);
 /// Occurrences du nom sous le curseur : lecture (bleu), écriture (ambre).
 pub const USAGE_READ: Color32 = Color32::from_rgba_premultiplied(26, 34, 58, 58);
@@ -94,7 +97,7 @@ pub const GIT_MODIFIED: Color32 = rgb(0x5583c9);
 pub const GIT_DELETED: Color32 = rgb(0x8b909c);
 pub const GIT_UNTRACKED: Color32 = rgb(0xd0835a);
 
-pub const LINE_NUMBER: Color32 = rgb(0x40434e);
+pub const LINE_NUMBER: Color32 = rgb(0x656871);
 pub const LINE_NUMBER_ACTIVE: Color32 = MUTED;
 pub const CODE_TEXT: Color32 = rgb(0xc0caf5);
 
@@ -391,4 +394,35 @@ pub fn apply_style(ctx: &egui::Context, ui_size: f32, code_size: f32) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod contrast {
+    use super::*;
+
+    fn ratio(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let l = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
+        };
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// WCAG AA : 4,5:1 pour le texte, 3:1 pour les numéros de ligne et le décor.
+    #[test]
+    fn text_is_readable_on_every_ground() {
+        for bg in [BG, FIELD, SOLID, EDITOR_BG] {
+            for fg in [TEXT, MUTED, FAINT, ACCENT_TEXT, INLAY_TEXT] {
+                assert!(ratio(fg, bg) >= 4.5, "{fg:?} sur {bg:?} : {:.2}", ratio(fg, bg));
+            }
+            assert!(ratio(DECOR, bg) >= 3.0, "décor sur {bg:?} : {:.2}", ratio(DECOR, bg));
+        }
+        assert!(ratio(LINE_NUMBER, EDITOR_BG) >= 3.0);
+        assert!(ratio(MUTED, RAISE_2) >= 4.5);
+        assert!(ratio(Color32::WHITE, ACCENT_FILL) >= 4.5);
+    }
 }

@@ -44,6 +44,8 @@ pub(super) struct PendingMulti {
     kept: HashSet<PathBuf>,
     slot: Arc<Mutex<Option<HashMap<PathBuf, Document>>>>,
     wake: Wake,
+    /// Un encart plutôt qu'un onglet.
+    peek: Option<peek::Plan>,
 }
 
 /// Le multibuffer actif dessiné ; ce qu'il demande (ouvrir, commande) revient à l'application.
@@ -53,10 +55,52 @@ pub(super) fn frame(tabs: &mut [Tab], active: usize, ui: &mut Ui, root: &Path, m
     mt.show(ui, root, m, opts, diags, &mut TabDocs([before, after]))
 }
 
+/// Une commande qui concerne plusieurs extraits à la fois. None : à l'extrait actif de la faire.
+pub(super) fn shared_command(m: &mut MultiTab, ctx: &egui::Context, cmd: Cmd) -> Option<bool> {
+    let grouped = m.buf.grouped();
+    match cmd {
+        Cmd::NextOccurrence | Cmd::AllOccurrences => {
+            m.buf.focused()?;
+            if cmd == Cmd::NextOccurrence { m.buf.next_occurrence() } else { m.buf.all_occurrences() }
+            // Un seul extrait concerné : le clavier lui revient.
+            if let Some(i) = m.buf.focused().filter(|_| !m.buf.grouped()) {
+                m.buf.excerpts[i].view.focus();
+            }
+        }
+        Cmd::Undo | Cmd::Redo if m.buf.undo_shared(cmd == Cmd::Redo) => {}
+        _ if !grouped => return None,
+        Cmd::Copy => ctx.copy_text(m.buf.copy_shared()),
+        Cmd::Cut => {
+            let text = m.buf.cut_shared();
+            ctx.copy_text(text);
+        }
+        Cmd::Paste => {
+            if let Some(text) = crate::platform::clipboard_text() {
+                m.buf.paste_shared(&text);
+            }
+        }
+        Cmd::Complete | Cmd::EmmetExpand => {}
+        _ => {
+            let mut known = false;
+            m.buf.edit_all(|e| known |= edit_command(ctx, &mut e.doc, &mut e.view, cmd));
+            if !known {
+                return Some(false);
+            }
+        }
+    }
+    m.show_caret = true;
+    Some(true)
+}
+
 impl App {
     /// Ouvre un onglet multibuffer sur ces endroits. `bases` : le fichier dans HEAD (marques git
     /// de la gouttière).
     pub(super) fn open_multibuffer(&mut self, title: String, origin: Origin, locs: Vec<Loc>, bases: HashMap<PathBuf, Arc<Vec<String>>>) {
+        self.multibuffer_at(title, origin, locs, bases, None);
+    }
+
+    /// Le multibuffer de ces endroits, dans un onglet ou dans un encart (`peek`).
+    pub(super) fn multibuffer_at(&mut self, title: String, origin: Origin, locs: Vec<Loc>, bases: HashMap<PathBuf, Arc<Vec<String>>>, peek: Option<peek::Plan>) {
         if locs.is_empty() {
             self.message = Some((t("Rien à montrer en multibuffer").into(), false));
             return;
@@ -84,7 +128,7 @@ impl App {
         let open: HashSet<PathBuf> = self.tabs.iter().filter_map(|t| if let Tab::Editor(e) = t { e.doc.path.clone() } else { None }).collect();
         let missing: Vec<PathBuf> = files.iter().filter(|p| kept.contains(*p) && !open.contains(*p)).cloned().collect();
         if missing.is_empty() {
-            self.finish_multibuffer(title, origin, locs, bases, dropped, kept, HashMap::new());
+            self.finish_multibuffer(title, origin, locs, bases, dropped, kept, HashMap::new(), peek);
             return;
         }
         let slot: Arc<Mutex<Option<HashMap<PathBuf, Document>>>> = Arc::new(Mutex::new(None));
@@ -99,9 +143,11 @@ impl App {
                 }
             })
             .ok();
-        self.message = Some((tr!("Ouverture du multibuffer : {} fichiers…", files.len().min(MAX_FILES)), false));
+        if peek.is_none() {
+            self.message = Some((tr!("Ouverture du multibuffer : {} fichiers…", files.len().min(MAX_FILES)), false));
+        }
         // Une ouverture plus récente remplace celle qui attend encore.
-        self.multi_pending = Some(PendingMulti { title, origin, locs, bases, dropped, kept, slot, wake });
+        self.multi_pending = Some(PendingMulti { title, origin, locs, bases, dropped, kept, slot, wake, peek });
     }
 
     /// Le multibuffer en préparation, ouvert quand ses fichiers sont prêts.
@@ -126,11 +172,11 @@ impl App {
             }
         }
         self.message = None;
-        self.finish_multibuffer(p.title, p.origin, p.locs, p.bases, p.dropped, p.kept, own);
+        self.finish_multibuffer(p.title, p.origin, p.locs, p.bases, p.dropped, p.kept, own, p.peek);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_multibuffer(&mut self, title: String, origin: Origin, locs: Vec<Loc>, bases: HashMap<PathBuf, Arc<Vec<String>>>, dropped: usize, kept: HashSet<PathBuf>, own: HashMap<PathBuf, Document>) {
+    fn finish_multibuffer(&mut self, title: String, origin: Origin, mut locs: Vec<Loc>, bases: HashMap<PathBuf, Arc<Vec<String>>>, dropped: usize, kept: HashSet<PathBuf>, mut own: HashMap<PathBuf, Document>, peek: Option<peek::Plan>) {
         let mut lens: HashMap<PathBuf, usize> = own.iter().map(|(p, d)| (p.clone(), d.len_lines())).collect();
         for t in &self.tabs {
             if let Tab::Editor(e) = t
@@ -140,11 +186,29 @@ impl App {
                 lens.insert(p.clone(), e.doc.len_lines());
             }
         }
-        let spans = multibuffer::group(&locs, self.settings.multibuffer_context_lines, MERGE_GAP, &mut |p| lens.get(p).copied());
+        // Une définition : toute sa fonction, sans contexte autour.
+        let mut context = self.settings.multibuffer_context_lines;
+        if peek.as_ref().is_some_and(|p| p.whole) {
+            context = 0;
+            for l in &mut locs {
+                let doc = match own.get_mut(&l.path) {
+                    Some(d) => Some(d),
+                    None => self.tabs.iter_mut().find_map(|t| if let Tab::Editor(e) = t { (e.doc.path.as_ref() == Some(&l.path)).then_some(&mut e.doc) } else { None }),
+                };
+                if let Some(doc) = doc {
+                    l.lines = peek::body_lines(doc, l.lines.start);
+                }
+            }
+        }
+        let spans = multibuffer::group(&locs, context, MERGE_GAP, &mut |p| lens.get(p).copied());
         let expand = self.settings.multibuffer_expand_lines;
         let mut tab = MultiTab::new(title, origin, spans, &mut TabDocs([&mut self.tabs[..], &mut []]), own, expand);
         tab.bases = bases;
         tab.dropped = dropped;
+        if let Some(plan) = peek {
+            self.show_peek(plan, tab);
+            return;
+        }
         if let Some(e) = tab.buf.excerpts.first_mut() {
             e.view.focus();
         }
@@ -155,14 +219,19 @@ impl App {
     /// Le document qu'un multibuffer a ouvert en arrière-plan pour ce fichier (repris par un
     /// onglet qui s'ouvre).
     pub(super) fn take_multi_own(&mut self, path: &Path) -> Option<Document> {
+        if let Some(d) = self.peeks.open.as_mut().and_then(|p| p.multi.take_own(path)) {
+            return Some(d);
+        }
         self.tabs.iter_mut().find_map(|t| if let Tab::Multi(m) = t { m.take_own(path) } else { None })
     }
 
-    /// « Ouvrir en multibuffer » selon ce qui est affiché : les résultats de l'onglet de
+    /// « Ouvrir en multibuffer » selon ce qui est affiché : la fenêtre de recherche, les résultats de l'onglet de
     /// recherche (ou d'usages) actif, sinon le panneau Problèmes ou Modifications ouvert,
     /// sinon les problèmes.
     pub(super) fn multibuffer_here(&mut self) {
-        if matches!(self.tabs.get(self.active), Some(Tab::Search(_))) {
+        if let Overlay::FindFiles(f) = &mut self.overlay {
+            f.open_multibuffer();
+        } else if matches!(self.tabs.get(self.active), Some(Tab::Search(_))) {
             self.multibuffer_from_search(self.active);
         } else if self.show_tree && self.side_view == SideView::Changes {
             self.multibuffer_from_changes();
@@ -176,7 +245,16 @@ impl App {
         let Some(Tab::Search(s)) = self.tabs.get(index) else { return };
         let items = s.job.shared.lock().unwrap().items.clone();
         let title = s.title.clone().unwrap_or_else(|| format!("« {} »", s.query));
-        let locs = items.iter().map(|h| Loc { path: self.root.join(&h.path), lines: h.line..h.line + 1, marks: h.ranges.iter().map(|&(a, b)| (h.line, a..b)).collect() }).collect();
+        self.multibuffer_from_hits(title, &items);
+    }
+
+    pub(super) fn hit_locs(&self, items: &[crate::search::Hit]) -> Vec<Loc> {
+        items.iter().map(|h| Loc { path: self.root.join(&h.path), lines: h.line..h.line + 1, marks: h.ranges.iter().map(|&(a, b)| (h.line, a..b)).collect() }).collect()
+    }
+
+    /// Des résultats de recherche (leurs chemins partent de la racine du projet).
+    pub(super) fn multibuffer_from_hits(&mut self, title: String, items: &[crate::search::Hit]) {
+        let locs = self.hit_locs(items);
         self.open_multibuffer(title, Origin::Search, locs, HashMap::new());
     }
 
@@ -261,12 +339,17 @@ impl App {
             match a {
                 multibuffer::Action::Open(p, line, col) => self.open(ctx, &p, Some((line, col))),
                 multibuffer::Action::Menu(cmd) => self.run(ctx, cmd),
+                // Des boutons de l'encart seulement.
+                multibuffer::Action::Close | multibuffer::Action::ToTab => {}
             }
         }
     }
 
     /// Projette ce qui reste à projeter des multibuffers (avant un enregistrement).
     pub(super) fn sync_multis(&mut self) {
+        if let Some(p) = &mut self.peeks.open {
+            p.multi.sync(&mut TabDocs([&mut self.tabs[..], &mut []]));
+        }
         for i in 0..self.tabs.len() {
             let (before, rest) = self.tabs.split_at_mut(i);
             if let Some((Tab::Multi(m), after)) = rest.split_first_mut() {
@@ -281,8 +364,8 @@ impl App {
         self.sync_multis();
         let mut saved: Vec<(PathBuf, Language, String)> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        for t in &mut self.tabs {
-            let Tab::Multi(m) = t else { continue };
+        let multis = self.tabs.iter_mut().filter_map(|t| if let Tab::Multi(m) = t { Some(&mut **m) } else { None });
+        for m in multis.chain(self.peeks.open.as_mut().map(|p| &mut *p.multi)) {
             for (p, d) in m.own.iter_mut().filter(|(_, d)| d.is_dirty()) {
                 match d.save() {
                     Ok(()) => saved.push((p.clone(), d.language, d.rope.to_string())),
@@ -400,6 +483,139 @@ mod tests {
         h.frame(Vec::new());
         let tab = h.app.tabs.iter().find_map(|t| if let Tab::Editor(e) = t { (e.doc.path.as_deref() == Some(first.as_path())).then_some(e) } else { None }).expect("onglet");
         assert!(tab.doc.line_text(41).starts_with("Xlet "), "{}", tab.doc.line_text(41));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Curseurs multiples d'un fichier à l'autre, au clavier et à la souris ; et défilement
+    /// vers la droite d'un extrait trop large.
+    #[test]
+    fn cursors_across_the_excerpts() {
+        let dir = std::env::temp_dir().join(format!("tenet-multibuffer-cursors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, format!("needle a {}\n", "long ".repeat(120))).unwrap();
+        std::fs::write(&b, "needle b\n").unwrap();
+        let mut h = Harness::new(&dir, None);
+        let loc = |p: &PathBuf| Loc { path: p.clone(), lines: 0..1, marks: Vec::new() };
+        h.app.open_multibuffer("t".into(), Origin::Search, vec![loc(&a), loc(&b)], HashMap::new());
+        let start = std::time::Instant::now();
+        while !matches!(h.app.tabs.get(h.app.active), Some(Tab::Multi(_))) && start.elapsed() < Duration::from_secs(10) {
+            h.frame(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..4 {
+            h.frame(Vec::new());
+        }
+        fn multi(h: &mut Harness) -> &mut MultiTab {
+            let i = h.app.active;
+            let Some(Tab::Multi(m)) = h.app.tabs.get_mut(i) else { panic!("pas de multibuffer") };
+            m
+        }
+        let texts = |h: &mut Harness| {
+            let m = multi(h);
+            let t = |p: &PathBuf| m.own[p].line_text(0).chars().take(12).collect::<String>().trim_end().to_string();
+            (t(&a), t(&b))
+        };
+        // F4 deux fois : le mot, puis celui de l'autre fichier ; la saisie va dans les deux.
+        h.key(Key::F4, Modifiers::NONE);
+        h.key(Key::F4, Modifiers::NONE);
+        assert_eq!(multi(&mut h).buf.shared_count(), (2, 2));
+        h.text("pin");
+        assert_eq!(texts(&mut h), ("pin a long l".into(), "pin b".into()));
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(texts(&mut h), ("pi a long lo".into(), "pi b".into()));
+        // Échap : un seul curseur ; la saisie ne va plus que dans son extrait.
+        h.key(Key::Escape, Modifiers::NONE);
+        h.frame(Vec::new());
+        assert!(!multi(&mut h).buf.grouped());
+        h.text("!");
+        assert_eq!(texts(&mut h), ("pi a long lo".into(), "pi! b".into()));
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(texts(&mut h).1, "pi b");
+        // Ctrl-Z ensuite : la saisie commune, partout.
+        h.key(Key::Z, Modifiers::COMMAND);
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(texts(&mut h), ("needle a lon".into(), "needle b".into()));
+        // Un clic simple arrête ; Alt-clic dans l'autre extrait réunit les deux.
+        let spot = |h: &mut Harness, i: usize| multi(h).buf.excerpts[i].view.spots.0;
+        let (pa, pb) = (spot(&mut h, 0), spot(&mut h, 1));
+        h.click(pa);
+        assert!(!multi(&mut h).buf.grouped());
+        assert_eq!(multi(&mut h).buf.focused(), Some(0));
+        h.move_to(pb);
+        h.frame(vec![egui::Event::ModifiersChanged(Modifiers::ALT)]);
+        for pressed in [true, false] {
+            h.frame(vec![egui::Event::PointerButton { pos: pb, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT }]);
+        }
+        h.frame(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(multi(&mut h).buf.shared_count(), (2, 2));
+        h.key(Key::Home, Modifiers::NONE);
+        h.text(">");
+        assert_eq!(texts(&mut h), (">needle a lo".into(), ">needle b".into()));
+        // La palette : toutes les occurrences, puis une commande d'édition, dans les deux.
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.cmd(Cmd::AllOccurrences);
+        h.cmd(Cmd::ToggleCase);
+        assert_eq!(texts(&mut h), (">NEEDLE a lo".into(), ">NEEDLE b".into()));
+        h.click(pb);
+        assert!(!multi(&mut h).buf.grouped());
+        // Maj-molette sur l'extrait trop large : il défile vers la droite.
+        h.move_to(pa);
+        assert_eq!(multi(&mut h).buf.excerpts[0].view.scroll_x(), 0.0);
+        h.frame(vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -2.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::SHIFT }]);
+        let x = multi(&mut h).buf.excerpts[0].view.scroll_x();
+        assert!(x > 0.0, "molette : {x}");
+        // La barre fine, sous le cadre : cliquée vers la droite, elle y mène.
+        let lane = multi(&mut h).buf.excerpts[0].view.spots.1;
+        h.move_to(lane);
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![press(lane, true)]);
+        h.move_to(lane - vec2(20.0, 0.0));
+        h.frame(vec![press(lane - vec2(20.0, 0.0), false)]);
+        let y = multi(&mut h).buf.excerpts[0].view.scroll_x();
+        assert!(y > x, "barre : {y} après {x}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Depuis la fenêtre de recherche, au raccourci et au bouton : le multibuffer s'ouvre avec
+    /// tous les résultats, sans onglet de résultats.
+    #[test]
+    fn the_search_window_opens_a_multibuffer() {
+        let dir = std::env::temp_dir().join(format!("tenet-multibuffer-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one needle\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "x\nneedle needle\n").unwrap();
+        let mut h = Harness::new(&dir, None);
+        for button in [false, true] {
+            h.cmd(Cmd::FindInProject);
+            h.text("needle");
+            if button {
+                let start = std::time::Instant::now();
+                while !matches!(&h.app.overlay, Overlay::FindFiles(f) if f.done()) && start.elapsed() < Duration::from_secs(10) {
+                    h.frame(Vec::new());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                h.frame(Vec::new());
+                let r = h.ctx.read_response(egui::Id::unique("ff-multi")).expect("bouton").rect;
+                h.click(r.center());
+            } else {
+                // Aussitôt la frappe finie : il attend la fin de la recherche.
+                h.key(Key::M, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT);
+            }
+            let start = std::time::Instant::now();
+            while !matches!(h.app.tabs.get(h.app.active), Some(Tab::Multi(_))) && start.elapsed() < Duration::from_secs(10) {
+                h.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let Some(Tab::Multi(m)) = h.app.tabs.get(h.app.active) else { panic!("pas de multibuffer (bouton : {button})") };
+            assert_eq!(m.buf.excerpts.iter().map(|e| e.marks.len()).collect::<Vec<_>>(), vec![1, 2]);
+            assert!(matches!(h.app.overlay, Overlay::None), "la fenêtre reste ouverte");
+            assert!(!h.app.tabs.iter().any(|t| matches!(t, Tab::Search(_))));
+            h.app.tabs.clear();
+            h.app.active = 0;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

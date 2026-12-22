@@ -171,7 +171,7 @@ impl App {
         let last = segs.len() - 1;
         for (k, (icon, label, target)) in segs.into_iter().enumerate() {
             if k > 0 {
-                icons::paint(&pt, Icon::ChevronRight, Rect::from_center_size(pos2(x + 5.0, cy), vec2(9.0, 9.0)), theme::FAINT);
+                icons::paint(&pt, Icon::ChevronRight, Rect::from_center_size(pos2(x + 5.0, cy), vec2(9.0, 9.0)), theme::DECOR);
                 x += 14.0;
             }
             let color = if k == last { theme::TEXT } else { theme::MUTED };

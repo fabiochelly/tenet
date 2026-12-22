@@ -189,6 +189,7 @@ impl DeployWindow {
         }
         let mut ok = false;
         egui::Area::new(Id::unique("deploy-window")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            widgets::capture_input(ui);
             // Voile derrière la fenêtre, dans son calque : toujours dessous, jamais par-dessus.
             ui.ctx().layer_painter(ui.layer_id()).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
             egui::Frame::new()
@@ -749,7 +750,7 @@ fn tree_row(ui: &mut Ui, b: &mut Browse, path: &str, name: &str, depth: usize, w
             p.vline(bx.center().x, bx.min.y + 2.5..=bx.max.y - 2.5, Stroke::new(1.2, c));
         }
     }
-    icons::paint(p, Icon::Folder, Rect::from_min_size(pos2(x + 18.0, cy - 7.0), vec2(14.0, 14.0)), if name.starts_with('.') { theme::FAINT } else { theme::ACCENT_TEXT });
+    icons::paint(p, Icon::Folder, Rect::from_min_size(pos2(x + 18.0, cy - 7.0), vec2(14.0, 14.0)), if name.starts_with('.') { theme::DECOR } else { theme::ACCENT_TEXT });
     let color = if name.starts_with('.') { theme::MUTED } else { theme::TEXT };
     let g = p.layout_no_wrap(name.to_string(), FontId::proportional(13.0), color);
     let gw = g.size().x;

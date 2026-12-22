@@ -25,6 +25,30 @@ pub fn alpha(c: Color32, a: f32) -> Color32 {
     c.gamma_multiply(a)
 }
 
+/// À appeler dans l'`Area` d'un dialogue : tant qu'il est là, le clavier et la souris sont à lui
+/// (Tab tourne entre ses boutons, rien n'atteint l'éditeur dessous).
+pub fn capture_input(ui: &Ui) {
+    let layer = ui.layer_id();
+    ui.ctx().memory_mut(|m| m.set_modal_layer(layer));
+}
+
+/// Entrée valide-t-elle le dialogue ? Non si un bouton a le focus : elle est alors pour lui
+/// (« Annuler » choisi au clavier ne doit jamais supprimer).
+pub fn enter_is_free(ctx: &Context) -> bool {
+    ctx.memory(|m| m.focused()).is_none_or(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
+}
+
+/// L'anneau de focus de toute l'interface, dessiné en fin d'image autour de l'élément choisi au
+/// clavier. Les zones de saisie (champs, éditeur, terminal) montrent déjà leur curseur.
+pub fn focus_ring(ctx: &Context) {
+    let Some(resp) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) else { return };
+    if (resp.sense.senses_drag() && resp.rect.height() > 48.0) || egui::text_edit::TextEditState::load(ctx, resp.id).is_some() {
+        return;
+    }
+    let clip = resp.interact_rect.expand(4.0);
+    ctx.layer_painter(resp.layer_id).with_clip_rect(clip).rect_stroke(resp.rect.expand(1.5), 7.0, Stroke::new(1.5, theme::ACCENT_TEXT), egui::StrokeKind::Outside);
+}
+
 /// 0 → 1 quand `on` devient vrai (et retour), en 90 ms.
 pub fn ease(ctx: &Context, id: Id, on: bool) -> f32 {
     ctx.animate_bool_with_time(id.with("ease"), on, 0.09)
@@ -70,9 +94,6 @@ pub fn checkbox(ui: &mut Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -
             p.add(egui::Shape::line(vec![c + egui::vec2(-4.0, 0.2), c + egui::vec2(-1.2, 3.0), c + egui::vec2(4.2, -2.8)], Stroke::new(1.8, Color32::WHITE)));
         } else {
             p.rect(b, 4.0, theme::FIELD, Stroke::new(1.0, theme::mix(theme::BORDER_STRONG, theme::ACCENT, 0.6 * hot)), egui::StrokeKind::Inside);
-        }
-        if resp.has_focus() {
-            p.rect_stroke(b.expand(2.5), 5.5, Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.45)), egui::StrokeKind::Outside);
         }
         let color = ui.style().visuals.text_color();
         p.galley(egui::pos2(b.right() + gap, rect.center().y - galley.size().y / 2.0), galley, color);
@@ -153,7 +174,7 @@ impl<'a> Item<'a> {
         pt.galley(pos2(x, gy), g, fg);
         let right = r.max.x - 10.0;
         if self.submenu {
-            icons::paint(pt, Icon::ChevronRight, Rect::from_center_size(pos2(right - 6.0, y), vec2(14.0, 14.0)), theme::mix(theme::FAINT, theme::TEXT, t));
+            icons::paint(pt, Icon::ChevronRight, Rect::from_center_size(pos2(right - 6.0, y), vec2(14.0, 14.0)), theme::mix(theme::DECOR, theme::TEXT, t));
         } else if !self.keys.is_empty() {
             pt.text(pos2(right, y), Align2::RIGHT_CENTER, crate::i18n::shortcut(self.keys), FontId::proportional(11.5), fade(theme::FAINT));
         }
@@ -552,10 +573,10 @@ mod pad_tests {
     fn frame(ctx: &egui::Context, pad: &mut PadScroll, t: f64, events: Vec<egui::Event>) -> f32 {
         let mut got = 0.0;
         let raw = egui::RawInput { time: Some(t), events, ..Default::default() };
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             pad.apply(ui.ctx(), 2.5, true);
             got = ui.input(|i| i.smooth_scroll_delta.y);
-        });
+        }).textures_delta.clear();
         got
     }
 

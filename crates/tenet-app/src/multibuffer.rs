@@ -23,6 +23,7 @@ use egui::{FontId, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
 use tenet_core::diff::LineChange;
 use tenet_core::document::reload_edit;
 use tenet_core::history::Kind as EditKind;
+use tenet_core::selection::Selection;
 use tenet_core::{Document, Rope};
 
 use crate::editor::{Diagnostic, EditorView, Metrics, ViewOptions};
@@ -30,6 +31,8 @@ use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::widgets;
+
+mod cursors;
 
 /// Un endroit à montrer : un fichier, des lignes (0 = la première) et des occurrences à
 /// surligner, (ligne, colonnes en caractères).
@@ -172,6 +175,10 @@ pub struct Excerpt {
     pub anchor: usize,
     /// (version de l'extrait, version du fichier) de la coloration fournie à la vue.
     hl: (u64, u64),
+    /// Ses curseurs reçoivent la saisie avec ceux d'autres extraits (voir `cursors`).
+    joined: bool,
+    /// Change quand l'historique d'annulation repart de zéro.
+    epoch: u64,
 }
 
 impl Excerpt {
@@ -191,7 +198,7 @@ impl Excerpt {
         m.sort_by_key(|r| (r.start, r.end));
         m.dedup();
         let anchor = anchor.clamp(lines.start, lines.end.saturating_sub(1));
-        Self { id, path, lines, base: doc.rope.clone(), synced: doc.version(), doc, view: EditorView::embedded(), marks: Arc::new(m), anchor, hl: (u64::MAX, u64::MAX) }
+        Self { id, path, lines, base: doc.rope.clone(), synced: doc.version(), doc, view: EditorView::embedded(), marks: Arc::new(m), anchor, hl: (u64::MAX, u64::MAX), joined: false, epoch: 0 }
     }
 
     /// Remplace le texte (relu du fichier) : l'historique d'annulation de l'extrait repart de
@@ -206,6 +213,7 @@ impl Excerpt {
         self.base = self.doc.rope.clone();
         self.synced = self.doc.version();
         self.hl = (u64::MAX, u64::MAX);
+        self.epoch += 1;
         if shift != 0 {
             self.marks = Arc::new(self.marks.iter().map(|m| (m.start as isize + shift).max(0) as usize..(m.end as isize + shift).max(0) as usize).collect());
         }
@@ -229,6 +237,8 @@ pub struct MultiBuffer {
     /// (modifications de tous les documents, sources) au dernier suivi des fichiers (voir
     /// `follow`).
     followed: Option<(u64, u64)>,
+    /// Les curseurs réunis de plusieurs extraits.
+    shared: cursors::Shared,
 }
 
 impl MultiBuffer {
@@ -264,8 +274,72 @@ impl MultiBuffer {
     /// modifiés projetés dans leurs fichiers.
     pub fn sync(&mut self, src: &mut dyn Sources) {
         self.follow(src);
-        for i in 0..self.excerpts.len() {
-            self.project(i, src);
+        let dirty: Vec<usize> = (0..self.excerpts.len()).filter(|&i| self.excerpts[i].doc.version() != self.excerpts[i].synced).collect();
+        match dirty[..] {
+            [] => {}
+            [i] => {
+                self.project(i, src);
+            }
+            _ => self.project_many(&dirty, src),
+        }
+    }
+
+    /// Plusieurs extraits modifiés à la fois (curseurs multiples) : une seule modification par
+    /// fichier, donc une seule analyse et une seule étape d'annulation dans son onglet.
+    fn project_many(&mut self, dirty: &[usize], src: &mut dyn Sources) {
+        let mut by_path: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+        let mut index: HashMap<PathBuf, usize> = HashMap::new();
+        for &i in dirty {
+            let path = &self.excerpts[i].path;
+            let k = *index.entry(path.clone()).or_insert_with(|| {
+                by_path.push((path.clone(), Vec::new()));
+                by_path.len() - 1
+            });
+            by_path[k].1.push(i);
+        }
+        for (path, list) in by_path {
+            // Un seul extrait, ou un fichier introuvable : le chemin ordinaire.
+            if list.len() == 1 || src.doc(&path).is_none() {
+                for i in list {
+                    self.project(i, src);
+                }
+                continue;
+            }
+            let Some(doc) = src.doc(&path) else { continue };
+            let mut edits = Vec::new();
+            // (ancienne première ligne, lignes de plus) de chaque extrait modifié.
+            let mut moves: Vec<(usize, isize)> = Vec::new();
+            let mut typing = true;
+            for i in list {
+                let ex = &mut self.excerpts[i];
+                let edit = reload_edit(&ex.base, &ex.doc.rope.to_string());
+                let d = ex.doc.len_lines() as isize - ex.base.len_lines() as isize;
+                ex.base = ex.doc.rope.clone();
+                ex.synced = ex.doc.version();
+                let Some((range, text)) = edit else { continue };
+                let new_len = text.chars().count();
+                typing &= range.is_empty() && new_len <= 2 && !text.contains('\n');
+                let mut marks = (*ex.marks).clone();
+                shift_marks(&mut marks, &range, new_len);
+                ex.marks = Arc::new(marks);
+                let at = doc.line_start(ex.lines.start);
+                edits.push((at + range.start..at + range.end, text));
+                moves.push((ex.lines.start, d));
+            }
+            if edits.is_empty() {
+                continue;
+            }
+            doc.apply(edits, if typing { EditKind::Typing } else { EditKind::Other });
+            self.known.insert(path.clone(), (doc.version(), doc.rope.clone()));
+            for o in self.excerpts.iter_mut().filter(|e| e.path == path) {
+                let above: isize = moves.iter().filter(|m| m.0 < o.lines.start).map(|m| m.1).sum();
+                let own: isize = moves.iter().filter(|m| m.0 == o.lines.start).map(|m| m.1).sum();
+                let start = (o.lines.start as isize + above).max(0) as usize;
+                let end = (o.lines.end as isize + above + own).max(start as isize + 1) as usize;
+                o.lines = start..end;
+                o.anchor = (o.anchor as isize + above).max(0) as usize;
+            }
+            self.touched.insert(path);
         }
     }
 
@@ -384,6 +458,21 @@ impl MultiBuffer {
             a.anchor = a.anchor.min(b.anchor);
             a.reset(&text, off_a as isize);
             a.marks = Arc::new(marks);
+            // Les curseurs multiples de l'un et de l'autre.
+            if b.joined {
+                if !a.joined {
+                    a.doc.sels.clear();
+                }
+                a.joined = true;
+                for s in &b.doc.sels {
+                    a.doc.sels.push(Selection::new(s.anchor + off_b, s.head + off_b));
+                }
+                a.doc.primary = tenet_core::selection::normalize(&mut a.doc.sels, 0);
+            }
+            if self.grouped() {
+                let lead = self.lead().unwrap_or(i);
+                self.regroup(lead);
+            }
         }
     }
 
@@ -405,9 +494,19 @@ impl MultiBuffer {
         self.merge_touching();
     }
 
-    /// L'extrait qui a le clavier.
+    /// Le clavier au premier endroit surligné.
+    pub fn start_on_mark(&mut self) {
+        let i = self.excerpts.iter().position(|e| !e.marks.is_empty()).unwrap_or(0);
+        if let Some(e) = self.excerpts.get_mut(i) {
+            let at = e.marks.first().map_or(0, |r| r.start);
+            e.doc.set_cursor(at, false);
+            e.view.focus();
+        }
+    }
+
+    /// L'extrait qui a le clavier, ou celui du curseur principal si plusieurs le partagent.
     pub fn focused(&self) -> Option<usize> {
-        self.excerpts.iter().position(|e| e.view.has_focus())
+        self.lead().or_else(|| self.excerpts.iter().position(|e| e.view.has_focus()))
     }
 }
 
@@ -425,6 +524,9 @@ pub enum Action {
     Open(PathBuf, usize, usize),
     /// Une commande du menu du clic droit (couper, copier, coller…).
     Menu(crate::commands::Cmd),
+    /// L'encart (`compact`) : le fermer, ou en faire un onglet.
+    Close,
+    ToTab,
 }
 
 /// Les sources de l'application complétées des documents ouverts en arrière-plan.
@@ -465,6 +567,10 @@ pub struct MultiTab {
     pub expand_lines: usize,
     /// Un extrait à amener à l'écran (navigation au clavier d'un extrait à l'autre).
     scroll_to: Option<usize>,
+    /// Dans un encart de l'éditeur : bandeau mince, avec ses boutons.
+    pub compact: bool,
+    /// Amener le curseur principal à l'écran.
+    pub show_caret: bool,
     /// Endroits écartés (trop de fichiers).
     pub dropped: usize,
 }
@@ -473,6 +579,7 @@ const HEAD_H: f32 = 30.0;
 const SUB_H: f32 = 22.0;
 const GAP: f32 = 10.0;
 const TOP_H: f32 = 46.0;
+const COMPACT_TOP_H: f32 = 30.0;
 
 impl MultiTab {
     pub fn new(title: String, origin: Origin, spans: Vec<Span>, tabs: &mut dyn Sources, own: HashMap<PathBuf, Document>, expand_lines: usize) -> Self {
@@ -481,7 +588,7 @@ impl MultiTab {
         // Les documents lus pour rien (fichier sans extrait) ne restent pas.
         let paths = buf.paths();
         own.retain(|p, _| paths.contains(p));
-        Self { title, origin, buf, own, bases: HashMap::new(), changes: HashMap::new(), expand_lines: expand_lines.max(1), scroll_to: None, dropped: 0 }
+        Self { title, origin, buf, own, bases: HashMap::new(), changes: HashMap::new(), expand_lines: expand_lines.max(1), scroll_to: None, compact: false, show_caret: false, dropped: 0 }
     }
 
     pub fn sync(&mut self, tabs: &mut dyn Sources) {
@@ -501,6 +608,28 @@ impl MultiTab {
         self.own.values().any(|d| d.is_dirty())
     }
 
+    fn top_h(&self) -> f32 {
+        if self.compact { COMPACT_TOP_H } else { TOP_H }
+    }
+
+    /// Le haut de chaque extrait, puis la fin du dernier.
+    fn tops(&self, m: &Metrics) -> Vec<f32> {
+        let mut tops = Vec::with_capacity(self.buf.excerpts.len() + 1);
+        let mut y = 8.0;
+        for (i, ex) in self.buf.excerpts.iter().enumerate() {
+            tops.push(y);
+            let first = i == 0 || self.buf.excerpts[i - 1].path != ex.path;
+            y += if first { HEAD_H } else { SUB_H } + Self::code_h(ex, m) + GAP;
+        }
+        tops.push(y);
+        tops
+    }
+
+    /// Ce qu'il faut pour tout montrer sans défiler.
+    pub fn height(&self, m: &Metrics) -> f32 {
+        self.top_h() + self.tops(m).last().copied().unwrap_or(0.0) + 6.0
+    }
+
     /// Hauteur du code d'un extrait.
     fn code_h(ex: &Excerpt, m: &Metrics) -> f32 {
         ex.doc.visible_vrows().max(1) as f32 * m.line_h + 6.0
@@ -511,6 +640,11 @@ impl MultiTab {
         let mut actions = Vec::new();
         let mut prof = crate::prof::Frame::new();
         self.sync(tabs);
+        let shared_id = ui.scope_id().with("mb-cursors");
+        if !opts.blocked && self.buf.keyboard(ui, shared_id) {
+            self.sync(tabs);
+            self.show_caret = true;
+        }
         crate::prof::mark(&mut prof, "multibuffer : suivi des fichiers");
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
@@ -518,7 +652,7 @@ impl MultiTab {
         painter.rect_filled(full, 0.0, theme::EDITOR_BG);
 
         // ---- bandeau : titre, nombre d'extraits et de fichiers, fichiers modifiés.
-        let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_H));
+        let top = Rect::from_min_size(full.min, vec2(full.width(), self.top_h()));
         painter.rect_filled(top, 0.0, theme::SOLID);
         painter.hline(top.x_range(), painter.round_to_pixel_center(top.max.y - 0.5), Stroke::new(1.0, theme::BORDER));
         let cy = top.center().y;
@@ -536,10 +670,31 @@ impl MultiTab {
             let mut src = WithOwn { tabs, own: &mut self.own };
             self.buf.touched.iter().filter(|p| src.doc(p).is_some_and(|d| d.is_dirty())).count()
         };
-        let hint = if unsaved > 0 { tr!("{} fichier(s) modifié(s) — Ctrl-S les enregistre", unsaved) } else { t("Chaque frappe va dans le fichier").to_string() };
+        let (carets, shared) = self.buf.shared_count();
+        let hint = if shared > 0 { tr!("{} curseurs dans {} extraits — Échap pour arrêter", carets, shared) } else if unsaved > 0 { tr!("{} fichier(s) modifié(s) — Ctrl-S les enregistre", unsaved) } else { t("Chaque frappe va dans le fichier").to_string() };
         let hint = hint.replace("Ctrl-S", &crate::i18n::shortcut(crate::commands::entry(crate::commands::Cmd::Save).keys()));
-        let hg = painter.layout_no_wrap(hint, FontId::proportional(12.0), if unsaved > 0 { theme::WARNING } else { theme::FAINT });
-        painter.galley(pos2(top.max.x - 16.0 - hg.size().x, cy - hg.size().y / 2.0), hg, theme::TEXT);
+        let hg = painter.layout_no_wrap(hint, FontId::proportional(12.0), if shared > 0 { theme::ACCENT_TEXT } else if unsaved > 0 { theme::WARNING } else { theme::FAINT });
+        let mut right = top.max.x - 16.0;
+        if self.compact {
+            let close = Rect::from_center_size(pos2(top.max.x - 20.0, cy), vec2(22.0, 22.0));
+            let r = ui.interact(close, ui.scope_id().with("mb-close"), Sense::click()).on_hover_text(crate::i18n::key("Échap"));
+            if r.hovered() {
+                painter.rect_filled(close, 5.0, theme::RAISE_2);
+            }
+            widgets::close_cross(&painter, close.center(), 4.5, if r.hovered() { theme::TEXT } else { theme::MUTED });
+            if r.clicked() {
+                actions.push(Action::Close);
+            }
+            let tab = close.translate(vec2(-26.0, 0.0));
+            if widgets::icon_button(ui, tab, ui.scope_id().with("mb-to-tab"), Icon::Layers, 13.0, false).on_hover_text(t("Ouvrir en multibuffer")).clicked() {
+                actions.push(Action::ToTab);
+            }
+            right = tab.min.x - 8.0;
+        }
+        // Dans un encart, seulement ce qui est utile : curseurs réunis, fichiers à enregistrer.
+        if !self.compact || shared > 0 || unsaved > 0 {
+            painter.galley(pos2(right - hg.size().x, cy - hg.size().y / 2.0), hg, theme::TEXT);
+        }
 
         let body = Rect::from_min_max(pos2(full.min.x, top.max.y), full.max);
         if self.buf.excerpts.is_empty() {
@@ -549,7 +704,7 @@ impl MultiTab {
 
         // ---- navigation au clavier d'un extrait à l'autre : ↑ sur la première ligne, ↓ sur
         // la dernière.
-        if let Some(i) = self.buf.focused() {
+        if let Some(i) = self.buf.focused().filter(|_| !self.buf.grouped()) {
             let ex = &self.buf.excerpts[i];
             let line = ex.doc.line_of(ex.doc.primary().head);
             let (_, col) = ex.doc.line_col(ex.doc.primary().head);
@@ -570,19 +725,19 @@ impl MultiTab {
         }
 
         // ---- les extraits
-        let mut tops = Vec::with_capacity(self.buf.excerpts.len() + 1);
-        let mut y = 8.0;
-        for (i, ex) in self.buf.excerpts.iter().enumerate() {
-            tops.push(y);
-            let first = i == 0 || self.buf.excerpts[i - 1].path != ex.path;
-            y += if first { HEAD_H } else { SUB_H } + Self::code_h(ex, m) + GAP;
-        }
-        tops.push(y);
-        let total = y + 40.0;
+        let tops = self.tops(m);
+        let total = tops[tops.len() - 1] + if self.compact { 0.0 } else { 40.0 };
         let gutter_lines = self.buf.excerpts.iter().map(|e| e.lines.end).max().unwrap_or(1);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
         let mut expand: Option<(usize, bool)> = None;
         let scroll_to = self.scroll_to.take();
+        let caret = if std::mem::take(&mut self.show_caret) { self.buf.focused() } else { None };
+        if caret.is_some() {
+            // En largeur, chaque extrait suit son curseur.
+            self.buf.excerpts.iter_mut().filter(|e| e.joined).for_each(|e| e.view.reveal());
+        }
+        let prev = self.buf.focused();
+        let mut gained: Option<usize> = None;
         let me = &mut *self;
         egui::ScrollArea::vertical().id_salt("multibuffer").auto_shrink([false, false]).show_viewport(&mut child, |ui, vp| {
             ui.set_min_size(vec2(body.width(), total));
@@ -591,6 +746,13 @@ impl MultiTab {
             if let Some(j) = scroll_to {
                 let r = Rect::from_min_max(origin + vec2(0.0, tops[j]), origin + vec2(w, tops[j + 1]));
                 ui.scroll_to_rect(r, None);
+            }
+            if let Some(j) = caret {
+                let ex = &me.buf.excerpts[j];
+                let first = j == 0 || me.buf.excerpts[j - 1].path != ex.path;
+                let row = ex.doc.vrow_of(ex.doc.primary().head).1 + ex.doc.line_to_vrow(ex.doc.line_of(ex.doc.primary().head));
+                let y = tops[j] + if first { HEAD_H } else { SUB_H } + 3.0 + row as f32 * m.line_h;
+                ui.scroll_to_rect(Rect::from_min_max(origin + vec2(0.0, y - m.line_h * 2.0), origin + vec2(1.0, y + m.line_h * 3.0)), None);
             }
             let start = tops.partition_point(|&t| t < vp.min.y).saturating_sub(1);
             let mut src = WithOwn { tabs, own: &mut me.own };
@@ -740,6 +902,9 @@ impl MultiTab {
                 let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(code.shrink2(vec2(1.0, 3.0))).id_salt(("mb-code", ex.id)));
                 ex.view.show(&mut cui, &mut ex.doc, m, &o);
                 crate::prof::mark(&mut prof, "multibuffer : éditeur");
+                if ex.view.has_focus() {
+                    gained = Some(i);
+                }
                 if ex.view.has_focus() && ex.doc.primary().head != before {
                     let c = ex.view.caret_screen;
                     ui.scroll_to_rect(Rect::from_min_max(c - vec2(0.0, m.line_h * 2.0), c + vec2(1.0, m.line_h)), None);
@@ -764,6 +929,25 @@ impl MultiTab {
                 crate::prof::mark(&mut prof, "multibuffer : projection");
             }
         });
+        // ---- un clic dans un extrait : Alt ajoute un curseur aux autres, sinon ils s'arrêtent.
+        if let Some(i) = gained {
+            let (pressed, alt) = ui.input(|inp| (inp.pointer.any_pressed(), inp.modifiers.alt));
+            if pressed && alt && (self.buf.grouped() || prev.is_some_and(|p| p != i)) {
+                self.buf.join(i, prev);
+            } else if pressed && self.buf.grouped() {
+                self.buf.dissolve(Some(i));
+            }
+            if !self.buf.grouped() {
+                for (j, ex) in self.buf.excerpts.iter_mut().enumerate() {
+                    if j != i && ex.view.has_focus() {
+                        ex.view.blur();
+                    }
+                }
+            }
+        }
+        if self.buf.grouped() && !opts.blocked && (gained.is_some() || ui.memory(|mem| mem.focused().is_none_or(|f| f == shared_id || self.buf.excerpts.iter().any(|e| e.view.focus_id == Some(f))))) {
+            cursors::hold_focus(ui, top, shared_id);
+        }
         if let Some((i, up)) = expand {
             let n = self.expand_lines;
             self.buf.expand(i, up, n, &mut WithOwn { tabs, own: &mut self.own });

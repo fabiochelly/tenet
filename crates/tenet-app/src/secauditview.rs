@@ -205,6 +205,7 @@ impl SecAuditView {
         let rect = Rect::from_center_size(screen.center(), size);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Area::new(Id::unique("secaudit-window")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            crate::widgets::capture_input(ui);
             ui.ctx().layer_painter(ui.layer_id()).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
             egui::Frame::new()
                 .fill(theme::SOLID)

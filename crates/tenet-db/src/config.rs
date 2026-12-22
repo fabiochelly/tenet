@@ -268,11 +268,65 @@ pub struct Config {
     pub settings: Settings,
     #[serde(default)]
     pub connections: Vec<Connection>,
+    /// Object storages (S3 and compatible), apart: nothing that speaks SQL ever sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub s3: Vec<S3Account>,
+}
+
+/// An S3 storage: AWS, or anything that speaks its protocol (Scaleway, OVH, R2, MinIO…).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3Account {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// `https://s3.fr-par.scw.cloud`; empty: AWS, from the region.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+    #[serde(default)]
+    pub region: String,
+    pub access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<Sealed>,
+    /// The only bucket shown: for keys that may not list the buckets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bucket: String,
+    /// `https://bucket.host/key` instead of `https://host/bucket/key`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtual_host: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub production: bool,
+}
+
+impl S3Account {
+    pub fn new(name: &str) -> Self {
+        Self {
+            id: new_id(),
+            name: name.to_string(),
+            group: String::new(),
+            endpoint: String::new(),
+            region: "eu-west-3".into(),
+            access_key: String::new(),
+            secret: None,
+            bucket: String::new(),
+            virtual_host: false,
+            read_only: false,
+            production: false,
+        }
+    }
+
+    /// The host, and the bucket if there is only one.
+    pub fn summary(&self) -> String {
+        let host = if self.endpoint.trim().is_empty() { format!("AWS {}", self.region) } else { self.endpoint.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string() };
+        if self.bucket.is_empty() { host } else { format!("{host}/{}", self.bucket) }
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { version: 1, settings: Settings::default(), connections: Vec::new() }
+        Self { version: 1, settings: Settings::default(), connections: Vec::new(), s3: Vec::new() }
     }
 }
 
@@ -489,6 +543,20 @@ mod tests {
         out.push('\n');
         assert_eq!(out, json);
         assert!(!out.contains("sqlite"));
+    }
+
+    #[test]
+    fn s3_account_round_trip() {
+        let mut c = Config::default();
+        assert!(!serde_json::to_string(&c).unwrap().contains("s3"));
+        let mut a = S3Account::new("sauvegardes");
+        a.endpoint = "https://s3.fr-par.scw.cloud/".into();
+        a.bucket = "crm".into();
+        a.secret = Some(Sealed("enc:v1:abc".into()));
+        assert_eq!(a.summary(), "s3.fr-par.scw.cloud/crm");
+        c.s3.push(a);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
     }
 
     #[test]

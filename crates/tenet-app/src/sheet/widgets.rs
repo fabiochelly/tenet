@@ -421,9 +421,6 @@ pub fn button_box(ui: &Ui, p: &Palette, kind: Kind, r: Rect, resp: &Response, en
     };
     let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
     let pt = ui.painter();
-    if resp.has_focus() {
-        pt.rect_stroke(r.expand(2.0), cr + 2, Stroke::new(2.0, alpha(p.prim, 0.45)), StrokeKind::Outside);
-    }
     pt.rect(r, cr, fade(fill), Stroke::new(1.0, fade(stroke)), StrokeKind::Inside);
     if kind != Kind::Outline && enabled {
         let inset = cr.nw.max(cr.ne) as f32;

@@ -1371,7 +1371,7 @@ impl Tests {
                         None => {
                             let (suite, idx) = &groups[g];
                             let collapsed = self.collapsed.contains(suite);
-                            crate::icons::paint(&p, if collapsed { crate::icons::Icon::ChevronRight } else { crate::icons::Icon::ChevronDown }, Rect::from_center_size(pos2(rect.left() + 10.0, cy), vec2(12.0, 12.0)), theme::FAINT);
+                            crate::icons::paint(&p, if collapsed { crate::icons::Icon::ChevronRight } else { crate::icons::Icon::ChevronDown }, Rect::from_center_size(pos2(rect.left() + 10.0, cy), vec2(12.0, 12.0)), theme::DECOR);
                             let st = group_state(idx.iter().map(|&i| r.results[i].status));
                             paint_state(&p, pos2(rect.left() + 27.0, cy), 5.5, st);
                             let name = if suite.is_empty() { file_name(&r.request.file).to_string() } else { suite.clone() };

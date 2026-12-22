@@ -204,7 +204,7 @@ fn bar(ui: &mut Ui, set: &mut ResultSet, state: &mut GridState, salt: u64, refus
         let (r, _) = ui.allocate_exact_size(vec2(16.0, 28.0), Sense::hover());
         icons::paint(ui.painter(), Icon::Funnel, icons::square(r.center(), 14.0), if set.view.filtering() { theme::ACCENT } else { theme::FAINT });
         let id = egui::Id::unique(("grid-filter", salt));
-        let edit = ui.add(egui::TextEdit::singleline(&mut set.view.text).id(id).hint_text("Filtrer les lignes (Ctrl+F)").desired_width(220.0));
+        let edit = ui.add(egui::TextEdit::singleline(&mut set.view.text).id(id).hint_text("Filtrer les lignes (Ctrl-F)").desired_width(220.0));
         if std::mem::take(&mut state.focus_filter) {
             edit.request_focus();
         }
@@ -281,7 +281,7 @@ fn bar(ui: &mut Ui, set: &mut ResultSet, state: &mut GridState, salt: u64, refus
                     if icon_button(ui, Icon::Plus, "Ajouter une ligne", true, Some(theme::GREEN)).clicked() {
                         add_row(set, state);
                     }
-                    ui.label(egui::RichText::new("modifiable").size(11.5).color(theme::GREEN)).on_hover_text("Double clic, Entrée ou F2 : modifier la cellule ; Ctrl+Suppr : NULL");
+                    ui.label(egui::RichText::new("modifiable").size(11.5).color(theme::GREEN)).on_hover_text("Double clic, Entrée ou F2 : modifier la cellule ; Ctrl-Suppr : NULL");
                 }
                 Some(why) if set.query.is_some() || matches!(set.editable, Editable::No(_)) => {
                     let (r, resp) = ui.allocate_exact_size(vec2(18.0, 28.0), Sense::hover());
@@ -862,14 +862,14 @@ fn cell_menu(resp: &egui::Response, set: &mut ResultSet, state: &mut GridState, 
         let what = if whole { format!("{} ligne{}", rows.len(), if rows.len() > 1 { "s" } else { "" }) } else { format!("{} × {} cellules", rows.len(), cols.len()) };
         ui.menu_button(format!("Copier en… ({what})"), |ui| {
             for (key, label, f) in COPY_FORMATS {
-                let shortcut = if key == copy_key.as_str() { "   Ctrl+C" } else if f == Format::SqlInsert { "   Ctrl+Maj+C" } else { "" };
+                let shortcut = if key == copy_key.as_str() { "   Ctrl-C" } else if f == Format::SqlInsert { "   Ctrl-Maj-C" } else { "" };
                 if ui.button(format!("Copier en {label}{shortcut}")).clicked() {
                     *action = Some(GridAction::Info(copy_as(ui.ctx(), set, state, f)));
                     ui.close();
                 }
             }
             ui.separator();
-            ui.label(egui::RichText::new("Ctrl+C copie en :").size(12.0).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("Ctrl-C copie en :").size(12.0).color(theme::TEXT_DIM));
             ui.horizontal_wrapped(|ui| {
                 for (key, label, _) in COPY_FORMATS {
                     if ui.selectable_label(copy_key.as_str() == key, label).clicked() {
@@ -895,7 +895,7 @@ fn cell_menu(resp: &egui::Response, set: &mut ResultSet, state: &mut GridState, 
                 start_edit(set, state, r, c);
                 ui.close();
             }
-            if ui.button("Mettre à NULL (Ctrl+Suppr)").clicked() {
+            if ui.button("Mettre à NULL (Ctrl-Suppr)").clicked() {
                 set_value(set, r, c, None);
                 ui.close();
             }

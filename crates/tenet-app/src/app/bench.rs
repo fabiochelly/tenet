@@ -290,7 +290,9 @@ impl Harness {
         let delay = run_delay_ms();
         let app = &mut self.app;
         let frame = &mut self.frame;
-        let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+        // Pas de carte graphique ici : egui 0.38 refuse que les textures soient oubliées.
+        out.textures_delta.clear();
         // La mise en triangles fait partie du coût d'une image (le dessin GPU, non).
         let _ = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let (carry_ms, carry_cpu) = std::mem::take(&mut self.carry);

@@ -817,7 +817,7 @@ fn show_inner(ui: &mut Ui, root: &Path, head: &Header, items: &[Hit], view: &mut
                     }
                     let cy = r.center().y;
                     let collapsed = view.collapsed.contains(&hit.path);
-                    icons::paint(pt, if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::from_center_size(pos2(r.min.x + 12.0, cy), vec2(12.0, 12.0)), theme::FAINT);
+                    icons::paint(pt, if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::from_center_size(pos2(r.min.x + 12.0, cy), vec2(12.0, 12.0)), theme::DECOR);
                     let name = hit.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     icons::paint_color(pt, icons::file_icon(&name), Rect::from_center_size(pos2(r.min.x + 32.0, cy), vec2(16.0, 16.0)));
                     // Compteur à droite.
@@ -1089,7 +1089,7 @@ mod tests {
                 let lines: Vec<&str> = text.split('\n').collect();
                 let spans = doc.highlight_lines(0..lines.len());
                 for _ in 0..2 {
-                    let _ = ctx.run_pass(egui::RawInput::default(), |ctx| {
+                    ctx.run_pass(egui::RawInput::default(), |ctx| {
                         let pt = ctx.layer_painter(egui::LayerId::background());
                         for (l, line) in lines.iter().enumerate() {
                             let n = line.chars().count();
@@ -1120,7 +1120,7 @@ mod tests {
                                 compared += 1;
                             }
                         }
-                    });
+                    }).textures_delta.clear();
                 }
             }
             assert!(compared > 50);

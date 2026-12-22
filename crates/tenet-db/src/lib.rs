@@ -8,6 +8,8 @@ pub mod intellij;
 pub mod load;
 pub mod multi;
 pub mod remote;
+pub mod s3;
+pub mod s3_transfer;
 pub mod ssh;
 pub mod structure;
 pub mod table_edit;

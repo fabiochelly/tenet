@@ -1,4 +1,5 @@
-//! Tokyo Night, as in biomerge: the interface colours, egui's style, and the SQL colours.
+//! Graphite, as the rest of Tenet: the interface colours, egui's style, and the SQL colours
+//! (Tokyo Night, as the code editor's).
 
 use egui::epaint::FontColorTransferFunction;
 use egui::{Color32, CornerRadius, Stroke, TextStyle};
@@ -9,27 +10,42 @@ const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-pub const BG: Color32 = rgb(0x1a1b26);
-pub const PANEL: Color32 = rgb(0x16161e);
-pub const RAISED: Color32 = rgb(0x1f2335);
-pub const INPUT: Color32 = rgb(0x14141b);
-pub const HOVER: Color32 = rgb(0x292e42);
-pub const BORDER: Color32 = rgb(0x2a2e42);
-pub const TEXT: Color32 = rgb(0xc0caf5);
-pub const TEXT_DIM: Color32 = rgb(0x8089b3);
-pub const FAINT: Color32 = rgb(0x565f89);
-pub const ACCENT: Color32 = rgb(0x7aa2f7);
+// Graphite : les valeurs de `tenet-app/src/theme.rs`, à garder égales (ce module ne dépend pas
+// de l'application).
+pub const BG: Color32 = rgb(0x14161d);
+pub const PANEL: Color32 = rgb(0x131419);
+pub const RAISED: Color32 = rgb(0x181a21);
+pub const INPUT: Color32 = rgb(0x111217);
+pub const HOVER: Color32 = rgb(0x292c36);
+pub const BORDER: Color32 = rgb(0x272a33);
+pub const BORDER_STRONG: Color32 = rgb(0x383c48);
+pub const TEXT: Color32 = rgb(0xededf0);
+pub const TEXT_DIM: Color32 = rgb(0x9b9da6);
+pub const FAINT: Color32 = rgb(0x7f828c);
+pub const ACCENT: Color32 = rgb(0x7480ee);
+/// Fond du bouton principal, sous un texte blanc.
+pub const ACCENT_FILL: Color32 = rgb(0x5e6ad2);
+pub const GREEN: Color32 = rgb(0x4cc38a);
+pub const ORANGE: Color32 = rgb(0xf0a45a);
+pub const ERROR: Color32 = rgb(0xf06a6f);
+pub const SELECTION: Color32 = rgb(0x31355c);
+pub const CURRENT_LINE: Color32 = rgb(0x07080a);
+// Teintes des types de données et des étiquettes.
 pub const CYAN: Color32 = rgb(0x7dcfff);
+pub const MYSQL: Color32 = rgb(0x5fa8dc);
 pub const TEAL: Color32 = rgb(0x2ac3de);
-pub const GREEN: Color32 = rgb(0x9ece6a);
-pub const ORANGE: Color32 = rgb(0xff9e64);
 pub const PURPLE: Color32 = rgb(0xbb9af7);
 pub const YELLOW: Color32 = rgb(0xe0af68);
-pub const ERROR: Color32 = rgb(0xf7768e);
 pub const PINK: Color32 = rgb(0xff007c);
-pub const OPERATOR: Color32 = rgb(0x89ddff);
-pub const SELECTION: Color32 = rgb(0x283457);
-pub const CURRENT_LINE: Color32 = rgb(0x1e2030);
+
+// Le code SQL garde Tokyo Night, comme le code de l'éditeur.
+const CODE_TEXT: Color32 = rgb(0xc0caf5);
+const CODE_FUNCTION: Color32 = rgb(0x7aa2f7);
+const CODE_STRING: Color32 = rgb(0x9ece6a);
+const CODE_NUMBER: Color32 = rgb(0xff9e64);
+const CODE_OPERATOR: Color32 = rgb(0x89ddff);
+const CODE_PUNCT: Color32 = rgb(0x8089b3);
+const CODE_COMMENT: Color32 = rgb(0x565f89);
 
 pub fn mix(base: Color32, over: Color32, amount: f32) -> Color32 {
     let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
@@ -41,16 +57,16 @@ pub fn syntax(kind: Kind) -> (Color32, bool) {
     match kind {
         Kind::Keyword => (PURPLE, false),
         Kind::Type => (TEAL, false),
-        Kind::Function => (ACCENT, false),
-        Kind::String => (GREEN, false),
-        Kind::Number => (ORANGE, false),
-        Kind::Comment => (FAINT, true),
+        Kind::Function => (CODE_FUNCTION, false),
+        Kind::String => (CODE_STRING, false),
+        Kind::Number => (CODE_NUMBER, false),
+        Kind::Comment => (CODE_COMMENT, true),
         Kind::QuotedIdent => (CYAN, false),
         Kind::Variable => (YELLOW, false),
-        Kind::Placeholder => (ORANGE, false),
-        Kind::Operator => (OPERATOR, false),
-        Kind::Punct => (TEXT_DIM, false),
-        Kind::Ident | Kind::Space => (TEXT, false),
+        Kind::Placeholder => (CODE_NUMBER, false),
+        Kind::Operator => (CODE_OPERATOR, false),
+        Kind::Punct => (CODE_PUNCT, false),
+        Kind::Ident | Kind::Space => (CODE_TEXT, false),
     }
 }
 

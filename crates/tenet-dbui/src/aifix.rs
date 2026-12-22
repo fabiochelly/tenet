@@ -347,7 +347,7 @@ pub fn show(ui: &mut Ui, fix: &mut AiFix, font_size: f32) -> Option<FixAction> {
             if fix.applied {
                 let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                 icons::paint(ui.painter(), Icon::Check, r, theme::GREEN);
-                ui.label(RichText::new(t("Requête remplacée dans l'éditeur (Ctrl+Z l'annule)")).size(12.5).color(theme::GREEN));
+                ui.label(RichText::new(t("Requête remplacée dans l'éditeur (Ctrl-Z l'annule)")).size(12.5).color(theme::GREEN));
             } else {
                 if labeled_button(ui, Icon::Edit, t("Remplacer la requête"), true).clicked() {
                     action = Some(FixAction::Replace);

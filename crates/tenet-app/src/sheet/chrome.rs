@@ -273,9 +273,6 @@ pub fn top_band(app: &mut App, ui: &mut Ui) {
                 2 => icons::not_equal(ui.painter(), g, 1.35, c),
                 _ => icons::paint(ui.painter(), Icon::Fx, Rect::from_center_size(r.center(), vec2(20.0, 17.0)), c),
             }
-            if resp.has_focus() {
-                ui.painter().rect_stroke(r, 4.0, Stroke::new(2.0, alpha(p.prim, 0.45)), StrokeKind::Inside);
-            }
             if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 match k {
                     0 => tab.filter.match_case = !tab.filter.match_case,

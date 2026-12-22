@@ -1734,8 +1734,8 @@ impl DockerTab {
             intents.push(Intent::Toggle(key.clone()));
             intents.push(Intent::Select(format!("project:{key}")));
         }
-        icons::paint(&pt, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0)), theme::FAINT);
-        icons::paint(&pt, Icon::Layers, Rect::from_center_size(pos2(x + 26.0, cy), vec2(15.0, 15.0)), if g.project.is_some() { theme::ACCENT_TEXT } else { theme::FAINT });
+        icons::paint(&pt, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::from_center_size(pos2(x + 6.0, cy), vec2(12.0, 12.0)), theme::DECOR);
+        icons::paint(&pt, Icon::Layers, Rect::from_center_size(pos2(x + 26.0, cy), vec2(15.0, 15.0)), if g.project.is_some() { theme::ACCENT_TEXT } else { theme::DECOR });
         let name = g.project.clone().unwrap_or_else(|| t("Autres conteneurs").to_string());
         let ng = pt.layout_no_wrap(name, widgets::semibold(13.5), theme::TEXT);
         let mut nx = x + 42.0;
@@ -2266,7 +2266,8 @@ impl DockerTab {
                 }
             });
         });
-        let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let free = widgets::enter_is_free(ctx);
+        let enter = free && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if modal.should_close() || cancel {
             self.confirm = None;
         } else if go || enter {

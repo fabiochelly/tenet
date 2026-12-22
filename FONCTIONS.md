@@ -82,6 +82,11 @@ Les fonctions sont classées par importance : ① le cœur, sans lequel Tenet n'
 ### 8. Multibuffer
 - Extraits de plusieurs fichiers modifiables en place dans un seul onglet (résultats de
   recherche, usages, problèmes, modifications git).
+- S'ouvre d'un bouton (ou `Ctrl-Alt-Maj-M`) depuis la fenêtre de recherche du projet.
+- Curseurs multiples d'un fichier à l'autre : occurrence suivante (`F4`), toutes les
+  occurrences (`Ctrl-J`), Alt-clic ; une saisie commune s'annule d'un coup partout.
+- Aperçu sur place : la déclaration (`Ctrl-I`, Ctrl-Maj-clic) ou les usages (`Ctrl-Alt-F7`) dans un encart
+  modifiable sous la ligne, sans quitter le fichier ; `Échap` le referme.
 
 ### 9. Exécuter, tester, déboguer
 - Scripts du projet (`F10`), lancement du fichier courant (`F5`).
@@ -110,6 +115,10 @@ Les fonctions sont classées par importance : ① le cœur, sans lequel Tenet n'
 - Grille de résultats modifiable (en transaction), EXPLAIN en arbre, export CSV / JSON / SQL /
   Markdown / Excel, sauvegarde et restauration, comparaison de structures.
 - Correction d'une requête en erreur par l'IA.
+- Stockage S3 (AWS, Scaleway, OVH, R2, MinIO…) : parcours des buckets, recherche récursive
+  (`*.pdf`), téléchargement et envoi en parallèle (gros fichiers par morceaux, fichiers identiques
+  passés), visibilité, liens de téléchargement temporaires ou permanents, taille d'une branche,
+  suppression récursive.
 
 ### 13. Déploiement et serveur distant
 - Déploiements SSH / SFTP : correspondances local / distant, envoi des fichiers non commités,

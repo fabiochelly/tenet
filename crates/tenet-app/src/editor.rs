@@ -616,6 +616,22 @@ pub struct EditorView {
     diag_card_shown: bool,
     /// L'éditeur avait le focus à l'image précédente.
     had_focus: bool,
+    /// Où cliquer dans le texte, et au bout de la barre horizontale.
+    #[cfg(test)]
+    pub spots: (Pos2, Pos2),
+    #[cfg(test)]
+    line_h: f32,
+    /// Hauteur de l'encart ouvert sous la ligne de `Document::pin` ; sa place à l'écran à la
+    /// dernière image ; l'amener à l'écran.
+    pub inset: Option<f32>,
+    pub inset_rect: Rect,
+    pub reveal_inset: bool,
+    gap: Gap,
+    /// L'identifiant egui qui reçoit le clavier.
+    pub focus_id: Option<egui::Id>,
+    /// Ses curseurs sont actifs sans qu'elle ait le clavier (curseurs multiples d'un
+    /// multibuffer).
+    pub shared_caret: bool,
     /// Temps passé dans l'éditeur à la dernière image (saisie + coloration + mise en page), en µs.
     pub frame_us: u64,
     pub page_lines: usize,
@@ -627,6 +643,8 @@ pub struct EditorView {
     pub index: Option<Arc<crate::project::ProjectIndex>>,
     /// Ctrl-clic : position dont il faut chercher la déclaration.
     pub goto_request: Option<usize>,
+    /// Ctrl-Maj-clic : la même, à montrer sur place (jamais depuis un extrait).
+    pub peek_request: Option<usize>,
     /// Ctrl-molette : pas de zoom demandé (+1 / -1).
     pub zoom_request: i32,
     /// Ctrl-molette en cours de cumul (voir `widgets::zoom_steps`).
@@ -722,6 +740,8 @@ pub struct EditorView {
     /// Glisser en colonne en cours (Alt ou bouton du milieu) : ligne et colonne visuelle de
     /// l'ancre.
     col_drag: Option<(usize, usize)>,
+    /// La souris s'est vraiment éloignée du clic : c'est un glissement.
+    col_moved: bool,
     /// Sélection en colonne au clavier : ancre et tête (ligne, colonne visuelle), et les
     /// sélections produites (si elles ont changé depuis, on repart du curseur).
     column: Option<((usize, usize), (usize, usize), Vec<Selection>)>,
@@ -840,6 +860,7 @@ impl Default for EditorView {
             soft_wrap: false,
             column_mode: false,
             col_drag: None,
+            col_moved: false,
             column: None,
             sticky: Default::default(),
             sticky_hits: Vec::new(),
@@ -869,6 +890,16 @@ impl Default for EditorView {
             replace_preview: None,
             diag_card_shown: false,
             had_focus: false,
+            #[cfg(test)]
+            spots: (Pos2::ZERO, Pos2::ZERO),
+            #[cfg(test)]
+            line_h: 0.0,
+            inset: None,
+            inset_rect: Rect::NOTHING,
+            reveal_inset: false,
+            gap: Gap::default(),
+            focus_id: None,
+            shared_caret: false,
             frame_us: 0,
             page_lines: 30,
             completion: None,
@@ -876,6 +907,7 @@ impl Default for EditorView {
             symbols: Default::default(),
             index: None,
             goto_request: None,
+            peek_request: None,
             zoom_request: 0,
             zoom_acc: 0.0,
             embedded: false,
@@ -1406,12 +1438,37 @@ fn git_bar_x(fold_zone: Rect) -> f32 {
 }
 
 /// Le bloc git sous la souris (barre ou triangle de la gouttière), s'il y en a un.
-fn git_change_at(doc: &Document, changes: &[tenet_core::diff::LineChange], p: Pos2, rect: Rect, fold_zone: Rect, line_h: f32, scroll_y: f32) -> Option<usize> {
+/// L'espace ouvert entre deux lignes pour un encart : `at`, sa place dans le contenu sans lui
+/// (points), et sa hauteur.
+#[derive(Clone, Copy, Debug, Default)]
+struct Gap {
+    at: f32,
+    h: f32,
+}
+
+impl Gap {
+    /// Le haut d'une rangée : `y` sans l'encart → avec.
+    fn top(self, y: f32) -> f32 {
+        if self.h > 0.0 && y > self.at - 0.5 { y + self.h } else { y }
+    }
+
+    /// Le bas d'une rangée : celle juste au-dessus de l'encart ne bouge pas.
+    fn bottom(self, y: f32) -> f32 {
+        if self.h > 0.0 && y > self.at + 0.5 { y + self.h } else { y }
+    }
+
+    /// L'inverse : dans l'encart, la rangée du dessus.
+    fn flat(self, y: f32) -> f32 {
+        if self.h <= 0.0 || y < self.at { y } else { (y - self.h).max(self.at - 0.5) }
+    }
+}
+
+fn git_change_at(doc: &Document, changes: &[tenet_core::diff::LineChange], p: Pos2, rect: Rect, fold_zone: Rect, line_h: f32, scroll_y: f32, gap: Gap) -> Option<usize> {
     let x = git_bar_x(fold_zone);
     if changes.is_empty() || p.x < x - 4.0 || p.x > x + 8.0 || p.y < rect.top() || p.y > rect.bottom() {
         return None;
     }
-    let fy = (p.y - rect.top() + scroll_y) / line_h;
+    let fy = gap.flat(p.y - rect.top() + scroll_y) / line_h;
     let row = fy.floor().max(0.0) as usize;
     let line = doc.vrow_to_line(row.min(doc.visible_vrows().saturating_sub(1))).0;
     // Les blocs pleins d'abord, puis un triangle proche de la frontière de lignes.
@@ -1545,11 +1602,33 @@ impl EditorView {
         self.reveal_cursor = true;
     }
 
+    /// L'espace de l'encart, sous la ligne où `Document::pin` se trouve maintenant.
+    fn place_gap(&mut self, doc: &Document, m: &Metrics) -> Gap {
+        self.gap = match (self.inset, doc.pin) {
+            (Some(h), Some(p)) => {
+                let line = doc.line_of(p.min(doc.rope.len_chars()));
+                Gap { at: (doc.line_to_vrow(line) + doc.line_rows(line)) as f32 * m.line_h, h }
+            }
+            _ => Gap::default(),
+        };
+        self.gap
+    }
+
     /// Défilement retrouvé (session) : sans animation, sans ramener le curseur.
     pub fn restore_scroll(&mut self, y: f32) {
         self.scroll.y = y.max(0.0);
         self.target.y = y.max(0.0);
         self.reveal_cursor = false;
+    }
+
+    #[cfg(test)]
+    pub fn line_height(&self) -> f32 {
+        self.line_h
+    }
+
+    #[cfg(test)]
+    pub fn scroll_x(&self) -> f32 {
+        self.target.x
     }
 
     pub fn scroll_y(&self) -> f32 {
@@ -1560,6 +1639,37 @@ impl EditorView {
     /// curseurs multiples) : il peut fermer la barre de recherche.
     pub fn escape_is_free(&self, doc: &Document) -> bool {
         self.had_focus && self.completion.is_none() && self.ghost.is_none() && self.doc_popup.is_none() && self.param_popup.is_none() && doc.sels.len() == 1
+    }
+
+    /// Une entrée clavier reçue en commun avec d'autres extraits (curseurs multiples d'un
+    /// multibuffer) : ni complétion ni modèles, qui n'ont de sens que pour un seul curseur.
+    /// Vrai si l'entrée a servi.
+    pub fn shared_event(&mut self, ui: &Ui, doc: &mut Document, event: &Event) -> bool {
+        use crate::commands::Cmd;
+        if let Event::Key { key, pressed: true, modifiers, .. } = event {
+            match crate::keymap::current().editor_command(*key, *modifiers) {
+                Some(Cmd::Complete | Cmd::EmmetExpand | Cmd::HttpRun) => return true,
+                None if *key == Key::Tab => {
+                    doc.indent(modifiers.shift);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let used = self.handle_event(ui, doc, event).0;
+        self.close_popups();
+        used
+    }
+
+    pub fn close_popups(&mut self) {
+        self.completion = None;
+        self.ghost = None;
+    }
+
+    /// Le clavier est parti ailleurs, sans que cette vue ait été dessinée depuis.
+    pub fn blur(&mut self) {
+        self.had_focus = false;
+        self.want_focus = false;
     }
 
     /// L'éditeur avait le clavier à la dernière image.
@@ -1743,7 +1853,7 @@ impl EditorView {
 
     /// Ligne et rangée affichée (dans la ligne) sous une ordonnée de l'écran.
     fn line_at_y(&self, doc: &Document, m: &Metrics, top: f32, y: f32) -> (usize, usize) {
-        let mut row = ((y - top + self.scroll.y) / m.line_h).floor().max(0.0) as usize;
+        let mut row = (self.gap.flat(y - top + self.scroll.y) / m.line_h).floor().max(0.0) as usize;
         // Les lignes de la proposition de l'IA décalent celles qui suivent.
         if let Some(g) = &self.ghost {
             let gl = doc.line_of(g.pos);
@@ -1883,7 +1993,8 @@ impl EditorView {
         // d'arrêt (clic : poser / retirer ; clic droit : leur menu).
         let bp_zone = Rect::from_min_max(pos2(rect.left() + gl.bookmark.0 - 2.0, rect.top()), pos2(rect.left() + gl.num_right + 3.0, rect.bottom()));
         let scroll_y = self.scroll.y;
-        let line_at = |doc: &Document, y: f32| doc.vrow_to_line((((y - rect.top() + scroll_y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
+        let gap = self.place_gap(doc, m);
+        let line_at = |doc: &Document, y: f32| doc.vrow_to_line(((gap.flat(y - rect.top() + scroll_y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
         let bp_right_click = opts.debuggable && !opts.blocked && response.secondary_clicked() && response.interact_pointer_pos().is_some_and(|p| bp_zone.contains(p));
         if bp_right_click && let Some(p) = response.interact_pointer_pos() {
             self.breakpoint_menu = Some((line_at(doc, p.y), p));
@@ -1917,6 +2028,11 @@ impl EditorView {
             });
         }
         let text_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.top()), rect.max);
+        #[cfg(test)]
+        {
+            self.line_h = m.line_h;
+            self.spots = (text_rect.min + vec2(30.0, 8.0), pos2(rect.right() - 4.0, full.bottom() + 8.0));
+        }
         let gutter = Rect::from_min_max(rect.min, pos2(text_rect.left(), rect.bottom()));
         let fold_zone = Rect::from_min_max(pos2(gutter.left() + gl.fold_left, gutter.top()), gutter.max);
         let run_zone = Rect::from_min_max(pos2(gutter.left() + blame_w, gutter.top()), pos2(gutter.left() + blame_w + run_w, gutter.bottom()));
@@ -1963,13 +2079,15 @@ impl EditorView {
             self.hover = None;
         }
         self.link_word = None;
-        if (opts.hover_docs || opts.debug_hover || ctrl) && !over_doc {
+        // Avec Maj, le clic montre la déclaration sur place : le nom se souligne aussi.
+        let link = ctrl || (!self.embedded && ui.input(|i| i.modifiers.command && i.modifiers.shift && !i.modifiers.alt));
+        if (opts.hover_docs || opts.debug_hover || link) && !over_doc {
             let buttons = ui.input(|i| i.pointer.any_down());
             match pointer.filter(|_| !buttons) {
                 Some(p) => {
                     let pos = self.pos_at(ui, doc, m, text_rect, p);
                     let word = doc.word_at_most(pos, 256);
-                    if ctrl {
+                    if link {
                         self.link_word = word.clone().filter(|w| !w.is_empty() && doc.rope.get_char(w.start).is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$'));
                     }
                     let same_word = self.hover.is_some_and(|(h, _, _)| doc.word_at_most(h, 256) == word);
@@ -1985,14 +2103,16 @@ impl EditorView {
                     }
                     if let Some((h, since, asked)) = &mut self.hover
                         && !*asked
-                        && (!self.diag_card_shown || opts.debug_hover)
                     {
                         let wait = Duration::from_millis(if ctrl { 150 } else { 450 });
-                        if since.elapsed() >= wait {
+                        let left = wait.saturating_sub(since.elapsed());
+                        if !left.is_zero() {
+                            // Même sous une bulle de diagnostic : c'est celle de l'image
+                            // précédente, la souris vient peut-être de la quitter.
+                            ui.ctx().request_repaint_after(left);
+                        } else if !self.diag_card_shown || opts.debug_hover {
                             *asked = true;
                             self.hover_request = Some((*h, ctrl));
-                        } else {
-                            ui.ctx().request_repaint_after(wait - since.elapsed());
                         }
                     }
                 }
@@ -2145,7 +2265,7 @@ impl EditorView {
             let lead = text.chars().take_while(|c| c.is_whitespace() && *c != '\n').count();
             doc.set_cursor(doc.line_start(line) + lead, false);
             self.drag_anchor = None;
-            let y = doc.line_to_vrow(line) as f32 * m.line_h - i as f32 * m.line_h;
+            let y = gap.top(doc.line_to_vrow(line) as f32 * m.line_h) - i as f32 * m.line_h;
             self.scroll_to(y.max(0.0), opts.smooth_scroll);
         }
         if pressed && sticky_press.is_none() && let Some(p) = pointer.filter(|p| rect.contains(*p) && on_top(p)) {
@@ -2153,9 +2273,9 @@ impl EditorView {
                 ui.memory_mut(|mem| mem.request_focus(id));
             }
             self.completion = None;
-            let git_hit = git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y);
+            let git_hit = git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y, gap);
             // La ligne sous la souris, sans le décalage de la proposition (comme la gouttière).
-            let click_line = doc.vrow_to_line((((p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
+            let click_line = doc.vrow_to_line(((gap.flat(p.y - rect.top() + self.scroll.y) / m.line_h).floor().max(0.0) as usize).min(doc.visible_vrows().saturating_sub(1))).0;
             let run_hit = run_zone.contains(p).then_some(click_line).filter(|l| opts.run_lines.contains(l) || opts.tests.iter().any(|t| t.0 == *l) || opts.revert_lines.contains(l));
             // La pastille d'un diagnostic : toute la hauteur de la ligne, un peu de marge.
             let dot_x = rect.left() + gl.diag_x;
@@ -2169,21 +2289,21 @@ impl EditorView {
             if let Some((line, up)) = mark_hit {
                 gutter_click = true;
                 let row = doc.line_to_vrow(line);
-                self.inherit_click = Some((line, up, pos2(p.x - 8.0, rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
+                self.inherit_click = Some((line, up, pos2(p.x - 8.0, rect.top() + gap.bottom((row + 1) as f32 * m.line_h) - self.scroll.y)));
             } else if let Some(line) = run_hit {
                 gutter_click = true;
                 if opts.revert_lines.contains(&line) {
                     self.revert_click = Some(line);
                 } else if opts.tests.iter().any(|t| t.0 == line) {
                     let row = doc.line_to_row(line);
-                    self.test_click = Some((line, pos2(run_zone.left(), rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
+                    self.test_click = Some((line, pos2(run_zone.left(), rect.top() + gap.bottom((row + 1) as f32 * m.line_h) - self.scroll.y)));
                 } else {
                     self.http_run = Some(line);
                 }
             } else if let Some(line) = diag_hit {
                 gutter_click = true;
                 let row = doc.line_to_vrow(line);
-                self.diag_click = Some((line, pos2(dot_x - 6.0, rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y)));
+                self.diag_click = Some((line, pos2(dot_x - 6.0, rect.top() + gap.bottom((row + 1) as f32 * m.line_h) - self.scroll.y)));
             } else if let Some(i) = git_hit {
                 gutter_click = true;
                 // La fenêtre s'ouvre sous le bloc : bord bas de sa dernière ligne.
@@ -2191,7 +2311,7 @@ impl EditorView {
                 let last = c.lines.end.max(c.lines.start + 1) - 1;
                 let last = last.min(doc.len_lines().saturating_sub(1));
                 let row = doc.line_to_vrow(last) + doc.line_rows(last) - 1;
-                let bottom = rect.top() + (row + 1) as f32 * m.line_h - self.scroll.y;
+                let bottom = rect.top() + gap.bottom((row + 1) as f32 * m.line_h) - self.scroll.y;
                 self.git_click = Some((i, pos2(p.x, bottom)));
             } else if opts.debuggable && bp_zone.contains(p) {
                 gutter_click = true;
@@ -2213,6 +2333,10 @@ impl EditorView {
                 if modifiers.command && !modifiers.shift {
                     doc.set_cursor(pos, false);
                     self.goto_request = Some(pos);
+                    self.drag_anchor = None;
+                } else if modifiers.command && modifiers.shift && !modifiers.alt && !self.embedded {
+                    doc.set_cursor(pos, false);
+                    self.peek_request = Some(pos);
                     self.drag_anchor = None;
                 } else if modifiers.alt || self.column_mode {
                     // Alt-clic : un curseur de plus ; Alt-glisser (ou glisser en mode colonne) :
@@ -2270,8 +2394,10 @@ impl EditorView {
         let any_down = ui.input(|i| i.pointer.primary_down() || i.pointer.button_down(egui::PointerButton::Middle));
         if let (Some(anchor), Some(p), true) = (self.col_drag, pointer, any_down) {
             let head = self.column_at(ui, doc, m, text_rect, p);
-            // Un simple Alt-clic (sans bouger) garde son curseur ajouté.
-            if head != anchor {
+            // Un Alt-clic garde son curseur ajouté, même si la main a tremblé : le rectangle
+            // commence avec un vrai glissement (et suit ensuite la souris, même revenue).
+            self.col_moved |= ui.input(|i| i.pointer.press_origin()).is_none_or(|o| o.distance(p) > 6.0);
+            if self.col_moved && head != anchor {
                 doc.select_column(anchor, head);
             }
             if p.y < text_rect.top() || p.y > text_rect.bottom() {
@@ -2284,6 +2410,7 @@ impl EditorView {
         }
         if !any_down {
             self.col_drag = None;
+            self.col_moved = false;
         }
         if response.dragged()
             && let (Some(anchor), Some(p)) = (self.drag_anchor, pointer)
@@ -2363,9 +2490,11 @@ impl EditorView {
         // ---- clavier
         let focused = ui.memory(|mem| mem.has_focus(id));
         self.had_focus = focused;
+        self.focus_id = Some(id);
         if focused {
             ui.memory_mut(|mem| mem.set_focus_lock_filter(id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
-            let events = ui.input(|i| i.events.clone());
+            // Un dialogue ou un menu est ouvert : rien de ce qui se tape n'est pour le document.
+            let events = if opts.blocked { Vec::new() } else { ui.input(|i| i.events.clone()) };
             let mut typed = false;
             for event in &events {
                 // Échap arrête l'autocomplétion par l'IA, quoi qu'il ferme par ailleurs.
@@ -2439,14 +2568,24 @@ impl EditorView {
         crate::prof::mark(&mut sp, "clavier");
         // ---- défilement : curseur principal visible, bornes, animation
         let rows = doc.visible_vrows();
-        let content_h = rows as f32 * m.line_h;
+        let gap = self.place_gap(doc, m);
+        let content_h = rows as f32 * m.line_h + gap.h;
+        if std::mem::take(&mut self.reveal_inset) && gap.h > 0.0 {
+            // L'encart entier si possible, sous quelques lignes de son contexte.
+            let (top, bottom) = (gap.at - 4.0 * m.line_h, gap.at + gap.h + m.line_h);
+            if bottom > self.target.y + rect.height() {
+                self.target.y = (bottom - rect.height()).min(top).max(0.0);
+            } else if top < self.target.y {
+                self.target.y = top.max(0.0);
+            }
+        }
         let max_y = if self.embedded { 0.0 } else { (content_h - text_rect.height() * 0.5).max(0.0) };
         let max_x = (content_w - text_rect.width()).max(0.0);
         if self.reveal_cursor {
             self.reveal_cursor = false;
             let (line, col) = doc.line_col(doc.primary().head);
             let (_, k) = doc.vrow_of(doc.primary().head);
-            let y = (doc.line_to_vrow(line) + k) as f32 * m.line_h;
+            let y = gap.top((doc.line_to_vrow(line) + k) as f32 * m.line_h);
             let margin = m.line_h * 3.0;
             if y < self.target.y + margin.min(text_rect.height() / 3.0) {
                 self.target.y = y - margin;
@@ -2498,7 +2637,7 @@ impl EditorView {
         let vbar = (!self.embedded).then(|| self.vertical_scrollbar_input(ui, full, rect, max_y, content_h, opts.smooth_scroll, &magnet));
         if let Some(line) = self.magnet_hit.take() {
             let (line, col) = line;
-            let y = doc.line_to_vrow(line) as f32 * m.line_h - (rect.height() - m.line_h) / 2.0;
+            let y = gap.top(doc.line_to_vrow(line) as f32 * m.line_h) - (rect.height() - m.line_h) / 2.0;
             self.scroll_to(y.clamp(0.0, max_y.max(0.0)), opts.smooth_scroll);
             let p = doc.pos(line, col);
             doc.set_cursor(p, false);
@@ -2577,8 +2716,9 @@ impl EditorView {
         // ---- lignes visibles
         let painter = ui.painter_at(full);
         painter.rect_filled(full, CornerRadius::ZERO, theme::EDITOR_BG);
-        let first_row = (self.scroll.y / m.line_h).floor() as usize;
-        let last_row = (first_row + (rect.height() / m.line_h).ceil() as usize + 1).min(rows);
+        let first_row = (gap.flat(self.scroll.y) / m.line_h).floor() as usize;
+        let last_row = ((gap.flat(self.scroll.y + rect.height()) / m.line_h).ceil() as usize + 1).min(rows);
+        self.inset_rect = if gap.h > 0.0 { Rect::from_min_size(pos2(rect.left(), rect.top() + gap.at - self.scroll.y), vec2(rect.width(), gap.h)) } else { Rect::NOTHING };
         // Lignes visibles et la rangée affichée où chacune commence (une ligne coupée en prend
         // plusieurs ; sans retour à la ligne, une par ligne).
         let mut lines: Vec<usize> = Vec::new();
@@ -2776,8 +2916,8 @@ impl EditorView {
             _ => 0.0,
         };
         let member_rect = member.map(|(a, b)| {
-            let top = rect.top() + doc.line_to_vrow(a) as f32 * m.line_h - self.scroll.y;
-            let bottom = rect.top() + (doc.line_to_vrow(b) + doc.line_rows(b)) as f32 * m.line_h - self.scroll.y + ghost_shift(b);
+            let top = rect.top() + gap.top(doc.line_to_vrow(a) as f32 * m.line_h) - self.scroll.y;
+            let bottom = rect.top() + gap.bottom((doc.line_to_vrow(b) + doc.line_rows(b)) as f32 * m.line_h) - self.scroll.y + ghost_shift(b);
             Rect::from_min_max(pos2(text_rect.left() - MEMBER_OVERHANG, top.round()), pos2(text_rect.right() - 4.0, bottom.round()))
         });
         let member_level = member.and_then(|(a, b)| (a..=b.min(a + 50)).find_map(|l| line_indent(doc, l))).map_or(0, |v| v / tab);
@@ -2860,7 +3000,7 @@ impl EditorView {
         self.color_hits.clear();
         LineGalleys::with(|g| g.begin(ui, &m.font));
         for (i, &line) in lines.iter().enumerate() {
-            let y = rect.top() + line_vrows[i] as f32 * m.line_h - self.scroll.y + ghost_shift(line);
+            let y = rect.top() + gap.top(line_vrows[i] as f32 * m.line_h) - self.scroll.y + ghost_shift(line);
             // Ligne coupée (retour à la ligne) : ses rangées, et le bas de la dernière.
             let breaks = &line_breaks[i];
             let nrows = breaks.rows();
@@ -2995,7 +3135,7 @@ impl EditorView {
                 let k = if active { 1.0 } else { 0.5 };
                 let (c0, c1) = (theme::SQL_SPINE_TOP, theme::SQL_SPINE_BOTTOM);
                 if b.first == i {
-                    let y1 = rect.top() + (line_vrows[b.last] + doc.line_rows(lines[b.last])) as f32 * m.line_h - self.scroll.y + ghost_shift(lines[b.last]);
+                    let y1 = rect.top() + gap.bottom((line_vrows[b.last] + doc.line_rows(lines[b.last])) as f32 * m.line_h) - self.scroll.y + ghost_shift(lines[b.last]);
                     let x = (text_rect.left() + pad - self.scroll.x + b.col as f32 * m.char_w - m.char_w * 1.2).max(text_rect.left() + 3.0);
                     let (top, bottom) = (y + 4.0, y1 - 4.0);
                     for (w, a) in [(14.0, 0.035), (7.0, 0.09), (2.0, 1.0)] {
@@ -3256,7 +3396,7 @@ impl EditorView {
                 let x = tail_x + m.char_w * 2.0;
                 let r = Rect::from_min_size(pos2(x, tail_y + (m.line_h - g.size().y) / 2.0), g.size());
                 let resp = ui.interact(r.expand(2.0), ui.scope_id().with(("usages", line)), if opts.blocked { Sense::hover() } else { Sense::click() });
-                let color = if resp.hovered() { theme::ACCENT_TEXT } else if n == 0 { theme::INLAY_TEXT.gamma_multiply(0.6) } else { theme::INLAY_TEXT };
+                let color = if resp.hovered() { theme::ACCENT_TEXT } else { theme::INLAY_TEXT };
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     text_painter.hline(r.x_range(), r.bottom(), Stroke::new(1.0, color.gamma_multiply(0.6)));
@@ -3444,14 +3584,15 @@ impl EditorView {
                 spark_at = Some(pos2(x_of(line_len), row_y(line_len) + m.line_h / 2.0));
             }
             // Curseurs
-            if focused || doc.sels.len() > 1 {
+            let live = focused || self.shared_caret;
+            if live || doc.sels.len() > 1 {
                 for s in &doc.sels {
                     if s.head >= line_start && s.head <= line_start + line_len && doc.line_of(s.head) == line {
                         let x = x_of(s.head - line_start);
                         let ry = row_y(s.head - line_start);
                         // Trait fin qui déborde un peu de la ligne en haut et en bas.
                         let r = Rect::from_min_size(pos2(x - 0.75, ry - m.line_h * 0.06), vec2(1.5, m.line_h * 1.12));
-                        text_painter.rect_filled(r, CornerRadius::ZERO, if focused { theme::CARET } else { theme::FAINT });
+                        text_painter.rect_filled(r, CornerRadius::ZERO, if live { theme::CARET } else { theme::FAINT });
                     }
                 }
             }
@@ -3634,18 +3775,17 @@ impl EditorView {
         if !opts.git_changes.is_empty() {
             let x = git_bar_x(fold_zone);
             let gp = painter.with_clip_rect(Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(fold_zone.right(), rect.bottom())));
-            let first_row = (self.scroll.y / m.line_h).floor().max(0.0) as usize;
-            let last_row = first_row + (rect.height() / m.line_h).ceil() as usize + 1;
+            let last_row = (gap.flat(self.scroll.y + rect.height()) / m.line_h).ceil() as usize + 1;
             let y_of = |line: usize| {
                 let l = line.min(doc.len_lines().saturating_sub(1));
-                rect.top() + doc.line_to_vrow(l) as f32 * m.line_h - self.scroll.y + if line >= doc.len_lines() { doc.line_rows(l) as f32 * m.line_h } else { 0.0 }
+                rect.top() + gap.top(doc.line_to_vrow(l) as f32 * m.line_h) - self.scroll.y + if line >= doc.len_lines() { doc.line_rows(l) as f32 * m.line_h } else { 0.0 }
             };
             // Bas d'une ligne : sous sa dernière rangée.
             let bottom_of = |line: usize| {
                 let l = line.min(doc.len_lines().saturating_sub(1));
-                rect.top() + (doc.line_to_vrow(l) + doc.line_rows(l)) as f32 * m.line_h - self.scroll.y
+                rect.top() + gap.bottom((doc.line_to_vrow(l) + doc.line_rows(l)) as f32 * m.line_h) - self.scroll.y
             };
-            let hovered = hover_p.and_then(|p| git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y));
+            let hovered = hover_p.and_then(|p| git_change_at(doc, opts.git_changes, p, rect, fold_zone, m.line_h, self.scroll.y, gap));
             for (i, c) in opts.git_changes.iter().enumerate() {
                 let (r0, r1) = (doc.line_to_vrow(c.lines.start.min(doc.len_lines().saturating_sub(1))), doc.line_to_vrow(c.lines.end.saturating_sub(1).min(doc.len_lines().saturating_sub(1))));
                 if r1 + 1 < first_row || r0 > last_row {
@@ -3683,7 +3823,7 @@ impl EditorView {
                 .enumerate()
                 .map(|(i, l)| {
                     let end = l.scope.end.min(last_line);
-                    let bottom = (doc.line_to_vrow(end) + doc.line_rows(end)) as f32 * m.line_h - self.scroll.y;
+                    let bottom = gap.bottom((doc.line_to_vrow(end) + doc.line_rows(end)) as f32 * m.line_h) - self.scroll.y;
                     sticky::top_of(i, m.line_h, bottom)
                 })
                 .collect();
@@ -3731,7 +3871,7 @@ impl EditorView {
         if self.completion.is_some() {
             let head = doc.primary().head;
             let (row, _) = screen_of(doc, head);
-            let top = rect.top() + row as f32 * m.line_h - self.scroll.y;
+            let top = rect.top() + gap.top(row as f32 * m.line_h) - self.scroll.y;
             let prefix_chars = self.completion.as_ref().map_or(0, |c| c.prefix_chars);
             let from = head.saturating_sub(prefix_chars).max(doc.line_start(doc.line_of(head)));
             let (_, scol) = screen_of(doc, from);
@@ -3754,7 +3894,7 @@ impl EditorView {
                         continue;
                     }
                     let ((row, s0), (row1, s1)) = (screen_of(doc, doc.pos(l0, c0)), screen_of(doc, doc.pos(l1, c1)));
-                    let y = rect.top() + row as f32 * m.line_h - self.scroll.y;
+                    let y = rect.top() + gap.top(row as f32 * m.line_h) - self.scroll.y;
                     let x0 = text_rect.left() + pad - self.scroll.x + s0 as f32 * m.char_w;
                     let x1 = if row1 == row { text_rect.left() + pad - self.scroll.x + s1 as f32 * m.char_w } else { text_rect.right() - pad };
                     let fr = Rect::from_min_max(pos2(x0 - 2.0, y + 1.0), pos2(x1.max(x0 + 2.0) + 2.0, y + m.line_h - 1.0));
@@ -3769,7 +3909,7 @@ impl EditorView {
         let char_pos = |pos: usize| {
             let (row, scol) = screen_of(doc, pos);
             let x = text_rect.left() + pad - self.scroll.x + scol as f32 * m.char_w;
-            (x, rect.top() + row as f32 * m.line_h - self.scroll.y)
+            (x, rect.top() + gap.top(row as f32 * m.line_h) - self.scroll.y)
         };
         let bounds = full;
         {
@@ -3893,7 +4033,13 @@ impl EditorView {
             self.vertical_scrollbar(ui, vbar, doc, rect, m, opts, max_y, content_h);
         }
         if hbar {
-            self.horizontal_scrollbar(ui, full, rect, text_rect, max_x);
+            let strip = Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max);
+            ui.painter_at(strip).rect_filled(strip, 0.0, theme::EDITOR_BG);
+            self.horizontal_scrollbar(ui, Rect::from_min_max(pos2(text_rect.left(), rect.bottom()), pos2(rect.right(), full.bottom())), text_rect.width(), max_x);
+        } else if self.embedded && !wrapping && max_x > 0.0 {
+            // Un extrait : une barre fine sous son cadre, dans l'écart avec le suivant.
+            let lane = Rect::from_min_max(pos2(text_rect.left(), full.bottom() + 4.0), pos2(rect.right(), full.bottom() + 12.0));
+            self.horizontal_scrollbar(ui, lane, text_rect.width(), max_x);
         }
         if self.zoom_request != 0 {
             ui.ctx().request_repaint();
@@ -3908,6 +4054,12 @@ impl EditorView {
     /// Une bulle de diagnostic est affichée sous la souris.
     pub fn diag_card_shown(&self) -> bool {
         self.diag_card_shown
+    }
+
+    /// La bulle de documentation est à l'écran (dernière image).
+    #[cfg(test)]
+    pub fn doc_shown(&self) -> bool {
+        self.doc_rect.is_positive()
     }
 
     /// La position survolée par la souris (dans le texte), s'il y en a une.
@@ -4264,16 +4416,14 @@ impl EditorView {
         }
     }
 
-    fn horizontal_scrollbar(&mut self, ui: &Ui, full: Rect, rect: Rect, text_rect: Rect, max_x: f32) {
-        let lane = Rect::from_min_max(pos2(text_rect.left(), rect.bottom()), pos2(rect.right(), full.bottom()));
-        let painter = ui.painter_at(Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max));
-        painter.rect_filled(Rect::from_min_max(pos2(full.left(), rect.bottom()), full.max), 0.0, theme::EDITOR_BG);
+    fn horizontal_scrollbar(&mut self, ui: &Ui, lane: Rect, text_w: f32, max_x: f32) {
+        let painter = ui.painter_at(lane.intersect(ui.clip_rect()));
         if max_x <= 0.0 {
             return;
         }
         let r = ui.interact(lane, ui.scope_id().with("hscroll"), Sense::click_and_drag());
         let hot = r.hovered() || r.dragged();
-        let tw = (lane.width() * text_rect.width() / (text_rect.width() + max_x)).max(30.0);
+        let tw = (lane.width() * text_w / (text_w + max_x)).max(30.0);
         let tx = lane.left() + (lane.width() - tw) * (self.scroll.x / max_x);
         let thumb = Rect::from_min_size(pos2(tx, lane.top() + 2.0), vec2(tw, lane.height() - 4.0));
         if r.drag_started()
@@ -5214,10 +5364,10 @@ mod galley_tests {
         let job = |t: &str| LayoutJob::simple(t.to_string(), FontId::monospace(14.0), Color32::WHITE, f32::INFINITY);
         let mut frame = |cache: &mut LineGalleys, text: Option<&str>| {
             let mut out = None;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 cache.begin(ui, &font);
                 out = text.map(|t| cache.layout(ui, job(t)));
-            });
+            }).textures_delta.clear();
             out
         };
         let a = frame(&mut cache, Some("$a = 1;")).unwrap();
@@ -5269,7 +5419,7 @@ mod one_pass_tests {
                 let lines: Vec<&str> = text.split('\n').collect();
                 let spans = doc.highlight_lines(0..lines.len());
                 for _ in 0..2 {
-                    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ctx.run_ui(egui::RawInput::default(), |ui| {
                         let m = Metrics::new(ui, 14.0, 1.5);
                         for (l, line) in lines.iter().enumerate() {
                             let n = line.chars().count();
@@ -5348,7 +5498,7 @@ mod one_pass_tests {
                                 compared += 1;
                             }
                         }
-                    });
+                    }).textures_delta.clear();
                 }
             }
         }
@@ -6080,13 +6230,13 @@ mod completion_tests {
                 }
                 let mut r = Rect::NOTHING;
                 let mut above = None;
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
                     if view.completion.is_some() {
                         let layer = egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("completion"));
                         r = view.paint_completion(ui.ctx(), layer, doc, &metrics, 300.0, (400.0, 418.0), bounds);
                         above = view.completion.as_ref().and_then(|c| c.above);
                     }
-                });
+                }).textures_delta.clear();
                 // Une frappe filtre la liste : ce qui y était et garde le mot tapé y reste (sans
                 // attendre que l'analyse ou le serveur le redonnent).
                 let word: String = {

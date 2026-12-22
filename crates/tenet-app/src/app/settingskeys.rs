@@ -474,7 +474,7 @@ fn aurora(ui: &mut Ui, p: &mut KeyPicker, m: &Model, present: &[String], width: 
             let g = truncated(pt, name_job(k, &m.words, FontId::monospace(12.5), if sel { Color32::WHITE } else { theme::TEXT }), card.width() - 24.0 - check_w);
             at(pt, card.min.x + 12.0, card.center().y, g);
             if here {
-                icons::paint(pt, Icon::Check, Rect::from_center_size(pos2(card.max.x - 14.0, card.center().y), vec2(11.0, 11.0)), if sel { theme::ACCENT_TEXT } else { theme::FAINT });
+                icons::paint(pt, Icon::Check, Rect::from_center_size(pos2(card.max.x - 14.0, card.center().y), vec2(11.0, 11.0)), if sel { theme::ACCENT_TEXT } else { theme::DECOR });
             }
             row_events(ui, p, i, r, &resp, k, present, &mut picked);
         }
@@ -578,7 +578,7 @@ fn detail_body(ui: &mut Ui, k: &'static KeyDoc, g: usize, present: &[String], w:
     if here {
         let note = pt.layout_no_wrap(t("déjà présente").to_string(), FontId::proportional(11.5), theme::FAINT);
         let x = r.max.x + 20.0 + widgets::key_cap(&pt, 0.0, -1000.0, "Entrée").width();
-        icons::paint(&pt, Icon::Check, Rect::from_center_size(pos2(x + 5.0, r.center().y), vec2(10.0, 10.0)), theme::FAINT);
+        icons::paint(&pt, Icon::Check, Rect::from_center_size(pos2(x + 5.0, r.center().y), vec2(10.0, 10.0)), theme::DECOR);
         at(&pt, x + 14.0, r.center().y, note);
     }
     resp.clicked().then(|| pick(k, present))

@@ -146,6 +146,7 @@ impl RebaseDialog {
         let screen = ctx.content_rect();
         let width = 780.0f32.min(screen.width() - 40.0);
         egui::Area::new(egui::Id::unique("tenet-rebase")).anchor(Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.08)).order(egui::Order::Foreground).show(ctx, |ui| {
+            crate::widgets::capture_input(ui);
             frame().show(ui, |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);

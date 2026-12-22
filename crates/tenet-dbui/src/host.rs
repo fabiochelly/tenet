@@ -4,6 +4,8 @@
 
 use std::sync::{Arc, RwLock};
 
+use egui::{Painter, Rect, Shape};
+
 /// What a running answer has said so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -21,7 +23,35 @@ pub trait AiRun: Send {
     fn cancel(&self);
 }
 
+/// The measures of a tab in the style chosen in Tenet's settings.
+#[derive(Clone, Copy, Debug)]
+pub struct TabLook {
+    pub height: f32,
+    pub gap: f32,
+    /// The names of the other tabs fade further back.
+    pub quiet: bool,
+}
+
+/// A tab whose background is to be drawn.
+pub struct TabPaint {
+    pub rect: Rect,
+    pub bar: Rect,
+    pub active: bool,
+    /// 0 to 1.
+    pub hover: f32,
+    /// The tab before this one is the active one (or there is none).
+    pub prev_active: bool,
+    /// The middle of the name, across.
+    pub name_center: f32,
+}
+
 pub trait Host: Send + Sync {
+    fn tab_look(&self) -> TabLook;
+    /// Where a tab goes in its bar.
+    fn place_tab(&self, r: Rect, bar: Rect) -> Rect;
+    fn paint_tab(&self, pt: &Painter, tab: &TabPaint);
+    /// What the style puts behind all the tabs (`span`), if anything.
+    fn tabs_ground(&self, span: Rect, active: Option<Rect>, bar: Rect, clip: Rect) -> Option<Shape>;
     /// A text of the interface in the chosen language (the French text when unknown).
     fn tr(&self, fr: &'static str) -> &'static str;
     /// Who answers: « Tenet » (local model), « Gemini », « Claude ».

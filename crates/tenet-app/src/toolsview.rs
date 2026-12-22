@@ -241,8 +241,6 @@ impl ToolsView {
             self.refresh(ctx);
         }
         let screen = ctx.content_rect();
-        let veil = egui::LayerId::new(egui::Order::Foreground, Id::unique("tools-veil"));
-        ctx.layer_painter(veil).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
         let size = vec2(820.0f32.min(screen.width() - 40.0), 720.0f32.min(screen.height() - 40.0));
         let rect = Rect::from_center_size(screen.center(), size);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -251,6 +249,9 @@ impl ToolsView {
         let mut visit: Option<&'static str> = None;
         let versions = self.versions.lock().map(|m| m.clone()).unwrap_or_default();
         egui::Area::new(Id::unique("tools-window")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            widgets::capture_input(ui);
+            // Voile derrière la fenêtre, dans son calque : toujours dessous, jamais par-dessus.
+            ui.ctx().layer_painter(ui.layer_id()).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
             egui::Frame::new()
                 .fill(theme::SOLID)
                 .stroke(Stroke::new(1.0, theme::BORDER_STRONG))

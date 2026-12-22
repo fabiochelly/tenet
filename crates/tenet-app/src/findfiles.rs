@@ -60,6 +60,8 @@ pub struct FindFiles {
     /// change pas : celles de la liste (par résultat) et celles de l'aperçu (par ligne).
     list_galleys: Galleys,
     preview_galleys: Galleys,
+    /// Multibuffer demandé : il s'ouvre dès que la recherche est finie.
+    multi: bool,
 }
 
 /// La liste mise à plat : (en-tête de fichier ?, indice du résultat), le haut de chaque ligne,
@@ -108,6 +110,8 @@ pub enum Outcome {
     Open(PathBuf, usize, usize),
     /// Tout montrer dans un onglet ; `apply` : remplacer aussitôt.
     Tab { q: Query, replace: Option<String>, scope: Option<PathBuf>, apply: bool },
+    /// Tous les résultats dans un multibuffer : le texte cherché, les résultats.
+    Multibuffer(String, Vec<Hit>),
 }
 
 /// La pause de frappe avant de lancer la recherche : la durée de la précédente, entre ces deux.
@@ -153,6 +157,7 @@ impl FindFiles {
             files: Files::default(),
             list_galleys: Galleys::default(),
             preview_galleys: Galleys::default(),
+            multi: false,
         }
     }
 
@@ -172,6 +177,11 @@ impl FindFiles {
     #[cfg(test)]
     pub fn current(&self) -> bool {
         self.running.as_ref() == Some(&(self.q.clone(), self.replace.clone(), self.scope.clone()))
+    }
+
+    /// Les résultats dans un multibuffer, sans passer par un onglet de résultats.
+    pub fn open_multibuffer(&mut self) {
+        self.multi = true;
     }
 
     pub fn help_open(&self) -> bool {
@@ -484,6 +494,10 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
                         if findui::text_button(ui, Id::unique("ff-tab"), t("Ouvrir dans un onglet"), "Ctrl-Entrée", st.replace.is_none(), n > 0) {
                             out = Outcome::Tab { q: st.q.clone(), replace: st.replace.clone(), scope: st.scope_path(), apply: false };
                         }
+                        let tip = crate::commands::with_keys(t("Chaque résultat dans un extrait modifiable en place"), crate::commands::Cmd::OpenMultibuffer);
+                        if findui::text_button(ui, Id::unique("ff-multi"), "Multibuffer", &tip, false, n > 0) {
+                            st.multi = true;
+                        }
                     });
                 });
             });
@@ -517,6 +531,13 @@ pub fn show(ctx: &egui::Context, root: &Path, settings: &Settings, excluded: &[P
     }
     if esc && !help_open {
         return Outcome::Close;
+    }
+    // Pas pendant la recherche : il manquerait des résultats, ou ce seraient ceux d'avant.
+    if st.multi && !pending && (st.complete || st.job.is_none()) {
+        st.multi = false;
+        if !st.rows.is_empty() {
+            return Outcome::Multibuffer(st.q.text.clone(), std::mem::take(&mut st.rows));
+        }
     }
     if ctrl_enter && n > 0 {
         return Outcome::Tab { q: st.q.clone(), replace: st.replace.clone(), scope: st.scope_path(), apply: false };
@@ -618,6 +639,12 @@ fn results(ui: &mut Ui, root: &Path, st: &mut FindFiles) -> Option<Outcome> {
     out
 }
 
+/// Le retrait que ces lignes ont toutes, les vides à part : une seule ligne sans retrait
+/// (`namespace`, `class`) l'annule.
+fn common_indent<'a>(lines: impl Iterator<Item = &'a str>) -> usize {
+    lines.filter(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0)
+}
+
 /// L'aperçu du résultat choisi : quelques lignes autour, colorées, l'occurrence marquée.
 fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
     ui.painter().rect(rect, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
@@ -638,7 +665,7 @@ fn preview(ui: &mut Ui, root: &Path, st: &mut FindFiles, rect: Rect) {
     let pt = ui.painter().with_clip_rect(rect);
     pt.text(pos2(rect.left() + 12.0, rect.top() + 15.0), Align2::LEFT_CENTER, format!("{}:{}", hit.path.display(), hit.line + 1), FontId::proportional(11.5), theme::MUTED);
     pt.hline((rect.left() + 1.0)..=(rect.right() - 1.0), rect.top() + 29.5, Stroke::new(1.0, theme::BORDER));
-    let common = (first..last).map(|l| file.lines[l].chars().take_while(|c| c.is_whitespace()).count()).filter(|&c| c > 0).min().unwrap_or(0);
+    let common = common_indent((first..last).map(|l| file.lines[l].as_ref()));
     for (k, l) in (first..last).enumerate() {
         let y = rect.top() + 34.0 + k as f32 * line_h;
         let row = Rect::from_min_size(pos2(rect.left() + 1.0, y), vec2(rect.width() - 2.0, line_h));
@@ -669,6 +696,14 @@ mod tests {
 
     fn hit(path: &str, line: usize, n: usize) -> Hit {
         Hit { path: PathBuf::from(path), line, col: 0, text: String::new(), ranges: vec![(0, 1); n], repl: Vec::new(), group: None }
+    }
+
+    /// L'aperçu ne retire que le retrait commun à toutes les lignes : « namespace » reste entier.
+    #[test]
+    fn preview_never_cuts_unindented_lines() {
+        assert_eq!(common_indent(["namespace A;", "", "    public function f()"].into_iter()), 0);
+        assert_eq!(common_indent(["    if (x) {", "  ", "        y();", "    }"].into_iter()), 4);
+        assert_eq!(common_indent(["", "  "].into_iter()), 0);
     }
 
     #[test]

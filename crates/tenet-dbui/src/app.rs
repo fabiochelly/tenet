@@ -33,6 +33,8 @@ mod plan_view;
 mod edits_view;
 #[path = "table_editor.rs"]
 mod table_editor;
+#[path = "s3_view.rs"]
+mod s3_view;
 
 /// What the results area shows in place of the results and the log.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,7 @@ use crate::grid::{self, GridState};
 use crate::icons::{self, Icon};
 use crate::session::{Session, State};
 use crate::theme;
+use crate::tabs;
 use crate::widgets::{self, dialog_frame, field_label, human_bytes, human_duration, icon_button, labeled_button, medium, semibold};
 
 struct Confirm {
@@ -119,6 +122,10 @@ pub struct App {
     vault_rx: Option<Receiver<Result<Vault, String>>>,
     sessions: Vec<Session>,
     active: usize,
+    /// The object storages open; the one shown takes the place of the editor and the results.
+    s3: Vec<s3_view::S3Session>,
+    s3_active: Option<usize>,
+    s3_dialog: Option<s3_view::S3Dialog>,
     grid: GridState,
     confirm: Option<Confirm>,
     conn_dialog: Option<ConnDialog>,
@@ -148,8 +155,6 @@ pub struct App {
     test_cursor: Option<(usize, std::time::Instant)>,
     /// An input method is composing (its preedit text is not empty).
     ime_composing: bool,
-    /// The dots of the welcome page, for a page rectangle and a scale.
-    dots: Option<(egui::Rect, f32, Arc<egui::Mesh>)>,
     /// The first frame is over.
     started: bool,
     side: Side,
@@ -230,6 +235,9 @@ impl App {
             vault_rx: Some(rx),
             sessions: Vec::new(),
             active: 0,
+            s3: Vec::new(),
+            s3_active: None,
+            s3_dialog: None,
             grid: GridState::default(),
             confirm: None,
             conn_dialog: None,
@@ -251,7 +259,6 @@ impl App {
             pending_run: std::env::var("BIODB_RUN").ok(),
             test_cursor: None,
             ime_composing: false,
-            dots: None,
             started: false,
             side: Side::None,
             history_ui: Default::default(),
@@ -264,7 +271,7 @@ impl App {
         };
         // No connection yet: offer IntelliJ's.
         if app.config.connections.is_empty() {
-            app.import_intellij(ctx);
+            app.import_intellij(ctx, true);
         }
         app
     }
@@ -283,7 +290,8 @@ impl App {
         self.toast = Some((Toast::Error(s.into()), Instant::now()));
     }
 
-    fn import_intellij(&mut self, ctx: &egui::Context) {
+    /// `quiet` : lancé tout seul à l'ouverture, il ne dit rien s'il n'a rien trouvé.
+    fn import_intellij(&mut self, ctx: &egui::Context, quiet: bool) {
         let (tx, rx) = channel();
         let mut config = self.config.clone();
         let repaint = ctx.clone();
@@ -299,6 +307,9 @@ impl App {
                 if !report.without_password.is_empty() {
                     text.push_str(&format!(" · sans mot de passe : {}", report.without_password.join(", ")));
                 }
+                if quiet && report.added + report.updated == 0 && report.without_password.is_empty() {
+                    text.clear();
+                }
                 Ok::<_, String>((config, text))
             }
             .await;
@@ -309,6 +320,11 @@ impl App {
     }
 
     fn open_connection(&mut self, ctx: &egui::Context, id: &str) {
+        if self.config.s3.iter().any(|a| a.id == id) {
+            self.open_s3(ctx, id);
+            return;
+        }
+        self.s3_active = None;
         if let Some(i) = self.sessions.iter().position(|s| s.conn.id == id) {
             self.active = i;
             return;
@@ -338,7 +354,11 @@ impl App {
         }
     }
 
+    /// The database session shown: none while a storage is.
     fn session(&mut self) -> Option<&mut Session> {
+        if self.s3_active.is_some() {
+            return None;
+        }
         self.sessions.get_mut(self.active)
     }
 
@@ -457,6 +477,10 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // A storage has its own keys; those that run SQL would act on a hidden session.
+        if self.s3_active.is_some() || self.s3_dialog.is_some() {
+            return;
+        }
         // A cell being edited keeps its keys; the history's search takes Ctrl+Entrée.
         let focused = ctx.memory(|m| m.focused());
         if focused == Some(grid::edit_id()) {
@@ -547,13 +571,20 @@ impl App {
                 Ok((config, text)) => {
                     self.config.connections = config.connections;
                     self.save_config();
-                    self.info(text);
+                    if !text.is_empty() {
+                        self.info(text);
+                    }
                 }
                 Err(e) => self.error(format!("Import IntelliJ : {e}")),
             }
         }
         for s in &mut self.sessions {
             s.poll();
+        }
+        for s in &mut self.s3 {
+            for note in s.poll() {
+                self.toast = Some((note, Instant::now()));
+            }
         }
         if self.pending_run.is_some()
             && let Some(s) = self.sessions.get_mut(self.active)
@@ -612,7 +643,7 @@ impl App {
         self.poll_multi();
         self.shortcuts(&ctx);
         ui.painter().rect_filled(ui.max_rect(), 0.0, theme::BG);
-        Panel::top("toolbar").frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(10, 6))).show_separator_line(false).show(ui, |ui| self.toolbar(ui));
+        Panel::top("toolbar").frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::from(TOOLBAR_MARGIN))).exact_size(tabs::BAR_H).show_separator_line(false).show(ui, |ui| self.toolbar(ui));
         Panel::bottom("status").frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(12, 4))).exact_size(26.0).show_separator_line(false).show(ui, |ui| self.status_bar(ui));
         let tree = Panel::left("tree")
             .frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(8, 8)))
@@ -658,67 +689,58 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
+        let bar = ui.max_rect().expand2(TOOLBAR_MARGIN);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            icons::paint(ui.painter(), Icon::Database, icons::square(r.center(), 17.0), theme::TEXT_DIM);
+            icons::paint(ui.painter(), Icon::Database, icons::square(pos2(r.center().x, bar.center().y), 17.0), theme::TEXT_DIM);
             ui.add_space(6.0);
             // Open sessions, as tabs.
+            let mut strip = tabs::Strip::new(ui, bar);
             let mut activate = None;
             let mut close = None;
             for (i, s) in self.sessions.iter().enumerate() {
-                let active = i == self.active;
+                let active = i == self.active && self.s3_active.is_none();
                 let dot = match &s.state {
                     State::Ready if s.is_running() => theme::YELLOW,
                     State::Ready => theme::GREEN,
                     State::Connecting => theme::TEXT_DIM,
                     State::Failed(_) => theme::ERROR,
                 };
-                let font = medium(13.0);
-                let galley = ui.painter().layout_no_wrap(s.conn.name.clone(), font, theme::TEXT);
-                let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 52.0, 30.0), Sense::click());
-                let painter = ui.painter();
-                let fill = if active { theme::RAISED } else if resp.hovered() { theme::HOVER } else { theme::PANEL };
-                painter.rect(rect, 7.0, fill, Stroke::new(1.0, if active { theme::BORDER } else { fill }), egui::StrokeKind::Inside);
-                if s.conn.production {
-                    painter.line_segment([rect.left_bottom() + vec2(6.0, -1.0), rect.right_bottom() + vec2(-6.0, -1.0)], Stroke::new(2.0, theme::ERROR));
-                }
-                painter.circle_filled(pos2(rect.min.x + 13.0, rect.center().y), 4.0, dot);
-                painter.galley(pos2(rect.min.x + 24.0, rect.center().y - galley.size().y / 2.0), galley, if active { theme::TEXT } else { theme::TEXT_DIM });
-                let x = icons::square(pos2(rect.max.x - 14.0, rect.center().y), 12.0);
-                let over_x = resp.hover_pos().is_some_and(|p| x.expand(4.0).contains(p));
-                if resp.hovered() {
-                    if over_x {
-                        painter.rect_filled(x.expand(3.0), 4.0, theme::BORDER);
-                    }
-                    icons::paint(painter, Icon::Cross, x, theme::TEXT_DIM);
-                }
-                if resp.clicked() {
-                    if over_x { close = Some(i) } else { activate = Some(i) }
-                }
-                if resp.middle_clicked() {
+                let (resp, shut) = strip.tab(ui, tabs::Tab { name: &s.conn.name, icon: icons::engine(s.conn.engine), state: dot, active, production: s.conn.production });
+                if shut {
                     close = Some(i);
+                } else if resp.clicked() {
+                    activate = Some(i);
                 }
                 resp.on_hover_text(s.conn.summary());
             }
             if let Some(i) = activate {
                 self.active = i;
+                self.s3_active = None;
                 self.grid = GridState::default();
             }
             if let Some(i) = close {
                 self.close_session(i);
             }
+            self.s3_tabs(ui, &mut strip);
+            strip.end(ui);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // Everything on the right is about SQL.
+            if self.s3_active.is_some() {
+                return;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let ready = self.sessions.get(self.active).is_some_and(|s| s.state == State::Ready);
                 let running = self.sessions.get(self.active).is_some_and(|s| s.is_running());
-                if icon_button(ui, Icon::History, "Historique des requêtes (Ctrl+H)", ready, None).clicked() {
+                if icon_button(ui, Icon::History, "Historique des requêtes (Ctrl-H)", ready, None).clicked() {
                     self.toggle_history();
                 }
-                if icon_button(ui, Icon::Plan, "Expliquer le plan de la requête sous le curseur (Ctrl+Alt+E)", ready, None).clicked() {
+                if icon_button(ui, Icon::Plan, "Expliquer le plan de la requête sous le curseur (Ctrl-Alt-E)", ready, None).clicked() {
                     self.explain_current(false);
                 }
-                if icon_button(ui, Icon::Layers, "Exécuter sur plusieurs bases (Ctrl+Alt+Entrée)", ready, None).clicked() {
+                if icon_button(ui, Icon::Layers, "Exécuter sur plusieurs bases (Ctrl-Alt-Entrée)", ready, None).clicked() {
                     self.open_multi(None);
                 }
                 if icon_button(ui, Icon::Diff, "Comparer des structures (schémas ou tables)", ready, None).clicked() {
@@ -738,10 +760,10 @@ impl App {
                 {
                     s.control(Control::Stop);
                 }
-                if icon_button(ui, Icon::PlayAll, "Exécuter tout le script, ou la sélection (Ctrl+Maj+Entrée, F9)", ready && !running, Some(theme::GREEN)).clicked() {
+                if icon_button(ui, Icon::PlayAll, "Exécuter tout le script, ou la sélection (Ctrl-Maj-Entrée, F9)", ready && !running, Some(theme::GREEN)).clicked() {
                     self.request_run(true);
                 }
-                if icon_button(ui, Icon::Play, "Exécuter la requête sous le curseur (Ctrl+Entrée)", ready && !running, Some(theme::GREEN)).clicked() {
+                if icon_button(ui, Icon::Play, "Exécuter la requête sous le curseur (Ctrl-Entrée)", ready && !running, Some(theme::GREEN)).clicked() {
                     self.request_run(false);
                 }
                 // The database statements run in.
@@ -765,6 +787,17 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let small = |t: String, c: Color32| RichText::new(t).size(12.0).color(c);
+            if let Some(s) = self.s3_active.and_then(|i| self.s3.get(i)) {
+                let (text, color) = s.status();
+                ui.label(small(text, color));
+                if s.account.read_only {
+                    ui.label(small("LECTURE SEULE".into(), theme::YELLOW));
+                }
+                if s.account.production {
+                    ui.label(small("PRODUCTION".into(), theme::ERROR));
+                }
+                return;
+            }
             match self.sessions.get(self.active) {
                 None => {
                     ui.label(small("Aucune connexion ouverte".into(), theme::TEXT_DIM));
@@ -807,7 +840,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if icon_button(ui, Icon::Import, "Importer les connexions d'IntelliJ", self.import_rx.is_none(), None).clicked() {
-                    self.import_intellij(&ctx);
+                    self.import_intellij(&ctx, false);
                 }
                 if icon_button(ui, Icon::Plus, "Nouvelle connexion", true, None).clicked() {
                     self.conn_dialog = Some(ConnDialog::new(Connection::new("Nouvelle connexion"), true));
@@ -815,6 +848,9 @@ impl App {
             });
         });
         let field = ui.add(egui::TextEdit::singleline(&mut self.tree_filter).desired_width(f32::INFINITY));
+        if !field.has_focus() {
+            ui.painter().rect_stroke(field.rect, 6.0, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
+        }
         if self.tree_filter.is_empty() {
             // Une loupe pour seule indication.
             let c = egui::pos2(field.rect.min.x + 14.0, field.rect.center().y);
@@ -848,8 +884,8 @@ impl App {
                 }
                 for c in self.config.connections.iter().filter(|c| c.group == group) {
                     let session = self.sessions.iter_mut().position(|s| s.conn.id == c.id);
-                    let is_active = session == Some(self.active) && session.is_some();
-                    let resp = tree_row(ui, &mut row_icons, 0, Icon::Database, &c.name, if c.production { theme::ERROR } else if session.is_some() { group_color(&c.group) } else { theme::mix(group_color(&c.group), theme::PANEL, 0.35) }, is_active, session.is_some(), None, &[]);
+                    let is_active = session == Some(self.active) && session.is_some() && self.s3_active.is_none();
+                    let resp = tree_row(ui, &mut row_icons, 0, icons::engine(c.engine).0, &c.name, if c.production { theme::ERROR } else if session.is_some() { group_color(&c.group) } else { theme::mix(group_color(&c.group), theme::PANEL, 0.35) }, is_active, session.is_some(), None, &[]);
                     let resp = resp.on_hover_text(format!("{}\n{}", c.summary(), c.engine.label()));
                     if resp.clicked() || resp.double_clicked() {
                         // Again on the active one: fold or unfold its schemas.
@@ -1149,6 +1185,7 @@ impl App {
                     }
                 }
             }
+            self.s3_tree(ui, &mut row_icons, &filter);
             row_icons.paint(ui.painter());
         });
         if let Some(i) = fold
@@ -1163,6 +1200,7 @@ impl App {
             self.edit_connection(&id);
         }
         if let Some(i) = activate_session {
+            self.s3_active = None;
             self.active = i;
         }
         if let Some(target) = multi_for {
@@ -1205,6 +1243,10 @@ impl App {
     // ── Editor and results ──────────────────────────────────────────────────
 
     fn workspace(&mut self, ui: &mut Ui) {
+        if let Some(s) = self.s3_active.and_then(|i| self.s3.get_mut(i)) {
+            ui.push_id(("s3", s.account.id.clone()), |ui| s.show(ui));
+            return;
+        }
         let font_size = self.config.settings.font_size;
         let page_size = self.config.settings.page_size as u64;
         let Some(s) = self.sessions.get_mut(self.active) else {
@@ -1287,12 +1329,12 @@ impl App {
                     self.seen_log = (s.conn.id.clone(), 0);
                 }
                 let hist_count = if s.history_state == crate::session::HistoryState::Loading { "…".to_string() } else { s.history.len().to_string() };
-                if pill(ui, "Historique", Some(&hist_count), theme::PURPLE, self.side == Side::History).on_hover_text("Ctrl+H").clicked() {
+                if pill(ui, "Historique", Some(&hist_count), theme::PURPLE, self.side == Side::History).on_hover_text("Ctrl-H").clicked() {
                     self.side = Side::History;
                     self.show_multi = false;
                     self.history_ui.focus = true;
                 }
-                if s.plan.is_some() && pill(ui, "Plan", None, theme::TEAL, self.side == Side::Plan).on_hover_text("Ctrl+Alt+E").clicked() {
+                if s.plan.is_some() && pill(ui, "Plan", None, theme::TEAL, self.side == Side::Plan).on_hover_text("Ctrl-Alt-E").clicked() {
                     self.side = Side::Plan;
                     self.show_multi = false;
                 }
@@ -1482,38 +1524,11 @@ impl App {
         pt.rect_filled(full, 0.0, theme::BG);
         let cx = full.center().x.round();
         // Dots, fading away from the centre.
-        let c0 = pos2(cx, full.min.y + 220.0);
-        let reach = full.width().max(full.height()) * 0.62;
-        // Some two thousand of them: tessellated once per size of the page, then one mesh.
-        let scale = ctx.pixels_per_point();
-        let dots = match &self.dots {
-            Some((rect, at, mesh)) if *rect == full && *at == scale => mesh.clone(),
-            _ => {
-                let mut tessellator = egui::epaint::Tessellator::new(scale, ctx.tessellation_options(|o| *o), [1, 1], Vec::new());
-                let mut mesh = egui::Mesh::default();
-                let mut y = (full.min.y + 12.0).round();
-                while y < full.max.y {
-                    let mut x = (full.min.x + 12.0).round();
-                    while x < full.max.x {
-                        let f = (1.0 - ((x - c0.x).powi(2) + (y - c0.y).powi(2)).sqrt() / reach).clamp(0.0, 1.0);
-                        if f > 0.02 {
-                            let dot = egui::epaint::RectShape::filled(egui::Rect::from_center_size(pos2(x, y), vec2(1.5, 1.5)), 0.75, theme::TEXT.gamma_multiply(0.06 * f));
-                            tessellator.tessellate_rect(&dot, &mut mesh);
-                        }
-                        x += 24.0;
-                    }
-                    y += 24.0;
-                }
-                let mesh = Arc::new(mesh);
-                self.dots = Some((full, scale, mesh.clone()));
-                mesh
-            }
-        };
-        pt.add(egui::Shape::mesh(dots));
         let mut open = None;
         let mut edit = None;
         let mut new_conn = false;
         let mut import = false;
+        let mut new_s3 = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let width = ui.available_width();
             let col_w = 300.0;
@@ -1530,31 +1545,28 @@ impl App {
             let (area, _) = ui.allocate_exact_size(vec2(width, content_h.max(ui.available_height())), Sense::hover());
             let pt = ui.painter().clone();
             let top = area.min.y + (area.height() - content_h).max(0.0) * 0.25 + 40.0;
-            // Une icône claire et le titre, sobres.
-            let title = pt.layout_no_wrap("Bases de données".to_string(), semibold(40.0), theme::TEXT);
-            let tw = 58.0 + 14.0 + title.size().x;
-            let logo = egui::Rect::from_min_size(pos2((cx - tw / 2.0).round(), top), vec2(58.0, 58.0));
-            icons::paint(&pt, Icon::Database, icons::square(logo.center(), 44.0), theme::TEXT_DIM);
-            pt.galley(pos2(logo.max.x + 14.0, logo.center().y - title.size().y / 2.0 - 2.0), title, theme::TEXT);
-            pt.text(pos2(cx, logo.max.y + 26.0), Align2::CENTER_CENTER, "Client MySQL & MariaDB — natif, rapide, en Rust", FontId::proportional(14.0), theme::TEXT_DIM);
-            // Two actions, as soft pills.
-            let mut ay = logo.max.y + 58.0;
-            let actions = [(Icon::Plus, "Nouvelle connexion", theme::GREEN), (Icon::Import, "Importer d'IntelliJ", theme::PURPLE)];
-            let aw = 210.0;
-            let mut ax = cx - (aw * 2.0 + 12.0) / 2.0;
-            for (k, (icon, label, color)) in actions.iter().enumerate() {
-                let r = egui::Rect::from_min_size(pos2(ax, ay), vec2(aw, 40.0));
-                let resp = ui.interact(r, egui::Id::unique(("welcome-action", k)), Sense::click());
-                let h = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                pt.rect(r, 20.0, theme::mix(color.gamma_multiply(0.10), color.gamma_multiply(0.20), h), Stroke::new(1.0, color.gamma_multiply(0.45 + 0.4 * h)), egui::StrokeKind::Inside);
-                icons::paint(&pt, *icon, icons::square(pos2(r.min.x + 26.0, r.center().y), 16.0), *color);
-                pt.text(pos2(r.min.x + 44.0, r.center().y), Align2::LEFT_CENTER, *label, medium(13.5), theme::TEXT);
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    if k == 0 { new_conn = true } else { import = true }
+            // Le titre, puis les actions : une seule principale.
+            let title = pt.layout_no_wrap("Bases de données".to_string(), semibold(20.0), theme::TEXT);
+            pt.galley(pos2((cx - title.size().x / 2.0).round(), top), title, theme::TEXT);
+            pt.text(pos2(cx, top + 42.0), Align2::CENTER_CENTER, "MySQL, MariaDB et S3", FontId::proportional(13.0), theme::TEXT_DIM);
+            let mut ay = top + 66.0;
+            let row = egui::Rect::from_min_size(pos2(area.min.x, ay), vec2(width, 30.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let actions = [(Icon::Plus, "Nouvelle connexion"), (Icon::S3, "Nouveau stockage S3"), (Icon::Import, "Importer d'IntelliJ")];
+                let total: f32 = actions.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), theme::TEXT).size().x + 44.0).sum::<f32>() + 16.0;
+                ui.add_space(((width - total) / 2.0).max(0.0).round());
+                for (k, (icon, label)) in actions.into_iter().enumerate() {
+                    if labeled_button(ui, icon, label, k == 0).clicked() {
+                        match k {
+                            0 => new_conn = true,
+                            1 => new_s3 = true,
+                            _ => import = true,
+                        }
+                    }
                 }
-                ax += aw + 12.0;
-            }
-            ay += 40.0 + 40.0;
+            });
+            ay += 30.0 + 40.0;
             // The cards.
             for group in &groups {
                 let color = group_color(group);
@@ -1569,15 +1581,12 @@ impl App {
                     let resp = ui.interact(r, egui::Id::unique(("welcome-card", &c.id)), Sense::click());
                     let h = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
                     let tint = if c.production { theme::ERROR } else { color };
-                    if h > 0.0 {
-                        widgets::glow(&pt, r.center(), vec2(col_w * 0.7, card_h), tint.gamma_multiply(0.08 * h));
-                    }
-                    let r2 = r.translate(vec2(0.0, -2.0 * h));
-                    pt.rect(r2, 14.0, theme::mix(theme::mix(theme::BG, theme::RAISED, 0.7), theme::RAISED, h), Stroke::new(1.0, theme::mix(theme::BORDER, tint, 0.25 + 0.5 * h)), egui::StrokeKind::Inside);
+                    let r2 = r;
+                    pt.rect(r2, 10.0, theme::mix(theme::RAISED, theme::HOVER, 0.5 * h), Stroke::new(1.0, theme::mix(theme::BORDER, theme::BORDER_STRONG, h)), egui::StrokeKind::Inside);
                     // Tile in the group's colour.
                     let tile = egui::Rect::from_min_size(pos2(r2.min.x + 14.0, r2.min.y + 16.0), vec2(40.0, 40.0));
-                    widgets::gradient_tile(&pt, tile, 11.0, tint, theme::mix(tint, theme::PURPLE, 0.5));
-                    icons::paint(&pt, Icon::Database, icons::square(tile.center(), 20.0), theme::BG);
+                    pt.rect_filled(tile, 7.0, tint.gamma_multiply(0.16));
+                    icons::paint(&pt, icons::engine(c.engine).0, icons::square(tile.center(), 24.0), tint);
                     let tx = tile.max.x + 12.0;
                     widgets::text_clipped(&pt, egui::Rect::from_min_max(r2.min, pos2(r2.max.x - 10.0, r2.max.y)), pos2(tx, r2.min.y + 24.0), Align2::LEFT_CENTER, &c.name, semibold(14.0), theme::TEXT);
                     let host = match &c.ssh {
@@ -1598,7 +1607,7 @@ impl App {
                         pt.galley(pos2(br.min.x + 6.0, br.center().y - g.size().y / 2.0), g, col);
                         bx = br.max.x + 6.0;
                     };
-                    badge(c.engine.label(), if c.engine == Engine::Mariadb { theme::TEAL } else { theme::ORANGE });
+                    badge(c.engine.label(), icons::engine(c.engine).1);
                     if c.ssh.is_some() {
                         badge("SSH", theme::CYAN);
                     }
@@ -1631,7 +1640,7 @@ impl App {
             // Keys.
             ay += 16.0;
             let mut job = egui::text::LayoutJob::default();
-            for (i, (k, what)) in [("Ctrl+Entrée", "exécuter"), ("Ctrl+Espace", "compléter"), ("F5", "rafraîchir"), ("Ctrl +/−", "taille")].iter().enumerate() {
+            for (i, (k, what)) in [("Ctrl-Entrée", "exécuter"), ("Ctrl-Espace", "compléter"), ("F5", "rafraîchir"), ("Ctrl-+/−", "taille")].iter().enumerate() {
                 if i > 0 {
                     job.append("   ·   ", 0.0, egui::text::TextFormat::simple(FontId::proportional(12.0), theme::ACCENT.gamma_multiply(0.6)));
                 }
@@ -1651,7 +1660,10 @@ impl App {
             self.conn_dialog = Some(ConnDialog::new(Connection::new("Nouvelle connexion"), true));
         }
         if import {
-            self.import_intellij(&ctx);
+            self.import_intellij(&ctx, false);
+        }
+        if new_s3 {
+            self.new_s3();
         }
     }
 
@@ -1666,6 +1678,7 @@ impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.confirm_dialog(ctx);
         self.connection_dialog(ctx);
+        self.s3_account_dialog(ctx);
         self.job_setup_dialog(ctx);
         self.job_dialog(ctx);
         self.diff_dialog(ctx);
@@ -1697,6 +1710,28 @@ impl App {
         self.export_dialog(ctx);
         self.export_job_dialog(ctx);
         self.edits_dialog(ctx);
+    }
+
+    /// The storages open, after the databases' tabs.
+    fn s3_tabs(&mut self, ui: &mut Ui, strip: &mut tabs::Strip) {
+        let (mut activate, mut close) = (None, None);
+        for (i, s) in self.s3.iter().enumerate() {
+            let active = self.s3_active == Some(i);
+            let state = if s.error.is_some() { theme::ERROR } else if s.connecting() { theme::TEXT_DIM } else if s.busy() { theme::YELLOW } else { theme::GREEN };
+            let (resp, shut) = strip.tab(ui, tabs::Tab { name: &s.account.name, icon: (Icon::S3, theme::ORANGE), state, active, production: s.account.production });
+            if shut {
+                close = Some(i);
+            } else if resp.clicked() {
+                activate = Some(i);
+            }
+            resp.on_hover_text(if s.busy() { format!("{} — fermer arrête les transferts en cours", s.account.summary()) } else { s.account.summary() });
+        }
+        if activate.is_some() {
+            self.s3_active = activate;
+        }
+        if let Some(i) = close {
+            self.close_s3(i);
+        }
     }
 
     fn toggle_history(&mut self) {
@@ -1825,6 +1860,7 @@ impl App {
         let Some(d) = &mut self.conn_dialog else { return };
         let mut action = None;
         let mut action_test = false;
+        let mut to_s3 = false;
         if d.testing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1844,6 +1880,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut c.engine, Engine::Mysql, "MySQL");
                     ui.selectable_value(&mut c.engine, Engine::Mariadb, "MariaDB");
+                    if d.is_new && ui.selectable_label(false, "S3").clicked() {
+                        to_s3 = true;
+                    }
                 });
                 ui.end_row();
                 field_label(ui, "Hôte et port");
@@ -1980,6 +2019,11 @@ impl App {
                 });
             });
         });
+        if to_s3 {
+            self.conn_dialog = None;
+            self.new_s3();
+            return;
+        }
         if action_test {
             self.test_connection(ctx);
         }
@@ -2345,6 +2389,9 @@ impl App {
     }
 }
 
+/// Around the toolbar's content; the tabs' background reaches the edges.
+const TOOLBAR_MARGIN: egui::Vec2 = vec2(10.0, 4.0);
+
 fn today() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
     let z = secs / 86_400 + 719_468;
@@ -2375,7 +2422,7 @@ fn tree_row(ui: &mut Ui, icons: &mut icons::Batch, depth: usize, icon: Icon, nam
         painter.rect_filled(rect, 6.0, theme::HOVER);
     }
     let x = rect.min.x + 6.0 + depth as f32 * 16.0;
-    icons.add(painter, icon, icons::square(pos2(x + 8.0, rect.center().y), 14.0), icon_color);
+    icons.add(painter, icon, icons::square(pos2(x + 8.0, rect.center().y), if depth == 0 { 16.0 } else { 14.0 }), icon_color);
     let font = if depth == 0 { medium(13.0) } else { FontId::proportional(13.0) };
     let color = if bright { theme::TEXT } else { theme::TEXT_DIM };
     let mut right = rect.max.x - 6.0;
@@ -2462,6 +2509,10 @@ impl App {
         for s in &self.sessions {
             s.save_scratch();
         }
+        // Transfers do not outlive the window: stopped cleanly.
+        if self.s3.iter().filter(|s| s.stop()).count() > 0 {
+            tenet_db::s3_transfer::settle(std::time::Duration::from_secs(2));
+        }
         // Only this window's settings: the connections are written when they change, and
         // another Tenet window may have changed them since this one read the file.
         let mut on_disk = Config::load(&self.config_path).unwrap_or_else(|_| self.config.clone());
@@ -2535,7 +2586,7 @@ fn log_view(ui: &mut Ui, s: &mut Session, font_size: f32) -> Option<LogAction> {
         if s.log.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
-                ui.label(RichText::new("Ctrl+Entrée exécute la requête sous le curseur, Ctrl+Maj+Entrée tout le script.").color(theme::FAINT));
+                ui.label(RichText::new("Ctrl-Entrée exécute la requête sous le curseur, Ctrl-Maj-Entrée tout le script.").color(theme::FAINT));
             });
         }
         // Its statement no longer in the log (cleared): the card on top.
@@ -2570,7 +2621,7 @@ fn log_view(ui: &mut Ui, s: &mut Session, font_size: f32) -> Option<LogAction> {
                     let asked = l.failed.as_ref().is_some_and(|f| ai_failed.as_ref().is_some_and(|a| Arc::ptr_eq(f, a)));
                     if let Some(failed) = l.failed.as_ref().filter(|_| !asked) {
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            if labeled_button(ui, Icon::Sparkles, t("Corriger avec l'IA"), false).on_hover_text(t("La requête, l'erreur, la version du serveur et la structure des tables citées (jamais de données) partent à l'IA · Alt+Entrée")).clicked() {
+                            if labeled_button(ui, Icon::Sparkles, t("Corriger avec l'IA"), false).on_hover_text(t("La requête, l'erreur, la version du serveur et la structure des tables citées (jamais de données) partent à l'IA · Alt-Entrée")).clicked() {
                                 action = Some(LogAction::AskAi(failed.clone()));
                             }
                             ui.with_layout(Layout::left_to_right(Align::Min), |ui| {

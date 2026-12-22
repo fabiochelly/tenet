@@ -886,7 +886,7 @@ fn paint_row(painter: &egui::Painter, row: Rect, entry: &Entry, side: usize, exp
     let x = row.min.x + 10.0 + entry.depth.saturating_sub(1) as f32 * INDENT;
     if is_dir {
         let icon = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
-        icons::paint(painter, icon, Rect::from_center_size(pos2(x + 5.0, cy), vec2(12.0, 12.0)), theme::FAINT);
+        icons::paint(painter, icon, Rect::from_center_size(pos2(x + 5.0, cy), vec2(12.0, 12.0)), theme::DECOR);
     }
     let icon_x = x + 14.0;
     let name = entry.name().to_string_lossy();
