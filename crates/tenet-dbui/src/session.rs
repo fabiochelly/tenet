@@ -466,7 +466,10 @@ impl Session {
                     }
                     self.refresh_databases();
                 }
-                Msg::Connected(Err(e)) => self.state = State::Failed(e),
+                Msg::Connected(Err(e)) => {
+                    crate::host::post(format!("{} : {e}", self.conn.name), true);
+                    self.state = State::Failed(e);
+                }
                 Msg::Databases(Ok(names)) => {
                     self.catalog.set_databases(names);
                     let expanded: Vec<String> = self.expanded.iter().cloned().collect();

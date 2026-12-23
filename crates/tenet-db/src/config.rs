@@ -114,7 +114,7 @@ pub struct Connection {
     /// Refuses anything but reads, unless unlocked for the session.
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only: bool,
-    /// Production: red frame, and confirmation before any write.
+    /// Production: a green badge, and confirmation before any write.
     #[serde(default, skip_serializing_if = "is_false")]
     pub production: bool,
     /// Where it came from: "intellij:<uuid>".

@@ -15,13 +15,12 @@ pub const BAR_H: f32 = 40.0;
 
 pub struct Tab<'a> {
     pub name: &'a str,
-    /// The kind: MySQL, MariaDB or S3.
-    pub icon: (Icon, Color32),
+    /// The kind: MySQL, MariaDB or S3, in the colour of the connection.
+    pub icon: Icon,
+    pub color: Color32,
     /// The state of the connection, a dot on the icon's corner.
     pub state: Color32,
     pub active: bool,
-    /// Production: the name in red.
-    pub production: bool,
 }
 
 /// The tabs being drawn, from left to right.
@@ -60,18 +59,14 @@ impl Strip {
             None => plain(&pt, r, tab.active, hover),
         }
         let at = pos2(r.min.x + 17.0, cy);
-        icons::paint(&pt, tab.icon.0, icons::square(at, 17.0), tab.icon.1);
+        icons::paint(&pt, tab.icon, icons::square(at, 17.0), tab.color);
         // Ringed in the bar's colour, to stand apart from the icon.
         let dot = at + vec2(8.0, 6.5);
         pt.circle_filled(dot, 4.5, theme::PANEL);
         pt.circle_filled(dot, 3.0, tab.state);
         let rest = if self.look.quiet { theme::FAINT } else { theme::TEXT_DIM };
-        let color = match (tab.production, tab.active) {
-            (true, true) => theme::mix(theme::ERROR, theme::TEXT, 0.15),
-            (true, false) => theme::mix(theme::ERROR, theme::TEXT, 0.12 * hover),
-            (false, true) => theme::TEXT,
-            (false, false) => theme::mix(rest, theme::TEXT, hover),
-        };
+        // Always neutral: only the icon is coloured.
+        let color = if tab.active { theme::TEXT } else { theme::mix(rest, theme::TEXT, hover) };
         pt.galley_with_override_text_color(pos2(x, cy - name.size().y / 2.0), name, color);
         // The cross: on the active tab, or under the pointer.
         let xr = Rect::from_center_size(pos2(r.max.x - 16.0, cy), vec2(18.0, 18.0));

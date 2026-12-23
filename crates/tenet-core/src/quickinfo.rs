@@ -143,7 +143,12 @@ pub fn at<'t>(inf: &Infer<'t>, root: Node<'t>, byte: usize) -> Option<Lookup> {
             if parent.kind() == "const_element" {
                 return global(lang, root, src, name).map(Lookup::Found);
             }
-            if !constant_like(name)
+            // À ces places, un nom nu est toujours une constante, majuscules ou non ; sauf la
+            // classe d'un `instanceof` et le nom d'un argument nommé (`f(limit: 5)`).
+            let class = parent.kind() == "binary_expression" && parent.child_by_field_name("operator").is_some_and(|o| text(o, src).eq_ignore_ascii_case("instanceof")) && parent.child_by_field_name("right").is_some_and(|x| x.id() == n.id());
+            let label = parent.kind() == "argument" && parent.child_by_field_name("name").is_some_and(|x| x.id() == n.id());
+            if class
+                || label
                 || !matches!(
                     parent.kind(),
                     "argument"
@@ -164,6 +169,11 @@ pub fn at<'t>(inf: &Infer<'t>, root: Node<'t>, byte: usize) -> Option<Lookup> {
                         | "case_statement"
                         | "sequence_expression"
                         | "augmented_assignment_expression"
+                        | "cast_expression"
+                        | "match_conditional_expression"
+                        | "match_default_expression"
+                        | "arrow_function"
+                        | "print_intrinsic"
                 )
             {
                 return None;
@@ -230,8 +240,7 @@ fn parameter<'t>(inf: &Infer<'t>, p: Node<'t>, name: &str) -> Info {
     }
 }
 
-/// Une variable : type déduit, et valeur si sa dernière affectation avant le curseur est un
-/// littéral.
+/// Une variable : type déduit, et valeur de sa dernière affectation avant le curseur.
 fn variable<'t>(inf: &Infer<'t>, v: Node<'t>, name: &str, byte: usize) -> Option<Info> {
     let src = inf.src;
     let lang = inf.lang;
@@ -296,17 +305,22 @@ fn variable<'t>(inf: &Infer<'t>, v: Node<'t>, name: &str, byte: usize) -> Option
             doc: String::new(),
         });
     };
-    let (value, lit, count) = match w.value.filter(|r| is_literal(lang, *r)) {
+    // Un calcul se montre tel qu'écrit : `$key = API_KEY`, `$url = "…?q=$q"`.
+    let (value, lit, count) = match w.value {
         Some(r) => (Some(render(r, src)), literal_type(lang, r), element_count(lang, r)),
         None => (None, None, None),
     };
+    // PHP : la valeur n'est qu'une constante, l'appelant la suivra (en JS et en Python, un nom
+    // peut être une autre variable locale).
+    let follow = w.value.filter(|_| lang == Language::Php).and_then(|r| reference(lang, r, src)).and_then(|l| match l {
+        Lookup::Member { class, name } if matches!(class.to_ascii_lowercase().as_str(), "self" | "static") => inf.enclosing_class(v).map(|class| Lookup::Member { class, name }),
+        l => Some(l),
+    });
     // `/** @var array<string, int> */` au-dessus de l'affectation précise un littéral.
     let documented = w.doc.and_then(|d| doc_var(text(d, src))).filter(|(_, n)| n.as_deref().is_none_or(|n| n == name.trim_start_matches('$'))).map(|(t, _)| t);
     let ty = w.declared.or(documented).or(lit).or_else(infered);
-    if ty.is_none() && value.is_none() {
-        return None;
-    }
-    Some(Info { kind: Kind::Variable, owner: None, name: name.to_string(), ty, value, count, line: w.line, follow: None, resolved: None, doc: String::new() })
+    // Sans type ni valeur (`foreach`, `$x[] = …`), reste la ligne où elle est écrite.
+    Some(Info { kind: Kind::Variable, owner: None, name: name.to_string(), ty, value, count, line: w.line, follow: follow.map(Box::new), resolved: None, doc: String::new() })
 }
 
 /// Une écriture de la variable : la valeur affectée (None : modifiée autrement, `$x[] = …`,
@@ -353,8 +367,8 @@ fn last_write<'t>(inf: &Infer, scope: Node<'t>, name: &str, pos: usize) -> Optio
                 field("left").filter(|l| text(*l, src) == name).map(|_| Write { start: n.start_byte(), value: None, declared: None, doc: None, line: n.start_position().row })
             }
             (Language::Php, "foreach_statement") => {
-                let t = text(n, src);
-                let head = &t[..t.find(')').unwrap_or(t.len())];
+                // Avant le corps : `$row` dans `foreach (rows() as $k => $row)`.
+                let head = text_between(src, n.start_byte(), field("body").map_or(n.end_byte(), |b| b.start_byte()));
                 head.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$')).any(|w| w == name).then(|| Write {
                     start: n.start_byte(),
                     value: None,
@@ -625,36 +639,13 @@ fn reference(lang: Language, n: Node, src: &[u8]) -> Option<Lookup> {
             }
             Some(Lookup::Member { class: crate::hierarchy::short_name(class).to_string(), name: name.to_string() })
         }
-        (Language::Php, "name") if constant_like(text(n, src)) => Some(Lookup::Global { name: text(n, src).to_string() }),
+        (Language::Php, "name") => Some(Lookup::Global { name: text(n, src).to_string() }),
         (Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Python, "identifier") => Some(Lookup::Global { name: text(n, src).to_string() }),
         _ => None,
     }
 }
 
 // ---------------------------------------------------------------- valeurs
-
-/// Un littéral dont la valeur vaut d'être montrée pour une variable.
-fn is_literal(lang: Language, n: Node) -> bool {
-    match lang {
-        Language::Php => match n.kind() {
-            "array_creation_expression" | "string" | "heredoc" | "nowdoc" | "integer" | "float" | "boolean" | "null" => true,
-            "encapsed_string" => !n.named_children(&mut n.walk()).any(|c| matches!(c.kind(), "variable_name" | "member_access_expression" | "subscript_expression" | "dynamic_variable_name")),
-            "unary_op_expression" => n.named_child(0).is_some_and(|c| matches!(c.kind(), "integer" | "float")),
-            _ => false,
-        },
-        Language::Python => {
-            matches!(n.kind(), "list" | "dictionary" | "tuple" | "set" | "string" | "concatenated_string" | "integer" | "float" | "true" | "false" | "none")
-                || (n.kind() == "unary_operator" && n.named_child(0).is_some_and(|c| matches!(c.kind(), "integer" | "float")))
-        }
-        _ => match n.kind() {
-            "array" | "object" | "string" | "number" | "true" | "false" | "null" | "undefined" | "regex" => true,
-            "template_string" => !n.named_children(&mut n.walk()).any(|c| c.kind() == "template_substitution"),
-            "unary_expression" => n.named_child(0).is_some_and(|c| c.kind() == "number"),
-            "as_expression" | "satisfies_expression" => n.named_child(0).is_some_and(|c| is_literal(lang, c)),
-            _ => false,
-        },
-    }
-}
 
 /// Le type d'un littéral, dans les mots du langage.
 fn literal_type(lang: Language, n: Node) -> Option<String> {
@@ -913,6 +904,27 @@ mod tests {
         assert_eq!(hover(Language::Php, src, "UNKNOWN_X"), Some(Lookup::Global { name: "UNKNOWN_X".into() }));
         // Un nom quelconque n'est pas une constante.
         assert_eq!(hover(Language::Php, "<?php\nfoo();\n", "foo"), None);
+    }
+
+    #[test]
+    fn lowercase_constants_and_computed_locals() {
+        let src = "<?php\ndefine('api_key', 'abc');\nclass G {\n    const base = 'https://x';\n    function f(string $a) {\n        $a = urlencode($a);\n        $key = api_key;\n        $root = self::base;\n        $url = \"$root?a=$a&key=$key\";\n        foreach (g() as $row) { echo $row; }\n        return h($url, api_key, limit: 5) instanceof thing;\n    }\n}\n";
+        let i = found(hover(Language::Php, src, "&key=$key"));
+        assert_eq!((i.kind, i.value.map(|v| v.code), i.line), (Kind::Variable, Some("api_key".to_string()), 6));
+        assert_eq!(i.follow.as_deref(), Some(&Lookup::Global { name: "api_key".into() }));
+        let r = found(hover(Language::Php, src, "\"$root"));
+        assert_eq!(r.follow.as_deref(), Some(&Lookup::Member { class: "G".into(), name: "base".into() }));
+        let u = found(hover(Language::Php, src, "h($url"));
+        assert_eq!((u.ty.as_deref(), u.value.map(|v| v.code)), (Some("string"), Some("\"$root?a=$a&key=$key\"".to_string())));
+        let w = found(hover(Language::Php, src, "echo $row"));
+        assert_eq!((w.value, w.line), (None, 9));
+        // La constante elle-même, en minuscules.
+        for at in ["$key = api_key", "$url, api_key"] {
+            assert_eq!(found(hover(Language::Php, src, at)).value.map(|v| v.code), Some("'abc'".to_string()));
+        }
+        // Ni l'étiquette d'un argument, ni une classe.
+        assert_eq!(hover(Language::Php, src, "limit"), None);
+        assert_eq!(hover(Language::Php, src, "instanceof thing"), None);
     }
 
     #[test]

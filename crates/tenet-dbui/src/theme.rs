@@ -27,6 +27,8 @@ pub const ACCENT: Color32 = rgb(0x7480ee);
 pub const ACCENT_FILL: Color32 = rgb(0x5e6ad2);
 pub const GREEN: Color32 = rgb(0x4cc38a);
 pub const ORANGE: Color32 = rgb(0xf0a45a);
+/// What tells a production connection; red is kept for errors and warnings.
+pub const PROD: Color32 = GREEN;
 pub const ERROR: Color32 = rgb(0xf06a6f);
 pub const SELECTION: Color32 = rgb(0x31355c);
 pub const CURRENT_LINE: Color32 = rgb(0x07080a);
@@ -50,6 +52,24 @@ const CODE_COMMENT: Color32 = rgb(0x565f89);
 pub fn mix(base: Color32, over: Color32, amount: f32) -> Color32 {
     let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
     Color32::from_rgba_premultiplied(lerp(base.r(), over.r()), lerp(base.g(), over.g()), lerp(base.b(), over.b()), lerp(base.a(), over.a()))
+}
+
+/// The colours of the connections: twelve hues, light then deep. No red nor orange, which read as
+/// errors, nor the green of `PROD`. The order is part of what makes a connection keep its colour.
+const CONNECTIONS: [Color32; 24] = [
+    rgb(0xe8c365), rgb(0xb78f0f), rgb(0xd1cc6b), rgb(0xa19a04), rgb(0xb7d57b), rgb(0x82a429),
+    rgb(0x58e1d1), rgb(0x01ac9f), rgb(0x51dded), rgb(0x04a9b7), rgb(0x73d6fd), rgb(0x10a4d0),
+    rgb(0x99cdfe), rgb(0x369beb), rgb(0xafc6ff), rgb(0x6d8ff1), rgb(0xc4bffe), rgb(0x9284eb),
+    rgb(0xdcb4fd), rgb(0xb079db), rgb(0xf3abed), rgb(0xc770c1), rgb(0xffa9d2), rgb(0xd76aa2),
+];
+
+/// The colour of a connection (or a group), drawn from what never changes in it: the same at
+/// every start and on every machine (FNV-1a, not std's hasher, which promises no such thing).
+pub fn stable(key: &str) -> Color32 {
+    let mut h = key.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    // Mixed once more: the last bytes alone would decide of the remainder.
+    h = (h ^ (h >> 16)).wrapping_mul(0x85eb_ca6b);
+    CONNECTIONS[((h ^ (h >> 13)) % CONNECTIONS.len() as u32) as usize]
 }
 
 /// The colour and slant of a SQL token.
@@ -138,4 +158,19 @@ pub fn apply_style(ctx: &egui::Context, font_size: f32) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod stable_tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_keeps_its_colour() {
+        let index = |k: &str| CONNECTIONS.iter().position(|c| *c == stable(k)).unwrap();
+        // Written down: a change here would give every connection another colour.
+        assert_eq!([index("root@127.0.0.1:3306"), index("crm@db.example.com:3306"), index("Boutique")], [18, 16, 21]);
+        // Spread: a hundred hosts reach nearly all the colours.
+        let used: std::collections::HashSet<usize> = (0..100).map(|i| index(&format!("crm@db{i}.example.com:3306"))).collect();
+        assert!(used.len() >= 21, "{}", used.len());
+    }
 }

@@ -707,7 +707,7 @@ impl App {
                     State::Connecting => theme::TEXT_DIM,
                     State::Failed(_) => theme::ERROR,
                 };
-                let (resp, shut) = strip.tab(ui, tabs::Tab { name: &s.conn.name, icon: icons::engine(s.conn.engine), state: dot, active, production: s.conn.production });
+                let (resp, shut) = strip.tab(ui, tabs::Tab { name: &s.conn.name, icon: icons::engine(s.conn.engine).0, color: connection_color(&s.conn), state: dot, active });
                 if shut {
                     close = Some(i);
                 } else if resp.clicked() {
@@ -794,7 +794,7 @@ impl App {
                     ui.label(small("LECTURE SEULE".into(), theme::YELLOW));
                 }
                 if s.account.production {
-                    ui.label(small("PRODUCTION".into(), theme::ERROR));
+                    widgets::badge(ui, "PRODUCTION", theme::PROD);
                 }
                 return;
             }
@@ -805,14 +805,15 @@ impl App {
                 Some(s) => {
                     match &s.state {
                         State::Connecting => ui.label(small(format!("Connexion à {}…", s.conn.summary()), theme::TEXT_DIM)),
-                        State::Failed(e) => ui.label(small(format!("Échec : {e}"), theme::ERROR)),
+                        // The failure itself: in the tree and in Tenet's messages.
+                        State::Failed(_) => ui.label(small(s.conn.summary(), theme::TEXT_DIM)),
                         State::Ready => ui.label(small(format!("{} · {}", s.conn.summary(), s.server.as_ref().map_or(String::new(), |sv| sv.version.clone())), theme::TEXT_DIM)),
                     };
                     if s.conn.read_only {
                         ui.label(small("LECTURE SEULE".into(), theme::YELLOW));
                     }
                     if s.conn.production {
-                        ui.label(small("PRODUCTION".into(), theme::ERROR));
+                        widgets::badge(ui, "PRODUCTION", theme::PROD);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(run) = &s.run {
@@ -885,7 +886,7 @@ impl App {
                 for c in self.config.connections.iter().filter(|c| c.group == group) {
                     let session = self.sessions.iter_mut().position(|s| s.conn.id == c.id);
                     let is_active = session == Some(self.active) && session.is_some() && self.s3_active.is_none();
-                    let resp = tree_row(ui, &mut row_icons, 0, icons::engine(c.engine).0, &c.name, if c.production { theme::ERROR } else if session.is_some() { group_color(&c.group) } else { theme::mix(group_color(&c.group), theme::PANEL, 0.35) }, is_active, session.is_some(), None, &[]);
+                    let resp = tree_row(ui, &mut row_icons, 0, icons::engine(c.engine).0, &c.name, if session.is_some() { connection_color(c) } else { theme::mix(connection_color(c), theme::PANEL, 0.35) }, is_active, session.is_some(), c.production.then_some("PROD"), &[]);
                     let resp = resp.on_hover_text(format!("{}\n{}", c.summary(), c.engine.label()));
                     if resp.clicked() || resp.double_clicked() {
                         // Again on the active one: fold or unfold its schemas.
@@ -1569,7 +1570,7 @@ impl App {
             ay += 30.0 + 40.0;
             // The cards.
             for group in &groups {
-                let color = group_color(group);
+                let color = theme::stable(group);
                 let label = if group.is_empty() { "SANS GROUPE".to_string() } else { group.to_uppercase() };
                 pt.circle_filled(pos2(left + 5.0, ay + 8.0), 4.0, color);
                 pt.text(pos2(left + 16.0, ay + 8.0), Align2::LEFT_CENTER, label, semibold(11.5), theme::mix(color, theme::TEXT_DIM, 0.35));
@@ -1580,10 +1581,10 @@ impl App {
                     let r = egui::Rect::from_min_size(pos2(left + col as f32 * (col_w + gap), ay + row as f32 * (card_h + gap)), vec2(col_w, card_h));
                     let resp = ui.interact(r, egui::Id::unique(("welcome-card", &c.id)), Sense::click());
                     let h = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                    let tint = if c.production { theme::ERROR } else { color };
+                    let tint = connection_color(c);
                     let r2 = r;
                     pt.rect(r2, 10.0, theme::mix(theme::RAISED, theme::HOVER, 0.5 * h), Stroke::new(1.0, theme::mix(theme::BORDER, theme::BORDER_STRONG, h)), egui::StrokeKind::Inside);
-                    // Tile in the group's colour.
+                    // Tile in the connection's colour.
                     let tile = egui::Rect::from_min_size(pos2(r2.min.x + 14.0, r2.min.y + 16.0), vec2(40.0, 40.0));
                     pt.rect_filled(tile, 7.0, tint.gamma_multiply(0.16));
                     icons::paint(&pt, icons::engine(c.engine).0, icons::square(tile.center(), 24.0), tint);
@@ -1612,7 +1613,7 @@ impl App {
                         badge("SSH", theme::CYAN);
                     }
                     if c.production {
-                        badge("PROD", theme::ERROR);
+                        badge("PROD", theme::PROD);
                     }
                     if c.read_only {
                         badge("LECTURE", theme::YELLOW);
@@ -1718,7 +1719,7 @@ impl App {
         for (i, s) in self.s3.iter().enumerate() {
             let active = self.s3_active == Some(i);
             let state = if s.error.is_some() { theme::ERROR } else if s.connecting() { theme::TEXT_DIM } else if s.busy() { theme::YELLOW } else { theme::GREEN };
-            let (resp, shut) = strip.tab(ui, tabs::Tab { name: &s.account.name, icon: (Icon::S3, theme::ORANGE), state, active, production: s.account.production });
+            let (resp, shut) = strip.tab(ui, tabs::Tab { name: &s.account.name, icon: Icon::S3, color: storage_color(&s.account), state, active });
             if shut {
                 close = Some(i);
             } else if resp.clicked() {
@@ -2140,7 +2141,7 @@ impl App {
                 JobKind::Load => "Charger un fichier SQL",
             };
             ui.label(RichText::new(title).font(semibold(17.0)));
-            ui.label(RichText::new(format!("sur {}", s.conn.name)).color(if s.conn.production { theme::ERROR } else { theme::TEXT_DIM }));
+            ui.label(RichText::new(format!("sur {}", s.conn.name)).color(if s.conn.production { theme::PROD } else { theme::TEXT_DIM }));
             ui.add_space(10.0);
             egui::Grid::new("job-grid").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
                 field_label(ui, "Base");
@@ -2426,7 +2427,14 @@ fn tree_row(ui: &mut Ui, icons: &mut icons::Batch, depth: usize, icon: Icon, nam
     let font = if depth == 0 { medium(13.0) } else { FontId::proportional(13.0) };
     let color = if bright { theme::TEXT } else { theme::TEXT_DIM };
     let mut right = rect.max.x - 6.0;
-    if let Some(d) = detail {
+    if let Some(d) = detail.filter(|_| depth == 0) {
+        // At the root, the only detail is « PROD »: a badge.
+        let g = painter.layout_no_wrap(d.to_string(), semibold(9.5), theme::PROD);
+        let r = egui::Rect::from_min_max(pos2(right - g.size().x - 10.0, rect.center().y - 7.5), pos2(right, rect.center().y + 7.5));
+        painter.rect(r, 7.5, theme::PROD.gamma_multiply(0.18), Stroke::new(1.0, theme::PROD.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+        painter.galley(r.center() - g.size() / 2.0, g, theme::PROD);
+        right = r.min.x - 6.0;
+    } else if let Some(d) = detail {
         let g = painter.layout_no_wrap(d.to_string(), FontId::monospace(11.0), theme::FAINT);
         right -= g.size().x;
         painter.galley(pos2(right, rect.center().y - g.size().y / 2.0), g, theme::FAINT);
@@ -2562,11 +2570,18 @@ fn pill(ui: &mut Ui, label: &str, count: Option<&str>, color: Color32, active: b
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A colour per group name, always the same.
-fn group_color(group: &str) -> Color32 {
-    let palette = [theme::ACCENT, theme::PURPLE, theme::GREEN, theme::ORANGE, theme::TEAL, theme::YELLOW, theme::CYAN, theme::PINK];
-    let h = group.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
-    palette[h as usize % palette.len()]
+/// A colour per connection, always the same: from where it leads, not from its name, so that
+/// renaming or moving it to another group keeps it.
+fn connection_color(c: &Connection) -> Color32 {
+    let to = match &c.sqlite {
+        Some(f) => f.path.clone(),
+        None => c.summary(),
+    };
+    theme::stable(&format!("{to}/{}", c.database.as_deref().unwrap_or_default()))
+}
+
+fn storage_color(a: &tenet_db::config::S3Account) -> Color32 {
+    theme::stable(&format!("{}@{}", a.access_key, a.summary()))
 }
 
 /// What the log asks for: the AI on a failed statement, or what its card asks.

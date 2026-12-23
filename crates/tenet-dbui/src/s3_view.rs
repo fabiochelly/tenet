@@ -232,6 +232,9 @@ impl S3Session {
             (None, _) => Err("pas de clé secrète enregistrée".into()),
         };
         let client = secret.and_then(|s| Client::new(&account, s));
+        if let Err(e) = &client {
+            crate::host::post(format!("{} : {e}", account.name), true);
+        }
         let mut s = Self {
             error: client.as_ref().err().cloned(),
             client,
@@ -385,7 +388,10 @@ impl S3Session {
                     }
                     self.buckets = b;
                 }
-                Err(e) => self.error = Some(format!("Buckets : {e}. Si la clé n'a droit qu'à un bucket, indiquez-le dans la connexion.")),
+                Err(e) => {
+                    crate::host::post(format!("{} : {e}", self.account.name), true);
+                    self.error = Some(format!("Buckets : {e}. Si la clé n'a droit qu'à un bucket, indiquez-le dans la connexion."));
+                }
             }
         }
         if let Some(l) = &self.listing {
@@ -1375,10 +1381,10 @@ impl S3Session {
     }
 
     pub fn status(&self) -> (String, Color32) {
-        match (&self.client, self.connecting()) {
-            (Err(e), _) => (format!("Échec : {e}"), theme::ERROR),
-            (_, true) => (format!("Connexion à {}…", self.account.summary()), theme::TEXT_DIM),
-            _ => (self.account.summary(), theme::TEXT_DIM),
+        // A failure shows in the view and in Tenet's messages, not in the bar.
+        match self.connecting() {
+            true => (format!("Connexion à {}…", self.account.summary()), theme::TEXT_DIM),
+            false => (self.account.summary(), theme::TEXT_DIM),
         }
     }
 }
@@ -1473,8 +1479,8 @@ impl App {
         for a in &self.config.s3 {
             let at = self.s3.iter().position(|s| s.account.id == a.id);
             let active = at.is_some() && at == self.s3_active;
-            let tint = if a.production { theme::ERROR } else { theme::ORANGE };
-            let resp = super::tree_row(ui, row_icons, 0, Icon::S3, &a.name, if at.is_some() { tint } else { theme::mix(tint, theme::PANEL, 0.35) }, active, at.is_some(), None, &[]).on_hover_text(a.summary());
+            let tint = super::storage_color(a);
+            let resp = super::tree_row(ui, row_icons, 0, Icon::S3, &a.name, if at.is_some() { tint } else { theme::mix(tint, theme::PANEL, 0.35) }, active, at.is_some(), a.production.then_some("PROD"), &[]).on_hover_text(a.summary());
             if resp.clicked() {
                 if active { fold = at } else { open = Some(a.id.clone()) }
             }

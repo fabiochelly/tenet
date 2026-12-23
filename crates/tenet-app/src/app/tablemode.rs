@@ -80,6 +80,8 @@ impl App {
     /// La barre d'état d'un onglet de données : les groupes d'icônes de Tenet, le sélecteur
     /// « Texte | CSV », puis le pied du tableau à la place de celui de Tenet.
     pub(super) fn sheet_status_ui(&mut self, ui: &mut Ui) {
+        self.log_message();
+        let mut open_message = false;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             self.footer_groups(ui);
@@ -88,6 +90,7 @@ impl App {
             let x = ui.cursor().min.x;
             ui.painter().vline(x.round() + 0.5, (r.top() + 2.0)..=(r.bottom() - 2.0), Stroke::new(1.0, theme::BORDER));
             ui.add_space(10.0);
+            open_message = self.message_bubble(ui);
             let Some(Tab::Sheet(s)) = self.tabs.get(self.active) else { return };
             // Un gros fichier en texte brut ouvert par le moteur : le mode Texte d'un tableau trop
             // gros pour l'éditeur ; un autre gros fichier n'a pas d'autre mode.
@@ -99,6 +102,10 @@ impl App {
                 crate::sheet::chrome::status_bar(s, ui);
             }
         });
+        if open_message {
+            self.toggle_messages();
+        }
+        self.message_detail(ui.ctx(), ui.max_rect());
     }
 }
 

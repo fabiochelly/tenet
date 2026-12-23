@@ -192,7 +192,7 @@ impl App {
                     all.iter().filter_map(|n| n.to_lowercase().find(&filter).map(|at| (n.to_string(), (at..at + filter.len()).collect()))).collect()
                 };
                 let dbs = if !exact.is_empty() { exact } else { all.iter().filter_map(|n| matches(&filter, n).map(|p| (n.to_string(), p))).collect() };
-                Group { id: s.conn.id.clone(), name: s.conn.name.clone(), production: s.conn.production, read_only: s.conn.read_only, color: super::group_color(&s.conn.group), dbs, total: all.len() }
+                Group { id: s.conn.id.clone(), name: s.conn.name.clone(), production: s.conn.production, read_only: s.conn.read_only, color: super::connection_color(&s.conn), dbs, total: all.len() }
             })
             .collect();
         let chosen: Vec<&(String, String)> = m.selected.iter().filter(|(c, d)| groups.iter().any(|g| &g.id == c && (m.system || !SYSTEM.contains(&d.as_str())))).collect();
@@ -267,10 +267,10 @@ impl App {
                         let p = ui.painter();
                         let cb = icons::square(pos2(rect.min.x + 16.0, rect.center().y), 15.0);
                         checkbox_paint(p, cb, if on == 0 { Some(false) } else if on == g.dbs.len() { Some(true) } else { None });
-                        icons::paint(p, Icon::Database, icons::square(pos2(rect.min.x + 40.0, rect.center().y), 15.0), if g.production { theme::ERROR } else { g.color });
+                        icons::paint(p, Icon::Database, icons::square(pos2(rect.min.x + 40.0, rect.center().y), 15.0), g.color);
                         p.text(pos2(rect.min.x + 54.0, rect.center().y), Align2::LEFT_CENTER, &g.name, semibold(13.5), theme::TEXT);
                         let tag = if g.production { "PRODUCTION · " } else if g.read_only { "lecture seule · " } else { "" };
-                        p.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, format!("{tag}{on} / {} visibles · {} bases", g.dbs.len(), g.total), FontId::proportional(12.0), if g.production { theme::ERROR } else { theme::FAINT });
+                        p.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, format!("{tag}{on} / {} visibles · {} bases", g.dbs.len(), g.total), FontId::proportional(12.0), if g.production { theme::PROD } else { theme::FAINT });
                         if resp.clicked() {
                             let all = on < g.dbs.len();
                             for (d, _) in &g.dbs {

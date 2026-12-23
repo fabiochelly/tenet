@@ -267,3 +267,11 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl Into<egui::WidgetText
     }
     resp
 }
+
+/// A small label in a rounded frame: text and border in the colour, a light tint behind.
+pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
+    let g = ui.painter().layout_no_wrap(text.to_string(), semibold(10.5), color);
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 18.0), Sense::hover());
+    ui.painter().rect(r, 9.0, color.gamma_multiply(0.18), egui::Stroke::new(1.0, color.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+    ui.painter().galley(egui::pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, color);
+}

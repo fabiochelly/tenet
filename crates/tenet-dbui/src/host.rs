@@ -2,7 +2,7 @@
 //! answers (Tenet's choice: its local model, Gemini or Claude). Alone, the module stays in
 //! French and without AI.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use egui::{Painter, Rect, Shape};
 
@@ -79,4 +79,16 @@ pub fn t(fr: &'static str) -> &'static str {
         Some(h) => h.tr(fr),
         None => fr,
     }
+}
+
+static POSTS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// A message for Tenet's message list (`true`: an error), rather than for the module's bar.
+pub fn post(text: String, error: bool) {
+    POSTS.lock().unwrap_or_else(|e| e.into_inner()).push((text, error));
+}
+
+/// Taken by Tenet after each frame of the module.
+pub fn take_posts() -> Vec<(String, bool)> {
+    std::mem::take(&mut *POSTS.lock().unwrap_or_else(|e| e.into_inner()))
 }

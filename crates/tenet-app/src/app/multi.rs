@@ -702,8 +702,9 @@ mod tests {
 #[cfg(test)]
 mod message_tests {
     use super::super::bench::Harness;
+    use crate::app::Unread;
 
-    /// Un clic sur le message du pied de fenêtre ouvre le panneau des messages, qui reste
+    /// Un clic sur la bulle du pied de fenêtre ouvre le panneau des messages, qui reste
     /// ouvert (le clic qui l'ouvre n'est pas un « clic ailleurs ») ; un second le referme. Les
     /// messages remplacés restent dans l'historique.
     #[test]
@@ -719,16 +720,32 @@ mod message_tests {
         h.app.message = Some(("The following paths are ignored:\nbatches".into(), true));
         h.frame(Vec::new());
         let screen = h.ctx.content_rect();
+        assert_eq!(h.app.unread, Unread::Error, "la bulle est allumée");
         let at = h.app.message_hit.center();
         h.click(at);
         for _ in 0..5 {
             h.frame(Vec::new());
         }
         assert!(h.app.message_open, "panneau refermé aussitôt");
+        assert_eq!(h.app.unread, Unread::None, "tout est lu");
         assert_eq!(h.app.message_log.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), vec!["premier", "The following paths are ignored:\nbatches"]);
         h.click(at);
         h.frame(Vec::new());
         assert!(!h.app.message_open);
+        // La même erreur qui revient rallume la bulle, sans doublon dans la liste ; un simple
+        // message l'allume sans passer pour une erreur, ni cacher celle qui n'est pas lue.
+        h.app.message = Some(("The following paths are ignored:\nbatches".into(), true));
+        h.frame(Vec::new());
+        assert_eq!((h.app.unread, h.app.message_log.len()), (Unread::Error, 2));
+        h.app.message = Some(("copié".into(), false));
+        h.frame(Vec::new());
+        assert_eq!(h.app.unread, Unread::Error);
+        h.click(at);
+        h.click(at);
+        h.app.message = Some(("copié encore".into(), false));
+        h.frame(Vec::new());
+        assert_eq!(h.app.unread, Unread::Message);
+        assert!((h.app.message_hit.center() - at).length() < 1.0, "la bulle ne bouge pas");
         // Ouvert, puis un clic dans l'éditeur le referme.
         h.click(at);
         h.click(egui::pos2(screen.center().x, screen.center().y));

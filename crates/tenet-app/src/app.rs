@@ -1375,8 +1375,15 @@ pub struct App {
     message: Option<(String, bool)>,
     /// Le panneau des messages du pied de fenêtre, ouvert d'un clic.
     message_open: bool,
-    /// Où le message est dessiné dans le pied de fenêtre (essais).
+    /// Où la bulle des messages est dessinée dans le pied de fenêtre (essais).
     message_hit: Rect,
+    /// Des messages pas encore lus : ce qui allume la bulle.
+    unread: Unread,
+    /// Le message en cours, déjà noté dans l'historique ; vidé avec lui, pour qu'une même erreur
+    /// qui revient rallume la bulle.
+    message_noted: Option<(String, bool)>,
+    /// Les erreurs des analyseurs déjà signalées par la bulle.
+    tool_errors_noted: BTreeMap<&'static str, String>,
     /// Les messages passés dans le pied de fenêtre (le plus récent à la fin) : un message est
     /// vite remplacé par le suivant, le panneau les garde tous. (heure, texte, erreur)
     message_log: std::collections::VecDeque<(String, String, bool)>,
@@ -1723,6 +1730,9 @@ impl App {
             message: message.map(|e| (e, true)),
             message_open: false,
             message_hit: Rect::NOTHING,
+            unread: Unread::None,
+            message_noted: None,
+            tool_errors_noted: BTreeMap::new(),
             message_log: std::collections::VecDeque::new(),
             busy_shown: None,
             launch_settled: false,
@@ -9174,7 +9184,6 @@ impl App {
         let mut drag_start = None;
         let bar = ui.max_rect();
         let style = TabStyle::parse(self.tab_style_preview.as_deref().unwrap_or(&self.settings.tab_style));
-        let cy = bar.center().y.round();
         // Trop d'onglets : la barre défile, et un bouton à droite ouvre la liste de tous.
         let menu_w = if self.tabs_overflow { 44.0 } else { 0.0 };
         let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(bar.with_max_x(bar.max.x - menu_w)));
@@ -9478,7 +9487,6 @@ impl App {
 
     fn status_ui(&mut self, ui: &mut Ui) {
         self.log_message();
-        let mut undo_level = false;
         let mut open_message = false;
         let mut footer_cmd: Option<Cmd> = None;
         // Essais : TENET_TEST_IGNORE=chemin l'ajoute au .gitignore (une fois).
@@ -9491,7 +9499,7 @@ impl App {
             let dir = p.is_dir();
             self.add_to_gitignore(&ui.ctx().clone(), &p, dir);
         }
-        // Essais : TENET_TEST_MESSAGE=texte reste affiché dans la barre.
+        // Essais : TENET_TEST_MESSAGE=texte, un message en cours.
         if let Ok(m) = std::env::var("TENET_TEST_MESSAGE") {
             self.message = Some((m, false));
         }
@@ -9606,79 +9614,12 @@ impl App {
                     self.run(&ctx, Cmd::SqlDatabase);
                 }
             }
-            // La partie droite (symboles, position, langage) : sa largeur est réservée, le
-            // message est coupé avant elle plutôt que de passer dessous.
-            let right_w = {
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(Tab::Editor(t)) = self.tabs.get(self.active).filter(|_| !self.db_mode) {
-                    let (line, col) = t.doc.line_col(t.doc.primary().head);
-                    parts.push(t.doc.language.name().to_string());
-                    parts.push(format!("{}:{}", line + 1, col + 1));
-                    if t.doc.sels.len() > 1 {
-                        parts.push(format!("{} curseurs", t.doc.sels.len()));
-                    }
-                    if self.settings.show_frame_time {
-                        parts.push("frappe 00.00 ms · image 00.00 ms".into());
-                    }
-                }
-                if let Some(idx) = self.indexer.current() {
-                    parts.push(tr!("{} symboles", idx.symbols.len()));
-                }
-                let sp = ui.spacing().item_spacing.x;
-                parts.iter().map(|p| ui.fonts_mut(|f| f.layout_no_wrap(p.clone(), FontId::proportional(12.0), theme::TEXT)).size().x + sp).sum::<f32>() + 24.0
-            };
-            let room = (ui.available_width() - right_w).max(40.0);
-            if let Some((msg, error)) = &self.message {
-                let first = msg.lines().next().unwrap_or("");
-                if *error {
-                    // Une erreur : pastille et texte clair sur un fond teinté, pas du texte rouge.
-                    let g = ui.fonts_mut(|f| f.layout_no_wrap(first.to_string(), FontId::proportional(12.0), theme::TEXT));
-                    let w = (g.size().x + 34.0).min(room);
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
-                    let p = ui.painter_at(r);
-                    self.message_hit = r;
-                    let fill = if resp.hovered() { 0.24 } else { 0.14 };
-                    p.rect(r, 5.0, theme::mix(theme::SOLID, theme::DANGER, fill), Stroke::new(1.0, theme::DANGER.gamma_multiply(0.35)), egui::StrokeKind::Inside);
-                    crate::diagview::badge(&p, pos2(r.left() + 13.0, r.center().y), 11.0, Severity::Error);
-                    p.galley(pos2(r.left() + 25.0, r.center().y - g.size().y / 2.0), g, theme::TEXT);
-                    // Le message entier d'un clic (git en donne plusieurs lignes, la première
-                    // est souvent coupée).
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Cliquer pour voir le message entier et les précédents")).clicked() {
-                        open_message = true;
-                    }
-                } else {
-                    let undo = self.level_undo.as_ref().is_some_and(|u| u.message == *msg);
-                    ui.allocate_ui(vec2(if undo { (room - 70.0).max(40.0) } else { room }, 20.0), |ui| {
-                        let r = ui.add(egui::Label::new(RichText::new(first).size(12.0).color(theme::MUTED)).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(msg.as_str());
-                        self.message_hit = r.rect;
-                        if r.clicked() {
-                            open_message = true;
-                        }
-                    });
-                    // Gravité d'une inspection changée : « Annuler ».
-                    if undo && ui.link(RichText::new(t("Annuler")).size(12.0)).clicked() {
-                        undo_level = true;
-                    }
-                }
-            } else if let Some((tool, e)) = self.tool_errors.iter().next() {
-                ui.allocate_ui(vec2(room, 20.0), |ui| {
-                    let r = ui.add(egui::Label::new(RichText::new(e).size(12.0).color(theme::WARNING)).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*tool);
-                    if r.clicked() {
-                        open_message = true;
-                    }
-                });
-            } else if self.launch_settled {
-                // Plus de message, et le lancement fini : une bulle, les messages à un clic. Rien
-                // avant : ni « indexation », ni serveur qui démarre ; ensuite elle reste, même
-                // quand un analyseur repasse (elle clignotait). Une alerte (failles trouvées au
-                // lancement…) s'affiche en rouge dans le panneau.
-                let (rect, r) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-                let color = if r.hovered() { theme::TEXT } else { theme::mix(theme::MUTED, theme::TEXT, 0.5) };
-                icons::paint(ui.painter(), Icon::Message, rect.shrink(1.0), color);
-                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Messages"));
-                if r.clicked() {
-                    open_message = true;
-                }
+            // Jamais de texte ici : une bulle, les messages à un clic. Au lancement, elle attend la
+            // fin des travaux de fond, sauf s'il y a déjà quelque chose à lire.
+            // Une fois montrée, elle reste.
+            self.launch_settled |= self.unread != Unread::None;
+            if self.launch_settled {
+                open_message = self.message_bubble(ui);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let frame = self.frame_us;
@@ -9716,12 +9657,8 @@ impl App {
                 }
             });
         });
-        if undo_level {
-            let ctx = ui.ctx().clone();
-            self.undo_inspection_level(&ctx);
-        }
         if open_message {
-            self.message_open = !self.message_open;
+            self.toggle_messages();
         }
         if let Some(cmd) = footer_cmd {
             let ctx = ui.ctx().clone();
@@ -9739,38 +9676,95 @@ impl App {
         if self.message_log.len() > 100 {
             self.message_log.pop_front();
         }
-    }
-
-    /// Note le message du pied de fenêtre s'il a changé : le panneau garde les 100 derniers.
-    fn log_message(&mut self) {
-        let Some((msg, error)) = &self.message else { return };
-        if self.message_log.back().is_some_and(|(_, m, _)| m == msg) {
-            return;
-        }
-        // « 2026-12-10 01:12:45.123 » → « 01:12:45 ».
-        let now = crate::ai::now_text().get(11..19).unwrap_or("").to_string();
-        self.message_log.push_back((now, msg.clone(), *error));
-        if self.message_log.len() > 100 {
-            self.message_log.pop_front();
+        // Un travail de fond terminé sans rien à signaler n'allume pas la bulle.
+        if alert {
+            self.unread = Unread::Error;
         }
     }
 
-    /// Le panneau des messages, au-dessus du pied de fenêtre : le message en cours, les
-    /// erreurs des analyseurs, puis les messages précédents, en entier, sélectionnables et à
+    /// La bulle des messages : éteinte, ou allumée tant qu'il y en a de non lus (rouge pour une
+    /// erreur). Rend vrai si elle vient d'être cliquée.
+    pub(crate) fn message_bubble(&mut self, ui: &mut Ui) -> bool {
+        let (rect, r) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        self.message_hit = rect;
+        let lit = match self.unread {
+            Unread::None => None,
+            Unread::Message => Some(theme::ACCENT_TEXT),
+            Unread::Error => Some(theme::DANGER),
+        };
+        let color = match lit {
+            Some(c) => c,
+            None if r.hovered() || self.message_open => theme::TEXT,
+            None => theme::DECOR,
+        };
+        let pt = ui.painter();
+        icons::paint(pt, Icon::Message, rect.shrink(2.0), color);
+        if let Some(c) = lit {
+            // Un point au coin, détaché de l'icône : l'état ne tient pas qu'à la couleur.
+            let at = pos2(rect.right() - 2.5, rect.top() + 3.0);
+            pt.circle_filled(at, 4.5, theme::SOLID);
+            pt.circle_filled(at, 3.0, c);
+        }
+        // Le dernier message, sans ouvrir le panneau.
+        let tip = match self.message_log.back().filter(|_| lit.is_some()) {
+            Some((_, m, _)) => m.lines().next().unwrap_or("").chars().take(200).collect(),
+            None => t("Messages").to_string(),
+        };
+        r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
+    }
+
+    /// Ouvre le panneau (tout est alors lu : la bulle s'éteint) ou le referme.
+    pub(crate) fn toggle_messages(&mut self) {
+        self.message_open = !self.message_open;
+        self.message = None;
+        self.message_noted = None;
+        self.unread = Unread::None;
+    }
+
+    /// Note le message en cours s'il vient d'arriver (le panneau garde les 100 derniers) et
+    /// allume la bulle ; de même pour une nouvelle erreur d'un analyseur.
+    pub(crate) fn log_message(&mut self) {
+        for (tool, e) in &self.tool_errors {
+            if self.tool_errors_noted.get(tool) != Some(e) {
+                self.tool_errors_noted.insert(tool, e.clone());
+                self.unread = self.unread.max(Unread::Message);
+            }
+        }
+        if self.message != self.message_noted {
+            self.message_noted = self.message.clone();
+            if let Some((msg, error)) = self.message.clone() {
+                // Le même que le dernier : son heure seule change.
+                if self.message_log.back().is_some_and(|(_, m, _)| *m == msg) {
+                    self.message_log.pop_back();
+                }
+                self.note(msg, false);
+                if let Some(last) = self.message_log.back_mut() {
+                    last.2 = error;
+                }
+                self.unread = self.unread.max(if error { Unread::Error } else { Unread::Message });
+            }
+        }
+        // Panneau ouvert : lu aussitôt.
+        if self.message_open {
+            self.unread = Unread::None;
+        }
+    }
+
+    /// Le panneau des messages, au-dessus du pied de fenêtre : les erreurs des
+    /// analyseurs, puis les messages, du plus récent au plus ancien, en entier, sélectionnables et à
     /// copier. Refermé par Échap, un clic ailleurs ou « Fermer ».
-    fn message_detail(&mut self, ctx: &egui::Context, bar: Rect) {
+    pub(crate) fn message_detail(&mut self, ctx: &egui::Context, bar: Rect) {
         if !self.message_open {
             return;
         }
         let width = (ctx.content_rect().width() - 40.0).clamp(240.0, 760.0);
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut clear = false;
-        let current = self.message.clone();
         let tools: Vec<(String, String)> = self.tool_errors.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        // Le message en cours est le dernier de l'historique : pas deux fois.
-        let skip = usize::from(current.as_ref().is_some_and(|(m, _)| self.message_log.back().is_some_and(|(_, l, _)| l == m)));
-        let past: Vec<(String, String, bool)> = self.message_log.iter().rev().skip(skip).cloned().collect();
-        let now_time = self.message_log.back().filter(|_| skip == 1).map(|e| e.0.clone()).unwrap_or_default();
+        let past: Vec<(String, String, bool)> = self.message_log.iter().rev().cloned().collect();
+        // Gravité d'une inspection changée : « Annuler » sous son message.
+        let undoable = self.level_undo.as_ref().map(|u| u.message.clone()).filter(|m| self.message_log.back().is_some_and(|l| l.1 == *m));
+        let mut undo_level = false;
         let text_of = |ui: &mut Ui, msg: &str, error: bool, time: &str| {
             ui.add_space(3.0);
             ui.horizontal_top(|ui| {
@@ -9812,23 +9806,22 @@ impl App {
                     });
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.6).max(200.0)).auto_shrink([false, true]).show(ui, |ui| {
-                        if let Some((msg, error)) = &current {
-                            text_of(ui, msg, *error, &now_time);
-                        }
                         for (tool, e) in &tools {
                             text_of(ui, &format!("{tool} : {e}"), false, "");
                         }
                         if !past.is_empty() {
-                            if current.is_some() || !tools.is_empty() {
+                            if !tools.is_empty() {
                                 ui.add_space(4.0);
                                 ui.separator();
-                                ui.label(RichText::new(t("Messages précédents")).size(11.0).color(theme::MUTED));
                             }
-                            for (time, msg, error) in &past {
+                            for (k, (time, msg, error)) in past.iter().enumerate() {
                                 text_of(ui, msg, *error, time);
+                                if k == 0 && undoable.as_ref() == Some(msg) && ui.link(RichText::new(t("Annuler")).size(12.0)).clicked() {
+                                    undo_level = true;
+                                }
                             }
                         }
-                        if current.is_none() && tools.is_empty() && past.is_empty() {
+                        if tools.is_empty() && past.is_empty() {
                             ui.label(RichText::new(t("Aucun message")).color(theme::MUTED));
                         }
                     });
@@ -9841,9 +9834,10 @@ impl App {
             close = true;
         }
         if clear {
-            let keep = self.message_log.pop_back().filter(|_| skip == 1);
             self.message_log.clear();
-            self.message_log.extend(keep);
+        }
+        if undo_level {
+            self.undo_inspection_level(ctx);
         }
         if close {
             self.message_open = false;
@@ -12481,6 +12475,12 @@ impl eframe::App for App {
         {
             crate::dbhost::set_tab_style(TabStyle::parse(self.tab_style_preview.as_deref().unwrap_or(&self.settings.tab_style)));
             egui::CentralPanel::default().frame(Frame::new().fill(theme::BG)).show(ui, |ui| db.show(ui));
+            // Ses échecs (connexion refusée…) : dans la bulle, pas dans sa barre.
+            for (msg, error) in tenet_dbui::host::take_posts() {
+                self.message = Some((msg, error));
+                self.log_message();
+                ctx.request_repaint();
+            }
             if self.keyboard_nav {
                 widgets::focus_ring(&ctx);
             }
@@ -13610,6 +13610,14 @@ fn palette_sample(ctx: &egui::Context, right_top: egui::Pos2, preview: bool) {
             pt.text(r.min + vec2(18.0, 14.0), egui::Align2::LEFT_TOP, title, widgets::semibold(12.0), theme::MUTED);
             pt.galley(r.min + vec2(18.0, 38.0), galley, theme::code_text());
         });
+}
+
+/// Ce que la bulle du pied de fenêtre a de nouveau.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Unread {
+    None,
+    Message,
+    Error,
 }
 
 /// Les looks des onglets (réglage `tab_style`).

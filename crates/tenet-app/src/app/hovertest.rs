@@ -15,6 +15,10 @@ fn hover_shows_without_moving_again() {
     h.settle(Duration::from_secs(10));
     h.open(&path);
     h.settle(Duration::from_secs(5));
+    // L'alerte de la ligne 6 est posée ici : la vraie demande un analyseur PHP, que toutes les
+    // machines n'ont pas.
+    let d = Diagnostic { line: 6, col: 0, end_line: 6, end_col: 8, severity: Severity::Warning, message: "résultat inutilisé".into(), source: "test", related: Vec::new() };
+    h.app.tool_diags.entry(path.clone()).or_default().insert("test", vec![d]);
     // Sur le nom de l'appel, ligne 7.
     let v = &h.app.editor().unwrap().view;
     let at = v.spots.0 + vec2(70.0, v.line_height() * 7.0);
@@ -29,11 +33,6 @@ fn hover_shows_without_moving_again() {
     for from in [at + vec2(300.0, 60.0), flagged] {
         h.move_to(from);
         h.idle(Duration::from_millis(700));
-        // L'alerte vient d'une analyse sur un autre fil : sur une machine chargée, on l'attend.
-        let start = Instant::now();
-        while from == flagged && !h.app.editor().unwrap().view.diag_card_shown() && start.elapsed() < Duration::from_secs(15) {
-            h.idle(Duration::from_millis(50));
-        }
         h.idle(Duration::from_millis(50));
         let v = &h.app.editor().unwrap().view;
         assert_eq!((v.doc_shown(), v.diag_card_shown()), (false, from == flagged));
@@ -45,6 +44,28 @@ fn hover_shows_without_moving_again() {
     h.click(at);
     h.idle(Duration::from_millis(900));
     assert!(h.app.editor().unwrap().view.doc_shown(), "la bulle revient après un clic");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Une constante en minuscules, définie dans un autre fichier : sa carte, et sa valeur sur celle
+/// de la variable qui la reprend, jusque dans une chaîne.
+#[test]
+fn lowercase_constant_from_another_file() {
+    let dir = std::env::temp_dir().join(format!("tenet-hoverconst-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.php"), "<?php\ndefined('api_key') || define('api_key', 'abc');\n").unwrap();
+    let path = dir.join("a.php");
+    let src = "<?php\nfunction f() {\n    $key = api_key;\n    return \"?key=$key\";\n}\n";
+    std::fs::write(&path, src).unwrap();
+    let mut h = Harness::new(&dir, None);
+    h.settle(Duration::from_secs(10));
+    h.open(&path);
+    h.settle(Duration::from_secs(5));
+    let q = h.app.quick_info(src.find("api_key").unwrap() + 2).expect("la constante");
+    assert_eq!((q.info.value.unwrap().code, q.source), ("'abc'".to_string(), "config.php:2".to_string()));
+    let q = h.app.quick_info(src.find("$key\"").unwrap() + 2).expect("la variable dans la chaîne");
+    assert_eq!((q.info.value.unwrap().code, q.info.resolved.unwrap().code), ("api_key".to_string(), "'abc'".to_string()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

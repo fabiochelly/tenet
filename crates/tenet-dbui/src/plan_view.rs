@@ -25,13 +25,6 @@ fn number(n: f64) -> String {
     if n >= 1000.0 || n.fract() == 0.0 { tenet_db::sql::complete::group_digits(n.round() as u64) } else { format!("{n:.2}").replace('.', ",") }
 }
 
-fn badge(ui: &mut Ui, text: &str, color: Color32) {
-    let g = ui.painter().layout_no_wrap(text.to_string(), crate::widgets::semibold(11.0), color);
-    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 20.0), Sense::hover());
-    ui.painter().rect(r, 10.0, color.gamma_multiply(0.14), egui::Stroke::new(1.0, color.gamma_multiply(0.4)), egui::StrokeKind::Inside);
-    ui.painter().galley(egui::pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, color);
-}
-
 fn node_row(ui: &mut Ui, n: &Node, analyze: bool) {
     ui.horizontal(|ui| {
         ui.add_space(14.0 + n.depth as f32 * 22.0);
@@ -41,9 +34,9 @@ fn node_row(ui: &mut Ui, n: &Node, analyze: bool) {
         let name_font = if n.table.is_some() { semibold(13.5) } else { FontId::proportional(13.0) };
         ui.label(RichText::new(&n.label).font(name_font).color(if n.table.is_some() { theme::TEXT } else { theme::TEXT_DIM }));
         if let Some(a) = n.access_text() {
-            badge(ui, &a, severity_color(sev));
+            crate::widgets::badge(ui, &a, severity_color(sev));
         } else if n.table.is_some() && sev == Severity::Bad {
-            badge(ui, "parcours complet", theme::ERROR);
+            crate::widgets::badge(ui, "parcours complet", theme::ERROR);
         }
         if n.table.is_some() {
             match &n.key {
@@ -84,7 +77,7 @@ fn node_row(ui: &mut Ui, n: &Node, analyze: bool) {
         }
         for f in &n.flags {
             let bad = f.contains("filesort") || f.contains("temporary");
-            badge(ui, f, if bad { theme::ORANGE } else { theme::TEAL });
+            crate::widgets::badge(ui, f, if bad { theme::ORANGE } else { theme::TEAL });
         }
     });
     if let Some(c) = n.condition.as_ref().filter(|_| n.table.is_some()) {
