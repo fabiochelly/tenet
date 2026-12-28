@@ -182,7 +182,7 @@ pub struct Settings {
     /// modèle de l'autocomplétion (plus sommaire).
     pub local_model: String,
     /// Fichier du modèle de l'agent local (chemin d'un .gguf), pour « IA : agent local… ». Vide :
-    /// le plus gros .gguf de ~/.local/share/tenet/models (Qwen3.6-35B-A3B conseillé, environ 18 Go).
+    /// le plus gros .gguf de ~/.local/share/tenet/models (Gemma 4 26B A4B QAT conseillé, 14,2 Go ; Ornith 1.5 35B, plus rapide).
     pub agent_model: String,
     /// Clé de l'API Gemini (aistudio.google.com). Vide : la variable d'environnement GEMINI_API_KEY.
     pub gemini_key: String,

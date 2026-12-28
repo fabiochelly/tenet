@@ -1,5 +1,5 @@
 //! L'agent local : une demande libre (« corrige… », « ajoute… », « optimise… ») traitée par un
-//! gros modèle local (Qwen3.6-35B-A3B par défaut) avec des outils (chercher, lire, modifier,
+//! gros modèle local (Ornith 1.5 35B compressé à 13,5 Go conseillé) avec des outils (chercher, lire, modifier,
 //! vérifier la syntaxe), dans un cadre qui l'empêche de casser le code :
 //!
 //! 1. **Plan**, en lecture seule : constats (fichier, lignes, preuve) et modifications prévues,
@@ -21,7 +21,7 @@
 //! cassait une page en « optimisant » et corrigeait une autre fonction que celle demandée.
 //!
 //! Le serveur (`llama-server --jinja`, pour les appels d'outils) est lancé à la première
-//! demande et arrêté après 10 minutes sans demande : le modèle occupe environ 18 Go.
+//! demande et arrêté après 10 minutes sans demande : le modèle occupe environ 14 Go.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -35,14 +35,27 @@ use serde_json::{Value, json};
 
 use crate::i18n::{t, tr};
 
+pub mod forms;
+
 /// Arrêt du serveur après ce délai sans demande.
 const IDLE: Duration = Duration::from_secs(600);
 /// Contexte du serveur, en jetons.
 const CTX: usize = 32_768;
-/// Plafond d'une réponse, réflexion comprise : au-delà, le modèle tourne en rond.
-const STEP_TOKENS: u64 = 3_000;
+/// Plafond d'une réponse, réflexion comprise (elle-même plafonnée à 2 000 jetons par le
+/// serveur, voir `ai::agent_args`) : au-delà, le modèle tourne en rond.
+const STEP_TOKENS: u64 = 6_000;
 /// Plafond d'une réponse sans réflexion (un plan, une relecture) : elle n'a que la réponse à écrire.
 const DIRECT_TOKENS: u64 = 8_000;
+/// Réflexion laissée à la critique et à la relecture, en jetons : tout est déjà sous leurs yeux.
+const JUDGE_THOUGHT: u64 = 1_000;
+/// Une réflexion de cette taille (en octets) a atteint, ou presque, le plafond du serveur.
+const LONG_THOUGHT: usize = 5_500;
+/// Au-delà de ce nombre de longues réflexions ou de lectures déjà faites, le modèle a ce qu'il
+/// lui faut et tourne en rond : le plan est demandé, ou la suite se fait sans réflexion.
+const MAX_LOOPING: usize = 2;
+/// Place, en jetons, que les échanges peuvent prendre : le reste du contexte sert à répondre.
+/// Au-delà du contexte, le serveur ne répond plus rien.
+const ROOM: usize = CTX - DIRECT_TOKENS as usize - 1_000;
 /// Durée maximale d'une demande.
 const BUDGET: Duration = Duration::from_secs(30 * 60);
 /// Taille maximale d'un fichier lu ou cherché.
@@ -55,6 +68,8 @@ pub enum Phase {
     #[default]
     Waiting,
     Loading,
+    /// « Corriger un bug » : les questions du diagnostic.
+    Questions,
     Plan,
     Critique,
     Apply,
@@ -72,8 +87,11 @@ pub struct Item {
     /// « fichier:lignes » (constats) ou fichiers touchés (modifications).
     pub place: String,
     pub severity: String,
+    /// L'avis de la critique ; dans une liste à cocher, la case est-elle cochée au départ.
     pub verdict: Option<bool>,
     pub reason: String,
+    /// « Renommer » : les endroits du fichier (ligne à partir de 1, octet dans le texte).
+    pub spots: Vec<(usize, usize)>,
 }
 
 /// Un fichier modifié par l'agent : son texte au départ et le texte proposé.
@@ -91,6 +109,8 @@ pub struct Proposal {
 pub enum End {
     /// Des modifications ont passé les contrôles et la relecture : `State::proposals`.
     Proposed,
+    /// Le diagnostic a trouvé des défauts : à l'utilisateur de choisir (`State::findings`).
+    Choose,
     /// Rien à changer, ou rien de modifié (la raison).
     NoChange(String),
     /// Le plan a été rejeté par la critique.
@@ -111,6 +131,8 @@ pub struct State {
     pub changes: Vec<Item>,
     /// Problèmes relevés par les contrôles ou la relecture, au dernier passage.
     pub problems: Vec<String>,
+    /// Proposée, mais la relecture garde des objections : elles sont dans `problems`.
+    pub doubts: bool,
     /// La correction après un premier refus a eu lieu.
     pub retried: bool,
     pub end: Option<End>,
@@ -119,6 +141,8 @@ pub struct State {
     pub summary: String,
     /// Ce que la critique juge oublié par le plan (non traité : signalé à l'utilisateur).
     pub missed: String,
+    /// Les autres fichiers où la fonction diagnostiquée existe aussi.
+    pub copies: Vec<String>,
     pub gen_tokens: u64,
     pub load_ms: u64,
 }
@@ -139,10 +163,12 @@ impl Job {
         self.cancel.store(true, Ordering::SeqCst);
         let pid = SERVER_PID.load(Ordering::SeqCst);
         if pid != 0 && !self.done() {
+            // SIGKILL : avec SIGTERM, llama-server attend la fin de la réponse en cours (plus de
+            // 30 s mesurées) ; il n'a rien à enregistrer.
             // SAFETY: un signal à notre propre processus llama-server (pid noté au lancement).
             #[cfg(unix)]
             unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
+                libc::kill(pid as i32, libc::SIGKILL);
             }
             #[cfg(windows)]
             {
@@ -152,6 +178,12 @@ impl Job {
             alog("demande arrêtée : modèle libéré");
         }
     }
+    /// Une demande figée, pour dessiner la carte dans les tests.
+    #[cfg(test)]
+    pub fn fake(state: State, cancel: Arc<AtomicBool>) -> Self {
+        Self { shared: Arc::new(Mutex::new(state)), cancel, started: Instant::now(), model: "test".into() }
+    }
+
     pub fn done(&self) -> bool {
         self.shared.lock().map(|s| s.end.is_some()).unwrap_or(true)
     }
@@ -177,6 +209,7 @@ pub struct Cursor {
 /// Ce qu'il faut pour traiter une demande.
 pub struct Request {
     pub root: PathBuf,
+    pub mode: forms::Mode,
     pub task: String,
     pub cursor: Option<Cursor>,
     /// Le texte des onglets ouverts (modifications non enregistrées comprises), par chemin.
@@ -223,6 +256,42 @@ fn available_memory() -> Option<u64> {
     Some(field("MemAvailable:")? + field("GPUReclaim:").unwrap_or(0))
 }
 
+/// La place d'un modèle : son fichier, plus la conversation et les tampons de calcul (2,5 Go
+/// mesurés avec Gemma 4 26B), plus de quoi laisser vivre le reste.
+const NEEDED: u64 = 4 << 30;
+/// En dessous de cette place en plus du fichier, une compilation ou un navigateur suffit à
+/// faire manquer la mémoire pendant la demande : on prévient.
+const COMFORT: u64 = 8 << 30;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Memory {
+    Enough,
+    /// Le modèle tient, de justesse. Go libres, Go conseillés.
+    Tight(u64, u64),
+    /// Il ne sera pas chargé. Go libres, Go nécessaires.
+    Short(u64, u64),
+}
+
+fn room(free: u64, size: u64) -> Memory {
+    let (need, wish) = (size + NEEDED, size + COMFORT);
+    let gb = |n: u64| n.div_ceil(1 << 30);
+    if free < need {
+        Memory::Short(free >> 30, gb(need))
+    } else if free < wish {
+        Memory::Tight(free >> 30, gb(wish))
+    } else {
+        Memory::Enough
+    }
+}
+
+/// Y a-t-il la place de charger un modèle de cette taille ? Toujours oui s'il est déjà en mémoire.
+pub fn memory(size: u64) -> Memory {
+    match available_memory() {
+        Some(free) if model_state() == ModelState::Off => room(free, size),
+        _ => Memory::Enough,
+    }
+}
+
 /// Libère la mémoire du modèle tout de suite (sinon : après 10 min sans demande). Sans effet
 /// pendant une demande : le fil la termine d'abord.
 pub fn unload() {
@@ -257,24 +326,39 @@ pub fn model(setting: &str) -> Option<PathBuf> {
         };
         return p.is_file().then_some(p);
     }
-    let dir = crate::ai::default_model().parent()?.to_path_buf();
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "gguf"))
-        .max_by_key(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+    models().into_iter().next().map(|(p, _)| p)
+}
+
+/// Les modèles du dossier que l'agent peut utiliser, avec leur taille, le plus gros d'abord.
+/// Ceux de la complétion (moins de 4 Go) n'y sont que s'il n'y a rien d'autre.
+pub fn models() -> Vec<(PathBuf, u64)> {
+    crate::ai::default_model().parent().map_or_else(Vec::new, models_in)
+}
+
+fn models_in(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "gguf"));
+    let mut all: Vec<(PathBuf, u64)> = files.map(|p| (std::fs::metadata(&p).map_or(0, |m| m.len()), p)).map(|(n, p)| (p, n)).collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let big = all.iter().filter(|m| m.1 >= 4 << 30).count();
+    all.truncate(big.max(1));
+    all
 }
 
 /// Envoie une demande ; `Err` si aucun modèle n'est installé.
 pub fn start(ctx: &egui::Context, model_setting: &str, req: Request) -> Result<Job, String> {
+    let shared = Arc::new(Mutex::new(State::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Sans modèle : ni chargement, ni attente derrière une autre demande.
+    if req.mode.local() {
+        let work = Work { req, model: PathBuf::new(), shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone() };
+        std::thread::Builder::new().name("tenet-agent-local".into()).spawn(move || run(&work, std::net::SocketAddr::from(([127, 0, 0, 1], 0)))).map_err(|e| e.to_string())?;
+        return Ok(Job { shared, cancel, started: Instant::now(), model: String::new() });
+    }
     let model = model(model_setting).ok_or_else(|| {
         let dir = crate::ai::default_model().parent().map(|d| d.display().to_string()).unwrap_or_default();
         tr!("Aucun modèle pour l'agent : placez un .gguf dans {} (ou réglage agent_model)", dir)
     })?;
     let name = model.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let shared = Arc::new(Mutex::new(State::default()));
-    let cancel = Arc::new(AtomicBool::new(false));
     let work = Work { req, model, shared: shared.clone(), cancel: cancel.clone(), ctx: ctx.clone() };
     worker().lock().map_err(|e| e.to_string())?.send(Msg::Work(Box::new(work))).map_err(|e| e.to_string())?;
     Ok(Job { shared, cancel, started: Instant::now(), model: name })
@@ -366,11 +450,9 @@ fn serve(w: &Work, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)>) 
     if server.is_none() {
         // Mémoire : la puce graphique intégrée prend ses tampons dans la RAM ; sans assez de
         // place, le chargement fait swapper toute la machine. On refuse plutôt.
-        let need = std::fs::metadata(&w.model).map_or(0, |m| m.len()) + (3 << 30);
-        if let Some(free) = available_memory()
-            && free < need
-        {
-            return finish(End::Error(tr!("mémoire insuffisante : {} Go libres, il en faut environ {} (fermez des applications, ou déchargez le modèle de complétion)", free >> 30, need.div_ceil(1 << 30))));
+        let size = std::fs::metadata(&w.model).map_or(0, |m| m.len());
+        if let Some(Memory::Short(free, need)) = available_memory().map(|free| room(free, size)) {
+            return finish(End::Error(tr!("mémoire insuffisante : {} Go libres, il en faut environ {} (fermez des applications, ou déchargez le modèle de complétion)", free, need)));
         }
         set(w, |s| s.phase = Phase::Loading);
         MODEL.store(1, Ordering::Relaxed);
@@ -378,8 +460,7 @@ fn serve(w: &Work, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)>) 
         // Sans projection : le fichier est lu puis copié dans les tampons graphiques, sans rester
         // projeté en mémoire en plus (avec la projection, 18 Go de fichier + 18 Go de tampons
         // dans 31 Go de RAM : la machine swappait pendant le chargement).
-        let args: Vec<&str> = std::iter::once("--jinja").chain(crate::ai::no_mmap_args().iter().copied()).collect();
-        let (child, addr) = match crate::ai::spawn_server_with(&w.model, CTX, &args) {
+        let (child, addr) = match crate::ai::spawn_server_with(&w.model, CTX, &crate::ai::agent_args()) {
             Ok(x) => x,
             Err(e) => return finish(End::Error(e)),
         };
@@ -410,13 +491,21 @@ fn serve(w: &Work, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)>) 
     MODEL.store(2, Ordering::Relaxed);
     set(w, |s| s.load_ms = load_ms);
     let Some((_, addr, _)) = server.as_ref() else { return };
-    let mut run = Run { w, addr: *addr, t0: Instant::now(), overlay: BTreeMap::new(), originals: BTreeMap::new(), scope: BTreeSet::new(), tmp: None };
+    run(w, *addr);
+}
+
+/// Traite la demande et note sa fin.
+fn run(w: &Work, addr: std::net::SocketAddr) {
+    let mut run = Run { w, addr, t0: Instant::now(), overlay: BTreeMap::new(), originals: BTreeMap::new(), scope: BTreeSet::new(), mirror: None, tmp: None };
     let end = run.main().unwrap_or_else(End::Error);
     if let Some(d) = &run.tmp {
         let _ = std::fs::remove_dir_all(d);
     }
     crate::ai::trace(&format!("agent : {:?} en {} s", end, run.t0.elapsed().as_secs()));
-    finish(end);
+    set(w, |s| {
+        s.phase = Phase::Done;
+        s.end = Some(end);
+    });
 }
 
 /// Le journal de l'agent, pour comprendre une demande ratée : ~/.local/state/tenet/agent.log
@@ -456,6 +545,8 @@ struct Run<'a> {
     originals: BTreeMap<String, String>,
     /// Les fichiers que l'application a le droit de modifier.
     scope: BTreeSet<String>,
+    /// « Corriger un bug » : le fichier, ses lignes modifiables et les copies à tenir pareilles.
+    mirror: Option<(String, usize, usize, Vec<String>)>,
     /// Dossier des copies passées à `php -l` / `node --check`.
     tmp: Option<PathBuf>,
 }
@@ -481,10 +572,148 @@ fn tools(names: &[&str]) -> Value {
     Value::Array(all.into_iter().filter(|t| names.contains(&t["function"]["name"].as_str().unwrap_or(""))).collect())
 }
 
-/// Le premier objet JSON d'une réponse (le modèle l'entoure parfois de texte ou de ```).
+/// L'objet JSON d'une réponse. Le modèle l'entoure parfois de texte ou de ```, ou se corrige et
+/// en écrit un second : à défaut d'un objet unique, le dernier objet complet et non vide.
 fn parse_json(text: &str) -> Option<Value> {
+    // `\$` ou `\'`, copiés d'un code PHP : le JSON ne connaît pas ces échappements.
+    static ESCAPES: OnceLock<regex::Regex> = OnceLock::new();
+    let re = ESCAPES.get_or_init(|| regex::Regex::new(r#"\\(["\\/bfnrtu])|\\([$'])"#).expect("motif"));
+    let text = &*re.replace_all(text, |c: &regex::Captures| c.get(2).map_or_else(|| c[0].to_string(), |x| x.as_str().to_string()));
     let (a, b) = (text.find('{')?, text.rfind('}')?);
-    serde_json::from_str(text.get(a..=b)?).ok()
+    if let Some(v) = text.get(a..=b).and_then(|t| serde_json::from_str(t).ok()) {
+        return Some(v);
+    }
+    let (mut i, mut last) = (a, None);
+    while let Some(p) = text.get(i..).and_then(|t| t.find('{')) {
+        let at = i + p;
+        let mut it = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>();
+        i = match it.next() {
+            Some(Ok(v)) if v.as_object().is_some_and(|o| !o.is_empty()) => {
+                last = Some(v);
+                at + it.byte_offset()
+            }
+            _ => at + 1,
+        };
+    }
+    last
+}
+
+/// Les fonctions appelées dans un morceau de code (`nom(`), sans les mots du langage ; au plus 20.
+fn called_names(code: &str) -> BTreeSet<String> {
+    static CALL: OnceLock<regex::Regex> = OnceLock::new();
+    let re = CALL.get_or_init(|| regex::Regex::new(r"([A-Za-z_]\w*)\s*\(").expect("motif"));
+    re.captures_iter(code)
+        .map(|c| c[1].to_string())
+        .filter(|n| !["if", "for", "foreach", "while", "switch", "match", "catch", "function", "fn", "return", "array", "isset", "empty", "list", "echo", "and", "or"].contains(&n.as_str()))
+        .take(20)
+        .collect()
+}
+
+/// La taille des échanges en jetons, comptée large (2,7 octets par jeton : du code numéroté).
+fn weight(msgs: &[Value]) -> usize {
+    msgs.iter().map(|m| m.to_string().len()).sum::<usize>() * 10 / 27
+}
+
+/// Fait tenir les échanges dans `room` jetons en vidant les plus vieux résultats d'outils.
+/// Vrai si quelque chose a été retiré.
+fn fit(msgs: &mut [Value], room: usize) -> bool {
+    const GONE: &str = "(removed to save room: ask again if you still need it)";
+    let mut total = weight(msgs);
+    let mut cut = false;
+    for m in msgs.iter_mut().filter(|m| m["role"] == "tool" && m["content"] != GONE) {
+        if total <= room {
+            break;
+        }
+        let before = weight(std::slice::from_ref(m));
+        m["content"] = json!(GONE);
+        total = total.saturating_sub(before - weight(std::slice::from_ref(m)).min(before));
+        cut = true;
+    }
+    cut
+}
+
+/// Ajoute à une modification du plan les fichiers que la critique a trouvés oubliés.
+fn add_files(change: &mut Value, extra: Vec<String>) {
+    let mut files: Vec<String> = change["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
+    let new: Vec<String> = extra.into_iter().filter(|f| !files.contains(f)).collect();
+    if new.is_empty() {
+        return;
+    }
+    change["same_change_also_in"] = json!(new);
+    files.extend(new);
+    change["files"] = json!(files);
+}
+
+/// Une fonction qui commence à la ligne `at`, jusqu'à la ligne de même indentation qui la ferme,
+/// `max` lignes au plus.
+fn function_body<'a, 'b>(lines: &'b [&'a str], at: usize, max: usize) -> &'b [&'a str] {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let last = (at + max).min(lines.len());
+    let end = (at + 1..last).find(|&i| !lines[i].trim().is_empty() && indent(lines[i]) <= indent(lines[at]) && lines[i].trim() != "{").map_or(last, |i| if lines[i].trim_start().starts_with('}') { i + 1 } else { i });
+    &lines[at..end]
+}
+
+/// Le plan d'une réponse : un objet qui a bien une liste de modifications (un morceau d'un plan
+/// mal écrit n'en est pas un).
+fn parse_plan(text: &str) -> Option<Value> {
+    parse_json(text).filter(|v| v["changes"].is_array())
+}
+
+/// Remplace `old` par `new` quand seul le décalage des lignes diffère : le modèle ajoute souvent
+/// une espace de trop en recopiant une ligne numérotée. Les lignes doivent être les mêmes à
+/// l'indentation près, toutes décalées du même blanc, et à un seul endroit du fichier ; `new`
+/// est décalé d'autant.
+fn replace_shifted(src: &str, old: &str, new: &str) -> Option<String> {
+    fn indent(l: &str) -> &str {
+        &l[..l.len() - l.trim_start().len()]
+    }
+    let crlf = src.contains("\r\n");
+    let old: Vec<&str> = old.trim_matches('\n').lines().collect();
+    let new_lines: Vec<&str> = if new.is_empty() { Vec::new() } else { new.trim_matches('\n').lines().collect() };
+    let lines: Vec<&str> = src.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if old.iter().all(|l| l.trim().is_empty()) || old.len() > lines.len() {
+        return None;
+    }
+    // Le blanc en trop dans `old` (vrai) ou qui lui manque (faux).
+    let shift = |win: &[&str]| -> Option<(bool, String)> {
+        let mut found: Option<(bool, String)> = None;
+        for (o, l) in old.iter().zip(win) {
+            if o.trim() != l.trim() {
+                return None;
+            }
+            if o.trim().is_empty() {
+                continue;
+            }
+            let (io, il) = (indent(o), indent(l));
+            let d = match io.strip_suffix(il) {
+                Some(x) => (true, x.to_string()),
+                None => (false, il.strip_suffix(io)?.to_string()),
+            };
+            match &found {
+                Some(f) if *f != d => return None,
+                _ => found = Some(d),
+            }
+        }
+        found
+    };
+    let mut hits = lines.windows(old.len()).enumerate().filter_map(|(i, w)| shift(w).map(|d| (i, d)));
+    let (at, (extra, blank)) = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    let mut out: Vec<String> = lines[..at].iter().map(|l| l.to_string()).collect();
+    for l in new_lines {
+        out.push(if l.trim().is_empty() {
+            l.to_string()
+        } else if extra {
+            // Une ligne nouvelle moins décalée que les autres : on ne devine pas.
+            l.strip_prefix(blank.as_str())?.to_string()
+        } else {
+            format!("{blank}{l}")
+        });
+    }
+    out.extend(lines[at + old.len()..].iter().map(|l| l.to_string()));
+    Some(out.join(if crlf { "\r\n" } else { "\n" }))
 }
 
 fn numbered(lines: &[&str], first: usize) -> String {
@@ -498,6 +727,18 @@ fn s(v: &Value, k: &str) -> String {
         Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
         x => x.to_string(),
     }
+}
+
+/// Les objections que `v` juge réelles.
+fn kept_objections(problems: &[String], v: &Value) -> Vec<String> {
+    let real: BTreeSet<u64> = v["verdicts"].as_array().into_iter().flatten().filter(|x| x["real"].as_bool() == Some(true)).filter_map(|x| x["id"].as_u64()).collect();
+    problems.iter().enumerate().filter(|(i, _)| real.contains(&(*i as u64 + 1))).map(|(_, p)| p.clone()).collect()
+}
+
+/// Le résumé, sans la consigne de langue que le modèle recopie parfois devant.
+fn clean_summary(text: &str, lang: &str) -> String {
+    let order = lang.trim_end_matches('.');
+    text.rsplit_once(order).map_or(text, |(_, after)| after).trim_start_matches([' ', '.', ':', '\u{a0}']).trim().to_string()
 }
 
 impl Run<'_> {
@@ -653,11 +894,22 @@ impl Run<'_> {
         let (old, new) = (s(a, "old_text"), s(a, "new_text"));
         let src = self.text(&rel).unwrap_or_default();
         let n = if old.is_empty() { 0 } else { src.matches(old.as_str()).count() };
-        if n != 1 {
-            return format!("error: old_text found {n} times, it must be exactly once");
-        }
+        let next = match n {
+            1 => src.replacen(old.as_str(), &new, 1),
+            0 => match replace_shifted(&src, &old, &new) {
+                Some(t) => t,
+                None => {
+                    self.note(tr!("Modification refusée : texte introuvable dans {}", rel));
+                    return "error: old_text was not found, nothing was changed. The file may already contain your earlier edits: read these lines again, then copy them exactly, without the line number and the \"| \" that follows it.".into();
+                }
+            },
+            _ => {
+                self.note(tr!("Modification refusée : texte présent {} fois dans {}", n, rel));
+                return format!("error: old_text found {n} times, nothing was changed. Add neighbouring lines so that it is unique.");
+            }
+        };
         self.originals.entry(rel.clone()).or_insert_with(|| src.clone());
-        self.overlay.insert(rel.clone(), src.replacen(old.as_str(), &new, 1));
+        self.overlay.insert(rel.clone(), next);
         self.note(tr!("Modifie {}", rel));
         "ok".into()
     }
@@ -673,7 +925,7 @@ impl Run<'_> {
         };
         let Some(text) = self.text(rel) else { return String::new() };
         if self.tmp.is_none() {
-            let d = std::env::temp_dir().join(format!("tenet-agent-{}", std::process::id()));
+            let d = std::env::temp_dir().join(format!("tenet-agent-{}-{}", std::process::id(), self.w.model.as_os_str().len()));
             let _ = std::fs::create_dir_all(&d);
             self.tmp = Some(d);
         }
@@ -718,6 +970,13 @@ impl Run<'_> {
         }
         if json_mode {
             body["response_format"] = json!({"type": "json_object"});
+            if tools.is_some() {
+                // Les outils restent dans la demande (le début déjà lu ressert), sans être appelés.
+                body["tool_choice"] = json!("none");
+            }
+        }
+        if think && json_mode {
+            body["reasoning_budget_tokens"] = json!(JUDGE_THOUGHT);
         }
         if !think {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});
@@ -785,30 +1044,59 @@ impl Run<'_> {
     }
 
     /// Une réponse JSON (critique, relecture) : avec réflexion, puis sans si la réflexion a été
-    /// coupée ou si la réponse est illisible.
-    fn ask_json(&self, msgs: &[Value]) -> Result<Option<Value>, String> {
+    /// coupée ou si la réponse est illisible. `key` : le champ que l'objet doit avoir (un morceau
+    /// d'une réponse mal écrite n'en est pas une).
+    fn ask_json(&self, msgs: &[Value], key: &str) -> Result<Option<Value>, String> {
         let (m, finish) = self.chat(msgs, None, true, true)?;
         if finish != "length"
-            && let Some(v) = parse_json(m["content"].as_str().unwrap_or("")).or_else(|| parse_json(m["_reasoning"].as_str().unwrap_or("")))
+            && let Some(v) = [&m["content"], &m["_reasoning"]].into_iter().find_map(|x| parse_json(x.as_str().unwrap_or("")).filter(|v| !v[key].is_null()))
         {
             return Ok(Some(v));
         }
         self.note(t("Réflexion trop longue : réponse directe demandée").into());
         let (m, _) = self.chat(msgs, None, true, false)?;
-        Ok(parse_json(m["content"].as_str().unwrap_or("")))
+        Ok(parse_json(m["content"].as_str().unwrap_or("")).filter(|v| !v[key].is_null()))
     }
 
     /// La boucle d'outils : jusqu'à une réponse sans appel d'outil (son texte), ou `None`.
     fn agent_loop(&mut self, msgs: &mut Vec<Value>, names: &[&str], max_steps: usize) -> Result<Option<String>, String> {
         let tl = tools(names);
         let mut think = true;
+        let planning = !names.contains(&"edit");
+        let mut looping = 0;
+        let mut seen: HashMap<String, String> = HashMap::new();
+        // Lignes déjà lues, par fichier.
+        let mut covered: HashMap<String, BTreeSet<usize>> = HashMap::new();
         for _ in 0..max_steps {
+            if looping > MAX_LOOPING {
+                if planning {
+                    return Ok(None);
+                }
+                think = false;
+            }
+            if weight(msgs) > ROOM {
+                // Assez lu : le plan est demandé. Pendant l'application, les plus vieilles
+                // lectures laissent la place (la moitié d'un coup : chaque retrait fait relire
+                // toute la suite au modèle).
+                if planning {
+                    return Ok(None);
+                }
+                if fit(msgs, ROOM / 2) {
+                    seen.clear();
+                }
+            }
             let (mut m, finish) = self.chat(msgs, Some(&tl), false, think)?;
             let reasoning = m.as_object_mut().and_then(|o| o.remove("_reasoning")).and_then(|r| r.as_str().map(String::from)).unwrap_or_default();
             let direct = !think;
             think = true;
-            msgs.push(m.clone());
+            looping += usize::from(reasoning.len() > LONG_THOUGHT);
             let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+            if !calls.is_empty() && !reasoning.is_empty() {
+                // Sa réflexion lui est rendue : sans elle, il refait le même raisonnement à
+                // chaque étape.
+                m["reasoning_content"] = json!(reasoning);
+            }
+            msgs.push(m.clone());
             if calls.is_empty() {
                 if finish == "length" {
                     // Réflexion trop longue : la réponse suivante se fait sans réflexion.
@@ -850,6 +1138,22 @@ impl Run<'_> {
                 };
                 let res: String = res.chars().take(12_000).collect();
                 alog(&format!("{name} {} → {}", args.to_string().chars().take(300).collect::<String>(), res.chars().take(300).collect::<String>()));
+                if planning && name == "read" {
+                    // Relire un morceau de ce qui est déjà sous ses yeux : il tourne en rond.
+                    let known = covered.entry(s(&args, "path")).or_default();
+                    let lines: Vec<usize> = res.lines().filter_map(|l| l.split_once('|')?.0.trim().parse().ok()).collect();
+                    let fresh = lines.iter().filter(|n| known.insert(**n)).count();
+                    looping += usize::from(fresh == 0 && !lines.is_empty());
+                }
+                // La même demande et le même résultat que plus haut : le relire n'apprend rien.
+                let key = format!("{name} {args}");
+                let res = if matches!(name.as_str(), "read" | "search") && seen.get(&key) == Some(&res) {
+                    looping += usize::from(!(planning && name == "read"));
+                    "You already have this exact result above, nothing changed. Do not ask for it again: act on what you know.".to_string()
+                } else {
+                    seen.insert(key, res.clone());
+                    res
+                };
                 msgs.push(json!({"role": "tool", "tool_call_id": c["id"], "content": res}));
             }
         }
@@ -870,6 +1174,15 @@ impl Run<'_> {
     fn main(&mut self) -> Result<End, String> {
         let task = self.w.req.task.clone();
         alog_reset(&task);
+        match self.w.req.mode.clone() {
+            forms::Mode::Free => self.free(task),
+            forms::Mode::Prepare(form) => self.prepare(&form),
+            forms::Mode::Fix { chosen, copies, form } => self.fix(&chosen, &copies, &form),
+        }
+    }
+
+    /// La demande libre : plan et critique, puis `apply`.
+    fn free(&mut self, task: String) -> Result<End, String> {
         let cursor = self.cursor_text();
         let lang = crate::aiask::answer_language();
         // 1. Plan
@@ -880,7 +1193,17 @@ impl Run<'_> {
                 r#"{"findings":[{"id":1,"where":"file:lines","problem":"...","evidence":"...","severity":"low|medium|high","cost_estimate":"(for performance: how many times it runs and what it costs)"}],"changes":[{"id":1,"finding":1,"files":["path"],"what":"precise change","behavior_impact":"what changes for the user or caller, or none"}]}"#)}),
         ];
         let plan_text = self.agent_loop(&mut msgs, &["search", "read"], 20)?;
-        let Some(plan) = plan_text.as_deref().and_then(parse_json) else {
+        let mut plan = plan_text.as_deref().and_then(parse_plan);
+        if plan.is_none() {
+            // Étapes épuisées, ou plan mal écrit : ce qui a été lu suffit, le plan est redemandé
+            // sans outil ni réflexion.
+            self.note(t("Plan illisible : il est redemandé").into());
+            msgs.push(json!({"role": "user", "content": "Stop searching. Write the plan now from what you have read, as the JSON object asked at the beginning, and nothing else."}));
+            fit(&mut msgs, ROOM);
+            let (m, _) = self.chat(&msgs, Some(&tools(&["search", "read"])), true, false)?;
+            plan = parse_plan(m["content"].as_str().unwrap_or(""));
+        }
+        let Some(plan) = plan else {
             return Ok(End::NoChange(match plan_text {
                 Some(t) if !t.trim().is_empty() => t.trim().chars().take(1500).collect(),
                 _ => t("le modèle n'a pas produit de plan").into(),
@@ -899,15 +1222,25 @@ impl Run<'_> {
         self.phase(Phase::Critique);
         let crit_msgs = [
             json!({"role": "system", "content": format!("You are a strict code reviewer. You reject any change that breaks behavior or is not justified by the code. Write the reasons in the user's language ({lang})")}),
-            json!({"role": "user", "content": format!("Task given to a developer: {task}{cursor}\n\nTheir findings and plan:\n{}\n\nFor each change: (a) is the problem real, as shown by the evidence? (b) would the change remove or alter something still used, or change behavior beyond what the task asks? (c) are the files listed all those that need to change, and only those? (d) for performance, is it really the most costly part, given how many times each part runs?\nAnswer JSON only: {}",
-                serde_json::to_string_pretty(&plan).unwrap_or_default(), r#"{"verdicts":[{"id":1,"approve":true,"reason":"..."}],"missed":"important problem the plan missed, or empty"}"#)}),
+            json!({"role": "user", "content": format!("Task given to a developer: {task}{cursor}\n\nTheir findings and plan:\n{}\n\nFor each change: (a) is the problem real, as shown by the evidence? (b) would the change remove or alter something still used, or change behavior beyond what the task asks? (c) are the files listed all those that need to change, and only those? (d) for performance, is it really the most costly part, given how many times each part runs?\nReject a change only if it is wrong, unjustified or would break something. If it is right but forgets files that need the same change, approve it and list these files in extra_files (paths seen in the plan, never guessed).\nAnswer JSON only: {}",
+                serde_json::to_string_pretty(&plan).unwrap_or_default(), r#"{"verdicts":[{"id":1,"approve":true,"reason":"...","extra_files":[]}],"missed":"important problem the plan missed, or empty"}"#)}),
         ];
-        let crit = self.ask_json(&crit_msgs)?.unwrap_or(json!({"verdicts": []}));
+        let crit = self.ask_json(&crit_msgs, "verdicts")?.unwrap_or(json!({"verdicts": []}));
         let missed = s(&crit, "missed");
         let missed = if matches!(missed.trim().trim_matches('.').to_lowercase().as_str(), "" | "empty" | "none" | "n/a" | "rien" | "aucun" | "vide" | "nada" | "ninguno") { String::new() } else { missed.trim().to_string() };
         set(self.w, |st| st.missed = missed);
         let verdicts: Vec<(i64, bool, String)> = crit["verdicts"].as_array().cloned().unwrap_or_default().iter().map(|v| (v["id"].as_i64().unwrap_or(-1), v["approve"].as_bool().unwrap_or(false), s(v, "reason"))).collect();
-        let approved: Vec<Value> = plan["changes"].as_array().cloned().unwrap_or_default().into_iter().filter(|c| verdicts.iter().any(|(id, ok, _)| *ok && Some(*id) == c["id"].as_i64())).collect();
+        let mut approved: Vec<Value> = plan["changes"].as_array().cloned().unwrap_or_default().into_iter().filter(|c| verdicts.iter().any(|(id, ok, _)| *ok && Some(*id) == c["id"].as_i64())).collect();
+        // Un plan juste mais incomplet : les fichiers oubliés, s'ils existent, s'y ajoutent.
+        for c in approved.iter_mut() {
+            let extra: Vec<String> = crit["verdicts"].as_array().into_iter().flatten().filter(|v| v["id"] == c["id"]).flat_map(|v| v["extra_files"].as_array().cloned().unwrap_or_default()).filter_map(|f| self.rel(f.as_str()?).ok()).filter(|f| self.text(f).is_some()).collect();
+            add_files(c, extra);
+        }
+        set(self.w, |st| {
+            for (item, c) in st.changes.iter_mut().filter_map(|i| approved.iter().find(|c| c["id"].as_i64() == Some(i.id)).map(|c| (i, c))) {
+                item.place = s(c, "files");
+            }
+        });
         set(self.w, |s| {
             for c in s.changes.iter_mut() {
                 if let Some((_, ok, why)) = verdicts.iter().find(|(id, _, _)| *id == c.id) {
@@ -930,21 +1263,33 @@ impl Run<'_> {
                 }
             }
         }
-        // 3. Application, en mémoire, dans le périmètre
-        self.phase(Phase::Apply);
+        let remarks = serde_json::to_string(&crit["verdicts"]).unwrap_or_default();
+        self.apply(&task, &cursor, &plan["findings"], &approved, &remarks)
+    }
+
+    /// Applique les modifications acceptées, en mémoire et dans le périmètre, puis les fait
+    /// contrôler et relire (une seule correction possible).
+    fn apply(&mut self, task: &str, cursor: &str, findings: &Value, approved: &[Value], remarks: &str) -> Result<End, String> {
+        let lang = crate::aiask::answer_language();
         let scope: Vec<String> = self.scope.iter().cloned().collect();
-        let approved_json = serde_json::to_string_pretty(&approved).unwrap_or_default();
+        let findings_json = serde_json::to_string_pretty(findings).unwrap_or_default();
+        let approved_json = serde_json::to_string_pretty(approved).unwrap_or_default();
         let mut app = vec![
             json!({"role": "system", "content": format!("You are a careful developer applying an approved plan.\n{RULES}\n- You may only edit these files: {}. Run check on each file you edit. When done, reply with a one-line summary ({lang}) and no tool call.", scope.join(", "))}),
-            json!({"role": "user", "content": format!("Task: {task}{cursor}\n\nApply exactly these approved changes, nothing more:\n{approved_json}\n\nReviewer remarks: {}", serde_json::to_string(&crit["verdicts"]).unwrap_or_default())}),
+            json!({"role": "user", "content": format!("Task: {task}{cursor}\n\nApply exactly these approved changes, nothing more:\n{approved_json}\n\nReviewer remarks: {remarks}")}),
         ];
         for attempt in 0..2 {
             self.phase(Phase::Apply);
             let summary = self.agent_loop(&mut app, &["read", "edit", "check", "search"], 25)?;
             if let Some(sm) = summary {
-                set(self.w, |s| s.summary = sm.trim().to_string());
+                set(self.w, |s| s.summary = clean_summary(&sm, lang));
             }
+            self.copy_to_twins();
             if self.changed().is_empty() {
+                // Tout annulé après une relecture défavorable : ce n'est pas une proposition.
+                if attempt > 0 {
+                    return Ok(End::Abandoned);
+                }
                 return Ok(End::NoChange(t("Le modèle n'a rien modifié.").into()));
             }
             // 4. Contrôles automatiques
@@ -953,12 +1298,14 @@ impl Run<'_> {
             // 5. Relecture du diff, dans un contexte neuf
             if problems.is_empty() {
                 self.phase(Phase::Review);
-                let diff: String = self.diff().chars().take(40_000).collect();
+                let definitions = self.definitions();
+                let diff: String = self.diff(15).chars().take(40_000).collect();
+                let task_and_diff = format!("Task: {task}\n\nThe intended changes:\n{approved_json}\n\nThe diff:\n{diff}{definitions}");
                 let rev_msgs = [
                     json!({"role": "system", "content": format!("You are a strict code reviewer. Your job is to catch changes that break things. Write the problems in the user's language ({lang})")}),
-                    json!({"role": "user", "content": format!("Task: {task}\n\nThe intended changes:\n{approved_json}\n\nThe diff:\n{diff}\n\nList every observable behavior change in this diff (return values, output, side effects, error handling, order, edge cases such as empty or failing data). Is each one intended by the task and correct? Is anything still needed removed? Is a use left unchanged elsewhere?\nAnswer JSON only: {}", r#"{"ok":true,"problems":["..."]}"#)}),
+                    json!({"role": "user", "content": format!("Task: {task}\n\nWhat was found in the code:\n{findings_json}\n\nThe intended changes:\n{approved_json}\n\nThe diff:\n{diff}{definitions}\n\nList every observable behavior change in this diff (return values, output, side effects, error handling, order, edge cases such as empty or failing data). Is each one intended by the task and correct? Is anything still needed removed? Is a use left unchanged elsewhere?\nSet ok to false only for a defect you can prove from this diff: name the line and the input that gives a wrong result. Read loops and conditions step by step before claiming one. A missing test, an unverified assumption, a style remark or something the task did not ask for is a remark: list it, but keep ok to true.\nAnswer JSON only: {}", r#"{"ok":true,"problems":["..."]}"#)}),
                 ];
-                let rev = self.ask_json(&rev_msgs)?.unwrap_or(json!({"ok": false, "problems": ["unreadable review"]}));
+                let rev = self.ask_json(&rev_msgs, "ok")?.unwrap_or(json!({"ok": false, "problems": ["unreadable review"]}));
                 let listed: Vec<String> = rev["problems"].as_array().cloned().unwrap_or_default().iter().filter_map(|p| p.as_str().map(String::from)).filter(|p| !p.trim().is_empty()).collect();
                 if rev["ok"].as_bool() == Some(true) {
                     // Les remarques d'une relecture favorable restent visibles.
@@ -966,12 +1313,26 @@ impl Run<'_> {
                     return Ok(self.propose());
                 }
                 problems = if listed.is_empty() { vec![t("la relecture a refusé la modification").to_string()] } else { listed };
+                // Un formulaire : l'utilisateur a choisi quoi changer et comparera avant
+                // d'appliquer. La relecture l'avertit, elle ne décide pas : elle refusait des
+                // corrections justes pour des objections qu'elle ne savait pas prouver.
+                if self.w.req.mode.guided() {
+                    let real = self.proven(&problems, &task_and_diff)?;
+                    if real.is_empty() || attempt > 0 {
+                        set(self.w, |s| {
+                            s.doubts = !real.is_empty();
+                            s.problems = if real.is_empty() { problems } else { real };
+                        });
+                        return Ok(self.propose());
+                    }
+                    problems = real;
+                }
             }
             set(self.w, |s| s.problems = problems.clone());
             if attempt == 0 {
                 set(self.w, |s| s.retried = true);
                 self.note(t("Contrôles en échec : une correction est demandée").into());
-                app.push(json!({"role": "user", "content": format!("Automatic checks rejected your change:\n- {}\nFix it (or undo the part that is wrong), then reply with a one-line summary.", problems.join("\n- "))}));
+                app.push(json!({"role": "user", "content": format!("Automatic checks rejected your change:\n- {}\nFix what is really wrong. If a remark is mistaken, keep your change as it is: do not bring back a defect you were asked to fix. Then reply with a one-line summary.", problems.join("\n- "))}));
             } else {
                 return Ok(End::Abandoned);
             }
@@ -984,14 +1345,67 @@ impl Run<'_> {
         self.originals.iter().filter_map(|(rel, old)| self.overlay.get(rel).filter(|new| *new != old).map(|new| (rel.clone(), old.clone(), new.clone()))).collect()
     }
 
-    fn diff(&self) -> String {
+    /// Où sont définies les fonctions appelées par les lignes ajoutées, pour la relecture : sans
+    /// accès au projet, elle déclare volontiers « non définie » une fonction d'un autre fichier.
+    fn definitions(&self) -> String {
+        let mut added = String::new();
+        for (_, old, new) in self.changed() {
+            let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+            for ch in tenet_core::diff::line_changes(&a, &b) {
+                added.push_str(&b[ch.lines.clone()].join("\n"));
+                added.push('\n');
+            }
+        }
+        self.definitions_of(&called_names(&added), None)
+    }
+
+    /// Le début de ces fonctions, là où le projet les définit ; `skip` : la fonction étudiée.
+    fn definitions_of(&self, names: &BTreeSet<String>, skip: Option<&Cursor>) -> String {
+        if names.is_empty() {
+            return String::new();
+        }
+        let list = names.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|");
+        let Ok(re) = regex::Regex::new(&format!(r"\bfunction\s+&?(?:{list})\s*\(|\b(?:const|let|var)\s+(?:{list})\s*=\s*(?:async\b|function\b|\()")) else { return String::new() };
+        let (mut hits, _) = self.grep(&re, &[], 40);
+        // D'abord celles du même dossier de premier niveau (pas la copie d'une autre langue).
+        let top = |p: &str| p.split('/').next().unwrap_or("").to_string();
+        if let Some(c) = skip {
+            hits.sort_by_key(|h| top(h) != top(&c.rel));
+        }
+        // Le début de chaque fonction, une fois par nom : la signature seule laissait inventer ce
+        // qu'elle renvoie.
+        let mut shown = BTreeSet::new();
+        let mut out = String::new();
+        for h in &hits {
+            let mut parts = h.splitn(3, ':');
+            let (Some(rel), Some(line), Some(text)) = (parts.next(), parts.next().and_then(|n| n.parse::<usize>().ok()), parts.next()) else { continue };
+            let Some(name) = names.iter().find(|n| regex::Regex::new(&format!(r"\b{}\b", regex::escape(n))).is_ok_and(|r| r.is_match(text))) else { continue };
+            if skip.is_some_and(|c| c.rel == rel && (c.start..=c.end).contains(&line)) {
+                continue;
+            }
+            if !shown.insert(name.clone()) || out.len() > 8_000 {
+                continue;
+            }
+            let Some(src) = self.text(rel) else { continue };
+            let lines: Vec<&str> = src.split('\n').collect();
+            out.push_str(&format!("\n{rel}\n{}\n", numbered(function_body(&lines, line - 1, 25), line)));
+        }
+        if out.is_empty() { out } else { format!("\n\nDefinitions found in the project for the functions called (scripts loaded by the same page share their global functions, no import is needed):\n{out}") }
+    }
+
+    /// Le diff des modifications, avec `around` lignes de contexte.
+    fn diff(&self, around: usize) -> String {
         let mut out = String::new();
         for (rel, old, new) in self.changed() {
             out.push_str(&format!("--- a/{rel}\n+++ b/{rel}\n"));
             let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
-            for ch in tenet_core::diff::line_changes(&a, &b) {
-                let (o0, n0) = (ch.old.start.saturating_sub(3), ch.lines.start.saturating_sub(3));
-                let (o1, n1) = ((ch.old.end + 3).min(a.len()), (ch.lines.end + 3).min(b.len()));
+            let changes: Vec<_> = tenet_core::diff::line_changes(&a, &b).into_iter().collect();
+            for (i, ch) in changes.iter().enumerate() {
+                // Le contexte, sans déborder sur la modification voisine : la relecture
+                // y verrait deux fois la même ligne, avant et après.
+                let o0 = ch.old.start.saturating_sub(around).max(if i > 0 { changes[i - 1].old.end } else { 0 });
+                let n1 = (ch.lines.end + around).min(changes.get(i + 1).map_or(b.len(), |c| c.lines.start));
+                let (n0, o1) = (ch.lines.start - (ch.old.start - o0), ch.old.end + (n1 - ch.lines.end));
                 out.push_str(&format!("@@ -{},{} +{},{} @@\n", o0 + 1, o1 - o0, n0 + 1, n1 - n0));
                 for l in &a[o0..ch.old.start] {
                     out.push_str(&format!(" {l}\n"));
@@ -1024,6 +1438,19 @@ impl Run<'_> {
     }
 
     // ---- garde-fous
+
+    /// Parmi les objections de la relecture, celles qu'une seconde lecture sait prouver : une
+    /// question étroite, au lieu de « tout est-il correct ? ».
+    fn proven(&self, problems: &[String], context: &str) -> Result<Vec<String>, String> {
+        self.note(t("Vérifie les objections de la relecture").into());
+        let list: String = problems.iter().take(6).enumerate().map(|(i, p)| format!("{}. {}\n", i + 1, p.chars().take(900).collect::<String>())).collect();
+        let msgs = [
+            json!({"role": "system", "content": "You check objections raised against a code change. Many objections are mistaken: judge each one on the code alone."}),
+            json!({"role": "user", "content": format!("{context}\n\nObjections:\n{list}\nFor each objection, follow the new code with one concrete input. real is true only if that input gives a wrong result, or an error, that the old code did not give and the task did not ask for, or if something the task asks for is missing. real is false if the objection itself concludes that the result is correct, depends on something not shown, concerns style, or describes the very change that was asked.\nAnswer JSON only: {}", r#"{"verdicts":[{"id":1,"input":"...","old":"result before","new":"result after","real":false}]}"#)}),
+        ];
+        let v = self.ask_json(&msgs, "verdicts")?.unwrap_or_default();
+        Ok(kept_objections(problems, &v))
+    }
 
     fn guards(&mut self) -> Vec<String> {
         let mut problems = Vec::new();
@@ -1158,6 +1585,16 @@ mod tests {
     }
 ";
 
+    /// Gemma 4 26B (14,2 Go) : refusé, prévenu ou chargé selon la mémoire libre.
+    #[test]
+    fn memory_margins() {
+        let gb = |n: u64| n << 30;
+        let size = 14_249_047_104;
+        assert_eq!(room(gb(17), size), Memory::Short(17, 18));
+        assert_eq!(room(gb(19), size), Memory::Tight(19, 22));
+        assert_eq!(room(gb(24), size), Memory::Enough);
+    }
+
     /// L'« optimisation » qui avait cassé la page : le calcul de $doms supprimé, $doms renvoyé.
     #[test]
     fn catches_removed_computation() {
@@ -1197,6 +1634,62 @@ mod tests {
     fn json_in_text() {
         assert_eq!(parse_json("Voici :\n```json\n{\"a\": 1}\n```").unwrap()["a"], 1);
         assert!(parse_json("rien").is_none());
+        // Échappements du PHP, sans toucher à ceux du JSON.
+        assert_eq!(parse_json(r#"{"a": "\$x \'y\' \\$z \n"}"#).unwrap()["a"], "$x 'y' \\$z \n");
+        // Le modèle s'est trompé, puis corrigé : le second plan compte.
+        let twice = "{\"findings\":[{\"id\":1},\"\"]},\"changes\":[]}\n\nWait: {\"findings\":[],\"changes\":[{\"id\":7}]}";
+        assert_eq!(parse_plan(twice).unwrap()["changes"][0]["id"], 7);
+        assert!(parse_plan("{\"findings\":[{\"id\":1}],\"changes\":[{\"id\":2}").is_none());
+    }
+
+    #[test]
+    fn oldest_results_make_room() {
+        let mut m = vec![json!({"role": "user", "content": "x".repeat(300)}), json!({"role": "tool", "content": "a".repeat(5000)}), json!({"role": "tool", "content": "b".repeat(1000)})];
+        assert!(!fit(&mut m, 10_000));
+        assert!(fit(&mut m, 1_000));
+        assert!(m[1]["content"].as_str().unwrap().starts_with("(removed") && m[2]["content"].as_str().unwrap().len() == 1000);
+        assert!(weight(&m) <= 1_000);
+    }
+
+    #[test]
+    fn forgotten_files_join_the_change() {
+        let mut c = json!({"id": 1, "files": ["a.js"]});
+        add_files(&mut c, vec!["a.js".into()]);
+        assert_eq!(c, json!({"id": 1, "files": ["a.js"]}));
+        add_files(&mut c, vec!["en/a.js".into(), "a.js".into()]);
+        assert_eq!(c["files"], json!(["a.js", "en/a.js"]));
+        assert_eq!(c["same_change_also_in"], json!(["en/a.js"]));
+    }
+
+    #[test]
+    fn a_function_body_ends_with_its_brace() {
+        let l = ["function a() {", "    x();", "", "}", "function b() {", "}"];
+        assert_eq!(function_body(&l, 0, 25), &l[..4]);
+        assert_eq!(function_body(&l, 0, 2), &l[..2]);
+        assert_eq!(function_body(&["const c = () => 1;", "d();"], 0, 25), ["const c = () => 1;"]);
+    }
+
+    #[test]
+    fn called_functions_are_listed() {
+        let got = called_names("        in_cache = load_distance(a, b);\n        if (in_cache) foreach (x() as $y) {}");
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["load_distance", "x"]);
+    }
+
+    #[test]
+    fn shifted_text_is_replaced_once() {
+        let src = "class a {\n    /**\n     * @param x\n     */\n    function f() {\n        g();\n    }\n}\n";
+        // Une espace de trop partout : retirée aussi du nouveau texte.
+        let out = replace_shifted(src, "      * @param x\n      */", "      * @param x\n      * @param y\n      */").unwrap();
+        assert_eq!(out, src.replace("     * @param x\n", "     * @param x\n     * @param y\n"));
+        // Indentation oubliée.
+        assert_eq!(replace_shifted(src, "g();", "g();\nh();").unwrap(), src.replace("        g();\n", "        g();\n        h();\n"));
+        // Décalages différents, deux endroits possibles, ou texte absent : refusé.
+        assert!(replace_shifted(src, "     function f() {\n        g();", "x").is_none());
+        assert!(replace_shifted("a();\nb();\na();\n", " a();", " c();").is_none());
+        assert!(replace_shifted(src, "h();", "x").is_none());
+        // Fins de ligne Windows gardées ; suppression.
+        assert_eq!(replace_shifted("a\r\n  b\r\nc\r\n", "b", "d").unwrap(), "a\r\n  d\r\nc\r\n");
+        assert_eq!(replace_shifted("a\n  b\nc\n", "b", "").unwrap(), "a\nc\n");
     }
 
     /// L'agent de bout en bout contre un `llama-server --jinja` qui tourne déjà, sur une copie
@@ -1210,14 +1703,28 @@ mod tests {
         let root = PathBuf::from(std::env::var("TENET_AGENT_ROOT").expect("TENET_AGENT_ROOT"));
         let task = std::env::var("TENET_AGENT_TASK").expect("TENET_AGENT_TASK");
         let w = Work {
-            req: Request { root, task, cursor: None, buffers: HashMap::new() },
+            req: Request { root, mode: live_mode(), task, cursor: live_cursor(), buffers: HashMap::new() },
             model: PathBuf::new(),
             shared: Arc::new(Mutex::new(State::default())),
             cancel: Arc::new(AtomicBool::new(false)),
             ctx: egui::Context::default(),
         };
-        let mut run = Run { w: &w, addr, t0: Instant::now(), overlay: BTreeMap::new(), originals: BTreeMap::new(), scope: BTreeSet::new(), tmp: None };
-        let end = run.main();
+        let mut run = Run { w: &w, addr, t0: Instant::now(), overlay: BTreeMap::new(), originals: BTreeMap::new(), scope: BTreeSet::new(), mirror: None, tmp: None };
+        let mut end = run.main();
+        // « Corriger un bug » : les défauts dont la ligne est dans TENET_AGENT_PICK sont corrigés.
+        if matches!(end, Ok(End::Choose)) {
+            let (found, copies) = w.shared.lock().map(|s| (s.findings.clone(), s.copies.clone())).unwrap();
+            println!("diagnostic en {} s, copies : {copies:?}", run.t0.elapsed().as_secs());
+            for f in &found {
+                println!("DÉFAUT {} — {} ({}) [{}]", f.place, f.text, f.detail, f.reason);
+            }
+            let pick = std::env::var("TENET_AGENT_PICK").unwrap_or_default();
+            let chosen: Vec<Item> = found.into_iter().filter(|f| (pick == "ticked" && f.verdict == Some(true)) || pick.split(',').any(|p| !p.is_empty() && f.place.ends_with(&format!(":{p}")))).collect();
+            if !chosen.is_empty() {
+                let forms::Mode::Prepare(form) = &w.req.mode else { unreachable!() };
+                end = run.fix(&chosen, &copies, form);
+            }
+        }
         let s = w.shared.lock().unwrap();
         for a in &s.activity {
             println!("· {a}");
@@ -1229,9 +1736,87 @@ mod tests {
             println!("MODIF {:?} {} ({}) — critique : {}", c.verdict, c.text, c.place, c.reason);
         }
         println!("oublié selon la critique : {}", s.missed);
-        println!("problèmes : {:?}", s.problems);
+        println!("problèmes (doutes : {}) : {:?}", s.doubts, s.problems);
         println!("fin : {end:?} en {} s, {} jetons", run.t0.elapsed().as_secs(), s.gen_tokens);
-        println!("{}", run.diff());
+        println!("{}", run.diff(3));
+        if let Some(log) = crate::ai::trace_path().and_then(|p| std::fs::read_to_string(p.with_file_name("agent.log")).ok()) {
+            println!("---- journal\n{log}");
+        }
+    }
+
+    /// Le vrai chemin de l'éditeur : le modèle choisi par défaut est chargé, écrit, puis est
+    /// libéré quand on arrête la demande. `TENET_AGENT_MODELS=dossier TENET_AGENT_ROOT=dossier
+    /// TENET_AGENT_FN=fichier:ligne`.
+    #[test]
+    #[ignore = "charge le modèle de l'agent"]
+    fn live_load() {
+        let (file, size) = models_in(Path::new(&std::env::var("TENET_AGENT_MODELS").unwrap())).remove(0);
+        println!("{} : {:?}", file.display(), memory(size));
+        let form = forms::Form::new(forms::Kind::Security);
+        let req = Request { root: PathBuf::from(std::env::var("TENET_AGENT_ROOT").unwrap()), mode: forms::Mode::Prepare(form), task: String::new(), cursor: live_cursor(), buffers: HashMap::new() };
+        let job = start(&egui::Context::default(), &file.to_string_lossy(), req).unwrap();
+        let t0 = Instant::now();
+        while !job.done() && t0.elapsed() < Duration::from_secs(90) && job.shared.lock().unwrap().gen_tokens < 50 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let (load, tokens, end) = job.shared.lock().map(|s| (s.load_ms, s.gen_tokens, format!("{:?}", s.end))).unwrap();
+        println!("chargé en {load} ms, {tokens} jetons après {} s, fin {end}, {} Go libres", t0.elapsed().as_secs(), available_memory().unwrap_or(0) >> 30);
+        job.cancel();
+        let t1 = Instant::now();
+        while model_state() != ModelState::Off && t1.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        println!("libéré en {} ms", t1.elapsed().as_millis());
+        assert!(load > 0 && model_state() == ModelState::Off, "chargement ou libération raté");
+    }
+
+    /// TENET_AGENT_FN=« fichier:ligne » : le diagnostic de la fonction qui commence à cette ligne.
+    fn live_cursor() -> Option<Cursor> {
+        let at = std::env::var("TENET_AGENT_FN").ok()?;
+        let (rel, line) = at.rsplit_once(':')?;
+        let start: usize = line.parse().ok()?;
+        let src = std::fs::read_to_string(Path::new(&std::env::var("TENET_AGENT_ROOT").ok()?).join(rel)).ok()?;
+        let lines: Vec<&str> = src.split('\n').collect();
+        let body = function_body(&lines, start - 1, 400);
+        Some(Cursor { selection: false, rel: rel.into(), start, end: start + body.len() - 1, text: body.join("\n") })
+    }
+
+    /// TENET_AGENT_KIND (bug, add, rename, security, performance) et TENET_AGENT_TEXTS (les champs,
+    /// séparés par « | ») : le formulaire.
+    fn live_mode() -> forms::Mode {
+        use forms::Kind;
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        let kind = match var("TENET_AGENT_KIND").as_str() {
+            "bug" => Kind::Bug,
+            "add" => Kind::Add,
+            "rename" => Kind::Rename,
+            "security" => Kind::Security,
+            "performance" => Kind::Performance,
+            _ => return forms::Mode::Free,
+        };
+        let mut form = forms::Form::new(kind);
+        for (i, x) in var("TENET_AGENT_TEXTS").split('|').enumerate().take(4) {
+            form.texts[kind as usize][i] = x.into();
+        }
+        if var("TENET_AGENT_CHECKS") == "all" {
+            form.checks[kind as usize].fill(true);
+        }
+        form.at = var("TENET_AGENT_AT").rsplit_once(':').and_then(|(f, l)| Some((f.to_string(), l.parse().ok()?)));
+        forms::Mode::Prepare(form)
+    }
+
+    #[test]
+    fn only_proven_objections_are_kept() {
+        let p = ["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(kept_objections(&p, &json!({"verdicts": [{"id": 1, "real": false}, {"id": 2, "real": true}, {"id": 9, "real": true}]})), ["b"]);
+        assert!(kept_objections(&p, &Value::Null).is_empty());
+    }
+
+    #[test]
+    fn the_language_order_is_not_shown() {
+        let lang = "Réponds en français.";
+        assert_eq!(clean_summary("Done.\nRéponds en français : Corrigé.", lang), "Corrigé.");
+        assert_eq!(clean_summary(" Corrigé. ", lang), "Corrigé.");
     }
 
     #[test]

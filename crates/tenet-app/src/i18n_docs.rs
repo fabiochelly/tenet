@@ -353,9 +353,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Umbral propio de un analizador, por nombre de origen (mago, phpstan, tenet, sql, ty, ruff, oxlint…): mismas palabras que diagnostics_level; se aplica el más permisivo de los dos.",
     ),
     (
-        "Fichier du modèle de l'agent local (chemin d'un .gguf), pour « IA : agent local… ». Vide : le plus gros .gguf de ~/.local/share/tenet/models (Qwen3.6-35B-A3B conseillé, environ 18 Go).",
-        "Model file of the local agent (path to a .gguf), for “AI: local agent…”. Empty: the largest .gguf in ~/.local/share/tenet/models (Qwen3.6-35B-A3B recommended, about 18 GB).",
-        "Archivo del modelo del agente local (ruta de un .gguf), para «IA: agente local…». Vacío: el .gguf más grande de ~/.local/share/tenet/models (se recomienda Qwen3.6-35B-A3B, unos 18 GB).",
+        "Fichier du modèle de l'agent local (chemin d'un .gguf), pour « IA : agent local… ». Vide : le plus gros .gguf de ~/.local/share/tenet/models (Gemma 4 26B A4B QAT conseillé, 14,2 Go ; Ornith 1.5 35B, plus rapide).",
+        "Model file of the local agent (path to a .gguf), for “AI: local agent…”. Empty: the largest .gguf in ~/.local/share/tenet/models (Gemma 4 26B A4B QAT recommended, 14.2 GB; Ornith 1.5 35B is faster).",
+        "Archivo del modelo del agente local (ruta de un .gguf), para «IA: agente local…». Vacío: el .gguf más grande de ~/.local/share/tenet/models (se recomienda Gemma 4 26B A4B QAT, 14,2 GB; Ornith 1.5 35B es más rápido).",
     ),
     (
         "Gravité de chaque inspection, par code : « error », « warning », « weak », « info » ou « off ». Le plus simple : le formulaire à droite de settings.json, où on la choisit en cochant. Par projet : le même objet dans `.tenet/inspections.json`.",

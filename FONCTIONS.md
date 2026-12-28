@@ -95,8 +95,17 @@ Les fonctions sont classées par importance : ① le cœur, sans lequel Tenet n'
   évaluer (`Alt-F8`), PHP / Xdebug dans Docker.
 
 ### 10. IA
-- Agent local (Qwen sur llama.cpp) : plan, critique, application sur une copie, contrôles et
+- Agent local (Gemma 4 26B ou Ornith sur llama.cpp, au choix dans la carte, avec un avertissement
+  si la mémoire est trop juste) : plan, critique, application sur une copie, contrôles et
   relecture avant toute modification.
+- Agent local, « Corriger un bug » : un formulaire (ce qui se passe, quoi vérifier, à ne pas
+  changer), des questions étroites posées deux fois, puis une liste de défauts à cocher ; les
+  copies du fichier (une par langue) reçoivent la même correction.
+- Agent local, autres formulaires : « Sécurité » et « Performance » posent des questions étroites
+  sur la fonction du curseur, deux fois chacune, puis on coche ce qu'il faut corriger ; « Ajouter »
+  propose un plan avant d'écrire ; « Renommer » se fait sans modèle, en séparant les usages sûrs
+  des noms à vérifier ; « Libre » garde la demande en une phrase. Si la relecture garde un doute,
+  la modification est proposée avec un avertissement.
 - Autocomplétion IA (locale, Gemini ou Claude).
 - Expliquer, corriger la sélection, corriger un problème, chercher des failles, rédiger un
   PHPDoc.

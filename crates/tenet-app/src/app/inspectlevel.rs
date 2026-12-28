@@ -193,8 +193,13 @@ impl App {
     /// qu'il tienne d'un lancement sur l'autre. Le reste du fichier est gardé tel quel ; les
     /// réglages ne sont pas relus (le zoom en cours resterait sinon perdu).
     pub(super) fn persist_setting(&mut self, key: &str, value: bool) {
+        self.persist_json(key, if value { "true" } else { "false" });
+    }
+
+    /// Le même, pour une valeur déjà écrite en JSON.
+    pub(super) fn persist_json(&mut self, key: &str, value: &str) {
         let Some((file, before)) = self.level_file(false) else { return };
-        let Some(after) = crate::jsonedit::set(&before, &[key], Some(if value { "true" } else { "false" })) else { return };
+        let Some(after) = crate::jsonedit::set(&before, &[key], Some(value)) else { return };
         if after == before {
             return;
         }

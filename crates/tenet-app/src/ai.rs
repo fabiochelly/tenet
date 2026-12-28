@@ -490,19 +490,41 @@ pub fn spawn_server(model: &std::path::Path, ctx_size: usize) -> Result<(Child, 
     spawn_server_with(model, ctx_size, &[])
 }
 
-/// L'option de llama-server qui lit le modèle sans le projeter en mémoire : `--load-mode none`
-/// depuis que `--no-mmap` a été retiré (un serveur plus ancien ne connaît que `--no-mmap`, et
-/// chacun s'arrête aussitôt sur l'option de l'autre). Lue une fois dans `llama-server --help`.
-pub fn no_mmap_args() -> &'static [&'static str] {
-    static ARGS: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
-    ARGS.get_or_init(|| {
-        let help = crate::platform::command("llama-server").arg("--help").stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| o.stdout).unwrap_or_default();
-        load_mode_args(&String::from_utf8_lossy(&help))
+/// L'aide de llama-server (`--help`), lue une fois : elle dit quelles options il connaît.
+fn server_help() -> &'static str {
+    static HELP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HELP.get_or_init(|| {
+        let out = crate::platform::command("llama-server").arg("--help").stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| o.stdout).unwrap_or_default();
+        String::from_utf8_lossy(&out).into_owned()
     })
 }
 
+/// L'option de llama-server qui lit le modèle sans le projeter en mémoire : `--load-mode none`
+/// depuis que `--no-mmap` a été retiré (un serveur plus ancien ne connaît que `--no-mmap`, et
+/// chacun s'arrête aussitôt sur l'option de l'autre).
 fn load_mode_args(help: &str) -> &'static [&'static str] {
     if help.contains("--load-mode") { &["--load-mode", "none"] } else { &["--no-mmap"] }
+}
+
+/// Les options du serveur de l'agent : appels d'outils, chargement sans projection, une seule
+/// conversation, pas de réserve d'anciennes conversations (8 Go de RAM par défaut) et réflexion
+/// plafonnée (sans plafond, le modèle réfléchit parfois sans jamais agir). Un serveur ancien
+/// s'arrête sur une option inconnue : celles qu'il n'a pas dans son aide ne sont pas passées.
+pub fn agent_args() -> Vec<&'static str> {
+    agent_args_for(server_help())
+}
+
+fn agent_args_for(help: &str) -> Vec<&'static str> {
+    // `-fa auto` : l'attention « flash » quand la puce la prend en charge (plus rapide).
+    let mut args = vec!["--jinja", "-np", "1", "-fa", "auto"];
+    args.extend(load_mode_args(help));
+    if help.contains("--cache-ram") {
+        args.extend(["--cache-ram", "0"]);
+    }
+    if help.contains("--reasoning-budget-message") {
+        args.extend(["--reasoning-budget", "2000", "--reasoning-budget-message", "I have reasoned enough. I must act now: call a tool or give the final answer."]);
+    }
+    args
 }
 
 /// `spawn_server` avec des options en plus (`--jinja` pour les appels d'outils de l'agent).
@@ -542,6 +564,10 @@ mod tests {
     fn load_mode_follows_the_server_version() {
         assert_eq!(load_mode_args("-lm,   --load-mode MODE   model loading mode (default: auto)"), &["--load-mode", "none"]);
         assert_eq!(load_mode_args("--no-mmap   do not memory-map model"), &["--no-mmap"]);
+        // Les options de l'agent absentes de l'aide ne sont pas passées.
+        assert_eq!(agent_args_for("--no-mmap"), ["--jinja", "-np", "1", "-fa", "auto", "--no-mmap"]);
+        let recent = agent_args_for("--load-mode MODE --cache-ram N --reasoning-budget N --reasoning-budget-message MESSAGE");
+        assert!(recent.windows(2).any(|w| w == ["--cache-ram", "0"]) && recent.windows(2).any(|w| w == ["--reasoning-budget", "2000"]));
     }
 
     #[test]

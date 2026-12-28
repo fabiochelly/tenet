@@ -4,6 +4,7 @@
 //! les onglets (non enregistré, Ctrl-Z possible).
 
 use super::*;
+use crate::agent::forms::{Kind as FormKind, Mode};
 use crate::agentview::{AgentAction, AgentPanel};
 
 impl App {
@@ -42,10 +43,33 @@ impl App {
             let text = crate::aiask::region(doc, a, b).text;
             Some(crate::agent::Cursor { selection: false, rel, start: a + 1, end: b, text })
         });
-        let model = crate::agent::model(&self.settings.agent_model).and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t("aucun modèle installé").to_string());
-        let prompt = self.agent.take().map(|p| p.prompt).unwrap_or_default();
-        let mut panel = AgentPanel::new(cursor, model);
-        panel.prompt = prompt;
+        let model = crate::agent::model(&self.settings.agent_model);
+        // Les alertes déjà connues dans la fonction : des défauts trouvés sans le modèle.
+        let known = cursor.as_ref().map_or_else(Vec::new, |c| {
+            let diags = self.active_diagnostics();
+            let here = diags.iter().filter(|d| d.severity >= Severity::Warning && (c.start..=c.end).contains(&(d.line + 1)));
+            here.map(|d| (d.line + 1, d.message.lines().next().unwrap_or("").to_string(), d.source)).take(12).collect()
+        });
+        // Le fichier et la ligne du curseur, et le nom sous le curseur : pour ajouter et renommer.
+        let mut word = None;
+        let at = self.editor().and_then(|tab| {
+            let doc = &tab.doc;
+            let rel = doc.path.as_deref()?.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
+            let head = doc.primary().head;
+            word = Some(doc.rope.slice(doc.word_at(head)).to_string()).filter(|w| w.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$'));
+            Some((rel, doc.line_of(head) + 1))
+        });
+        let before = self.agent.take();
+        let mut panel = AgentPanel::new(cursor, model, crate::agent::models());
+        if let Some(p) = before {
+            panel.prompt = p.prompt;
+            panel.form = p.form;
+        }
+        panel.form.at = at;
+        if let Some(w) = word {
+            panel.form.texts[FormKind::Rename as usize][0] = w;
+        }
+        panel.form.known = known;
         self.agent = Some(panel);
     }
 
@@ -71,19 +95,31 @@ impl App {
                 }
                 self.agent = None;
             }
-            AgentAction::Start => self.agent_start(ctx),
+            AgentAction::Start => {
+                let mode = if p.form.kind == FormKind::Free { Mode::Free } else { Mode::Prepare(p.form.clone()) };
+                self.agent_start(ctx, mode);
+            }
+            AgentAction::Fix(chosen, copies) => {
+                let form = p.form.clone();
+                self.agent_start(ctx, Mode::Fix { chosen, copies, form });
+            }
             AgentAction::Goto(rel, line) => {
                 let path = self.root.join(&rel);
                 if path.is_file() {
                     self.open(ctx, &path, Some((line, 0)));
                 }
             }
+            AgentAction::Model(path) => {
+                let path = path.to_string_lossy().into_owned();
+                self.persist_json("agent_model", &serde_json::Value::from(path.as_str()).to_string());
+                self.settings.agent_model = path;
+            }
             AgentAction::Compare(i) => self.agent_compare(i),
             AgentAction::ApplyAll => self.agent_apply_all(ctx),
         }
     }
 
-    fn agent_start(&mut self, ctx: &egui::Context) {
+    fn agent_start(&mut self, ctx: &egui::Context, mode: Mode) {
         let buffers: HashMap<PathBuf, String> = self
             .tabs
             .iter()
@@ -95,9 +131,12 @@ impl App {
         let root = self.root.clone();
         let model = self.settings.agent_model.clone();
         let Some(p) = &mut self.agent else { return };
-        let req = crate::agent::Request { root, task: p.prompt.trim().to_string(), cursor: if p.use_cursor { p.cursor.clone() } else { None }, buffers };
+        let req = crate::agent::Request { root, mode, task: p.prompt.trim().to_string(), cursor: if p.use_cursor || p.form.kind != FormKind::Free { p.cursor.clone() } else { None }, buffers };
+        let fixing = matches!(req.mode, Mode::Fix { .. });
         match crate::agent::start(ctx, &model, req) {
             Ok(job) => {
+                // Le diagnostic reste à portée : une correction refusée, et on y revient.
+                p.diagnosis = if fixing { p.job.take() } else { None };
                 p.error = None;
                 p.applied.clear();
                 p.job = Some(job);
