@@ -2080,7 +2080,24 @@ impl App {
         if !d.use_ssh {
             c.ssh = None;
         }
-        let (mut password, mut secrets) = crate::session::credentials(self.vault.as_ref(), &c);
+        // A typed secret replaces the saved one, which may no longer be readable.
+        if !d.password.is_empty() {
+            c.password = None;
+        }
+        if !d.ssh_secret.is_empty() {
+            match c.ssh.as_mut().map(|x| &mut x.auth) {
+                Some(SshAuth::Password { password }) => *password = None,
+                Some(SshAuth::Key { passphrase, .. }) => *passphrase = None,
+                _ => {}
+            }
+        }
+        let (mut password, mut secrets) = match crate::session::credentials(self.vault.as_ref(), &c) {
+            Ok(x) => x,
+            Err(e) => {
+                d.tested = Some(Err(e));
+                return;
+            }
+        };
         if !d.password.is_empty() {
             password = Some(d.password.clone());
         }
@@ -2258,11 +2275,16 @@ impl App {
             JobKind::Load if j.via_ssh => {
                 let p = Arc::new(load::Progress::default());
                 let conn = s.conn.clone();
-                let (password, secrets) = crate::session::credentials(self.vault.as_ref(), &conn);
+                let credentials = crate::session::credentials(self.vault.as_ref(), &conn);
                 let db = j.database.clone();
                 let (p2, c2) = (p.clone(), cancel.clone());
                 self.rt.spawn(async move {
-                    let r = tenet_db::remote::ssh_load(&conn, password, secrets, &db, path, p2, c2).await.map(|r| {
+                    let r = async {
+                        let (password, secrets) = credentials?;
+                        tenet_db::remote::ssh_load(&conn, password, secrets, &db, path, p2, c2).await
+                    }
+                    .await
+                    .map(|r| {
                         let mut t = format!("Chargé via SSH en {} · {} envoyés", human_duration(r.elapsed), human_bytes(r.sent));
                         if !r.output.is_empty() {
                             t.push_str(&format!("\n{}", r.output));

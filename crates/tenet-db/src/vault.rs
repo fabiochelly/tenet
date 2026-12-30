@@ -117,7 +117,7 @@ impl Vault {
             return Err("mot de passe tronqué".into());
         }
         let nonce: [u8; 12] = blob[..12].try_into().unwrap();
-        let plain = self.cipher.decrypt(&Nonce::from(nonce), &blob[12..]).map_err(|_| "mot de passe chiffré avec une autre clé (autre trousseau ?)")?;
+        let plain = self.cipher.decrypt(&Nonce::from(nonce), &blob[12..]).map_err(|_| "mot de passe enregistré illisible : la clé du trousseau a changé")?;
         String::from_utf8(plain).map_err(|_| "mot de passe non UTF-8".into())
     }
 }

@@ -178,20 +178,21 @@ pub struct Session {
     ctx: egui::Context,
 }
 
-fn unseal(vault: Option<&Vault>, s: &Option<tenet_db::config::Sealed>) -> Option<String> {
-    let s = s.as_ref().filter(|s| !s.is_empty())?;
-    vault?.unseal(s).ok()
+fn unseal(vault: Option<&Vault>, s: &Option<tenet_db::config::Sealed>) -> Result<Option<String>, String> {
+    let Some(s) = s.as_ref().filter(|s| !s.is_empty()) else { return Ok(None) };
+    vault.ok_or("trousseau indisponible : mot de passe enregistré illisible")?.unseal(s).map(Some)
 }
 
-/// The database password and the SSH secrets of `conn`, unsealed.
-pub fn credentials(vault: Option<&Vault>, conn: &Connection) -> (Option<String>, SshSecrets) {
-    let password = unseal(vault, &conn.password);
+/// The database password and the SSH secrets of `conn`, unsealed. A saved secret that cannot be
+/// read is an error: going without it only gets "Access denied … using password: NO".
+pub fn credentials(vault: Option<&Vault>, conn: &Connection) -> Result<(Option<String>, SshSecrets), String> {
+    let password = unseal(vault, &conn.password)?;
     let secrets = match conn.ssh.as_ref().map(|s| &s.auth) {
-        Some(SshAuth::Password { password }) => SshSecrets { password: unseal(vault, password), passphrase: None },
-        Some(SshAuth::Key { passphrase, .. }) => SshSecrets { password: None, passphrase: unseal(vault, passphrase) },
+        Some(SshAuth::Password { password }) => SshSecrets { password: unseal(vault, password)?, passphrase: None },
+        Some(SshAuth::Key { passphrase, .. }) => SshSecrets { password: None, passphrase: unseal(vault, passphrase)? },
         _ => SshSecrets::default(),
     };
-    (password, secrets)
+    Ok((password, secrets))
 }
 
 fn short(sql: &str) -> String {
@@ -247,12 +248,13 @@ impl Session {
 
     pub fn connect(&mut self, vault: Option<&Vault>) {
         self.state = State::Connecting;
-        let (password, secrets) = credentials(vault, &self.conn);
+        let credentials = credentials(vault, &self.conn);
         let conn = self.conn.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
             let r = async {
+                let (password, secrets) = credentials?;
                 let server = Arc::new(Server::connect(&conn, password, secrets).await?);
                 let c = server.new_conn().await?;
                 let id = c.id();
@@ -854,5 +856,22 @@ impl Session {
             .await;
             Msg::Plan(epoch, r)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_password_is_an_error() {
+        let vault = Vault::from_key(&[1; 32]);
+        let mut conn = Connection::new("test");
+        conn.password = Some(vault.seal("abcd"));
+        assert_eq!(credentials(Some(&vault), &conn).ok().unwrap().0.as_deref(), Some("abcd"));
+        assert!(credentials(Some(&Vault::from_key(&[2; 32])), &conn).is_err());
+        assert!(credentials(None, &conn).is_err());
+        conn.password = None;
+        assert!(credentials(None, &conn).ok().unwrap().0.is_none());
     }
 }

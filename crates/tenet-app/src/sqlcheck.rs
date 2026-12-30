@@ -303,11 +303,11 @@ async fn fetch(conn_id: &str, db: &str) -> Result<Vec<Table>, String> {
     let conn = cfg.connection(conn_id).ok_or_else(|| crate::i18n::t("connexion introuvable").to_string())?.clone();
     let sealed = conn.password.as_ref().is_some_and(|s| !s.is_empty()) || matches!(conn.ssh.as_ref().map(|s| &s.auth), Some(SshAuth::Password { password: Some(_) } | SshAuth::Key { passphrase: Some(_), .. }));
     let vault = if sealed { Some(tenet_db::vault::Vault::open().await?) } else { None };
-    let unseal = |s: &Option<tenet_db::config::Sealed>| s.as_ref().filter(|s| !s.is_empty()).and_then(|s| vault.as_ref()?.unseal(s).ok());
-    let password = unseal(&conn.password);
+    let unseal = |s: &Option<tenet_db::config::Sealed>| s.as_ref().filter(|s| !s.is_empty()).and_then(|s| Some(vault.as_ref()?.unseal(s))).transpose();
+    let password = unseal(&conn.password)?;
     let secrets = match conn.ssh.as_ref().map(|s| &s.auth) {
-        Some(SshAuth::Password { password }) => tenet_db::ssh::SshSecrets { password: unseal(password), passphrase: None },
-        Some(SshAuth::Key { passphrase, .. }) => tenet_db::ssh::SshSecrets { password: None, passphrase: unseal(passphrase) },
+        Some(SshAuth::Password { password }) => tenet_db::ssh::SshSecrets { password: unseal(password)?, passphrase: None },
+        Some(SshAuth::Key { passphrase, .. }) => tenet_db::ssh::SshSecrets { password: None, passphrase: unseal(passphrase)? },
         _ => tenet_db::ssh::SshSecrets::default(),
     };
     let server = tenet_db::db::Server::connect(&conn, password, secrets).await?;
