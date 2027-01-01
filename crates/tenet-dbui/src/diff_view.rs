@@ -1,6 +1,6 @@
 //! Structure comparison window: a reference (connection, schema, table or the whole schema) and
 //! a target to bring in line; the differences as a list to tick, and the ALTER script of the
-//! ticked ones, ready to copy, open in the target's editor or run there.
+//! ticked ones, ready to copy, or pasted in the target's editor.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, channel};
@@ -173,7 +173,6 @@ impl App {
         let (w, h) = ((screen.width() * 0.94).min(1500.0) - 44.0, (screen.height() * 0.92).min(1000.0) - 44.0);
         let mut close = false;
         let mut compare = false;
-        let mut run = false;
         let mut open_editor = false;
         let mut load: Vec<(String, String)> = Vec::new();
         // Choices for the selectors, read before borrowing the dialog.
@@ -263,11 +262,7 @@ impl App {
             ui.horizontal(|ui| {
                 let any = d.chosen.iter().any(|c| *c);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if target_prod { "Exécuter sur la cible (PRODUCTION)" } else { "Exécuter sur la cible" };
-                    if widgets::accent_button(ui, Icon::Play, label, any).clicked() {
-                        run = true;
-                    }
-                    if widgets::plain_button(ui, Icon::FileText, "Ouvrir dans l'éditeur de la cible", any).clicked() {
+                    if widgets::accent_button(ui, Icon::FileText, "Coller dans l'éditeur de la cible", any).clicked() {
                         open_editor = true;
                     }
                     if widgets::plain_button(ui, Icon::Copy, "Copier le SQL", any).clicked() {
@@ -292,25 +287,11 @@ impl App {
         if compare {
             self.start_compare(ctx);
         }
-        if open_editor || run {
+        if open_editor {
             let d = self.diff.as_ref().unwrap();
             let script = d.script.clone();
             let target = d.compared.as_ref().map(|c| c.1.conn_id.clone()).unwrap_or_default();
-            if let Some(i) = self.sessions.iter().position(|s| s.conn.id == target) {
-                self.active = i;
-                if open_editor {
-                    let s = &mut self.sessions[i];
-                    let sep = if s.editor.text.trim().is_empty() { "" } else { "\n\n" };
-                    s.editor.cursor = s.editor.text.len();
-                    s.editor.selection = None;
-                    s.editor.insert(ctx, &format!("{sep}{script}"));
-                    self.info("Script ajouté à l'éditeur de la cible");
-                } else {
-                    let list: Vec<String> = tenet_db::sql::split::statements(&script).into_iter().map(|r| script[r].to_string()).collect();
-                    self.run_list(list);
-                }
-                close = true;
-            }
+            close |= self.paste_sql(ctx, &target, &script);
         }
         if close {
             self.diff = None;
@@ -553,10 +534,35 @@ pub(super) fn sql_panel(ui: &mut Ui, script: &str, height: f32) {
     egui::Frame::new().fill(theme::INPUT).corner_radius(8).stroke(Stroke::new(1.0, theme::BORDER)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
         ui.set_min_height(height - 26.0);
         ui.set_max_width(width);
-        egui::ScrollArea::both().id_salt("diff-sql").auto_shrink([false, false]).show(ui, |ui| {
+        // Bounded: in a dialog sized by its content, it would otherwise take the whole screen.
+        egui::ScrollArea::both().id_salt("diff-sql").max_height(height - 26.0).auto_shrink([false, false]).show(ui, |ui| {
             let mut text = script.to_string();
             let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _w: f32| ui.fonts_mut(|f| f.layout_job(crate::editor::highlight(buf.as_str(), 13.0)));
             ui.add(egui::TextEdit::multiline(&mut text).frame(egui::Frame::NONE).interactive(true).code_editor().desired_width(f32::INFINITY).layouter(&mut layouter));
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The SQL panel of a dialog sized by its content keeps its height.
+    #[test]
+    fn sql_panel_stays_small_in_a_dialog() {
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        for _ in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 1000.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = egui::Modal::new(egui::Id::unique("test-modal")).show(ui.ctx(), |ui| {
+                    ui.set_width(640.0);
+                    sql_panel(ui, "DROP TABLE `t`;", 130.0);
+                });
+                height = r.response.rect.height();
+            });
+            out.textures_delta.clear();
+        }
+        assert!(height < 220.0, "{height}");
+    }
 }

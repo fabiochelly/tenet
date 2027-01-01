@@ -637,7 +637,7 @@ pub fn title_menu(ui: &mut Ui, tab: &mut Tab, col: usize, p: &Palette, actions: 
     if Item::new(t("Renommer…")).icon(Icon::Edit).show(ui, p).clicked() { actions.push(Action::RenameColumn(col)); ui.close(); }
     if Item::new(t("Insérer une colonne avant")).icon(Icon::InsertBefore).show(ui, p).clicked() { actions.push(Action::InsertColumn(col)); ui.close(); }
     if Item::new(t("Insérer une colonne après")).icon(Icon::InsertAfter).show(ui, p).clicked() { actions.push(Action::InsertColumn(col + 1)); ui.close(); }
-    if Item::new(t("Ajuster la largeur")).show(ui, p).clicked() { actions.push(Action::FitWidth(col)); ui.close(); }
+    if Item::new(t("Ajuster la largeur")).icon(Icon::ConvertColumn).show(ui, p).clicked() { actions.push(Action::FitWidth(col)); ui.close(); }
     sep(ui, p);
     // Masquer : seulement depuis la colonne elle-même ; une reste toujours affichée.
     let ncols = tab.st().map_or(0, |s| s.ncols);

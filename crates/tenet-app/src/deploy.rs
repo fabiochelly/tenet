@@ -18,11 +18,21 @@ use serde::{Deserialize, Serialize};
 use crate::i18n::tr;
 
 /// Une correspondance : un fichier ou un dossier local, et son chemin sur le serveur.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Mapping {
     pub local: PathBuf,
     pub remote: String,
 }
+
+/// Par le texte du chemin : `Path` tient `/home/x` et `/home/x/` pour égaux, et la fiche, qui
+/// cherche ce qui a changé, refusait donc le « / » qu'on y tapait.
+impl PartialEq for Mapping {
+    fn eq(&self, other: &Self) -> bool {
+        self.local.as_os_str() == other.local.as_os_str() && self.remote == other.remote
+    }
+}
+
+impl Eq for Mapping {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deployment {

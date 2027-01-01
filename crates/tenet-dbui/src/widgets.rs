@@ -90,6 +90,24 @@ pub fn human_bytes(n: u64) -> String {
     if u == 0 { format!("{n} o") } else { format!("{v:.1} {}", units[u]).replace('.', ",") }
 }
 
+/// The time something has been running, in whole seconds: it changes once a second, and that is
+/// the only frame it asks for. Nothing during the first second (most queries end before).
+pub fn running_time(ctx: &egui::Context, since: std::time::Instant) -> Option<String> {
+    let d = since.elapsed();
+    ctx.request_repaint_after(std::time::Duration::from_millis(1005 - u64::from(d.subsec_millis())));
+    match d.as_secs() {
+        0 => None,
+        s if s < 60 => Some(format!("{s} s")),
+        s => Some(format!("{} min {:02} s", s / 60, s % 60)),
+    }
+}
+
+/// What is running: a steady dot (a turning one would redraw the window at every frame).
+pub fn running_dot(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 4.0, theme::YELLOW);
+}
+
 pub fn human_duration(d: std::time::Duration) -> String {
     let ms = d.as_secs_f64() * 1000.0;
     if ms < 1.0 {

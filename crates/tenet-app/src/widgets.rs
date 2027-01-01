@@ -118,11 +118,71 @@ pub struct Item<'a> {
     enabled: bool,
     checked: Option<bool>,
     submenu: bool,
+    tone: Option<Tone>,
+}
+
+/// Le genre d'une action : il donne la couleur de son icône, la même dans tous les menus (les
+/// bases ont le leur : `Tone` dans `tenet-dbui/src/menu.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// Ouvre, montre, cherche, sélectionne.
+    See,
+    /// Ajoute, enregistre, lance.
+    Add,
+    /// Modifie, annule.
+    Edit,
+    /// Compare, historique, structure, analyse, IA.
+    Structure,
+    /// Envoie, récupère, installe.
+    Transfer,
+    /// Git, en tête de son sous-menu.
+    Git,
+    /// Copie, ferme, masque, règle : ne touche à aucun contenu.
+    Plain,
+    /// Détruit, arrête.
+    Danger,
+}
+
+impl Tone {
+    pub fn color(self) -> Color32 {
+        match self {
+            Tone::See => theme::ACCENT_TEXT,
+            Tone::Add => theme::SUCCESS,
+            Tone::Edit => theme::GOLD,
+            Tone::Structure => theme::rgb(0xbb9af7),
+            Tone::Transfer => theme::rgb(0x2ac3de),
+            Tone::Git => theme::ORANGE,
+            Tone::Plain => theme::MUTED,
+            Tone::Danger => theme::DANGER,
+        }
+    }
+
+    /// Le genre que dit l'icône seule. Une commande a le sien (`commands::tone`) : la même icône
+    /// y sert à des actions différentes.
+    pub fn of(icon: Icon) -> Tone {
+        use Icon as I;
+        match icon {
+            I::Trash | I::DupDelete | I::Stop => Tone::Danger,
+            I::Plus | I::FilePlus | I::Save | I::Play | I::RotateCw | I::Bolt | I::RowAbove | I::RowBelow | I::InsertBefore | I::InsertAfter => Tone::Add,
+            I::Edit | I::Undo | I::Redo | I::Revert | I::Stash | I::Split | I::Merge | I::Pause => Tone::Edit,
+            I::Compare | I::IjVcsDiff | I::History | I::GitBranch | I::IjCommit | I::Sparkle | I::Sparkles | I::Problems => Tone::Structure,
+            I::Push | I::Pull => Tone::Transfer,
+            I::IjGit => Tone::Git,
+            I::Copy | I::Cut | I::Paste | I::Cross | I::EyeOff | I::Hide | I::Settings | I::Quit => Tone::Plain,
+            _ => Tone::See,
+        }
+    }
+
+    /// La teinte à donner à `icon`. Les icônes qui ont leurs propres couleurs les gardent, sauf
+    /// celles qui sont en fait grises.
+    pub fn paint(self, icon: Icon) -> Color32 {
+        if icon.colored() && !matches!(icon, Icon::IjVcsDiff | Icon::IjFolder) { Color32::WHITE } else { self.color() }
+    }
 }
 
 impl<'a> Item<'a> {
     pub fn new(label: &'a str) -> Self {
-        Item { icon: None, label, keys: "", enabled: true, checked: None, submenu: false }
+        Item { icon: None, label, keys: "", enabled: true, checked: None, submenu: false, tone: None }
     }
     pub fn icon(mut self, i: Option<Icon>) -> Self {
         self.icon = i;
@@ -145,15 +205,28 @@ impl<'a> Item<'a> {
         self
     }
 
+    /// Le genre de l'action, quand l'icône seule ne le dit pas (`Tone::of`).
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+
+    /// La ligne d'une commande : son icône, sa couleur, son raccourci.
+    pub fn command(self, cmd: crate::commands::Cmd) -> Self {
+        self.icon(crate::commands::icon(cmd)).tone(crate::commands::tone(cmd)).keys(crate::commands::entry(cmd).keys())
+    }
+
     /// Une ligne de 30 : icône 16, libellé, raccourci (ou ✓, ou ›) à droite.
     pub fn show(self, ui: &mut Ui) -> Response {
         let w = ui.available_width().max(ui.min_size().x);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), if self.enabled { Sense::click() } else { Sense::hover() });
         let hot = self.enabled && (resp.hovered() || resp.has_focus());
         let t = ease(ui.ctx(), resp.id, hot);
+        let tone = self.tone.or(self.icon.map(Tone::of));
         let pt = ui.painter();
         if t > 0.0 {
-            pt.rect_filled(r, 5.0, theme::RAISE_2.gamma_multiply(t));
+            let danger = self.icon.is_some() && tone == Some(Tone::Danger);
+            pt.rect_filled(r, 5.0, if danger { alpha(theme::DANGER, 0.18) } else { theme::RAISE_2 }.gamma_multiply(t));
         }
         let fade = |c: Color32| {
             if self.enabled { c } else { c.gamma_multiply(0.4) }
@@ -162,7 +235,7 @@ impl<'a> Item<'a> {
         let y = r.center().y;
         let mut x = r.min.x + 10.0;
         if let Some(i) = self.icon {
-            icons::paint(pt, i, Rect::from_min_size(pos2(x, y - 8.0), vec2(16.0, 16.0)), fade(theme::mix(theme::MUTED, theme::TEXT, t)));
+            icons::paint(pt, i, Rect::from_min_size(pos2(x, y - 8.0), vec2(16.0, 16.0)), fade(tone.unwrap_or(Tone::See).paint(i)));
             x += 26.0;
         } else if self.checked.is_some() {
             x += 26.0;

@@ -78,6 +78,9 @@ fn language_id(lang: Language) -> &'static str {
     }
 }
 
+/// Un serveur trouvé : son nom, son exécutable, ses arguments.
+type Found = (String, PathBuf, Vec<String>);
+
 /// Un exécutable : dans le projet (node_modules/.bin, vendor/bin), dans le dossier des
 /// serveurs de tenet, puis dans le PATH.
 fn find_exe(name: &str, root: &Path) -> Option<PathBuf> {
@@ -791,6 +794,8 @@ pub struct Lsp {
     servers: HashMap<Family, Server>,
     /// Familles sans serveur (absent, désactivé, ou arrêté).
     missing: HashSet<Family>,
+    /// Les serveurs dont l'exécutable est cherché (et si la première image l'attend encore).
+    finding: HashMap<Family, (std::sync::mpsc::Receiver<Option<Found>>, bool)>,
     /// La techno principale du projet : son serveur reste chargé. Les autres s'arrêtent quand
     /// aucun onglet de leur langage n'est ouvert depuis [`IDLE_RELEASE`].
     main: Option<Family>,
@@ -843,14 +848,24 @@ impl Lsp {
             return None;
         }
         if !self.servers.contains_key(&family) {
-            let found = match self.overrides.get(family.key()) {
-                Some(cmd) if cmd.is_empty() => None,
-                Some(cmd) => {
-                    let exe = if cmd[0].contains(['/', '\\']) { Some(PathBuf::from(&cmd[0])) } else { find_exe(&cmd[0], &self.root) };
-                    exe.map(|e| (cmd[0].rsplit(['/', '\\']).next().unwrap_or(&cmd[0]).to_string(), e, cmd[1..].to_vec()))
-                }
-                None => family.candidates().iter().find_map(|(name, args)| find_exe(name, &self.root).map(|e| (name.to_string(), e, args.iter().map(|a| a.to_string()).collect()))),
-            };
+            // Cherché sur un autre fil : des dizaines de dossiers, dont ceux du projet.
+            if !self.finding.contains_key(&family) {
+                let (command, root) = (self.overrides.get(family.key()).cloned(), self.root.clone());
+                let find = move || match command {
+                    Some(cmd) if cmd.is_empty() => None,
+                    Some(cmd) => {
+                        let exe = if cmd[0].contains(['/', '\\']) { Some(PathBuf::from(&cmd[0])) } else { find_exe(&cmd[0], &root) };
+                        exe.map(|e| (cmd[0].rsplit(['/', '\\']).next().unwrap_or(&cmd[0]).to_string(), e, cmd[1..].to_vec()))
+                    }
+                    None => family.candidates().iter().find_map(|(name, args)| find_exe(name, &root).map(|e| (name.to_string(), e, args.iter().map(|a| a.to_string()).collect()))),
+                };
+                let ctx = self.wake.lock().unwrap().clone();
+                let rx = crate::offdisk::read(ctx.as_ref(), find, |_| true);
+                self.finding.insert(family, (rx, true));
+            }
+            let (rx, first) = self.finding.get_mut(&family)?;
+            let found = if std::mem::take(first) { crate::offdisk::wait(rx) } else { rx.try_recv().ok() }?;
+            self.finding.remove(&family);
             let Some((name, exe, args)) = found else {
                 // Aucun serveur : la fenêtre des outils propose de l'installer.
                 if !self.overrides.contains_key(family.key()) {
@@ -1019,6 +1034,7 @@ impl Lsp {
     pub fn restart(&mut self, overrides: &BTreeMap<String, Vec<String>>) {
         self.servers.clear();
         self.missing.clear();
+        self.finding.clear();
         self.overrides = overrides.clone();
     }
 }

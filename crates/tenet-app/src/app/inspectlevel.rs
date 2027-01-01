@@ -181,7 +181,7 @@ impl App {
             }
         }
         if project {
-            self.diag_rules = None;
+            self.reset_diag_rules();
             self.refilter_all();
         } else {
             self.reload_settings(ctx);

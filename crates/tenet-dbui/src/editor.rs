@@ -610,8 +610,6 @@ impl Editor {
             ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, self.id.with("note"))).add(Shape::Vec(shapes));
         }
         let sep = Stroke::new(1.0, theme::mix(theme::BORDER, theme::BG, 0.2));
-        let time = ui.input(|i| i.time);
-        let mut animating = false;
         for (k, r) in stmts.iter().enumerate().skip(first) {
             let top = at(r.start);
             let bottom = at(r.end);
@@ -642,11 +640,7 @@ impl Editor {
             let text = self.text[r.clone()].trim();
             let status = marks.iter().rev().find(|m| m.text == text).map(|m| m.status);
             let color = match status {
-                Some(MarkStatus::Running) => {
-                    animating = true;
-                    let t = (0.5 + 0.5 * (time * 6.0).sin()) as f32;
-                    Some(theme::mix(theme::YELLOW, theme::ORANGE, t))
-                }
+                Some(MarkStatus::Running) => Some(theme::YELLOW),
                 Some(MarkStatus::Queued) => Some(theme::TEXT_DIM),
                 Some(MarkStatus::Ok) => Some(theme::GREEN),
                 Some(MarkStatus::Error) => Some(theme::ERROR),
@@ -677,9 +671,6 @@ impl Editor {
             }
         }
         self.stmts.1 = stmts;
-        if animating {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-        }
 
         // Completion follows typing.
         if output.response.response.changed() {

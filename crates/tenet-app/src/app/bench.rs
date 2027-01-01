@@ -37,6 +37,7 @@ mod memoire;
 mod lancement;
 mod cpu;
 mod langue;
+mod distant;
 
 /// La taille de la fenêtre simulée.
 const SCREEN: [f32; 2] = [1500.0, 940.0];

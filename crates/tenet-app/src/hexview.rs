@@ -1725,36 +1725,37 @@ impl HexTab {
 
     fn context_menu(&mut self, ui: &mut Ui) {
         crate::widgets::width(ui, 260.0);
-        let item = |ui: &mut Ui, label: &str, on: bool| crate::widgets::Item::new(label).enabled(on).show(ui).clicked();
+        use crate::icons::Icon;
+        let item = |ui: &mut Ui, label: &str, icon: Icon, on: bool| crate::widgets::Item::new(label).icon(Some(icon)).enabled(on).show(ui).clicked();
         let editable = self.save.is_none();
-        if item(ui, t("Copier en hexa"), true) {
+        if item(ui, t("Copier en hexa"), Icon::Copy, true) {
             if let Some(s) = self.copy_text(true) {
                 ui.ctx().copy_text(s);
             }
             ui.close();
         }
-        if item(ui, t("Copier en texte"), true) {
+        if item(ui, t("Copier en texte"), Icon::Copy, true) {
             if let Some(s) = self.copy_text(false) {
                 ui.ctx().copy_text(s);
             }
             ui.close();
         }
-        if item(ui, t("Coller"), editable) {
+        if item(ui, t("Coller"), Icon::Paste, editable) {
             if let Some(s) = crate::platform::clipboard_text() {
                 self.paste(&s);
             }
             ui.close();
         }
-        if item(ui, t("Tout sélectionner"), true) {
+        if item(ui, t("Tout sélectionner"), Icon::Rows, true) {
             self.select_all();
             ui.close();
         }
         crate::widgets::sep(ui);
-        if item(ui, t("Annuler§défaire"), editable && !self.buf.undo.is_empty()) {
+        if item(ui, t("Annuler§défaire"), Icon::Undo, editable && !self.buf.undo.is_empty()) {
             self.undo();
             ui.close();
         }
-        if item(ui, t("Rétablir"), editable && !self.buf.redo.is_empty()) {
+        if item(ui, t("Rétablir"), Icon::Redo, editable && !self.buf.redo.is_empty()) {
             self.redo();
             ui.close();
         }
@@ -1764,11 +1765,11 @@ impl HexTab {
             ui.close();
         }
         crate::widgets::sep(ui);
-        if item(ui, t("Rechercher…"), true) {
+        if item(ui, t("Rechercher…"), Icon::Find, true) {
             self.open_find();
             ui.close();
         }
-        if item(ui, t("Aller à l'offset…"), true) {
+        if item(ui, t("Aller à l'offset…"), Icon::GotoLine, true) {
             self.open_goto();
             ui.close();
         }

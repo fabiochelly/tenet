@@ -12,6 +12,7 @@ use tenet_db::export::{self, Format};
 
 use crate::edit::{Editable, Edits};
 use crate::icons::{self, Icon};
+use crate::menu::{self, Tone};
 use crate::session::ResultSet;
 use crate::theme;
 use crate::view::{self, ColFilter};
@@ -56,6 +57,14 @@ impl GridState {
     }
 }
 
+/// The rows an action takes: those of the rectangle dragged, else the rows chosen.
+fn action_rows(set: &ResultSet, state: &GridState) -> Vec<usize> {
+    match state.range {
+        Some(((a, _), (b, _))) if state.rows.is_empty() => (a.min(b)..=a.max(b)).filter(|&d| d < set.view.len(&set.cells)).map(|d| set.view.row(d)).collect(),
+        _ => state.chosen_rows(),
+    }
+}
+
 pub enum GridAction {
     /// Sort on the server by this column (from 0), descending or not; None: no ORDER BY.
     ServerSort(Option<(usize, bool)>),
@@ -72,10 +81,6 @@ pub enum GridAction {
 /// shortcuts (Ctrl+Entrée…) stay off.
 pub fn edit_id() -> egui::Id {
     egui::Id::unique("grid-cell-edit")
-}
-
-fn tsv_escape(s: &str) -> String {
-    s.replace(['\t', '\n'], " ")
 }
 
 /// The colour of a column type, as in the editor.
@@ -274,7 +279,7 @@ fn bar(ui: &mut Ui, set: &mut ResultSet, state: &mut GridState, salt: u64, refus
                         }
                         ui.label(egui::RichText::new(format!("{n} modification{}", if n > 1 { "s" } else { "" })).size(12.0).color(theme::YELLOW));
                     }
-                    let any_rows = !state.chosen_rows().is_empty();
+                    let any_rows = !action_rows(set, state).is_empty();
                     if icon_button(ui, Icon::Trash, "Supprimer les lignes sélectionnées (Suppr)", any_rows, Some(theme::ERROR)).clicked() {
                         delete_rows(set, state);
                     }
@@ -320,13 +325,15 @@ fn add_row(set: &mut ResultSet, state: &mut GridState) {
 }
 
 fn delete_rows(set: &mut ResultSet, state: &mut GridState) {
-    let rows = state.chosen_rows();
+    let rows = action_rows(set, state);
     let e = edits_mut(set);
-    for r in rows {
-        // A second time: kept after all.
-        if !e.deleted.insert(r) {
+    // A second time: kept after all.
+    if rows.iter().all(|r| e.deleted.contains(r)) {
+        for r in rows {
             e.deleted.remove(&r);
         }
+    } else {
+        e.deleted.extend(rows);
     }
 }
 
@@ -389,7 +396,7 @@ pub fn show(ui: &mut Ui, set: &mut ResultSet, state: &mut GridState, font_size: 
                 (pointer_in || state.selected.is_some() || !state.rows.is_empty()) && i.consume_key(Modifiers::CTRL, Key::A),
                 i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::F2),
                 i.consume_key(Modifiers::CTRL, Key::Delete),
-                editable && i.consume_key(Modifiers::NONE, Key::Delete),
+                (editable || sortable) && i.consume_key(Modifiers::NONE, Key::Delete),
             )
         });
         if all {
@@ -418,8 +425,11 @@ pub fn show(ui: &mut Ui, set: &mut ResultSet, state: &mut GridState, font_size: 
                 set_value(set, r, c, None);
             }
         }
-        if del && !state.chosen_rows().is_empty() {
-            delete_rows(set, state);
+        if del && !action_rows(set, state).is_empty() {
+            match read_only_reason(set, refusal) {
+                None => delete_rows(set, state),
+                Some(why) => action = Some(GridAction::Info(why)),
+            }
         }
     }
 
@@ -693,6 +703,18 @@ pub fn show(ui: &mut Ui, set: &mut ResultSet, state: &mut GridState, font_size: 
             }
             state.selected = Some((r, c));
         }
+        // On a number: its row, unless it is among those chosen.
+        if resp.secondary_clicked()
+            && let Some((d, usize::MAX)) = hover_cell
+        {
+            let r = set.view.row(d);
+            if !state.rows.contains(&r) {
+                state.rows = [r].into();
+                state.anchor = Some(d);
+            }
+            state.range = None;
+            state.selected = None;
+        }
         if resp.double_clicked()
             && let Some((r, c)) = hover
         {
@@ -844,33 +866,30 @@ fn cell_menu(resp: &egui::Response, set: &mut ResultSet, state: &mut GridState, 
     let can_edit = editable_cell(set, refusal, r, c);
     let row_edit = read_only_reason(set, refusal).is_none();
     resp.context_menu(|ui| {
+        menu::width(ui, 280.0);
         let value = set.edits.as_ref().map_or(set.cells.get(r, c), |e| e.value(&set.cells, r, c)).map(str::to_string);
-        if ui.button("Copier la valeur").clicked() {
-            ui.ctx().copy_text(value.clone().unwrap_or_else(|| "NULL".into()));
-            ui.close();
-        }
-        if ui.button("Copier la ligne (TSV)").clicked() {
-            let line: Vec<String> = (0..set.columns.len()).map(|c| tsv_escape(set.cells.get(r, c).unwrap_or("NULL"))).collect();
-            ui.ctx().copy_text(line.join("\t"));
-            ui.close();
-        }
-        if ui.button("Copier le nom de colonne").clicked() {
-            ui.ctx().copy_text(set.columns[c].name.clone());
-            ui.close();
-        }
         let (rows, cols, whole) = copy_scope(set, state);
+        // What Ctrl+C takes: the cell alone, or the rows or rectangle chosen.
+        let single = state.rows.is_empty() && state.range.is_none_or(|(a, b)| a == b);
+        if menu::item(ui, Icon::Copy, Tone::Plain, "Copier la valeur", if single { "Ctrl-C" } else { "" }) {
+            ui.ctx().copy_text(value.clone().unwrap_or_else(|| "NULL".into()));
+        }
         let what = if whole { format!("{} ligne{}", rows.len(), if rows.len() > 1 { "s" } else { "" }) } else { format!("{} × {} cellules", rows.len(), cols.len()) };
-        ui.menu_button(format!("Copier en… ({what})"), |ui| {
+        menu::sub(ui, Icon::Copy, Tone::Plain, &format!("Copier en… ({what})"), 240.0, |ui| {
             for (key, label, f) in COPY_FORMATS {
-                let shortcut = if key == copy_key.as_str() { "   Ctrl-C" } else if f == Format::SqlInsert { "   Ctrl-Maj-C" } else { "" };
-                if ui.button(format!("Copier en {label}{shortcut}")).clicked() {
+                let keys = if key == copy_key.as_str() && !single { "Ctrl-C" } else if f == Format::SqlInsert { "Ctrl-Maj-C" } else { "" };
+                if menu::item(ui, Icon::Copy, Tone::Plain, label, keys) {
                     *action = Some(GridAction::Info(copy_as(ui.ctx(), set, state, f)));
-                    ui.close();
                 }
             }
-            ui.separator();
-            ui.label(egui::RichText::new("Ctrl-C copie en :").size(12.0).color(theme::TEXT_DIM));
+            menu::sep(ui);
+            if menu::item(ui, Icon::Column, Tone::Plain, "Nom de la colonne", "") {
+                ui.ctx().copy_text(set.columns[c].name.clone());
+            }
+            menu::sep(ui);
+            menu::note(ui, "Format de Ctrl-C pour plusieurs cellules :");
             ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
                 for (key, label, _) in COPY_FORMATS {
                     if ui.selectable_label(copy_key.as_str() == key, label).clicked() {
                         *copy_key = key.to_string();
@@ -878,50 +897,47 @@ fn cell_menu(resp: &egui::Response, set: &mut ResultSet, state: &mut GridState, 
                 }
             });
         });
-        if ui.button("Exporter…").clicked() {
+        if menu::item(ui, Icon::Download, Tone::Transfer, "Exporter…", "") {
             *action = Some(GridAction::Export);
-            ui.close();
         }
-        ui.separator();
-        if ui.button("Filtrer sur cette valeur").clicked() {
+        menu::sep(ui);
+        if menu::item(ui, Icon::Funnel, Tone::See, "Filtrer sur cette valeur", "") {
             set.view.set_filter(c, Some(ColFilter::Equals(value.clone())));
-            ui.close();
-        }
-        if can_edit || row_edit {
-            ui.separator();
         }
         if can_edit {
-            if ui.button("Modifier la cellule (F2)").clicked() {
+            menu::sep(ui);
+            if menu::item(ui, Icon::Edit, Tone::Edit, "Modifier la cellule", "F2") {
                 start_edit(set, state, r, c);
-                ui.close();
             }
-            if ui.button("Mettre à NULL (Ctrl-Suppr)").clicked() {
+            if menu::item(ui, Icon::Null, Tone::Edit, "Mettre à NULL", "Ctrl-Suppr") {
                 set_value(set, r, c, None);
-                ui.close();
             }
-            if set.edits.as_ref().is_some_and(|e| e.changes.contains_key(&(r, c)) && !e.is_new(r)) && ui.button("Rétablir la valeur d'origine").clicked() {
-                if let Some(e) = set.edits.as_mut() {
-                    e.changes.remove(&(r, c));
-                }
-                ui.close();
+            if set.edits.as_ref().is_some_and(|e| e.changes.contains_key(&(r, c)) && !e.is_new(r))
+                && menu::item(ui, Icon::Undo, Tone::Edit, "Rétablir la valeur d'origine", "")
+                && let Some(e) = set.edits.as_mut()
+            {
+                e.changes.remove(&(r, c));
             }
         }
         if row_edit {
-            if ui.button("Ajouter une ligne").clicked() {
+            menu::sep(ui);
+            if menu::item(ui, Icon::Plus, Tone::Add, "Ajouter une ligne", "") {
                 add_row(set, state);
-                ui.close();
             }
-            let deleted = set.edits.as_ref().is_some_and(|e| e.deleted.contains(&r));
-            if ui.button(if deleted { "Ne plus supprimer la ligne" } else { "Supprimer la ligne (Suppr)" }).clicked() {
-                if state.rows.is_empty() {
-                    state.rows = [r].into();
-                }
+            let rows = action_rows(set, state);
+            let deleted = set.edits.as_ref().is_some_and(|e| rows.iter().all(|r| e.deleted.contains(r)));
+            let what = if rows.len() > 1 { format!("les {} lignes", rows.len()) } else { "la ligne".into() };
+            let clicked = if deleted {
+                menu::item(ui, Icon::Undo, Tone::Edit, &format!("Ne plus supprimer {what}"), "Suppr")
+            } else {
+                menu::item(ui, Icon::Trash, Tone::Danger, &format!("Supprimer {what}"), "Suppr")
+            };
+            if clicked {
                 delete_rows(set, state);
-                ui.close();
             }
         } else if let Some(why) = read_only_reason(set, refusal).filter(|_| set.query.is_some()) {
-            ui.separator();
-            ui.label(egui::RichText::new(why).size(12.0).color(theme::FAINT));
+            menu::sep(ui);
+            menu::note(ui, &why);
         }
     });
 }
@@ -930,68 +946,59 @@ fn cell_menu(resp: &egui::Response, set: &mut ResultSet, state: &mut GridState, 
 fn header_menu(resp: &egui::Response, set: &mut ResultSet, state: &mut GridState, sortable: bool, action: &mut Option<GridAction>) {
     let Some(c) = state.menu_col.filter(|&c| c < set.columns.len()) else { return };
     resp.context_menu(|ui| {
-        ui.set_min_width(240.0);
-        ui.label(egui::RichText::new(&set.columns[c].name).font(crate::widgets::semibold(13.0)).color(theme::TEXT));
-        ui.separator();
+        menu::width(ui, 270.0);
         let sort = |s: Option<(usize, bool)>, set: &mut ResultSet| {
             set.view.sort = s;
             set.view.changed();
         };
-        if ui.button("Trier ici, croissant").clicked() {
+        if menu::item(ui, Icon::SortAsc, Tone::See, "Trier, croissant", "") {
             sort(Some((c, false)), set);
-            ui.close();
         }
-        if ui.button("Trier ici, décroissant").clicked() {
+        if menu::item(ui, Icon::SortDesc, Tone::See, "Trier, décroissant", "") {
             sort(Some((c, true)), set);
-            ui.close();
         }
-        if set.view.sort.is_some() && ui.button("Retirer le tri local").clicked() {
+        if set.view.sort.is_some() && menu::item(ui, Icon::Cross, Tone::Plain, "Retirer le tri", "") {
             sort(None, set);
-            ui.close();
         }
         if sortable {
-            ui.menu_button("Trier côté serveur (ORDER BY)", |ui| {
-                if ui.button("Croissant (ASC)").clicked() {
+            menu::sub(ui, Icon::Database, Tone::See, "Trier sur le serveur (ORDER BY)", 210.0, |ui| {
+                if menu::item(ui, Icon::SortAsc, Tone::See, "Croissant (ASC)", "") {
                     *action = Some(GridAction::ServerSort(Some((c, false))));
-                    ui.close();
                 }
-                if ui.button("Décroissant (DESC)").clicked() {
+                if menu::item(ui, Icon::SortDesc, Tone::See, "Décroissant (DESC)", "") {
                     *action = Some(GridAction::ServerSort(Some((c, true))));
-                    ui.close();
                 }
-                if set.query.as_ref().is_some_and(|q| q.sort.is_some()) && ui.button("Sans ORDER BY").clicked() {
+                if set.query.as_ref().is_some_and(|q| q.sort.is_some()) && menu::item(ui, Icon::Cross, Tone::Plain, "Sans ORDER BY", "") {
                     *action = Some(GridAction::ServerSort(None));
-                    ui.close();
                 }
             });
         }
-        ui.separator();
-        ui.label(egui::RichText::new("Filtrer").size(12.0).color(theme::TEXT_DIM));
+        menu::sep(ui);
+        menu::note(ui, "Filtrer");
         if let Some((r, sc)) = state.selected.filter(|(_, sc)| *sc == c) {
             let v = set.cells.get(r, sc).map(str::to_string);
             let label = format!("Égal à {}", v.as_deref().map_or("NULL".to_string(), |s| format!("« {} »", s.chars().take(30).collect::<String>())));
-            if ui.button(label).clicked() {
+            if menu::item(ui, Icon::Funnel, Tone::See, &label, "") {
                 set.view.set_filter(c, Some(ColFilter::Equals(v)));
-                ui.close();
             }
         }
         ui.horizontal(|ui| {
-            let edit = ui.add(egui::TextEdit::singleline(&mut state.contains).hint_text("contient…").desired_width(150.0));
+            ui.add_space(8.0);
+            let edit = ui.add(egui::TextEdit::singleline(&mut state.contains).hint_text("contient…").margin(egui::Margin::symmetric(8, 6)).desired_width(150.0));
             let go = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if (ui.button("Filtrer").clicked() || go) && !state.contains.is_empty() {
                 set.view.set_filter(c, Some(ColFilter::Contains(state.contains.clone())));
                 ui.close();
             }
         });
-        if ui.button("Vide ou NULL").clicked() {
+        if menu::item(ui, Icon::Null, Tone::See, "Vide ou NULL", "") {
             set.view.set_filter(c, Some(ColFilter::Empty));
-            ui.close();
         }
-        if ui.button("Non NULL").clicked() {
+        if menu::item(ui, Icon::Check, Tone::See, "Non NULL", "") {
             set.view.set_filter(c, Some(ColFilter::NotNull));
-            ui.close();
         }
-        ui.menu_button("Valeurs distinctes…", |ui| {
+        menu::sub(ui, Icon::List, Tone::See, "Choisir des valeurs…", 300.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             if state.distinct.as_ref().is_none_or(|d| d.0 != c) {
                 let (values, more) = view::distinct(&set.cells, c, 500);
                 let ticked = match set.view.filter_of(c) {
@@ -1036,24 +1043,20 @@ fn header_menu(resp: &egui::Response, set: &mut ResultSet, state: &mut GridState
                 ui.close();
             }
         });
-        if set.view.filter_of(c).is_some() && ui.button("Retirer le filtre").clicked() {
+        if set.view.filter_of(c).is_some() && menu::item(ui, Icon::Cross, Tone::Plain, "Retirer le filtre", "") {
             set.view.set_filter(c, None);
-            ui.close();
         }
-        ui.separator();
-        if set.view.visible_columns(set.columns.len()).len() > 1 && ui.button("Masquer la colonne").clicked() {
+        menu::sep(ui);
+        if set.view.visible_columns(set.columns.len()).len() > 1 && menu::item(ui, Icon::EyeOff, Tone::Plain, "Masquer la colonne", "") {
             set.view.hidden.insert(c);
             set.view.changed();
-            ui.close();
         }
-        if !set.view.hidden.is_empty() && ui.button(format!("Afficher toutes les colonnes ({} masquée(s))", set.view.hidden.len())).clicked() {
+        if !set.view.hidden.is_empty() && menu::item(ui, Icon::View, Tone::See, &format!("Afficher les colonnes masquées ({})", set.view.hidden.len()), "") {
             set.view.hidden.clear();
             set.view.changed();
-            ui.close();
         }
-        if ui.button("Copier le nom").clicked() {
+        if menu::item(ui, Icon::Copy, Tone::Plain, "Copier le nom", "") {
             ui.ctx().copy_text(set.columns[c].name.clone());
-            ui.close();
         }
     });
 }
@@ -1098,6 +1101,29 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    /// Delete takes every row of the rectangle dragged, in the order shown; again, it keeps them.
+    #[test]
+    fn delete_takes_the_dragged_rows() {
+        let mut set = set();
+        set.editable = Editable::Yes(crate::edit::Target { schema: "s".into(), table: "t".into(), key: vec![0], key_name: "PRIMARY".into(), editable: vec![true, true] });
+        set.view.sort = Some((0, false));
+        let mut state = GridState { range: Some(((1, 0), (2, 1))), selected: Some((2, 1)), ..Default::default() };
+        let ctx = egui::Context::default();
+        let press = |set: &mut ResultSet, state: &mut GridState| {
+            let key = egui::Event::Key { key: Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events: vec![key], ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                show(ui, set, state, 14.0, 0, None, &mut String::from("tsv"));
+            });
+            out.textures_delta.clear();
+        };
+        press(&mut set, &mut state);
+        // Sorted ascending, the rows shown second and third are the cells' 3 and 2.
+        assert_eq!(set.edits.as_ref().unwrap().deleted, [2, 3].into());
+        press(&mut set, &mut state);
+        assert!(set.edits.as_ref().unwrap().deleted.is_empty());
     }
 
     /// The bar above the grid, in points.

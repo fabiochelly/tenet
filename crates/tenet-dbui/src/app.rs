@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
@@ -17,7 +16,6 @@ use tenet_db::table_edit::ObjectOp;
 use tenet_db::sql::split::editor_statements as statements;
 use tenet_db::fuzzy::SchemaTableMatch;
 use tenet_db::vault::Vault;
-use tenet_db::{dump, load};
 
 #[path = "diff_view.rs"]
 mod diff_view;
@@ -25,6 +23,8 @@ mod diff_view;
 mod multi_view;
 #[path = "export_view.rs"]
 mod export_view;
+#[path = "job_view.rs"]
+mod job_view;
 #[path = "history_view.rs"]
 mod history_view;
 #[path = "plan_view.rs"]
@@ -44,12 +44,14 @@ pub(crate) enum Side {
     Plan,
 }
 
+use job_view::{Job, JobKind, JobSetup};
+use crate::menu::{self, Tone};
 use crate::grid::{self, GridState};
 use crate::icons::{self, Icon};
 use crate::session::{Session, State};
 use crate::theme;
 use crate::tabs;
-use crate::widgets::{self, dialog_frame, field_label, human_bytes, human_duration, icon_button, labeled_button, medium, semibold};
+use crate::widgets::{self, dialog_frame, field_label, human_duration, icon_button, labeled_button, medium, semibold};
 
 struct Confirm {
     statements: Vec<String>,
@@ -72,39 +74,6 @@ impl ConnDialog {
         let use_ssh = draft.ssh.is_some();
         Self { draft, password: String::new(), ssh_secret: String::new(), use_ssh, is_new, error: None, testing: None, tested: None }
     }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum JobKind {
-    Dump,
-    Load,
-}
-
-struct JobSetup {
-    kind: JobKind,
-    database: String,
-    path: String,
-    compress: dump::Compress,
-    workers: u32,
-    drop: bool,
-    create_database: bool,
-    /// Load: through SSH, with the server's own client.
-    via_ssh: bool,
-}
-
-enum Progress {
-    Dump(Arc<dump::Progress>),
-    Load(Arc<load::Progress>),
-}
-
-struct Job {
-    kind: JobKind,
-    title: String,
-    progress: Progress,
-    cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<String, String>>,
-    started: Instant,
-    done: Option<Result<String, String>>,
 }
 
 enum Toast {
@@ -630,7 +599,8 @@ impl App {
                 s.refresh_databases();
             }
         }
-        if self.job.as_ref().is_some_and(|j| j.done.is_none()) || self.sessions.iter().any(|s| s.is_running() || s.state == State::Connecting) {
+        // A query needs none of this: each of its events asks for a frame, its clock for one a second.
+        if self.job.as_ref().is_some_and(|j| j.done.is_none()) || self.sessions.iter().any(|s| s.state == State::Connecting) {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
@@ -817,7 +787,8 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(run) = &s.run {
-                            ui.label(small(format!("en cours · {}", human_duration(run.started.elapsed())), theme::YELLOW));
+                            let time = widgets::running_time(ui.ctx(), run.started).map_or(String::new(), |t| format!(" · {t}"));
+                            ui.label(small(format!("en cours{time}"), theme::YELLOW));
                         } else if let Some(e) = s.last_elapsed {
                             ui.label(small(human_duration(e), theme::TEXT_DIM));
                         }
@@ -863,6 +834,7 @@ impl App {
         let filtering = !tree_filter.is_empty();
         let mut open = None;
         let mut edit = None;
+        let mut clone = None;
         let mut delete = None;
         let mut insert: Option<String> = None;
         let mut run_select: Option<String> = None;
@@ -893,24 +865,24 @@ impl App {
                         if is_active { fold = session } else { open = Some(c.id.clone()) }
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Ouvrir").clicked() {
+                        menu::width(ui, 240.0);
+                        if menu::item(ui, Icon::Plug, Tone::See, "Ouvrir", "") {
                             open = Some(c.id.clone());
-                            ui.close();
                         }
-                        if ui.button("Modifier…").clicked() {
+                        if let Some(si) = session
+                            && menu::item(ui, Icon::Plus, Tone::Add, "Nouveau schéma…", "")
+                        {
+                            structure = Some((si, table_editor::Action::Object(ObjectOp::CreateSchema { name: String::new(), charset: "utf8mb4".into(), collation: String::new() })));
+                        }
+                        if menu::item(ui, Icon::Sliders, Tone::Edit, "Modifier la connexion…", "") {
                             edit = Some(c.id.clone());
-                            ui.close();
                         }
-                        if ui.button("Supprimer").clicked() {
+                        if menu::item(ui, Icon::Duplicate, Tone::Add, "Cloner la connexion…", "") {
+                            clone = Some(c.id.clone());
+                        }
+                        menu::sep(ui);
+                        if menu::item(ui, Icon::Trash, Tone::Danger, "Retirer la connexion", "") {
                             delete = Some(c.id.clone());
-                            ui.close();
-                        }
-                        if let Some(si) = session {
-                            ui.separator();
-                            if ui.button("Nouveau schéma…").clicked() {
-                                structure = Some((si, table_editor::Action::Object(ObjectOp::CreateSchema { name: String::new(), charset: "utf8mb4".into(), collation: String::new() })));
-                                ui.close();
-                            }
                         }
                     });
                     let Some(si) = session else { continue };
@@ -975,61 +947,52 @@ impl App {
                             use_db = Some(d.name.clone());
                         }
                         resp.context_menu(|ui| {
-                            if ui.button("Exécuter sur plusieurs bases…").clicked() {
-                                multi_for = Some((s.conn.id.clone(), d.name.clone()));
-                                ui.close();
+                            menu::width(ui, 290.0);
+                            let object = |op| Some((si, table_editor::Action::Object(op)));
+                            if menu::item(ui, Icon::Database, Tone::See, "Utiliser cette base (USE)", "Double-clic") {
+                                use_db = Some(d.name.clone());
                             }
-                            if ui.button("Comparer la structure…").clicked() {
-                                diff_for = Some((s.conn.id.clone(), d.name.clone(), String::new()));
-                                ui.close();
+                            if menu::item(ui, Icon::Copy, Tone::Plain, "Copier le nom", "") {
+                                ui.ctx().copy_text(d.name.clone());
                             }
-                            if ui.button("Exporter (dump)…").clicked() {
-                                job_for = Some((JobKind::Dump, d.name.clone(), false));
-                                ui.close();
-                            }
-                            if ui.button("Charger un script SQL…").clicked() {
-                                job_for = Some((JobKind::Load, d.name.clone(), false));
-                                ui.close();
-                            }
-                            if s.conn.ssh.is_some() && ui.button("Charger via SSH (mysql < fichier)…").clicked() {
-                                job_for = Some((JobKind::Load, d.name.clone(), true));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Nouvelle table…").clicked() {
+                            menu::sep(ui);
+                            if menu::item(ui, Icon::Plus, Tone::Add, "Nouvelle table…", "") {
                                 structure = Some((si, table_editor::Action::NewTable { db: d.name.clone() }));
-                                ui.close();
                             }
-                            ui.menu_button("Structure du schéma", |ui| {
-                                if ui.button("Jeu de caractères et collation…").clicked() {
-                                    structure = Some((si, table_editor::Action::Object(ObjectOp::AlterSchema { name: d.name.clone(), charset: String::new(), collation: String::new() })));
-                                    ui.close();
-                                }
-                                if ui.button("Renommer le schéma…").clicked() {
-                                    structure = Some((si, table_editor::Action::Object(ObjectOp::RenameSchema { old: d.name.clone(), new: d.name.clone(), tables: Vec::new(), drop_old: false })));
-                                    ui.close();
-                                }
-                                if ui.button("Supprimer le schéma…").clicked() {
-                                    structure = Some((si, table_editor::Action::Object(ObjectOp::DropSchema { name: d.name.clone() })));
-                                    ui.close();
+                            if menu::item(ui, Icon::Layers, Tone::Add, "Exécuter sur plusieurs bases…", "") {
+                                multi_for = Some((s.conn.id.clone(), d.name.clone()));
+                            }
+                            menu::sep(ui);
+                            if menu::item(ui, Icon::Diff, Tone::Structure, "Comparer la structure…", "") {
+                                diff_for = Some((s.conn.id.clone(), d.name.clone(), String::new()));
+                            }
+                            menu::sub(ui, Icon::Code, Tone::Structure, "DDL du schéma", 220.0, |ui| {
+                                for (icon, tone, label, to_editor) in [(Icon::InsertText, Tone::See, "Coller dans l'éditeur", true), (Icon::Copy, Tone::Plain, "Copier", false)] {
+                                    if menu::item(ui, icon, tone, label, "") {
+                                        structure = Some((si, table_editor::Action::Ddl { db: d.name.clone(), table: None, to_editor }));
+                                    }
                                 }
                             });
-                            if ui.button("Copier le DDL du schéma").clicked() {
-                                structure = Some((si, table_editor::Action::Ddl { db: d.name.clone(), table: None, to_editor: false }));
-                                ui.close();
+                            menu::sep(ui);
+                            if menu::item(ui, Icon::Download, Tone::Transfer, "Exporter (dump)…", "") {
+                                job_for = Some((JobKind::Dump, d.name.clone(), false));
                             }
-                            if ui.button("Ouvrir le DDL du schéma dans l'éditeur").clicked() {
-                                structure = Some((si, table_editor::Action::Ddl { db: d.name.clone(), table: None, to_editor: true }));
-                                ui.close();
+                            if menu::item(ui, Icon::Upload, Tone::Transfer, "Charger un script SQL…", "") {
+                                job_for = Some((JobKind::Load, d.name.clone(), false));
                             }
-                            ui.separator();
-                            if ui.button("Utiliser cette base (USE)").clicked() {
-                                use_db = Some(d.name.clone());
-                                ui.close();
+                            if s.conn.ssh.is_some() && menu::item(ui, Icon::Terminal, Tone::Transfer, "Charger via SSH (mysql < fichier)…", "") {
+                                job_for = Some((JobKind::Load, d.name.clone(), true));
                             }
-                            if ui.button("Copier le nom").clicked() {
-                                ui.ctx().copy_text(d.name.clone());
-                                ui.close();
+                            menu::sep(ui);
+                            if menu::item(ui, Icon::Rename, Tone::Edit, "Renommer…", "") {
+                                structure = object(ObjectOp::RenameSchema { old: d.name.clone(), new: d.name.clone(), tables: Vec::new(), drop_old: false });
+                            }
+                            if menu::item(ui, Icon::Charset, Tone::Edit, "Jeu de caractères et collation…", "") {
+                                structure = object(ObjectOp::AlterSchema { name: d.name.clone(), charset: String::new(), collation: String::new() });
+                            }
+                            menu::sep(ui);
+                            if menu::item(ui, Icon::Trash, Tone::Danger, "Supprimer le schéma (DROP)", "") {
+                                structure = object(ObjectOp::DropSchema { name: d.name.clone() });
                             }
                         });
                         if !expanded {
@@ -1062,72 +1025,62 @@ impl App {
                                 run_select = Some(format!("SELECT * FROM {};", qualified()));
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("SELECT * FROM …").clicked() {
-                                    run_select = Some(format!("SELECT * FROM {};", qualified()));
-                                    ui.close();
-                                }
-                                if ui.button("Insérer le nom dans l'éditeur").clicked() {
-                                    insert = Some(qualified());
-                                    ui.close();
-                                }
-                                if !t.is_view && ui.button("Comparer la structure…").clicked() {
-                                    diff_for = Some((s.conn.id.clone(), d.name.clone(), t.name.clone()));
-                                    ui.close();
-                                }
-                                ui.separator();
+                                menu::width(ui, 270.0);
                                 let (db, tn) = (d.name.clone(), t.name.clone());
-                                let edit = |focus| table_editor::Action::EditTable { db: db.clone(), table: tn.clone(), focus };
+                                let edit = |focus| Some((si, table_editor::Action::EditTable { db: db.clone(), table: tn.clone(), focus }));
+                                let object = |op| Some((si, table_editor::Action::Object(op)));
+                                if menu::item(ui, Icon::Play, Tone::Add, "Afficher les lignes", "Double-clic") {
+                                    run_select = Some(format!("SELECT * FROM {};", qualified()));
+                                }
+                                if menu::item(ui, Icon::InsertText, Tone::See, "Insérer le nom dans l'éditeur", "") {
+                                    insert = Some(qualified());
+                                }
+                                if menu::item(ui, Icon::Copy, Tone::Plain, "Copier le nom", "") {
+                                    ui.ctx().copy_text(t.name.clone());
+                                }
+                                menu::sep(ui);
                                 if !t.is_view {
-                                    if ui.button("Modifier la structure…").clicked() {
-                                        structure = Some((si, edit(table_editor::Focus::Table)));
-                                        ui.close();
+                                    if menu::item(ui, Icon::Table, Tone::Edit, "Modifier la structure…", "") {
+                                        structure = edit(table_editor::Focus::Table);
                                     }
-                                    if ui.button("Ajouter une colonne…").clicked() {
-                                        structure = Some((si, edit(table_editor::Focus::AddColumn(None))));
-                                        ui.close();
-                                    }
-                                    if ui.button("Ajouter un index…").clicked() {
-                                        structure = Some((si, edit(table_editor::Focus::AddIndex(None))));
-                                        ui.close();
-                                    }
-                                    if ui.button("Ajouter une clé étrangère…").clicked() {
-                                        structure = Some((si, edit(table_editor::Focus::AddForeignKey(None))));
-                                        ui.close();
+                                    menu::sub(ui, Icon::Plus, Tone::Add, "Ajouter", 190.0, |ui| {
+                                        if menu::item(ui, Icon::Column, Tone::Add, "Colonne…", "") {
+                                            structure = edit(table_editor::Focus::AddColumn(None));
+                                        }
+                                        if menu::item(ui, Icon::Index, Tone::Add, "Index…", "") {
+                                            structure = edit(table_editor::Focus::AddIndex(None));
+                                        }
+                                        if menu::item(ui, Icon::Link, Tone::Add, "Clé étrangère…", "") {
+                                            structure = edit(table_editor::Focus::AddForeignKey(None));
+                                        }
+                                    });
+                                    if menu::item(ui, Icon::Diff, Tone::Structure, "Comparer la structure…", "") {
+                                        diff_for = Some((s.conn.id.clone(), db.clone(), tn.clone()));
                                     }
                                 }
-                                ui.menu_button("Table", |ui| {
-                                    if ui.button("Renommer ou déplacer…").clicked() {
-                                        structure = Some((si, table_editor::Action::Object(ObjectOp::RenameTable { db: db.clone(), old: tn.clone(), new_db: db.clone(), new: tn.clone() })));
-                                        ui.close();
+                                menu::sub(ui, Icon::Code, Tone::Structure, if t.is_view { "DDL (CREATE VIEW)" } else { "DDL (CREATE TABLE)" }, 270.0, |ui| {
+                                    for (icon, tone, label, to_editor) in [(Icon::InsertText, Tone::See, "Coller dans l'éditeur", true), (Icon::Copy, Tone::Plain, "Copier", false)] {
+                                        if menu::item(ui, icon, tone, label, "") {
+                                            structure = Some((si, table_editor::Action::Ddl { db: db.clone(), table: Some(tn.clone()), to_editor }));
+                                        }
                                     }
-                                    if !t.is_view && ui.button("Dupliquer…").clicked() {
-                                        structure = Some((si, table_editor::Action::Object(ObjectOp::CopyTable { db: db.clone(), table: tn.clone(), new: format!("{tn}_copie"), with_data: false })));
-                                        ui.close();
-                                    }
-                                    if !t.is_view && ui.button("Vider (TRUNCATE)…").clicked() {
-                                        structure = Some((si, table_editor::Action::Object(ObjectOp::TruncateTable { db: db.clone(), table: tn.clone() })));
-                                        ui.close();
-                                    }
-                                    if ui.button(if t.is_view { "Supprimer la vue…" } else { "Supprimer la table…" }).clicked() {
-                                        structure = Some((si, table_editor::Action::Object(ObjectOp::DropTable { db: db.clone(), table: tn.clone(), is_view: t.is_view })));
-                                        ui.close();
+                                    if menu::item(ui, Icon::Play, Tone::Add, "Lancer SHOW CREATE TABLE", "") {
+                                        run_select = Some(format!("SHOW CREATE TABLE {};", qualified()));
                                     }
                                 });
-                                if ui.button("Copier le DDL").clicked() {
-                                    structure = Some((si, table_editor::Action::Ddl { db: db.clone(), table: Some(tn.clone()), to_editor: false }));
-                                    ui.close();
+                                menu::sep(ui);
+                                if menu::item(ui, Icon::Rename, Tone::Edit, "Renommer ou déplacer…", "") {
+                                    structure = object(ObjectOp::RenameTable { db: db.clone(), old: tn.clone(), new_db: db.clone(), new: tn.clone() });
                                 }
-                                if ui.button("Ouvrir le DDL dans l'éditeur").clicked() {
-                                    structure = Some((si, table_editor::Action::Ddl { db: db.clone(), table: Some(tn.clone()), to_editor: true }));
-                                    ui.close();
+                                if !t.is_view && menu::item(ui, Icon::Duplicate, Tone::Add, "Dupliquer…", "") {
+                                    structure = object(ObjectOp::CopyTable { db: db.clone(), table: tn.clone(), new: format!("{tn}_copie"), with_data: false });
                                 }
-                                if ui.button("SHOW CREATE TABLE").clicked() {
-                                    run_select = Some(format!("SHOW CREATE TABLE {};", qualified()));
-                                    ui.close();
+                                menu::sep(ui);
+                                if !t.is_view && menu::item(ui, Icon::Eraser, Tone::Danger, "Vider la table (TRUNCATE)", "") {
+                                    structure = object(ObjectOp::TruncateTable { db: db.clone(), table: tn.clone() });
                                 }
-                                if ui.button("Copier le nom").clicked() {
-                                    ui.ctx().copy_text(t.name.clone());
-                                    ui.close();
+                                if menu::item(ui, Icon::Trash, Tone::Danger, if t.is_view { "Supprimer la vue (DROP)" } else { "Supprimer la table (DROP)" }, "") {
+                                    structure = object(ObjectOp::DropTable { db: db.clone(), table: tn.clone(), is_view: t.is_view });
                                 }
                             });
                             if texp {
@@ -1142,31 +1095,31 @@ impl App {
                                     }
                                     if !t.is_view {
                                         resp.context_menu(|ui| {
-                                            let edit = |focus| table_editor::Action::EditTable { db: d.name.clone(), table: t.name.clone(), focus };
-                                            if ui.button("Modifier ou renommer la colonne…").clicked() {
-                                                structure = Some((si, edit(table_editor::Focus::Column(col.name.clone()))));
-                                                ui.close();
+                                            menu::width(ui, 270.0);
+                                            let edit = |focus| Some((si, table_editor::Action::EditTable { db: d.name.clone(), table: t.name.clone(), focus }));
+                                            if menu::item(ui, Icon::InsertText, Tone::See, "Insérer le nom dans l'éditeur", "Double-clic") {
+                                                insert = Some(quote_ident(&col.name));
                                             }
-                                            if ui.button("Ajouter une colonne après…").clicked() {
-                                                structure = Some((si, edit(table_editor::Focus::AddColumn(Some(col.name.clone())))));
-                                                ui.close();
-                                            }
-                                            if ui.button("Créer un index sur cette colonne…").clicked() {
-                                                structure = Some((si, edit(table_editor::Focus::AddIndex(Some(col.name.clone())))));
-                                                ui.close();
-                                            }
-                                            if ui.button("Créer une clé étrangère…").clicked() {
-                                                structure = Some((si, edit(table_editor::Focus::AddForeignKey(Some(col.name.clone())))));
-                                                ui.close();
-                                            }
-                                            ui.separator();
-                                            if ui.button("Supprimer la colonne…").clicked() {
-                                                structure = Some((si, edit(table_editor::Focus::DropColumn(col.name.clone()))));
-                                                ui.close();
-                                            }
-                                            if ui.button("Copier le nom").clicked() {
+                                            if menu::item(ui, Icon::Copy, Tone::Plain, "Copier le nom", "") {
                                                 ui.ctx().copy_text(col.name.clone());
-                                                ui.close();
+                                            }
+                                            menu::sep(ui);
+                                            if menu::item(ui, Icon::Edit, Tone::Edit, "Modifier ou renommer…", "") {
+                                                structure = edit(table_editor::Focus::Column(col.name.clone()));
+                                            }
+                                            menu::sep(ui);
+                                            if menu::item(ui, Icon::Column, Tone::Add, "Ajouter une colonne après…", "") {
+                                                structure = edit(table_editor::Focus::AddColumn(Some(col.name.clone())));
+                                            }
+                                            if menu::item(ui, Icon::Index, Tone::Add, "Créer un index…", "") {
+                                                structure = edit(table_editor::Focus::AddIndex(Some(col.name.clone())));
+                                            }
+                                            if menu::item(ui, Icon::Link, Tone::Add, "Créer une clé étrangère…", "") {
+                                                structure = edit(table_editor::Focus::AddForeignKey(Some(col.name.clone())));
+                                            }
+                                            menu::sep(ui);
+                                            if menu::item(ui, Icon::Trash, Tone::Danger, "Supprimer la colonne (DROP)", "") {
+                                                structure = Some((si, table_editor::Action::DropColumn { db: d.name.clone(), table: t.name.clone(), column: col.name.clone() }));
                                             }
                                         });
                                     }
@@ -1199,6 +1152,9 @@ impl App {
         }
         if let Some(id) = edit {
             self.edit_connection(&id);
+        }
+        if let Some(id) = clone {
+            self.clone_connection(&id);
         }
         if let Some(i) = activate_session {
             self.s3_active = None;
@@ -1363,8 +1319,9 @@ impl App {
                             }
                             ui.label(RichText::new("100 000 lignes sans LIMIT : pause").size(12.0).color(theme::YELLOW));
                         } else {
-                            ui.spinner();
-                            ui.label(RichText::new(human_duration(run.started.elapsed())).size(12.0).color(theme::YELLOW));
+                            widgets::running_dot(ui);
+                            let time = widgets::running_time(ui.ctx(), run.started).unwrap_or_else(|| "en cours".into());
+                            ui.label(RichText::new(time).size(12.0).color(theme::YELLOW));
                         }
                         return;
                     }
@@ -1405,7 +1362,7 @@ impl App {
                             ui.label(RichText::new(format!("{} au total", group_digits(*n))).size(12.5).color(theme::GREEN));
                         }
                         Some(Err(e)) if e == "…" => {
-                            ui.spinner();
+                            widgets::running_dot(ui);
                         }
                         other => {
                             let tip = match other {
@@ -1527,6 +1484,7 @@ impl App {
         // Dots, fading away from the centre.
         let mut open = None;
         let mut edit = None;
+        let mut clone = None;
         let mut new_conn = false;
         let mut import = false;
         let mut new_s3 = false;
@@ -1626,13 +1584,15 @@ impl App {
                         open = Some(c.id.clone());
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Ouvrir").clicked() {
+                        menu::width(ui, 220.0);
+                        if menu::item(ui, Icon::Plug, Tone::See, "Ouvrir", "Clic") {
                             open = Some(c.id.clone());
-                            ui.close();
                         }
-                        if ui.button("Modifier…").clicked() {
+                        if menu::item(ui, Icon::Sliders, Tone::Edit, "Modifier la connexion…", "") {
                             edit = Some(c.id.clone());
-                            ui.close();
+                        }
+                        if menu::item(ui, Icon::Duplicate, Tone::Add, "Cloner la connexion…", "") {
+                            clone = Some(c.id.clone());
                         }
                     });
                 }
@@ -1657,6 +1617,9 @@ impl App {
         if let Some(id) = edit {
             self.edit_connection(&id);
         }
+        if let Some(id) = clone {
+            self.clone_connection(&id);
+        }
         if new_conn {
             self.conn_dialog = Some(ConnDialog::new(Connection::new("Nouvelle connexion"), true));
         }
@@ -1671,6 +1634,14 @@ impl App {
     fn edit_connection(&mut self, id: &str) {
         if let Some(c) = self.config.connection(id).cloned() {
             self.conn_dialog = Some(ConnDialog::new(c, false));
+        }
+    }
+
+    /// The dialog on a copy: nothing is created before « Enregistrer ».
+    fn clone_connection(&mut self, id: &str) {
+        if let Some(c) = self.config.connection(id) {
+            let name = tenet_db::config::copy_name(&c.name, self.config.connections.iter().map(|c| c.name.as_str()));
+            self.conn_dialog = Some(ConnDialog::new(c.duplicate(name), true));
         }
     }
 
@@ -1693,13 +1664,14 @@ impl App {
             let (db, table) = target.split_once('.').unwrap_or((target, ""));
             let action = if focus == "new" {
                 table_editor::Action::NewTable { db: db.into() }
+            } else if let Some(column) = focus.strip_prefix('-') {
+                table_editor::Action::DropColumn { db: db.into(), table: table.into(), column: column.into() }
             } else {
                 let focus = match focus {
                     "" => table_editor::Focus::Table,
                     "index" => table_editor::Focus::AddIndex(None),
                     "fk" => table_editor::Focus::AddForeignKey(None),
                     f if f.starts_with('+') => table_editor::Focus::AddColumn(Some(f[1..].into())),
-                    f if f.starts_with('-') => table_editor::Focus::DropColumn(f[1..].into()),
                     f => table_editor::Focus::Column(f.into()),
                 };
                 table_editor::Action::EditTable { db: db.into(), table: table.into(), focus }
@@ -2132,254 +2104,6 @@ impl App {
         d.testing = Some(rx);
     }
 
-    fn open_job_setup(&mut self, kind: JobKind, database: Option<String>, via_ssh: bool) {
-        let Some(s) = self.sessions.get(self.active) else { return };
-        let database = database.or_else(|| s.catalog.current.clone()).unwrap_or_default();
-        let via_ssh = via_ssh && s.conn.ssh.is_some();
-        let home = tenet_db::config::home_dir().to_string_lossy().into_owned();
-        let path = match kind {
-            JobKind::Dump => format!("{home}/{}-{}.sql.zst", if database.is_empty() { "dump" } else { &database }, today()),
-            JobKind::Load => String::new(),
-        };
-        self.job_setup = Some(JobSetup { kind, database, path, compress: dump::Compress::Zstd(3), workers: self.config.settings.workers, drop: true, create_database: false, via_ssh });
-    }
-
-    fn job_setup_dialog(&mut self, ctx: &egui::Context) {
-        let Some(j) = &mut self.job_setup else { return };
-        let Some(s) = self.sessions.get(self.active) else {
-            self.job_setup = None;
-            return;
-        };
-        let mut action = None;
-        egui::Modal::new(egui::Id::unique("job-setup")).frame(dialog_frame()).show(ctx, |ui| {
-            ui.set_width(560.0);
-            let title = match j.kind {
-                JobKind::Dump => "Exporter une base",
-                JobKind::Load => "Charger un fichier SQL",
-            };
-            ui.label(RichText::new(title).font(semibold(17.0)));
-            ui.label(RichText::new(format!("sur {}", s.conn.name)).color(if s.conn.production { theme::PROD } else { theme::TEXT_DIM }));
-            ui.add_space(10.0);
-            egui::Grid::new("job-grid").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
-                field_label(ui, "Base");
-                let names: Vec<String> = s.catalog.databases.iter().map(|d| d.name.clone()).collect();
-                if let Some(db) = widgets::search_combo(ui, "job-db", if j.database.is_empty() { "(choisir)" } else { &j.database }, &names, 380.0, Some((Icon::Database, theme::YELLOW))) {
-                    j.database = db;
-                }
-                ui.end_row();
-                field_label(ui, "Fichier");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut j.path).desired_width(330.0));
-                    if icon_button(ui, Icon::FolderOpen, "Choisir…", true, None).clicked() {
-                        let picked = match j.kind {
-                            JobKind::Dump => rfd::FileDialog::new().set_file_name(PathBuf::from(&j.path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).save_file(),
-                            JobKind::Load => rfd::FileDialog::new().add_filter("SQL", &["sql", "gz", "zst"]).pick_file(),
-                        };
-                        if let Some(p) = picked {
-                            j.path = p.display().to_string();
-                        }
-                    }
-                });
-                ui.end_row();
-                if j.kind == JobKind::Dump {
-                    field_label(ui, "Options");
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            let before = j.compress;
-                            ui.radio_value(&mut j.compress, dump::Compress::Zstd(3), "zstd (recommandé)");
-                            ui.radio_value(&mut j.compress, dump::Compress::Gzip(1), "gzip");
-                            ui.radio_value(&mut j.compress, dump::Compress::None, "aucune");
-                            // The file name follows the compression.
-                            if before != j.compress {
-                                let base = j.path.trim_end_matches(".zst").trim_end_matches(".gz").trim_end_matches(".sql").to_string();
-                                j.path = format!("{base}{}", j.compress.extension());
-                            }
-                        });
-                        crate::widgets::checkbox(ui, &mut j.drop, "DROP TABLE avant chaque CREATE");
-                        crate::widgets::checkbox(ui, &mut j.create_database, "CREATE DATABASE + USE en tête");
-                    });
-                    ui.end_row();
-                }
-                if j.kind == JobKind::Load && s.conn.ssh.is_some() {
-                    field_label(ui, "Méthode");
-                    ui.vertical(|ui| {
-                        ui.radio_value(&mut j.via_ssh, false, "Tenet, requêtes en parallèle");
-                        ui.radio_value(&mut j.via_ssh, true, "Via SSH : mysql < fichier sur le serveur (le plus rapide)");
-                    });
-                    ui.end_row();
-                }
-                if !(j.kind == JobKind::Load && j.via_ssh) {
-                    field_label(ui, "Connexions parallèles");
-                    ui.add(egui::Slider::new(&mut j.workers, 1..=16));
-                    ui.end_row();
-                }
-            });
-            if j.kind == JobKind::Load && j.via_ssh {
-                ui.add_space(6.0);
-                let host = s.conn.ssh.as_ref().map(|x| x.host.clone()).unwrap_or_default();
-                ui.label(RichText::new(format!("Le fichier est envoyé compressé à {host}, puis exécuté par mariadb/mysql de ce serveur. Une erreur arrête le chargement.")).size(12.0).color(theme::TEXT_DIM));
-            }
-            if j.kind == JobKind::Load && s.conn.production {
-                ui.add_space(6.0);
-                ui.label(RichText::new("Attention : connexion de production.").color(theme::ERROR));
-            }
-            ui.add_space(14.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let ok = !j.database.is_empty() && !j.path.trim().is_empty() && (j.kind == JobKind::Dump || std::path::Path::new(j.path.trim()).is_file());
-                let label = if j.kind == JobKind::Dump { "Exporter" } else { "Charger" };
-                if ui.add_enabled_ui(ok, |ui| labeled_button(ui, if j.kind == JobKind::Dump { Icon::Download } else { Icon::Upload }, label, true)).inner.clicked() {
-                    action = Some(true);
-                }
-                if labeled_button(ui, Icon::Cross, "Annuler", false).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    action = Some(false);
-                }
-            });
-        });
-        match action {
-            Some(false) => self.job_setup = None,
-            Some(true) => {
-                let j = self.job_setup.take().unwrap();
-                self.config.settings.workers = j.workers;
-                self.start_job(ctx, j);
-            }
-            None => {}
-        }
-    }
-
-    fn start_job(&mut self, ctx: &egui::Context, j: JobSetup) {
-        let Some(s) = self.sessions.get(self.active) else { return };
-        let Some(server) = s.server.clone() else { return };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
-        let repaint = ctx.clone();
-        let path = PathBuf::from(j.path.trim());
-        let (title, progress) = match j.kind {
-            JobKind::Dump => {
-                let p = Arc::new(dump::Progress::default());
-                let mut o = dump::DumpOptions::new(&j.database);
-                o.workers = j.workers as usize;
-                o.compression = j.compress;
-                o.drop = j.drop;
-                o.create_database = j.create_database;
-                o.insert_rows = self.config.settings.insert_rows as usize;
-                let (p2, c2) = (p.clone(), cancel.clone());
-                self.rt.spawn(async move {
-                    let r = dump::dump(server, o, path.clone(), p2, c2).await.map(|r| {
-                        format!("{} tables, {} lignes · {} SQL → {} en {}", r.tables, group_digits(r.rows), human_bytes(r.sql_bytes), human_bytes(r.file_bytes), human_duration(r.elapsed))
-                    });
-                    let _ = tx.send(r);
-                    repaint.request_repaint();
-                });
-                (format!("Export de {} → {}", j.database, j.path), Progress::Dump(p))
-            }
-            JobKind::Load if j.via_ssh => {
-                let p = Arc::new(load::Progress::default());
-                let conn = s.conn.clone();
-                let credentials = crate::session::credentials(self.vault.as_ref(), &conn);
-                let db = j.database.clone();
-                let (p2, c2) = (p.clone(), cancel.clone());
-                self.rt.spawn(async move {
-                    let r = async {
-                        let (password, secrets) = credentials?;
-                        tenet_db::remote::ssh_load(&conn, password, secrets, &db, path, p2, c2).await
-                    }
-                    .await
-                    .map(|r| {
-                        let mut t = format!("Chargé via SSH en {} · {} envoyés", human_duration(r.elapsed), human_bytes(r.sent));
-                        if !r.output.is_empty() {
-                            t.push_str(&format!("\n{}", r.output));
-                        }
-                        t
-                    });
-                    let _ = tx.send(r);
-                    repaint.request_repaint();
-                });
-                (format!("Chargement SSH de {} dans {}", j.path, j.database), Progress::Load(p))
-            }
-            JobKind::Load => {
-                let p = Arc::new(load::Progress::default());
-                let o = load::LoadOptions { database: Some(j.database.clone()), workers: j.workers as usize, ..Default::default() };
-                let (p2, c2) = (p.clone(), cancel.clone());
-                self.rt.spawn(async move {
-                    let r = load::load(server, path, o, p2, c2).await.map(|r| {
-                        let mut t = format!("{} requêtes en {}", group_digits(r.statements), human_duration(r.elapsed));
-                        if !r.errors.is_empty() {
-                            t.push_str(&format!(" · {} erreur(s) :\n{}", r.errors.len(), r.errors.iter().take(5).cloned().collect::<Vec<_>>().join("\n")));
-                        }
-                        t
-                    });
-                    let _ = tx.send(r);
-                    repaint.request_repaint();
-                });
-                (format!("Chargement de {} dans {}", j.path, j.database), Progress::Load(p))
-            }
-        };
-        self.job = Some(Job { kind: j.kind, title, progress, cancel, rx, started: Instant::now(), done: None });
-    }
-
-    fn job_dialog(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.job else { return };
-        let mut close = false;
-        egui::Modal::new(egui::Id::unique("job")).frame(dialog_frame()).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.label(RichText::new(&job.title).font(semibold(15.0)));
-            ui.add_space(10.0);
-            let (fraction, line, current) = match &job.progress {
-                Progress::Dump(p) => {
-                    let total = p.tables_total.load(Ordering::Relaxed).max(1);
-                    let done = p.tables_done.load(Ordering::Relaxed);
-                    let rows = p.rows.load(Ordering::Relaxed);
-                    let est = p.rows_estimate.load(Ordering::Relaxed).max(1);
-                    let f = (rows as f32 / est as f32).min(0.99).max(done as f32 / total as f32);
-                    (f, format!("{done}/{total} tables · {} lignes · {} SQL", group_digits(rows), human_bytes(p.bytes.load(Ordering::Relaxed))), p.current.lock().map(|c| c.join(", ")).unwrap_or_default())
-                }
-                Progress::Load(p) => {
-                    let total = p.file_bytes.load(Ordering::Relaxed).max(1);
-                    let read = p.read.load(Ordering::Relaxed);
-                    (read as f32 / total as f32, format!("{} / {} lus · {} requêtes", human_bytes(read), human_bytes(total), group_digits(p.statements.load(Ordering::Relaxed))), p.current.lock().map(|c| c.clone()).unwrap_or_default())
-                }
-            };
-            match &job.done {
-                None => {
-                    ui.add(egui::ProgressBar::new(fraction).desired_height(8.0).fill(theme::ACCENT));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(line).color(theme::TEXT_DIM));
-                    let shown: String = current.chars().take(120).collect();
-                    ui.label(RichText::new(shown).font(FontId::new(12.0, FontFamily::Monospace)).color(theme::FAINT));
-                    ui.label(RichText::new(human_duration(job.started.elapsed())).size(12.0).color(theme::FAINT));
-                    ui.add_space(10.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if labeled_button(ui, Icon::Stop, "Arrêter", false).clicked() {
-                            job.cancel.store(true, Ordering::Relaxed);
-                        }
-                    });
-                }
-                Some(r) => {
-                    let (icon, color, text) = match r {
-                        Ok(t) => (Icon::Check, theme::GREEN, t.clone()),
-                        Err(e) => (Icon::Warning, theme::ERROR, e.clone()),
-                    };
-                    ui.horizontal(|ui| {
-                        let (rr, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                        icons::paint(ui.painter(), icon, rr, color);
-                        ui.label(RichText::new(if r.is_ok() { "Terminé" } else { "Échec" }).font(semibold(14.0)).color(color));
-                    });
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(text).color(theme::TEXT));
-                    ui.add_space(12.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if labeled_button(ui, Icon::Check, "Fermer", true).clicked() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
-                            close = true;
-                        }
-                    });
-                }
-            }
-        });
-        if close {
-            self.job = None;
-        }
-    }
-
     fn toast_view(&mut self, ctx: &egui::Context) {
         let Some((toast, at)) = &self.toast else { return };
         let (text, color, life) = match toast {
@@ -2631,19 +2355,18 @@ fn log_view(ui: &mut Ui, s: &mut Session, font_size: f32) -> Option<LogAction> {
             action = crate::aifix::show(ui, fix, font_size).map(LogAction::Fix);
         }
         // Right click on a failed statement's texts: the AI, or copy.
-        let menu = |resp: egui::Response, failed: &Arc<crate::aifix::Failed>, action: &mut Option<LogAction>| {
+        let on_failed = |resp: egui::Response, failed: &Arc<crate::aifix::Failed>, action: &mut Option<LogAction>| {
             resp.context_menu(|ui| {
-                if ui.button(t("Corriger avec l'IA")).clicked() {
+                menu::width(ui, 230.0);
+                if menu::item(ui, Icon::Sparkles, Tone::Structure, t("Corriger avec l'IA"), "Alt-Entrée") {
                     *action = Some(LogAction::AskAi(failed.clone()));
-                    ui.close();
                 }
-                if ui.button(t("Copier l'erreur")).clicked() {
+                menu::sep(ui);
+                if menu::item(ui, Icon::Copy, Tone::Plain, t("Copier l'erreur"), "") {
                     ui.ctx().copy_text(failed.error.clone());
-                    ui.close();
                 }
-                if ui.button(t("Copier la requête")).clicked() {
+                if menu::item(ui, Icon::Copy, Tone::Plain, t("Copier la requête"), "") {
                     ui.ctx().copy_text(failed.sql.clone());
-                    ui.close();
                 }
             });
         };
@@ -2663,13 +2386,13 @@ fn log_view(ui: &mut Ui, s: &mut Session, font_size: f32) -> Option<LogAction> {
                             }
                             ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                                 let r = ui.add(egui::Label::new(RichText::new(&l.text).color(theme::ERROR)).wrap().sense(Sense::click()));
-                                menu(r, failed, &mut action);
+                                on_failed(r, failed, &mut action);
                             });
                         });
                     } else {
                         let r = ui.add(egui::Label::new(RichText::new(&l.text).color(if l.ok { theme::TEXT } else { theme::ERROR })).wrap().sense(Sense::click()));
                         if let Some(failed) = &l.failed {
-                            menu(r, failed, &mut action);
+                            on_failed(r, failed, &mut action);
                         }
                     }
                 });
@@ -2677,7 +2400,7 @@ fn log_view(ui: &mut Ui, s: &mut Session, font_size: f32) -> Option<LogAction> {
                     ui.add_space(24.0);
                     let r = ui.add(egui::Label::new(RichText::new(&l.sql).font(FontId::monospace(12.0)).color(theme::TEXT_DIM)).truncate().sense(Sense::click()));
                     if let Some(failed) = &l.failed {
-                        menu(r, failed, &mut action);
+                        on_failed(r, failed, &mut action);
                     }
                 });
             });

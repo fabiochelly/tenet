@@ -8,6 +8,7 @@ use tenet_db::config::SshAuth;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::deploy::{Config, Deployment, Mapping, SshHost};
+use crate::folderpick::{FolderPick, Outcome};
 use crate::i18n::{t, tr};
 use crate::icons::{self, Icon};
 use crate::{theme, widgets};
@@ -19,6 +20,10 @@ pub enum Request {
     Browse(Deployment, String),
     /// La configuration a été enregistrée (l'app relit la sienne).
     Saved,
+    /// Choisir un dossier local, à partir de celui-ci (l'app rend le dialogue : `pick_from`).
+    PickFolder(PathBuf),
+    /// Les favoris du dialogue de dossier ont changé.
+    Bookmarks(Vec<PathBuf>),
 }
 
 #[derive(Default)]
@@ -42,6 +47,9 @@ pub struct DeployWindow {
     /// Où le parcours s'est dessiné (image précédente) : la molette au-dessus ne fait défiler
     /// que lui, pas la fiche.
     browse_rect: Option<Rect>,
+    /// La correspondance (déploiement, rang) dont on choisit le dossier local, et le dialogue.
+    picking: Option<(String, usize)>,
+    pick: Option<Box<FolderPick>>,
 }
 
 /// Parcours des dossiers distants, pour le chemin d'une correspondance.
@@ -106,8 +114,37 @@ impl DeployWindow {
         self.open = false;
         self.secrets.clear();
         self.browse = None;
+        self.picking = None;
+        self.pick = None;
         self.dirty = false;
         self.confirm_delete = false;
+    }
+
+    /// Le dialogue demandé par `Request::PickFolder`.
+    pub fn pick_from(&mut self, pick: FolderPick) {
+        self.pick = self.picking.is_some().then(|| Box::new(pick));
+    }
+
+    /// Le dialogue du dossier local, au-dessus de la fenêtre ; son choix va à la correspondance.
+    fn show_pick(&mut self, ctx: &egui::Context, out: &mut Vec<Request>) {
+        let Some(pick) = &mut self.pick else { return };
+        let mut outcome = pick.show(ctx, crate::app::overlay_frame());
+        if std::mem::take(&mut pick.dirty) {
+            out.push(Request::Bookmarks(pick.bookmarks.clone()));
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            outcome = Some(Outcome::Cancel);
+        }
+        let Some(outcome) = outcome else { return };
+        self.pick = None;
+        let target = self.picking.take();
+        if let (Outcome::Open(path, _), Some((id, i))) = (outcome, target)
+            && let Some(m) = self.config.deployments.iter_mut().find(|d| d.id == id).and_then(|d| d.mappings.get_mut(i))
+        {
+            m.local = clean_local(&path);
+            self.dirty = true;
+        }
+        ctx.request_repaint();
     }
 
     /// La réponse du serveur à un parcours.
@@ -167,6 +204,9 @@ impl DeployWindow {
                 SshAuth::Agent => {}
             }
         }
+        for m in self.config.deployments.iter_mut().flat_map(|d| &mut d.mappings) {
+            m.local = clean_local(&m.local);
+        }
         self.config.save()?;
         self.dirty = false;
         Ok(())
@@ -182,7 +222,8 @@ impl DeployWindow {
         let rect = Rect::from_center_size(screen.center(), size);
         // Échap et la croix annulent, comme le bouton Annuler (sauf Échap qui ferme d'abord le
         // parcours du serveur).
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let picking = self.pick.is_some();
+        let mut close = !picking && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if close && self.browse.is_some() {
             self.browse = None;
             close = false;
@@ -257,7 +298,7 @@ impl DeployWindow {
                     if button(ui, cancel_r, "deploy-cancel", &t("Annuler"), None, false).clicked() {
                         close = true;
                     }
-                    if self.dirty && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+                    if self.dirty && !picking && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
                         match self.save() {
                             Ok(()) => {
                                 self.message = Some((t("Déploiements enregistrés").to_string(), false));
@@ -271,6 +312,7 @@ impl DeployWindow {
                     }
                 });
         });
+        self.show_pick(ctx, &mut out);
         if ok {
             if self.dirty {
                 match self.save() {
@@ -514,10 +556,18 @@ impl DeployWindow {
             let mut browse_close = false;
             for (i, m) in d2.mappings.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    let half = (w - 104.0) / 2.0;
+                    let half = (w - 140.0) / 2.0;
                     let mut local = m.local.to_string_lossy().into_owned();
                     field(ui, &mut local, &root.to_string_lossy(), half);
-                    m.local = PathBuf::from(local.trim());
+                    // Tel que tapé, « / » et espace de fin compris : nettoyé à l'enregistrement.
+                    m.local = PathBuf::from(local);
+                    let dots = |ui: &mut Ui, open: bool| ui.add(egui::Button::new(egui::RichText::new("…").color(theme::TEXT)).min_size(vec2(28.0, 24.0)).corner_radius(6.0).selected(open));
+                    // « … » : choisir un dossier local, depuis le chemin saisi.
+                    if dots(ui, false).on_hover_text(t("Choisir un dossier local")).clicked() {
+                        self.picking = Some((d.id.clone(), i));
+                        ui.ctx().request_repaint();
+                        req_browse = Some(Request::PickFolder(local_start(&m.local, root)));
+                    }
                     ui.label(egui::RichText::new("→").color(theme::MUTED).size(14.0));
                     let incomplete = m.remote.trim().is_empty();
                     let resp = field(ui, &mut m.remote, "/var/www/site", half);
@@ -526,8 +576,7 @@ impl DeployWindow {
                     }
                     // « … » : parcourir le serveur, depuis le chemin saisi ou le dossier de connexion.
                     let open_here = self.browse.as_ref().is_some_and(|b| b.id == d.id && b.mapping == i);
-                    let dots = ui.add(egui::Button::new(egui::RichText::new("…").color(theme::TEXT)).min_size(vec2(28.0, 24.0)).corner_radius(6.0).selected(open_here));
-                    if dots.on_hover_text(t("Parcourir le serveur")).clicked() {
+                    if dots(ui, open_here).on_hover_text(t("Parcourir le serveur")).clicked() {
                         if open_here {
                             browse_close = true;
                         } else {
@@ -540,7 +589,7 @@ impl DeployWindow {
                         remove = Some(i);
                     }
                 });
-                if !m.local.as_os_str().is_empty() && !m.local.exists() {
+                if !m.local.as_os_str().is_empty() && !clean_local(&m.local).exists() {
                     ui.label(egui::RichText::new(tr!("introuvable en local : {}", m.local.display())).color(theme::WARNING).size(11.5));
                 }
                 if let Some(b) = self.browse.as_mut().filter(|b| b.id == d.id && b.mapping == i) {
@@ -649,6 +698,21 @@ enum BrowseAction {
     /// Prendre ce dossier comme chemin distant.
     Choose(String),
     Close,
+}
+
+/// Le chemin local tel qu'enregistré : `~` développé, sans espace autour ni « / » de fin.
+fn clean_local(p: &Path) -> PathBuf {
+    let text = p.to_string_lossy();
+    if text.trim().is_empty() {
+        return PathBuf::new();
+    }
+    crate::folderpick::expand(text.trim()).components().collect()
+}
+
+/// D'où part le choix d'un dossier local : le chemin saisi, sinon son premier parent qui
+/// existe, sinon le projet.
+fn local_start(typed: &Path, root: &Path) -> PathBuf {
+    clean_local(typed).ancestors().find(|a| a.is_absolute() && a.is_dir()).unwrap_or(root).to_path_buf()
 }
 
 /// Le dossier parent d'un chemin distant absolu (« / » reste « / »).
@@ -876,6 +940,109 @@ fn button(ui: &mut Ui, r: Rect, id: &str, text: &str, icon: Option<Icon>, primar
 
 #[cfg(test)]
 mod browse_tests {
+    use super::*;
+
+    /// La fiche dessinée pour de vrai : le « / » et l'espace tapés à la fin du dossier local
+    /// restent, et le bouton « … » à sa droite ouvre le dialogue de dossier de Tenet.
+    #[test]
+    fn local_folder_typed_and_chosen() {
+        let dir = std::env::temp_dir().join(format!("tenet-deploy-local-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("site/.caché")).unwrap();
+        let start = dir.to_string_lossy().into_owned();
+        let mut d = Deployment::new("essai");
+        d.mappings.push(Mapping { local: dir.clone(), remote: "/srv".into() });
+        let config = Config { deployments: vec![d], ..Default::default() };
+        let mut win = DeployWindow { open: true, config, hosts: Some(Vec::new()), ..Default::default() };
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, None, None);
+        let mut time = 0.0;
+        // Une image ; rend les textes dessinés et leur place.
+        let mut frame = |win: &mut DeployWindow, events: Vec<egui::Event>| -> Vec<(String, Rect)> {
+            time += 0.4;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), time: Some(time), max_texture_side: Some(16384), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                for r in win.show(ui.ctx(), &dir) {
+                    let Request::PickFolder(start) = r else { panic!("rien à demander au serveur") };
+                    win.pick_from(FolderPick::to_choose(&start, &[], Vec::new()));
+                }
+            });
+            out.textures_delta.clear();
+            fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                    _ => {}
+                }
+            }
+            let mut v = Vec::new();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut v));
+            v
+        };
+        let click = |p: Pos2, pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut press = |win: &mut DeployWindow, p: Pos2| {
+            for e in [vec![egui::Event::PointerMoved(p)], vec![click(p, true)], vec![click(p, false)], vec![], vec![]] {
+                frame(win, e);
+            }
+            frame(win, Vec::new())
+        };
+        let local = |win: &DeployWindow| win.config.deployments[0].mappings[0].local.to_string_lossy().into_owned();
+        let place = |v: &[(String, Rect)], s: &str| v.iter().find(|(t, _)| t == s).unwrap_or_else(|| panic!("« {s} » absent")).1;
+
+        press(&mut win, pos2(5.0, 5.0));
+        let shown = press(&mut win, pos2(5.0, 5.0));
+        let field = place(&shown, &start);
+        press(&mut win, field.center());
+        let key = egui::Event::Key { key: egui::Key::End, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let type_text = |s: &str| egui::Event::Text(s.to_string());
+        frame(&mut win, vec![key]);
+        frame(&mut win, vec![type_text("/")]);
+        assert_eq!(local(&win), format!("{start}/"), "le « / » est refusé");
+        frame(&mut win, vec![type_text("a")]);
+        frame(&mut win, vec![type_text(" ")]);
+        frame(&mut win, vec![type_text("b")]);
+        assert_eq!(local(&win), format!("{start}/a b"));
+        assert!(win.dirty);
+
+        // Le premier « … » : sous le premier parent qui existe, le dossier `site`.
+        let mut press = |win: &mut DeployWindow, p: Pos2| {
+            for e in [vec![egui::Event::PointerMoved(p)], vec![click(p, true)], vec![click(p, false)], vec![], vec![]] {
+                frame(win, e);
+            }
+            frame(win, Vec::new())
+        };
+        let shown = press(&mut win, pos2(5.0, 5.0));
+        let dots: Vec<Rect> = shown.iter().filter(|(t, _)| t == "…").map(|t| t.1).collect();
+        assert_eq!(dots.len(), 2, "un « … » par côté");
+        // Échap ferme le dialogue seul.
+        press(&mut win, dots[0].center());
+        assert!(win.pick.is_some());
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut win, vec![esc]);
+        assert!(win.pick.is_none() && win.open);
+        assert_eq!(local(&win), format!("{start}/a b"));
+        let mut press = |win: &mut DeployWindow, p: Pos2| {
+            for e in [vec![egui::Event::PointerMoved(p)], vec![click(p, true)], vec![click(p, false)], vec![], vec![]] {
+                frame(win, e);
+            }
+            frame(win, Vec::new())
+        };
+        let shown = press(&mut win, dots[0].center());
+        let shown = press(&mut win, place(&shown, "site").center());
+        press(&mut win, place(&shown, &t("Choisir ce dossier")).center());
+        assert_eq!(local(&win), format!("{start}/site"));
+        assert!(win.pick.is_none() && win.open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_paths_cleaned() {
+        assert_eq!(clean_local(Path::new(" /srv/a b/ ")).as_os_str(), "/srv/a b");
+        assert_eq!(clean_local(Path::new("/")).as_os_str(), "/");
+        assert_eq!(clean_local(Path::new("")).as_os_str(), "");
+        assert_eq!(local_start(Path::new("/n'existe/pas"), Path::new("/p")), Path::new("/"));
+        assert_eq!(local_start(Path::new(""), Path::new("/p")), Path::new("/p"));
+    }
+
     #[test]
     fn remote_parents_and_joins() {
         assert_eq!(super::remote_parent("/var/www/site"), "/var/www");

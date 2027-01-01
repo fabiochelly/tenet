@@ -178,6 +178,11 @@ impl Connection {
         Self { host: String::new(), port: 0, sqlite: Some(SqliteFile { path: path.to_string(), read_only_file: false }), ..Self::new(&name) }
     }
 
+    /// A copy under its own id, passwords included. Not tied to the import the original came from.
+    pub fn duplicate(&self, name: String) -> Self {
+        Self { id: new_id(), name, origin: String::new(), edited: false, ..self.clone() }
+    }
+
     pub fn is_sqlite(&self) -> bool {
         self.sqlite.is_some()
     }
@@ -198,6 +203,14 @@ impl Connection {
             None => target,
         }
     }
+}
+
+/// `Name (copie)`, then `Name (copie 2)`…: the first one not taken.
+pub fn copy_name<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+    (1..)
+        .map(|n| if n == 1 { format!("{name} (copie)") } else { format!("{name} (copie {n})") })
+        .find(|candidate| !taken.clone().any(|t| t == candidate))
+        .unwrap()
 }
 
 /// A random id: 128 bits in hex.
@@ -459,6 +472,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_is_independent() {
+        let mut c = Connection::new("prod");
+        c.password = Some(Sealed("enc:v1:abc".into()));
+        c.origin = "intellij:1".into();
+        c.edited = true;
+        let d = c.duplicate(copy_name(&c.name, ["prod", "prod (copie)"].into_iter()));
+        assert_eq!(d.name, "prod (copie 2)");
+        assert_ne!(d.id, c.id);
+        assert_eq!(d.password, c.password);
+        assert!(d.origin.is_empty() && !d.edited);
+    }
 
     #[test]
     fn round_trip() {

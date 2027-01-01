@@ -526,7 +526,7 @@ impl App {
                 // Le fichier du projet ouvert : enregistré tout de suite (il est lu sur le disque).
                 if tab.doc.path.as_deref() == Some(crate::diagfilter::project_file(&self.root).as_path()) {
                     let _ = tab.doc.save();
-                    self.diag_rules = None;
+                    self.reset_diag_rules();
                     self.refilter_all();
                 }
             }
@@ -555,7 +555,7 @@ impl App {
                         t.doc.reload_from(&new);
                     }
                 }
-                self.diag_rules = None;
+                self.reset_diag_rules();
                 self.refilter_all();
             }
         }

@@ -7,6 +7,7 @@ pub mod beliefs;
 #[cfg(test)]
 mod deep_torture;
 pub mod diff;
+pub mod constdecl;
 pub mod dirscan;
 pub mod encoding;
 pub mod docs;

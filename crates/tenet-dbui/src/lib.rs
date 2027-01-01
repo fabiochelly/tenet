@@ -10,6 +10,7 @@ mod grid;
 mod hist;
 #[allow(dead_code)]
 pub mod icons;
+mod menu;
 mod session;
 pub mod host;
 mod aifix;

@@ -1,15 +1,18 @@
-//! Fenêtre d'un bloc git (clic sur une marque de la gouttière) : ce qu'il y avait dans HEAD
-//! et ce qu'il y a maintenant, en comparaison unifiée. Les lignes retirées sont sur fond
-//! rouge, les lignes ajoutées sur fond vert, et dans une ligne modifiée les mots changés
-//! ressortent plus fort. Coloration syntaxique, numéros d'avant et d'après, navigation
-//! entre les blocs du fichier.
+//! Fenêtre d'un bloc git (clic sur une marque de la gouttière) : l'ancien code, celui de HEAD,
+//! et lui seul (le nouveau est dans l'éditeur, juste à côté), les mots changés un peu surlignés ;
+//! on y sélectionne et copie du texte. Une correction proposée par l'IA, dont le code n'est pas
+//! encore dans l'éditeur, se montre en comparaison unifiée : lignes retirées sur fond rouge,
+//! ajoutées sur fond vert.
 
 use tenet_core::diff::{ChangeKind, DiffOptions, LineChange, diff_lines, diff_tokens};
 use tenet_core::{Document, Highlight, Language};
+use tenet_core::wrap;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
+use crate::editor::Metrics;
 use crate::i18n::{t, tr};
+use crate::textsel::{self, TextSel};
 use crate::theme;
 use crate::widgets;
 
@@ -49,6 +52,7 @@ pub struct Hunk {
     /// Correction proposée par l'IA (et non bloc git) : « Appliquer » au lieu d'« Annuler », et
     /// le problème corrigé en pied.
     pub ai: Option<String>,
+    sel: TextSel,
 }
 
 pub enum HunkAction {
@@ -68,7 +72,7 @@ fn highlight(lines: &[String], lang: Language) -> Vec<Spans> {
 
 impl Hunk {
     pub fn new(change: LineChange, old: Vec<String>, new: Vec<String>, lang: Language, version: u64, at: Pos2, index: usize, count: usize) -> Self {
-        let clean = |v: &[String]| v.iter().map(|l| l.trim_end_matches('\r').replace('\t', "    ")).collect::<Vec<_>>();
+        let clean = |v: &[String]| v.iter().map(|l| l.trim_end_matches('\r').to_string()).collect::<Vec<_>>();
         let (old_c, new_c) = (clean(&old), clean(&new));
         let (hl_old, hl_new) = (highlight(&old_c, lang), highlight(&new_c, lang));
         let result = diff_lines(&old_c, &new_c, DiffOptions::default());
@@ -123,11 +127,11 @@ impl Hunk {
         flush(&mut lines, &mut pending_old, &mut pending_new);
         // Une ligne entière ajoutée ou retirée n'a pas de mots « changés » : tout l'est déjà.
         let _ = diff_tokens;
-        Self { change, old, version, at, index, count, lines, removed, added, ai: None }
+        Self { change, old, version, at, index, count, lines, removed, added, ai: None, sel: TextSel::default() }
     }
 
     /// Dessine la fenêtre ; renvoie ce que l'utilisateur a demandé.
-    pub fn show(&self, ctx: &egui::Context) -> HunkAction {
+    pub fn show(&mut self, ctx: &egui::Context) -> HunkAction {
         let mut action = HunkAction::None;
         let (revert_key, up, down) = ctx.input_mut(|i| {
             let apply = if self.ai.is_some() { i.consume_key(Modifiers::COMMAND, Key::Enter) } else { i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::Z) };
@@ -144,12 +148,21 @@ impl Hunk {
         }
 
         let font = FontId::monospace(12.5);
-        let char_w = 12.5 * 0.6;
-        let longest = self.lines.iter().map(|l| l.text.chars().count()).max().unwrap_or(20);
+        let char_w = ctx.fonts_mut(|f| f.glyph_width(&font, 'M'));
+        // L'ancien code seul, sauf pour une correction proposée (pas encore dans l'éditeur).
+        let unified = self.ai.is_some();
+        let gutter = if unified { 92.0 } else { 44.0 };
+        let shown = || self.lines.iter().filter(|l| unified || l.side != Side::New);
+        let longest = shown().map(|l| l.text.chars().map(|c| if c == '\t' { tenet_core::document::TAB } else { 1 }).sum::<usize>()).max().unwrap_or(20);
         let screen = ctx.content_rect();
         let width = (longest as f32 * char_w + 120.0).clamp(460.0, (screen.width() - 40.0).min(980.0));
+        // Une ligne trop longue passe à la rangée suivante.
+        let cols = ((width - gutter - 22.0) / char_w).floor().max(20.0) as usize;
+        let rows: Vec<(&Line, wrap::Breaks)> = shown().map(|l| (l, wrap::breaks(&l.text, cols))).collect();
+        let n_rows: usize = rows.iter().map(|r| r.1.rows()).sum();
+        let mut sel = std::mem::take(&mut self.sel);
         // Sous le bloc (`at` : son bord bas), ou au-dessus s'il n'y a pas la place.
-        let est_h = 42.0 + 26.0 + 12.0 + self.lines.len().min(22) as f32 * 20.0;
+        let est_h = 42.0 + 26.0 + 12.0 + n_rows.clamp(1, 22) as f32 * 20.0;
         let y = if self.at.y + 4.0 + est_h > screen.bottom() - 8.0 { (self.at.y - est_h - 28.0).max(screen.top() + 40.0) } else { self.at.y + 4.0 };
         let pos = pos2((self.at.x + 14.0).min(screen.right() - width - 8.0).max(screen.left() + 4.0), y);
         let (kind_label, kind_color) = match self.change.kind {
@@ -187,10 +200,10 @@ impl Hunk {
                 };
                 let mut job = LayoutJob::default();
                 job.append(&range, 0.0, TextFormat::simple(FontId::proportional(12.5), theme::MUTED));
-                if self.removed > 0 {
+                if unified && self.removed > 0 {
                     job.append(&format!("   −{}", self.removed), 0.0, TextFormat::simple(widgets::semibold(12.0), theme::DANGER));
                 }
-                if self.added > 0 {
+                if unified && self.added > 0 {
                     job.append(&format!("   +{}", self.added), 0.0, TextFormat::simple(widgets::semibold(12.0), theme::SUCCESS));
                 }
                 let g = pt.layout_job(job);
@@ -254,37 +267,62 @@ impl Hunk {
                 pt.hline(bar.x_range(), pt.round_to_pixel_center(bar.max.y - 0.5), Stroke::new(1.0, theme::BORDER));
 
                 // ---- comparaison
-                let line_h = 20.0;
-                let gutter = 92.0;
+                let m = Metrics::new(ui, 12.5, 1.6);
                 egui::ScrollArea::vertical().id_salt("hunk-lines").max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.add_space(6.0);
-                    if self.lines.is_empty() {
+                    if rows.is_empty() {
                         let (r, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Rien à afficher"), FontId::proportional(12.5), theme::FAINT);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Rien avant : ces lignes sont nouvelles"), FontId::proportional(12.5), theme::FAINT);
                     }
-                    for l in &self.lines {
-                        let (r, _) = ui.allocate_exact_size(vec2(width, line_h), Sense::hover());
-                        let pt = ui.painter();
-                        let (bg, sign, sign_c) = match l.side {
-                            Side::Old => (Color32::from_rgba_unmultiplied(0xf0, 0x6a, 0x6f, 26), "−", theme::DANGER),
-                            Side::New => (Color32::from_rgba_unmultiplied(0x4c, 0xc3, 0x8a, 24), "+", theme::SUCCESS),
-                            Side::Same => (Color32::TRANSPARENT, " ", theme::FAINT),
-                        };
-                        pt.rect_filled(r, 0.0, bg);
-                        if l.side != Side::Same {
-                            pt.rect_filled(Rect::from_min_size(r.min, vec2(3.0, line_h)), 0.0, sign_c.gamma_multiply(0.8));
+                    let total_h = rows.iter().map(|(_, b)| b.rows() as f32 * m.line_h).sum::<f32>();
+                    let (area, resp) = ui.allocate_exact_size(vec2(width, total_h), Sense::click_and_drag());
+                    let pt = ui.painter().clone();
+                    let view = ui.clip_rect();
+                    let nf = FontId::monospace(11.0);
+                    let mut drawn = Vec::new();
+                    let mut y = area.min.y;
+                    for (i, (l, breaks)) in rows.iter().enumerate() {
+                        let r = Rect::from_min_size(pos2(area.min.x, y), vec2(width, breaks.rows() as f32 * m.line_h));
+                        y = r.max.y;
+                        if r.max.y < view.top() || r.min.y > view.bottom() {
+                            continue;
                         }
+                        let cy = r.min.y + m.line_h / 2.0;
                         let num = |n: Option<usize>| n.map(|n| (n + 1).to_string()).unwrap_or_default();
-                        let nf = FontId::monospace(11.0);
-                        pt.text(pos2(r.min.x + 36.0, r.center().y), egui::Align2::RIGHT_CENTER, num(l.old_no), nf.clone(), theme::FAINT);
-                        pt.text(pos2(r.min.x + 66.0, r.center().y), egui::Align2::RIGHT_CENTER, num(l.new_no), nf, theme::FAINT);
-                        pt.text(pos2(r.min.x + gutter - 10.0, r.center().y), egui::Align2::CENTER_CENTER, sign, font.clone(), sign_c);
-                        let job = line_job(l, &font);
-                        let mut job = job;
-                        job.wrap = egui::text::TextWrapping { max_width: width - gutter - 16.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                        let g = pt.layout_job(job);
-                        pt.galley(pos2(r.min.x + gutter + 6.0, r.center().y - g.size().y / 2.0), g, theme::CODE_TEXT);
+                        let hot = if unified {
+                            let (bg, sign, sign_c, hot) = match l.side {
+                                Side::Old => (Color32::from_rgba_unmultiplied(0xf0, 0x6a, 0x6f, 26), "−", theme::DANGER, Color32::from_rgba_unmultiplied(0xf0, 0x6a, 0x6f, 95)),
+                                Side::New => (Color32::from_rgba_unmultiplied(0x4c, 0xc3, 0x8a, 24), "+", theme::SUCCESS, Color32::from_rgba_unmultiplied(0x4c, 0xc3, 0x8a, 85)),
+                                Side::Same => (Color32::TRANSPARENT, " ", theme::FAINT, Color32::TRANSPARENT),
+                            };
+                            pt.rect_filled(r, 0.0, bg);
+                            if l.side != Side::Same {
+                                pt.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, sign_c.gamma_multiply(0.8));
+                            }
+                            pt.text(pos2(r.min.x + 66.0, cy), egui::Align2::RIGHT_CENTER, num(l.new_no), nf.clone(), theme::FAINT);
+                            pt.text(pos2(r.min.x + gutter - 10.0, cy), egui::Align2::CENTER_CENTER, sign, font.clone(), sign_c);
+                            hot
+                        } else {
+                            widgets::alpha(theme::GIT_MODIFIED, 0.35)
+                        };
+                        pt.text(pos2(r.min.x + 36.0, cy), egui::Align2::RIGHT_CENTER, num(l.old_no), nf.clone(), theme::FAINT);
+                        let d = textsel::lay(ui, &m, i, &l.text, &l.syntax, breaks, pos2(r.min.x + gutter + 6.0, r.min.y), 0..0, (view.top(), view.bottom()));
+                        let col = |b: usize| l.text.get(..b.min(l.text.len())).map_or(0, |t| t.chars().count());
+                        for c in l.changed.iter().filter(|c| !c.is_empty()) {
+                            for r in d.rects(col(c.start), col(c.end)) {
+                                pt.rect_filled(r.shrink2(vec2(0.0, 1.0)), 3.0, hot);
+                            }
+                        }
+                        d.paint(&pt, Some(&sel));
+                        drawn.push(d);
                     }
+                    let line = |i: usize| rows.get(i).map(|(l, _)| l.text.as_str());
+                    let push = sel.mouse(ui, &resp, view.intersect(area), &drawn, &line);
+                    if push != 0.0 {
+                        ui.scroll_with_delta(vec2(0.0, -push * m.line_h));
+                    }
+                    sel.keys(ctx, rows.len(), &line);
+                    sel.menu(&resp, rows.len(), &line);
                     ui.add_space(6.0);
                 });
                 // Pied : raccourcis.
@@ -298,46 +336,14 @@ impl Hunk {
                 pt.text(pos2(foot.min.x + 14.0, foot.center().y), egui::Align2::LEFT_CENTER, hint, FontId::proportional(11.0), theme::FAINT);
             });
         });
-        if matches!(action, HunkAction::None) && self.ai.is_none() && ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() {
+        // Un clic dans le menu « Copier », au-dessus, n'est pas un clic dehors.
+        let menu = egui::Popup::is_any_open(ctx);
+        self.sel = sel;
+        if matches!(action, HunkAction::None) && self.ai.is_none() && !menu && ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer() {
             action = HunkAction::Close;
         }
         action
     }
-}
-
-/// Une ligne : couleurs de syntaxe, et les mots changés sur un fond plus soutenu.
-fn line_job(l: &Line, font: &FontId) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let strong = match l.side {
-        Side::Old => Color32::from_rgba_unmultiplied(0xf0, 0x6a, 0x6f, 95),
-        Side::New => Color32::from_rgba_unmultiplied(0x4c, 0xc3, 0x8a, 85),
-        Side::Same => Color32::TRANSPARENT,
-    };
-    let chars: Vec<(usize, char)> = l.text.char_indices().collect();
-    let style = |col: usize| match l.syntax.iter().find(|s| s.0 <= col && col < s.1) {
-        Some(s) => theme::syntax(s.2),
-        None => (theme::CODE_TEXT, false),
-    };
-    let hot = |byte: usize| l.changed.iter().any(|r| r.start <= byte && byte < r.end);
-    let mut i = 0;
-    while i < chars.len() {
-        let key = (style(i), hot(chars[i].0));
-        let mut j = i + 1;
-        while j < chars.len() && (style(j), hot(chars[j].0)) == key {
-            j += 1;
-        }
-        let text: String = chars[i..j].iter().map(|c| c.1).collect();
-        let ((color, italics), h) = key;
-        let mut f = TextFormat { font_id: font.clone(), color, italics, ..Default::default() };
-        if h {
-            f.background = strong;
-            f.expand_bg = 1.5;
-            f.color = Color32::WHITE;
-        }
-        job.append(&text, 0.0, f);
-        i = j;
-    }
-    job
 }
 
 #[cfg(test)]
@@ -356,5 +362,19 @@ mod tests {
         assert!(!h.lines[1].changed.is_empty());
         assert_eq!(h.lines[0].old_no, Some(3));
         assert_eq!(h.lines[1].new_no, Some(3));
+    }
+
+    /// Un bloc git montre l'ancien code seul, et on le copie tel quel, tabulations comprises.
+    #[test]
+    fn old_code_alone_is_shown_and_copied() {
+        let change = LineChange { kind: ChangeKind::Modified, lines: 3..5, old: 3..5 };
+        let mut h = Hunk::new(change, vec!["\t$y = 2;".into(), "\tancien();".into()], vec!["\t$y = 20;".into(), "\tnouveau();".into()], Language::Php, 1, pos2(100.0, 100.0), 0, 1);
+        let mut d = crate::textsel::drive::Driver::new(vec2(1000.0, 700.0));
+        // Sous l'en-tête (42) et la marge (6) : deux lignes de 20.
+        let (a, b) = (pos2(150.0, 162.0), pos2(500.0, 182.0));
+        let copied = d.drag_copy(a, b, &mut |ui| {
+            assert!(matches!(h.show(ui.ctx()), HunkAction::None));
+        });
+        assert_eq!(copied.as_deref(), Some("\t$y = 2;\n\tancien();"));
     }
 }

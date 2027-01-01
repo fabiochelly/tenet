@@ -127,7 +127,7 @@ impl<'a> Item<'a> {
     pub fn new(label: &'a str) -> Self {
         Item { icon: None, label, keys: "", enabled: true, danger: false, checked: false, submenu: false }
     }
-    /// A 16 px icon 10 px before the label, `txt_mut` (`txt_hi` on hover).
+    /// A 16 px icon 10 px before the label, in the colour of its kind of action (`Tone`).
     pub fn icon(mut self, i: Icon) -> Self {
         self.icon = Some(i);
         self
@@ -165,7 +165,7 @@ impl<'a> Item<'a> {
         let y = r.center().y;
         let mut x = r.min.x + 10.0;
         if let Some(i) = self.icon {
-            let ic = if self.danger { fg } else { fade(blend(p.txt_hi, p.txt_mut, t)) };
+            let ic = if self.danger { fg } else { fade(crate::widgets::Tone::of(i).paint(i)) };
             icons::paint(pt, i, Rect::from_min_size(pos2(x, y - 8.0), vec2(16.0, 16.0)), ic);
             x += 16.0 + 10.0;
         }

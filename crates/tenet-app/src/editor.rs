@@ -982,7 +982,7 @@ pub(crate) fn line_window(len: usize, breaks: &tenet_core::wrap::Breaks, cols: R
 }
 
 /// Tranches (colonnes de la ligne) ramenées à la fenêtre, relatives à son début.
-fn clip_spans<T: Copy>(spans: &[(usize, usize, T)], w: &Window) -> Vec<(usize, usize, T)> {
+pub(crate) fn clip_spans<T: Copy>(spans: &[(usize, usize, T)], w: &Window) -> Vec<(usize, usize, T)> {
     spans.iter().filter(|s| s.1 > w.c0 && s.0 < w.c1).map(|s| (w.local(s.0), w.local(s.1), s.2)).collect()
 }
 
@@ -1016,7 +1016,7 @@ pub(crate) fn to_display(map: &Option<Vec<usize>>, col: usize) -> usize {
     }
 }
 
-fn from_display(map: &Option<Vec<usize>>, dcol: usize) -> usize {
+pub(crate) fn from_display(map: &Option<Vec<usize>>, dcol: usize) -> usize {
     match map {
         Some(m) => m.iter().rposition(|&d| d <= dcol).unwrap_or(0),
         None => dcol,
@@ -1582,7 +1582,7 @@ pub(crate) fn wavy(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Col
     painter.add(Shape::line(pts, Stroke::new(1.0, color)));
 }
 
-fn is_word_char(c: char) -> bool {
+pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
@@ -2009,16 +2009,14 @@ impl EditorView {
             }
             response.context_menu(|ui| {
                 use crate::commands::{Cmd, entry};
-                ui.set_min_width(240.0);
+                crate::widgets::width(ui, 330.0);
                 let debug: &[Option<Cmd>] = if opts.debugging { &[None, Some(Cmd::DebugRunToCursor), Some(Cmd::DebugEvaluate), Some(Cmd::DebugAddWatch)] } else { &[] };
                 for c in [Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::Paste), None, Some(Cmd::ShowIntentions), None, Some(Cmd::AiExplain), Some(Cmd::AiFixSelection), Some(Cmd::AiSecurity), Some(Cmd::AgentAsk)].into_iter().chain(debug.iter().copied()) {
                     match c {
-                        None => {
-                            ui.separator();
-                        }
+                        None => crate::widgets::sep(ui),
                         Some(c) => {
                             let e = entry(c);
-                            if ui.add(egui::Button::new(e.label()).shortcut_text(crate::i18n::shortcut(e.keys()))).clicked() {
+                            if crate::widgets::Item::new(e.label()).command(c).show(ui).clicked() {
                                 self.menu_request = Some(c);
                                 ui.close();
                             }

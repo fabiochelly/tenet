@@ -367,6 +367,17 @@ En creux, plus sombres que ce qui les entoure.
 Fond plein, contour filet fort, angles de 8px, marge de 6px. Ligne de 30px : icône de 16px,
 libellé, raccourci à droite. Désactivé à 40 % d'opacité. Le focus clavier a l'aspect du survol.
 
+**Couleurs des menus :** dans tous les menus (principal, contextuels, « ⋯ »), l'icône est colorée
+selon le genre d'action, la même couleur partout : bleu (ouvre, montre, cherche, sélectionne), vert
+(ajoute, enregistre, lance), jaune (modifie, annule), violet (compare, historique, structure,
+analyse, IA), cyan (envoie, récupère, installe), orange (le sous-menu Git), gris (copie, ferme,
+masque, règle), rouge (détruit, arrête ; survol rouge). La couleur suit l'action, pas le dessin. Ordre : l'action la plus courante en haut, des groupes de quatre lignes au plus, les
+variantes d'une même action en sous-menu, ce qui détruit seul en bas. Code : `Tone`
+(`tenet-app/src/widgets.rs`), `commands::tone` et `menu.rs` (`tenet-dbui`).
+
+**Texte en lecture seule :** partout où l'on montre du code (comparaison, version passée, ancien
+code d'un bloc git), il se sélectionne et se copie comme dans l'éditeur. Code : `textsel.rs`.
+
 ### Palette de commandes (signature)
 Le cœur de l'interface. Champ de 52px avec une loupe dans une pastille bleue et un filet bleu-violet
 dessous ; lignes de 34px. La ligne choisie a un fond indigo sourd (#2a2e4a), un contour indigo à

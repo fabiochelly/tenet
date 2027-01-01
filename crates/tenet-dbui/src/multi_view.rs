@@ -509,13 +509,12 @@ impl App {
         let total = run.targets.len();
         let (done, failed, running) = run.count();
         let finished = done + failed;
-        let elapsed = run.finished.unwrap_or_else(|| run.started.elapsed());
         // The banner: progress, counts, actions.
         egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if run.is_running() {
-                    ui.add(egui::Spinner::new().color(theme::YELLOW).size(16.0));
+                    widgets::running_dot(ui);
                 } else {
                     let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                     icons::paint(ui.painter(), if failed > 0 { Icon::Warning } else { Icon::Check }, r, if failed > 0 { theme::ERROR } else { theme::GREEN });
@@ -528,7 +527,11 @@ impl App {
                 if running > 0 {
                     ui.label(RichText::new(format!("· {running} en cours")).color(theme::YELLOW));
                 }
-                ui.label(RichText::new(format!("· {} · {} connexions en parallèle", human_duration(elapsed), run.workers)).color(theme::TEXT_DIM));
+                let time = match run.finished {
+                    Some(d) => format!("· {} ", human_duration(d)),
+                    None => widgets::running_time(&ctx, run.started).map_or(String::new(), |t| format!("· {t} ")),
+                };
+                ui.label(RichText::new(format!("{time}· {} connexions en parallèle", run.workers)).color(theme::TEXT_DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if run.is_running() {
                         if widgets::plain_button(ui, Icon::Stop, "Arrêter", true).clicked() {
@@ -548,12 +551,11 @@ impl App {
             let p = ui.painter();
             p.rect_filled(bar, 3.0, theme::INPUT);
             let seg = bar.width() / total.max(1) as f32;
-            let time = ui.input(|i| i.time);
             for (k, t) in run.targets.iter().enumerate() {
                 let color = match t.status {
                     Status::Done { .. } => theme::GREEN,
                     Status::Failed(..) => theme::ERROR,
-                    Status::Running(_) => theme::mix(theme::YELLOW, theme::ORANGE, (0.5 + 0.5 * (time * 6.0 + k as f64).sin()) as f32),
+                    Status::Running(_) => theme::YELLOW,
                     Status::Skipped => theme::FAINT,
                     Status::Waiting => continue,
                 };
@@ -561,9 +563,6 @@ impl App {
                 p.rect_filled(r, 1.5, color);
             }
         });
-        if run.is_running() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
         // The bases on the left, the rows on the right.
         let h = ui.available_height();
         ui.horizontal_top(|ui| {
@@ -593,9 +592,8 @@ impl App {
                                 ("en attente".to_string(), theme::FAINT)
                             }
                             Status::Running(since) => {
-                                let a = (ui.input(|i| i.time) * 6.0).sin() as f32 * 0.5 + 0.5;
-                                p.circle_filled(c, 4.5, theme::mix(theme::YELLOW, theme::ORANGE, a));
-                                (human_duration(since.elapsed()), theme::YELLOW)
+                                p.circle_filled(c, 4.5, theme::YELLOW);
+                                (widgets::running_time(&ctx, *since).unwrap_or_default(), theme::YELLOW)
                             }
                             Status::Done { rows, affected, truncated, elapsed } => {
                                 row_icons.add(p, Icon::Check, icons::square(c, 14.0), theme::GREEN);

@@ -1,10 +1,12 @@
 //! Structure editing: a table's columns, indexes and foreign keys as fields, and the ALTER (or
 //! CREATE) that the changes make, live; schema and table operations (create, rename, copy,
 //! empty, drop) in a smaller dialog; the full DDL of a table or a schema, to copy or open.
-//! Nothing runs without a click, and a run goes through the usual production checks.
+//! Nothing runs from here: the SQL goes to the editor, and running it is up to the user. What
+//! needs no field (drop, empty) goes there at once, without a dialog.
 
 use std::sync::mpsc::{Receiver, channel};
 
+use tenet_db::sql::complete::quote_ident;
 use tenet_db::structure::{self, TableDef};
 use tenet_db::table_edit::{COMMON_TYPES, ColumnDef, Default_, Edit, FK_ACTIONS, ForeignKeyDef, IndexDef, IndexKind, Item, ObjectOp, TableModel};
 use egui::{Align, Color32, Layout, RichText, Sense, Stroke, Ui, vec2};
@@ -19,7 +21,6 @@ use crate::widgets::{self, dialog_frame, icon_button, semibold};
 pub enum Focus {
     Table,
     Column(String),
-    DropColumn(String),
     /// A new column, after this one (None: at the end).
     AddColumn(Option<String>),
     /// A new index, on this column if any.
@@ -32,6 +33,7 @@ pub enum Focus {
 pub enum Action {
     EditTable { db: String, table: String, focus: Focus },
     NewTable { db: String },
+    DropColumn { db: String, table: String, column: String },
     Object(ObjectOp),
     /// The DDL of a table, or of the whole schema; copied, or opened in the editor.
     Ddl { db: String, table: Option<String>, to_editor: bool },
@@ -60,8 +62,6 @@ pub struct TableEditor {
 pub struct ObjectDialog {
     conn_id: String,
     op: ObjectOp,
-    /// For what destroys data: the name typed again.
-    confirm: String,
 }
 
 type Ddl = Result<(String, bool), String>;
@@ -71,8 +71,6 @@ pub struct StructureState {
     pub editor: Option<TableEditor>,
     pub object: Option<ObjectDialog>,
     ddl: Option<Receiver<Ddl>>,
-    /// After a run: (connection, schema to reload or all of them, the run was seen going).
-    refresh: Option<(String, Option<String>, bool)>,
     /// BIODB_STRUCTURE (tests): already opened.
     pub tested: bool,
 }
@@ -98,11 +96,17 @@ impl App {
                 let edit = Edit::new_table(&db);
                 self.structure.editor = Some(TableEditor { conn_id, db, table: String::new(), focus: None, rx: None, edit: Some(edit), error: None, tab: Tab::Table, selected: None });
             }
+            Action::DropColumn { db, table, column } => {
+                self.paste_sql(ctx, &conn_id, &format!("ALTER TABLE {}.{} DROP COLUMN {};", quote_ident(&db), quote_ident(&table), quote_ident(&column)));
+            }
+            Action::Object(op) if op.destructive() => {
+                self.paste_sql(ctx, &conn_id, &op.sql().join("\n\n"));
+            }
             Action::Object(mut op) => {
                 if let ObjectOp::RenameSchema { old, tables, .. } = &mut op {
                     *tables = s.catalog.databases.iter().find(|d| &d.name == old).and_then(|d| d.tables.as_ref()).map(|t| t.iter().filter(|t| !t.is_view).map(|t| t.name.clone()).collect()).unwrap_or_default();
                 }
-                self.structure.object = Some(ObjectDialog { conn_id, op, confirm: String::new() });
+                self.structure.object = Some(ObjectDialog { conn_id, op });
             }
             Action::Ddl { db, table, to_editor } => {
                 let Some(server) = s.server.clone() else { return };
@@ -138,23 +142,18 @@ impl App {
         }
     }
 
-    /// Runs `sql` on the connection `conn_id`, or puts it in its editor; the tree is read again
-    /// once the run is over.
-    fn structure_apply(&mut self, ctx: &egui::Context, conn_id: &str, sql: &[String], run: bool, reload: Option<String>) {
-        let Some(i) = self.sessions.iter().position(|s| s.conn.id == conn_id) else { return };
+    /// Puts `sql` at the end of the editor of the connection `conn_id`, shown, the cursor in it:
+    /// Ctrl+Entrée runs it, Ctrl+Z takes it back. False when the connection is closed.
+    pub(super) fn paste_sql(&mut self, ctx: &egui::Context, conn_id: &str, sql: &str) -> bool {
+        let Some(i) = self.sessions.iter().position(|s| s.conn.id == conn_id) else { return false };
+        self.s3_active = None;
         self.active = i;
-        let script = sql.join("\n\n");
-        if run {
-            self.run_list(sql.to_vec());
-            self.structure.refresh = Some((conn_id.to_string(), reload, false));
-        } else {
-            let s = &mut self.sessions[i];
-            let sep = if s.editor.text.trim().is_empty() { "" } else { "\n\n" };
-            s.editor.cursor = s.editor.text.len();
-            s.editor.selection = None;
-            s.editor.insert(ctx, &format!("{sep}{script}"));
-            self.info("Requête ajoutée à l'éditeur");
-        }
+        let e = &mut self.sessions[i].editor;
+        let sep = if e.text.trim().is_empty() { "" } else { "\n\n" };
+        let end = e.text.len();
+        e.replace_range(ctx, end..end, &format!("{sep}{}", sql.trim_end()));
+        self.info("Requête collée dans l'éditeur");
+        true
     }
 
     pub(super) fn structure_dialogs(&mut self, ctx: &egui::Context) {
@@ -170,28 +169,11 @@ impl App {
                     self.info(format!("DDL copié dans le presse-papiers ({lines} lignes)"));
                 }
                 Ok((ddl, true)) => {
-                    if let Some(s) = self.sessions.get_mut(self.active) {
-                        let sep = if s.editor.text.trim().is_empty() { "" } else { "\n\n" };
-                        s.editor.cursor = s.editor.text.len();
-                        s.editor.selection = None;
-                        s.editor.insert(ctx, &format!("{sep}{ddl}"));
+                    if let Some(id) = self.sessions.get(self.active).map(|s| s.conn.id.clone()) {
+                        self.paste_sql(ctx, &id, &ddl);
                     }
                 }
                 Err(e) => self.error(format!("DDL : {e}")),
-            }
-        }
-        // The tree, read again after a structure change.
-        if let Some((id, db, seen)) = self.structure.refresh.clone()
-            && let Some(s) = self.sessions.iter_mut().find(|s| s.conn.id == id)
-        {
-            if s.is_running() {
-                self.structure.refresh = Some((id, db, true));
-            } else if seen {
-                self.structure.refresh = None;
-                match db {
-                    Some(db) => s.reload_tables(&db),
-                    None => s.refresh_databases(),
-                }
             }
         }
         self.table_editor_ui(ctx);
@@ -214,11 +196,10 @@ impl App {
                 Err(e) => te.error = Some(e),
             }
         }
-        let production = self.sessions.iter().find(|s| s.conn.id == te.conn_id).is_some_and(|s| s.conn.production);
         let screen = ctx.content_rect();
         let (w, h) = ((screen.width() * 0.94).min(1500.0) - 44.0, (screen.height() * 0.92).min(980.0) - 44.0);
         let mut close = false;
-        let mut apply: Option<bool> = None;
+        let mut paste = false;
         let te = self.structure.editor.as_mut().unwrap();
         let sql = te.edit.as_ref().map(|e| e.sql()).unwrap_or_default();
         let problems = te.edit.as_ref().map(problems).unwrap_or_default();
@@ -271,12 +252,8 @@ impl App {
             ui.horizontal(|ui| {
                 let ok = !sql.is_empty() && problems.is_empty();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if production { "Exécuter (PRODUCTION)" } else { "Exécuter" };
-                    if widgets::accent_button(ui, Icon::Play, label, ok).clicked() {
-                        apply = Some(true);
-                    }
-                    if widgets::plain_button(ui, Icon::FileText, "Ouvrir dans l'éditeur", !sql.is_empty()).clicked() {
-                        apply = Some(false);
+                    if widgets::accent_button(ui, Icon::FileText, "Coller dans l'éditeur", ok).clicked() {
+                        paste = true;
                     }
                     if widgets::plain_button(ui, Icon::Copy, "Copier le SQL", !sql.is_empty()).clicked() {
                         ui.ctx().copy_text(script.clone());
@@ -287,10 +264,9 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) {
             close = true;
         }
-        if let Some(run) = apply {
-            let te = self.structure.editor.as_ref().unwrap();
-            let (id, db) = (te.conn_id.clone(), te.db.clone());
-            self.structure_apply(ctx, &id, &sql, run, Some(db));
+        if paste {
+            let id = self.structure.editor.as_ref().unwrap().conn_id.clone();
+            self.paste_sql(ctx, &id, &sql.join("\n\n"));
             close = true;
         }
         if close {
@@ -300,18 +276,10 @@ impl App {
 
     fn object_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(od) = &mut self.structure.object else { return };
-        let production = self.sessions.iter().find(|s| s.conn.id == od.conn_id).is_some_and(|s| s.conn.production);
         let schemas: Vec<String> = self.sessions.iter().find(|s| s.conn.id == od.conn_id).map(|s| s.catalog.databases.iter().map(|d| d.name.clone()).collect()).unwrap_or_default();
         let mut close = false;
-        let mut apply: Option<bool> = None;
+        let mut paste = false;
         let sql = od.op.sql();
-        let target = match &od.op {
-            ObjectOp::DropSchema { name } => name.clone(),
-            ObjectOp::DropTable { table, .. } | ObjectOp::TruncateTable { table, .. } => table.clone(),
-            ObjectOp::RenameSchema { old, drop_old: true, .. } => old.clone(),
-            _ => String::new(),
-        };
-        let confirmed = !od.op.destructive() || od.confirm.trim() == target;
         egui::Modal::new(egui::Id::unique("object-dialog")).frame(dialog_frame()).show(ctx, |ui| {
             ui.set_width(640.0);
             ui.horizontal(|ui| {
@@ -347,9 +315,6 @@ impl App {
                     ui.add_space(6.0);
                     crate::widgets::checkbox(ui, drop_old, "Supprimer ensuite l'ancien schéma");
                 }
-                ObjectOp::DropSchema { name } => {
-                    ui.label(RichText::new(format!("Le schéma « {name} » et toutes ses tables seront supprimés.")).color(theme::ERROR));
-                }
                 ObjectOp::RenameTable { db: _, old, new_db, new } => {
                     field(ui, &format!("Nouveau nom de « {old} »"), new, "");
                     widgets::field_label(ui, "Schéma");
@@ -362,18 +327,8 @@ impl App {
                     field(ui, &format!("Nom de la copie de « {table} »"), new, "");
                     crate::widgets::checkbox(ui, with_data, "Copier aussi les données");
                 }
-                ObjectOp::TruncateTable { table, .. } => {
-                    ui.label(RichText::new(format!("Toutes les lignes de « {table} » seront supprimées ; la structure reste.")).color(theme::ERROR));
-                }
-                ObjectOp::DropTable { table, is_view, .. } => {
-                    let what = if *is_view { "La vue" } else { "La table et ses données" };
-                    ui.label(RichText::new(format!("{what} « {table} » seront supprimées.")).color(theme::ERROR));
-                }
-            }
-            if od.op.destructive() {
-                ui.add_space(8.0);
-                widgets::field_label(ui, &format!("Tapez « {target} » pour confirmer"));
-                ui.add(egui::TextEdit::singleline(&mut od.confirm).desired_width(f32::INFINITY));
+                // No field: pasted at once by `structure_action`.
+                ObjectOp::DropSchema { .. } | ObjectOp::TruncateTable { .. } | ObjectOp::DropTable { .. } => {}
             }
             ui.add_space(10.0);
             let script = if sql.is_empty() { "-- Renseignez les champs".to_string() } else { sql.join("\n\n") };
@@ -381,12 +336,8 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if production { "Exécuter (PRODUCTION)" } else { "Exécuter" };
-                    if widgets::accent_button(ui, Icon::Play, label, !sql.is_empty() && confirmed).clicked() {
-                        apply = Some(true);
-                    }
-                    if widgets::plain_button(ui, Icon::FileText, "Ouvrir dans l'éditeur", !sql.is_empty()).clicked() {
-                        apply = Some(false);
+                    if widgets::accent_button(ui, Icon::FileText, "Coller dans l'éditeur", !sql.is_empty()).clicked() {
+                        paste = true;
                     }
                     if widgets::plain_button(ui, Icon::Copy, "Copier le SQL", !sql.is_empty()).clicked() {
                         ui.ctx().copy_text(script.clone());
@@ -397,15 +348,9 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) {
             close = true;
         }
-        if let Some(run) = apply {
-            let od = self.structure.object.as_ref().unwrap();
-            let id = od.conn_id.clone();
-            let reload = match &od.op {
-                ObjectOp::RenameTable { db, new_db, .. } if db == new_db => Some(db.clone()),
-                ObjectOp::CopyTable { db, .. } | ObjectOp::TruncateTable { db, .. } | ObjectOp::DropTable { db, .. } => Some(db.clone()),
-                _ => None,
-            };
-            self.structure_apply(ctx, &id, &sql, run, reload);
+        if paste {
+            let id = self.structure.object.as_ref().unwrap().conn_id.clone();
+            self.paste_sql(ctx, &id, &sql.join("\n\n"));
             close = true;
         }
         if close {
@@ -418,13 +363,6 @@ fn apply_focus(te: &mut TableEditor, edit: &mut Edit) {
     let pos = |edit: &Edit, name: &str| edit.columns.iter().position(|c| c.def.name == name);
     match te.focus.take() {
         Some(Focus::Column(name)) => te.selected = pos(edit, &name),
-        Some(Focus::DropColumn(name)) => {
-            if let Some(i) = pos(edit, &name) {
-                edit.columns.remove(i);
-                // Its indexes lose it: the server drops them with it when it was alone.
-                edit.indexes.retain(|x| !(x.def.columns.split(',').count() == 1 && x.def.columns.contains(&format!("`{name}`"))));
-            }
-        }
         Some(Focus::AddColumn(after)) => {
             let at = after.and_then(|a| pos(edit, &a)).map_or(edit.columns.len(), |i| i + 1);
             edit.columns.insert(at, Item { def: ColumnDef::new(&unused(edit, "nouvelle_colonne"), "varchar(255)"), orig: None });

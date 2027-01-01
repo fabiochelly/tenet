@@ -390,6 +390,8 @@ pub struct State {
     pub sessions: std::collections::BTreeMap<PathBuf, ProjectSession>,
     /// Comparaison : blocs encadrés reliés par un trait (Araxis Merge) au lieu de rubans.
     pub diff_framed: bool,
+    /// Comparaison : lignes longues coupées à la largeur du volet, sauf si c'est vrai.
+    pub diff_no_wrap: bool,
     /// Icône choisie par projet : chemin de l'image, ou "" pour le dossier. Absent : détectée.
     pub project_icons: std::collections::BTreeMap<PathBuf, String>,
     /// Le formulaire à droite de settings.json est replié.

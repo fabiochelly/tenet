@@ -573,15 +573,16 @@ impl Debugger {
                 }
             }
             resp.context_menu(|ui| {
-                if ui.button(t("Copier la valeur")).clicked() {
+                crate::widgets::width(ui, 220.0);
+                if crate::widgets::Item::new(t("Copier la valeur")).icon(Some(crate::icons::Icon::Copy)).show(ui).clicked() {
                     ui.ctx().copy_text(v.value.clone());
                     ui.close();
                 }
-                if editable && ui.button(t("Modifier la valeur")).clicked() {
+                if editable && crate::widgets::Item::new(t("Modifier la valeur")).icon(Some(crate::icons::Icon::Edit)).show(ui).clicked() {
                     self.editing = Some((parent, v.name.clone(), v.value.clone()));
                     ui.close();
                 }
-                if ui.button(t("Surveiller")).clicked() {
+                if crate::widgets::Item::new(t("Surveiller")).icon(Some(crate::icons::Icon::Eye)).show(ui).clicked() {
                     self.add_watch(&v.name);
                     ui.close();
                 }

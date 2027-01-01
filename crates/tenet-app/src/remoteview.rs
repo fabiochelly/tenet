@@ -489,28 +489,26 @@ impl Remote {
                             ui.close();
                         }
                     };
-                    if !is_dir {
-                        item(ui, t("Ouvrir"), Icon::Edit, "", RowAct::Open);
-                    }
+                    let row = *depth > 0;
                     if is_dir {
                         item(ui, t("Nouveau fichier…"), Icon::FilePlus, "", RowAct::NewFile);
-                        item(ui, t("Nouveau dossier…"), Icon::Folder, "", RowAct::NewDir);
-                        item(ui, t("Envoyer un fichier local ici…"), Icon::Push, "", RowAct::Upload);
-                    }
-                    if *depth > 0 {
-                        item(ui, t("Renommer…"), Icon::Edit, "F2", RowAct::Rename);
-                    }
-                    if !is_dir {
-                        item(ui, t("Télécharger"), Icon::Pull, "", RowAct::Download);
-                        item(ui, t("Comparer avec le fichier local"), Icon::Compare, "", RowAct::Compare);
-                    }
-                    item(ui, t("Copier le chemin"), Icon::Copy, "", RowAct::CopyPath);
-                    if *depth > 0 {
-                        item(ui, t("Copier le chemin relatif"), Icon::Copy, "", RowAct::CopyRelPath);
-                    }
-                    item(ui, t("Rafraîchir"), Icon::RotateCw, "", RowAct::Refresh);
-                    if *depth > 0 {
+                        item(ui, t("Nouveau dossier…"), Icon::Plus, "", RowAct::NewDir);
                         widgets::sep(ui);
+                        item(ui, t("Envoyer un fichier local ici…"), Icon::Push, "", RowAct::Upload);
+                        item(ui, t("Rafraîchir"), Icon::RotateCw, "", RowAct::Refresh);
+                    } else {
+                        item(ui, t("Ouvrir"), Icon::File, "", RowAct::Open);
+                        item(ui, t("Comparer avec le fichier local"), Icon::Compare, "", RowAct::Compare);
+                        widgets::sep(ui);
+                        item(ui, t("Télécharger"), Icon::Pull, "", RowAct::Download);
+                        item(ui, t("Rafraîchir"), Icon::RotateCw, "", RowAct::Refresh);
+                    }
+                    widgets::sep(ui);
+                    item(ui, t("Copier le chemin"), Icon::Copy, "", RowAct::CopyPath);
+                    if row {
+                        item(ui, t("Copier le chemin relatif"), Icon::Copy, "", RowAct::CopyRelPath);
+                        widgets::sep(ui);
+                        item(ui, t("Renommer…"), Icon::Edit, "F2", RowAct::Rename);
                         item(ui, t("Supprimer…"), Icon::Trash, &crate::i18n::key("Suppr"), RowAct::Delete);
                     }
                 });

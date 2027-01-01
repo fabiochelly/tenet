@@ -6,18 +6,19 @@
 //! droite. Le moteur est celui de biomerge (tenet_core::diff).
 
 use crate::i18n::{t, tr};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use tenet_core::Highlight;
 use tenet_core::diff::{BlockKind, DiffOptions, DiffResult, SpanKind, diff_lines};
+use tenet_core::wrap::{self, Breaks};
 use tenet_core::{Document, Language};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
-use egui::text::CCursor;
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::editor::{Metrics, layout_line, to_display};
+use crate::editor::Metrics;
 use crate::icons;
+use crate::textsel::{self, TextSel};
 use crate::{theme, widgets};
 
 const fn rgb(hex: u32) -> Color32 {
@@ -55,12 +56,26 @@ struct Side {
     /// Pour chaque rangée (et une de plus) : le nombre de lignes de ce côté avant elle.
     before: Vec<u32>,
     highlights: HashMap<usize, Vec<(usize, usize, Highlight)>>,
+    /// Les lignes coupées (retour à la ligne), avec leurs coupures, dans l'ordre.
+    breaks: BTreeMap<usize, Breaks>,
 }
 
 impl Side {
     fn new(label: String, text: &str, lang: Language) -> Self {
         let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-        Self { label, lines, doc: Document::new(text, lang), row_of: Vec::new(), before: Vec::new(), highlights: HashMap::new() }
+        Self { label, lines, doc: Document::new(text, lang), row_of: Vec::new(), before: Vec::new(), highlights: HashMap::new(), breaks: BTreeMap::new() }
+    }
+
+    /// Une ligne, sans son retour chariot.
+    fn line(&self, i: usize) -> Option<&str> {
+        self.lines.get(i).map(|l| l.trim_end_matches('\r'))
+    }
+
+    fn set_wrap(&mut self, cols: Option<usize>) {
+        self.breaks = match cols {
+            Some(w) => self.lines.iter().enumerate().map(|(i, l)| (i, wrap::breaks(l.trim_end_matches('\r'), w))).filter(|(_, b)| b.rows() > 1).collect(),
+            None => BTreeMap::new(),
+        };
     }
 
     fn highlights(&mut self, from: usize, to: usize) {
@@ -103,27 +118,6 @@ fn compute(left: Side, right: Side) -> Computed {
 
 /// Au-delà (octets), une ligne n'est pas colorée.
 const HIGHLIGHT_MAX_LINE: usize = 64 * 1024;
-/// Au-delà (octets), une ligne n'est mise en page que sur la partie qui peut se voir.
-const WINDOW_BYTES: usize = 4096;
-
-/// La partie de `text` visible à partir de `from_x` (points depuis le début de la ligne), sur
-/// `width`, avec une marge : (première colonne, octet de début, texte, couleurs décalées). Une
-/// ligne courte est rendue entière. Les colonnes d'une ligne démesurée sont prises d'une chasse
-/// fixe (`char_w`) : du code minifié, sans tabulations en pratique.
-fn visible_part<'a>(text: &'a str, spans: &'a [(usize, usize, Highlight)], from_x: f32, width: f32, char_w: f32) -> (usize, usize, &'a str, std::borrow::Cow<'a, [(usize, usize, Highlight)]>) {
-    if text.len() <= WINDOW_BYTES || char_w <= 0.0 {
-        return (0, 0, text, std::borrow::Cow::Borrowed(spans));
-    }
-    let first = ((from_x / char_w).floor().max(0.0) as usize).saturating_sub(64);
-    let count = (width.max(0.0) / char_w).ceil() as usize + 128;
-    let Some((a, _)) = text.char_indices().nth(first) else { return (first, text.len(), "", std::borrow::Cow::Owned(Vec::new())) };
-    let z = text[a..].char_indices().nth(count).map_or(text.len(), |(b, _)| a + b);
-    let end = first + count;
-    let from = spans.partition_point(|s| s.1 <= first);
-    let shifted: Vec<(usize, usize, Highlight)> = spans[from..].iter().take_while(|s| s.0 < end).map(|&(sa, sz, h)| (sa.max(first) - first, sz.min(end) - first, h)).collect();
-    (first, a, &text[a..z], std::borrow::Cow::Owned(shifted))
-}
-
 /// Lignes de contexte gardées autour de chaque bloc quand les zones identiques sont repliées.
 const CONTEXT: usize = 3;
 
@@ -136,19 +130,39 @@ struct Squash {
 }
 
 impl Squash {
-    fn new(n: usize, hidden: impl Iterator<Item = std::ops::Range<usize>>) -> Self {
+    /// `hidden` : les zones repliées ; `tall` : les unités qui prennent plusieurs rangées à
+    /// l'écran (lignes coupées), avec leur nombre, dans l'ordre.
+    fn new(n: usize, hidden: impl Iterator<Item = std::ops::Range<usize>>, tall: &[(usize, u32)]) -> Self {
         let (mut a, mut b) = (0usize, 0f32);
         let mut segs = Vec::new();
-        for r in hidden {
-            if r.start > a {
-                segs.push([a as f32, r.start as f32, b, b + (r.start - a) as f32]);
-                b += (r.start - a) as f32;
+        let mut tall = tall.iter().copied().peekable();
+        // La partie visible `a..to`.
+        let mut run = |segs: &mut Vec<[f32; 4]>, a: usize, b: &mut f32, to: usize, last: bool| {
+            let mut a = a;
+            while let Some((u, h)) = tall.next_if(|t| t.0 < to) {
+                if u < a {
+                    continue;
+                }
+                if u > a {
+                    segs.push([a as f32, u as f32, *b, *b + (u - a) as f32]);
+                    *b += (u - a) as f32;
+                }
+                segs.push([u as f32, (u + 1) as f32, *b, *b + h as f32]);
+                *b += h as f32;
+                a = u + 1;
             }
+            if to > a || last {
+                segs.push([a as f32, to as f32, *b, *b + (to - a) as f32]);
+                *b += (to - a) as f32;
+            }
+        };
+        for r in hidden {
+            run(&mut segs, a, &mut b, r.start, false);
             segs.push([r.start as f32, r.end as f32, b, b + 1.0]);
             b += 1.0;
             a = r.end;
         }
-        segs.push([a as f32, n.max(a) as f32, b, b + (n.max(a) - a) as f32]);
+        run(&mut segs, a, &mut b, n.max(a), true);
         Self { segs }
     }
 
@@ -222,6 +236,22 @@ pub struct DiffTab {
     pending: Option<Pending>,
     /// Pas encore placée sur le premier bloc (au premier résultat).
     fresh: bool,
+    /// Largeur des volets en colonnes quand les lignes sont coupées.
+    wrap_cols: Option<usize>,
+    /// La vue est tout en haut.
+    at_top: bool,
+    /// Le texte choisi, et dans quel volet (0 : gauche).
+    sel: TextSel,
+    sel_side: usize,
+}
+
+/// Les boutons de la barre d'état dont l'application garde l'état.
+#[derive(Default)]
+pub struct Toggled {
+    /// Rubans / cadres.
+    pub style: bool,
+    /// Lignes coupées / entières.
+    pub wrap: bool,
 }
 
 impl DiffTab {
@@ -251,6 +281,10 @@ impl DiffTab {
             side_map: [Squash::default(), Squash::default()],
             pending: None,
             fresh: true,
+            wrap_cols: None,
+            at_top: false,
+            sel: TextSel::default(),
+            sel_side: 0,
         };
         tab.start(left_label, left.to_string(), right_label, right.to_string(), lang);
         tab
@@ -337,6 +371,10 @@ impl DiffTab {
     /// Les correspondances lignes ↔ rangées, les zones repliables et les échelles, d'après
     /// `result`.
     fn index(&mut self) {
+        // Un autre texte : la sélection ne désigne plus rien.
+        self.sel.clear();
+        self.left.set_wrap(self.wrap_cols);
+        self.right.set_wrap(self.wrap_cols);
         for (side, left) in [(&mut self.left, true), (&mut self.right, false)] {
             side.row_of = vec![0; side.lines.len()];
             side.before = Vec::with_capacity(self.result.rows.len() + 1);
@@ -374,10 +412,20 @@ impl DiffTab {
     /// Recalcule les échelles affichées après un repliage ou un dépliage.
     fn remap(&mut self) {
         let closed: Vec<std::ops::Range<usize>> = self.folds.iter().filter(|f| !f.open).map(|f| f.rows.clone()).collect();
-        self.row_map = Squash::new(self.result.rows.len(), closed.iter().cloned());
+        // Une rangée est haute comme la plus haute de ses deux lignes.
+        let mut tall: BTreeMap<usize, u32> = BTreeMap::new();
+        for side in [&self.left, &self.right] {
+            for (&l, b) in &side.breaks {
+                let h = tall.entry(side.row_of[l] as usize).or_default();
+                *h = (*h).max(b.rows() as u32);
+            }
+        }
+        let tall: Vec<(usize, u32)> = tall.into_iter().collect();
+        self.row_map = Squash::new(self.result.rows.len(), closed.iter().cloned(), &tall);
         for (k, side) in [&self.left, &self.right].into_iter().enumerate() {
             let lines = closed.iter().map(|r| side.before[r.start] as usize..side.before[r.end] as usize);
-            self.side_map[k] = Squash::new(side.lines.len(), lines);
+            let tall: Vec<(usize, u32)> = side.breaks.iter().map(|(&l, b)| (l, b.rows() as u32)).collect();
+            self.side_map[k] = Squash::new(side.lines.len(), lines, &tall);
         }
     }
 
@@ -388,6 +436,37 @@ impl DiffTab {
         self.remap();
         self.pos = self.row_map.fwd(p);
         self.target = self.row_map.fwd(t);
+    }
+
+    /// Coupe les lignes à `cols` colonnes (None : entières), sans que la vue saute.
+    fn set_wrap(&mut self, cols: Option<usize>) {
+        if cols != self.wrap_cols {
+            self.wrap_cols = cols;
+            self.hscroll = 0.0;
+            self.left.set_wrap(cols);
+            self.right.set_wrap(cols);
+            self.refold(|_| {});
+            // Calée en haut, la vue y reste (la borne du haut la replacera).
+            if self.at_top {
+                (self.pos, self.target) = (0.0, 0.0);
+            }
+        }
+    }
+
+    fn sel_text(&self) -> &Side {
+        if self.sel_side == 0 { &self.left } else { &self.right }
+    }
+
+    /// « Copier » et « Tout sélectionner » des menus.
+    pub fn copy(&self, ctx: &egui::Context) {
+        self.sel.copy(ctx, &|l| self.sel_text().line(l));
+    }
+
+    pub fn select_all(&mut self) {
+        let mut sel = std::mem::take(&mut self.sel);
+        let side = self.sel_text();
+        sel.select_all(side.lines.len(), &|l| side.line(l));
+        self.sel = sel;
     }
 
     /// La zone repliée qui contient la ligne `line` d'un côté.
@@ -508,16 +587,21 @@ impl DiffTab {
         }
     }
 
-    /// Dessine la comparaison ; renvoie vrai si l'utilisateur a changé de style (rubans / cadres).
-    pub fn show(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool, framed: bool, trackpad_speed: f32) -> bool {
+    /// Dessine la comparaison ; renvoie les réglages que l'utilisateur vient de changer.
+    pub fn show(&mut self, ui: &mut Ui, m: &Metrics, smooth: bool, framed: bool, wrap: bool, trackpad_speed: f32) -> Toggled {
         let ctx = ui.ctx().clone();
         let full = ui.available_rect_before_wrap();
         if self.poll() {
             ui.painter().rect_filled(full, 0.0, theme::EDITOR_BG);
             ui.painter().text(full.center(), Align2::CENTER_CENTER, t("Comparaison…"), FontId::proportional(14.0), theme::MUTED);
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
-            return false;
+            return Toggled::default();
         }
+        // Largeur des volets, d'où les coupures des lignes, d'où les hauteurs.
+        let (gap, pad, strip_w) = (52.0, 10.0, 14.0);
+        let pane_w = ((full.width() - pad * 2.0 - strip_w - 8.0 - gap) / 2.0).floor();
+        let cols = ((pane_w - gutter_w_est(self, m) - 16.0) / m.char_w).floor().max(20.0) as usize;
+        self.set_wrap(wrap.then_some(cols));
         let raw_rows = self.result.rows.len().max(1) as f32;
         let rows = self.row_map.fwd(self.result.rows.len() as f32).max(1.0);
         let row_h = m.line_h;
@@ -560,11 +644,7 @@ impl DiffTab {
         // En-têtes des deux volets.
         let header_h = 40.0;
         let status_h = 30.0;
-        let strip_w = 14.0;
-        let gap = 52.0;
-        let pad = 10.0;
         let body = Rect::from_min_max(pos2(full.min.x + pad, full.min.y + pad + header_h + 6.0), pos2(full.max.x - pad - strip_w - 8.0, full.max.y - status_h - 4.0));
-        let pane_w = ((body.width() - gap) / 2.0).floor();
         let lpane = Rect::from_min_size(body.min, vec2(pane_w, body.height()));
         let rpane = Rect::from_min_max(pos2(body.max.x - pane_w, body.min.y), body.max);
         let view_rows = body.height() / row_h;
@@ -581,7 +661,7 @@ impl DiffTab {
             self.target = rows;
         }
 
-        let _response = ui.interact(full, ui.scope_id().with("diff"), Sense::click_and_drag());
+        let response = ui.interact(full, ui.scope_id().with("diff"), Sense::click_and_drag());
         // Molette : événements bruts, comme l'éditeur (Ctrl : zoom ; Maj ou geste latéral :
         // défilement horizontal).
         if ui.rect_contains_pointer(full) {
@@ -608,13 +688,14 @@ impl DiffTab {
                 }
             }
         }
-        let max_h = (self.text_w - (pane_w - gutter_w_est(self, m)) + 40.0).max(0.0);
+        let max_h = if wrap { 0.0 } else { (self.text_w - (pane_w - gutter_w_est(self, m)) + 40.0).max(0.0) };
         self.hscroll = self.hscroll.clamp(0.0, max_h);
         // Pas de vide au-dessus du début : la vue ne remonte pas plus haut que le moment où
         // la première ligne des deux volets touche le haut.
         let half = (body.height() / 2.0) / row_h;
         let floor = self.top_limit(half, rows);
         self.target = self.target.clamp(floor, rows.max(floor));
+        self.at_top = self.target <= floor + 0.01;
         if self.pos < floor {
             self.pos = floor;
         }
@@ -666,14 +747,17 @@ impl DiffTab {
             painter.rect(pane, 8.0, theme::EDITOR_BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
         }
 
+        let no_breaks = Breaks::default();
         let mut fold_click = None;
         let mut widest = 0.0f32;
+        let mut drawn: [Vec<textsel::Drawn>; 2] = Default::default();
         // Zones des blocs, puis lignes, puis cadres.
         let first_vis = |side: usize| tops[side].floor().max(0.0) as usize;
         for si in 0..2 {
             let left = si == 0;
             let pane = if left { lpane } else { rpane };
             let clip = pane.shrink(1.0);
+            let sel = (self.sel_side == si).then_some(&self.sel);
             let pt = painter.with_clip_rect(clip);
             let code_x = pane.min.x + gutter_w;
             let side_lines = if left { self.left.lines.len() } else { self.right.lines.len() };
@@ -782,14 +866,11 @@ impl DiffTab {
                 let num_c = if in_block.is_some() { theme::MUTED } else { theme::LINE_NUMBER };
                 pt.text(pos2(code_x - 14.0, y + row_h / 2.0), Align2::RIGHT_CENTER, (line + 1).to_string(), m.font.clone(), num_c);
                 let spans = side.highlights.get(&line).map_or(&[][..], |v| v.as_slice());
-                // Une ligne démesurée : seulement ce qui peut se voir (3 Mo sur une ligne).
-                let (first, wa, shown, shown_spans) = visible_part(text.trim_end_matches('\r'), spans, self.hscroll, pane.width(), m.char_w);
-                let laid = layout_line(ui, m, shown, &shown_spans);
-                let shown_cols = if first == 0 && wa == 0 { usize::MAX } else { shown.chars().count() };
-                widest = widest.max(if first == 0 && wa == 0 && shown.len() == text.len() { laid.galley.size().x } else { text.len() as f32 * m.char_w });
-                let origin = pos2(code_x + 6.0 - self.hscroll + first as f32 * m.char_w, y + (row_h - laid.galley.size().y) / 2.0);
-                let x_of = |col: usize| origin.x + laid.galley.pos_from_cursor(CCursor::new(to_display(&laid.map, col.saturating_sub(first).min(shown_cols)))).min.x;
-                let wz = wa + shown.len();
+                let text = text.trim_end_matches('\r');
+                let breaks = side.breaks.get(&line).unwrap_or(&no_breaks);
+                let from = (self.hscroll / m.char_w) as usize;
+                let d = textsel::lay(ui, m, line, text, spans, breaks, pos2(code_x + 6.0 - self.hscroll, y), from..from + (pane.width() / m.char_w) as usize, (body.top(), body.bottom()));
+                widest = widest.max(d.width(m));
                 if let Some(b) = in_block {
                     let t = tint(b.kind);
                     let text_pt = pt.with_clip_rect(Rect::from_min_max(pos2(code_x, clip.top()), pos2(pane.max.x - 4.0, clip.bottom())));
@@ -799,28 +880,22 @@ impl DiffTab {
                             // supprimé en orange, ce qui est remplacé en violet ; un ajout ou une
                             // suppression de l'autre côté laisse un trait à sa place.
                             for s in if left { &sp.left } else { &sp.right } {
-                                // Colonnes comptées depuis le début de la partie visible : jamais
-                                // toute une ligne démesurée par marque.
-                                let (ra, rz) = (s.range.start as usize, s.range.end as usize);
-                                if (wa > 0 || wz < text.len()) && (rz < wa || ra > wz) {
-                                    continue;
-                                }
-                                let col = |b: usize| first + text.get(wa..b.clamp(wa, wz)).map_or(0, |t| t.chars().count());
-                                let a = col(ra);
-                                let z = col(rz).max(a);
-                                let (xa, xz) = (x_of(a), x_of(z));
+                                let col = |b: usize| text.get(..b.min(text.len())).map_or(0, |t| t.chars().count());
+                                let a = col(s.range.start as usize);
+                                let z = col(s.range.end as usize).max(a);
                                 let kind_tint = match s.kind {
                                     SpanKind::Insert => INSERT,
                                     SpanKind::Delete => DELETE,
                                     SpanKind::Replace => t,
                                 };
-                                if z > a {
-                                    let r = Rect::from_min_max(pos2(xa, y + 1.0), pos2(xz, y + row_h - 1.0));
-                                    text_pt.rect_filled(r, CornerRadius::same(3), theme::mix(t.zone, kind_tint.mark, 0.30));
-                                    text_pt.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, kind_tint.mark.gamma_multiply(0.55)), StrokeKind::Inside);
-                                } else {
-                                    let r = Rect::from_min_max(pos2(xa - 1.0, y + 2.0), pos2(xa + 1.0, y + row_h - 2.0));
-                                    text_pt.rect_filled(r, CornerRadius::same(1), kind_tint.mark);
+                                for r in d.rects(a, z) {
+                                    if z > a {
+                                        let r = r.shrink2(vec2(0.0, 1.0));
+                                        text_pt.rect_filled(r, CornerRadius::same(3), theme::mix(t.zone, kind_tint.mark, 0.30));
+                                        text_pt.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, kind_tint.mark.gamma_multiply(0.55)), StrokeKind::Inside);
+                                    } else {
+                                        text_pt.rect_filled(Rect::from_center_size(r.center(), vec2(2.0, r.height() - 4.0)), CornerRadius::same(1), kind_tint.mark);
+                                    }
                                 }
                             }
                         }
@@ -832,15 +907,35 @@ impl DiffTab {
                                 BlockKind::Change => INSERT,
                                 _ => t,
                             };
-                            let r = Rect::from_min_max(pos2(origin.x - 2.0, y + 1.0), pos2(origin.x + laid.galley.size().x + 2.0, y + row_h - 1.0));
-                            text_pt.rect_filled(r, CornerRadius::same(3), if b.kind == BlockKind::Change { theme::mix(t.zone, lt.mark, 0.22) } else { lt.text });
+                            let fill = if b.kind == BlockKind::Change { theme::mix(t.zone, lt.mark, 0.22) } else { lt.text };
+                            for r in d.rects(0, usize::MAX) {
+                                text_pt.rect_filled(r.expand2(vec2(2.0, -1.0)), CornerRadius::same(3), fill);
+                            }
                         }
                         None => {}
                     }
                 }
-                pt.with_clip_rect(Rect::from_min_max(pos2(code_x, clip.top()), pos2(pane.max.x - 4.0, clip.bottom()))).galley(origin, laid.galley, theme::CODE_TEXT);
+                d.paint(&pt.with_clip_rect(Rect::from_min_max(pos2(code_x, clip.top()), pos2(pane.max.x - 4.0, clip.bottom()))), sel);
+                drawn[si].push(d);
             }
         }
+
+        // Sélection : un volet à la fois, celui où l'on appuie.
+        if ui.input(|i| i.pointer.any_pressed()) && response.is_pointer_button_down_on() {
+            let side = ui.input(|i| i.pointer.interact_pos()).and_then(|p| [lpane, rpane].iter().position(|r| r.contains(p)));
+            if let Some(side) = side.filter(|&s| s != self.sel_side) {
+                self.sel.clear();
+                self.sel_side = side;
+            }
+        }
+        let mut sel = std::mem::take(&mut self.sel);
+        let side = self.sel_text();
+        let line = |l: usize| side.line(l);
+        let push = sel.mouse(ui, &response, [lpane, rpane][self.sel_side], &drawn[self.sel_side], &line);
+        sel.keys(&ctx, side.lines.len(), &line);
+        sel.menu(&response, side.lines.len(), &line);
+        self.sel = sel;
+        self.target += push;
 
         // Rubans entre les volets, et flèches.
         let gx0 = lpane.max.x;
@@ -965,7 +1060,16 @@ impl DiffTab {
         let h = widgets::ease(&ctx, sresp.id, sresp.hovered());
         painter.rect(br, 6.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
         painter.galley(pos2(br.min.x + 10.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
-        let style_toggled = sresp.clicked();
+        x = br.max.x + 8.0;
+        // Lignes coupées ou entières.
+        let label = if wrap { t("Lignes coupées") } else { t("Lignes entières") };
+        let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), theme::TEXT);
+        let br = Rect::from_min_size(pos2(x, cy - 11.0), vec2(g.size().x + 20.0, 22.0));
+        let wresp = ui.interact(br, ui.scope_id().with("diff-wrap"), Sense::click()).on_hover_text(t("Couper les lignes longues à la largeur du volet, ou défiler de côté"));
+        let h = widgets::ease(&ctx, wresp.id, wresp.hovered());
+        painter.rect(br, 6.0, theme::mix(theme::RAISE, theme::RAISE_2, h), Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+        painter.galley(pos2(br.min.x + 10.0, widgets::snap(&ctx, cy - g.size().y / 2.0)), g, theme::TEXT);
+        let toggled = Toggled { style: sresp.clicked(), wrap: wresp.clicked() };
         x = br.max.x + 8.0;
         // Bloc précédent / suivant.
         let mut go: Option<bool> = None;
@@ -1056,7 +1160,7 @@ impl DiffTab {
             self.refold(|f| f.iter_mut().for_each(|f| f.open = !close));
             ctx.request_repaint();
         }
-        style_toggled
+        toggled
     }
 }
 
@@ -1121,13 +1225,28 @@ mod tests {
 
     #[test]
     fn squash_maps_folds_to_one_line() {
-        let s = Squash::new(20, [5..15].into_iter());
+        let s = Squash::new(20, [5..15].into_iter(), &[]);
         assert_eq!(s.fwd(3.0), 3.0);
         assert_eq!(s.fwd(5.0), 5.0);
         assert_eq!(s.fwd(15.0), 6.0);
         assert_eq!(s.fwd(20.0), 11.0);
         assert_eq!(s.inv(6.0), 15.0);
         assert_eq!(s.inv(5.5), 10.0);
+    }
+
+    /// Une ligne coupée prend ses rangées ; cachée dans une zone repliée, elle ne compte pas.
+    #[test]
+    fn squash_gives_wrapped_lines_their_height() {
+        let s = Squash::new(20, [5..15].into_iter(), &[(2, 3), (7, 9), (15, 2)]);
+        assert_eq!(s.fwd(2.0), 2.0);
+        assert_eq!(s.fwd(3.0), 5.0);
+        assert_eq!(s.fwd(5.0), 7.0);
+        assert_eq!(s.fwd(15.0), 8.0);
+        assert_eq!(s.fwd(16.0), 10.0);
+        assert_eq!(s.fwd(20.0), 14.0);
+        for x in [0.0, 2.5, 4.0, 15.5, 19.0] {
+            assert!((s.inv(s.fwd(x)) - x).abs() < 1e-4);
+        }
     }
 
     #[test]
@@ -1169,5 +1288,33 @@ mod tests {
         wait(&mut tab);
         assert_eq!(tab.stats(), (2, 0, 0));
         assert_eq!(tab.pos, pos);
+    }
+
+    /// Lignes coupées : la ligne longue prend plusieurs rangées des deux côtés, la suivante vient
+    /// dessous à la même hauteur ; on copie depuis un volet, sans les coupures.
+    #[test]
+    fn wrapped_text_is_selected_and_copied() {
+        let long = "mot ".repeat(80);
+        let left = format!("un\n{long}\nancien\nfin");
+        let right = format!("un\n{long}\nnouveau\nfin");
+        let mut tab = DiffTab::new("t".into(), PathBuf::from("a.txt"), "a".into(), &left, "b".into(), &right, Language::Plain);
+        let mut d = crate::textsel::drive::Driver::new(vec2(1200.0, 600.0));
+        let mut show = |tab: &mut DiffTab, wrap: bool, a: Pos2, b: Pos2| {
+            d.drag_copy(a, b, &mut |ui| {
+                let m = Metrics::new(ui, 13.0, 1.5);
+                tab.show(ui, &m, false, false, wrap, 1.0);
+            })
+        };
+        // Tout le volet de gauche, puis tout celui de droite.
+        assert_eq!(show(&mut tab, true, pos2(12.0, 60.0), pos2(500.0, 550.0)).as_deref(), Some(left.as_str()));
+        assert_eq!(show(&mut tab, true, pos2(640.0, 60.0), pos2(1150.0, 550.0)).as_deref(), Some(right.as_str()));
+        let rows = tab.left.breaks[&1].rows();
+        assert!(rows > 3);
+        for side in &tab.side_map {
+            assert_eq!(side.fwd(2.0), 1.0 + rows as f32);
+        }
+        // Lignes entières puis recoupées : la vue calée en haut y reste.
+        assert_eq!(show(&mut tab, false, pos2(12.0, 60.0), pos2(500.0, 550.0)).as_deref(), Some(left.as_str()));
+        assert_eq!(tab.side_map[0].fwd(2.0), 2.0);
     }
 }

@@ -25,7 +25,7 @@ use crate::project::Indexer;
 use crate::search::{self, Hit, Job};
 use crate::settings::{Settings, State};
 use crate::theme;
-use crate::widgets;
+use crate::widgets::{self, Tone};
 
 mod hier;
 mod nav;
@@ -548,6 +548,7 @@ impl ChangeTree {
             }
             let abs = top.join(&path);
             resp.context_menu(|ui| {
+                widgets::width(ui, 320.0);
                 upload_item(app, ui, abs_files.clone(), ev);
                 if let Some(c) = copy_path_items(ui, &abs, &app.root) {
                     ev.copied = Some(c);
@@ -601,38 +602,43 @@ impl ChangeTree {
             }
             let targets = if selected && app.changes_sel.len() > 1 { app.changes_sel.clone() } else { vec![path.clone()] };
             resp.on_hover_text(format!("{}\n{}", rel.display(), git_code_text(code))).context_menu(|ui| {
-                upload_item(app, ui, targets.clone(), ev);
-                if !untracked && ui.button(t("Comparer avec HEAD")).clicked() {
+                widgets::width(ui, 340.0);
+                let item = |ui: &mut Ui, label: &str, icon: Icon| {
+                    let c = widgets::Item::new(label).icon(Some(icon)).show(ui).clicked();
+                    if c {
+                        ui.close();
+                    }
+                    c
+                };
+                if !untracked && item(ui, t("Comparer avec HEAD"), Icon::Compare) {
                     ev.diff = Some(path.clone());
-                    ui.close();
                 }
-                if ui.button(t("Ouvrir")).clicked() {
+                if item(ui, t("Ouvrir"), Icon::File) {
                     ev.open = Some(path.clone());
-                    ui.close();
+                }
+                widgets::sep(ui);
+                if !is_conflict(code) {
+                    if !untracked && item(ui, t("Choisir les blocs à valider…"), Icon::Check) {
+                        ev.hunks = Some(rel.clone());
+                    }
+                    if item(ui, t("Mettre de côté (shelve)…"), Icon::Stash) {
+                        ev.shelve = Some(rel.clone());
+                    }
+                }
+                if untracked && item(ui, t("Ajouter au .gitignore"), Icon::EyeOff) {
+                    ev.ignore = Some((path.clone(), false));
+                }
+                upload_item(app, ui, targets.clone(), ev);
+                if !is_conflict(code) || untracked {
+                    widgets::sep(ui);
                 }
                 if let Some(c) = copy_path_items(ui, &path, &app.root) {
                     ev.copied = Some(c);
                 }
-                if untracked && ui.button(t("Ajouter au .gitignore")).clicked() {
-                    ev.ignore = Some((path.clone(), false));
-                    ui.close();
-                }
-                if !is_conflict(code) {
-                    ui.separator();
-                    if !untracked && ui.button(t("Choisir les blocs à valider…")).clicked() {
-                        ev.hunks = Some(rel.clone());
-                        ui.close();
-                    }
-                    if ui.button(t("Mettre de côté (shelve)…")).clicked() {
-                        ev.shelve = Some(rel.clone());
-                        ui.close();
-                    }
-                }
                 if !untracked {
-                    ui.separator();
-                    if ui.button(t("Annuler les modifications (revenir à HEAD)")).clicked() {
+                    widgets::sep(ui);
+                    if item(ui, t("Annuler les modifications (revenir à HEAD)"), Icon::Undo) {
                         ev.rollback = Some(vec![rel.clone()]);
-                        ui.close();
                     }
                 }
             });
@@ -1207,28 +1213,30 @@ impl ActiveDiagsKey {
 /// chacun était relu sur le disque par l'interface pour filtrer ses diagnostics.
 #[derive(Default)]
 struct ScopeReader {
-    tx: Option<std::sync::mpsc::Sender<PathBuf>>,
+    tx: Option<std::sync::mpsc::Sender<(PathBuf, Option<crate::inspect::DiskScopes>)>>,
     rx: Option<std::sync::mpsc::Receiver<Vec<(PathBuf, Option<crate::inspect::DiskScopes>)>>>,
     /// Demandés, pas encore lus : leurs diagnostics attendent.
     pending: HashSet<PathBuf>,
 }
 
 impl ScopeReader {
-    /// Demande la lecture de `path` (une fois tant qu'elle n'est pas rendue).
-    fn request(&mut self, ctx: Option<&egui::Context>, path: &Path) {
+    /// Demande la lecture de `path` (une fois tant qu'elle n'est pas rendue). `known` : ce
+    /// qu'on en sait, rendu tel quel si le fichier n'a pas changé.
+    fn request(&mut self, ctx: Option<&egui::Context>, path: &Path, known: Option<crate::inspect::DiskScopes>) {
         if !self.pending.insert(path.to_path_buf()) {
             return;
         }
         if self.tx.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, Option<crate::inspect::DiskScopes>)>();
             let (out, back) = std::sync::mpsc::channel();
             let ctx = ctx.cloned();
             let spawned = std::thread::Builder::new().name("tenet-noinspection".into()).spawn(move || {
                 // Par lots : tout ce qui est arrivé pendant la lecture précédente, une seule
                 // image demandée par lot.
                 while let Ok(first) = rx.recv() {
-                    let batch: Vec<(PathBuf, Option<crate::inspect::DiskScopes>)> = std::iter::once(first).chain(rx.try_iter()).map(|p| {
-                        let read = crate::inspect::disk_scopes_of(&p);
+                    let batch: Vec<(PathBuf, Option<crate::inspect::DiskScopes>)> = std::iter::once(first).chain(rx.try_iter()).map(|(p, known)| {
+                        let same = known.filter(|k| std::fs::metadata(&p).is_ok_and(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()) == k.0));
+                        let read = same.or_else(|| crate::inspect::disk_scopes_of(&p));
                         (p, read)
                     }).collect();
                     if out.send(batch).is_err() {
@@ -1247,7 +1255,7 @@ impl ScopeReader {
             self.rx = Some(back);
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(path.to_path_buf());
+            let _ = tx.send((path.to_path_buf(), known));
         }
     }
 
@@ -1269,6 +1277,10 @@ struct Tree {
     /// Dossiers que l'explorateur peut encore lire pendant cette image : « Relire les
     /// dossiers » avec des dizaines de dossiers dépliés se fait sur quelques images.
     reads_left: usize,
+    /// Dossiers en cours de lecture sur un autre fil.
+    reading: HashMap<PathBuf, std::sync::mpsc::Receiver<Vec<(PathBuf, bool)>>>,
+    /// Un dossier lent a déjà fait attendre cette image : les suivants ne l'attendent plus.
+    waited: bool,
     /// Le nombre de lignes montrées sous chaque dossier déplié (voir `rows_below`), et l'état
     /// pour lequel il vaut (dossiers dépliés, entrées lues, dossiers exclus cachés).
     rows_below: ((u64, u64, u64, bool), HashMap<PathBuf, Option<usize>>),
@@ -1276,28 +1288,51 @@ struct Tree {
 
 impl Tree {
     /// Les entrées de `dir`, lues si le budget de l'image le permet ; sinon None (à l'image
-    /// suivante).
-    fn children_soon(&mut self, dir: &Path) -> Option<Arc<Vec<(PathBuf, bool)>>> {
+    /// suivante). La lecture se fait sur un autre fil : un dossier distant répond en secondes.
+    fn children_soon(&mut self, ctx: &egui::Context, dir: &Path) -> Option<Arc<Vec<(PathBuf, bool)>>> {
         if let Some(c) = self.children.get(dir) {
             return Some(c.clone());
         }
-        if self.reads_left == 0 {
-            return None;
+        if !self.reading.contains_key(dir) {
+            if self.reads_left == 0 {
+                return None;
+            }
+            self.reads_left -= 1;
+            let d = dir.to_path_buf();
+            self.reading.insert(dir.to_path_buf(), crate::offdisk::read(Some(ctx), move || Self::read(&d), |_| true));
         }
-        self.reads_left -= 1;
-        Some(self.children(dir))
+        let rx = self.reading.get(dir)?;
+        let list = if self.waited { rx.try_recv().ok() } else { crate::offdisk::wait(rx) };
+        let Some(list) = list else {
+            self.waited = true;
+            return None;
+        };
+        self.reading.remove(dir);
+        let list = Arc::new(list);
+        self.children.insert(dir.to_path_buf(), list.clone());
+        Some(list)
+    }
+
+    fn read(dir: &Path) -> Vec<(PathBuf, bool)> {
+        let mut list: Vec<(PathBuf, bool)> = std::fs::read_dir(dir).map(|rd| rd.filter_map(Result::ok).map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect()).unwrap_or_default();
+        list.retain(|(p, _)| p.file_name().is_some_and(|n| n != ".git"));
+        list.sort_by_cached_key(|(p, dir)| (!*dir, p.file_name().map(|n| n.to_string_lossy().to_lowercase())));
+        list
     }
 
     fn children(&mut self, dir: &Path) -> Arc<Vec<(PathBuf, bool)>> {
-        self.children
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| {
-                let mut list: Vec<(PathBuf, bool)> = std::fs::read_dir(dir).map(|rd| rd.filter_map(Result::ok).map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir()))).collect()).unwrap_or_default();
-                list.retain(|(p, _)| p.file_name().is_some_and(|n| n != ".git"));
-                list.sort_by_cached_key(|(p, dir)| (!*dir, p.file_name().map(|n| n.to_string_lossy().to_lowercase())));
-                Arc::new(list)
-            })
-            .clone()
+        self.children.entry(dir.to_path_buf()).or_insert_with(|| Arc::new(Self::read(dir))).clone()
+    }
+
+    /// À relire (une lecture en cours a pu commencer avant le changement).
+    fn forget(&mut self, dir: &Path) {
+        self.reading.remove(dir);
+        self.children.remove(dir);
+    }
+
+    fn forget_all(&mut self) {
+        self.reading.clear();
+        self.children.clear();
     }
 
     /// Le nombre de lignes que l'explorateur montre sous `dir` déplié (à la profondeur
@@ -1611,6 +1646,14 @@ pub struct App {
     /// Les règles d'affichage des diagnostics (réglages et `.tenet/inspections.json`), refaites
     /// quand l'un d'eux change (None : à refaire).
     diag_rules: Option<Arc<crate::diagfilter::Rules>>,
+    /// Les règles en cours de lecture, et les fichiers dont les résultats les attendent.
+    rules_job: Option<std::sync::mpsc::Receiver<crate::diagfilter::Rules>>,
+    rules_waiting: HashSet<PathBuf>,
+    /// Les fichiers à constats disparus, cherchés sur un autre fil.
+    vanished_job: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
+    /// La branche git du projet et son icône, en cours de lecture.
+    branch_job: Option<(PathBuf, std::sync::mpsc::Receiver<Option<String>>)>,
+    icon_job: Option<(PathBuf, std::sync::mpsc::Receiver<Option<PathBuf>>)>,
     /// Les mêmes, avant le retrait des inspections désactivées (réglage, `@noinspection`).
     raw_diags: HashMap<PathBuf, BTreeMap<&'static str, Vec<Diagnostic>>>,
     /// Commentaires `@noinspection` des fichiers non ouverts, par (date, taille) : un balayage
@@ -1855,6 +1898,11 @@ impl App {
             tree_broken: (u64::MAX, HashMap::new()),
             tree_broken_tabs: Vec::new(),
             diag_rules: None,
+            rules_job: None,
+            rules_waiting: HashSet::new(),
+            vanished_job: None,
+            branch_job: None,
+            icon_job: None,
             raw_diags: HashMap::new(),
             disk_scopes: HashMap::new(),
             scope_reader: ScopeReader::default(),
@@ -2242,7 +2290,20 @@ impl App {
         if let Some(v) = self.project_icons.get(root) {
             return v.clone();
         }
-        let v = crate::projicon::resolve(self.state.project_icons.get(root), root);
+        // Une vingtaine d'emplacements essayés : sur un autre fil.
+        if self.icon_job.as_ref().is_none_or(|(r, _)| r != root) {
+            let (choice, r) = (self.state.project_icons.get(root).cloned(), root.to_path_buf());
+            let rx = crate::offdisk::read(self.repaint_ctx.as_ref(), move || crate::projicon::resolve(choice.as_ref(), &r), |_| true);
+            let now = crate::offdisk::wait(&rx);
+            self.icon_job = Some((root.to_path_buf(), rx));
+            if let Some(v) = now {
+                self.icon_job = None;
+                self.project_icons.insert(root.to_path_buf(), v.clone());
+                return v;
+            }
+        }
+        let v = self.icon_job.as_ref()?.1.try_recv().ok()?;
+        self.icon_job = None;
         self.project_icons.insert(root.to_path_buf(), v.clone());
         v
     }
@@ -2260,8 +2321,9 @@ impl App {
             None => self.state.project_icons.remove(&self.root),
         };
         self.state.save();
-        self.project_icons.remove(&self.root.clone());
-        let now = self.project_icon(&self.root.clone());
+        self.icon_job = None;
+        let now = crate::projicon::resolve(self.state.project_icons.get(&self.root), &self.root);
+        self.project_icons.insert(self.root.clone(), now.clone());
         self.message = Some((tr!("Icône du projet : {}", now.as_ref().map_or_else(|| t("Aucune : le dossier").to_string(), |p| p.strip_prefix(&self.root).unwrap_or(p).display().to_string())), false));
         self.update_window_icon(ctx);
     }
@@ -2272,11 +2334,18 @@ impl App {
         if self.window_icon.as_ref() == Some(&want) {
             return;
         }
-        self.window_icon = Some(want.clone());
-        let icon = want.as_deref().and_then(crate::projicon::window_icon).or_else(|| eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).ok());
-        if let Some(icon) = icon {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+        // Pas encore trouvée : la fenêtre garde la sienne.
+        if !self.project_icons.contains_key(&self.root) {
+            return;
         }
+        self.window_icon = Some(want.clone());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let icon = want.as_deref().and_then(crate::projicon::window_icon).or_else(|| eframe::icon_data::from_png_bytes(include_bytes!("../assets/tenet-256.png")).ok());
+            if let Some(icon) = icon {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+            }
+        });
     }
 
     /// Montre un fichier ou un dossier dans l'explorateur : ses dossiers dépliés, la vue du
@@ -2503,7 +2572,7 @@ impl App {
         }
         for r in &roots {
             if let Some(parent) = r.parent() {
-                self.tree.children.remove(parent);
+                self.tree.forget(parent);
             }
             self.tree.expanded.retain(|e| !e.starts_with(r) || e.exists());
         }
@@ -2567,7 +2636,7 @@ impl App {
             self.refresh_keymap_file(false);
         }
         if disabled_changed {
-            self.diag_rules = None;
+            self.reset_diag_rules();
             self.refilter_all();
         }
         if !self.settings.ai_completion || ai_changed {
@@ -2594,7 +2663,7 @@ impl App {
     /// des constats repartent.
     fn rescan_project(&mut self, ctx: &egui::Context) {
         self.magod = Default::default();
-        self.diag_rules = None;
+        self.reset_diag_rules();
         self.indexer.start(Some(ctx), &self.root, &self.settings, &self.excluded, true);
         self.refilter_all();
     }
@@ -2623,7 +2692,7 @@ impl App {
                     self.refresh_keymap_file(false);
                 }
                 if disabled_changed {
-                    self.diag_rules = None;
+                    self.reset_diag_rules();
                     self.refilter_all();
                 }
                 if !self.settings.ai_completion || ai_changed {
@@ -2650,6 +2719,7 @@ impl App {
 
     fn switch_project(&mut self, ctx: &egui::Context, root: PathBuf) {
         self.git_head.clear();
+        self.git = (None, None);
         self.git_marks = (u64::MAX, Default::default());
         self.git_checked = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
         self.save_all(ctx);
@@ -2676,7 +2746,7 @@ impl App {
         self.tree.expanded.insert(root.clone());
         // Les lectures en cours de l'ancien projet : abandonnées (son fil s'arrête).
         self.scope_reader = ScopeReader::default();
-        self.diag_rules = None;
+        self.reset_diag_rules();
         self.magod = Default::default();
         self.runtime_seen.clear();
         self.find = FindBar::default();
@@ -2718,6 +2788,11 @@ impl App {
         // Une définition demandée en encart depuis la déclaration elle-même : ses usages.
         if let Some(from) = self.take_peek_from() {
             self.peek_usages_of(ctx, from);
+            return;
+        }
+        // Une constante locale : dans sa portée, sans les homonymes.
+        if let Some((name, hits)) = self.local_const_usages(pos) {
+            self.show_local_usages(ctx, name, hits);
             return;
         }
         // Classe, méthode, fonction : par l'arbre de syntaxe, groupés et filtrés par type.
@@ -3209,7 +3284,7 @@ impl App {
                 let i = self.active;
                 self.save_tab(ctx, i);
                 if let Some(parent) = path.parent() {
-                    self.tree.children.remove(parent);
+                    self.tree.forget(parent);
                 }
             }
         }
@@ -3647,6 +3722,22 @@ impl App {
                 }
                 return;
             }
+        }
+        // Celles des textes en lecture seule : comparaison, version passée d'un fichier.
+        match (cmd, self.tabs.get_mut(self.active)) {
+            (Cmd::Copy, Some(Tab::Diff(d))) => return d.copy(ctx),
+            (Cmd::SelectAll, Some(Tab::Diff(d))) => return d.select_all(),
+            (Cmd::SoftWrap, Some(Tab::Diff(_))) => {
+                self.state.diff_no_wrap = !self.state.diff_no_wrap;
+                self.state.save();
+                return;
+            }
+            (Cmd::Copy | Cmd::SelectAll, Some(Tab::Editor(e))) => {
+                if let Some(h) = e.timeline.as_mut().filter(|h| h.past()) {
+                    return if cmd == Cmd::Copy { h.copy(ctx) } else { h.select_all() };
+                }
+            }
+            _ => {}
         }
         // Celles que l'éditeur hexa reprend.
         if let Some(Tab::Hex(h)) = self.tabs.get_mut(self.active) {
@@ -4243,7 +4334,7 @@ impl App {
                 }
             }
             Cmd::Reindex => {
-                self.tree.children.clear();
+                self.tree.forget_all();
                 self.indexer.start(Some(ctx), &self.root, &self.settings, &self.excluded, false);
             }
             Cmd::Settings => {
@@ -4367,7 +4458,8 @@ impl App {
         let here = t.doc.line_of(pos);
         // Sur une déclaration, Ctrl-clic montre ses usages (comme IntelliJ) ; un appel sur la
         // ligne d'une déclaration homonyme n'en est pas une.
-        let on_declaration = member.is_none() && t.doc.outline_sync().iter().any(|i| i.name == word && i.line == here);
+        // Les constantes (`const x = …`) ne sont pas dans la structure du fichier.
+        let on_declaration = member.is_none() && (t.doc.outline_sync().iter().any(|i| i.name == word && i.line == here) || self.const_declared_at(pos).is_some());
         if on_declaration {
             self.find_usages(ctx, pos);
             return;
@@ -5080,7 +5172,25 @@ impl App {
     /// La branche git du projet (relue au plus toutes les 2 s, et seulement quand on dessine).
     fn git_branch(&mut self) -> Option<String> {
         if self.git.0.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-            self.git = (Some(Instant::now()), read_git_branch(&self.root));
+            let first = self.git.0.is_none();
+            self.git.0 = Some(Instant::now());
+            if self.branch_job.as_ref().is_none_or(|(r, _)| *r != self.root) {
+                let (root, known) = (self.root.clone(), self.git.1.clone());
+                let rx = crate::offdisk::read(self.repaint_ctx.as_ref(), move || read_git_branch(&root), move |b| *b != known);
+                if first && let Some(b) = crate::offdisk::wait(&rx) {
+                    self.git.1 = b;
+                } else {
+                    self.branch_job = Some((self.root.clone(), rx));
+                }
+            }
+        }
+        if let Some((root, rx)) = &self.branch_job
+            && let Ok(b) = rx.try_recv()
+        {
+            if *root == self.root {
+                self.git.1 = b;
+            }
+            self.branch_job = None;
         }
         self.git.1.clone()
     }
@@ -5318,6 +5428,7 @@ impl App {
             Cmd::ToggleMinimap => Some(self.settings.minimap),
             Cmd::SoftWrap | Cmd::ColumnMode => match self.tabs.get(self.active) {
                 Some(Tab::Editor(t)) => Some(if cmd == Cmd::SoftWrap { t.view.soft_wrap } else { t.view.column_mode }),
+                Some(Tab::Diff(_)) if cmd == Cmd::SoftWrap => Some(!self.state.diff_no_wrap),
                 _ => None,
             },
             _ => None,
@@ -5338,7 +5449,7 @@ impl App {
         widgets::width(ui, 300.0);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            let resp = widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui);
+            let resp = widgets::Item::new(e.label()).command(cmd).show(ui);
             crate::guide::cmd_anchor(ui.ctx(), cmd, resp.rect);
             if resp.clicked() {
                 *chosen = Some(cmd);
@@ -5371,19 +5482,19 @@ impl App {
         item(ui, Cmd::ReplaceInProject);
         widgets::sep(ui);
         for &title in commands::MAIN_SUBMENUS {
-            let icon = match title {
-                "Sélection" => Icon::Rows,
-                "Aller à" => Icon::Goto,
-                "Code" => Icon::Code,
-                "Git" => Icon::GitBranch,
-                "Affichage" => Icon::Eye,
-                "Outils" => Icon::Sliders,
-                _ => Icon::Edit,
+            let (icon, tone) = match title {
+                "Sélection" => (Icon::Rows, Tone::See),
+                "Aller à" => (Icon::Goto, Tone::See),
+                "Code" => (Icon::Code, Tone::Structure),
+                "Git" => (Icon::IjGit, Tone::Git),
+                "Affichage" => (Icon::Eye, Tone::See),
+                "Outils" => (Icon::Sliders, Tone::Add),
+                _ => (Icon::Edit, Tone::Edit),
             };
             let Some((_, items)) = commands::MENUS.iter().find(|(m, _)| *m == title) else {
                 continue;
             };
-            let resp = widgets::Item::new(t(title)).icon(Some(icon)).submenu().show(ui);
+            let resp = widgets::Item::new(t(title)).icon(Some(icon)).tone(tone).submenu().show(ui);
             crate::guide::anchor(ui.ctx(), || format!("menu:{title}"), resp.rect);
             egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
                 widgets::width(ui, 320.0);
@@ -5395,7 +5506,7 @@ impl App {
                     let e = commands::entry(*cmd);
                     let checked = self.menu_checked(*cmd);
                     let icon = if checked.is_some() { None } else { commands::icon(*cmd) };
-                    let resp = widgets::Item::new(e.label()).icon(icon).checked(checked).keys(e.keys()).show(ui);
+                    let resp = widgets::Item::new(e.label()).command(*cmd).icon(icon).checked(checked).show(ui);
                     crate::guide::cmd_anchor(ui.ctx(), *cmd, resp.rect);
                     if resp.clicked() {
                         *chosen = Some(*cmd);
@@ -5407,7 +5518,7 @@ impl App {
         widgets::sep(ui);
         let mut item = |ui: &mut Ui, cmd: Cmd| {
             let e = commands::entry(cmd);
-            let resp = widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).show(ui);
+            let resp = widgets::Item::new(e.label()).command(cmd).show(ui);
             crate::guide::cmd_anchor(ui.ctx(), cmd, resp.rect);
             if resp.clicked() {
                 *chosen = Some(cmd);
@@ -5537,7 +5648,7 @@ impl App {
 
     /// `.tenet/inspections.json` a changé : règles d'affichage, gabarits et marqueurs relus.
     fn inspections_file_changed(&mut self) {
-        self.diag_rules = None;
+        self.reset_diag_rules();
         self.tpl_checked.clear();
         self.disk_scopes.clear();
         for t in &mut self.tabs {
@@ -5579,7 +5690,7 @@ impl App {
             item(ui, &t("Historique (git)"), Icon::History, tracked || is_dir && !untracked, GitOp::History);
             item(ui, &t("Annoter (git blame)"), Icon::GitBranch, !is_dir && tracked, GitOp::Blame);
             if changed || tracked || untracked {
-                ui.separator();
+                widgets::sep(ui);
             }
             item(ui, &t("Annuler les modifications (revenir à HEAD)"), Icon::Undo, changed, GitOp::Rollback);
             item(ui, &t("Ne plus suivre (garder le fichier)"), Icon::Revert, tracked, GitOp::Untrack);
@@ -6485,16 +6596,16 @@ impl App {
                             c
                         };
                         if running {
-                            if item(ui, t("Arrêter"), Icon::Cross) {
+                            if item(ui, t("Arrêter"), Icon::Stop) {
                                 job = Some((vec!["stop".into(), name.clone()], tr!("Arrêt de {}…", name)));
                             }
-                            if item(ui, t("Redémarrer"), Icon::Revert) {
+                            if item(ui, t("Redémarrer"), Icon::RotateCw) {
                                 job = Some((vec!["restart".into(), name.clone()], tr!("Redémarrage de {}…", name)));
                             }
                             if item(ui, t("Ouvrir un shell"), Icon::Terminal) {
                                 terminal = Some((name.clone(), docker::compose_line(&file, &format!("exec {} sh -c 'command -v bash >/dev/null && exec bash || exec sh'", docker::shell_quote(name)))));
                             }
-                        } else if item(ui, t("Démarrer"), Icon::Push) {
+                        } else if item(ui, t("Démarrer"), Icon::Play) {
                             job = Some((vec!["up".into(), "-d".into(), name.clone()], tr!("Démarrage de {}…", name)));
                         }
                         if item(ui, t("Journaux"), Icon::FileText) {
@@ -6670,6 +6781,9 @@ impl App {
         let Some(path) = t.doc.path.clone() else { return };
         let version = t.doc.version();
         if self.tpl_checked.get(&path) == Some(&version) {
+            return;
+        }
+        if !crate::pagetpl::known(self.repaint_ctx.as_ref(), &self.root, &path) {
             return;
         }
         self.tpl_checked.insert(path.clone(), version);
@@ -6928,10 +7042,20 @@ impl App {
     /// Mago les retirait, ceux de Tenet, PHPStan ou d'un serveur de langage restaient listés.
     /// Seuls les fichiers qui ont des constats sont vérifiés.
     fn prune_vanished_diags(&mut self) {
-        let gone: Vec<PathBuf> = self.tool_diags.keys().filter(|p| p.is_absolute() && !p.exists()).cloned().collect();
-        if gone.is_empty() {
+        let paths: Vec<PathBuf> = self.tool_diags.keys().filter(|p| p.is_absolute()).cloned().collect();
+        if self.vanished_job.is_some() || paths.is_empty() {
             return;
         }
+        self.vanished_job = Some(crate::offdisk::read(self.repaint_ctx.as_ref(), move || paths.into_iter().filter(|p| !p.exists()).collect(), |gone: &Vec<PathBuf>| !gone.is_empty()));
+    }
+
+    /// Les constats des fichiers que `prune_vanished_diags` n'a plus trouvés.
+    fn drop_vanished_diags(&mut self) {
+        let gone = match self.vanished_job.as_ref().map(|rx| rx.try_recv()) {
+            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            Some(r) => r.unwrap_or_default(),
+        };
+        self.vanished_job = None;
         for p in &gone {
             self.tool_diags.remove(p);
             self.raw_diags.remove(p);
@@ -6941,6 +7065,14 @@ impl App {
     /// Réapplique les commentaires `@noinspection` et le réglage aux résultats d'un fichier
     /// (d'un seul analyseur, ou de tous).
     fn refilter(&mut self, path: &Path, only: Option<&'static str>) {
+        if !self.raw_diags.contains_key(path) {
+            return;
+        }
+        // Les règles du projet pas encore lues : les résultats les attendent (`poll_scopes`).
+        if !(self.load_diag_rules() && crate::pagetpl::known(self.repaint_ctx.as_ref(), &self.root, path)) {
+            self.rules_waiting.insert(path.to_path_buf());
+            return;
+        }
         let Some(raw) = self.raw_diags.get(path) else { return };
         let sources: Vec<&'static str> = raw.keys().copied().filter(|s| only.is_none_or(|o| o == *s)).collect();
         let any = sources.iter().any(|s| raw.get(s).is_some_and(|l| !l.is_empty()));
@@ -6964,26 +7096,18 @@ impl App {
             Some(sc) => sc,
             None if !any => Default::default(),
             None => {
-                let stamp = std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
-                match (stamp, self.disk_scopes.get(path)) {
-                    (Some(st), Some((k, sc))) if *k == st => sc.clone(),
-                    // Banc : TENET_BENCH_SYNC_SCOPES=1 les lit ici, comme avant, pour comparer.
-                    #[cfg(test)]
-                    (Some(st), _) if std::env::var_os("TENET_BENCH_SYNC_SCOPES").is_some() => {
-                        let sc = Arc::new(std::fs::read_to_string(path).map(|t| crate::suppress::scopes_of_file(path, &t, Language::from_path(path))).unwrap_or_default());
-                        self.disk_scopes.insert(path.to_path_buf(), (st, sc.clone()));
-                        sc
-                    }
-                    // Pas encore lus (ou le fichier a changé) : lus sur un autre fil ; les
-                    // résultats de ce fichier attendent (voir `poll_scopes`).
-                    (Some(_), _) => {
-                        let ctx = self.repaint_ctx.clone();
-                        self.scope_reader.request(ctx.as_ref(), path);
-                        return;
-                    }
-                    // Illisible : sans commentaires, comme avant.
-                    (None, _) => Default::default(),
+                // Banc : TENET_BENCH_SYNC_SCOPES=1 les lit ici, comme avant, pour comparer.
+                #[cfg(test)]
+                if std::env::var_os("TENET_BENCH_SYNC_SCOPES").is_some() {
+                    let sc = crate::inspect::disk_scopes_of(path).map(|s| s.1).unwrap_or_default();
+                    self.filter_with_scopes(path, sources, &sc);
+                    return;
                 }
+                // Lus sur un autre fil (ou seulement vérifiés, s'ils sont connus) ; les
+                // résultats de ce fichier attendent (voir `poll_scopes`).
+                let ctx = self.repaint_ctx.clone();
+                self.scope_reader.request(ctx.as_ref(), path, self.disk_scopes.get(path).cloned());
+                return;
             }
         };
         self.filter_with_scopes(path, sources, &scopes);
@@ -6991,11 +7115,23 @@ impl App {
 
     /// Les commentaires des fichiers lus sur l'autre fil : gardés, et leurs résultats filtrés.
     fn poll_scopes(&mut self) {
+        if !self.rules_waiting.is_empty() && self.load_diag_rules() {
+            for path in std::mem::take(&mut self.rules_waiting) {
+                self.refilter(&path, None);
+            }
+        }
+        self.drop_vanished_diags();
         for (path, read) in self.scope_reader.take() {
             match read {
                 Some(sc) => {
+                    let scopes = sc.1.clone();
                     self.disk_scopes.insert(path.clone(), sc);
-                    self.refilter(&path, None);
+                    if self.tabs.iter().any(|t| matches!(t, Tab::Editor(e) if e.doc.path.as_deref() == Some(path.as_path()))) {
+                        self.refilter(&path, None);
+                    } else {
+                        let sources: Vec<&'static str> = self.raw_diags.get(&path).map(|r| r.keys().copied().collect()).unwrap_or_default();
+                        self.filter_with_scopes(&path, sources, &scopes);
+                    }
                 }
                 // Disparu ou illisible entre-temps : sans commentaires.
                 None => {
@@ -7046,10 +7182,37 @@ impl App {
 
     /// Les règles d'affichage des diagnostics, refaites si besoin.
     fn diag_rules(&mut self) -> Arc<crate::diagfilter::Rules> {
+        self.load_diag_rules();
+        self.diag_rules.clone().unwrap_or_else(|| Arc::new(crate::diagfilter::Rules::light(&self.settings)))
+    }
+
+    /// Les règles du projet sont-elles lues ? Sinon elles arrivent d'un autre fil (elles lisent
+    /// composer.json, composer.lock et `.tenet/inspections.json`).
+    fn load_diag_rules(&mut self) -> bool {
         if self.diag_rules.is_none() {
-            self.diag_rules = Some(Arc::new(crate::diagfilter::Rules::new(&self.settings, Some(&self.root))));
+            let read = match &self.rules_job {
+                Some(rx) => rx.try_recv().ok(),
+                None => {
+                    let (settings, root) = (self.settings.clone(), self.root.clone());
+                    let rx = crate::offdisk::read(self.repaint_ctx.as_ref(), move || crate::diagfilter::Rules::new(&settings, Some(&root)), |_| true);
+                    let now = crate::offdisk::wait(&rx);
+                    self.rules_job = Some(rx);
+                    now
+                }
+            };
+            if let Some(r) = read {
+                self.rules_job = None;
+                self.diag_rules = Some(Arc::new(r));
+            }
         }
-        self.diag_rules.clone().unwrap_or_default()
+        self.diag_rules.is_some()
+    }
+
+    /// Les règles d'affichage et celles des gabarits seront relues.
+    fn reset_diag_rules(&mut self) {
+        self.diag_rules = None;
+        self.rules_job = None;
+        crate::pagetpl::forget();
     }
 
     /// Le niveau d'affichage des diagnostics (réglage `diagnostics_level`, ou celui du projet).
@@ -7534,7 +7697,7 @@ impl App {
         let shown = !self.hide_excluded;
         let tip = if shown { t("Masquer les dossiers exclus") } else { t("Afficher les dossiers exclus") };
         match Self::side_head_lit(ctx, ui, t("Projet"), &[(Icon::IjRefresh, t("Relire les dossiers"), None), (Icon::IjCollapseAll, t("Tout replier"), None), (Icon::FolderX, tip, shown.then_some(theme::NEON))]) {
-            Some(0) => self.tree.children.clear(),
+            Some(0) => self.tree.forget_all(),
             Some(1) => {
                 self.tree.expanded.clear();
                 self.tree.expanded.insert(root.clone());
@@ -7546,6 +7709,7 @@ impl App {
             _ => {}
         }
         self.tree.reads_left = 16;
+        self.tree.waited = false;
         if self.tree_broken.0 != self.tool_diags.generation() {
             self.tree_broken = (self.tool_diags.generation(), HashMap::new());
         }
@@ -7695,7 +7859,7 @@ impl App {
             widgets::width(ui, 320.0);
             let mut item = |ui: &mut Ui, cmd: Cmd, label: Option<&str>| {
                 let e = commands::entry(cmd);
-                if widgets::Item::new(label.unwrap_or(e.label())).icon(commands::icon(cmd)).keys(e.keys()).show(ui).clicked() {
+                if widgets::Item::new(label.unwrap_or(e.label())).command(cmd).show(ui).clicked() {
                     pick = Some(cmd);
                     ui.close();
                 }
@@ -7784,6 +7948,7 @@ impl App {
                 }
                 if key != "conflicts" {
                     resp.context_menu(|ui| {
+                        widgets::width(ui, 320.0);
                         upload_item(self, ui, abs_files.clone(), &mut ev);
                         if widgets::Item::new(t("Tout sélectionner")).icon(Some(Icon::Check)).keys("Ctrl-A").show(ui).clicked() {
                             ev.select = Some((abs_files.clone(), SelectHow::Only));
@@ -8379,8 +8544,11 @@ impl App {
         if depth > MAX_DEPTH {
             return;
         }
-        let Some(entries) = self.tree.children_soon(dir) else {
-            ui.ctx().request_repaint();
+        let Some(entries) = self.tree.children_soon(ui.ctx(), dir) else {
+            // En cours de lecture : son fil demandera l'image.
+            if !self.tree.reading.contains_key(dir) {
+                ui.ctx().request_repaint();
+            }
             return;
         };
         let top = ui.cursor().min.y;
@@ -8529,7 +8697,7 @@ impl App {
                         self.tree.expanded.remove(&path);
                     } else {
                         self.tree.expanded.insert(path.clone());
-                        self.tree.children.remove(&path); // relu à chaque dépliage
+                        self.tree.forget(&path); // relu à chaque dépliage
                     }
                 } else {
                     *open = Some(path.clone());
@@ -8552,19 +8720,20 @@ impl App {
                 let mut deploy_op = None;
                 resp.context_menu(|ui| {
                     widgets::width(ui, 360.0);
-                    let label = if excluded_now { t("Ne plus exclure") } else { t("Exclure de la recherche") };
-                    if widgets::Item::new(label).icon(Some(Icon::Eye)).show(ui).clicked() {
-                        toggle = true;
-                        ui.close();
-                    }
                     if widgets::Item::new(t("Comparer avec un dossier…")).icon(Some(Icon::Compare)).show(ui).clicked() {
                         compare = true;
                         ui.close();
                     }
-                    copied = copy_path_items(ui, &path, &self.root);
                     git_op = self.git_menu(ui, &path, true);
                     deploy_op = self.deploy_menu(ui, &path, true);
-                    ui.separator();
+                    widgets::sep(ui);
+                    copied = copy_path_items(ui, &path, &self.root);
+                    let (label, icon) = if excluded_now { (t("Ne plus exclure"), Icon::Eye) } else { (t("Exclure de la recherche"), Icon::EyeOff) };
+                    if widgets::Item::new(label).icon(Some(icon)).show(ui).clicked() {
+                        toggle = true;
+                        ui.close();
+                    }
+                    widgets::sep(ui);
                     if delete_item(ui, targets.len()) {
                         delete = true;
                         ui.close();
@@ -8604,11 +8773,12 @@ impl App {
                         hex_pick = true;
                         ui.close();
                     }
-                    copied = copy_path_items(ui, &path, &self.root);
+                    checks_pick = self.checks_menu(ui, &path);
                     git_op = self.git_menu(ui, &path, false);
                     deploy_op = self.deploy_menu(ui, &path, false);
-                    checks_pick = self.checks_menu(ui, &path);
-                    ui.separator();
+                    widgets::sep(ui);
+                    copied = copy_path_items(ui, &path, &self.root);
+                    widgets::sep(ui);
                     if targets.len() == 1 && tenet_core::refactor::supported(Language::from_path(&path)) && widgets::Item::new(t("Suppression sûre…")).icon(Some(Icon::Trash)).show(ui).clicked() {
                         safe_delete = true;
                         ui.close();
@@ -9127,8 +9297,10 @@ impl App {
             Some(Tab::Media(m)) => m.show(ui),
             Some(Tab::Hex(h)) => h.show(ui, code_size, hex_keys),
             Some(Tab::Diff(d)) => {
-                if d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed, self.settings.trackpad_speed.clamp(0.2, 10.0)) {
-                    self.state.diff_framed = !self.state.diff_framed;
+                let on = d.show(ui, &metrics, self.settings.smooth_scroll, self.state.diff_framed, !self.state.diff_no_wrap, self.settings.trackpad_speed.clamp(0.2, 10.0));
+                if on.style || on.wrap {
+                    self.state.diff_framed ^= on.style;
+                    self.state.diff_no_wrap ^= on.wrap;
                     self.state.save();
                 }
             }
@@ -9297,16 +9469,16 @@ impl App {
                     }
                     // Le menu de l'onglet : fermer, diviser, changer de groupe.
                     resp.context_menu(|ui| {
-                        ui.set_min_width(250.0);
+                        widgets::width(ui, 300.0);
                         let mut item = |ui: &mut Ui, cmd: Cmd, enabled: bool| {
                             let e = commands::entry(cmd);
-                            if widgets::Item::new(e.label()).icon(commands::icon(cmd)).keys(e.keys()).enabled(enabled).show(ui).clicked() {
+                            if widgets::Item::new(e.label()).command(cmd).enabled(enabled).show(ui).clicked() {
                                 menu_cmd = Some((i, cmd));
                                 ui.close();
                             }
                         };
                         item(ui, Cmd::CloseTab, true);
-                        ui.separator();
+                        widgets::sep(ui);
                         item(ui, Cmd::SplitRight, true);
                         item(ui, Cmd::SplitDown, true);
                         item(ui, Cmd::MoveTabToOtherGroup, true);
@@ -9317,7 +9489,7 @@ impl App {
                         if let Tab::Editor(e) = tab
                             && let Some(p) = e.doc.path.as_deref()
                         {
-                            ui.separator();
+                            widgets::sep(ui);
                             if let Some(c) = self.checks_menu(ui, p) {
                                 checks_pick = Some((p.to_path_buf(), c));
                             }
@@ -10887,7 +11059,7 @@ impl App {
                             if k == *selected {
                                 ui.painter().rect_filled(r, 7.0, theme::PAIR_FILL);
                             }
-                            icons::paint(ui.painter(), commands::icon(*cmd).unwrap_or(Icon::Push), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(15.0, 15.0)), theme::ACCENT_TEXT);
+                            icons::paint(ui.painter(), commands::icon(*cmd).unwrap_or(Icon::Push), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(15.0, 15.0)), commands::tone(*cmd).color());
                             let label = match cmd {
                                 Cmd::DeployUploadFile => t("Envoyer le fichier sur le serveur"),
                                 Cmd::DeployCompare => t("Comparer avec la version du serveur"),
@@ -11955,7 +12127,7 @@ fn edit_command(ctx: &egui::Context, doc: &mut Document, view: &mut EditorView, 
     true
 }
 
-fn overlay_frame() -> Frame {
+pub(crate) fn overlay_frame() -> Frame {
     Frame::new().fill(theme::SOLID).stroke(Stroke::new(1.0, theme::BORDER_STRONG)).corner_radius(CornerRadius::same(theme::RADIUS + 3)).inner_margin(Margin::same(10)).shadow(egui::Shadow {
         offset: [0, 16],
         blur: 40,
@@ -12388,6 +12560,17 @@ impl eframe::App for App {
                 crate::deployview::Request::Test(d) => self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(&ctx)).start(&d, crate::deploy::Op::Test),
                 crate::deployview::Request::Browse(d, dir) => self.deploy_worker.get_or_insert_with(|| crate::deploy::Worker::new(&ctx)).start(&d, crate::deploy::Op::Browse(dir)),
                 crate::deployview::Request::Saved => self.deploys = crate::deploy::Config::load(),
+                crate::deployview::Request::PickFolder(start) => {
+                    let prefs = crate::settings::FolderPrefs::load(&self.state);
+                    self.deploy_win.pick_from(crate::folderpick::FolderPick::to_choose(&start, &self.state.recent_projects, prefs.bookmarks));
+                }
+                // Les favoris sont ceux de « Ouvrir un projet » ; son filtre git ne change pas.
+                crate::deployview::Request::Bookmarks(bookmarks) => {
+                    let prefs = crate::settings::FolderPrefs { bookmarks, ..crate::settings::FolderPrefs::load(&self.state) };
+                    prefs.save();
+                    self.state.folder_bookmarks = prefs.bookmarks;
+                    self.state.save();
+                }
             }
         }
 
@@ -14016,9 +14199,9 @@ mod nav_tests {
             std::fs::create_dir_all(dir.join(format!("d{i}"))).unwrap();
         }
         let mut tree = Tree { reads_left: 1, ..Default::default() };
-        assert!(tree.children_soon(&dir).is_some_and(|c| c.len() == 3));
-        assert!(tree.children_soon(&dir.join("d0")).is_none());
-        assert!(tree.children_soon(&dir).is_some(), "déjà lu : sans budget");
+        assert!(tree.children_soon(&egui::Context::default(), &dir).is_some_and(|c| c.len() == 3));
+        assert!(tree.children_soon(&egui::Context::default(), &dir.join("d0")).is_none());
+        assert!(tree.children_soon(&egui::Context::default(), &dir).is_some(), "déjà lu : sans budget");
         let mut flat = Vec::new();
         tree.flat(&dir, &[], &mut flat);
         assert_eq!(flat.len(), 3);

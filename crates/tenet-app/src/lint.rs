@@ -200,17 +200,6 @@ impl Linter {
     }
 
     fn spawn(&mut self, ctx: &egui::Context, root: &Path, path: &Path, tool: &'static str, text: Option<String>, settings: &Settings) {
-        let Some(exe) = find_tool(tool, root, settings) else {
-            crate::tools::want_exe(tool, t("Analyse du code"));
-            let _ = self.tx.send(LintResult {
-                path: path.to_path_buf(),
-                source: tool,
-                diagnostics: Vec::new(),
-                error: Some(tr!("{} introuvable (réglage « tools » pour indiquer son chemin)", tool)),
-                ms: 0,
-            });
-            return;
-        };
         self.running.insert((path.to_path_buf(), tool), Instant::now());
         if tool == "ruff"
             && let Some(t) = &text
@@ -218,13 +207,20 @@ impl Linter {
             self.sent.insert(path.to_path_buf(), text_hash(t));
         }
         let (tx, ctx, root, path) = (self.tx.clone(), ctx.clone(), root.to_path_buf(), path.to_path_buf());
-        let memory = settings.phpstan_memory.clone();
+        let settings = settings.clone();
         let tyd = (tool == "ty").then(|| std::sync::Arc::clone(&self.tyd));
         std::thread::spawn(move || {
             let started = Instant::now();
+            let Some(exe) = find_tool(tool, &root, &settings) else {
+                crate::tools::want_exe(tool, t("Analyse du code"));
+                let error = Some(tr!("{} introuvable (réglage « tools » pour indiquer son chemin)", tool));
+                let _ = tx.send(LintResult { path, source: tool, diagnostics: Vec::new(), error, ms: 0 });
+                ctx.request_repaint();
+                return;
+            };
             // ty résident d'abord : la ligne de commande s'il ne peut pas servir.
             let resident = tyd.and_then(|pool| pool.check(&exe, &root, &path)).map(|v| Ok(finish_ty(&v, &path, &root, text.as_deref())));
-            let out = resident.unwrap_or_else(|| run_tool(tool, &exe, &root, &path, text.as_deref(), &memory));
+            let out = resident.unwrap_or_else(|| run_tool(tool, &exe, &root, &path, text.as_deref(), &settings.phpstan_memory));
             let (diagnostics, error) = match out {
                 Ok(d) => (d, None),
                 Err(e) => (Vec::new(), Some(e)),

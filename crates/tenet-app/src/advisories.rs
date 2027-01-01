@@ -440,6 +440,9 @@ fn check(root: &Path, force: bool) -> Result<Option<Report>, String> {
 pub struct Checker {
     rx: Option<Receiver<Result<Option<Report>, String>>>,
     started: Option<PathBuf>,
+    /// `composer.lock` existe-t-il ? Le projet, la recherche en cours (None : finie, il n'y est
+    /// pas) et son heure.
+    probe: Option<(PathBuf, Option<Receiver<bool>>, std::time::Instant)>,
     pub last: Option<Report>,
     /// La dernière vérification a été demandée (commande) : ses erreurs s'annoncent.
     pub forced: bool,
@@ -447,12 +450,30 @@ pub struct Checker {
 
 impl Checker {
     /// À appeler à chaque image : lance la vérification du projet une fois (si activée et si
-    /// `composer.lock` existe).
+    /// `composer.lock` existe : cherché sur un autre fil, au plus toutes les 30 s).
     pub fn ensure(&mut self, ctx: &egui::Context, root: &Path, enabled: bool) {
-        if !enabled || self.started.as_deref() == Some(root) || !root.join("composer.lock").is_file() {
+        if !enabled || self.started.as_deref() == Some(root) {
             return;
         }
-        self.start(ctx, root, false);
+        match &mut self.probe {
+            Some((r, rx, at)) if r == root => match rx {
+                Some(found) => match found.try_recv() {
+                    Ok(true) => {
+                        self.probe = None;
+                        self.start(ctx, root, false);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    _ => *rx = None,
+                },
+                None if at.elapsed() > std::time::Duration::from_secs(30) => self.probe = None,
+                None => {}
+            },
+            _ => {
+                let lock = root.join("composer.lock");
+                let rx = crate::offdisk::read(Some(ctx), move || lock.is_file(), |found| *found);
+                self.probe = Some((root.to_path_buf(), Some(rx), std::time::Instant::now()));
+            }
+        }
     }
 
     /// Relance tout de suite, sans le cache (commande « Vérifier les failles des dépendances »).

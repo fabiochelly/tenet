@@ -23,6 +23,7 @@ pub const TEXT: Color32 = rgb(0xededf0);
 pub const TEXT_DIM: Color32 = rgb(0x9b9da6);
 pub const FAINT: Color32 = rgb(0x7f828c);
 pub const ACCENT: Color32 = rgb(0x7480ee);
+pub const ACCENT_TEXT: Color32 = rgb(0xa3abff);
 /// Fond du bouton principal, sous un texte blanc.
 pub const ACCENT_FILL: Color32 = rgb(0x5e6ad2);
 pub const GREEN: Color32 = rgb(0x4cc38a);

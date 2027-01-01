@@ -679,11 +679,11 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::GotoMember | Cmd::PrevMember | Cmd::NextMember => I::Code,
         Cmd::GotoLine => I::GotoLine,
         Cmd::GotoDeclaration => I::Goto,
-        Cmd::GotoImplementation => I::IjInterface,
-        Cmd::GotoSuper => I::IjClassAbstract,
+        Cmd::GotoImplementation => I::Goto,
+        Cmd::GotoSuper => I::ArrowUp,
         Cmd::GotoTypeDeclaration => I::IjClass,
         Cmd::TypeHierarchy => I::IjClassAbstract,
-        Cmd::CallHierarchy => I::IjMethod,
+        Cmd::CallHierarchy => I::IjStructure,
         Cmd::NextTab | Cmd::PrevTab => I::FileText,
         Cmd::SplitRight => I::Columns,
         Cmd::SplitDown => I::Rows,
@@ -713,8 +713,9 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::MoveClass => I::FilePlus,
         Cmd::Generate | Cmd::InsertTemplate | Cmd::SurroundWith | Cmd::EmmetExpand | Cmd::ToggleEmmet => I::Code,
         Cmd::SafeDelete => I::Trash,
-        Cmd::PullMembersUp | Cmd::PushMembersDown => I::IjClassAbstract,
-        Cmd::ExtractInterface => I::IjInterface,
+        Cmd::PullMembersUp => I::ArrowUp,
+        Cmd::PushMembersDown => I::FillDown,
+        Cmd::ExtractInterface => I::Extract,
         Cmd::OptimizeImports | Cmd::ImportClass => I::Rows,
         Cmd::EditTemplates => I::Edit,
         Cmd::NavBack => I::Undo,
@@ -756,11 +757,60 @@ pub fn icon(cmd: Cmd) -> Option<crate::icons::Icon> {
         Cmd::RunScript | Cmd::RunFile => I::Bolt,
         Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests => I::Bolt,
         Cmd::ToggleTests => I::IjTestRoot,
-        Cmd::Debug | Cmd::DebugListen | Cmd::DebugCheck | Cmd::ToggleBreakpoint | Cmd::DebugResume | Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugStop | Cmd::DebugRestart | Cmd::DebugRunToCursor | Cmd::DebugEvaluate | Cmd::DebugAddWatch | Cmd::ToggleDebug => I::Bolt,
+        Cmd::Debug | Cmd::DebugListen | Cmd::DebugCheck | Cmd::ToggleBreakpoint | Cmd::DebugResume | Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugRunToCursor | Cmd::DebugEvaluate | Cmd::DebugAddWatch | Cmd::ToggleDebug => I::Bolt,
+        Cmd::DebugStop => I::Stop,
+        Cmd::DebugRestart => I::RotateCw,
         Cmd::Guide => I::Help,
         Cmd::SlowLog => I::Bolt,
         Cmd::About => I::Info,
     })
+}
+
+/// Le genre d'une commande : la couleur de son icône dans les menus. Sans cas par défaut : une
+/// nouvelle commande doit choisir le sien.
+pub fn tone(cmd: Cmd) -> crate::widgets::Tone {
+    use crate::widgets::Tone as T;
+    match cmd {
+        // Ouvre, montre, cherche, va à, sélectionne.
+        Cmd::OpenFile | Cmd::OpenProject | Cmd::ReopenTab | Cmd::Palette | Cmd::Guide | Cmd::QuickDoc | Cmd::ParameterInfo => T::See,
+        Cmd::Find | Cmd::FindNext | Cmd::FindPrev | Cmd::FindInProject | Cmd::FindUsages | Cmd::PeekDefinition | Cmd::PeekUsages => T::See,
+        Cmd::SelectAll | Cmd::ExpandSelection | Cmd::ShrinkSelection | Cmd::NextOccurrence | Cmd::AllOccurrences | Cmd::CursorAbove | Cmd::CursorBelow | Cmd::ColumnMode => T::See,
+        Cmd::GotoFile | Cmd::GotoSymbol | Cmd::GotoMember | Cmd::GotoLine | Cmd::GotoDeclaration | Cmd::GotoImplementation | Cmd::GotoSuper | Cmd::GotoTypeDeclaration => T::See,
+        Cmd::PrevMember | Cmd::NextMember | Cmd::NextProblem | Cmd::PrevProblem | Cmd::NextTab | Cmd::PrevTab | Cmd::NextGroup | Cmd::NavBack | Cmd::NavForward => T::See,
+        Cmd::ToggleBookmark | Cmd::ShowBookmarks | Cmd::OpenMultibuffer | Cmd::MultibufferProblems | Cmd::MultibufferChanges => T::See,
+        Cmd::ToggleTree | Cmd::ShowRemote | Cmd::ShowChanges | Cmd::ShowStructure | Cmd::ShowTodo | Cmd::ToggleProblems | Cmd::ProjectProblems | Cmd::ToggleTests | Cmd::ToggleDebug => T::See,
+        Cmd::ToggleSeparators | Cmd::SoftWrap | Cmd::ToggleStickyScroll | Cmd::ToggleMinimap | Cmd::MarkdownPreview | Cmd::HexEdit | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => T::See,
+        Cmd::SplitRight | Cmd::SplitDown | Cmd::MoveTabToOtherGroup => T::See,
+        Cmd::Terminal | Cmd::ExternalTerminal | Cmd::Databases | Cmd::Docker | Cmd::DebugEvaluate | Cmd::SlowLog | Cmd::About => T::See,
+        // Ajoute, enregistre, lance.
+        Cmd::NewFile | Cmd::Save | Cmd::SaveAs | Cmd::SaveAll | Cmd::Duplicate => T::Add,
+        Cmd::Complete | Cmd::Generate | Cmd::SurroundWith | Cmd::InsertTemplate | Cmd::EmmetExpand | Cmd::ImportClass => T::Add,
+        Cmd::GitCommit | Cmd::GitAdd | Cmd::GitContinue => T::Add,
+        Cmd::HttpRun | Cmd::RunScript | Cmd::RunFile | Cmd::RunTestsFile | Cmd::RerunTests | Cmd::RerunFailedTests => T::Add,
+        Cmd::Debug | Cmd::DebugListen | Cmd::DebugResume | Cmd::DebugStepOver | Cmd::DebugStepInto | Cmd::DebugStepOut | Cmd::DebugRestart | Cmd::DebugRunToCursor | Cmd::DebugAddWatch | Cmd::ToggleBreakpoint => T::Add,
+        // Modifie, annule.
+        Cmd::Undo | Cmd::Redo | Cmd::ToggleComment | Cmd::Replace | Cmd::ReplaceInProject => T::Edit,
+        Cmd::JoinLines | Cmd::ToggleCase | Cmd::ToggleNameStyle | Cmd::StringManipulation | Cmd::ShowIntentions | Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::Indent | Cmd::Outdent => T::Edit,
+        Cmd::Rename | Cmd::Reformat | Cmd::OptimizeImports | Cmd::EditTemplates | Cmd::ChangeSignature => T::Edit,
+        Cmd::ExtractVariable | Cmd::ExtractConstant | Cmd::ExtractMethod | Cmd::ExtractInterface | Cmd::InlineVariable | Cmd::InlineMethod => T::Edit,
+        Cmd::MoveClass | Cmd::PullMembersUp | Cmd::PushMembersDown => T::Edit,
+        Cmd::GitShelve | Cmd::GitShelf | Cmd::GitRebase => T::Edit,
+        // Compare, historique, structure, analyse, IA.
+        Cmd::DiffHead | Cmd::CompareWith | Cmd::CompareFolders | Cmd::DeployCompare => T::Structure,
+        Cmd::RecentFiles | Cmd::RecentLocations | Cmd::LocalHistory | Cmd::FileHistory | Cmd::GitLog | Cmd::GitOperations | Cmd::ToggleBlame => T::Structure,
+        Cmd::TypeHierarchy | Cmd::CallHierarchy | Cmd::SqlDatabase => T::Structure,
+        Cmd::Analyze | Cmd::CheckAdvisories | Cmd::SecurityAudit | Cmd::DebugCheck => T::Structure,
+        Cmd::ClaudeCode | Cmd::AiExplain | Cmd::AiFixSelection | Cmd::AiSecurity | Cmd::AgentAsk => T::Structure,
+        // Envoie, récupère, installe.
+        Cmd::GitPush | Cmd::GitPull | Cmd::InstallServers | Cmd::Tools => T::Transfer,
+        Cmd::Deployments | Cmd::DeployMenu | Cmd::DeployUploadChanged | Cmd::DeployUploadFile | Cmd::DeployDownloadFile => T::Transfer,
+        // Copie, ferme, replie, règle.
+        Cmd::Cut | Cmd::Copy | Cmd::Paste | Cmd::CopyPath | Cmd::CloseTab | Cmd::CloseGroup | Cmd::Quit => T::Plain,
+        Cmd::Fold | Cmd::Unfold | Cmd::FoldAll | Cmd::UnfoldAll => T::Plain,
+        Cmd::Settings | Cmd::Keymap | Cmd::Reindex | Cmd::PhpstanBootstrap | Cmd::ProjectIcon | Cmd::ToggleEmmet => T::Plain,
+        // Détruit, arrête.
+        Cmd::DeleteLine | Cmd::SafeDelete | Cmd::GitAbort | Cmd::DebugStop => T::Danger,
+    }
 }
 
 /// Le groupe d'une commande (le titre de son menu), pour la palette.

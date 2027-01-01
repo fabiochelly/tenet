@@ -54,6 +54,8 @@ pub struct FolderPick {
     follow: bool,
     /// Les lignes montrées à l'image précédente.
     seen: std::ops::Range<usize>,
+    /// Pour désigner un dossier, pas ouvrir un projet : ni nouvelle fenêtre, ni filtre git.
+    choosing: bool,
 }
 
 fn home() -> PathBuf {
@@ -61,7 +63,7 @@ fn home() -> PathBuf {
 }
 
 /// `~/x` → `/home/u/x`.
-fn expand(text: &str) -> PathBuf {
+pub(crate) fn expand(text: &str) -> PathBuf {
     let text = text.trim();
     match text.strip_prefix('~') {
         Some(rest) => PathBuf::from(format!("{}{rest}", home().display())),
@@ -241,8 +243,18 @@ impl FolderPick {
                 places.push(p);
             }
         }
-        let mut me = Self { top: h, expanded: HashSet::new(), children: HashMap::new(), selected: start.to_path_buf(), typed: String::new(), show_hidden: true, reveal: true, focus_field: true, rows: None, git: HashMap::new(), places, follow: false, seen: 0..0, bookmarks, git_only, dirty: false, git_gen: 0, touched: false, ctx: None };
+        let mut me = Self { top: h, expanded: HashSet::new(), children: HashMap::new(), selected: start.to_path_buf(), typed: String::new(), show_hidden: true, reveal: true, focus_field: true, rows: None, git: HashMap::new(), places, follow: false, seen: 0..0, bookmarks, git_only, dirty: false, git_gen: 0, touched: false, ctx: None, choosing: false };
         me.go(start);
+        me
+    }
+
+    /// Le même dialogue pour désigner un dossier depuis une autre fenêtre (déploiements), dont
+    /// il passe au-dessus.
+    pub fn to_choose(start: &Path, recent: &[PathBuf], bookmarks: Vec<PathBuf>) -> Self {
+        let mut me = Self { choosing: true, ..Self::new(start, recent, bookmarks, false) };
+        // Le dossier de départ est déroulé : on vient le plus souvent choisir dedans.
+        me.expanded.insert(start.to_path_buf());
+        me.rows = None;
         me
     }
 
@@ -355,6 +367,9 @@ impl FolderPick {
     pub fn show(&mut self, ctx: &egui::Context, frame: egui::Frame) -> Option<Outcome> {
         let mut outcome = None;
         if self.ctx.is_none() {
+            if self.choosing {
+                ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("folderpick")));
+            }
             self.ctx = Some(ctx.clone());
             self.rows = None;
         }
@@ -444,10 +459,13 @@ impl FolderPick {
         let width = (screen.width() - 60.0).clamp(420.0, 720.0);
         let height = (screen.height() * 0.62).clamp(260.0, 640.0);
         let resp = egui::Area::new(egui::Id::new("folderpick")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, screen.height() * 0.12)).order(egui::Order::Foreground).show(ctx, |ui| {
+            if self.choosing {
+                widgets::capture_input(ui);
+            }
             frame.inner_margin(14).show(ui, |ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                ui.label(RichText::new(t("Ouvrir un projet")).font(widgets::medium(15.0)).color(theme::TEXT));
+                ui.label(RichText::new(if self.choosing { t("Choisir un dossier local") } else { t("Ouvrir un projet") }).font(widgets::medium(15.0)).color(theme::TEXT));
                 // ~, /, le chemin.
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("~").monospace()).on_hover_text(t("Dossier personnel")).clicked() {
@@ -488,11 +506,13 @@ impl FolderPick {
 
                 });
                 ui.horizontal(|ui| {
-                    if crate::widgets::checkbox(ui, &mut self.git_only, t("Avec git seulement")).on_hover_text(t("Seulement les dossiers qui contiennent un dépôt git, à n'importe quelle profondeur")).changed() {
-                        self.rows = None;
-                        self.dirty = true;
+                    if !self.choosing {
+                        if crate::widgets::checkbox(ui, &mut self.git_only, t("Avec git seulement")).on_hover_text(t("Seulement les dossiers qui contiennent un dépôt git, à n'importe quelle profondeur")).changed() {
+                            self.rows = None;
+                            self.dirty = true;
+                        }
+                        ui.add_space(12.0);
                     }
-                    ui.add_space(12.0);
                     let toggled = crate::widgets::checkbox(ui, &mut self.show_hidden, t("Dossiers cachés")).changed();
                     if toggled {
                         self.rows = None;
@@ -547,7 +567,8 @@ impl FolderPick {
                             self.focus_field = true;
                         }
                         r.context_menu(|ui| {
-                            if ui.button(t("Retirer des favoris")).clicked() {
+                            crate::widgets::width(ui, 220.0);
+                            if crate::widgets::Item::new(t("Retirer des favoris")).icon(Some(crate::icons::Icon::Cross)).show(ui).clicked() {
                                 remove = Some(p.clone());
                                 ui.close();
                             }
@@ -597,14 +618,15 @@ impl FolderPick {
                 });
                 });
                 });
-                ui.label(RichText::new(t("↑↓ : choisir  ·  → ← : dérouler, replier  ·  Entrée ou double-clic : ouvrir  ·  Maj : nouvelle fenêtre  ·  Ctrl-D : favori")).size(11.5).color(theme::FAINT));
+                let help = if self.choosing { t("↑↓ : choisir  ·  → ← : dérouler, replier  ·  Entrée ou double-clic : valider  ·  Ctrl-D : favori") } else { t("↑↓ : choisir  ·  → ← : dérouler, replier  ·  Entrée ou double-clic : ouvrir  ·  Maj : nouvelle fenêtre  ·  Ctrl-D : favori") };
+                ui.label(RichText::new(help).size(11.5).color(theme::FAINT));
                 ui.add_space(4.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ok = self.selected.is_dir();
-                    if ui.add_enabled_ui(ok, |ui| widgets::action_button(ui, t("Ouvrir"), false)).inner.clicked() {
+                    if ui.add_enabled_ui(ok, |ui| widgets::action_button(ui, if self.choosing { t("Choisir ce dossier") } else { t("Ouvrir") }, false)).inner.clicked() {
                         outcome = Some(Outcome::Open(self.selected.clone(), false));
                     }
-                    if ui.add_enabled_ui(ok, |ui| widgets::action_button(ui, t("Nouvelle fenêtre"), false)).inner.clicked() {
+                    if !self.choosing && ui.add_enabled_ui(ok, |ui| widgets::action_button(ui, t("Nouvelle fenêtre"), false)).inner.clicked() {
                         outcome = Some(Outcome::Open(self.selected.clone(), true));
                     }
                     if widgets::action_button(ui, t("Annuler"), false).clicked() {

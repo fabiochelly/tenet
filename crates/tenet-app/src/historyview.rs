@@ -12,9 +12,10 @@ use tenet_core::diff::{ChangeKind, LineChange, line_changes};
 use tenet_core::{Document, Highlight, Language};
 use egui::{Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::editor::{Metrics, layout_line};
+use crate::editor::Metrics;
 use crate::i18n::{t, tr};
 use crate::icons;
+use crate::textsel::{self, TextSel};
 use crate::{theme, widgets};
 
 type Spans = Vec<(usize, usize, Highlight)>;
@@ -84,6 +85,8 @@ pub struct HistoryTab {
     pub close_request: bool,
     /// Ligne en haut de l'éditeur : la version passée s'ouvre au même endroit.
     pub anchor: f32,
+    /// Le texte choisi dans la version affichée.
+    sel: TextSel,
 }
 
 type Slot<T> = Arc<std::sync::Mutex<Option<T>>>;
@@ -160,6 +163,7 @@ impl HistoryTab {
             reload_at: None,
             close_request: false,
             anchor: 0.0,
+            sel: TextSel::default(),
         };
         tab
     }
@@ -264,6 +268,7 @@ impl HistoryTab {
                 self.target = self.anchor;
             }
             self.selected = i;
+            self.sel.clear();
             if i > 0 {
                 self.focus_step(false);
             }
@@ -283,6 +288,17 @@ impl HistoryTab {
         self.selected > 0
     }
 
+    /// « Copier » et « Tout sélectionner » des menus, sur la version affichée.
+    pub fn copy(&self, ctx: &egui::Context) {
+        let lines = &self.entries[self.selected].lines;
+        self.sel.copy(ctx, &|l| lines.get(l).map(String::as_str));
+    }
+
+    pub fn select_all(&mut self) {
+        let lines = &self.entries[self.selected].lines;
+        self.sel.select_all(lines.len(), &|l| lines.get(l).map(String::as_str));
+    }
+
     /// Le fichier vient d'être enregistré : la frise relit ses versions (la copie s'écrit sur un
     /// autre fil, d'où le délai).
     pub fn saved(&mut self) {
@@ -291,6 +307,7 @@ impl HistoryTab {
 
     /// Revient à la version actuelle.
     pub fn back_to_now(&mut self) {
+        self.sel.clear();
         self.selected = 0;
     }
 
@@ -465,7 +482,8 @@ impl HistoryTab {
             self.select(self.selected - 1);
         }
         if escape {
-            self.select(0);
+            // D'abord la sélection, puis la version.
+            if self.sel.range().is_some() { self.sel.clear() } else { self.select(0) }
         }
         if up {
             self.target -= 3.0;
@@ -551,6 +569,9 @@ impl HistoryTab {
             return;
         };
         let lines = self.entries[i].lines.clone();
+        let resp = ui.interact(body, ui.scope_id().with("history-text"), Sense::click_and_drag());
+        let no_breaks = tenet_core::wrap::Breaks::default();
+        let mut drawn = Vec::new();
         let step_fill = theme::mix(theme::EDITOR_BG, theme::ACCENT, 0.13);
         for line in first..last {
             let y = body.top() + 4.0 + (line as f32 - first as f32 - frac) * row_h;
@@ -573,10 +594,15 @@ impl HistoryTab {
             }
             pt.text(pos2(code_x - 16.0, y + row_h / 2.0), Align2::RIGHT_CENTER, (line + 1).to_string(), m.font.clone(), if r.step.get(line).copied().unwrap_or(false) { theme::MUTED } else { theme::LINE_NUMBER });
             let spans = r.spans.get(&line).map_or(&[][..], |v| v.as_slice());
-            let laid = layout_line(ui, m, &lines[line], spans);
-            let origin = pos2(code_x + 8.0 - self.hscroll, y + (row_h - laid.galley.size().y) / 2.0);
-            pt.with_clip_rect(Rect::from_min_max(pos2(code_x, clip.top()), clip.max)).galley(origin, laid.galley, theme::CODE_TEXT);
+            let from = (self.hscroll / m.char_w) as usize;
+            let d = textsel::lay(ui, m, line, &lines[line], spans, &no_breaks, pos2(code_x + 8.0 - self.hscroll, y), from..from + (body.width() / m.char_w) as usize, (body.top(), body.bottom()));
+            d.paint(&pt.with_clip_rect(Rect::from_min_max(pos2(code_x, clip.top()), clip.max)), Some(&self.sel));
+            drawn.push(d);
         }
+        let line = |l: usize| lines.get(l).map(String::as_str);
+        self.target += self.sel.mouse(ui, &resp, body, &drawn, &line);
+        self.sel.keys(&ctx, total, &line);
+        self.sel.menu(&resp, total, &line);
         if total > 0 && r.gone_before.binary_search(&total).is_ok() {
             let y = body.top() + 4.0 + (total as f32 - first as f32 - frac) * row_h;
             pt.add(egui::Shape::convex_polygon(vec![pos2(code_x - 11.0, y - 4.0), pos2(code_x - 5.0, y), pos2(code_x - 11.0, y + 4.0)], theme::GIT_DELETED, Stroke::NONE));
@@ -777,6 +803,7 @@ mod tests {
             reload_at: None,
             close_request: false,
             anchor: 0.0,
+            sel: TextSel::default(),
         };
         tab.render(1);
         tab.render(2);
@@ -810,5 +837,23 @@ mod tests {
         let r = &tab.cache[&1];
         assert_eq!((r.added, r.removed, r.first_step), (1, 1, Some(50_000)));
         assert_eq!(tab.scroll, 50_000.0 - 6.0);
+    }
+
+    #[test]
+    fn text_of_a_past_version_is_copied() {
+        let mut tab = HistoryTab::new(PathBuf::from("/nulle/part/x.txt"), "un\nDEUX\ntrois", 0);
+        tab.entries.push(Entry { ms: Some(1), bytes: 13, lines: Arc::new(lines_of("un\ndeux\ntrois")) });
+        tab.select(1);
+        let mut d = crate::textsel::drive::Driver::new(vec2(800.0, 400.0));
+        let mut view = |ui: &mut Ui| {
+            let m = Metrics::new(ui, 13.0, 1.5);
+            tab.target = 0.0;
+            tab.body(ui, &m, false, Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0)));
+        };
+        assert_eq!(d.drag_copy(pos2(2.0, 10.0), pos2(700.0, 34.0), &mut view).as_deref(), Some("un\ndeux"));
+        // Ctrl-A prend toute la version.
+        let all = egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+        d.frame(vec![all], &mut view);
+        assert_eq!(d.frame(vec![egui::Event::Copy], &mut view).as_deref(), Some("un\ndeux\ntrois"));
     }
 }

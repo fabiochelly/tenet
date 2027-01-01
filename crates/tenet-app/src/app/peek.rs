@@ -182,6 +182,15 @@ impl App {
     }
 
     pub(super) fn peek_usages_of(&mut self, ctx: &egui::Context, from: From) {
+        if let Some((name, hits)) = self.local_const_usages(from.pos) {
+            if hits.is_empty() {
+                self.message = Some((t("Aucun usage trouvé").into(), false));
+                return;
+            }
+            let locs = self.hit_locs(&hits);
+            self.multibuffer_at(tr!("Usages de « {} »", name), Origin::Search, locs, HashMap::new(), Some(Plan { from, whole: false }));
+            return;
+        }
         if let Some((target, label)) = self.usage_target(from.pos) {
             let Some(job) = self.usages_job(ctx, target) else { return };
             self.peeks.usages = Some((from, tr!("Usages de « {} »", label), job));

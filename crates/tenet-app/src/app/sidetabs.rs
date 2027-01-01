@@ -202,7 +202,7 @@ impl App {
                 if k == 1 {
                     widgets::sep(ui);
                 }
-                if widgets::Item::new(label).icon(Some(icon)).show(ui).clicked() {
+                if widgets::Item::new(label).icon(Some(icon)).tone(commands::tone(cmd)).show(ui).clicked() {
                     pick = Some(cmd);
                     ui.close();
                 }
@@ -214,7 +214,7 @@ impl App {
             ui.label(RichText::new(format!("{name} · {status}")).size(11.5).color(theme::MUTED));
             ui.add_space(2.0);
             let can = state == ModelState::Ready && !running;
-            if widgets::Item::new(t("Décharger le modèle (libère la mémoire)")).icon(Some(Icon::Trash)).enabled(can).show(ui).clicked() {
+            if widgets::Item::new(t("Décharger le modèle (libère la mémoire)")).icon(Some(Icon::Trash)).tone(widgets::Tone::Plain).enabled(can).show(ui).clicked() {
                 crate::agent::unload();
                 ui.close();
             }

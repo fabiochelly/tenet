@@ -258,7 +258,8 @@ struct Shared {
 pub struct Runtime {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
-    mapper: Option<Arc<Mapper>>,
+    /// Fait par le fil du suivi (il lit les fichiers compose du projet).
+    mapper: Arc<std::sync::OnceLock<Arc<Mapper>>>,
     pub hits: Vec<Hit>,
     seq: u64,
     /// (fichier, ligne, message) oubliés : ne reviennent pas, même relus.
@@ -279,12 +280,13 @@ impl Runtime {
     pub fn start(&mut self, ctx: &egui::Context, root: &Path, log: &str) {
         self.stop.store(true, Ordering::Relaxed);
         *self = Self::default();
-        let mapper = Arc::new(Mapper::for_project(root));
-        self.mapper = Some(mapper.clone());
+        let slot = self.mapper.clone();
         let (shared, stop, ctx, root) = (self.shared.clone(), self.stop.clone(), ctx.clone(), root.to_path_buf());
         let log = log.trim().to_string();
         let _ = std::thread::Builder::new().name("tenet-runtime".into()).spawn(move || {
             crate::platform::background_thread();
+            let mapper = Arc::new(Mapper::for_project(&root));
+            let _ = slot.set(mapper.clone());
             let file = if log.is_empty() { find_log_file(&root) } else { Some(if Path::new(&log).is_absolute() { PathBuf::from(&log) } else { root.join(&log) }) };
             let local = |p: &str| mapper.map(p).is_some();
             match file {
@@ -330,7 +332,7 @@ impl Runtime {
     /// Les nouvelles erreurs : rangées par fichier et ligne. Renvoie les fichiers touchés.
     pub fn poll(&mut self) -> Vec<PathBuf> {
         let raws = std::mem::take(&mut self.shared.lock().unwrap().raws);
-        let Some(mapper) = self.mapper.clone() else { return Vec::new() };
+        let Some(mapper) = self.mapper.get().cloned() else { return Vec::new() };
         let mut touched = Vec::new();
         let mut lines: HashMap<PathBuf, Vec<String>> = HashMap::new();
         for r in raws {
@@ -619,7 +621,7 @@ mod tests {
         let root = crate::platform::canonical(&root);
         let file = root.join("a.php");
         let mut rt = Runtime::default();
-        rt.mapper = Some(Arc::new(Mapper::new(&root, vec![("/var/www".into(), root.clone())])));
+        let _ = rt.mapper.set(Arc::new(Mapper::new(&root, vec![("/var/www".into(), root.clone())])));
         let raw = Raw { level: Level::Warning, message: "Undefined variable $y".into(), path: "/var/www/a.php".into(), line: 3, when: Some("10:00".into()) };
         rt.shared.lock().unwrap().raws = vec![raw.clone(), Raw { when: Some("10:05".into()), ..raw.clone() }];
         assert_eq!(rt.poll(), vec![file.clone()]);

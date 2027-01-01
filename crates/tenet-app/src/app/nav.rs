@@ -5,6 +5,7 @@
 //! `tenet_core::typeinfer`.
 
 use super::*;
+use tenet_core::constdecl::ConstDecl;
 use tenet_core::hierarchy::{Family, Hierarchy, Item, Mark, MemberDecl, MethodTarget, ProjectTypes, TypeKind};
 use tenet_core::typeinfer::{Infer, Sym};
 
@@ -646,9 +647,57 @@ pub(super) fn targets_ui(ctx: &egui::Context, title: &str, items: &[Target], sel
 }
 
 impl App {
+    /// La constante déclarée à `pos` (`const x = …`), si le curseur est sur son nom.
+    pub(super) fn const_declared_at(&mut self, pos: usize) -> Option<ConstDecl> {
+        let t = self.editor()?;
+        let w = t.doc.word_at(pos);
+        let name = t.doc.rope.char_to_byte(w.start)..t.doc.rope.char_to_byte(w.end);
+        let tree = t.doc.tree();
+        tenet_core::constdecl::declared_at(t.doc.language, tree.as_ref().map(|t| t.root_node()), &t.doc.rope.to_string(), name)
+    }
+
+    /// Sur la déclaration d'une constante que seul ce fichier voit : son nom et ses usages.
+    pub(super) fn local_const_usages(&mut self, pos: usize) -> Option<(String, Vec<crate::search::Hit>)> {
+        let Some(ConstDecl::Local(uses)) = self.const_declared_at(pos) else { return None };
+        let root = self.root.clone();
+        let t = self.editor()?;
+        let path = t.doc.path.as_ref()?;
+        let path = path.strip_prefix(&root).unwrap_or(path).to_path_buf();
+        let name = t.doc.rope.slice(t.doc.word_at(pos)).to_string();
+        let len = name.chars().count();
+        let mut hits: Vec<(tenet_core::usages::UsageKind, crate::search::Hit)> = Vec::new();
+        for (r, kind) in uses {
+            let (line, col) = t.doc.line_col(t.doc.rope.byte_to_char(r.start));
+            match hits.iter_mut().find(|(k, h)| *k == kind && h.line == line) {
+                Some((_, h)) => h.ranges.push((col, col + len)),
+                None => {
+                    let text = t.doc.line_text(line).trim_end_matches(['\r', '\n']).to_string();
+                    let group = Some(crate::usagesearch::group_label(kind, tenet_core::usages::Match::Yes));
+                    hits.push((kind, crate::search::Hit { path: path.clone(), line, col, text, ranges: vec![(col, col + len)], repl: Vec::new(), group }));
+                }
+            }
+        }
+        // Par genre, comme les usages du projet ; l'ordre des lignes est gardé.
+        hits.sort_by_key(|(k, _)| *k as usize);
+        Some((name, hits.into_iter().map(|(_, h)| h).collect()))
+    }
+
+    /// Ouvre un onglet de résultats pour des usages déjà trouvés dans le fichier.
+    pub(super) fn show_local_usages(&mut self, ctx: &egui::Context, name: String, hits: Vec<crate::search::Hit>) {
+        let q = crate::search::Query { text: name.clone(), case: true, word: true, ..Default::default() };
+        let title = tr!("Usages de « {} » dans ce fichier", name);
+        let job = crate::search::job_all(ctx, move |_| hits);
+        self.push_tab(Tab::Search(Box::new(SearchTab { query: name, job, selected: 0, replace: None, replaced: None, q, title: Some(title), auto_apply: false, view: Default::default() })));
+        self.active = self.tabs.len() - 1;
+    }
+
     /// La cible d'une recherche d'usages à la position `pos` (caractères) : None pour une
     /// variable, ou sans index (recherche de texte à la place).
     pub(super) fn usage_target(&mut self, pos: usize) -> Option<(crate::usagesearch::Target, String)> {
+        // Une constante PHP hors classe n'est pas un membre : recherche de texte.
+        if self.const_declared_at(pos) == Some(ConstDecl::Project) && self.editor().is_some_and(|t| t.doc.language == tenet_core::Language::Php) {
+            return None;
+        }
         use tenet_core::usages::{MemberFilter, Want};
         self.with_infer(Some(pos), |inf, root, byte, h, family, rel| {
             let sym = inf.symbol_at(root, byte)?;
@@ -887,6 +936,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::app::Tab;
     use super::super::bench::Harness;
     use crate::commands::Cmd;
     use std::time::Duration;
@@ -1012,6 +1062,50 @@ bar();
         h.cmd(Cmd::GotoDeclaration);
         h.settle(Duration::from_secs(2));
         assert_eq!(line(&mut h), 3, "$this->base_convert ne mène pas à la méthode");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ctrl-clic sur le nom d'une constante déclarée (`const x = …`) : ses usages. Locale, dans
+    /// sa portée ; exportée ou PHP hors classe, dans le projet ; de classe PHP, par type.
+    #[test]
+    fn const_declaration_leads_to_usages() {
+        let dir = std::env::temp_dir().join(format!("tenet-const-usages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("a.js", "import './z.js';\nexport const shared = 1;\nfunction run() {\n  const x = 2;\n  return x + x;\n}\nfunction other(x) {\n  return x;\n}\n"),
+            ("b.js", "import { shared } from './a.js';\nconsole.log(shared);\n"),
+            ("c.php", "<?php\nconst LIMIT = 3;\nclass Box\n{\n    const SIZE = 4;\n    function f() { return self::SIZE + LIMIT; }\n}\nclass Bag\n{\n    const SIZE = 5;\n    function f() { return self::SIZE; }\n}\n"),
+        ];
+        for (n, s) in files {
+            std::fs::write(dir.join(n), s).unwrap();
+        }
+        let mut h = Harness::new(&dir, None);
+        h.settle(Duration::from_secs(10));
+        let mut usages = |file: &str, line: usize, name: &str| -> Vec<(String, usize)> {
+            h.open(&dir.join(file));
+            h.settle(Duration::from_secs(5));
+            let t = h.app.editor().unwrap();
+            let col = t.doc.line_text(line).find(name).unwrap();
+            let p = t.doc.pos(line, col);
+            t.doc.set_cursor(p, false);
+            h.cmd(Cmd::GotoDeclaration);
+            for _ in 0..100 {
+                h.settle(Duration::from_millis(50));
+                if matches!(&h.app.tabs[h.app.active], Tab::Search(s) if s.job.shared.lock().unwrap().done) {
+                    break;
+                }
+            }
+            let Tab::Search(s) = &h.app.tabs[h.app.active] else { panic!("{name} : pas d'onglet d'usages") };
+            let mut v: Vec<(String, usize)> = s.job.shared.lock().unwrap().items.iter().map(|h| (h.path.display().to_string(), h.line)).collect();
+            v.sort();
+            v
+        };
+        let at = |v: &[(&str, usize)]| v.iter().map(|(p, l)| (p.to_string(), *l)).collect::<Vec<_>>();
+        assert_eq!(usages("a.js", 3, "x"), at(&[("a.js", 4)]));
+        assert_eq!(usages("a.js", 1, "shared"), at(&[("a.js", 1), ("b.js", 0), ("b.js", 1)]));
+        assert_eq!(usages("c.php", 4, "SIZE"), at(&[("c.php", 5)]));
+        assert_eq!(usages("c.php", 1, "LIMIT"), at(&[("c.php", 1), ("c.php", 5)]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

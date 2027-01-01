@@ -293,15 +293,6 @@ impl Session {
         self.spawn(async move { Msg::Databases(server.databases().await) });
     }
 
-    /// After a structure change: the tables of `db` read again.
-    pub fn reload_tables(&mut self, db: &str) {
-        if let Some(d) = self.catalog.databases.iter_mut().find(|d| d.name == db) {
-            d.tables = None;
-        }
-        self.loading.remove(db);
-        self.load_tables(db);
-    }
-
     pub fn load_tables(&mut self, db: &str) {
         if self.catalog.loaded(db) || !self.loading.insert(db.to_string()) {
             return;

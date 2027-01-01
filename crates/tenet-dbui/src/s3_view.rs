@@ -17,6 +17,7 @@ use tenet_db::sql::complete::group_digits;
 use tenet_db::vault::Vault;
 
 use super::{App, Toast};
+use crate::menu::{self, Tone};
 use crate::icons::{self, Icon};
 use crate::theme;
 use crate::view::{contains_ci, natural};
@@ -1050,9 +1051,12 @@ impl S3Session {
                     menu = Some((k, i));
                 }
                 resp.context_menu(|ui| {
-                    if o.prefix && ui.button("Ouvrir").clicked() {
-                        *act = Some(Act::Open(o.key.clone()));
-                        ui.close();
+                    menu::width(ui, 240.0);
+                    if o.prefix {
+                        if menu::item(ui, Icon::FolderOpen, Tone::See, "Ouvrir", "") {
+                            *act = Some(Act::Open(o.key.clone()));
+                        }
+                        menu::sep(ui);
                     }
                     self.menu(ui, act);
                 });
@@ -1090,22 +1094,24 @@ impl S3Session {
         let of = |prefix: bool| self.selected.iter().any(|i| self.rows.get(*i as usize).is_some_and(|o| o.prefix == prefix));
         let (folders, files) = (of(true), of(false));
         let writable = !self.account.read_only;
-        let mut item = |ui: &mut Ui, shown: bool, label: &str, a: Act| {
-            if shown && ui.button(label).clicked() {
+        let mut item = |ui: &mut Ui, icon: Icon, tone: Tone, label: &str, keys: &str, a: Act| {
+            if menu::item(ui, icon, tone, label, keys) {
                 *act = Some(a);
-                ui.close();
             }
         };
-        item(ui, true, "Télécharger…", Act::Download);
-        item(ui, files, "Lien de téléchargement…", Act::Link);
-        item(ui, true, if !files { "Calculer la taille" } else if !folders { "Lire l'accès" } else { "Calculer taille et accès" }, Act::Measure);
-        item(ui, true, "Copier la clé", Act::CopyKey);
+        item(ui, Icon::Download, Tone::Transfer, "Télécharger…", "", Act::Download);
+        if files {
+            item(ui, Icon::Link, Tone::Transfer, "Lien de téléchargement…", "", Act::Link);
+        }
+        menu::sep(ui);
+        item(ui, Icon::Gauge, Tone::See, if !files { "Calculer la taille" } else if !folders { "Lire l'accès" } else { "Calculer taille et accès" }, "", Act::Measure);
+        item(ui, Icon::Copy, Tone::Plain, "Copier la clé", "", Act::CopyKey);
         if writable {
-            ui.separator();
-            item(ui, true, "Rendre public…", Act::Public(true));
-            item(ui, true, "Rendre privé…", Act::Public(false));
-            ui.separator();
-            item(ui, true, "Supprimer…", Act::Delete);
+            menu::sep(ui);
+            item(ui, Icon::Globe, Tone::Edit, "Rendre public…", "", Act::Public(true));
+            item(ui, Icon::Lock, Tone::Edit, "Rendre privé…", "", Act::Public(false));
+            menu::sep(ui);
+            item(ui, Icon::Trash, Tone::Danger, "Supprimer…", "Suppr", Act::Delete);
         }
     }
 
@@ -1463,6 +1469,14 @@ impl App {
         }
     }
 
+    /// The dialog on a copy, secret key included.
+    fn clone_s3(&mut self, id: &str) {
+        if let Some(a) = self.config.s3.iter().find(|a| a.id == id) {
+            let name = tenet_db::config::copy_name(&a.name, self.config.s3.iter().map(|a| a.name.as_str()));
+            self.s3_dialog = Some(S3Dialog::new(S3Account { id: tenet_db::config::new_id(), name, ..a.clone() }, true));
+        }
+    }
+
     pub(super) fn new_s3(&mut self) {
         self.s3_dialog = Some(S3Dialog::new(S3Account::new("Nouveau stockage"), true));
     }
@@ -1475,7 +1489,7 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.add_space(4.0);
         ui.label(RichText::new("STOCKAGE S3").size(10.5).color(theme::FAINT));
-        let (mut open, mut edit, mut delete, mut bucket, mut fold) = (None, None, None, None, None);
+        let (mut open, mut edit, mut clone, mut delete, mut bucket, mut fold) = (None, None, None, None, None, None);
         for a in &self.config.s3 {
             let at = self.s3.iter().position(|s| s.account.id == a.id);
             let active = at.is_some() && at == self.s3_active;
@@ -1485,17 +1499,19 @@ impl App {
                 if active { fold = at } else { open = Some(a.id.clone()) }
             }
             resp.context_menu(|ui| {
-                if ui.button("Ouvrir").clicked() {
+                menu::width(ui, 240.0);
+                if menu::item(ui, Icon::Plug, Tone::See, "Ouvrir", "") {
                     open = Some(a.id.clone());
-                    ui.close();
                 }
-                if ui.button("Modifier…").clicked() {
+                if menu::item(ui, Icon::Sliders, Tone::Edit, "Modifier la connexion…", "") {
                     edit = Some(a.id.clone());
-                    ui.close();
                 }
-                if ui.button("Supprimer la connexion").clicked() {
+                if menu::item(ui, Icon::Duplicate, Tone::Add, "Cloner la connexion…", "") {
+                    clone = Some(a.id.clone());
+                }
+                menu::sep(ui);
+                if menu::item(ui, Icon::Trash, Tone::Danger, "Retirer la connexion", "") {
                     delete = Some(a.id.clone());
-                    ui.close();
                 }
             });
             let Some(i) = at else { continue };
@@ -1522,6 +1538,9 @@ impl App {
         }
         if let Some(id) = edit {
             self.edit_s3(&id);
+        }
+        if let Some(id) = clone {
+            self.clone_s3(&id);
         }
         if let Some(id) = delete {
             if let Some(i) = self.s3.iter().position(|s| s.account.id == id) {

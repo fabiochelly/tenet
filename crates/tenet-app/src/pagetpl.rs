@@ -66,17 +66,39 @@ struct File {
 
 type Rules = Arc<Vec<Parsed>>;
 
-/// Les règles d'un projet, relues quand `.tenet/inspections.json` change.
+/// Les règles des projets lues dans `.tenet/inspections.json`.
+static RULES: crate::offdisk::Cache<PathBuf, Rules> = crate::offdisk::Cache::new(|root| read_rules(root));
+
+/// Le projet d'un dossier : son parent le plus proche qui a un `.tenet/inspections.json`.
+static PROJECTS: crate::offdisk::Cache<PathBuf, Option<PathBuf>> = crate::offdisk::Cache::new(|dir| dir.ancestors().find(|a| crate::diagfilter::project_file(a).is_file()).map(Path::to_path_buf));
+
 fn rules(root: &Path) -> Rules {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, Rules)>>> = OnceLock::new();
+    RULES.get(&root.to_path_buf())
+}
+
+fn project_of(path: &Path) -> Option<PathBuf> {
+    PROJECTS.get(&path.parent()?.to_path_buf())
+}
+
+/// Les règles qui touchent `path` sont-elles lues ? Sinon elles le seront sur un autre fil, et
+/// une image suivra : à demander sur le fil de l'interface avant [`syntax_for`] ou [`has_rule`].
+pub fn known(ctx: Option<&egui::Context>, root: &Path, path: &Path) -> bool {
+    let project = match path.parent() {
+        Some(dir) => PROJECTS.peek(&dir.to_path_buf(), ctx),
+        None => Some(None),
+    };
+    let rules = RULES.peek(&root.to_path_buf(), ctx).is_some();
+    rules && project.is_some_and(|p| p.is_none_or(|p| RULES.peek(&p, ctx).is_some()))
+}
+
+/// `.tenet/inspections.json` a changé : tout sera relu.
+pub fn forget() {
+    RULES.forget();
+    PROJECTS.forget();
+}
+
+fn read_rules(root: &Path) -> Rules {
     let file = crate::diagfilter::project_file(root);
-    let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((s, r)) = cache.get(root)
-        && *s == stamp
-    {
-        return r.clone();
-    }
     let parsed: File = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let list: Vec<Parsed> = parsed
         .templates
@@ -91,9 +113,7 @@ fn rules(root: &Path) -> Rules {
             Some(Parsed { files: glob(&r.files)?, syntax: if r.syntax.trim().is_empty() && !r.checks { None } else { syntax }, checks: r.checks })
         })
         .collect();
-    let r: Rules = Arc::new(list);
-    cache.insert(root.to_path_buf(), (stamp, r.clone()));
-    r
+    Arc::new(list)
 }
 
 /// Un motif de fichiers (`layout/**/*.htm`, `*.tpl`, `emails/*`) en expression régulière sur
@@ -209,21 +229,21 @@ pub fn set_checks(root: &Path, path: &Path, checks: &Checks) -> Result<(), Strin
 /// Le projet est le dossier parent le plus proche qui a un `.tenet/inspections.json`.
 /// Le projet du fichier déclare-t-il une règle qui le couvre (voir [`quiet`]) ?
 pub fn has_rule(path: &Path) -> bool {
-    let Some(root) = path.ancestors().skip(1).find(|a| crate::diagfilter::project_file(a).is_file()) else {
+    let Some(root) = project_of(path) else {
         return false;
     };
-    let Ok(rel) = path.strip_prefix(root) else { return false };
+    let Ok(rel) = path.strip_prefix(&root) else { return false };
     let rel = rel.to_string_lossy().replace('\\', "/");
-    rules(root).iter().any(|r| r.files.is_match(&rel))
+    rules(&root).iter().any(|r| r.files.is_match(&rel))
 }
 
 pub fn quiet(path: &Path, text: &str) -> crate::suppress::Scopes {
-    let Some(root) = path.ancestors().skip(1).find(|a| crate::diagfilter::project_file(a).is_file()) else {
+    let Some(root) = project_of(path) else {
         return Vec::new();
     };
-    let Ok(rel) = path.strip_prefix(root) else { return Vec::new() };
+    let Ok(rel) = path.strip_prefix(&root) else { return Vec::new() };
     let rel = rel.to_string_lossy().replace('\\', "/");
-    let rules = rules(root);
+    let rules = rules(&root);
     let Some(rule) = rules.iter().find(|r| r.files.is_match(&rel)) else { return Vec::new() };
     let all = || vec!["all".to_string()];
     if !rule.checks {
