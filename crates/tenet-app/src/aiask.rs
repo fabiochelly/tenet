@@ -1,8 +1,8 @@
 //! Demandes au modèle local « instruct » : corriger un problème signalé, corriger ou expliquer
 //! une sélection, chercher des failles de sécurité.
 //!
-//! Le modèle est celui du message de commit (un .gguf « instruct » du dossier des modèles, ou
-//! le réglage `local_model`). Un seul `llama-server` lui est consacré, lancé à la première
+//! Le modèle est celui du message de commit (Marlin-4B, sinon un .gguf « instruct » du dossier
+//! des modèles, ou le réglage `local_model`). Un seul `llama-server` lui est consacré, lancé à la première
 //! demande sur un port libre par un fil qui vit autant que tenet (le serveur meurt avec lui),
 //! et arrêté après 10 minutes sans demande. Les demandes passent une par une.
 //!
@@ -184,6 +184,8 @@ fn run(req: &Request, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)
         ],
         "temperature": 0.1,
         "max_tokens": req.max_tokens,
+        // Marlin corrige aussi bien sans réfléchir, et cinq fois plus vite.
+        "chat_template_kwargs": {"enable_thinking": false},
         "stream": true,
         "cache_prompt": true,
     });
@@ -213,19 +215,17 @@ fn run(req: &Request, server: &mut Option<(Child, std::net::SocketAddr, PathBuf)
     finish(r.ok_or_else(|| t("le modèle n'a pas répondu").to_string()));
 }
 
-/// Le modèle « instruct » pour ces demandes : le réglage, sinon le plus gros du dossier des
-/// modèles (la qualité compte plus ici que pour un message de commit).
+/// Le modèle pour ces demandes : le réglage, sinon Marlin-4B, sinon le plus gros « instruct » du
+/// dossier des modèles (la qualité compte plus ici que pour un message de commit).
 fn largest_instruct(setting: &str) -> Option<PathBuf> {
     if !setting.trim().is_empty() {
         return crate::commitgen::instruct_model(setting);
     }
-    let dir = crate::ai::default_model().parent()?.to_path_buf();
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "gguf") && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("instruct")))
-        .max_by_key(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+    let mut found = crate::commitgen::installed_models();
+    if found.first().is_some_and(|p| crate::commitgen::is_marlin(p)) {
+        return Some(found.swap_remove(0));
+    }
+    found.pop()
 }
 
 /// Envoie une demande ; `Err` si aucun modèle instruct n'est installé.

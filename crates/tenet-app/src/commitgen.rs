@@ -2,8 +2,8 @@
 //! (et le début des fichiers nouveaux), et les derniers messages du dépôt pour en reprendre le
 //! style et la langue. Le texte arrive au fil de la génération dans la zone du message.
 //!
-//! Un modèle « instruct » (un .gguf dont le nom contient « instruct », dans le dossier des
-//! modèles, ou le réglage `local_model`) résume vraiment ; à défaut, le modèle de
+//! Un modèle de rédaction (Marlin-4B, sinon un .gguf dont le nom contient « instruct », dans le
+//! dossier des modèles, ou le réglage `local_model`) résume vraiment ; à défaut, le modèle de
 //! l'autocomplétion continue un `git commit -m "` après le diff, plus sommaire.
 
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -47,21 +47,52 @@ fn git(top: &Path, args: &[&str]) -> String {
     crate::platform::command("git").arg("-C").arg(top).args(args).env("LC_ALL", "C").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
 
-/// Les modèles « instruct » du dossier des modèles, le plus petit d'abord (le plus rapide).
+/// Marlin-4B, conseillé pour les messages de commit et les petites corrections : mesuré meilleur
+/// que Qwen2.5-Coder 1.5B Instruct. Son nom ne contient pas « instruct ».
+const MARLIN: &str = "marlin-4b";
+/// La première version de llama.cpp qui sait le lire.
+const MARLIN_BUILD: u32 = 13_368;
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+pub fn is_marlin(p: &Path) -> bool {
+    file_name(p).starts_with(MARLIN)
+}
+
+/// Les modèles de rédaction parmi `files`, Marlin-4B d'abord, puis les « instruct », du plus petit
+/// au plus gros. Marlin est écarté si le `llama-server` installé (`build`) est trop ancien.
+fn writing_models(files: Vec<(u64, PathBuf)>, build: impl Fn() -> Option<u32>) -> Vec<PathBuf> {
+    let (mut marlin, mut instruct) = (Vec::new(), Vec::new());
+    for (size, p) in files.into_iter().filter(|(_, p)| p.extension().is_some_and(|x| x == "gguf")) {
+        if is_marlin(&p) {
+            marlin.push((size, p));
+        } else if file_name(&p).contains("instruct") {
+            instruct.push((size, p));
+        }
+    }
+    if !marlin.is_empty() && build().is_some_and(|b| b < MARLIN_BUILD) {
+        crate::tools::want("llama", t("Marlin-4B demande un llama-server plus récent"));
+        marlin.clear();
+    }
+    marlin.sort();
+    instruct.sort();
+    marlin.into_iter().chain(instruct).map(|(_, p)| p).collect()
+}
+
+/// Les modèles de rédaction du dossier des modèles, le préféré d'abord.
+pub fn installed_models() -> Vec<PathBuf> {
+    let files = std::fs::read_dir(crate::tools::models_dir()).into_iter().flatten().flatten().map(|e| e.path());
+    writing_models(files.map(|p| (std::fs::metadata(&p).map_or(u64::MAX, |m| m.len()), p)).collect(), crate::tools::llama_build)
+}
+
+/// Le modèle de rédaction : le réglage, sinon le préféré (Marlin-4B, puis le plus rapide).
 pub fn instruct_model(setting: &str) -> Option<PathBuf> {
     if !setting.trim().is_empty() {
         return Some(PathBuf::from(setting.trim())).filter(|p| p.is_file());
     }
-    let dir = crate::ai::default_model().parent()?.to_path_buf();
-    let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "gguf") && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("instruct")))
-        .map(|p| (std::fs::metadata(&p).map_or(u64::MAX, |m| m.len()), p))
-        .collect();
-    found.sort();
-    found.into_iter().next().map(|(_, p)| p)
+    installed_models().into_iter().next()
 }
 
 /// Un fichier verrouillé, minifié ou généré : son contenu n'apprend rien au modèle.
@@ -341,6 +372,8 @@ fn run(top: &Path, files: &[(String, PathBuf)], instruct: Option<&Path>, warm: O
             "temperature": 0.2,
             "max_tokens": 80,
             "stop": ["\n"],
+            // Un modèle qui réfléchit (Marlin) userait les 80 jetons avant d'écrire.
+            "chat_template_kwargs": {"enable_thinking": false},
             "stream": true,
             "cache_prompt": true,
         });
@@ -456,6 +489,28 @@ mod tests {
         let top = PathBuf::from(top);
         let files: Vec<(String, PathBuf)> = git(&top, &["status", "--porcelain"]).lines().filter(|l| l.len() > 3).map(|l| (l[..2].to_string(), PathBuf::from(&l[3..]))).collect();
         println!("{}", summary(&top, &files, 6_000));
+    }
+
+    /// Le vrai message, avec le modèle installé, pour les fichiers modifiés de TENET_SUMMARY_REPO.
+    #[test]
+    #[ignore = "charge le modèle de rédaction"]
+    fn live_commit() {
+        let top = PathBuf::from(std::env::var("TENET_SUMMARY_REPO").expect("TENET_SUMMARY_REPO"));
+        let files: Vec<(String, PathBuf)> = git(&top, &["status", "--porcelain"]).lines().filter(|l| l.len() > 3).map(|l| (l[..2].to_string(), PathBuf::from(&l[3..]))).collect();
+        let model = instruct_model("").expect("aucun modèle");
+        let (all, started) = (Mutex::new(String::new()), Instant::now());
+        let r = run(&top, &files, Some(&model), None, Path::new(""), "", &AtomicBool::new(false), &|p| println!("{p}"), &|p| all.lock().unwrap().push_str(p));
+        println!("{} ({:?}) en {:?} : {}", model.display(), r, started.elapsed(), tidy(&all.lock().unwrap()));
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn marlin_comes_first_when_llama_can_read_it() {
+        let files = || vec![(3, PathBuf::from("big-instruct.gguf")), (1, PathBuf::from("small-Instruct.gguf")), (2, PathBuf::from("Marlin-4B-Q4_K_M.gguf")), (1, PathBuf::from("qwen-fim.gguf")), (1, PathBuf::from("marlin-4b.txt"))];
+        let names = |b| writing_models(files(), || b).iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(Some(13_880)), ["Marlin-4B-Q4_K_M.gguf", "small-Instruct.gguf", "big-instruct.gguf"]);
+        assert_eq!(names(None).len(), 3, "version inconnue : on essaie");
+        assert_eq!(names(Some(12_359)), ["small-Instruct.gguf", "big-instruct.gguf"]);
     }
 
     #[test]

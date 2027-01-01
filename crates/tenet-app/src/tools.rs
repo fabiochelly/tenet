@@ -93,14 +93,15 @@ pub static TOOLS: &[Tool] = &[
         name: "llama-server",
         purpose: "Autocomplétion et messages de commit par un modèle local (llama.cpp)",
         group: "Intelligence artificielle locale",
-        version: "b13132",
+        version: "b13880",
         kind: Kind::Program { exe: "llama-server" },
         assets: &[
-            a("linux-x86_64", "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-ubuntu-vulkan-x64.tar.gz", "96e875d4870a1d0607132b4447a19ef01ea1551f51c25515e97ff4fbf6ad5b2f", 36699547),
-            a("linux-aarch64", "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-ubuntu-vulkan-arm64.tar.gz", "000aa90ee03c28ccdbec8056675185f18f23177b9e172e24b3e3ec3ae66b6758", 29453160),
-            a("macos-aarch64", "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-macos-arm64.tar.gz", "32af61fb235f2cced4a291977c425926884e6f2dc59bdd72017fa8285cabe7db", 17266103),
+            a("linux-x86_64", "https://github.com/ggml-org/llama.cpp/releases/download/b13880/llama-b13880-bin-ubuntu-vulkan-x64.tar.gz", "de8998146335e3b1b3a05833e465219c067ff10b4794c3b100fe20b45f6ddb35", 33153923),
+            a("linux-aarch64", "https://github.com/ggml-org/llama.cpp/releases/download/b13880/llama-b13880-bin-ubuntu-vulkan-arm64.tar.gz", "9f9304d0878ad8d49e4eaa488d3b3418b582b349f85d69962712630c348aa38a", 28568935),
+            a("macos-aarch64", "https://github.com/ggml-org/llama.cpp/releases/download/b13880/llama-b13880-bin-macos-arm64.tar.gz", "9f245b4069528caf10d583ab8a99d784d5419fbae10915ec8f6af888b120d782", 17999232),
+            // Plus d'archive pour Mac Intel dans les versions récentes : Marlin-4B n'y marche pas.
             a("macos-x86_64", "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-macos-x64.tar.gz", "74bfdbd08e8443ed6773c5027c9b2b9b71a5c557da68e95fffae665fa7d7cc34", 12840545),
-            a("windows-x86_64", "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-win-vulkan-x64.zip", "19059082b3e4d7bc300a0283c15238fb0e3050d366195a4d1248df429b3c33fa", 38756552),
+            a("windows-x86_64", "https://github.com/ggml-org/llama.cpp/releases/download/b13880/llama-b13880-bin-win-vulkan-x64.zip", "7cdfd16bd222b31295d97ef27154d55a0604b097fa6231e773dd00152900b95a", 31274323),
         ],
         homepage: LLAMA,
     },
@@ -116,13 +117,13 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         id: "model-instruct",
-        name: "Qwen2.5-Coder 1.5B Instruct",
-        purpose: "Modèle des messages de commit (résume les modifications)",
+        name: "Marlin-4B",
+        purpose: "Modèle des messages de commit et des petites corrections",
         group: "Intelligence artificielle locale",
-        version: "Q8_0",
-        kind: Kind::Model { file: "qwen2.5-coder-1.5b-instruct-q8_0.gguf" },
-        assets: &[a("any", "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q8_0.gguf", "507de59046601282ba768a9789900e6ccf60ed93ddf346730b7c68eb0715bc47", 1894532160)],
-        homepage: "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF",
+        version: "Q4_K_M",
+        kind: Kind::Model { file: "Marlin-4B-Q4_K_M.gguf" },
+        assets: &[a("any", "https://huggingface.co/SimeronAI/Marlin-4B/resolve/main/Marlin-4B-Q4_K_M.gguf", "b0f5f60f0de3cd5e09623d2fc18e8e3578e0f054b6ad9367b2f2a48a91cf7fde", 2741248992)],
+        homepage: "https://huggingface.co/SimeronAI/Marlin-4B",
     },
     Tool {
         id: "ruff",
@@ -520,6 +521,24 @@ pub fn probe_version(exe: &Path) -> Option<String> {
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let line = text.lines().map(str::trim).find(|l| l.chars().any(|c| c.is_ascii_digit()))?;
     Some(line.chars().take(48).collect())
+}
+
+/// Le numéro de construction du `llama-server` utilisé (13880). Celui de Tenet se lit dans le nom
+/// de son dossier (`llama-b13880` : sur Mac Intel, l'archive est plus ancienne que `version`) ;
+/// celui du système est interrogé une seule fois.
+pub fn llama_build() -> Option<u32> {
+    if let Some(m) = manifest("llama") {
+        return m.bin.split_once("llama-b").map_or(m.version.trim_start_matches('b'), |(_, n)| n.split('/').next().unwrap_or(n)).parse().ok();
+    }
+    static SYSTEM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SYSTEM.get_or_init(|| parse_build(&probe_version(&in_system_path("llama-server")?)?))
+}
+
+/// « version: 1.0.0-dev (build 12359, commit …) », ou « version: 12110 (…) » avant.
+fn parse_build(version: &str) -> Option<u32> {
+    let rest = version.split_once("build ").or_else(|| version.split_once("version: "))?.1;
+    let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    n.parse().ok().filter(|n| *n > 1000)
 }
 
 /// La version d'un paquet installé par npm dans le dossier des serveurs.
@@ -964,6 +983,13 @@ mod tests {
         // Le nom exact l'emporte.
         assert_eq!(find_program(&dir, "oxlint"), Some(found));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn llama_build_is_read_in_both_formats() {
+        assert_eq!(parse_build("version: 1.0.0-dev (build 12359, commit b1b770d90d)"), Some(12_359));
+        assert_eq!(parse_build("version: 12110 (abcdef123)"), Some(12_110));
+        assert_eq!(parse_build("version: 1.2.0"), None);
     }
 
     #[test]

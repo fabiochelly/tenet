@@ -253,9 +253,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Quién redacta los textos habituales, frecuentes (PHPDoc, corregir, explicar, vulnerabilidades): «local», «gemini» (modelo gemini_model) o «claude» (modelo claude_doc_model). El autocompletado tiene su propia elección: ai_completion_provider.",
     ),
     (
-        "Fichier du modèle local instruct (chemin d'un .gguf), quand commit_model ou doc_model vaut local. Vide : le plus petit fichier dont le nom contient instruct dans ~/.local/share/tenet/models, sinon le modèle de l'autocomplétion (plus sommaire).",
-        "Local instruct model file (path to a .gguf), when commit_model or doc_model is local. Empty: the smallest file whose name contains instruct in ~/.local/share/tenet/models, otherwise the completion model (more basic).",
-        "Archivo del modelo local instruct (ruta de un .gguf), cuando commit_model o doc_model vale local. Vacío: el archivo más pequeño cuyo nombre contiene instruct en ~/.local/share/tenet/models; si no, el modelo del autocompletado (más sencillo).",
+        "Fichier du modèle local instruct (chemin d'un .gguf), quand commit_model ou doc_model vaut local. Vide : Marlin-4B s'il est dans ~/.local/share/tenet/models, sinon un fichier dont le nom contient instruct, sinon le modèle de l'autocomplétion (plus sommaire).",
+        "Local instruct model file (path to a .gguf), when commit_model or doc_model is local. Empty: Marlin-4B if it is in ~/.local/share/tenet/models, otherwise a file whose name contains instruct, otherwise the completion model (more basic).",
+        "Archivo del modelo local instruct (ruta de un .gguf), cuando commit_model o doc_model vale local. Vacío: Marlin-4B si está en ~/.local/share/tenet/models, si no un archivo cuyo nombre contiene instruct; si no, el modelo del autocompletado (más sencillo).",
     ),
     (
         "Clé de l'API Gemini (aistudio.google.com). Vide : la variable d'environnement GEMINI_API_KEY.",

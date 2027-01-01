@@ -177,9 +177,8 @@ pub struct Settings {
     /// L'autocomplétion a son propre choix : ai_completion_provider.
     pub doc_model: String,
     /// Fichier du modèle local instruct (chemin d'un .gguf), quand commit_model ou doc_model vaut
-    /// local. Vide : le plus petit fichier dont le nom contient instruct dans
-    /// ~/.local/share/tenet/models, sinon le
-    /// modèle de l'autocomplétion (plus sommaire).
+    /// local. Vide : Marlin-4B s'il est dans ~/.local/share/tenet/models, sinon un fichier dont le
+    /// nom contient instruct, sinon le modèle de l'autocomplétion (plus sommaire).
     pub local_model: String,
     /// Fichier du modèle de l'agent local (chemin d'un .gguf), pour « IA : agent local… ». Vide :
     /// le plus gros .gguf de ~/.local/share/tenet/models (Gemma 4 26B A4B QAT conseillé, 14,2 Go ; Ornith 1.5 35B, plus rapide).
