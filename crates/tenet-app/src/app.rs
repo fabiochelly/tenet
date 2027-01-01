@@ -2751,6 +2751,8 @@ impl App {
         self.runtime_seen.clear();
         self.find = FindBar::default();
         self.root = root.clone();
+        #[cfg(target_os = "linux")]
+        crate::handoff::set_root(&root);
         self.state.touch_project(&root);
         let excluded: Vec<PathBuf> = self.state.sessions.get(&root).map(|s| s.excluded.clone()).unwrap_or_default();
         self.indexer.start(Some(ctx), &root, &self.settings, &excluded, true);
@@ -12522,6 +12524,12 @@ impl eframe::App for App {
         if let Some(p) = self.pending_project.take() {
             self.switch_project(&ctx, p);
         }
+        // `tenet fichier` lancé ailleurs : un onglet ici, sans changer de projet.
+        // (Pas dans les essais : leur file est commune à tous les fils.)
+        #[cfg(all(target_os = "linux", not(test)))]
+        for path in crate::handoff::take() {
+            self.open(&ctx, &path, None);
+        }
         #[cfg(target_os = "macos")]
         {
             crate::macopen::set_context(&ctx);
@@ -12776,6 +12784,10 @@ impl eframe::App for App {
         // la première fois, HEAD changé), l'index relit le disque.
         let focused = ctx.input(|i| i.focused);
         let regained = focused && !std::mem::replace(&mut self.window_focused, focused);
+        #[cfg(target_os = "linux")]
+        if regained {
+            crate::handoff::focused();
+        }
         let files_print = self.git_status.lock().unwrap().as_ref().filter(|g| g.error.is_none()).map(|g| {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();

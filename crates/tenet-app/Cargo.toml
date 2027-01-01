@@ -69,6 +69,8 @@ libc = "0.2"
 # ty résident : les fichiers Python du projet surveillés (déjà là, via tenet-mago).
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify = { version = "0.11", default-features = false }
+# La fenêtre ramenée au premier plan depuis un autre fil (handoff.rs) ; la version d'eframe.
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

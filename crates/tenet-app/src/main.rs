@@ -45,6 +45,8 @@ mod shelf;
 mod shelfview;
 mod rebaseview;
 mod guide;
+#[cfg(target_os = "linux")]
+mod handoff;
 mod history;
 mod httpview;
 mod hexview;
@@ -231,6 +233,16 @@ fn main() -> eframe::Result {
     let target = arg.map(|p| if p.is_absolute() { p } else { cwd.join(p) }).or(last).unwrap_or(cwd.clone());
     let target = platform::canonical(&target);
     prof::startup("cible résolue");
+    let app_id = std::env::var("TENET_APP_ID").unwrap_or_else(|_| "tenet".into());
+    // Un fichier va dans le Tenet déjà ouvert, s'il y en a un (voir handoff.rs).
+    #[cfg(target_os = "linux")]
+    let sockets = handoff::dir(&app_id);
+    #[cfg(target_os = "linux")]
+    let launching = sockets.as_deref().filter(|_| target.is_file()).and_then(handoff::lock);
+    #[cfg(target_os = "linux")]
+    if target.is_file() && sockets.as_deref().is_some_and(|d| handoff::send(d, &target)) {
+        return Ok(());
+    }
     let (settings, mut message) = settings::Settings::load();
     prof::startup("réglages lus");
     i18n::set(&settings.language);
@@ -245,11 +257,16 @@ fn main() -> eframe::Result {
         message = Some(format!("{} : introuvable", target.display()));
         (cwd, None)
     };
+    #[cfg(target_os = "linux")]
+    if let Some(d) = &sockets {
+        handoff::listen(d, &root);
+    }
+    #[cfg(target_os = "linux")]
+    drop(launching);
     // Tout de suite, avant la fenêtre : les fichiers de la session et l'index, sur d'autres fils.
     let early = app::Early::start(&root, open.as_deref(), &state, &settings);
     prof::startup("préparation anticipée lancée");
     let title = format!("Tenet — {}", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let app_id = std::env::var("TENET_APP_ID").unwrap_or_else(|_| "tenet".into());
     let mut viewport = egui::ViewportBuilder::default().with_app_id(app_id).with_title(title).with_inner_size([1500.0, 940.0]).with_min_inner_size([700.0, 400.0]);
     // Sous Wayland, l'icône de la fenêtre est ignorée (elle vient du fichier .desktop, par
     // l'app_id) : inutile de décoder le PNG. X11, Windows et macOS la gardent.
@@ -263,6 +280,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             prof::startup("fenêtre et contexte GL prêts (créateur appelé)");
+            #[cfg(target_os = "linux")]
+            if let Some(w) = cc.winit_window() {
+                handoff::set_window(&cc.egui_ctx, w);
+            }
             fonts::install(&cc.egui_ctx, settings.code_font.as_deref(), settings.ui_font.as_deref());
             theme::set_palette(&settings.syntax_theme);
             textai::configure(&settings);
